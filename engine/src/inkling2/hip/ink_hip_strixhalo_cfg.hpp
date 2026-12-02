@@ -49,6 +49,7 @@ struct StrixHaloCfg {
     bool trunk_q8 = false;       // WS5: Q8_G32 transcoded dense trunk for decode (-48% trunk BW, Fast only)
     bool sf4_trunk = false;      // Wave-8: SF4 + Outlier-16 trunk + SF4 Coda experts (STRATA_HALO_SF4_TRUNK)
     bool fp8_kv_c64 = false;     // WS8: auto FP8 KV at parallel >= 16 (Fast only)
+    bool splitkv8 = false;       // gfx1101 Fast only: 8-way split-KV (instead of 4) for B=1 global-attention decode
     bool turbo_tail_skip = false;// WS5 opt-in: Pass 1 & 2 sq.tail_comp <= 6% mass skip (STRATA_INK_STRIXHALO_TURBO=1)
     bool nt_loads = false;       // WS6: non-temporal expert loads (OFF by default on UMA)
 };
@@ -199,6 +200,9 @@ inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int pe
             cfg.prefill_chunk = detail::env_int("STRATA_INK_RDNA3_CHUNK", 0, 0, 8192);
         }
         cfg.trunk_q8 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_TRUNK_Q8", true);
+        // Stage 3 Target B: a B=1 global-attention decode row gets KSPLITS=8 instead of 4 (192 blocks against 96 on the
+        // 24-head model; 64 against 32 with the 3:1 grouped decode kernel); SWA and B > 1 keep 4.
+        cfg.splitkv8 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_SPLITKV8", true);
         return cfg;
     }
 

@@ -953,6 +953,29 @@ public:
         if (const char* ev = std::getenv("STRATA_HIP_MOE_I8")) {
             use_i8_moe_wmma_ = (std::atoi(ev) != 0);
         }
+        // One-token decode kernels, same arithmetic and same results as the general ones: the experts (B <= 4) with
+        // D / inter fixed at compile time and 4 down-projection rows per wave, the G query heads of one KV head in one
+        // attention block (each key / value read once), and the unembed of an S_K table with the hidden row read into
+        // LDS once (k_unembed_softcap_one_sk). On by default on the RX 7800 XT (gfx1101) this fork targets (ported from
+        // PR #7442, measured on the Radeon 780M gfx1103); every other card stays as before unless STRATA_INK_DECODE_780M=1.
+        bool dec780 = (std::strncmp(mem_info_.arch_name, "gfx1101", 7) == 0);
+        if (const char* ev = std::getenv("STRATA_INK_DECODE_780M"); ev && *ev) dec780 = (ev[0] != '0');
+        moe_fixed_shape_ = dec780 && c_.hidden == 2304 && c_.inter == 1152;
+        unembed_one_row_lds_ = dec780;
+        attn_gqa3_ = dec780 && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+        // Prompt attention with the 3 query heads of a KV head in one block (PR #7443 part; the same work per wave,
+        // the same logits) and, with FP8 KV, the FP8 dense prefill copy (PR #7445 part; byte-identical logits). On
+        // with the switch above; STRATA_INK_PROMPT_780M=0 turns it off.
+        prompt780_ = attn_gqa3_;
+        if (const char* ev = std::getenv("STRATA_INK_PROMPT_780M"); ev && *ev)
+            prompt780_ = (ev[0] != '0') && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+        df2_cost_on_ = dec780;
+        // A drafter's check (2 to 8 rows of one slot, exact verify rows): the experts' (row, expert) pairs in expert order, so rows that share an expert read
+        // it from L2, and the decode attention with each key read once for 4 rows; the same arithmetic per row as the one-token step. With the 780M switch;
+        // STRATA_INK_CHECK_780M=1 / =0 on any HIP card. DFlash 2's window from measured times (df2_note) goes with it; STRATA_INK_DFLASH2_COST=1 / =0.
+        check780_ = dec780 && moe_fixed_shape_ && attn_gqa3_;
+        if (const char* ev = std::getenv("STRATA_INK_CHECK_780M"); ev && *ev) check780_ = (ev[0] != '0') && moe_fixed_shape_ && attn_gqa3_;
+        if (const char* ev = std::getenv("STRATA_INK_DFLASH2_COST"); ev && *ev) df2_cost_on_ = (ev[0] != '0');
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
             const size_t w2_b  = static_cast<size_t>(c_.hidden) * c_.inter * sizeof(half_t);
@@ -2248,7 +2271,7 @@ public:
         }
         auto& sl = slots_[slot];
         sl.release();
-        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; }
+        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; df2_slot_reset(slot); }
         sl.allocated = true;
         sl.max_ctx = max_ctx;
         sl.seq_len = 0;
@@ -2276,7 +2299,7 @@ public:
     void reset_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
-        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; }
+        if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; df2_slot_reset(slot); }
         sl.seq_len = 0;
         sl.dspark_len = 0;
         sl.has_snap = false;
@@ -2574,7 +2597,7 @@ public:
         auto& sl = slots_[slot];
         sl.seq_len = seq_len;  // forward_batch only raises seq_len (std::max), so set it back here
         sl.dspark_len = std::min(sl.dspark_len, ck.dspark_len);
-        if (has_df2_) df2_->reset_slot(slot, seq_len);   // a restored conversation starts with an empty drafter ring and drafts from the first ingest on
+        if (has_df2_) { df2_->reset_slot(slot, seq_len); df2_slot_reset(slot); }   // a restored conversation starts with an empty drafter ring and drafts from the first ingest on
         sl.has_snap = false;
         sl.sconv_rec_n = 0;
         // DSpark's adaptive draft state restarts as for a fresh prompt (as in reset_slot)
@@ -2670,7 +2693,16 @@ public:
             }
             return true;
         }
+        // DFlash 2 measured-cost sizing: the host time of a plain step (1 row) and of a check (2..8 rows of one slot), taken where the step waits anyway
+        // (a check: the rows of a slot snapshotted at the check's first position, so a short prompt's tail is not taken for one)
+        bool df2_time = df2_cost_on_ && has_df2_ && logits_out != nullptr && B_tot <= 8 && batch.slot_ids[0] == batch.slot_ids[B_tot - 1];
+        if (df2_time && B_tot > 1) {
+            const int s0 = batch.slot_ids[0];
+            df2_time = s0 >= 0 && s0 < max_slots_ && slots_[s0].has_snap && slots_[s0].snap_seq_len == batch.pos[0];
+        }
+        const auto df2_t0 = std::chrono::steady_clock::now();
         const bool fb_ok = forward_batch_chunk(batch, logits_out, taps_out, err);
+        if (fb_ok && df2_time) df2_note(B_tot, batch.pos[0], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count());
         if (fb_ok && dbg_hash_on_) dbg_hash_print("fwd", B_tot, batch.pos.data(), -1, nullptr, batch.token_ids.data(), nullptr);
         return fb_ok;
     }
@@ -2786,6 +2818,9 @@ public:
         df2_ = std::move(d);
         df2_skip_.assign(max_slots_, 0);
         df2_plain_run_.assign(max_slots_, 0);
+        df2_ss_.assign(max_slots_, Df2Slot{});
+        if (const char* e = std::getenv("STRATA_INK_DFLASH2_MARGIN"); e && *e) df2_margin_ = std::max(0.5, std::atof(e));
+        if (const char* e = std::getenv("STRATA_INK_DFLASH2_BACKOFF"); e && *e) df2_back_max_ = std::max(0, std::atoi(e));
         has_df2_ = true;
     }
 
@@ -2861,15 +2896,106 @@ public:
     }
     int df2_off_ = 0;   // first row of the current batch that the drafter ingests
 
+    // Measured times for the DFlash 2 window (df2_cost_on_): [bucket][0] the draft, [1] a plain step, [m] a check of m rows (anchor + m - 1 drafts),
+    // kept per context length (the attention of every row grows with it). The first 3 keep their smallest (a first run may build a graph), then a running
+    // average with spikes clipped at 1.5x.
+    static int df2_bucket(int pos) noexcept { return pos < 8192 ? 0 : pos < 32768 ? 1 : pos < 98304 ? 2 : 3; }
+    double df2_t_[4][9] = {};
+    int df2_tn_[4][9] = {};
+    long df2_prof_n_ = 0;
+    // a bucket's plain step, else the nearest bucket's that has one; 0 = nothing measured yet (the fixed curve sizes the window)
+    double df2_plain_ms(int pos) const noexcept {
+        const int b = df2_bucket(pos);
+        for (int d = 0; d < 4; ++d) {
+            if (b - d >= 0 && df2_tn_[b - d][1] > 0) return df2_t_[b - d][1];
+            if (b + d < 4 && df2_tn_[b + d][1] > 0) return df2_t_[b + d][1];
+        }
+        return 0.0;
+    }
+    // a check of m rows: measured in this bucket, else another bucket's scaled by the plain steps, else a plain step plus 0.4 of one per extra row
+    // (780M, SQ-20 v2: 0.39); an unmeasured size is guessed a little low so that it gets tried and measured
+    double df2_check_ms(int pos, int m, double tp) const noexcept {
+        const int b = df2_bucket(pos);
+        const double guess = tp * (1.0 + 0.4 * (m - 1));
+        if (df2_tn_[b][m] >= 3) return df2_t_[b][m];
+        if (df2_tn_[b][m] > 0) return std::min(df2_t_[b][m], guess);   // fewer than 3 times (one may be an outlier): at most the guess, so it is tried again
+        for (int d = 1; d < 4; ++d)
+            for (int o : {b - d, b + d})
+                if (o >= 0 && o < 4 && df2_tn_[o][m] > 0 && df2_tn_[o][1] > 0) return df2_t_[o][m] * tp / df2_t_[o][1];
+        return guess;
+    }
+    // Per slot: the last window decision (resolved at the next draft from how far the anchor moved), the accepted share and the backoff.
+    struct Df2Slot {
+        int pend_pos = -1, pend_nd = 0;
+        double pend_s = 0.0, pend_tp = 0.0, pend_td = 0.0, pend_tc = 0.0;
+        double cal = -1.0;   // accepted drafts / the drafter's expected accepted drafts (this request)
+        double ben = 0.0;    // running time saved per draft, in plain steps (negative: drafting costs more than it saves)
+        int back = 0;        // the current backoff length after a draft that did not pay
+    };
+    std::vector<Df2Slot> df2_ss_;
+    double df2_cal_ = 1.0;      // the same share over the process
+    double df2_margin_ = 1.0;   // a window must beat a plain step's tokens per ms by this factor (STRATA_INK_DFLASH2_MARGIN)
+    int df2_back_max_ = 32;     // longest backoff in steps (STRATA_INK_DFLASH2_BACKOFF; 0 = the fixed 1-2-3 skips)
+    void df2_slot_reset(int slot) {
+        if (slot >= 0 && static_cast<size_t>(slot) < df2_ss_.size()) df2_ss_[slot] = Df2Slot{};
+    }
+    // What the last decision of this slot gave. anchor_pos - pend_pos = tokens that step produced (1 for a plain step, 1 + accepted drafts for a check).
+    void df2_resolve(int slot, int anchor_pos) {
+        if (slot < 0 || static_cast<size_t>(slot) >= df2_ss_.size()) return;
+        Df2Slot& ss = df2_ss_[slot];
+        if (ss.pend_pos < 0) return;
+        const int got = anchor_pos - ss.pend_pos;
+        const int nd = ss.pend_nd;
+        ss.pend_pos = -1;
+        if (got < 1 || got > nd + 1) return;   // the request went another way (a stop, a reset): nothing to learn
+        double saved;                          // in plain steps: what the step produced minus what it cost, the draft included
+        if (nd > 0) {
+            saved = got - (ss.pend_tc + ss.pend_td) / ss.pend_tp;
+            if (ss.pend_s > 0.0) {
+                const double r = std::max(0.0, std::min(2.0, (got - 1) / ss.pend_s));
+                df2_cal_ = std::max(0.3, std::min(1.5, 0.95 * df2_cal_ + 0.05 * r));
+                const double c0 = ss.cal > 0.0 ? ss.cal : df2_cal_;
+                ss.cal = std::max(0.2, std::min(1.5, 0.75 * c0 + 0.25 * r));
+            }
+        } else {
+            saved = -ss.pend_td / ss.pend_tp;
+        }
+        ss.ben = 0.7 * ss.ben + 0.3 * saved;
+        if (df2_back_max_ <= 0 || df2_noskip_) return;
+        if (ss.ben < 0.0) {
+            // drafting has cost more than it saved lately: skip a growing number of steps (2, 4, 8, .. df2_back_max_), the next draft probes again
+            // (a probe that paid halves it instead)
+            ss.back = (saved > 0.0) ? ss.back / 2 : std::min(df2_back_max_, ss.back > 0 ? 2 * ss.back : 2);
+            df2_skip_[slot] = ss.back;
+        } else {
+            ss.back = 0;
+        }
+    }
+    void df2_note(int m, int pos, double ms) {
+        const int b = df2_bucket(pos);
+        double& t = df2_t_[b][m];
+        int& n = df2_tn_[b][m];
+        t = (n == 0) ? ms : (n < 3) ? std::min(t, ms) : 0.85 * t + 0.15 * std::min(ms, 1.5 * t);
+        ++n;
+        if (m == 0 && df2_->prof && ++df2_prof_n_ % 64 == 0) {
+            std::fprintf(stderr, "[df2 cost] bucket %d: draft %.2f (%d) plain %.2f (%d) | check", b, df2_t_[b][0], df2_tn_[b][0], df2_t_[b][1], df2_tn_[b][1]);
+            for (int k = 2; k <= 8; ++k) std::fprintf(stderr, " %d:%.2f(%d)", k, df2_t_[b][k], df2_tn_[b][k]);
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     // One linear chain of up to max_draft tokens. The window follows the expected-tokens-per-cost rule of the CUDA backend: the chain's cumulative confidences are the
     // prefix probabilities, a verify row costs 1 - (15/16)^rows of the MoE share (ratio). Returns the number of draft tokens (0 = a plain step).
     int df2_draft(int slot, int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* out_ids, std::string& err) {
         if (max_draft <= 0 || slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
+        if (df2_cost_on_) df2_resolve(slot, anchor_pos);
         if (anchor_pos < 1 || df2_->hi[slot] < anchor_pos) return 0;   // no context ingested up to the anchor yet
         if (static_cast<size_t>(slot) < df2_skip_.size() && df2_skip_[slot] > 0 && !df2_noskip_) { --df2_skip_[slot]; return 0; }
         int32_t ids[7] = {};
         float conf[7] = {};
+        const auto td0 = std::chrono::steady_clock::now();
         if (!df2_->draft(slot, anchor_tok, anchor_pos, ids, conf, err)) return 0;
+        if (df2_cost_on_) df2_note(0, anchor_pos, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count());
         double pref_p[9];
         pref_p[0] = 1.0;
         double cum = 1.0;
@@ -2890,6 +3016,27 @@ public:
             if (rate > best_rate) { best_rate = rate; best_m = mb; }
         }
         int nd = best_m - 1;
+        const double tp = df2_cost_on_ ? df2_plain_ms(anchor_pos) : 0.0;
+        if (tp > 0.0) {
+            // Measured times (df2_note): a window of m rows is worth checking when its expected tokens per millisecond beat a plain step's (the draft is paid
+            // already). The drafter's prefix probabilities are scaled by how many of its drafts were accepted (this request's running value, else the process's).
+            Df2Slot& ss = df2_ss_[slot];
+            const double cal = ss.cal > 0.0 ? ss.cal : df2_cal_;
+            int bm = 1;
+            double best = df2_margin_ / tp, best_s = 0.0;
+            for (int mb = 2; mb <= want; ++mb) {
+                const double sp = pref_p[mb - 1] - 1.0;
+                const double r = (1.0 + cal * sp) / df2_check_ms(anchor_pos, mb, tp);
+                if (r > best) { best = r; bm = mb; best_s = sp; }
+            }
+            nd = bm - 1;
+            ss.pend_pos = anchor_pos;
+            ss.pend_nd = nd;
+            ss.pend_s = best_s;
+            ss.pend_tp = tp;
+            ss.pend_td = df2_t_[df2_bucket(anchor_pos)][0];
+            ss.pend_tc = nd > 0 ? df2_check_ms(anchor_pos, bm, tp) : 0.0;
+        }
         static const int fixed_nd = std::getenv("STRATA_INK_DFLASH2_FIXED") ? std::atoi(std::getenv("STRATA_INK_DFLASH2_FIXED")) : 0;   // measurement: always this many drafts
         if (fixed_nd > 0) nd = std::min(fixed_nd, max_draft);
         if (df2_trace_) {
@@ -2901,7 +3048,8 @@ public:
         }
         for (int i = 0; i < nd; ++i) out_ids[i] = ids[i];
         // after a plain decision the next steps do not draft at all (the draft costs 3.4 ms on a 7900 XT, more on RDNA2): 1, 2, 3, 3 steps for 1, 2, 3, 4+ plain decisions in a row
-        if (static_cast<size_t>(slot) < df2_skip_.size()) {
+        // (with measured times the skips follow what the drafts saved instead: df2_resolve)
+        if (static_cast<size_t>(slot) < df2_skip_.size() && tp <= 0.0) {
             if (nd == 0) { df2_plain_run_[slot] = std::min(df2_plain_run_[slot] + 1, 3); df2_skip_[slot] = df2_plain_run_[slot]; }
             else df2_plain_run_[slot] = 0;
         }
@@ -5257,7 +5405,7 @@ private:
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
-            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
+            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 8 * 130 * 4) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -5541,6 +5689,9 @@ private:
             }
         }
         const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0);
+        // a drafter's check on the 780M (check780_): 2-8 rows of one slot on the one-token kernels, with the reads its rows share done once
+        bool check_rows = check780_ && exact_rows_ && rec_slot >= 0 && B >= 2 && B <= 8;
+        for (int b = 1; b < B && check_rows; ++b) check_rows = (batch.slot_ids[b] == batch.slot_ids[0]);
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
         for (int b = 1; b < B && is_contiguous_single_slot; ++b) {
@@ -6406,10 +6557,44 @@ private:
             }
 
             pmark(3);
-            if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+            if (check_rows) {
+                // a check: the one-token kernel's partials (same bits per row) with each key read once for 4 rows
+                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                const float* ksc = is_fp8 ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr;
+                const float* vsc = is_fp8 ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr;
+                if (is_fp8) {
+                    k3_flash_splitkv_part_gqa_rows<true, 4, 3, 4><<<dim3(c_.n_kv, (B + 3) / 4, 4), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc,
+                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else {
+                    k3_flash_splitkv_part_gqa_rows<false, 4, 3, 4><<<dim3(c_.n_kv, (B + 3) / 4, 4), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc,
+                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                }
+                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+            } else if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
-                if (is_fp8) {
+                if (prompt780_ && is_fp8 && fp8_prefill_dense(kvp, batch.slot_ids[0], batch.pos[0], B, swa_w, swa_r, err)) {
+                    // FP8: the positions this batch reads converted to FP16 once (k_kv_fp8_to_f16_dense, the kernel's own
+                    // conversion), then the FP16 3-head kernel over them through an identity page table (PR #7445)
+                    k3_flash_swa_gqa_prefill_wmma<false, 3><<<dim3(c_.n_head / 3, (B + 63) / 64), 384, 0, stream_>>>(
+                        q, gatea, rbias, sinks, 0, batch.pos[0],
+                        reinterpret_cast<const int32_t*>(fp8_id_pt_.dev_ptr), fp8_id_pages_,
+                        fp8_scr_k_.dev_ptr, fp8_scr_v_.dev_ptr, nullptr, nullptr,
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else if (prompt780_ && !is_fp8) {
+                    // the 3 query heads of a KV head in one block: each K / V tile loaded once (same work per wave)
+                    k3_flash_swa_gqa_prefill_wmma<false, 3><<<dim3(c_.n_head / 3, (B + 63) / 64), 384, 0, stream_>>>(
+                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else if (is_fp8) {
                     k3_flash_swa_gqa_prefill_wmma<true><<<fgrid, 128, 0, stream_>>>(
                         q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
@@ -6426,22 +6611,68 @@ private:
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                // Stage 3 Target B (gfx1101 Fast path, opt-out STRATA_INK_RDNA3_SPLITKV8=0): a B=1 global-attention row
+                // gets KSPLITS=8 instead of 4. On the 24-head model that is 192 blocks (24 x 8) against 96 (24 x 4);
+                // with the 3:1 grouped kernel (attn_gqa3_) it is 64 blocks (8 KV heads x 8) against 32, each block
+                // doing 3 query heads. SWA rows (window/ring path), B > 1 rows and the single-slot speculative-verify
+                // rows (B >= 2) keep KSPLITS=4. The buffer is allocated for max(B,4) * n_head * 8 * 130 floats.
+                const bool split8 = halo_ && halo_->cfg.splitkv8 && B == 1 && !is_swa;
+                const int32_t* slot_ids_dev = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
+                const int32_t* pt_dev = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
+                const float* k_scales_dev = reinterpret_cast<const float*>(kvp.k_scales.dev_ptr);
+                const float* v_scales_dev = reinterpret_cast<const float*>(kvp.v_scales.dev_ptr);
                 if (is_fp8) {
-                    k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
-                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    if (attn_gqa3_) {
+                        // PR #7442: the 3 query heads of each KV head in one block (each key / value read once for 3
+                        // heads, same partials and the same reduce as k3_flash_splitkv_part); the 3:1 head ratio of
+                        // Inkling-2-Mini and head_dim 128 gate it in attn_gqa3_.
+                        if (split8) {
+                            launch_flash_splitkv_1tok_gqa<true, 8, 3>(
+                                q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
+                                sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                        } else {
+                            launch_flash_splitkv_1tok_gqa<true, 4, 3>(
+                                q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
+                                sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                        }
+                    } else if (split8) {
+                        launch_flash_splitkv_1tok<true, 8>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    } else {
+                        launch_flash_splitkv_1tok<true, 4>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    }
                 } else {
-                    k3_flash_splitkv_part<false, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
-                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    if (attn_gqa3_) {
+                        if (split8) {
+                            launch_flash_splitkv_1tok_gqa<false, 8, 3>(
+                                q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                        } else {
+                            launch_flash_splitkv_1tok_gqa<false, 4, 3>(
+                                q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                        }
+                    } else if (split8) {
+                        launch_flash_splitkv_1tok<false, 8>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    } else {
+                        launch_flash_splitkv_1tok<false, 4>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    }
                 }
-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
-                    sp_part, gatea, aout, B, c_.n_head);
             } else if (B <= 8 || (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && all_distinct_slots && B <= 64)) {
                 if (is_fp8) {
                     k3_flash_swa_gqa_splitkv<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
@@ -6638,6 +6869,16 @@ private:
                     r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
                         B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                } else if (check_rows) {
+                    // several rows (a drafter's check): the one-token kernels with the (row, expert) pairs in expert order, so that rows sharing an
+                    // expert read its weights from L2 (same arithmetic per pair as the one-token step)
+                    k_moe_pairs_by_expert<<<1, 256, 0, stream_>>>(tk_i, reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr), B * c_.top_k);
+                    k_moe_direct_w13_situ_fx<4, 16, true><<<dim3(B * c_.top_k, 1152 / 16), 256, 0, stream_>>>(
+                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb,
+                        reinterpret_cast<const int32_t*>(sc_slotk_bidx_.dev_ptr));
+                } else if (moe_fixed_shape_) {
+                    k_moe_direct_w13_situ_fx<4, 16><<<dim3(1152 / 16, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb);
                 } else {
                     k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
@@ -6649,6 +6890,14 @@ private:
                     r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                         y_part, B, c_.top_k, D, c_.inter);
+                } else if (check_rows) {
+                    const half_t* act = reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr);
+                    k_moe_direct_w2_par<2304, 1152, 4, true><<<dim3(B * c_.top_k, 2304 / 32), 256, 0, stream_>>>(
+                        d_exps, tk_i, act, y_part, B, c_.top_k, D, c_.inter, reinterpret_cast<const int32_t*>(sc_slotk_bidx_.dev_ptr));
+                } else if (moe_fixed_shape_) {
+                    const half_t* act = reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr);
+                    k_moe_direct_w2_par<2304, 1152, 4><<<dim3(2304 / 32, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, act, y_part, B, c_.top_k, D, c_.inter);
                 } else {
                     k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
@@ -7396,7 +7645,8 @@ private:
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                     reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
-            } else {
+            } else if (!(B == 1 && launch_unembed_one(unemb_pk, h_norm, V, D)) &&
+                !launch_unembed_rows(unemb_pk, h_norm, reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D)) {
                 k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                     h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
@@ -7488,7 +7738,8 @@ private:
                         h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
                         reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D,
                         argmax_out_host ? 0.0f : c_.logit_softcap);
-                } else {
+                } else if (!(n_want == 1 && launch_unembed_one(unemb_pk, h_norm, V, D)) &&
+                    !launch_unembed_rows(unemb_pk, h_norm, reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D)) {
                     k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
                         unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
                         h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
@@ -9845,6 +10096,7 @@ private:
         free_gpu_buffer(d_sconv_attn_all_); free_gpu_buffer(d_sconv_mlp_all_);
         for (auto& b : trunk_qkvrg_) free_gpu_buffer(b);
         trunk_qkvrg_.clear();
+        free_gpu_buffer(fp8_scr_k_); free_gpu_buffer(fp8_scr_v_); free_gpu_buffer(fp8_id_pt_);
         for (auto& kv : trunk_bf16_) free_gpu_buffer(kv.second);
         for (auto& kv : trunk_f32_) free_gpu_buffer(kv.second);
         for (auto& kv : packed_trunk_) free_gpu_buffer(kv.second.buf);
@@ -9977,6 +10229,78 @@ private:
     };
     int blaslt_moe_min_b_ = 999999;
     bool use_i8_moe_wmma_ = true;
+    bool moe_fixed_shape_ = false;
+    bool check780_ = false;            // a drafter's 2-8 row check reads shared weights / keys once (k_moe_pairs_by_expert, k3_flash_splitkv_part_gqa_rows)
+    bool unembed_one_row_lds_ = false;
+    bool attn_gqa3_ = false;
+    bool prompt780_ = false;   // the 3-head prompt attention (PR #7443 part) and the FP8 dense prompt copy (PR #7445)
+
+    // FP8 prompt attention through FP16 (PR #7445): dense FP16 copies of the positions a prompt batch reads
+    GpuBuffer fp8_scr_k_, fp8_scr_v_, fp8_id_pt_;
+    size_t fp8_scr_pos_ = 0;   // positions the scratch holds
+    int fp8_id_pages_ = 0;     // pages in the identity page table (one row)
+    bool fp8_prefill_dense(VisitKvPool& kvp, int slot, int pos0, int B, int swa_w, int swa_r, std::string& err) {
+        if (std::getenv("STRATA_INK_FP8_PREFILL_DENSE") && std::getenv("STRATA_INK_FP8_PREFILL_DENSE")[0] == '0') return false;
+        const int elems = c_.n_kv * c_.head_dim;
+        const int q_min = pos0;
+        const int k_begin = (swa_w > 0 && q_min >= swa_w) ? (q_min - swa_w + 1) : 0;
+        const int p_lo = (k_begin / 64) * 64;
+        const int p_hi = pos0 + B - 1;
+        const size_t need = static_cast<size_t>((swa_r > 0) ? swa_r : (p_hi + 1));
+        if (need > fp8_scr_pos_) {
+            size_t cap = std::max(need, fp8_scr_pos_ * 2);
+            cap = std::min(cap, static_cast<size_t>(std::max(max_ctx_, swa_ring_)) + 64);
+            cap = std::max(cap, need);
+            cap = (cap + 63) / 64 * 64;
+            free_gpu_buffer(fp8_scr_k_); free_gpu_buffer(fp8_scr_v_); free_gpu_buffer(fp8_id_pt_);
+            const size_t bytes = cap * elems * sizeof(half_t);
+            if (alloc_gpu_buffer(fp8_scr_k_, bytes, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(fp8_scr_v_, bytes, mem_info_.is_uma) != hipSuccess) {
+                free_gpu_buffer(fp8_scr_k_); free_gpu_buffer(fp8_scr_v_); fp8_scr_pos_ = 0;
+                return false;   // no room: the FP8 kernel as before
+            }
+            fp8_id_pages_ = static_cast<int>(cap / 64);
+            std::vector<int32_t> id(fp8_id_pages_);
+            for (int i = 0; i < fp8_id_pages_; ++i) id[i] = i;
+            if (!hip_ok(alloc_gpu_buffer(fp8_id_pt_, id.size() * sizeof(int32_t), mem_info_.is_uma), "fp8 id pt", err)) return false;
+            (void)hipMemcpy(fp8_id_pt_.dev_ptr, id.data(), id.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+            fp8_scr_pos_ = cap;
+        }
+        k_kv_fp8_to_f16_dense<<<p_hi - p_lo + 1, 256, 0, stream_>>>(
+            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot, slot, p_lo, swa_r, elems,
+            reinterpret_cast<half_t*>(fp8_scr_k_.dev_ptr), reinterpret_cast<half_t*>(fp8_scr_v_.dev_ptr));
+        return true;
+    }
+
+    // Several tokens' unembed of an S_K table on k_unembed_softcap_rows_sk (gfx1103 switch; same arithmetic per token as
+    // k_unembed_softcap). False: not taken, the caller launches k_unembed_softcap.
+    bool launch_unembed_rows(const GpuPackedTensor& pk, const float* h_norm, float* out, int n_want, int V, int D) {
+        const int fmt = pk.info.fmt;
+        if (!unembed_one_row_lds_ || n_want < 2 || fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 ||
+            (D & 255) != 0 || D > 2304) return false;
+        const dim3 grid((V + 15) / 16, (n_want + 7) / 8);   // 8 waves x 2 vocab rows, 8 tokens
+        const auto* wi = reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
+        if (fmt == CODE_S6_K) k_unembed_softcap_rows_sk<CODE_S6_K, 2, 8><<<grid, 256, 0, stream_>>>(pk.buf.dev_ptr, fmt, h_norm, wi, out, n_want, V, D, c_.logit_softcap);
+        else k_unembed_softcap_rows_sk<0, 2, 8><<<grid, 256, 0, stream_>>>(pk.buf.dev_ptr, fmt, h_norm, wi, out, n_want, V, D, c_.logit_softcap);
+        return true;
+    }
+
+    // One-token unembed on k_unembed_softcap_one_sk (want index from sc_want_idx_, logits to sc_logits_). False: not
+    // taken (switched off, or a table that is not S_K / too wide), the caller launches k_unembed_softcap instead.
+    bool launch_unembed_one(const GpuPackedTensor& pk, const float* h_norm, int V, int D) {
+        const int fmt = pk.info.fmt;
+        if (!unembed_one_row_lds_ || fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 || (D & 255) != 0 || D > 16 * 256) return false;
+        const dim3 grid((V + 31) / 32);   // 8 waves x 4 vocab rows
+        const auto* w = pk.buf.dev_ptr;
+        const auto* wi = reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
+        float* out = reinterpret_cast<float*>(sc_logits_.dev_ptr);
+        const float cap = c_.logit_softcap;
+        if (fmt == CODE_S6_K) k_unembed_softcap_one_sk<CODE_S6_K, 4><<<grid, 256, 0, stream_>>>(w, fmt, h_norm, wi, out, V, D, cap);
+        else k_unembed_softcap_one_sk<0, 4><<<grid, 256, 0, stream_>>>(w, fmt, h_norm, wi, out, V, D, cap);
+        return true;
+    }
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;
     bool has_df2_ = false;                                   // DFlash 2 is the drafter (ink_hip_df2.hip.h)
@@ -9986,6 +10310,7 @@ private:
     std::vector<int> df2_skip_, df2_plain_run_;              // per slot: steps left without a draft after plain decisions
     bool df2_noskip_ = std::getenv("STRATA_INK_DFLASH2_NOSKIP") != nullptr;
     bool df2_trace_ = std::getenv("STRATA_INK_DFLASH2_TRACE") != nullptr;   // one line per draft: position, window, confidences, ids
+    bool df2_cost_on_ = false;                               // measured-cost DFlash 2 window (780M switch; STRATA_INK_DFLASH2_COST=1 / =0)
     double df2_plain_ = 1.0;                               // > 0: a plain step is allowed when the window does not pay (--draft-plain, STRATA_INK_DFLASH2_PLAIN=0 turns it off)
     int max_slots_ = 1;
     int max_ctx_ = 32768;
