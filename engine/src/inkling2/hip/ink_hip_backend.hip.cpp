@@ -1022,23 +1022,22 @@ public:
         if (const char* ev = std::getenv("STRATA_HIP_MOE_I8")) {
             use_i8_moe_wmma_ = (std::atoi(ev) != 0);
         }
-        // One-token decode kernels, same arithmetic and same results as the general ones: the experts (B <= 4) with
-        // D / inter fixed at compile time and 4 down-projection rows per wave, the G query heads of one KV head in one
-        // attention block (each key / value read once), and the unembed of an S_K table with the hidden row read into
-        // LDS once (k_unembed_softcap_one_sk). On by default on the RX 7800 XT (gfx1101) this fork targets (ported from
-        // PR #7442, measured on the Radeon 780M gfx1103); every other card stays as before unless STRATA_INK_DECODE_780M=1.
-        bool dec780 = (std::strncmp(mem_info_.arch_name, "gfx1101", 7) == 0);
+        // One-token decode kernels ported from PR #7442 (measured on 12-CU Radeon 780M gfx1103):
+        // On 60-CU RX 7800 XT (gfx1101), 4-rows/wave starves CUs and regresses decode by ~14% (measured 2026-12-02:
+        // plain 51.4 -> 58.7 tok/s, 32K decode 38.2 -> 44.8 tok/s, DFlash 2 code 73.1 -> 79.4 tok/s when off).
+        // Keep dec780 opt-in (STRATA_INK_DECODE_780M=1), while keeping measured-cost DFlash 2 window sizing (PR #7446,
+        // STRATA_INK_DFLASH2_COST) on by default on gfx1101.
+        const bool is_gfx1101 = (std::strncmp(mem_info_.arch_name, "gfx1101", 7) == 0);
+        bool dec780 = false;
         if (const char* ev = std::getenv("STRATA_INK_DECODE_780M"); ev && *ev) dec780 = (ev[0] != '0');
         moe_fixed_shape_ = dec780 && c_.hidden == 2304 && c_.inter == 1152;
         unembed_one_row_lds_ = dec780;
         attn_gqa3_ = dec780 && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
-        // Prompt attention with the 3 query heads of a KV head in one block (PR #7443 part; the same work per wave,
-        // the same logits) and, with FP8 KV, the FP8 dense prefill copy (PR #7445 part; byte-identical logits). On
-        // with the switch above; STRATA_INK_PROMPT_780M=0 turns it off.
+        // Prompt attention with the 3 query heads of a KV head in one block (PR #7443 part) and FP8 dense prefill copy (PR #7445).
         prompt780_ = attn_gqa3_;
         if (const char* ev = std::getenv("STRATA_INK_PROMPT_780M"); ev && *ev)
             prompt780_ = (ev[0] != '0') && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
-        df2_cost_on_ = dec780;
+        df2_cost_on_ = dec780 || is_gfx1101;
         // A drafter's check (2 to 8 rows of one slot, exact verify rows): the experts' (row, expert) pairs in expert order, so rows that share an expert read
         // it from L2, and the decode attention with each key read once for 4 rows; the same arithmetic per row as the one-token step. With the 780M switch;
         // STRATA_INK_CHECK_780M=1 / =0 on any HIP card. DFlash 2's window from measured times (df2_note) goes with it; STRATA_INK_DFLASH2_COST=1 / =0.
