@@ -3215,7 +3215,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
         const float ext_sc = (row & 1) ? hdr->up_scale : hdr->gate_scale;
         const uint8_t* wr = desc.body + 32 + static_cast<size_t>(src_row) * rb;
         const int n8 = D >> 3;
-        if (gt == 21u) {
+        if (gt == 21u && (D & 255) == 0) {
             // Fast IQ3_S path: LDS-cached 2KB grid LUT + deferred block scale (zero global LUT loads, zero f32->f16 repack!)
             const int ib = lane >> 2;
             const int l  = lane & 3;
@@ -3692,7 +3692,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
         const size_t rb = hip_gguf_row_bytes(dt, inter);
         const uint8_t* wr = desc.body + desc.dn_offset + static_cast<size_t>(row) * rb;
         const int n8 = inter >> 3;
-        if (dt == 21u) {
+        if (dt == 21u && (inter & 255) == 0) {
             const float ext_sc = hdr->dn_scale;
             const int ib = lane >> 2;
             const int l  = lane & 3;
@@ -4227,7 +4227,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
         const float ext_sc = (row & 1) ? hdr->up_scale : hdr->gate_scale;
         const uint8_t* wr = desc.body + 32 + static_cast<size_t>(src_row) * rb;
         const int n8 = D >> 3;
-        if (gt == 21u) {
+        if (gt == 21u && (D & 255) == 0) {
             // Fast IQ3_S path: LDS-cached 2KB grid LUT + deferred block scale (zero global LUT loads, zero f32->f16 repack!)
             const int ib = lane >> 2;
             const int l  = lane & 3;
@@ -4609,7 +4609,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
         const size_t rb = hip_gguf_row_bytes(dt, inter);
         const uint8_t* wr = desc.body + desc.dn_offset + static_cast<size_t>(row) * rb;
         const int n8 = inter >> 3;
-        if (dt == 21u) {
+        if (dt == 21u && (inter & 255) == 0) {
             const float ext_sc = hdr->dn_scale;
             const int ib = lane >> 2;
             const int l  = lane & 3;

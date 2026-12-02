@@ -98,3 +98,38 @@ test('fork policy: pruneExpiredArchivedSessions is a no-op and archiving remains
   assert.match(src, /export function toggleArchive\(/);
   assert.equal((src.match(/pruneExpiredArchivedSessions\(\)/g) ?? []).length >= 3, true, 'call sites remain wired as harmless no-ops');
 });
+
+test('property: pruneExpiredArchivedSessions never deletes any archived chat across randomized ages and timestamps', () => {
+  // Deterministic PRNG (mulberry32) over 60 randomized sessions spanning legacy (no archivedAt),
+  // 0 seconds, 7 days, 365 days, and 100 years old.
+  let seed = 0x20261202;
+  const rand = () => {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const createdIds = [];
+  for (let i = 0; i < 60; i++) {
+    const s = newSession();
+    createdIds.push(s.id);
+    const kind = i % 4;
+    if (kind === 0) {
+      // legacy archived chat (no archivedAt)
+      toggleArchive(s.id, new Date(NOW - 30 * DAY).toISOString());
+      delete getState().sessions.find(x => x.id === s.id).archivedAt;
+    } else if (kind === 1 || kind === 2) {
+      // archived with random age from 0 to 36,500 days (100 years)
+      const ageMs = Math.floor(rand() * 36500 * DAY);
+      toggleArchive(s.id, new Date(NOW - ageMs).toISOString());
+    }
+    // kind === 3 stays active (unarchived)
+  }
+  for (const offsetDays of [0, 1, 7, 30, 365, 36500]) {
+    assert.equal(pruneExpiredArchivedSessions(NOW + offsetDays * DAY), 0);
+  }
+  const present = new Set(getState().sessions.map(s => s.id));
+  for (const id of createdIds) {
+    assert.ok(present.has(id), `session ${id} must never be auto-deleted`);
+  }
+});
