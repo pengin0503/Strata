@@ -251,6 +251,12 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     if (opts.vram_reserve_mib >= 0) {
         p.min_reserve_bytes = std::max(p.min_reserve_bytes, (size_t)opts.vram_reserve_mib << 20);
     }
+    // #7561: the same knob as an environment setting (the Terminal exports it for a launch), so a 16 GB card can keep a
+    // working reserve free instead of planning to ~15.6/16 GiB.  Unset: the shipped sizing, bit for bit.
+    if (const char* e = std::getenv("STRATA_INK_VRAM_RESERVE_MIB")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v > 0) p.min_reserve_bytes = std::max(p.min_reserve_bytes, (size_t)std::min<long>(v, 16384) << 20);
+    }
     return p;
 }
 

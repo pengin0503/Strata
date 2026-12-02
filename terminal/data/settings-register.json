@@ -16696,6 +16696,32 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_ALLOW_IGPU",
+   "backends": [
+    "hip"
+   ],
+   "reads": [],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/hip",
+   "note": "#7578 Windows + Ryzen iGPU guard. Unset: when the selected HIP device is the integrated GPU and a discrete card exists, the HIP backend uses the discrete card (setup numbers only discrete cards, HIP numbers every device). =1 keeps an explicitly wanted iGPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_ATTN_PROBE",
    "backends": [
     "cuda-hip"
@@ -23669,6 +23695,58 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "Precision form of the GPU picture reader's matrix products (BF16 tensor cores by default, FP32-class accuracy); diagnostic A/B.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_VRAM_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/hip",
+   "note": "#7561 working reserve for 16 GB cards: the HIP backend adds N MiB to its device reserve (experts fill less of the card) and the CUDA planner uses it as a reserve floor; the engine's --vram-reserve-mib adds the same. Unset: the shipped reserve, bit for bit.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_ZC_EXPERTS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2/hip",
+   "note": "#6748 zero-copy mmap fallback for unpinned Tier-2 experts: native GGUF_RAW experts in the RAM tier are read straight from the model file mapping (32-byte header only) instead of a private ~700 MiB-per-layer host copy, so a 32 GB Windows machine does not hit the commit-limit OOM at startup. Opt-in (=1); unset/0 keeps the assembled host copies.",
    "retire_after": "",
    "retired_in": ""
   },

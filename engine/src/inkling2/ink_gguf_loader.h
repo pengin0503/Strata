@@ -1106,6 +1106,46 @@ struct GgufAdapter {
         return true;
     }
 
+    // #6748: the same expert's native GGUF_RAW payload as three read-only slices of the open file mapping, with the
+    // 32-byte header the assembled body would carry.  No private copy is made; the caller must keep this model (and
+    // so the mapping) alive while it uses the view.  False for a layer that needs a repack (NVFP4 -> SF4) or an
+    // expert that is not GGUF_RAW (those keep the read_expert_body copy).
+    bool native_expert_view(size_t dir_index, int n_experts, strata::quant::sk::GgufExpertView& out, std::string& err) const {
+        if (n_experts <= 0 || dir_index >= expert_dir.size()) {
+            err = "GGUF: expert dir_index out of bounds";
+            return false;
+        }
+        const int il = static_cast<int>(dir_index) / n_experts;
+        const int e  = static_cast<int>(dir_index) % n_experts;
+        if (il < 0 || il >= static_cast<int>(layers.size()) || e < 0 || e >= n_experts) {
+            err = "GGUF: expert dir_index out of bounds";
+            return false;
+        }
+        const auto& lm = layers[il];
+        if (lm.is_nvfp4_to_sf4) {
+            err = "GGUF: this expert is repacked to SF4, not a native view";
+            return false;
+        }
+        out = strata::quant::sk::GgufExpertView{};
+        out.hdr.magic = 0x47475546u;
+        out.hdr.gu_type = lm.gu_type;
+        out.hdr.dn_type = lm.dn_type;
+        out.hdr.flags = 0u;
+        out.hdr.gate_scale = lm.gate_scale[e];
+        out.hdr.up_scale = lm.up_scale[e];
+        out.hdr.dn_scale = lm.dn_scale[e];
+        out.hdr.reserved = 0u;
+        out.gu = lm.gu_base + static_cast<size_t>(e) * lm.gu_stride;
+        out.gu_bytes = lm.gu_stride;
+        out.up = lm.is_fused_gu ? nullptr : (lm.up_base + static_cast<size_t>(e) * lm.up_stride);
+        out.up_bytes = lm.is_fused_gu ? 0 : lm.up_stride;
+        out.dn = lm.dn_base + static_cast<size_t>(e) * lm.dn_stride;
+        out.dn_bytes = lm.dn_stride;
+        out.dn_offset = lm.dn_offset;
+        out.body_bytes = lm.body_bytes;
+        return out.valid();
+    }
+
     bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
         if (dir_index >= expert_dir.size()) {
             err = "GGUF: expert dir_index out of bounds";

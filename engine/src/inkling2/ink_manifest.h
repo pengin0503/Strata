@@ -530,6 +530,14 @@ struct InkModelFile {
         return rd.read_section(1, out, err);
     }
 
+    // #6748: a native GGUF_RAW expert straight from the open file mapping, or false when this source must be copied
+    // (native .strata, safetensors, a transcoded GGUF layer).  Keep this InkModelFile alive while a view is in use.
+    bool native_expert_view(size_t dir_index, strata::quant::sk::GgufExpertView& out, std::string& err) const {
+        if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->native_expert_view(dir_index, m.c.n_experts, out, err);
+        err = "this model source has no mapped native expert view";
+        return false;
+    }
+
     bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const {
         if (kind == ModelSourceKind::Safetensors && st_adapter) return st_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
         if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);

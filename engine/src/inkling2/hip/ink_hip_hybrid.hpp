@@ -60,6 +60,10 @@ public:
         uint8_t gu_code = 0;
         uint8_t dn_code = 0;
         uint32_t dn_offset = 0;
+        // #6748: a native GGUF_RAW expert read straight from the model mapping (`body` then only names its 32-byte
+        // header, and the kernels read the gate/up/down payload from these mapped pointers).  Null for the shipped
+        // assembled-body path.
+        const strata::quant::sk::GgufExpertView* view = nullptr;
         // Up to B tokens routed to this expert
         std::vector<int32_t> tok_idx;
         std::vector<float> tok_w;
@@ -212,14 +216,14 @@ private:
                 if (phase == 0) {
                     slice(2 * inter, sl, a, b);
                     strata::inkling2::expert_m1_gu_rows(job.body, gu_c, x_in_ + static_cast<size_t>(job.tok_idx[0]) * D,
-                                                        D, inter, a, b, gu);
+                                                        D, inter, a, b, gu, job.view);
                 } else if (phase == 1) {
                     slice(inter, sl, a, b);
                     strata::inkling2::expert_m1_act(gu, a, b, act);
                 } else {
                     slice(D, sl, a, b);
                     strata::inkling2::expert_m1_dn_rows(job.body, dn_c, job.dn_offset, act, D, inter, a, b,
-                                                        job_y_.data() + ji * D);
+                                                        job_y_.data() + ji * D, job.view);
                 }
                 ph_done_[phase].fetch_add(1, std::memory_order_release);
             }
@@ -288,7 +292,7 @@ private:
                     const float w = job.tok_w[0];
                     strata::inkling2::eval_inkling2_expert(
                         job.body, gu, dn, job.dn_offset,
-                        x_in_ + static_cast<size_t>(b) * D_, D_, inter_, y_local.data());
+                        x_in_ + static_cast<size_t>(b) * D_, D_, inter_, y_local.data(), job.view);
                     float* dst = tbuf + static_cast<size_t>(b) * D_;
                     for (int d = 0; d < D_; ++d) dst[d] += w * y_local[d];
                 } else {
@@ -302,7 +306,7 @@ private:
                     }
                     strata::inkling2::eval_inkling2_expert_batch(
                         job.body, gu, dn, job.dn_offset,
-                        x_gather.data(), m, D_, inter_, y_local.data());
+                        x_gather.data(), m, D_, inter_, y_local.data(), nullptr, nullptr, job.view);
                     for (int i = 0; i < m; ++i) {
                         const int b = job.tok_idx[i];
                         const float w = job.tok_w[i];
@@ -444,8 +448,29 @@ public:
         return d_cache_ring_.dev_ptr + static_cast<size_t>(s) * slot_stride_;
     }
 
+    // #6748: copy a mapped expert's header/gate/up/down into one contiguous body.  The destination is a stage or
+    // cache-ring slot; returns hipSuccess only when every segment copy was queued.
+    static hipError_t copy_view_segments(uint8_t* dst, const strata::quant::sk::GgufExpertView& view, hipStream_t st) noexcept {
+        const size_t hdr_b = sizeof(view.hdr);
+        if (!view.valid() || view.body_bytes == 0 || hdr_b + view.gu_bytes + view.up_bytes > view.dn_offset ||
+            static_cast<size_t>(view.dn_offset) + view.dn_bytes > view.body_bytes) {
+            return hipErrorInvalidValue;
+        }
+        hipError_t e = hipMemcpyAsync(dst, &view.hdr, hdr_b, hipMemcpyHostToDevice, st);
+        if (e == hipSuccess && view.gu_bytes != 0) e = hipMemcpyAsync(dst + hdr_b, view.gu, view.gu_bytes, hipMemcpyHostToDevice, st);
+        if (e == hipSuccess && view.up != nullptr && view.up_bytes != 0) {
+            e = hipMemcpyAsync(dst + hdr_b + view.gu_bytes, view.up, view.up_bytes, hipMemcpyHostToDevice, st);
+        }
+        if (e == hipSuccess && view.dn_bytes != 0) {
+            e = hipMemcpyAsync(dst + view.dn_offset, view.dn, view.dn_bytes, hipMemcpyHostToDevice, st);
+        }
+        return e;
+    }
+
     // Predictive async DMA prefetch into LRU elastic VRAM slot (triggered for 3x-loop core experts & hot RAM experts!)
-    void prefetch_async(int dir_idx, const uint8_t* host_body, size_t body_bytes, bool is_core_loop_repeat) noexcept {
+    // `view` (#6748): the same expert is staged from the model mapping in segments instead of one host body.
+    void prefetch_async(int dir_idx, const uint8_t* host_body, size_t body_bytes, bool is_core_loop_repeat,
+                        const strata::quant::sk::GgufExpertView* view = nullptr) noexcept {
         if (!active_ || slots_.empty() || !host_body || body_bytes == 0 || body_bytes > slot_stride_) return;
         if (dir_idx < 0 || dir_idx >= static_cast<int>(dir_to_slot_.size())) return;
 
@@ -486,7 +511,10 @@ public:
         dir_to_slot_[dir_idx] = victim;
 
         uint8_t* dst = d_cache_ring_.dev_ptr + static_cast<size_t>(victim) * slot_stride_;
-        if (hipMemcpyAsync(dst, host_body, body_bytes, hipMemcpyHostToDevice, dma_stream_) == hipSuccess) {
+        const hipError_t ce = (view != nullptr)
+            ? copy_view_segments(dst, *view, dma_stream_)
+            : hipMemcpyAsync(dst, host_body, body_bytes, hipMemcpyHostToDevice, dma_stream_);
+        if (ce == hipSuccess) {
             (void)hipEventRecord(vsl.ready_ev, dma_stream_);
             ++prefetches_issued_;
         } else {
@@ -506,6 +534,29 @@ public:
         if (hipMemcpyAsync(d_stage_[bi].dev_ptr, host_body, body_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) {
             return false;
         }
+        return hipEventRecord(stage_ev_[bi], dma_stream_) == hipSuccess;
+    }
+
+    // #6748: the same staging for a native expert that lives in the model mapping: one copy per segment
+    // (32-byte header, gate, optional up, down) into the slot, so no assembled host copy is needed.
+    bool stage_prefill_async_view(int buf_idx, const strata::quant::sk::GgufExpertView& view, bool wait_prior_compute) noexcept {
+        if (!view.valid() || view.body_bytes == 0) return false;
+        const size_t hdr_b = sizeof(view.hdr);
+        if (hdr_b + view.gu_bytes + view.up_bytes > view.dn_offset) return false;
+        if (static_cast<size_t>(view.dn_offset) + view.dn_bytes > view.body_bytes) return false;
+        const int bi = buf_idx & 1;
+        if (view.body_bytes > d_stage_[bi].bytes) return false;
+        if (wait_prior_compute) {
+            (void)hipStreamWaitEvent(dma_stream_, compute_ev_[bi], 0);
+        }
+        uint8_t* dst = static_cast<uint8_t*>(d_stage_[bi].dev_ptr);
+        if (hipMemcpyAsync(dst, &view.hdr, hdr_b, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
+        if (view.gu_bytes != 0 &&
+            hipMemcpyAsync(dst + hdr_b, view.gu, view.gu_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
+        if (view.up != nullptr && view.up_bytes != 0 &&
+            hipMemcpyAsync(dst + hdr_b + view.gu_bytes, view.up, view.up_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
+        if (view.dn_bytes != 0 &&
+            hipMemcpyAsync(dst + view.dn_offset, view.dn, view.dn_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
         return hipEventRecord(stage_ev_[bi], dma_stream_) == hipSuccess;
     }
 

@@ -705,6 +705,35 @@ public:
         }
         gpu0_id_ = (!opts.gpu_ids.empty()) ? opts.gpu_ids[0] : opts.gpu_index;
         gpu0_id_ = std::max(0, std::min(gpu0_id_, dev_count - 1));
+        // #7578 (Windows + Ryzen iGPU): setup numbers only the discrete cards, while HIP numbers every device and the
+        // Ryzen iGPU often comes first.  A named `--gpu 0` then lands on the iGPU and the answers are garbage.  When the
+        // selected device is integrated and a discrete card exists, prefer the discrete card; the docs already promise
+        // that the engine skips integrated chips.  STRATA_INK_ALLOW_IGPU=1 keeps an explicitly wanted iGPU.
+        auto is_integrated_hip = [](int id) noexcept {
+            hipDeviceProp_t dp{};
+            if (hipGetDeviceProperties(&dp, id) != hipSuccess) return false;
+            return dp.integrated != 0 || is_known_amd_igpu_arch(dp.gcnArchName);
+        };
+        bool allow_igpu = false;
+        if (const char* e = std::getenv("STRATA_INK_ALLOW_IGPU")) allow_igpu = std::atoi(e) != 0;
+#if defined(_WIN32)
+        if (opts.gpu_ids.empty() && !allow_igpu && is_integrated_hip(gpu0_id_)) {
+            for (int i = 0; i < dev_count; ++i) {
+                if (i == gpu0_id_ || is_integrated_hip(i)) continue;
+                hipDeviceProp_t dp{};
+                (void)hipGetDeviceProperties(&dp, i);
+                std::fprintf(stderr,
+                             "[ink-hip] WARNING: HIP device %d is the integrated GPU; using discrete device %d (%s, %s) because "
+                             "the setup numbers only discrete cards. STRATA_INK_ALLOW_IGPU=1 keeps the iGPU.\n",
+                             gpu0_id_, i, dp.name, dp.gcnArchName);
+                gpu0_id_ = i;
+                break;
+            }
+        }
+#else
+        (void)allow_igpu;
+        (void)is_integrated_hip;
+#endif
         gpu1_id_ = -1;
         ep2_active_ = false;
         ep2_p2p_ = false;
@@ -714,6 +743,21 @@ public:
         if (!hip_ok(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "hipStreamCreate", err)) return false;
 
         mem_info_ = query_device_memory(gpu0_id_);
+        // #7561: leave a working reserve free on the card instead of filling it to ~15.6/16 GiB.  Opt-in: the engine's
+        // --vram-reserve-mib (also from the Terminal's run settings) and STRATA_INK_VRAM_RESERVE_MIB add to the
+        // per-backend default; unset keeps the shipped 512 MiB / 1 GiB UMA reserve.
+        size_t reserve_extra = 0;
+        if (const char* e = std::getenv("STRATA_INK_VRAM_RESERVE_MIB")) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v > 0) reserve_extra = static_cast<size_t>(std::min<long>(v, 16384)) << 20;
+        }
+        if (opts.vram_reserve_mib > 0) reserve_extra += static_cast<size_t>(std::min(opts.vram_reserve_mib, 16384)) << 20;
+        if (reserve_extra != 0) {
+            mem_info_.reserve_bytes += reserve_extra;
+            std::fprintf(stderr, "[ink-hip] VRAM reserve %.0f MiB (%s): experts leave that much of the card free\n",
+                         static_cast<double>(reserve_extra) / 1048576.0,
+                         opts.vram_reserve_mib > 0 ? "--vram-reserve-mib" : "STRATA_INK_VRAM_RESERVE_MIB");
+        }
 #if defined(__linux__)
         if (mem_info_.is_uma) {
             if (std::FILE* osf = std::fopen("/proc/sys/kernel/osrelease", "r")) {
@@ -742,10 +786,20 @@ public:
                 }
             }
             if (g1 < 0) g1 = (gpu0_id_ == 0) ? 1 : 0;
+            // #7578: never build a layer split/EP pair onto the Ryzen iGPU when a discrete card is free.
+            if (g1 >= 0 && g1 < dev_count && g1 != gpu0_id_ && is_integrated_hip(g1)) {
+                for (int i = 0; i < dev_count; ++i) {
+                    if (i == gpu0_id_ || i == g1 || is_integrated_hip(i)) continue;
+                    std::fprintf(stderr, "[ink-hip] WARNING: HIP device %d is the integrated GPU; using discrete device %d for the pair\n", g1, i);
+                    g1 = i;
+                    break;
+                }
+            }
             if (g1 >= 0 && g1 < dev_count && g1 != gpu0_id_) {
                 gpu1_id_ = g1;
                 if (!hip_ok(hipSetDevice(gpu1_id_), "hipSetDevice peer", err)) return false;
                 peer_mem_info_ = query_device_memory(gpu1_id_);
+                if (reserve_extra != 0) peer_mem_info_.reserve_bytes += reserve_extra;
                 if (!hip_ok(hipStreamCreateWithFlags(&peer_stream_, hipStreamNonBlocking), "hipStreamCreate peer", err) ||
                     !hip_ok(hipEventCreateWithFlags(&ev_g1_done_, hipEventDisableTiming), "hipEventCreate peer", err)) {
                     (void)hipSetDevice(gpu0_id_);
@@ -1232,6 +1286,7 @@ public:
         const size_t n_dir = dir.size();
         expert_gpu_offset_.assign(n_dir, static_cast<size_t>(-1));
         expert_ram_bodies_.resize(n_dir);
+        expert_zc_views_.assign(n_dir, strata::quant::sk::GgufExpertView{});
         expert_sf4_outer_.assign(n_dir, {1.0f, 1.0f});
 
         size_t vram_budget = 0;
@@ -1387,6 +1442,16 @@ public:
             }
         }
         size_t ram_bytes = 0;
+        // #6748: the native GGUF_RAW experts a view can serve cost no private host commit, so with the switch on
+        // they enter the RAM tier whole (not only up to ram_cap).  Explicit --ssd-experts / --ram-experts-gb keep
+        // the requested split.
+        bool zc_experts = false;
+        if (const char* e = std::getenv("STRATA_INK_ZC_EXPERTS")) zc_experts = std::atoi(e) != 0;
+        auto zc_eligible = [&](uint16_t idx) noexcept {
+            return zc_experts && !opts.ssd_experts && opts.ram_experts_gb < 0.0 &&
+                   model.kind == ModelSourceKind::Gguf &&
+                   dir[idx].gu_code_id == CODE_GGUF_RAW && dir[idx].dn_code_id == CODE_GGUF_RAW;
+        };
 
         for (uint16_t idx : model.vram_load_order) {
             if (idx >= n_dir) continue;
@@ -1409,6 +1474,8 @@ public:
                     peer_expert_gpu_offset_[idx] = peer_arena_bytes;
                     peer_arena_bytes += aligned;
                     peer_gpu_plan.push_back(idx);
+                } else if (zc_eligible(idx)) {
+                    ram_plan.push_back(idx);   // mapped, no private commit
                 } else if (ram_bytes + sz <= ram_cap) {
                     ram_bytes += sz;
                     ram_plan.push_back(idx);
@@ -1418,6 +1485,8 @@ public:
                     expert_gpu_offset_[idx] = arena_bytes;
                     arena_bytes += aligned;
                     gpu_plan.push_back(idx);
+                } else if (zc_eligible(idx)) {
+                    ram_plan.push_back(idx);   // mapped, no private commit
                 } else if (ram_bytes + sz <= ram_cap) {
                     ram_bytes += sz;
                     ram_plan.push_back(idx);
@@ -1642,8 +1711,34 @@ public:
         }
         vram_experts_loaded_ = gpu_plan.size() + peer_gpu_plan.size();
         if (!ram_plan.empty()) {
+            // #6748: a native GGUF_RAW expert can be served from the read-only file mapping instead of a private
+            // [header][gate][up][down] copy.  The copy is what charges the Windows commit limit at startup (16 x ~700
+            // MiB on a 32 GB machine); a view costs its 32-byte header only.  Opt-in, HIP only: the GPU paths stage the
+            // segments into the bounded stage buffers, the CPU decode reads them in place.
+            // Opt-in: unset keeps the shipped assembled copies (the #6748 commit cap already bounds them).  On the
+            // owner's Windows host `--set STRATA_INK_ZC_EXPERTS=1` removes the private copies entirely.
+            size_t zc_loaded = 0;
+            std::vector<uint16_t> ram_copy;
+            ram_copy.reserve(ram_plan.size());
+            for (uint16_t idx : ram_plan) {
+                if (zc_experts && model.kind == ModelSourceKind::Gguf &&
+                    dir[idx].gu_code_id == CODE_GGUF_RAW && dir[idx].dn_code_id == CODE_GGUF_RAW) {
+                    strata::quant::sk::GgufExpertView view;
+                    std::string verr;
+                    if (model.native_expert_view(idx, view, verr)) {
+                        expert_zc_views_[idx] = view;
+                        ++zc_loaded;
+                        continue;
+                    }
+                }
+                ram_copy.push_back(idx);
+            }
+            if (zc_loaded > 0) {
+                std::fprintf(stderr, "[ink-hip] zero-copy mapped experts: %zu of %zu RAM-tier experts read from the model file "
+                                     "(no private host copy, STRATA_INK_ZC_EXPERTS=1)\n", zc_loaded, ram_plan.size());
+            }
             if (model.kind == ModelSourceKind::Strata) {
-                for (uint16_t idx : ram_plan) {
+                for (uint16_t idx : ram_copy) {
                     if (!model.rd.read_expert_body(idx, expert_ram_bodies_[idx], err)) return false;
                     if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
                         float hdr[4];
@@ -1651,9 +1746,9 @@ public:
                         expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
                     }
                 }
-            } else {
-                bool ok = transcode::parallel_run(ram_plan.size(), tc_threads, [&](size_t k, std::string& lerr) -> bool {
-                    const uint16_t idx = ram_plan[k];
+            } else if (!ram_copy.empty()) {
+                bool ok = transcode::parallel_run(ram_copy.size(), tc_threads, [&](size_t k, std::string& lerr) -> bool {
+                    const uint16_t idx = ram_copy[k];
                     uint32_t dn_off = 0;
                     uint8_t gu_c = 0, dn_c = 0;
                     if (!read_expert_for_hip(idx, expert_ram_bodies_[idx], dn_off, gu_c, dn_c, lerr)) {
@@ -5083,6 +5178,27 @@ private:
         return transcode::read_or_transcode_expert(*model_, dir_idx, out_body, out_dn_off, out_gu_code, out_dn_code, err);
     }
 
+    // #6748: one native expert's mapped slices -> a contiguous device body (header, gate, up, down).  Only the bytes
+    // the GPU kernels read are written; the padding before dn_offset is never read for GGUF_RAW.
+    bool copy_expert_view_to_dev(uint8_t* dst, const strata::quant::sk::GgufExpertView& view, hipStream_t st, std::string& err) const {
+        const size_t hdr_b = sizeof(view.hdr);
+        if (!view.valid() || hdr_b + view.gu_bytes + view.up_bytes > view.dn_offset ||
+            static_cast<size_t>(view.dn_offset) + view.dn_bytes > view.body_bytes) {
+            err = "[ink-hip] zero-copy expert view is inconsistent";
+            return false;
+        }
+        if (!hip_ok(hipMemcpyAsync(dst, &view.hdr, hdr_b, hipMemcpyHostToDevice, st), "zc expert header H2D", err) ||
+            !hip_ok(hipMemcpyAsync(dst + hdr_b, view.gu, view.gu_bytes, hipMemcpyHostToDevice, st), "zc expert gate H2D", err)) {
+            return false;
+        }
+        if (view.up != nullptr && view.up_bytes != 0 &&
+            !hip_ok(hipMemcpyAsync(dst + hdr_b + view.gu_bytes, view.up, view.up_bytes, hipMemcpyHostToDevice, st), "zc expert up H2D", err)) {
+            return false;
+        }
+        return view.dn_bytes == 0 ||
+               hip_ok(hipMemcpyAsync(dst + view.dn_offset, view.dn, view.dn_bytes, hipMemcpyHostToDevice, st), "zc expert down H2D", err);
+    }
+
     // L3-Resident Expert Unpack-Once + hipBLASLt FP16 GEMM helper (used by both full-GPU prefill & double-buffered hybrid prefill!)
     void run_single_expert_blaslt(
         const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
@@ -7304,7 +7420,16 @@ private:
                         int ji = eid_to_job[eid];
                         if (ji < 0) {
                             const uint8_t* host_body = nullptr;
-                            if (!expert_ram_bodies_[dir_idx].empty()) {
+                            const strata::quant::sk::GgufExpertView* zc_view =
+                                (dir_idx < static_cast<int>(expert_zc_views_.size()) && expert_zc_views_[dir_idx].valid())
+                                    ? &expert_zc_views_[dir_idx] : nullptr;
+                            if (zc_view != nullptr) {
+                                // #6748: the CPU pool reads gate/up/down from the file mapping; the elastic VRAM
+                                // ring gets the same expert through segment copies, so a hot one can still be
+                                // computed on the GPU on a later visit.
+                                host_body = reinterpret_cast<const uint8_t*>(&zc_view->hdr);
+                                hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, is_core_repeat_candidate, zc_view);
+                            } else if (!expert_ram_bodies_[dir_idx].empty()) {
                                 host_body = expert_ram_bodies_[dir_idx].data();
                                 hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, is_core_repeat_candidate);
                             } else if (cold_store_.is_open()) {
@@ -7328,6 +7453,7 @@ private:
                             job.gu_code = dir[dir_idx].gu_code_id;
                             job.dn_code = dir[dir_idx].dn_code_id;
                             job.dn_offset = dir[dir_idx].dn_offset;
+                            job.view = zc_view;
                             cpu_jobs.push_back(std::move(job));
                         }
                         cpu_jobs[ji].tok_idx.push_back(b);
@@ -7433,6 +7559,7 @@ private:
                     int eid, dir_idx, beg, m_e;
                     const uint8_t* dev_ptr;
                     const uint8_t* host_ptr;
+                    const strata::quant::sk::GgufExpertView* view;   // #6748: mapped segments, staged on demand
                 };
                 std::vector<ActiveExp> gpu_exps, ram_exps;
                 std::vector<std::vector<uint8_t>> disk_bufs;
@@ -7451,10 +7578,15 @@ private:
                         dev_p = hybrid_.probe_ready(dir_idx);
                     }
                     if (dev_p != nullptr) {
-                        gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});
+                        gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr, nullptr});
                     } else {
                         const uint8_t* hp = nullptr;
-                        if (!expert_ram_bodies_[dir_idx].empty()) {
+                        const strata::quant::sk::GgufExpertView* zc_view =
+                            (dir_idx < static_cast<int>(expert_zc_views_.size()) && expert_zc_views_[dir_idx].valid())
+                                ? &expert_zc_views_[dir_idx] : nullptr;
+                        if (zc_view != nullptr) {
+                            hp = reinterpret_cast<const uint8_t*>(&zc_view->hdr);
+                        } else if (!expert_ram_bodies_[dir_idx].empty()) {
                             hp = expert_ram_bodies_[dir_idx].data();
                         } else if (cold_store_.is_open()) {
                             int cslot = -1;
@@ -7469,7 +7601,7 @@ private:
                             if (!read_expert_for_hip(dir_idx, disk_bufs.back(), tmp_dn, tmp_gu, tmp_dnc, err)) return false;
                             hp = disk_bufs.back().data();
                         }
-                        ram_exps.push_back({eid, dir_idx, beg, m_e, nullptr, hp});
+                        ram_exps.push_back({eid, dir_idx, beg, m_e, nullptr, hp, zc_view});
                     }
                 }
 
@@ -7531,7 +7663,12 @@ private:
                 // Kick off initial 2 RAM expert DMAs BEFORE running GPU-resident experts -> full PCIe overlap!
                 if (hybrid_.active()) {
                     for (int p_i = 0; p_i < 2 && p_i < static_cast<int>(ram_exps.size()); ++p_i) {
-                        (void)hybrid_.stage_prefill_async(p_i, ram_exps[p_i].host_ptr, dir[ram_exps[p_i].dir_idx].body_bytes, false);
+                        const auto& re0 = ram_exps[p_i];
+                        if (re0.view != nullptr) {
+                            (void)hybrid_.stage_prefill_async_view(p_i, *re0.view, false);
+                        } else {
+                            (void)hybrid_.stage_prefill_async(p_i, re0.host_ptr, dir[re0.dir_idx].body_bytes, false);
+                        }
                     }
                 }
                 if (ep2_active_) {
@@ -7550,11 +7687,20 @@ private:
                         hybrid_.mark_prefill_compute_done(ri, stream_);
                         if (ri + 2 < static_cast<int>(ram_exps.size())) {
                             const auto& nxt = ram_exps[ri + 2];
-                            (void)hybrid_.stage_prefill_async(ri + 2, nxt.host_ptr, dir[nxt.dir_idx].body_bytes, true);
+                            if (nxt.view != nullptr) {
+                                (void)hybrid_.stage_prefill_async_view(ri + 2, *nxt.view, true);
+                            } else {
+                                (void)hybrid_.stage_prefill_async(ri + 2, nxt.host_ptr, dir[nxt.dir_idx].body_bytes, true);
+                            }
                         }
                     } else {
-                        if (!hip_ok(hipMemcpyAsync(d_exp_stage_.dev_ptr, re.host_ptr, dir[re.dir_idx].body_bytes, hipMemcpyHostToDevice, stream_),
-                                    "exp stage H2D", err)) return false;
+                        if (re.view != nullptr) {
+                            // #6748: header + gate/up/down straight from the file mapping into the single stage buffer.
+                            if (!copy_expert_view_to_dev(d_exp_stage_.dev_ptr, *re.view, stream_, err)) return false;
+                        } else if (!hip_ok(hipMemcpyAsync(d_exp_stage_.dev_ptr, re.host_ptr, dir[re.dir_idx].body_bytes, hipMemcpyHostToDevice, stream_),
+                                           "exp stage H2D", err)) {
+                            return false;
+                        }
                         if (!exec_one(re, d_exp_stage_.dev_ptr)) return false;
                     }
                 }
@@ -10343,6 +10489,9 @@ private:
     std::vector<strata::artifact::StrataExpertEntry> adj_dir_;
     std::vector<uint8_t> expert_native_gguf_;
     std::vector<std::vector<uint8_t>> expert_ram_bodies_;
+    // #6748: native GGUF_RAW RAM-tier experts kept in the model mapping (STRATA_INK_ZC_EXPERTS=1).  gu == nullptr for
+    // every expert that keeps the shipped private body copy.
+    std::vector<strata::quant::sk::GgufExpertView> expert_zc_views_;
     InkColdStore cold_store_;
     uint64_t cold_gen_ = 1;
     std::vector<std::pair<float, float>> expert_sf4_outer_;

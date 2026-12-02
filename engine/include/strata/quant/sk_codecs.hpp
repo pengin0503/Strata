@@ -39,6 +39,24 @@ struct GgufExpertHeader {
 };
 static_assert(sizeof(GgufExpertHeader) == 32, "GgufExpertHeader must be 32 B");
 
+/// #6748: the read-only slices of one native GGUF_RAW expert held in the model's file mapping, instead of a private
+/// [header][gate][up][down] copy.  `gu`/`dn` point at the first weight byte in the mapping (not at a body header);
+/// `gu_bytes` is the fused gate+up payload or the gate payload; `up` is null for the fused layout; `dn_offset` is the
+/// offset the assembled body would put `dn` at.  A view is only valid while the GGUF mapping is open, which is the
+/// engine's lifetime.  `hdr` is the 32-byte header the assembled body would carry.
+struct GgufExpertView {
+    GgufExpertHeader hdr{};
+    const uint8_t* gu = nullptr;   ///< gate payload (or gate+up when fused)
+    size_t gu_bytes = 0;
+    const uint8_t* up = nullptr;   ///< up payload when the file keeps gate and up apart
+    size_t up_bytes = 0;
+    const uint8_t* dn = nullptr;   ///< down payload
+    size_t dn_bytes = 0;
+    uint32_t dn_offset = 0;        ///< where an assembled body puts `dn`
+    uint32_t body_bytes = 0;
+    bool valid() const noexcept { return gu != nullptr && dn != nullptr; }
+};
+
 constexpr size_t superblock_bytes(SkCode code) noexcept {
     switch (code) {
         case SkCode::S1_25: return 48;

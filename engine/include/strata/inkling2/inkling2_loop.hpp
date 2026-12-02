@@ -85,6 +85,8 @@ void shortconv4_step_f32(
 
 // Execute one Inkling-2-Mini expert (w13 interleaved even=gate/odd=up + SITU + w2 down) from raw Section 4 bytes.
 // Supports SF4 (code_id=15), MX8 (code_id=16), and S1.5..S8_K (with paired 2-row w2 SB_0..SB_8 & FP16 sq_xd_dn).
+// `view`, when given, names the same GGUF_RAW expert directly in the model mapping (#6748): the body is then only
+// read for the header, and the kernels read the gate/up/down payload from the view's mapped pointers.
 void eval_inkling2_expert(
     const uint8_t* body,
     strata::quant::sk::SkCode gu_code,
@@ -93,7 +95,8 @@ void eval_inkling2_expert(
     const float* x_in,         // [hidden]
     size_t hidden,             // 2304
     size_t inter,              // 1152
-    float* y_out) noexcept;    // [hidden]
+    float* y_out,              // [hidden]
+    const strata::quant::sk::GgufExpertView* view = nullptr) noexcept;
 
 // Batched multi-token expert evaluation for m tokens (m = 1..64) sharing one expert body read!
 void eval_inkling2_expert_batch(
@@ -107,7 +110,8 @@ void eval_inkling2_expert_batch(
     size_t inter,              // 1152
     float* y_out,              // [m, hidden]
     void (*wait_down)(void*) = nullptr,
-    void* wait_ctx = nullptr) noexcept;
+    void* wait_ctx = nullptr,
+    const strata::quant::sk::GgufExpertView* view = nullptr) noexcept;
 
 // Row-split evaluation of ONE expert for ONE token, so several CPU threads can share one expert at decode
 // (a hybrid decode step has only 2-4 RAM experts per layer, so one thread per expert leaves most cores idle).
@@ -122,10 +126,12 @@ void eval_inkling2_expert_batch(
 bool expert_m1_splittable(strata::quant::sk::SkCode gu_code, strata::quant::sk::SkCode dn_code,
                           const uint8_t* body, size_t hidden, size_t inter) noexcept;
 void expert_m1_gu_rows(const uint8_t* body, strata::quant::sk::SkCode gu_code, const float* x_in,
-                       size_t hidden, size_t inter, size_t r0, size_t r1, float* gu) noexcept;
+                       size_t hidden, size_t inter, size_t r0, size_t r1, float* gu,
+                       const strata::quant::sk::GgufExpertView* view = nullptr) noexcept;
 void expert_m1_act(const float* gu, size_t j0, size_t j1, float* act) noexcept;
 void expert_m1_dn_rows(const uint8_t* body, strata::quant::sk::SkCode dn_code, uint32_t dn_offset, const float* act,
-                       size_t hidden, size_t inter, size_t r0, size_t r1, float* y) noexcept;
+                       size_t hidden, size_t inter, size_t r0, size_t r1, float* y,
+                       const strata::quant::sk::GgufExpertView* view = nullptr) noexcept;
 
 // DSpark Block-8 Recurrent Markov head step (one slot i in 1..block_size-1):
 // Updates state [rank] in-place and produces softcapped logits [V_unpadded] + deterministic first-max argmax token.

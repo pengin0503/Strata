@@ -186,8 +186,9 @@ void eval_inkling2_expert(
     const float* x_in,
     size_t hidden,
     size_t inter,
-    float* y_out) noexcept {
-    eval_inkling2_expert_batch(body, gu_code, dn_code, dn_offset, x_in, 1, hidden, inter, y_out);
+    float* y_out,
+    const GgufExpertView* view) noexcept {
+    eval_inkling2_expert_batch(body, gu_code, dn_code, dn_offset, x_in, 1, hidden, inter, y_out, nullptr, nullptr, view);
 }
 
 void eval_inkling2_expert_batch(
@@ -201,20 +202,32 @@ void eval_inkling2_expert_batch(
     size_t inter,
     float* y_out,
     void (*wait_down)(void*),
-    void* wait_ctx) noexcept {
+    void* wait_ctx,
+    const GgufExpertView* view) noexcept {
     if (m == 0) return;
     std::vector<float> gu(m * 2 * inter);
     std::vector<float> act(m * inter);
 
     // 1. w13 projection [2*inter, hidden] (interleaved: even rows = gate, odd rows = up)
     if (gu_code == SkCode::GGUF_RAW) {
+        // #6748: a view reads the expert straight out of the model mapping; the assembled body (view == nullptr)
+        // keeps the shipped [header][gate][up][pad][down] layout.
         GgufExpertHeader hdr{};
-        std::memcpy(&hdr, body, sizeof(hdr));
+        const uint8_t* w_base = nullptr;
+        if (view) {
+            hdr = view->hdr;
+            w_base = view->gu;
+        } else {
+            std::memcpy(&hdr, body, sizeof(hdr));
+            w_base = body + sizeof(GgufExpertHeader);
+        }
         int be = 0, bb = 0;
         strata::block_geometry(hdr.gu_type, be, bb);
         const size_t row_b = (be > 0) ? (hidden / static_cast<size_t>(be)) * static_cast<size_t>(bb) : 0;
-        const uint8_t* w_base = body + sizeof(GgufExpertHeader);
         const bool interleaved = (hdr.flags & 1u) != 0;
+        // Split layout: gate rows are at w_base; up rows follow gate in a fused gate_up tensor, or live in the
+        // separate ffn_up_exps tensor a view names.
+        const uint8_t* up_base = (view && view->up) ? view->up : w_base + inter * row_b;
 
         const auto qt = static_cast<strata::quant::Type>(hdr.gu_type);
         const auto* ti = strata::quant::type_info(qt);
@@ -260,7 +273,7 @@ void eval_inkling2_expert_batch(
                 if (dk4) {
                     for (; j + 4 <= inter; j += 4) {
                         const uint8_t* wg = w_base + j * row_b;
-                        const uint8_t* wu = w_base + (inter + j) * row_b;
+                        const uint8_t* wu = up_base + j * row_b;
                         for (size_t t = 0; t < m; ++t) {
                             float g4[4], u4[4];
                             const void* ap = qa.data() + t * act_rb;
@@ -276,7 +289,7 @@ void eval_inkling2_expert_batch(
                 }
                 for (; j < inter; ++j) {
                     const uint8_t* wg = w_base + j * row_b;
-                    const uint8_t* wu = w_base + (inter + j) * row_b;
+                    const uint8_t* wu = up_base + j * row_b;
                     for (size_t t = 0; t < m; ++t) {
                         float gs = 0.0f, us = 0.0f;
                         const void* ap = qa.data() + t * act_rb;
@@ -321,7 +334,7 @@ void eval_inkling2_expert_batch(
                     }
                 }
                 for (size_t j = 0; j < inter; ++j) {
-                    deq_row(w_base + (inter + j) * row_b);
+                    deq_row(up_base + j * row_b);
                     for (size_t t = 0; t < m; ++t) {
                         gu[t * (2 * inter) + 2 * j + 1] = dot_f32(wrow.data(), x_in + t * hidden, hidden) * hdr.up_scale;
                     }
@@ -390,11 +403,17 @@ void eval_inkling2_expert_batch(
     if (wait_down) wait_down(wait_ctx);
     if (dn_code == SkCode::GGUF_RAW) {
         GgufExpertHeader hdr{};
-        std::memcpy(&hdr, body, sizeof(hdr));
+        const uint8_t* w2_base = nullptr;
+        if (view) {
+            hdr = view->hdr;
+            w2_base = view->dn;
+        } else {
+            std::memcpy(&hdr, body, sizeof(hdr));
+            w2_base = body + dn_offset;
+        }
         int be = 0, bb = 0;
         strata::block_geometry(hdr.dn_type, be, bb);
         const size_t row_b = (be > 0) ? (inter / static_cast<size_t>(be)) * static_cast<size_t>(bb) : 0;
-        const uint8_t* w2_base = body + dn_offset;
 
         const auto qt = static_cast<strata::quant::Type>(hdr.dn_type);
         const auto* ti = strata::quant::type_info(qt);
@@ -569,14 +588,21 @@ bool expert_m1_splittable(SkCode gu_code, SkCode dn_code, const uint8_t* body, s
 }
 
 void expert_m1_gu_rows(const uint8_t* body, SkCode gu_code, const float* x_in, size_t hidden, size_t inter,
-                       size_t r0, size_t r1, float* gu) noexcept {
+                       size_t r0, size_t r1, float* gu, const GgufExpertView* view) noexcept {
     if (r1 <= r0) return;
     if (gu_code == SkCode::GGUF_RAW) {
         // same kernels and the same 4-row grouping as the whole-expert function (r0, r1 are multiples of 4)
         GgufExpertHeader hdr{};
-        std::memcpy(&hdr, body, sizeof(hdr));
+        const uint8_t* w_base = nullptr;
+        if (view) {
+            hdr = view->hdr;
+            w_base = view->gu;
+        } else {
+            std::memcpy(&hdr, body, sizeof(hdr));
+            w_base = body + sizeof(GgufExpertHeader);
+        }
         const GgufDot g = gguf_dot_for(hdr.gu_type, hidden);
-        const uint8_t* w_base = body + sizeof(GgufExpertHeader);
+        const uint8_t* up_base = (view && view->up) ? view->up : w_base + inter * g.row_b;
         if (!g.ok) {   // dequantize fallback (Q8_0 ...): one decoded row at a time, dot in float
             static thread_local std::vector<float> wrow;
             wrow.resize(hidden);
@@ -589,7 +615,7 @@ void expert_m1_gu_rows(const uint8_t* body, SkCode gu_code, const float* x_in, s
                 for (size_t j = r0 / 2; j < r1 / 2; ++j) {
                     gguf_deq_row(hdr.gu_type, w_base + j * g.row_b, wrow.data(), hidden);
                     gu[2 * j + 0] = dot_f32(wrow.data(), x_in, hidden) * hdr.gate_scale;
-                    gguf_deq_row(hdr.gu_type, w_base + (inter + j) * g.row_b, wrow.data(), hidden);
+                    gguf_deq_row(hdr.gu_type, up_base + j * g.row_b, wrow.data(), hidden);
                     gu[2 * j + 1] = dot_f32(wrow.data(), x_in, hidden) * hdr.up_scale;
                 }
             }
@@ -623,7 +649,7 @@ void expert_m1_gu_rows(const uint8_t* body, SkCode gu_code, const float* x_in, s
                 for (; j + 4 <= j1; j += 4) {
                     float g4[4], u4[4];
                     g.dk4->fn(static_cast<int>(hidden), g4, w_base + j * g.row_b, g.row_b, qa.data());
-                    g.dk4->fn(static_cast<int>(hidden), u4, w_base + (inter + j) * g.row_b, g.row_b, qa.data());
+                    g.dk4->fn(static_cast<int>(hidden), u4, up_base + j * g.row_b, g.row_b, qa.data());
                     float* dst = gu + 2 * j;
                     for (int k = 0; k < 4; ++k) {
                         dst[2 * k + 0] = g4[k] * hdr.gate_scale;
@@ -634,7 +660,7 @@ void expert_m1_gu_rows(const uint8_t* body, SkCode gu_code, const float* x_in, s
             for (; j < j1; ++j) {
                 float gs = 0.0f, us = 0.0f;
                 g.dk->fn(static_cast<int>(hidden), &gs, w_base + j * g.row_b, qa.data());
-                g.dk->fn(static_cast<int>(hidden), &us, w_base + (inter + j) * g.row_b, qa.data());
+                g.dk->fn(static_cast<int>(hidden), &us, up_base + j * g.row_b, qa.data());
                 gu[2 * j + 0] = gs * hdr.gate_scale;
                 gu[2 * j + 1] = us * hdr.up_scale;
             }
@@ -674,13 +700,20 @@ void expert_m1_act(const float* gu, size_t j0, size_t j1, float* act) noexcept {
 }
 
 void expert_m1_dn_rows(const uint8_t* body, SkCode dn_code, uint32_t dn_offset, const float* act,
-                       size_t hidden, size_t inter, size_t r0, size_t r1, float* y) noexcept {
+                       size_t hidden, size_t inter, size_t r0, size_t r1, float* y,
+                       const GgufExpertView* view) noexcept {
     if (r1 <= r0) return;
     if (dn_code == SkCode::GGUF_RAW) {
         GgufExpertHeader hdr{};
-        std::memcpy(&hdr, body, sizeof(hdr));
+        const uint8_t* w2_base = nullptr;
+        if (view) {
+            hdr = view->hdr;
+            w2_base = view->dn;
+        } else {
+            std::memcpy(&hdr, body, sizeof(hdr));
+            w2_base = body + dn_offset;
+        }
         const GgufDot g = gguf_dot_for(hdr.dn_type, inter);
-        const uint8_t* w2_base = body + dn_offset;
         if (!g.ok) {
             static thread_local std::vector<float> wrow;
             wrow.resize(inter);
