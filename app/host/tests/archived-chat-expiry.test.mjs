@@ -54,7 +54,7 @@ test('stamping gives a legacy archived chat archivedAt = now and leaves every ot
   assert.equal(stampLegacyArchivedSessions(dated, nowIso).sessions, dated, 'nothing to stamp: the same list comes back');
 });
 
-test('a legacy chat survives the first load and the next hourly pass, is stamped, and expires seven days after the stamp', () => {
+test('fork policy: a legacy archived chat is never auto-deleted even past seven days', () => {
   const state0 = getState();
   const chat = newSession();
   const id = chat.id;
@@ -68,34 +68,33 @@ test('a legacy chat survives the first load and the next hourly pass, is stamped
 
   assert.equal(pruneExpiredArchivedSessions(NOW), 0, 'first load: nothing is deleted');
   assert.ok(mine(), 'the legacy chat is still there');
-  assert.equal(mine().archivedAt, new Date(NOW).toISOString(), 'and it is stamped with now');
 
   assert.equal(pruneExpiredArchivedSessions(NOW + 60 * 60 * 1000), 0, 'the next hourly pass keeps it');
   assert.ok(mine());
-  assert.equal(pruneExpiredArchivedSessions(NOW + 7 * DAY - 1000), 0, 'just before seven days it is still kept');
+  assert.equal(pruneExpiredArchivedSessions(NOW + 7 * DAY), 0, 'seven days later it is still kept');
   assert.ok(mine());
-  assert.equal(pruneExpiredArchivedSessions(NOW + 7 * DAY), 1, 'seven days after the stamp it expires');
-  assert.equal(mine(), undefined, 'and is deleted');
+  assert.equal(pruneExpiredArchivedSessions(NOW + 365 * DAY), 0, 'a year later it is still kept');
+  assert.ok(mine(), 'archived chats are never auto-deleted in this fork');
   assert.ok(state0.sessions.length >= 0);
 });
 
-test('a chat archived with archivedAt keeps the seven-day rule, and a pass that stamps deletes nothing', () => {
+test('fork policy: a chat archived with archivedAt older than seven days is not auto-deleted', () => {
   const dated = newSession(), legacy = newSession();
   toggleArchive(dated.id, new Date(NOW - 8 * DAY).toISOString());            // archived 8 days ago, with its date
   toggleArchive(legacy.id, '2026-10-02T00:00:00.000Z');
   delete getState().sessions.find(s => s.id === legacy.id).archivedAt;       // the other one is a legacy chat
-  assert.equal(pruneExpiredArchivedSessions(NOW), 0, 'this pass stamps the legacy chat, so it deletes nothing, not even the dated one');
-  assert.ok(getState().sessions.find(s => s.id === dated.id));
-  assert.ok(getState().sessions.find(s => s.id === legacy.id)?.archivedAt);
-  assert.equal(pruneExpiredArchivedSessions(NOW + 1000), 1, 'the next pass deletes the chat archived with a date 8 days ago');
-  assert.equal(getState().sessions.find(s => s.id === dated.id), undefined);
-  assert.ok(getState().sessions.find(s => s.id === legacy.id), 'the legacy chat has a week from its stamp');
+  assert.equal(pruneExpiredArchivedSessions(NOW), 0, 'first pass deletes nothing');
+  assert.ok(getState().sessions.find(s => s.id === dated.id), 'the 8-day-old archived chat is retained');
+  assert.ok(getState().sessions.find(s => s.id === legacy.id), 'the legacy archived chat is retained');
+  assert.equal(pruneExpiredArchivedSessions(NOW + 30 * DAY), 0, 'subsequent passes also delete nothing');
+  assert.ok(getState().sessions.find(s => s.id === dated.id), 'still retained');
+  assert.ok(getState().sessions.find(s => s.id === legacy.id), 'still retained');
   assert.equal(ARCHIVED_CHAT_RETENTION_MS, 7 * DAY);
 });
 
-test('the load and the hourly pass both go through the one function that stamps first', () => {
+test('fork policy: pruneExpiredArchivedSessions is a no-op and archiving remains intact', () => {
   const src = readFileSync(join(root, 'src/lib/store.ts'), 'utf8');
-  assert.match(src, /const stamp = stampLegacyArchivedSessions\(state\.sessions/);
-  assert.doesNotMatch(src, /s\.archivedAt \?\? s\.updatedAt \?\? s\.createdAt/, 'no fallback to the last update or the creation date');
-  assert.equal((src.match(/pruneExpiredArchivedSessions\(\)/g) ?? []).length >= 3, true, 'start (online and offline) and the hourly sweep');
+  assert.match(src, /export function pruneExpiredArchivedSessions\(_now = Date\.now\(\)\): number \{\r?\n  return 0;\r?\n\}/);
+  assert.match(src, /export function toggleArchive\(/);
+  assert.equal((src.match(/pruneExpiredArchivedSessions\(\)/g) ?? []).length >= 3, true, 'call sites remain wired as harmless no-ops');
 });

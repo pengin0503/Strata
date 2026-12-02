@@ -1031,20 +1031,11 @@ export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string)
 }
 
 /**
- * One expiry pass. A pass that had to stamp a legacy archived chat only stamps (and saves): it deletes nothing, so no chat can be stamped
- * and deleted in the same load. Otherwise the chats archived seven days ago or more are deleted (not the one a turn is running in).
+ * Fork policy (pengin0503/Strata): automatic deletion of archived chats after 7 days is disabled
+ * so archived chats are retained indefinitely. Archiving itself (`toggleArchive`) remains intact.
  */
-export function pruneExpiredArchivedSessions(now = Date.now()): number {
-  const stamp = stampLegacyArchivedSessions(state.sessions, new Date(now).toISOString());
-  if (stamp.stamped) {
-    persistSessions(stamp.sessions);
-    set({ sessions: stamp.sessions });
-    return 0;
-  }
-  const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
-  if (!expired.length) return 0;
-  for (const s of expired) deleteSession(s.id);
-  return expired.length;
+export function pruneExpiredArchivedSessions(_now = Date.now()): number {
+  return 0;
 }
 
 export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
