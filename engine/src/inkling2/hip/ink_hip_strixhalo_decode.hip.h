@@ -1825,6 +1825,41 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
     const int o_k = o_g + q_dim;
     const int o_v = o_k + kv_dim;
     const int tot_n = o_v + kv_dim;
+    const int ng = K >> 5;
+
+    // Cache X_q8 and X_d once in LDS for all 8 waves at MT == 1 (4 KB LDS -> +1.5 tok/s plain decode);
+    // MT >= 4 keeps 0 LDS so DFlash 2 verify retains full CU occupancy (~80 tok/s code).
+    constexpr bool USE_LDS_X = (MT == 1);
+    __shared__ alignas(16) int8_t sXq[USE_LDS_X ? (MT * 4096) : 1];
+    __shared__ alignas(16) float  sXd[USE_LDS_X ? (MT * 128)  : 1];
+    bool lds_ok = false;
+    if constexpr (USE_LDS_X) {
+        const int r0 = blockIdx.x * 8;
+        const int r7 = r0 + 7;
+        if (r7 < tot_n && K <= 4096 && (K & 31) == 0) {
+            int br0 = 0, br7 = 0;
+            if constexpr (THREE_IN) {
+                br0 = (r0 < o_k) ? 0 : ((r0 < o_v) ? 1 : 2);
+                br7 = (r7 < o_k) ? 0 : ((r7 < o_v) ? 1 : 2);
+            }
+            if (br0 == br7) {
+                const int8_t* xb0 = X_q8 + static_cast<size_t>(br0) * M * K;
+                const float*  db0 = X_d  + static_cast<size_t>(br0) * M * ng;
+                const int k16 = K >> 4;
+                for (int m = 0; m < M; ++m) {
+                    if (tid < k16) {
+                        reinterpret_cast<uint4*>(sXq + m * K)[tid] =
+                            reinterpret_cast<const uint4*>(xb0 + static_cast<size_t>(m) * K)[tid];
+                    }
+                    if (tid < ng) {
+                        sXd[m * ng + tid] = db0[static_cast<size_t>(m) * ng + tid];
+                    }
+                }
+                lds_ok = true;
+            }
+        }
+        __syncthreads();
+    }
     if (row >= tot_n + n_sink) return;
 
     float acc[MT];
@@ -1855,13 +1890,12 @@ __global__ void __launch_bounds__(256) k_q8_g32_qkvrg_split_halo(
         return;
     }
 
-    const int ng = K >> 5;
     int br = 0;
     if constexpr (THREE_IN) {
         br = (row < o_k) ? 0 : ((row < o_v) ? 1 : 2);
     }
-    const int8_t* xb = X_q8 + static_cast<size_t>(br) * M * K;
-    const float*  db = X_d  + static_cast<size_t>(br) * M * ng;
+    const int8_t* xb = lds_ok ? sXq : (X_q8 + static_cast<size_t>(br) * M * K);
+    const float*  db = lds_ok ? sXd : (X_d  + static_cast<size_t>(br) * M * ng);
     const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
     const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
 
