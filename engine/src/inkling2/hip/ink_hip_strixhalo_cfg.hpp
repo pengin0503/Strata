@@ -47,6 +47,7 @@ struct StrixHaloCfg {
     bool pf_i8_64 = false;       // WS3A: gfx1151 59.4 TOPS 2x-rate IU8 WMMA block-64 SF4 prompt MoE (Fast only)
     bool tri_engine = false;     // WS3B: Zero-Copy Tri-Engine (GPU + 16c Zen 5 AVX-512 + XDNA 2 NPU) prefill
     bool trunk_q8 = false;       // WS5: Q8_G32 transcoded dense trunk for decode (-48% trunk BW, Fast only)
+    bool free_bf16_trunk = false;// Stage 3 Target C: Q8_G32 WMMA prefill + free BF16 qkvrg/wo (~820 MiB VRAM saved!)
     bool sf4_trunk = false;      // Wave-8: SF4 + Outlier-16 trunk + SF4 Coda experts (STRATA_HALO_SF4_TRUNK)
     bool fp8_kv_c64 = false;     // WS8: auto FP8 KV at parallel >= 16 (Fast only)
     bool splitkv8 = false;       // gfx1101 Fast only: 8-way split-KV (instead of 4) for B=1 global-attention decode
@@ -200,6 +201,7 @@ inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int pe
             cfg.prefill_chunk = detail::env_int("STRATA_INK_RDNA3_CHUNK", 0, 0, 8192);
         }
         cfg.trunk_q8 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_TRUNK_Q8", true);
+        cfg.free_bf16_trunk = cfg.trunk_q8 && detail::env_truthy("STRATA_INK_RDNA3_FREE_BF16_TRUNK", true);
         // Stage 3 Target B: a B=1 global-attention decode row gets KSPLITS=8 instead of 4 (192 blocks against 96 on the
         // 24-head model; 64 against 32 with the 3:1 grouped decode kernel); SWA and B > 1 keep 4.
         cfg.splitkv8 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_SPLITKV8", true);

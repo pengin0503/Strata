@@ -1163,6 +1163,74 @@ public:
             }
         }
 
+        // Stage 3 Target C (gfx1101): quantize Q8_G32 dense trunk early and free BF16 qkvrg/wo BEFORE expert arena
+        // sizing (~820 MiB BF16 freed vs ~435 MiB Q8 = net ~385 MiB more VRAM immediately available for experts/KV!).
+        if (halo_ && halo_->cfg.trunk_q8 && halo_->cfg.free_bf16_trunk && !halo_->cfg.exact_mode && !r9700_ && (c_.hidden & 31) == 0) {
+            const int D = c_.hidden;
+            const int q_dim = c_.n_head * c_.head_dim;
+            const int kv_dim = c_.n_kv * c_.head_dim;
+            const int r_dim = c_.n_head * c_.d_rel;
+            const int tot_qkvrg = 2 * q_dim + r_dim + 2 * kv_dim;
+            halo_->q8_qkvrg.resize(c_.n_phys);
+            halo_->q8_wo.resize(c_.n_phys);
+            size_t bf16_freed = 0, q8_used = 0;
+            for (int il = 0; il < c_.n_phys; ++il) {
+                if (trunk_qkvrg_[il].dev_ptr != nullptr &&
+                    trunk_qkvrg_[il].bytes == static_cast<size_t>(tot_qkvrg) * D * sizeof(uint16_t)) {
+                    auto& qm = halo_->q8_qkvrg[il];
+                    const size_t q8_b = static_cast<size_t>(tot_qkvrg) * D;
+                    const size_t sc_b = static_cast<size_t>(tot_qkvrg) * (D >> 5) * sizeof(half_t);
+                    if (alloc_gpu_buffer(qm.d_q8, q8_b, mem_info_.is_uma) == hipSuccess &&
+                        alloc_gpu_buffer(qm.d_sc, sc_b, mem_info_.is_uma) == hipSuccess) {
+                        const int ng = tot_qkvrg * (D >> 5);
+                        k_quant_bf16_to_q8_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
+                            reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr),
+                            reinterpret_cast<int8_t*>(qm.d_q8.dev_ptr),
+                            reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
+                            tot_qkvrg, D);
+                        qm.N = tot_qkvrg; qm.K = D; qm.ready = true;
+                        q8_used += q8_b + sc_b;
+                    } else { qm.release(); (void)hipGetLastError(); }
+                }
+                const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                if (trunk_bf16_.count(wo_k) > 0 && (q_dim & 31) == 0 &&
+                    trunk_bf16_[wo_k].bytes == static_cast<size_t>(D) * q_dim * sizeof(uint16_t)) {
+                    auto& qm = halo_->q8_wo[il];
+                    const size_t q8_b = static_cast<size_t>(D) * q_dim;
+                    const size_t sc_b = static_cast<size_t>(D) * (q_dim >> 5) * sizeof(half_t);
+                    if (alloc_gpu_buffer(qm.d_q8, q8_b, mem_info_.is_uma) == hipSuccess &&
+                        alloc_gpu_buffer(qm.d_sc, sc_b, mem_info_.is_uma) == hipSuccess) {
+                        const int ng = D * (q_dim >> 5);
+                        k_quant_bf16_to_q8_g32<<<(ng + 255) / 256, 256, 0, stream_>>>(
+                            reinterpret_cast<const uint16_t*>(trunk_bf16_[wo_k].dev_ptr),
+                            reinterpret_cast<int8_t*>(qm.d_q8.dev_ptr),
+                            reinterpret_cast<half_t*>(qm.d_sc.dev_ptr),
+                            D, q_dim);
+                        qm.N = D; qm.K = q_dim; qm.ready = true;
+                        q8_used += q8_b + sc_b;
+                    } else { qm.release(); (void)hipGetLastError(); }
+                }
+            }
+            if (!hip_ok(hipStreamSynchronize(stream_), "halo early q8 trunk sync", err)) return false;
+            for (int il = 0; il < c_.n_phys; ++il) {
+                if (halo_->q8_qkvrg[il].ready && trunk_qkvrg_[il].dev_ptr != nullptr) {
+                    bf16_freed += trunk_qkvrg_[il].bytes;
+                    free_gpu_buffer(trunk_qkvrg_[il]);
+                }
+                const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                if (halo_->q8_wo[il].ready && trunk_bf16_.count(wo_k) > 0) {
+                    bf16_freed += trunk_bf16_[wo_k].bytes;
+                    free_gpu_buffer(trunk_bf16_[wo_k]);
+                    trunk_bf16_.erase(wo_k);
+                }
+            }
+            if (bf16_freed > 0) {
+                std::fprintf(stderr, "[ink-hip-halo] Q8_G32 dense trunk quantized & BF16 freed: %.1f MiB freed (Q8=%.1f MiB, net -%.1f MiB VRAM)\n",
+                             bf16_freed / 1048576.0, q8_used / 1048576.0,
+                             (bf16_freed > q8_used ? (bf16_freed - q8_used) : 0) / 1048576.0);
+            }
+        }
+
         // 2. Load embedded DSpark tensors to GPU if present & enabled
         has_dspark_ = opts.enable_dspark && ink2::dormant_dspark_allowed() && dspark_cfg_.present;   // DFlash 2 is the only drafter: no embedded DSpark until its HIP port lands
         if (has_dspark_) {
@@ -2314,7 +2382,7 @@ public:
                     }
                 }
             }
-            if (halo_->cfg.trunk_q8 && !halo_->cfg.exact_mode && !halo_->sf4_trunk_ready && (c_.hidden & 31) == 0) {
+            if (halo_->cfg.trunk_q8 && !halo_->cfg.exact_mode && !halo_->sf4_trunk_ready && halo_->q8_qkvrg.empty() && (c_.hidden & 31) == 0) {
                 const int D = c_.hidden;
                 const int q_dim = c_.n_head * c_.head_dim;
                 const int kv_dim = c_.n_kv * c_.head_dim;
@@ -6317,7 +6385,7 @@ private:
             const bool sink_is_f32 = (trunk_bf16_.count(p + ".attn.attn_sink_proj.weight") == 0);
             const bool use_halo_sf4_qkv = (halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
-            const bool use_halo_q8_qkv = (!use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
+            const bool use_halo_q8_qkv = (!use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
             if (use_halo_sf4_qkv) {
                 const bool three_in = (has_msgs || !is_swa);
@@ -6330,14 +6398,23 @@ private:
             } else if (use_halo_q8_qkv) {
                 const auto& qm = halo_->q8_qkvrg[ip];
                 const bool three_in = (has_msgs || !is_swa);
-                const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
-                launch_halo_q8_qkvrg_split(
-                    reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
-                    reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
-                    q_in, k_in, v_in, three_in, w_sink,
-                    q, r_raw, gatea, k_raw, v_raw, sinks,
-                    B, q_dim, r_dim, kv_dim, c_.n_head, D);
-                if (sink_is_f32) sink_done = true;
+                if (B <= 16) {
+                    const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                    launch_halo_q8_qkvrg_split(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        q_in, k_in, v_in, three_in, w_sink,
+                        q, r_raw, gatea, k_raw, v_raw, sinks,
+                        B, q_dim, r_dim, kv_dim, c_.n_head, D);
+                    if (sink_is_f32) sink_done = true;
+                } else {
+                    launch_halo_q8_qkvrg_prefill(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        q_in, k_in, v_in, three_in,
+                        q, r_raw, gatea, k_raw, v_raw,
+                        B, q_dim, r_dim, kv_dim, D);
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -6826,7 +6903,7 @@ private:
             const std::string wo_key = p + ".attn.wo_ud.weight";
             const bool use_halo_sf4_wo = (halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->sf4_wo.size()) && halo_->sf4_wo[ip].ready);
-            const bool use_halo_q8_wo = (!use_halo_sf4_wo && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
+            const bool use_halo_q8_wo = (!use_halo_sf4_wo && halo_ && halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
                                          ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready);
             if (!use_halo_sf4_wo && !use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
@@ -6847,9 +6924,15 @@ private:
                     launch_halo_sf4_wo(halo_->sf4_wo[ip], aout, oproj, B, D, q_dim);
                 } else if (use_halo_q8_wo) {
                     const auto& qm = halo_->q8_wo[ip];
-                    launch_halo_q8_gemv(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
-                                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
-                                        aout, oproj, B, D, q_dim);
+                    if (B <= 16) {
+                        launch_halo_q8_gemv(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                                            reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                                            aout, oproj, B, D, q_dim);
+                    } else {
+                        launch_halo_q8_wmma(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                                            reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                                            aout, oproj, B, D, q_dim);
+                    }
                 } else {
                     launch_trunk_linear(wo_key, aout, oproj, B, D, q_dim);
                 }
@@ -8336,7 +8419,7 @@ private:
             const bool sink_is_f32 = (trunk_bf16_.count(p + ".attn.attn_sink_proj.weight") == 0);
             const bool use_halo_sf4_qkv = (halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
-            const bool use_halo_q8_qkv = (!use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
+            const bool use_halo_q8_qkv = (!use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
             if (use_halo_sf4_qkv) {
                 const bool three_in = (has_msgs || !is_swa);
@@ -8349,14 +8432,23 @@ private:
             } else if (use_halo_q8_qkv) {
                 const auto& qm = halo_->q8_qkvrg[ip];
                 const bool three_in = (has_msgs || !is_swa);
-                const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
-                launch_halo_q8_qkvrg_split(
-                    reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
-                    reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
-                    q_in, k_in, v_in, three_in, w_sink,
-                    q, r_raw, gatea, k_raw, v_raw, sinks,
-                    B, q_dim, r_dim, kv_dim, c_.n_head, D);
-                if (sink_is_f32) sink_done = true;
+                if (B <= 16) {
+                    const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                    launch_halo_q8_qkvrg_split(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        q_in, k_in, v_in, three_in, w_sink,
+                        q, r_raw, gatea, k_raw, v_raw, sinks,
+                        B, q_dim, r_dim, kv_dim, c_.n_head, D);
+                    if (sink_is_f32) sink_done = true;
+                } else {
+                    launch_halo_q8_qkvrg_prefill(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        q_in, k_in, v_in, three_in,
+                        q, r_raw, gatea, k_raw, v_raw,
+                        B, q_dim, r_dim, kv_dim, D);
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -8506,7 +8598,21 @@ private:
             // O-proj + Tree post-attn ShortConv + AttnRes block boundary
             if (visit == 0) { dbg_hash(196, aout, B, q_dim); dbg_hash(193, q, B, q_dim); dbg_hash(194, k_cv, B, kv_dim); dbg_hash(195, v_cv, B, kv_dim); dbg_hash(197, k_raw, B, kv_dim); dbg_hash(198, sinks, B, c_.n_head); dbg_hash(199, gatea, B, q_dim); dbg_hash(200, rbias, B, c_.n_head * c_.rel_extent); dbg_hash(201, r_raw, B, c_.n_head * c_.d_rel); }
             pm(4);
-            launch_trunk_linear(p + ".attn.wo_ud.weight", aout, oproj, B, D, q_dim);
+            if (halo_ && halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
+                ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready) {
+                const auto& qm = halo_->q8_wo[ip];
+                if (B <= 16) {
+                    launch_halo_q8_gemv(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                                        aout, oproj, B, D, q_dim);
+                } else {
+                    launch_halo_q8_wmma(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                                        aout, oproj, B, D, q_dim);
+                }
+            } else {
+                launch_trunk_linear(p + ".attn.wo_ud.weight", aout, oproj, B, D, q_dim);
+            }
             const size_t h_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
             const size_t h_trec_st = static_cast<size_t>(kTreeMaxM) * static_cast<size_t>(D);
             k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
@@ -8859,6 +8965,45 @@ private:
         };
         if (three_in) dispatch(std::true_type{});
         else          dispatch(std::false_type{});
+    }
+
+    void launch_halo_q8_wmma(const int8_t* W_q8, const half_t* W_sc,
+                             const float* X, float* Y, int M, int N, int K) {
+        const size_t need = static_cast<size_t>(M) * K * sizeof(uint16_t);
+        if (sc_x_bf16_.bytes < need) {
+            free_gpu_buffer(sc_x_bf16_);
+            (void)alloc_gpu_buffer(sc_x_bf16_, need, mem_info_.is_uma);
+        }
+        uint16_t* x_bf = reinterpret_cast<uint16_t*>(sc_x_bf16_.dev_ptr);
+        convert_x_to_bf16(X, x_bf, M * K);
+        const int tiles = ((M + 127) / 128) * ((N + 127) / 128);
+        k_q8_g32_wmma_bf16_128x128_swiz<<<tiles, 256, 0, stream_>>>(W_q8, W_sc, x_bf, nullptr, Y, M, N, K);
+    }
+
+    void launch_halo_q8_qkvrg_prefill(
+        const int8_t* W_q8, const half_t* W_sc,
+        const float* q_in, const float* k_in, const float* v_in, bool three_in,
+        float* q_out, float* r_out, float* g_out, float* k_out, float* v_out,
+        int M, int q_dim, int r_dim, int kv_dim, int K) {
+        float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
+        const int n_grp = K >> 5;
+        if (!three_in) {
+            const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
+            launch_halo_q8_wmma(W_q8, W_sc, q_in, cat_out, M, tot_n, K);
+            k_split_qkvrg<<<dim3(((tot_n >> 2) + 255) / 256, M), 256, 0, stream_>>>(
+                cat_out, q_out, r_out, g_out, k_out, v_out, M, q_dim, r_dim, kv_dim, tot_n);
+        } else {
+            const int qrg_n = 2 * q_dim + r_dim;
+            launch_halo_q8_wmma(W_q8, W_sc, q_in, cat_out, M, qrg_n, K);
+            k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, M), 256, 0, stream_>>>(
+                cat_out, q_out, r_out, g_out, nullptr, nullptr, M, q_dim, r_dim, kv_dim, qrg_n);
+            launch_halo_q8_wmma(W_q8 + static_cast<size_t>(qrg_n) * K,
+                                W_sc + static_cast<size_t>(qrg_n) * n_grp,
+                                k_in, k_out, M, kv_dim, K);
+            launch_halo_q8_wmma(W_q8 + static_cast<size_t>(qrg_n + kv_dim) * K,
+                                W_sc + static_cast<size_t>(qrg_n + kv_dim) * n_grp,
+                                v_in, v_out, M, kv_dim, K);
+        }
     }
 
     void launch_halo_sf4_wo(const Sf4Outlier16Matrix& sm, const float* X, float* Y, int M, int N, int K) {
@@ -9673,7 +9818,7 @@ private:
             const bool sink_is_f32 = (trunk_bf16_.count(p + ".attn.attn_sink_proj.weight") == 0);
             const bool use_sf4_qkv = (halo_->sf4_trunk_ready && !exact_rows_ &&
                                       ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
-            const bool use_q8_qkv = (!use_sf4_qkv && halo_->cfg.trunk_q8 && !exact_rows_ &&
+            const bool use_q8_qkv = (!use_sf4_qkv && halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
                                      ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
             if (use_sf4_qkv) {
                 const bool three_in = (has_msgs || !is_swa);
@@ -9687,14 +9832,23 @@ private:
                 // Wave-7 Fusion 1: Single-launch Q8_G32 QKVRG + direct split + fused FP32 attn_sink_proj!
                 const auto& qm = halo_->q8_qkvrg[ip];
                 const bool three_in = (has_msgs || !is_swa);
-                const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
-                launch_halo_q8_qkvrg_split(
-                    reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
-                    reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
-                    q_in, k_in, v_in, three_in, w_sink,
-                    q, r_raw, gatea, k_raw, v_raw, sinks,
-                    B, q_dim, r_dim, kv_dim, c_.n_head, D);
-                if (sink_is_f32) sink_done = true;
+                if (B <= 16) {
+                    const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+                    launch_halo_q8_qkvrg_split(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        q_in, k_in, v_in, three_in, w_sink,
+                        q, r_raw, gatea, k_raw, v_raw, sinks,
+                        B, q_dim, r_dim, kv_dim, c_.n_head, D);
+                    if (sink_is_f32) sink_done = true;
+                } else {
+                    launch_halo_q8_qkvrg_prefill(
+                        reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                        reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                        q_in, k_in, v_in, three_in,
+                        q, r_raw, gatea, k_raw, v_raw,
+                        B, q_dim, r_dim, kv_dim, D);
+                }
             } else if (trunk_qkvrg_[ip].dev_ptr != nullptr) {
                 const uint16_t* w_cat = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[ip].dev_ptr);
                 float* cat_out = reinterpret_cast<float*>(sc_qkvrg_out_.dev_ptr);
@@ -9788,7 +9942,7 @@ private:
             if (halo_->sf4_trunk_ready && !exact_rows_ &&
                 ip < static_cast<int>(halo_->sf4_wo.size()) && halo_->sf4_wo[ip].ready) {
                 launch_halo_sf4_wo(halo_->sf4_wo[ip], aout, oproj, B, D, q_dim);
-            } else if (halo_->cfg.trunk_q8 && !exact_rows_ &&
+            } else if (halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
                 ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready) {
                 const auto& qm = halo_->q8_wo[ip];
                 launch_halo_q8_gemv(reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),

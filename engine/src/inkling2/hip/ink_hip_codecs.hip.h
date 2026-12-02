@@ -2411,6 +2411,146 @@ __global__ void __launch_bounds__(256) k_bf16_wmma_bf16_128x128_swiz(
 #endif
 }
 
+// Stage 3 Target C (gfx1101): MALL-Swizzled BM=128, BN=128, BK=32 Q8_G32->BF16 WMMA GEMM.
+// Dequantizes Q8_G32 (int8 + FP16 scale per 32-element group == BK!) directly into LDS sW,
+// halving weight DRAM reads during prefill and allowing BF16 trunk weights (~820 MiB) to be freed!
+__global__ void __launch_bounds__(256) k_q8_g32_wmma_bf16_128x128_swiz(
+    const int8_t* __restrict__ W_q8,     // [N, K] Q8_G32
+    const half_t* __restrict__ W_sc,     // [N, K/32] FP16 scales
+    const uint16_t* __restrict__ X_bf16, // [M, K] BF16
+    const float* __restrict__ bias,      // nullptr or [N] FP32
+    float* __restrict__ Y,               // [M, N] FP32
+    int M, int N, int K) {
+#if INK_HAS_WMMA
+    constexpr int BM = 128, BN = 128, BK = 32, LD = BK + 8;  // 40 uint16 = 80 B/row
+    __shared__ alignas(16) uint16_t sX[2][BM * LD];          // 20,480 B
+    __shared__ alignas(16) uint16_t sW[2][BN * LD];          // 20,480 B -> 40,960 B (double buffered!)
+
+    const int num_n = (N + BN - 1) / BN;
+    const int num_m = (M + BM - 1) / BM;
+    const int bid = blockIdx.x;
+    if (bid >= num_m * num_n) return;
+
+    constexpr int GROUP_N = 4;
+    const int grp_sz = GROUP_N * num_m;
+    const int grp = bid / grp_sz;
+    const int rem = bid - grp * grp_sz;
+    const int gn0 = grp * GROUP_N;
+    const int cur_gn = (num_n - gn0 < GROUP_N) ? (num_n - gn0) : GROUP_N;
+    const int tile_m = rem / cur_gn;
+    const int tile_n = gn0 + (rem - tile_m * cur_gn);
+
+    const int m_blk = tile_m * BM;
+    const int n_blk = tile_n * BN;
+    const int tm = (M - m_blk < BM) ? (M - m_blk) : BM;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    (void)hi;
+    const int wm = wave >> 1;
+    const int wn = wave & 1;
+
+    const int r0 = tid >> 2, c8_0 = tid & 3;
+    const int r1 = (tid + 256) >> 2, c8_1 = (tid + 256) & 3;
+    const int gm0 = m_blk + r0, gm1 = m_blk + r1;
+    const int gn_0 = n_blk + r0, gn_1 = n_blk + r1;
+    const int n_grp = K >> 5;
+
+    auto ld_x = [&](int gm, int gk) -> uint4 {
+        if (gm < M && gk + 7 < K) return *reinterpret_cast<const uint4*>(X_bf16 + static_cast<size_t>(gm) * K + gk);
+        uint16_t t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (gm < M) for (int j = 0; j < 8; ++j) if (gk + j < K) t[j] = X_bf16[static_cast<size_t>(gm) * K + gk + j];
+        return *reinterpret_cast<const uint4*>(t);
+    };
+    auto ld_w = [&](int gn, int gk) -> uint4 {
+        uint16_t t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (gn < N && gk + 7 < K) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(W_q8 + static_cast<size_t>(gn) * K + gk);
+            const float sc = static_cast<float>(W_sc[static_cast<size_t>(gn) * n_grp + (gk >> 5)]);
+            const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) t[j] = f32_to_bf16(static_cast<float>(q[j]) * sc);
+        } else if (gn < N) {
+            const float sc = static_cast<float>(W_sc[static_cast<size_t>(gn) * n_grp + (gk >> 5)]);
+            for (int j = 0; j < 8; ++j) if (gk + j < K) t[j] = f32_to_bf16(static_cast<float>(W_q8[static_cast<size_t>(gn) * K + gk + j]) * sc);
+        }
+        return *reinterpret_cast<const uint4*>(t);
+    };
+
+    // Prologue: load tile 0 into buf 0
+    *reinterpret_cast<uint4*>(&sX[0][r0 * LD + c8_0 * 8]) = ld_x(gm0, c8_0 * 8);
+    *reinterpret_cast<uint4*>(&sX[0][r1 * LD + c8_1 * 8]) = ld_x(gm1, c8_1 * 8);
+    *reinterpret_cast<uint4*>(&sW[0][r0 * LD + c8_0 * 8]) = ld_w(gn_0, c8_0 * 8);
+    *reinterpret_cast<uint4*>(&sW[0][r1 * LD + c8_1 * 8]) = ld_w(gn_1, c8_1 * 8);
+    sync_lds();
+
+    fv8 acc[2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = fv8_zero();
+
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int kn = k0 + BK;
+        uint4 rx0, rx1, rw0, rw1;
+        if (kn < K) {
+            rx0 = ld_x(gm0, kn + c8_0 * 8);
+            rx1 = ld_x(gm1, kn + c8_1 * 8);
+            rw0 = ld_w(gn_0, kn + c8_0 * 8);
+            rw1 = ld_w(gn_1, kn + c8_1 * 8);
+        }
+        if (wm * 32 < tm) {
+            const bool do_m1 = (wm * 32 + 16 < tm);
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                wmma_bf_t a0 = wmma_ld_bf(&sX[buf][(wm * 32 + l16) * LD + kk * 16], hi);
+                wmma_bf_t a1 = do_m1 ? wmma_ld_bf(&sX[buf][(wm * 32 + 16 + l16) * LD + kk * 16], hi) : a0;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    wmma_bf_t b = wmma_ld_bf(&sW[buf][(wn * 64 + ni * 16 + l16) * LD + kk * 16], hi);
+                    acc[0][ni] = wmma_bf16(a0, b, acc[0][ni]);
+                    if (do_m1) acc[1][ni] = wmma_bf16(a1, b, acc[1][ni]);
+                }
+            }
+        }
+        if (kn < K) {
+            const int nb = buf ^ 1;
+            *reinterpret_cast<uint4*>(&sX[nb][r0 * LD + c8_0 * 8]) = rx0;
+            *reinterpret_cast<uint4*>(&sX[nb][r1 * LD + c8_1 * 8]) = rx1;
+            *reinterpret_cast<uint4*>(&sW[nb][r0 * LD + c8_0 * 8]) = rw0;
+            *reinterpret_cast<uint4*>(&sW[nb][r1 * LD + c8_1 * 8]) = rw1;
+            sync_lds();
+            buf = nb;
+        }
+    }
+
+    if (wm * 32 < tm) {
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            if (wm * 32 + mi * 16 >= tm) continue;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int gn = n_blk + wn * 64 + ni * 16 + wmma_acc_n(0, lane);
+                if (gn < N) {
+                    const float bv = bias ? bias[gn] : 0.0f;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int gm = m_blk + wm * 32 + mi * 16 + wmma_acc_m(r, lane);
+                        if (gm < M) Y[static_cast<size_t>(gm) * N + gn] = acc[mi][ni][r] + bv;
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)W_q8; (void)W_sc; (void)X_bf16; (void)bias; (void)Y; (void)M; (void)N; (void)K;
+#endif
+}
+
 // Multi-Gen Native Hardware BF16 WMMA GEMM (RDNA4 bf8 / RDNA3/3.5 bf16v) BM=64, BN=128, 256 threads (8 waves)!
 // Loads BF16 W directly via 128-bit uint4 into LDS with ZERO BF16->FP32->FP16 conversion!
 __global__ void __launch_bounds__(256) k_bf16_wmma_bf16_64x128(
