@@ -338,33 +338,48 @@ __device__ __noinline__ uint4 hip_gguf_decode_8_f16_call(uint32_t t, const uint8
 // sub-block (ib) and therefore the same d / sc / qh; that holds at the WMMA weight-tile call sites, where
 // col = k0 + q16 * 16 and k0 is a multiple of 32. d / sc / qh are read once here; the values are exactly the ones the
 // two hip_gguf_decode_8_f16() calls it replaces produce (same f32 products, same sign order, same FP16 pack).
+__device__ __forceinline__ uint2 hip_iq3s_grid_to_h2(uint32_t g) {
+    return make_uint2(
+        h2_pack(static_cast<float>(g & 255u), static_cast<float>((g >> 8) & 255u)),
+        h2_pack(static_cast<float>((g >> 16) & 255u), static_cast<float>(g >> 24)));
+}
+
 __device__ __forceinline__ void hip_iq3s_decode_16_f16_lds(
     const uint8_t* __restrict__ row, int col, float ext_scale,
-    const uint32_t* __restrict__ s_iq3s, uint4& out0, uint4& out1) {
+    const uint2* __restrict__ s_iq3s, uint4& out0, uint4& out1) {
     const int b = col >> 8, idx = col & 255;
     const uint8_t* blk = row + static_cast<size_t>(b) * 110u;
     const float d = iq_detail::ld_f16(blk);
     const int ib = idx >> 5, l = (idx >> 3) & 3;
     const uint32_t sc = blk[106 + (ib >> 1)];
     const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_scale;
+    const uint32_t db2 = h2_splat(db);
     const uint32_t qh = blk[66 + ib];
-    float w[16];
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const int lh = l + h;   // l and l + 1: the two 8-weight halves
-        const uint32_t g1 = s_iq3s[blk[2 + ib * 8 + 2 * lh]     | ((qh << (8 - 2 * lh)) & 256u)];
-        const uint32_t g2 = s_iq3s[blk[2 + ib * 8 + 2 * lh + 1] | ((qh << (7 - 2 * lh)) & 256u)];
-        const uint32_t sg = blk[74 + ib * 4 + lh];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float a = static_cast<float>((g1 >> (8 * j)) & 255u) * db;
-            const float c = static_cast<float>((g2 >> (8 * j)) & 255u) * db;
-            w[h * 8 + j]     = ((sg >> j) & 1u) ? -a : a;
-            w[h * 8 + j + 4] = ((sg >> (j + 4)) & 1u) ? -c : c;
-        }
+    const int qs_base = 2 + ib * 8 + 2 * l;
+    const int sg_base = 74 + ib * 4 + l;
+    {
+        const uint2 g1 = s_iq3s[blk[qs_base]     | ((qh << (8 - 2 * l)) & 256u)];
+        const uint2 g2 = s_iq3s[blk[qs_base + 1] | ((qh << (7 - 2 * l)) & 256u)];
+        const uint32_t sg = blk[sg_base];
+        const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+        const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+        const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+        const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+        out0 = make_uint4(h2_mul(g1.x, db2) ^ s01, h2_mul(g1.y, db2) ^ s23,
+                          h2_mul(g2.x, db2) ^ s45, h2_mul(g2.y, db2) ^ s67);
     }
-    out0 = make_uint4(h2_pack(w[0], w[1]), h2_pack(w[2], w[3]), h2_pack(w[4], w[5]), h2_pack(w[6], w[7]));
-    out1 = make_uint4(h2_pack(w[8], w[9]), h2_pack(w[10], w[11]), h2_pack(w[12], w[13]), h2_pack(w[14], w[15]));
+    {
+        const int l1 = l + 1;
+        const uint2 g1 = s_iq3s[blk[qs_base + 2] | ((qh << (8 - 2 * l1)) & 256u)];
+        const uint2 g2 = s_iq3s[blk[qs_base + 3] | ((qh << (7 - 2 * l1)) & 256u)];
+        const uint32_t sg = blk[sg_base + 1];
+        const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+        const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+        const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+        const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+        out1 = make_uint4(h2_mul(g1.x, db2) ^ s01, h2_mul(g1.y, db2) ^ s23,
+                          h2_mul(g2.x, db2) ^ s45, h2_mul(g2.y, db2) ^ s67);
+    }
 }
 
 // Fast GGUF_RAW -> FP16 unpack kernel (for hipBLASLt L3-resident expert GEMM)
@@ -3116,7 +3131,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
-        uint32_t iq3s[512];                  // 2,048 B (shared with sf4 LUT, zero extra LDS!)
+        uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
@@ -3136,8 +3151,8 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     } else if (desc.gu_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->gu_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
         }
     }
     __syncthreads();
@@ -3217,30 +3232,18 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
                 const uint32_t sc = blk[sc_off];
                 const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_sc;
                 const uint32_t qh = blk[qh_off];
-                const uint32_t g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
-                const uint32_t g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
+                const uint2 g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
+                const uint2 g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
                 const uint32_t sg = blk[sg_off];
                 const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
-                float x0, x1, x2, x3, x4, x5, x6, x7;
-                h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
-                h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-                float dot = 0.0f;
-                const float a0 = static_cast<float>(g1 & 255u);
-                const float a1 = static_cast<float>((g1 >> 8) & 255u);
-                const float a2 = static_cast<float>((g1 >> 16) & 255u);
-                const float a3 = static_cast<float>(g1 >> 24);
-                const float c0 = static_cast<float>(g2 & 255u);
-                const float c1 = static_cast<float>((g2 >> 8) & 255u);
-                const float c2 = static_cast<float>((g2 >> 16) & 255u);
-                const float c3 = static_cast<float>(g2 >> 24);
-                dot = fmaf((sg & 1u)   ? -a0 : a0, x0, dot);
-                dot = fmaf((sg & 2u)   ? -a1 : a1, x1, dot);
-                dot = fmaf((sg & 4u)   ? -a2 : a2, x2, dot);
-                dot = fmaf((sg & 8u)   ? -a3 : a3, x3, dot);
-                dot = fmaf((sg & 16u)  ? -c0 : c0, x4, dot);
-                dot = fmaf((sg & 32u)  ? -c1 : c1, x5, dot);
-                dot = fmaf((sg & 64u)  ? -c2 : c2, x6, dot);
-                dot = fmaf((sg & 128u) ? -c3 : c3, x7, dot);
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g1.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
+                dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
         } else {
@@ -3602,7 +3605,7 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
-        uint32_t iq3s[512];                  // 2,048 B (shared with sf4 LUT, zero extra LDS!)
+        uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
@@ -3622,8 +3625,8 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     } else if (desc.dn_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->dn_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
         }
     }
     __syncthreads();
@@ -3706,30 +3709,18 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 const uint32_t sc = blk[sc_off];
                 const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_sc;
                 const uint32_t qh = blk[qh_off];
-                const uint32_t g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
-                const uint32_t g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
+                const uint2 g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
+                const uint2 g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
                 const uint32_t sg = blk[sg_off];
                 const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (b << 8) + (lane << 3));
-                float x0, x1, x2, x3, x4, x5, x6, x7;
-                h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
-                h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-                float dot = 0.0f;
-                const float a0 = static_cast<float>(g1 & 255u);
-                const float a1 = static_cast<float>((g1 >> 8) & 255u);
-                const float a2 = static_cast<float>((g1 >> 16) & 255u);
-                const float a3 = static_cast<float>(g1 >> 24);
-                const float c0 = static_cast<float>(g2 & 255u);
-                const float c1 = static_cast<float>((g2 >> 8) & 255u);
-                const float c2 = static_cast<float>((g2 >> 16) & 255u);
-                const float c3 = static_cast<float>(g2 >> 24);
-                dot = fmaf((sg & 1u)   ? -a0 : a0, x0, dot);
-                dot = fmaf((sg & 2u)   ? -a1 : a1, x1, dot);
-                dot = fmaf((sg & 4u)   ? -a2 : a2, x2, dot);
-                dot = fmaf((sg & 8u)   ? -a3 : a3, x3, dot);
-                dot = fmaf((sg & 16u)  ? -c0 : c0, x4, dot);
-                dot = fmaf((sg & 32u)  ? -c1 : c1, x5, dot);
-                dot = fmaf((sg & 64u)  ? -c2 : c2, x6, dot);
-                dot = fmaf((sg & 128u) ? -c3 : c3, x7, dot);
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g1.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
+                dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
         } else {
@@ -4144,7 +4135,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
-        uint32_t iq3s[512];                  // 2,048 B (shared with sf4 LUT, zero extra LDS!)
+        uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
@@ -4168,8 +4159,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
     } else if (desc.gu_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->gu_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
         }
     }
     __syncthreads();
@@ -4253,30 +4244,18 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
                 const uint32_t sc = blk[sc_off];
                 const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_sc;
                 const uint32_t qh = blk[qh_off];
-                const uint32_t g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
-                const uint32_t g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
+                const uint2 g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
+                const uint2 g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
                 const uint32_t sg = blk[sg_off];
                 const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
-                float x0, x1, x2, x3, x4, x5, x6, x7;
-                h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
-                h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-                float dot = 0.0f;
-                const float a0 = static_cast<float>(g1 & 255u);
-                const float a1 = static_cast<float>((g1 >> 8) & 255u);
-                const float a2 = static_cast<float>((g1 >> 16) & 255u);
-                const float a3 = static_cast<float>(g1 >> 24);
-                const float c0 = static_cast<float>(g2 & 255u);
-                const float c1 = static_cast<float>((g2 >> 8) & 255u);
-                const float c2 = static_cast<float>((g2 >> 16) & 255u);
-                const float c3 = static_cast<float>(g2 >> 24);
-                dot = fmaf((sg & 1u)   ? -a0 : a0, x0, dot);
-                dot = fmaf((sg & 2u)   ? -a1 : a1, x1, dot);
-                dot = fmaf((sg & 4u)   ? -a2 : a2, x2, dot);
-                dot = fmaf((sg & 8u)   ? -a3 : a3, x3, dot);
-                dot = fmaf((sg & 16u)  ? -c0 : c0, x4, dot);
-                dot = fmaf((sg & 32u)  ? -c1 : c1, x5, dot);
-                dot = fmaf((sg & 64u)  ? -c2 : c2, x6, dot);
-                dot = fmaf((sg & 128u) ? -c3 : c3, x7, dot);
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g1.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
+                dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
         } else {
@@ -4543,7 +4522,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
-        uint32_t iq3s[512];                  // 2,048 B (shared with sf4 LUT, zero extra LDS!)
+        uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
@@ -4565,8 +4544,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
     } else if (desc.dn_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->dn_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
         }
     }
     __syncthreads();
@@ -4647,30 +4626,18 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
                 const uint32_t sc = blk[sc_off];
                 const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_sc;
                 const uint32_t qh = blk[qh_off];
-                const uint32_t g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
-                const uint32_t g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
+                const uint2 g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
+                const uint2 g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
                 const uint32_t sg = blk[sg_off];
                 const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (b << 8) + (lane << 3));
-                float x0, x1, x2, x3, x4, x5, x6, x7;
-                h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
-                h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-                float dot = 0.0f;
-                const float a0 = static_cast<float>(g1 & 255u);
-                const float a1 = static_cast<float>((g1 >> 8) & 255u);
-                const float a2 = static_cast<float>((g1 >> 16) & 255u);
-                const float a3 = static_cast<float>(g1 >> 24);
-                const float c0 = static_cast<float>(g2 & 255u);
-                const float c1 = static_cast<float>((g2 >> 8) & 255u);
-                const float c2 = static_cast<float>((g2 >> 16) & 255u);
-                const float c3 = static_cast<float>(g2 >> 24);
-                dot = fmaf((sg & 1u)   ? -a0 : a0, x0, dot);
-                dot = fmaf((sg & 2u)   ? -a1 : a1, x1, dot);
-                dot = fmaf((sg & 4u)   ? -a2 : a2, x2, dot);
-                dot = fmaf((sg & 8u)   ? -a3 : a3, x3, dot);
-                dot = fmaf((sg & 16u)  ? -c0 : c0, x4, dot);
-                dot = fmaf((sg & 32u)  ? -c1 : c1, x5, dot);
-                dot = fmaf((sg & 64u)  ? -c2 : c2, x6, dot);
-                dot = fmaf((sg & 128u) ? -c3 : c3, x7, dot);
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g1.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
+                dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
         } else {
@@ -5001,7 +4968,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma(
     __shared__ alignas(16) half_t sW[BN * LD];   // 18,432 B
     __shared__ union {
         half_t   e4m3[256];                      //   512 B (MX8 LUT)
-        uint32_t iq3s[512];                      // 2,048 B (IQ3_S grid LUT, shared with the MX8 LUT -> same LDS slot)
+        uint2    iq3s[512];                      // 4,096 B (pre-converted half2 IQ3_S grid LUT)
     } s_lut;
     auto& s_e4m3 = s_lut.e4m3;                   // 9,216 + 18,432 + 2,048 = 29,696 B (29.0 KB < 32 KB -> 2 WG/CU!)
 
@@ -5012,8 +4979,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma(
     } else if (desc.gu_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->gu_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
             sync_lds();
         }
     }
@@ -5283,7 +5250,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma(
     __shared__ alignas(16) half_t sW[BN * LD];
     __shared__ union {
         half_t   e4m3[256];                      //   512 B (MX8 LUT)
-        uint32_t iq3s[512];                      // 2,048 B (IQ3_S grid LUT, shared with the MX8 LUT -> same LDS slot)
+        uint2    iq3s[512];                      // 4,096 B (pre-converted half2 IQ3_S grid LUT)
     } s_lut;
     auto& s_e4m3 = s_lut.e4m3;
 
@@ -5294,8 +5261,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma(
     } else if (desc.dn_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->dn_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
             sync_lds();
         }
     }
@@ -7106,7 +7073,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_128(
     __shared__ alignas(16) half_t sW[BN * LD];   // 10,240 B
     __shared__ union {
         half_t   e4m3[256];                      //   512 B (MX8 LUT)
-        uint32_t iq3s[512];                      // 2,048 B (IQ3_S grid LUT, shared with the MX8 LUT -> same LDS slot)
+        uint2    iq3s[512];                      // 4,096 B (pre-converted half2 IQ3_S grid LUT)
     } s_lut;
     auto& s_e4m3 = s_lut.e4m3;
     __shared__ int32_t sTok[BM];                 //    512 B -> 22.5 KB
@@ -7118,8 +7085,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_128(
     } else if (desc.gu_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->gu_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
             sync_lds();
         }
     }
@@ -7336,7 +7303,7 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_128(
     __shared__ alignas(16) half_t sW[BN * LD];
     __shared__ union {
         half_t   e4m3[256];                      //   512 B (MX8 LUT)
-        uint32_t iq3s[512];                      // 2,048 B (IQ3_S grid LUT, shared with the MX8 LUT -> same LDS slot)
+        uint2    iq3s[512];                      // 4,096 B (pre-converted half2 IQ3_S grid LUT)
     } s_lut;
     auto& s_e4m3 = s_lut.e4m3;
 
@@ -7347,8 +7314,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_128(
     } else if (desc.dn_code == CODE_GGUF_RAW) {
         const HipGgufExpertHeader* hdr0 = reinterpret_cast<const HipGgufExpertHeader*>(desc.body);
         if (hdr0->dn_type == 21u) {
-            s_lut.iq3s[tid]       = strata::ink::kInkIq3SGrid[tid];
-            s_lut.iq3s[tid + 256] = strata::ink::kInkIq3SGrid[tid + 256];
+            s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
+            s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
             sync_lds();
         }
     }
