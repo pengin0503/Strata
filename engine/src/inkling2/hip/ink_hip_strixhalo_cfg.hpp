@@ -158,12 +158,50 @@ inline bool verify_strixhalo_device(int dev) noexcept {
     return pass;
 }
 
+inline std::atomic<int8_t>& rdna3_gate_slot(int dev) noexcept {
+    static std::atomic<int8_t> slots[16]{};
+    return slots[dev & 15];
+}
+
+inline bool verify_rdna3_gfx1101_device(int dev) noexcept {
+    if (dev < 0 || dev >= 16) return false;
+    const int8_t cached = rdna3_gate_slot(dev).load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
+
+    hipDeviceProp_t dp{};
+    if (hipGetDeviceProperties(&dp, dev) != hipSuccess) {
+        rdna3_gate_slot(dev).store(-1, std::memory_order_release);
+        return false;
+    }
+    const bool pass = strata::hip_uma::arch_is_exact(dp.gcnArchName, "gfx1101") && (dp.integrated == 0);
+    rdna3_gate_slot(dev).store(pass ? 1 : -1, std::memory_order_release);
+    return pass;
+}
+
 }  // namespace detail
 
 // Query Strix Halo opt-in configuration for a specific HIP ordinal `dev` (0..15).
 // Returns an all-false StrixHaloCfg with ZERO HIP calls when STRATA_INK_STRIXHALO is unset/0.
 inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int peer_dev = -1) noexcept {
     StrixHaloCfg cfg{};
+    // RX 7800 XT (gfx1101, discrete RDNA3) specialization: reuses Wave32/WMMA fused SWA prefill + Q8_G32 dense trunk.
+    // Controlled via STRATA_INK_RDNA3 (default 1), STRATA_INK_RDNA3_SWA_FUSED (default 1),
+    // STRATA_INK_RDNA3_CHUNK (default 2048), STRATA_INK_RDNA3_TRUNK_Q8 (default 1).
+    if (!ep2_active && detail::env_truthy("STRATA_INK_RDNA3", true) && detail::verify_rdna3_gfx1101_device(dev)) {
+        cfg.enabled = true;
+        cfg.default_set = false;
+        cfg.exact_mode = detail::env_truthy("STRATA_INK_RDNA3_EXACT", false);
+        cfg.wddm_flush_stride = detail::env_int("STRATA_INK_RDNA3_FLUSH", 8, 0, 48);
+        cfg.swa_fused = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_SWA_FUSED", true);
+        if (cfg.swa_fused) {
+            cfg.prefill_chunk = detail::env_int("STRATA_INK_RDNA3_CHUNK", 2048, 0, 8192);
+        } else {
+            cfg.prefill_chunk = detail::env_int("STRATA_INK_RDNA3_CHUNK", 0, 0, 8192);
+        }
+        cfg.trunk_q8 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_TRUNK_Q8", true);
+        return cfg;
+    }
+
     if (!detail::master_env_requested()) return cfg;
     if (ep2_active) {
         // Multi-GPU EP2: require BOTH ordinals to pass hardware verification independently
