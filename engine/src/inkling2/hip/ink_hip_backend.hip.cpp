@@ -5950,7 +5950,7 @@ private:
                 const bool all_f32 = (trunk_bf16_.count(c0 + ".down_weight") == 0 &&
                                       trunk_bf16_.count(c1 + ".down_weight") == 0 &&
                                       trunk_bf16_.count(c2 + ".down_weight") == 0);
-                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && B <= 16 && D <= 2304 && c_.gate_rank <= 64 && (D & 3) == 0 && (all_bf || all_f32)) {
+                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && (mem_info_.is_uma || B >= 4) && B <= 16 && D <= 2304 && c_.gate_rank <= 64 && (D & 3) == 0 && (all_bf || all_f32)) {
                     // Wave-7 Fusion 4: Collapse 3x loop_ctrl (rms + down + up) + rms_norm3 -> 1 single launch!
                     if (is_swa) q_in = mx3;
                     FPtr3 src_p = is_swa ? FPtr3{{in0, in0, in0}} : FPtr3{{in0, in1, in2}};
@@ -7854,7 +7854,7 @@ private:
                 const bool all_f32 = (trunk_bf16_.count(c0 + ".down_weight") == 0 &&
                                       trunk_bf16_.count(c1 + ".down_weight") == 0 &&
                                       trunk_bf16_.count(c2 + ".down_weight") == 0);
-                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && B <= 16 && D <= 2304 && c_.gate_rank <= 64 && (D & 3) == 0 && (all_bf || all_f32)) {
+                if (halo_ && !halo_->cfg.exact_mode && !exact_rows_ && (mem_info_.is_uma || B >= 4) && B <= 16 && D <= 2304 && c_.gate_rank <= 64 && (D & 3) == 0 && (all_bf || all_f32)) {
                     // Wave-7 Fusion 4: Collapse 3x loop_ctrl (rms + down + up) + rms_norm3 -> 1 single launch!
                     if (is_swa) q_in = mx3;
                     FPtr3 src_p = is_swa ? FPtr3{{in0, in0, in0}} : FPtr3{{in0, in1, in2}};

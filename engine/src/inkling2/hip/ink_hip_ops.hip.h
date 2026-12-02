@@ -1733,6 +1733,12 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
     const float* __restrict__ v_scales,     // nullptr or [n_phys_pages, 64]
     float* __restrict__ O_out,              // [M, n_q_heads, 128]
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    __shared__ float s_e4m3[256];
+    if constexpr (FP8_KV) {
+        s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
+        s_e4m3[threadIdx.x + 128] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x + 128));
+        __syncthreads();
+    }
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x * 4 + wave;
@@ -1764,19 +1770,20 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
         const size_t base = tok_base * elems + kv_off;
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
+        float ks = 1.0f, vs = 1.0f;
         if constexpr (FP8_KV) {
-            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
-            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+            ks = k_scales ? k_scales[tok_base] : 1.0f;
+            vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
-            k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
-            k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
-            k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
-            v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
-            v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
-            v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
-            v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
+            k0 = s_e4m3[kw & 0xFFu];
+            k1 = s_e4m3[(kw >> 8) & 0xFFu];
+            k2 = s_e4m3[(kw >> 16) & 0xFFu];
+            k3 = s_e4m3[(kw >> 24) & 0xFFu];
+            v0 = s_e4m3[vw & 0xFFu];
+            v1 = s_e4m3[(vw >> 8) & 0xFFu];
+            v2 = s_e4m3[(vw >> 16) & 0xFFu];
+            v3 = s_e4m3[(vw >> 24) & 0xFFu];
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -1785,16 +1792,18 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
         }
 
         float sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+        if constexpr (FP8_KV) sc *= ks;
         const int dist = cur_pos - kp;
         if (rb_row && dist < max_rel) sc += rb_row[dist];
 
         const float new_max = fmaxf(max_l, sc);
         const float alpha = __expf(max_l - new_max);
         const float beta = __expf(sc - new_max);
-        o0 = fmaf(o0, alpha, beta * v0);
-        o1 = fmaf(o1, alpha, beta * v1);
-        o2 = fmaf(o2, alpha, beta * v2);
-        o3 = fmaf(o3, alpha, beta * v3);
+        const float bv = FP8_KV ? (beta * vs) : beta;
+        o0 = fmaf(o0, alpha, bv * v0);
+        o1 = fmaf(o1, alpha, bv * v1);
+        o2 = fmaf(o2, alpha, bv * v2);
+        o3 = fmaf(o3, alpha, bv * v3);
         sum_exp = fmaf(sum_exp, alpha, beta);
         max_l = new_max;
     }
@@ -1831,6 +1840,12 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    __shared__ float s_e4m3[256];
+    if constexpr (FP8_KV) {
+        s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
+        s_e4m3[threadIdx.x + 128] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x + 128));
+        __syncthreads();
+    }
     const int wave = threadIdx.x >> 5;  // 0..3 split across KV sequence!
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x;
@@ -1862,19 +1877,20 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
         const size_t base = tok_base * elems + kv_off;
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
+        float ks = 1.0f, vs = 1.0f;
         if constexpr (FP8_KV) {
-            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
-            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+            ks = k_scales ? k_scales[tok_base] : 1.0f;
+            vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
-            k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
-            k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
-            k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
-            v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
-            v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
-            v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
-            v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
+            k0 = s_e4m3[kw & 0xFFu];
+            k1 = s_e4m3[(kw >> 8) & 0xFFu];
+            k2 = s_e4m3[(kw >> 16) & 0xFFu];
+            k3 = s_e4m3[(kw >> 24) & 0xFFu];
+            v0 = s_e4m3[vw & 0xFFu];
+            v1 = s_e4m3[(vw >> 8) & 0xFFu];
+            v2 = s_e4m3[(vw >> 16) & 0xFFu];
+            v3 = s_e4m3[(vw >> 24) & 0xFFu];
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -1883,16 +1899,18 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
         }
 
         float sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+        if constexpr (FP8_KV) sc *= ks;
         const int dist = cur_pos - kp;
         if (rb_row && dist < max_rel) sc += rb_row[dist];
 
         const float new_max = fmaxf(max_l, sc);
         const float alpha = __expf(max_l - new_max);
         const float beta = __expf(sc - new_max);
-        o0 = fmaf(o0, alpha, beta * v0);
-        o1 = fmaf(o1, alpha, beta * v1);
-        o2 = fmaf(o2, alpha, beta * v2);
-        o3 = fmaf(o3, alpha, beta * v3);
+        const float bv = FP8_KV ? (beta * vs) : beta;
+        o0 = fmaf(o0, alpha, bv * v0);
+        o1 = fmaf(o1, alpha, bv * v1);
+        o2 = fmaf(o2, alpha, bv * v2);
+        o3 = fmaf(o3, alpha, bv * v3);
         sum_exp = fmaf(sum_exp, alpha, beta);
         max_l = new_max;
     }
@@ -1948,6 +1966,12 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float* __restrict__ v_scales,
     float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    __shared__ float s_e4m3[256];
+    if constexpr (FP8_KV) {
+        s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
+        __syncthreads();
+    }
+
     const int wave = threadIdx.x >> 5;      // 0..7
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x;
@@ -1985,19 +2009,20 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
         const size_t base = tok_base * elems + kv_off;
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
+        float ks = 1.0f, vs = 1.0f;
         if constexpr (FP8_KV) {
-            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
-            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+            ks = k_scales ? k_scales[tok_base] : 1.0f;
+            vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
-            k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
-            k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
-            k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
-            v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
-            v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
-            v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
-            v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
+            k0 = s_e4m3[kw & 0xFFu];
+            k1 = s_e4m3[(kw >> 8) & 0xFFu];
+            k2 = s_e4m3[(kw >> 16) & 0xFFu];
+            k3 = s_e4m3[(kw >> 24) & 0xFFu];
+            v0 = s_e4m3[vw & 0xFFu];
+            v1 = s_e4m3[(vw >> 8) & 0xFFu];
+            v2 = s_e4m3[(vw >> 16) & 0xFFu];
+            v3 = s_e4m3[(vw >> 24) & 0xFFu];
         } else {
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
@@ -2006,16 +2031,18 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
         }
 
         float sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+        if constexpr (FP8_KV) sc *= ks;
         const int dist = cur_pos - kp;
         if (rb_row && dist < max_rel) sc += rb_row[dist];
 
         const float new_max = fmaxf(max_l, sc);
         const float alpha = __expf(max_l - new_max);
         const float beta = __expf(sc - new_max);
-        o0 = fmaf(o0, alpha, beta * v0);
-        o1 = fmaf(o1, alpha, beta * v1);
-        o2 = fmaf(o2, alpha, beta * v2);
-        o3 = fmaf(o3, alpha, beta * v3);
+        const float bv = FP8_KV ? (beta * vs) : beta;
+        o0 = fmaf(o0, alpha, bv * v0);
+        o1 = fmaf(o1, alpha, bv * v1);
+        o2 = fmaf(o2, alpha, bv * v2);
+        o3 = fmaf(o3, alpha, bv * v3);
         sum_exp = fmaf(sum_exp, alpha, beta);
         max_l = new_max;
     }
