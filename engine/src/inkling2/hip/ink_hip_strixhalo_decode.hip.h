@@ -1315,6 +1315,77 @@ __global__ void __launch_bounds__(256) k_q8_g32_gemv_halo(
     }
 }
 
+// Super-fused B=1 Q8_G32 O-proj + post-attention ShortConv4 + residual/block-boundary update.
+// Eliminates oproj/asc DRAM round-trips and ~104 WDDM kernel/memcpy launches per token (48 visits)!
+// Grid: ((D + 7) / 8), Block: 256
+__global__ void __launch_bounds__(256) k_q8_g32_gemv1_wo_sconv_halo(
+    const int8_t* __restrict__ W_q8,       // [D, K]
+    const half_t* __restrict__ W_sc,       // [D, K/32]
+    const int8_t* __restrict__ X_q8,       // [K]
+    const float* __restrict__ X_d,         // [K/32]
+    const float* __restrict__ static_w,    // [D, 4] FP32
+    const int32_t* __restrict__ slot_ids,  // [1]
+    uint16_t* __restrict__ hist_pool,      // [max_slots, 3, D] BF16
+    float* __restrict__ cur,               // [D] FP32 (updated in-place!)
+    float* __restrict__ blk_save,          // nullptr (cur += y) or [D] (blk_save=cur, cur=y)
+    int D, int K) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1101__)
+    return;
+#endif
+#pragma clang fp contract(off)
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * 8 + wave;
+    const int ng = K >> 5;
+
+    // Cache X_q8 (<=4096 B) and X_d (<=512 B) once in LDS for all 8 waves!
+    __shared__ alignas(16) int8_t sXq[4096];
+    __shared__ alignas(16) float  sXd[128];
+    const int k16 = K >> 4;
+    if (tid < k16) {
+        reinterpret_cast<uint4*>(sXq)[tid] = reinterpret_cast<const uint4*>(X_q8)[tid];
+    }
+    if (tid < ng) {
+        sXd[tid] = X_d[tid];
+    }
+    __syncthreads();
+
+    if (row >= D) return;
+    const int8_t* wr = W_q8 + static_cast<size_t>(row) * K;
+    const half_t* sr = W_sc + static_cast<size_t>(row) * ng;
+    float acc = 0.0f;
+    for (int k = lane * 16; k < K; k += 512) {
+        const uint4 w16 = *reinterpret_cast<const uint4*>(wr + k);
+        const uint4 x16 = *reinterpret_cast<const uint4*>(sXq + k);
+        const int g = k >> 5;
+        int dot = sdot4_i32(static_cast<int>(w16.x), static_cast<int>(x16.x), 0);
+        dot = sdot4_i32(static_cast<int>(w16.y), static_cast<int>(x16.y), dot);
+        dot = sdot4_i32(static_cast<int>(w16.z), static_cast<int>(x16.z), dot);
+        dot = sdot4_i32(static_cast<int>(w16.w), static_cast<int>(x16.w), dot);
+        acc = fmaf(static_cast<float>(dot), static_cast<float>(sr[g]) * sXd[g], acc);
+    }
+    const float x0 = wave32_sum(acc);
+    if (lane == 0) {
+        const int slot = slot_ids[0];
+        uint16_t* h_slot = hist_pool + static_cast<size_t>(slot) * 3 * D;
+        const float h0 = bf16_to_f32(h_slot[0 * D + row]);
+        const float h1 = bf16_to_f32(h_slot[1 * D + row]);
+        const float h2 = bf16_to_f32(h_slot[2 * D + row]);
+        const float4 sw = *reinterpret_cast<const float4*>(static_w + static_cast<size_t>(row) * 4);
+        const float y = (x0 + sw.x * h0 + sw.y * h1 + sw.z * h2 + sw.w * x0) * 0.44721359549995793f;
+        h_slot[0 * D + row] = h_slot[1 * D + row];
+        h_slot[1 * D + row] = h_slot[2 * D + row];
+        h_slot[2 * D + row] = f32_to_bf16(x0);
+        if (blk_save != nullptr) {
+            blk_save[row] = cur[row];
+            cur[row] = y;
+        } else {
+            cur[row] += y;
+        }
+    }
+}
+
 // =================================================================================================
 // WS5 (Opt-In Turbo): Slack-Bounded Pass 1 & 2 Tail Expert Skip (<= 6% cumulative sigmoid mass!)
 // Sets skipped expert IDs to -1 (ignored cleanly by k_moe_build_buckets & direct MoE kernels!)

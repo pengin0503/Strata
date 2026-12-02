@@ -6966,7 +6966,28 @@ private:
                                           ip < static_cast<int>(halo_->sf4_wo.size()) && halo_->sf4_wo[ip].ready);
             const bool use_halo_q8_wo = (!use_halo_sf4_wo && halo_ && halo_->cfg.trunk_q8 && (!exact_rows_ || halo_->cfg.free_bf16_trunk) &&
                                          ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready);
-            if (!use_halo_sf4_wo && !use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
+            if (use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 31) == 0) {
+                const auto& qm = halo_->q8_wo[ip];
+                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                float* bsave = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave);
+                    ++n_blocks;
+                }
+                int8_t* xq = reinterpret_cast<int8_t*>(halo_->d_q8_xq.dev_ptr);
+                float*  xd = reinterpret_cast<float*>(halo_->d_q8_xd.dev_ptr);
+                const int ng_tot = q_dim >> 5;
+                k_halo_q8_quant_x_g32<<<(ng_tot + 255) / 256, 256, 0, stream_>>>(aout, xq, xd, 1, q_dim);
+                k_q8_g32_gemv1_wo_sconv_halo<<<(D + 7) / 8, 256, 0, stream_>>>(
+                    reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr),
+                    reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr),
+                    xq, xd,
+                    reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                    cur, bsave, D, q_dim);
+            } else if (!use_halo_sf4_wo && !use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                 float* bsave = nullptr;
                 if (ip % c_.block_size == 0) {
