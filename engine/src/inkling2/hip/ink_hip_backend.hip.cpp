@@ -415,6 +415,29 @@ struct VisitKvPool {
         return true;
     }
 
+    // Brief 5: pre-size an empty pool to `target_pages` in one allocation, or leave it exactly as it is. Unlike grow_pool this
+    // never steps and never falls back to host-mapped memory: it is an optimisation (it keeps pool_gen from changing during the
+    // session, so the captured decode graph is not re-created), so every failure must leave today's lazy growth untouched. The
+    // caller has already checked free VRAM. Only the empty-pool case is used (alloc_slot runs before the first step); a pool
+    // that already grew keeps today's growth.
+    bool try_presize(int target_pages, hipStream_t /*st*/, std::string& err) {
+        target_pages = std::min(target_pages, max_slots * max_pages_per_slot);
+        if (target_pages <= cap_pages) return true;
+        if (cap_pages != 0 || host_offload) return false;
+        GpuBuffer nk, nv, nks, nvs;
+        if (!try_alloc_pool_buffers(target_pages, /*use_host_mapped=*/false, nk, nv, nks, nvs)) {
+            (void)hipGetLastError();
+            err = "KV pool pre-size allocation refused (" + std::to_string(target_pages) + " pages)";
+            return false;
+        }
+        free_gpu_buffer(k_pool); free_gpu_buffer(v_pool);
+        free_gpu_buffer(k_scales); free_gpu_buffer(v_scales);
+        k_pool = nk; v_pool = nv; k_scales = nks; v_scales = nvs;
+        cap_pages = target_pages;
+        ++pool_gen;
+        return true;
+    }
+
     bool ensure_page(int slot, int logical_page, hipStream_t st, std::string& err, size_t min_vram_headroom = 0) {
         if (logical_page < 0 || logical_page >= max_pages_per_slot) {
             err = "KV logical page out of range (" + std::to_string(logical_page) + " >= " + std::to_string(max_pages_per_slot) + ")";
@@ -2491,6 +2514,75 @@ public:
         return true;
     }
 
+    // Free VRAM the one-time KV pre-size must leave to the step: the same reservation the expert planner makes (runtime reserve
+    // + the batch scratch of the biggest prefill the guard allows + the OS/desktop margin), so a pre-sized session is never
+    // worse off than one that grew lazily after its scratch existed.
+    size_t kv_presize_reserve_bytes() const {
+        ink2::BatchGeom bg;
+        bg.hidden = c_.hidden; bg.n_head = c_.n_head; bg.head_dim = c_.head_dim; bg.n_kv = c_.n_kv;
+        bg.d_rel = c_.d_rel; bg.rel_extent = c_.rel_extent; bg.inter = c_.inter; bg.n_experts = c_.n_experts; bg.top_k = c_.top_k;
+        const int plan_chunk_cap = hip_eff_chunk_ > 0 ? hip_eff_chunk_ : 512;
+        const size_t scratch = estimate_batch_scratch_bytes(
+            bg, std::max(max_slots_, std::min(guard_.max_prefill_chunk, plan_chunk_cap)));
+        return mem_info_.reserve_bytes + scratch + (768ULL << 20);
+    }
+
+    // Brief 5 / investigation §1.5 item 2: pre-size the KV pools once, at the first slot allocation, so grow_pool never bumps
+    // pool_gen during the session and the decode graph (keyed on kv_gen_sum) is not re-captured at 1K, 2K, ... 128K.
+    //  - Global pools: this slot's maximum page count (the whole context it may reach).
+    //  - SWA ring pools: their fixed ring page count.  Contrary to the brief's hypothesis they do grow once today: the first
+    //    step grow_pool()s them to 16 pages and the ring's 17th page (at 1024 tokens, ring = swa_win + 64) then takes one more
+    //    grow_pool -> one more pool_gen bump.  Pre-sizing them to exactly the page count grow_pool() would reach changes when
+    //    the ring is allocated, not its size or its semantics.  Left lazy, the 1024-token hitch would survive Step 1.
+    // Fail soft: if the whole pre-size does not fit while still leaving the step its reservation, leave the pools empty and
+    // today's lazy growth runs unchanged.  Each group is all-or-nothing on its own, global pools first (the larger win).
+    // UMA is host-mapped and keeps today's growth; the opt-in R9700 path has its own bco_prewarm and is left untouched.
+    // With parallel > 1 the target is one slot's page count: a later slot's pages can still grow the pool once (the graph is
+    // keyed on the pooled generation sum, so that is one more capture, never a regression).
+    size_t kv_presize_pool_bytes(const VisitKvPool& p, int pages) const {
+        const size_t elem_b = p.is_fp8 ? 1u : 2u;
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * static_cast<size_t>(p.kv_dim) * elem_b;
+        const size_t sc_b = p.is_fp8 ? static_cast<size_t>(kKvPageTokens) * sizeof(float) : 0u;
+        return static_cast<size_t>(pages) * (2u * page_b + 2u * sc_b);
+    }
+
+    void presize_pool_group(std::vector<VisitKvPool>& pools, int pages, size_t reserve, const char* what, int ctx) {
+        if (pools.empty() || pages <= 0) return;
+        const size_t need = kv_presize_pool_bytes(pools[0], pages) * pools.size();
+        size_t vfree = 0, vtot = 0;
+        const bool have_v = (hipMemGetInfo(&vfree, &vtot) == hipSuccess);
+        if (!have_v || vfree < need + reserve) {
+            std::fprintf(stderr,
+                         "[ink-hip] %s KV pools left lazy (ctx=%d needs %d pages x %zu visits = %.0f MiB, free=%.0f MiB, reserve=%.0f MiB)\n",
+                         what, ctx, pages, pools.size(), static_cast<double>(need) / 1048576.0,
+                         have_v ? static_cast<double>(vfree) / 1048576.0 : 0.0, static_cast<double>(reserve) / 1048576.0);
+            return;
+        }
+        std::string perr;
+        for (auto& p : pools) {
+            if (!p.try_presize(pages, stream_, perr)) {
+                std::fprintf(stderr, "[ink-hip] %s KV pools left lazy: %s\n", what,
+                             perr.empty() ? "allocation refused" : perr.c_str());
+                return;
+            }
+        }
+        std::fprintf(stderr, "[ink-hip] %s KV pools pre-sized: %d pages/visit (%.0f MiB committed at slot allocation, ctx=%d)\n",
+                     what, pages, static_cast<double>(need) / 1048576.0, ctx);
+    }
+
+    void presize_kv(int max_ctx) {
+        if (mem_info_.is_uma || r9700_ != nullptr) return;
+        const size_t reserve = kv_presize_reserve_bytes();
+        if (!glob_pools_.empty()) {
+            const int pages = std::min(glob_pools_[0].max_pages_per_slot,
+                                       (max_ctx + kKvPageTokens - 1) / kKvPageTokens);
+            presize_pool_group(glob_pools_, pages, reserve, "Global", max_ctx);
+        }
+        if (!swa_pools_.empty()) {
+            presize_pool_group(swa_pools_, swa_pools_[0].max_pages_per_slot, reserve, "SWA", max_ctx);
+        }
+    }
+
     bool alloc_slot(int slot, int max_ctx, KvDtype /*kv_dtype*/, std::string& err) override {
         if (slot < 0 || slot >= max_slots_) {
             err = "hip: slot index out of range";
@@ -2501,6 +2593,11 @@ public:
         if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; df2_slot_reset(slot); }
         sl.allocated = true;
         sl.max_ctx = max_ctx;
+        // Brief 5: one attempt per session, before the first step ever grows a pool (all slots share the backend's context).
+        if (!kv_presize_attempted_) {
+            kv_presize_attempted_ = true;
+            presize_kv(max_ctx);
+        }
         sl.seq_len = 0;
         clear_slot_sconv(slot);
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
@@ -10731,6 +10828,7 @@ private:
     double df2_plain_ = 1.0;                               // > 0: a plain step is allowed when the window does not pay (--draft-plain, STRATA_INK_DFLASH2_PLAIN=0 turns it off)
     int max_slots_ = 1;
     int max_ctx_ = 32768;
+    bool kv_presize_attempted_ = false;   // Brief 5: the one-time KV pre-size at the first alloc_slot (fail soft, see presize_kv)
     int swa_ring_ = 1024;   // SWA KV ring positions per slot (init: window + batch span margin, see there)
     int swa_span_cap_ = 0;  // max tokens per forward_batch_chunk so the ring margin holds (0 = no extra cap)
 
