@@ -2002,11 +2002,13 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float* rb_row = rel_bias ? (rel_bias + (static_cast<size_t>(m) * n_q_heads + qh) * max_rel) : nullptr;
     const int32_t* pt_row = page_table + slot * max_pages_per_slot;
 
+    int ring_p = (swa_window > 0) ? ((sp_beg + wave) % swa_ring) : (sp_beg + wave);
     for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
-        const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
         const int phys = pt_row[ring_p >> 6];
         const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
         const size_t base = tok_base * elems + kv_off;
+        ring_p += 8;
+        if (swa_window > 0 && ring_p >= swa_ring) ring_p -= swa_ring;
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
         float ks = 1.0f, vs = 1.0f;
@@ -2134,11 +2136,13 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part_gqa(
     const int kv_off = kvh * 128 + d0;
     const int32_t* pt_row = page_table + slot * max_pages_per_slot;
 
+    int ring_p = (swa_window > 0) ? ((sp_beg + wave) % swa_ring) : (sp_beg + wave);
     for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
-        const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
         const int phys = pt_row[ring_p >> 6];
         const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
         const size_t base = tok_base * elems + kv_off;
+        ring_p += 8;
+        if (swa_window > 0 && ring_p >= swa_ring) ring_p -= swa_ring;
 
         float k0, k1, k2, k3, v0, v1, v2, v3;
         float ks = 1.0f, vs = 1.0f;
