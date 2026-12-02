@@ -47,6 +47,63 @@ def h2_mul(x: int, y: int) -> int:
     return h2_pack(a0, a1)
 
 
+# ---- models of the gfx1101 GSQ-RCO decode limbs (brief 3) ----
+def f32(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def h16_bits(x: float) -> int:
+    """FP16 round-to-nearest-even bits, overflowing to +-inf like the hardware (f32_to_f16_bits raises there)."""
+    if x != x:
+        return 0x7E00
+    if x > 65504.0:
+        return 0x7C00
+    if x < -65504.0:
+        return 0xFC00
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+def h16_val(bits: int) -> float:
+    return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
+
+
+def v_perm_b32(s0: int, s1: int, sel: int) -> int:
+    """AMD v_perm_b32: output byte i = byte (sel.b_i & 7) of {s1.b0..b3, s0.b0..b3}; bit 7 sign-extends."""
+    src = [(s1 >> (8 * i)) & 0xFF for i in range(4)] + [(s0 >> (8 * i)) & 0xFF for i in range(4)]
+    out = 0
+    for i in range(4):
+        b = (sel >> (8 * i)) & 0xFF
+        v = src[b & 7]
+        if b & 0x80:
+            v = 0xFF if (v & 0x80) else 0x00
+        out |= v << (8 * i)
+    return out
+
+
+# kvalues_iq4nl: the 16-entry non-linear IQ4_NL / IQ4_XS codebook
+IQ4NL = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+
+
+def iq4nl_perm4(nib4: int) -> int:
+    """ink_iq4nl_perm4(): four codebook values as signed bytes, one per nibble byte, in 3 v_perm_b32."""
+    l0, l1, h0, h1 = 0xBFAD9881, 0xF6EADDCF, 0x26190D01, 0x71594535
+    sel = nib4 & 0x07070707
+    lo = v_perm_b32(l1, l0, sel)
+    hi = v_perm_b32(h1, h0, sel)
+    return v_perm_b32(hi, lo, 0x03020100 | ((nib4 & 0x08080808) >> 1))
+
+
+def s8(x: int, i: int) -> int:
+    v = (x >> (8 * i)) & 0xFF
+    return v - 256 if v & 0x80 else v
+
+
+def signs8(s7: int) -> int:
+    """ink_iq_signs8(): the 8th sign bit of a 28-bit IQ2_XXS / IQ3_XXS sign field is the parity of the 7 stored bits."""
+    return s7 | ((bin(s7).count("1") & 1) << 7)
+
+
+
 class TestIQ3SBranchlessSignProof(unittest.TestCase):
     def test_exhaustive_fp16_xor_sign_masks_131072_cases(self):
         """Formally (exhaustively) prove branchless XOR sign-bit masks match scalar negation
@@ -109,12 +166,210 @@ class TestDxgiWddmBudgetProperty(unittest.TestCase):
                     self.assertEqual(out, max(0, eff_fr - (tot - budget)))
 
 
+class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
+    """Numerical equivalence of the gfx1101-only GSQ-RCO decode limbs added by brief 3.
+
+    IQ4_NL (type 20, w2) is proven bit-identical to hip_gguf_decode_8_f16's dequantisation; the IQ3_XXS (18) and
+    IQ2_XXS (16) limbs reproduce every extraction step (grid byte order, 7-bit sign field, 4-bit block scale) exactly
+    and use the shipped IQ3_S limb's deferred block scale: the codebook magnitudes stay integers and db is applied
+    once to the block's dot, so a weight differs from the generic path's FP16-rounded (magnitude * db) by at most that
+    one rounding step (2^-11 relative). Applying db in a half2 multiply and again in the fmaf would scale the block
+    by db^2; that is the regression the last test below pins.
+    """
+
+    def setUp(self):
+        self.codecs = (HIP_DIR / "ink_hip_codecs.hip.h").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _pack(a: float, b: float) -> int:
+        return h16_bits(a) | (h16_bits(b) << 16)
+
+    @staticmethod
+    def _grid(name: str, text: str, pattern: str = r"0x[0-9a-fA-F]+") -> list[int]:
+        m = re.search(re.escape(name) + r"\[[^\]]*\]\s*=\s*\{(.*?)\};", text, re.DOTALL)
+        assert m is not None, f"{name} not found"
+        return [int(v[:-3] if v.endswith("ull") else v, 16) for v in re.findall(pattern, m.group(1))]
+
+    def test_iq4nl_vperm_codebook_is_exhaustively_exact(self):
+        # every 4-byte pattern of 4-bit codes, both nibble halves: 3 v_perm_b32 == table lookup
+        for a in range(16):
+            for b in range(16):
+                for c in range(16):
+                    for d in range(16):
+                        word = a | (b << 8) | (c << 16) | (d << 24)
+                        got = iq4nl_perm4(word)
+                        self.assertEqual(s8(got, 0), IQ4NL[a])
+                        self.assertEqual(s8(got, 1), IQ4NL[b])
+                        self.assertEqual(s8(got, 2), IQ4NL[c])
+                        self.assertEqual(s8(got, 3), IQ4NL[d])
+        # the high-nibble limb uses (word >> 4) with no mask: only bits 0..3 of each byte may be read
+        for v in range(256):
+            q = v | (v << 8) | (v << 16) | (v << 24)
+            self.assertEqual(s8(iq4nl_perm4(q), 0), IQ4NL[v & 15])
+            self.assertEqual(s8(iq4nl_perm4(q >> 4), 0), IQ4NL[v >> 4])
+
+    def test_iq4nl_fast_chunk_is_bit_identical_to_generic_decode(self):
+        rng = random.Random(20261203)
+
+        def generic(blk: bytes, in32: int, ext: float) -> list[int]:
+            # hip_gguf_decode_8_f16 t == 20
+            d = f32(f16_bits_to_f32(int.from_bytes(blk[0:2], "little")) * ext)
+            qp = 2 + (in32 & 15)
+            qsh = 0 if in32 < 16 else 4
+            w = [f32(float(IQ4NL[(blk[qp + k] >> qsh) & 15]) * d) for k in range(8)]
+            return [self._pack(w[0], w[1]), self._pack(w[2], w[3]), self._pack(w[4], w[5]), self._pack(w[6], w[7])]
+
+        def fast(blk: bytes, in32: int, ext: float) -> list[int]:
+            # the new limb: 4 x uint16 NT loads, v_perm_b32 codebook, code * d in FP32, one FP16 pack
+            d = f32(f16_bits_to_f32(int.from_bytes(blk[0:2], "little")) * ext)
+            boff = 2 + (in32 & 15)
+            q0 = int.from_bytes(blk[boff:boff + 4], "little")
+            q1 = int.from_bytes(blk[boff + 4:boff + 8], "little")
+            n0 = q0 if in32 < 16 else q0 >> 4
+            n1 = q1 if in32 < 16 else q1 >> 4
+            cb = iq4nl_perm4(n0)
+            cb2 = iq4nl_perm4(n1)
+            w = [f32(float(s8(cb, i)) * d) for i in range(4)] + [f32(float(s8(cb2, i)) * d) for i in range(4)]
+            return [self._pack(w[0], w[1]), self._pack(w[2], w[3]), self._pack(w[4], w[5]), self._pack(w[6], w[7])]
+
+        for _ in range(20_000):
+            blk = bytes(rng.randrange(256) for _ in range(18))
+            in32 = rng.choice([0, 8, 16, 24])
+            ext = rng.choice([1.0, 0.5, 0.375, 1.0625, 1.0 / 3.0, rng.uniform(0.01, 4.0)])
+            self.assertEqual(fast(blk, in32, ext), generic(blk, in32, ext),
+                             f"IQ4_NL chunk mismatch blk={blk.hex()} in32={in32} ext={ext}")
+
+    def test_iq2_iq3_xxs_extractions_match_generic_decode(self):
+        rng = random.Random(20261204)
+        # 1. the 4-bit block scale of IQ3_XXS: sw = u16 at 66+4*ib+2, scale = sw >> 12 == aux32 >> 28
+        for _ in range(5_000):
+            aux32 = rng.randrange(1 << 32)
+            sw = (aux32 >> 16) & 0xFFFF
+            self.assertEqual(sw >> 12, aux32 >> 28)
+        # 2. the 7-bit sign field at bit 7*l: two byte reads at (7*l)>>3 shifted by (7*l)&7
+        for l in range(4):
+            byte_off = (7 * l) >> 3
+            shift = (7 * l) & 7
+            for _ in range(5_000):
+                word = rng.randrange(1 << 32)
+                s16 = (word >> (8 * byte_off)) & 0xFFFF
+                self.assertEqual((s16 >> shift) & 127, (word >> (7 * l)) & 127)
+        # 3. parity byte: the table the generic IQ3_XXS branch reads is s7 | (popcount(s7) & 1) << 7
+        txt = (ROOT / "engine" / "src" / "inkling2" / "cuda" / "ink_iq_grids.cuh").read_text(encoding="utf-8")
+        m = re.search(r"kInkKsignsIq2\[[^\]]*\]\s*=\s*\{(.*?)\};", txt, re.DOTALL)
+        ksigns = [int(v) for v in re.findall(r"\b\d+\b", m.group(1))]
+        self.assertEqual(len(ksigns), 128)
+        m = re.search(r"kHipIq3XxsSigns\[[^\]]*\]\s*=\s*\{(.*?)\};", self.codecs, re.DOTALL)
+        hip_signs = [int(v) for v in re.findall(r"\b\d+\b", m.group(1))]
+        self.assertEqual(hip_signs, ksigns)
+        for s7 in range(128):
+            self.assertEqual(signs8(s7), ksigns[s7], f"sign byte {s7}")
+        # 4. the LDS LUT conversion keeps the codebook byte order (low byte = first column)
+        grid32 = self._grid("kHipIq3XxsGrid", self.codecs)
+        grid64 = self._grid("kInkIq2XxsGrid", txt, r"0x[0-9a-fA-F]+ull")
+        self.assertEqual(len(grid32), 256)
+        self.assertEqual(len(grid64), 256)
+        rng = random.Random(7)
+        for _ in range(2_000):
+            # IQ3_XXS: hip_iq3s_grid_to_h2 -> uint2, four FP16 in column order
+            g = grid32[rng.randrange(256)]
+            got = [h2_pack(float((g >> 0) & 255), float((g >> 8) & 255)),
+                   h2_pack(float((g >> 16) & 255), float((g >> 24) & 255))]
+            got_vals = [h16_val(got[0]), h16_val(got[0] >> 16), h16_val(got[1]), h16_val(got[1] >> 16)]
+            self.assertEqual(got_vals, [float((g >> (8 * i)) & 255) for i in range(4)])
+            # IQ2_XXS: hip_iq2xxs_grid_to_h4 -> uint4, eight FP16 in column order
+            g64 = grid64[rng.randrange(256)]
+            got64 = [h2_pack(float((g64 >> (8 * i)) & 255), float((g64 >> (8 * (i + 1))) & 255)) for i in (0, 2, 4, 6)]
+            got64_vals = []
+            for word in got64:
+                got64_vals += [h16_val(word), h16_val(word >> 16)]
+            self.assertEqual(got64_vals, [float((g64 >> (8 * i)) & 255) for i in range(8)])
+
+    def test_iq2_iq3_xxs_deferred_scale_not_double_scaled(self):
+        """The two limbs mirror the shipped IQ3_S decode limb: integer codebook magnitudes + the sign XOR, and the block
+        scale applied once to the block's dot. A half2 multiply by db *and* the trailing fmaf(dot, db, acc) would scale
+        the block by db^2, so pin the absence of the half2 multiply."""
+        limbs = []
+        for marker in ("gt == 18u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101",
+                       "gt == 16u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101"):
+            for m in re.finditer(re.escape(marker) + r"(.*?)\n        \} else", self.codecs, re.DOTALL):
+                limbs.append(m.group(1))
+        self.assertEqual(len(limbs), 4, "IQ3_XXS/IQ2_XXS limbs: two w13 decode kernels each")
+        for body in limbs:
+            self.assertIn("acc = fmaf(dot, db, acc);", body)
+            self.assertNotIn("h2_mul(", body, "the block scale must not be applied twice (db * db)")
+            self.assertRegex(body, r"fdot2_f32\(g1?\.x \^ s01")
+
+    def test_iq2_iq3_xxs_deferred_scale_is_within_the_generic_weight_rounding(self):
+        """The two limbs keep the exact integer codebook values, XOR the sign bit, and scale the lane's 8-value dot once
+        with fmaf(dot, db, acc) -- the shipped IQ3_S decode form. hip_gguf_decode_8_f16 instead rounds (codebook * db) to
+        FP16 per weight, so the only difference is that rounding: |fast - generic| <= 2^-11 * sum|w*x| (FP16 unit
+        roundoff). Check the source shape (scale applied once, no per-weight LUT scale) and the numerical bound."""
+        txt = (ROOT / "engine" / "src" / "inkling2" / "cuda" / "ink_iq_grids.cuh").read_text(encoding="utf-8")
+        grid32 = self._grid("kHipIq3XxsGrid", self.codecs)
+        grid64 = self._grid("kInkIq2XxsGrid", txt, r"0x[0-9a-fA-F]+ull")
+
+        # the block scale is applied once, on the lane dot: no h2_mul / h2_splat in either w13 decode limb
+        direct = self.codecs[self.codecs.index("k_moe_direct_w13_situ("):self.codecs.index("__device__ __forceinline__ float w13_row_dot")]
+        self.assertEqual(direct.count("acc = fmaf(dot, db, acc);"), 3)   # IQ3_S 21, IQ3_XXS 18, IQ2_XXS 16
+        self.assertNotIn("h2_mul", direct)
+        self.assertGreaterEqual(self.codecs.count("acc = fmaf(dot, db, acc);"), 6)
+
+        rng = random.Random(20261205)
+        for name, grid, scale in (("IQ3_XXS", grid32, 0.5), ("IQ2_XXS", grid64, 0.25)):
+            worst = 0.0
+            for _ in range(40_000):
+                ext = rng.choice([1.0, 0.5, 0.75, 1.25, 1.0 / 3.0, 2.0])
+                d = h16_val((rng.randrange(1 << 16) & 0x03FF) | 0x0C00)   # a plausible per-block FP16 scale
+                s = rng.randrange(16)
+                db = f32(f32(f32(d * f32(0.5 + s)) * f32(scale)) * f32(ext))
+                g = grid[rng.randrange(256)]
+                sg = rng.randrange(256)
+                vals = [(-((g >> (8 * j)) & 255) if (sg >> j) & 1 else ((g >> (8 * j)) & 255)) for j in range(8)]
+                x = [h16_val(h16_bits(rng.uniform(-2.0, 2.0))) for _ in range(8)]
+                gen = 0.0
+                l1 = 0.0
+                for j in range(8):
+                    w = h16_val(h16_bits(f32(float(vals[j]) * db)))
+                    term = f32(w * x[j])
+                    gen = f32(gen + term)
+                    l1 += abs(term)
+                fast = 0.0
+                for j in range(8):
+                    fast = f32(fast + f32(float(vals[j]) * x[j]))
+                fast = f32(fast * db)      # fmaf(dot, db, acc) with acc = 0
+                if l1 > 0.0:
+                    worst = max(worst, abs(fast - gen) / l1)
+            self.assertLess(worst, 1e-3, f"{name} deferred-scale deviation {worst:.3e} (FP16 unit roundoff 4.88e-4)")
+
+
 class TestForkBugRegressionInvariants(unittest.TestCase):
     def setUp(self):
         self.codecs = (HIP_DIR / "ink_hip_codecs.hip.h").read_text(encoding="utf-8")
         self.backend = (HIP_DIR / "ink_hip_backend.hip.cpp").read_text(encoding="utf-8")
         self.cfg = (HIP_DIR / "ink_hip_strixhalo_cfg.hpp").read_text(encoding="utf-8")
         self.decode = (HIP_DIR / "ink_hip_strixhalo_decode.hip.h").read_text(encoding="utf-8")
+
+    def test_gfx1101_iq_fast_limbs_are_gated_and_dispatched(self):
+        # Brief 3 phase 1: IQ4_NL (20) in the w2 kernel, IQ3_XXS (18) + IQ2_XXS (16) in both w13 decode kernels.
+        # Every new limb must sit behind the gfx1101-only compile-time gate so other targets keep the generic decode.
+        self.assertIn("#define INK_IQ_FAST_GFX1101 1", self.codecs)
+        self.assertIn("#define INK_IQ_FAST_GFX1101 0", self.codecs)
+        self.assertIn('defined(__gfx1101__)', self.codecs)
+        self.assertIn("#define INK_IQ4NL_FAST_GFX1101 INK_IQ_FAST_GFX1101", self.codecs)
+        self.assertIn("#define INK_IQXXS_FAST_GFX1101 INK_IQ_FAST_GFX1101", self.codecs)
+        self.assertIn("dt == 20u && (inter & 31) == 0 && INK_IQ4NL_FAST_GFX1101", self.codecs)
+        self.assertGreaterEqual(self.codecs.count("gt == 18u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101"), 2)
+        self.assertGreaterEqual(self.codecs.count("gt == 16u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101"), 2)
+        # the pre-converted half2 LDS LUTs are built for those two types only behind the same gate
+        self.assertIn("INK_IQXXS_FAST_GFX1101 && hdr0->gu_type == 18u", self.codecs)
+        self.assertIn("INK_IQXXS_FAST_GFX1101 && hdr0->gu_type == 16u", self.codecs)
+        # IQ4_NL codebook resolved with v_perm_b32, not a per-lane __constant__ read
+        self.assertIn("__builtin_amdgcn_perm", self.codecs)
+        self.assertIn("ink_iq4nl_perm4", self.codecs)
+        # NT dispatch for the w2 kernel at B = 1, next to the existing w13 one
+        self.assertIn("k_moe_direct_w2_par<0, 0, 1, false, true>", self.backend)
+        self.assertIn("k_moe_direct_w13_situ<true>", self.backend)
 
     def test_bug1_k_moe_direct_w2_par_has_perm_parameter(self):
         m = re.search(r"k_moe_direct_w2_par\s*\(.*?const int32_t\* __restrict__ perm = nullptr\)\s*\{", self.codecs, re.DOTALL)

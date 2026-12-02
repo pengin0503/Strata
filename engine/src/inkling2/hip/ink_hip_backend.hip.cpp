@@ -7186,6 +7186,10 @@ private:
                     const half_t* act = reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr);
                     k_moe_direct_w2_par<2304, 1152, 4><<<dim3(2304 / 32, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, act, y_part, B, c_.top_k, D, c_.inter);
+                } else if (nt_moe_gfx1101_ && B == 1) {
+                    k_moe_direct_w2_par<0, 0, 1, false, true><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                        y_part, B, c_.top_k, D, c_.inter);
                 } else {
                     k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),

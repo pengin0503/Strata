@@ -344,6 +344,15 @@ __device__ __forceinline__ uint2 hip_iq3s_grid_to_h2(uint32_t g) {
         h2_pack(static_cast<float>((g >> 16) & 255u), static_cast<float>(g >> 24)));
 }
 
+// One IQ2_XXS codebook entry (8 magnitude bytes, low byte = value 0) as four half2 (8 x FP16), for the LDS LUT below.
+__device__ __forceinline__ uint4 hip_iq2xxs_grid_to_h4(uint64_t g) {
+    return make_uint4(
+        h2_pack(static_cast<float>(g & 255u), static_cast<float>((g >> 8) & 255u)),
+        h2_pack(static_cast<float>((g >> 16) & 255u), static_cast<float>((g >> 24) & 255u)),
+        h2_pack(static_cast<float>((g >> 32) & 255u), static_cast<float>((g >> 40) & 255u)),
+        h2_pack(static_cast<float>((g >> 48) & 255u), static_cast<float>((g >> 56) & 255u)));
+}
+
 __device__ __forceinline__ void hip_iq3s_decode_16_f16_lds(
     const uint8_t* __restrict__ row, int col, float ext_scale,
     const uint2* __restrict__ s_iq3s, uint4& out0, uint4& out1) {
@@ -3123,6 +3132,76 @@ __device__ __forceinline__ float ink_ld_f16_nt(const uint8_t* p) {
     return iq_detail::ld_f16(p);
 }
 
+// 2-byte non-temporal read (weight streams, gfx1101 MALL bypass). Only used at even byte offsets of the expert bodies
+// (every GGUF_RAW down body starts 32-B aligned and both block strides used here are even), so the alignment of a
+// uint16_t load holds.
+template <bool kNT>
+__device__ __forceinline__ uint32_t ink_ld_u16_nt(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    if constexpr (kNT) return __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+#endif
+    return iq_detail::ld_u16(p);
+}
+
+// Fork gate for every dedicated GSQ-RCO decode limb added below (IQ4_NL 20, IQ2_XXS 16, IQ3_XXS 18): the fork targets
+// gfx1101 only, so every other target keeps hip_gguf_decode_8_f16 / hip_iq_decode_8 exactly as before. A preprocessor
+// constant (not a runtime test) so `cond && INK_IQ_FAST_GFX1101` folds away at every optimisation level and the limb is
+// not even emitted elsewhere. Same style as the __gfx1101__ guards on the NT helpers above. Define it to 0 on the compiler
+// command line (-DINK_IQ_FAST_GFX1101=0) to build the generic decode for a parity / A-B arm.
+#ifndef INK_IQ_FAST_GFX1101
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+#define INK_IQ_FAST_GFX1101 1
+#else
+#define INK_IQ_FAST_GFX1101 0
+#endif
+#endif
+// Per-limb overrides for the parity / A-B arms, both defaulting to the master gate: -DINK_IQ4NL_FAST_GFX1101=0 keeps only the
+// w13 limbs, -DINK_IQXXS_FAST_GFX1101=0 keeps only the w2 IQ4_NL limb (the S1-only arm, whose w2 partials must be
+// bit-identical to the generic build).
+#ifndef INK_IQ4NL_FAST_GFX1101
+#define INK_IQ4NL_FAST_GFX1101 INK_IQ_FAST_GFX1101
+#endif
+#ifndef INK_IQXXS_FAST_GFX1101
+#define INK_IQXXS_FAST_GFX1101 INK_IQ_FAST_GFX1101
+#endif
+
+// IQ4_NL / IQ4_XS codebook bytes for four 4-bit codes, one code per byte in bits 0..3 (byte order = column order).
+// Three v_perm_b32 (2-cycle RDNA3 byte selects, no LDS): the 16-entry non-linear table lives in four immediates, because a
+// kHipIq4NlF32[] read with a different index in every lane is serialised 8 to 16 ways per wave (same reason the CUDA
+// path uses ink_iq4nl_lut4). Selector byte i of a v_perm picks byte (byte&7) of {second arg, first arg}; bit 3 of each
+// code (0x08) rides along as the 0x04 half-select so that four values come out of the two 8-entry halves.
+__device__ __forceinline__ uint32_t ink_iq4nl_perm4(uint32_t nib4) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    constexpr uint32_t L0 = 0xBFAD9881u, L1 = 0xF6EADDCFu;   // entries 0..3, 4..7   (-127 -104 -83 -65 | -49 -35 -22 -10)
+    constexpr uint32_t H0 = 0x26190D01u, H1 = 0x71594535u;   // entries 8..11, 12..15 (1 13 25 38 | 53 69 89 113)
+    const uint32_t sel = nib4 & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(L1, L0, sel);   // selector bytes 0..3 pick L0, 4..7 pick L1
+    const uint32_t hi = __builtin_amdgcn_perm(H1, H0, sel);
+    return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((nib4 & 0x08080808u) >> 1));
+#else
+    return (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(kHipIq4NlF32[(nib4 >>  0) & 15u])))       ) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(kHipIq4NlF32[(nib4 >>  8) & 15u]))) <<  8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(kHipIq4NlF32[(nib4 >> 16) & 15u]))) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(kHipIq4NlF32[(nib4 >> 24) & 15u]))) << 24);
+#endif
+}
+
+// Four IQ4_NL codebook bytes -> two half2. Each weight is the generic path's own expression, kHipIq4NlF32[code] * d in
+// FP32 followed by one FP16 pack (h2_pack), so these halves are bit-identical to hip_gguf_decode_8_f16's.
+__device__ __forceinline__ uint2 ink_iq4nl_scale4(uint32_t cb, float d) {
+    return make_uint2(
+        h2_pack(static_cast<float>(static_cast<int8_t>(cb & 0xFFu))        * d,
+                static_cast<float>(static_cast<int8_t>((cb >>  8) & 0xFFu)) * d),
+        h2_pack(static_cast<float>(static_cast<int8_t>((cb >> 16) & 0xFFu)) * d,
+                static_cast<float>(static_cast<int8_t>((cb >> 24) & 0xFFu)) * d));
+}
+
+// Sign byte of a 28-bit IQ2_XXS / IQ3_XXS sign field (7 bits per 8 values), the parity bit supplying the 8th. Equal to
+// kHipIq3XxsSigns[s] / kInkKsignsIq2[s] for every s < 128 (= s | (popcount(s) & 1) << 7), without the 128-B table read.
+__device__ __forceinline__ uint32_t ink_iq_signs8(uint32_t s7) {
+    return s7 | ((static_cast<uint32_t>(__builtin_popcount(s7)) & 1u) << 7);
+}
+
 // Stage 1: Fused w13 + SITU across all (b, k) active expert selections (ZERO host sync!)
 // Wave-6: LDS-cached sX[D] (4.6 KB shared by all 8 waves) + 1 KB SF4 LUT + zero-switch S2_K/S3_K hot loops!
 // Grid: ((inter + 3) / 4, B * top_k), Block: 256 (8 waves = 4 pairs of (even=gate, odd=up)!)
@@ -3154,6 +3233,8 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
         uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
+        uint2    iq3xxs[256];                // 2,048 B (pre-converted half2 IQ3_XXS grid LUT!)
+        uint4    iq2xxs[256];                // 4,096 B (pre-converted half2 IQ2_XXS 8-value grid LUT!)
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
@@ -3175,6 +3256,12 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
         if (hdr0->gu_type == 21u) {
             s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
             s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
+        } else if (INK_IQXXS_FAST_GFX1101 && hdr0->gu_type == 18u) {
+            // IQ3_XXS: its own 256 x 4-byte grid table (4 magnitudes each) -> 4 FP16 per entry (2,048 B).
+            s_lut.iq3xxs[tid] = hip_iq3s_grid_to_h2(kHipIq3XxsGrid[tid]);
+        } else if (INK_IQXXS_FAST_GFX1101 && hdr0->gu_type == 16u) {
+            // IQ2_XXS: 256 x 8-byte grid entries (8 magnitudes each) -> 8 FP16 per entry (4,096 B, the union's largest).
+            s_lut.iq2xxs[tid] = hip_iq2xxs_grid_to_h4(strata::ink::kInkIq2XxsGrid[tid]);
         }
     }
     __syncthreads();
@@ -3266,6 +3353,70 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
                 dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
                 dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
                 dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 18u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ3_XXS path, same shape as the IQ3_S one above: pre-converted half2 grid LDS LUT, one 32-bit sign/scale
+            // word per 32-value sub-block (4 x 7-bit sign fields + the 4-bit scale), branchless sign XOR, and the block scale
+            // applied once to the 8-value dot. As in the IQ3_S limb, a weight here is the exact integer codebook value and
+            // the generic path instead rounds (codebook * db) to FP16 per weight, so the two differ by the generic path's own
+            // weight rounding: |fast - generic| <= 2^-11 * sum|w*x| (FP16 unit roundoff; see SUMMARY.md for the measured model).
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + ib * 8 + 2 * l;
+            const int ss_off = 66 + ib * 4;
+            const int s7_sh  = 7 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 98u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t aux32 = ink_ld_u16_nt<kNT>(blk + ss_off) | (ink_ld_u16_nt<kNT>(blk + ss_off + 2) << 16);
+                const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f * ext_sc;
+                const uint32_t sg = ink_iq_signs8((aux32 >> s7_sh) & 127u);
+                const uint2 g1 = s_lut.iq3xxs[ink_ld_u8_nt<kNT>(blk + qs_off)];
+                const uint2 g2 = s_lut.iq3xxs[ink_ld_u8_nt<kNT>(blk + qs_off + 1)];
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g1.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
+                dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 16u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ2_XXS path: as IQ3_XXS, but one 8-value codebook entry per lane (uint4 = 8 x FP16 from LDS) and the
+            // 0.25 scale of the format. Grid code = byte l of the sub-block's 4 grid bytes, sign field = bits 7*l .. 7*l+6
+            // of the sub-block's second 32-bit word.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + ib * 8;
+            const int ss_off = 6 + ib * 8;
+            const int s7_byte = (7 * l) >> 3;
+            const int s7_sh   = (7 * l) & 7;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 66u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t sw = ink_ld_u16_nt<kNT>(blk + ss_off + 2);
+                const float db = d * (0.5f + static_cast<float>(sw >> 12)) * 0.25f * ext_sc;
+                // The 7-bit sign field starts at bit 7*l, i.e. at a byte offset of 0, 0, 1 or 2: two byte reads keep the
+                // load 1-byte aligned for the l = 2 case (odd byte offset).
+                const uint32_t s16 = ink_ld_u8_nt<kNT>(blk + ss_off + s7_byte) |
+                                     (ink_ld_u8_nt<kNT>(blk + ss_off + s7_byte + 1) << 8);
+                const uint32_t sg = ink_iq_signs8((s16 >> s7_sh) & 127u);
+                const uint4 g = s_lut.iq2xxs[ink_ld_u8_nt<kNT>(blk + qs_off + l)];
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g.z ^ s45, xv.z, dot);
+                dot = fdot2_f32(g.w ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
         } else {
@@ -3590,7 +3741,8 @@ __global__ void __launch_bounds__(256) k_moe_pairs_by_expert(const int32_t* __re
 // LDS-cached sA[1152] (2.3 KB shared by all 8 waves), 1 KB SF4 LUT, zero-switch S2_K/S3_K hot loops!
 // Grid: ((D + 7) / 8, B * top_k), Block: 256
 // KD / KI > 0 fix D / inter at compile time (they must equal the D / inter passed) and KRPW rows per wave: same arithmetic.
-template <int KD = 0, int KI = 0, int KRPW = 1, bool kPerm = false>
+// kNT (gfx1101 only) streams the expert weights with non-temporal loads, as k_moe_direct_w13_situ<true> does.
+template <int KD = 0, int KI = 0, int KRPW = 1, bool kPerm = false, bool kNT = false>
 __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     const GpuExpertDesc* __restrict__ exps,   // [128]
     const int32_t* __restrict__ topk_ids,     // [B, top_k]
@@ -3744,6 +3896,32 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
                 dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
+            }
+        } else if (dt == 20u && (inter & 31) == 0 && INK_IQ4NL_FAST_GFX1101) {
+            // Fast IQ4_NL (type 20) path: 32-value blocks (FP16 scale + 16 nibble bytes), 8 consecutive weights per
+            // iteration, the 16-entry non-linear codebook resolved with v_perm_b32 (no LDS, no per-lane __constant__ read),
+            // NT weight reads on gfx1101. This limb is bit-identical to the generic path: every weight is the generic
+            // expression (codebook value * the same FP32 d = FP16 scale * dn_scale) followed by the same FP16 pack, and the
+            // fdot2 chain keeps the generic accumulation order (seeded from acc, one chunk of 8 per lane step).
+            const float ext_sc = hdr->dn_scale;
+            const int n8q = inter >> 3;
+            for (int u = lane; u < n8q; u += 32) {
+                const int col = u << 3;
+                const int in32 = col & 31;
+                const uint8_t* blk = wr + static_cast<size_t>(col >> 5) * 18u;
+                const float d = ink_ld_f16_nt<kNT>(blk) * ext_sc;
+                const int boff = 2 + (in32 & 15);            // 2 or 10: this chunk's 8 nibble bytes (low or high half)
+                const uint32_t q0 = ink_ld_u16_nt<kNT>(blk + boff)     | (ink_ld_u16_nt<kNT>(blk + boff + 2) << 16);
+                const uint32_t q1 = ink_ld_u16_nt<kNT>(blk + boff + 4) | (ink_ld_u16_nt<kNT>(blk + boff + 6) << 16);
+                const uint32_t n0 = (in32 < 16) ? q0 : (q0 >> 4);
+                const uint32_t n1 = (in32 < 16) ? q1 : (q1 >> 4);
+                const uint2 w01 = ink_iq4nl_scale4(ink_iq4nl_perm4(n0), d);
+                const uint2 w23 = ink_iq4nl_scale4(ink_iq4nl_perm4(n1), d);
+                const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (u << 3));
+                float dot = fdot2_f32(w01.x, xv.x, acc);
+                dot = fdot2_f32(w01.y, xv.y, dot);
+                dot = fdot2_f32(w23.x, xv.z, dot);
+                acc = fdot2_f32(w23.y, xv.w, dot);
             }
         } else {
             for (int u = lane; u < n8; u += 32) {
@@ -4159,6 +4337,8 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
     __shared__ union {
         struct { uint32_t pair[256]; float sc[256]; } sf4;
         uint2    iq3s[512];                  // 4,096 B (pre-converted half2 IQ3_S grid LUT!)
+        uint2    iq3xxs[256];                // 2,048 B (pre-converted half2 IQ3_XXS grid LUT!)
+        uint4    iq2xxs[256];                // 4,096 B (pre-converted half2 IQ2_XXS 8-value grid LUT!)
     } s_lut;
     auto& s_sf4_pair = s_lut.sf4.pair;
     auto& s_sf4_sc   = s_lut.sf4.sc;
@@ -4184,6 +4364,12 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
         if (hdr0->gu_type == 21u) {
             s_lut.iq3s[tid]       = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid]);
             s_lut.iq3s[tid + 256] = hip_iq3s_grid_to_h2(strata::ink::kInkIq3SGrid[tid + 256]);
+        } else if (INK_IQXXS_FAST_GFX1101 && hdr0->gu_type == 18u) {
+            // IQ3_XXS: its own 256 x 4-byte grid table (4 magnitudes each) -> 4 FP16 per entry (2,048 B).
+            s_lut.iq3xxs[tid] = hip_iq3s_grid_to_h2(kHipIq3XxsGrid[tid]);
+        } else if (INK_IQXXS_FAST_GFX1101 && hdr0->gu_type == 16u) {
+            // IQ2_XXS: 256 x 8-byte grid entries (8 magnitudes each) -> 8 FP16 per entry (4,096 B, the union's largest).
+            s_lut.iq2xxs[tid] = hip_iq2xxs_grid_to_h4(strata::ink::kInkIq2XxsGrid[tid]);
         }
     }
     __syncthreads();
@@ -4279,6 +4465,64 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
                 dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
                 dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
                 dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 18u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ3_XXS path: as the IQ3_S limb above (LDS half2 grid LUT, 28-bit sign/scale word, sign XOR, one deferred
+            // block scale on the dot; the same already-accepted deviation as that limb).
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + ib * 8 + 2 * l;
+            const int ss_off = 66 + ib * 4;
+            const int s7_sh  = 7 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 98u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t aux32 = ink_ld_u16_nt<kNT>(blk + ss_off) | (ink_ld_u16_nt<kNT>(blk + ss_off + 2) << 16);
+                const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f * ext_sc;
+                const uint32_t sg = ink_iq_signs8((aux32 >> s7_sh) & 127u);
+                const uint2 g1 = s_lut.iq3xxs[ink_ld_u8_nt<kNT>(blk + qs_off)];
+                const uint2 g2 = s_lut.iq3xxs[ink_ld_u8_nt<kNT>(blk + qs_off + 1)];
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g1.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g1.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
+                dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 16u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ2_XXS path: one 8-value codebook entry per lane (uint4 = 8 x FP16 from LDS), 0.25 scale, sign field
+            // bits 7*l .. 7*l+6 of the sub-block's second 32-bit word.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + ib * 8;
+            const int ss_off = 6 + ib * 8;
+            const int s7_byte = (7 * l) >> 3;
+            const int s7_sh   = (7 * l) & 7;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 66u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t sw = ink_ld_u16_nt<kNT>(blk + ss_off + 2);
+                const float db = d * (0.5f + static_cast<float>(sw >> 12)) * 0.25f * ext_sc;
+                const uint32_t s16 = ink_ld_u8_nt<kNT>(blk + ss_off + s7_byte) |
+                                     (ink_ld_u8_nt<kNT>(blk + ss_off + s7_byte + 1) << 8);
+                const uint32_t sg = ink_iq_signs8((s16 >> s7_sh) & 127u);
+                const uint4 g = s_lut.iq2xxs[ink_ld_u8_nt<kNT>(blk + qs_off + l)];
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g.z ^ s45, xv.z, dot);
+                dot = fdot2_f32(g.w ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
         } else {
