@@ -30,6 +30,15 @@
 #include "strata/quant/sk_codecs.hpp"
 #if defined(__linux__)
 #include "strata/platform/numa_balancing.hpp"
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
 #endif
 
 #include <algorithm>
@@ -1410,6 +1419,44 @@ public:
             if (hipMemGetInfo(&fr_now, &tot_now) == hipSuccess) {
                 uint64_t eff_fr = fr_now, eff_tot = tot_now;
                 effective_uma_memory(mem_info_.is_uma, fr_now, tot_now, eff_fr, eff_tot);
+#if defined(_WIN32)
+                // Phase 1 (Windows WDDM DXGI budget): account for per-process DXGI video memory budget so allocations
+                // stay inside the WDDM local segment budget and avoid silent PCIe paging cliffs (STRATA_WDDM_BUDGET=0 disables).
+                {
+                    const char* wddm_ev = std::getenv("STRATA_WDDM_BUDGET");
+                    const bool wddm_on = !(wddm_ev && std::atoi(wddm_ev) == 0);
+                    if (wddm_on && !mem_info_.is_uma && tot_now > 0) {
+                        hipDeviceProp_t dp{};
+                        if (hipGetDeviceProperties(&dp, gpu0_id_) == hipSuccess) {
+                            LUID luid{};
+                            std::memcpy(&luid, dp.luid, sizeof(luid));
+                            using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+                            static HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+                            const auto create = dxgi ? reinterpret_cast<CreateFactory>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1"))) : nullptr;
+                            IDXGIFactory4* factory = nullptr;
+                            if (create && SUCCEEDED(create(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) && factory) {
+                                IDXGIAdapter3* adapter = nullptr;
+                                if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter))) && adapter) {
+                                    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+                                    if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+                                        local.Budget > 0 && local.Budget < tot_now) {
+                                        const uint64_t withheld = static_cast<uint64_t>(tot_now) - static_cast<uint64_t>(local.Budget);
+                                        const uint64_t dxgi_fr = eff_fr > withheld ? (eff_fr - withheld) : 0u;
+                                        std::fprintf(stderr, "[ink-hip] Windows WDDM DXGI budget: %llu / %llu MiB (current usage %llu MiB, withheld %llu MiB; STRATA_WDDM_BUDGET=0 to disable)\n",
+                                                     static_cast<unsigned long long>(local.Budget >> 20),
+                                                     static_cast<unsigned long long>(tot_now >> 20),
+                                                     static_cast<unsigned long long>(local.CurrentUsage >> 20),
+                                                     static_cast<unsigned long long>(withheld >> 20));
+                                        eff_fr = dxgi_fr;
+                                    }
+                                    adapter->Release();
+                                }
+                                factory->Release();
+                            }
+                        }
+                    }
+                }
+#endif
                 const size_t keep = mem_info_.reserve_bytes + kv_est + scratch_est + (768ULL << 20);
                 const size_t by_free = eff_fr > keep ? static_cast<size_t>(eff_fr - keep) : 0u;
                 if (by_free < vram_budget) {
