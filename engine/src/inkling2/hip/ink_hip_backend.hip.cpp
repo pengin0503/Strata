@@ -1040,7 +1040,7 @@ public:
         bool dec780 = false;
         if (const char* ev = std::getenv("STRATA_INK_DECODE_780M"); ev && *ev) dec780 = (ev[0] != '0');
         moe_fixed_shape_ = dec780 && c_.hidden == 2304 && c_.inter == 1152;
-        unembed_one_row_lds_ = dec780;
+        unembed_one_row_lds_ = dec780 || is_gfx1101;
         attn_gqa3_ = dec780 && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
         // Prompt attention with the 3 query heads of a KV head in one block (PR #7443 part) and FP8 dense prefill copy (PR #7445).
         prompt780_ = attn_gqa3_;
@@ -10689,12 +10689,19 @@ private:
     // taken (switched off, or a table that is not S_K / too wide), the caller launches k_unembed_softcap instead.
     bool launch_unembed_one(const GpuPackedTensor& pk, const float* h_norm, int V, int D) {
         const int fmt = pk.info.fmt;
-        if (!unembed_one_row_lds_ || fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 || (D & 255) != 0 || D > 16 * 256) return false;
-        const dim3 grid((V + 31) / 32);   // 8 waves x 4 vocab rows
+        if (!unembed_one_row_lds_) return false;
         const auto* w = pk.buf.dev_ptr;
         const auto* wi = reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
         float* out = reinterpret_cast<float*>(sc_logits_.dev_ptr);
         const float cap = c_.logit_softcap;
+        if (fmt == 100 && (D & 15) == 0 && D <= 4096 && (pk.info.rows() & 3) == 0) {
+            const dim3 grid((V + 31) / 32);   // 8 waves x 4 vocab rows
+            k_unembed_softcap_one_q8row<4><<<grid, 256, 0, stream_>>>(
+                w, static_cast<int>(pk.info.rows()), h_norm, wi, out, V, D, cap);
+            return true;
+        }
+        if (fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 || (D & 255) != 0 || D > 16 * 256) return false;
+        const dim3 grid((V + 31) / 32);   // 8 waves x 4 vocab rows
         if (fmt == CODE_S6_K) k_unembed_softcap_one_sk<CODE_S6_K, 4><<<grid, 256, 0, stream_>>>(w, fmt, h_norm, wi, out, V, D, cap);
         else k_unembed_softcap_one_sk<0, 4><<<grid, 256, 0, stream_>>>(w, fmt, h_norm, wi, out, V, D, cap);
         return true;

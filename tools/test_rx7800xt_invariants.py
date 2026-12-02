@@ -153,6 +153,15 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         missing = sorted(env_names - reg_names)
         self.assertEqual(missing, [], f"unregistered RDNA3 switches: {missing}")
 
+    def test_q8row_unembed_and_df2_head_16byte_alignment_guards(self):
+        ops = (HIP_DIR / "ink_hip_ops.hip.h").read_text(encoding="utf-8", errors="ignore")
+        df2 = (HIP_DIR / "ink_hip_df2.hip.h").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn("k_unembed_softcap_one_q8row<4>", self.backend)
+        self.assertIn("(D & 15) == 0 && D <= 4096 && (pk.info.rows() & 3) == 0", self.backend)
+        self.assertIn("if (((vocab_rows & 3) == 0) && ((D & 15) == 0))", ops)
+        self.assertIn("if (((vocab_rows & 3) == 0) && ((D & 15) == 0))", df2)
+        self.assertIn("host_codebooks = h.small_vram;", df2)
+
 
 if __name__ == "__main__":
     unittest.main()

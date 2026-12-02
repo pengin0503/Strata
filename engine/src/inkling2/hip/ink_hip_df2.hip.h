@@ -625,9 +625,9 @@ __global__ void __launch_bounds__(256) k_hdf2_head_logits(const uint8_t* __restr
     };
     __shared__ alignas(16) Lds u;
     const int tot = n * D;
-    if (fmt == 102) {
+    if (fmt == 102 || fmt == 100) {
         for (int idx = tid; idx < tot; idx += 256) u.s_bf[idx] = f32_to_bf16(hid[idx]);
-    } else if (fmt != 101 && fmt != 100) {
+    } else if (fmt != 101) {
         for (int idx = tid; idx < tot; idx += 256) u.s_h[idx] = (half_t)hid[idx];
     }
     __syncthreads();
@@ -665,15 +665,38 @@ __global__ void __launch_bounds__(256) k_hdf2_head_logits(const uint8_t* __restr
         } else if (fmt == 100) {
             const float sc = reinterpret_cast<const float*>(unemb_raw)[v];
             const int8_t* wr = reinterpret_cast<const int8_t*>(unemb_raw + (size_t)vocab_rows * 4) + (size_t)v * D;
-            for (int k = lane * 4; k < D; k += 128) {
-                const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + k);
-                const float f0 = (float)(int8_t)(w4 & 0xFFu), f1 = (float)(int8_t)((w4 >> 8) & 0xFFu);
-                const float f2 = (float)(int8_t)((w4 >> 16) & 0xFFu), f3 = (float)(int8_t)((w4 >> 24) & 0xFFu);
+            if (((vocab_rows & 3) == 0) && ((D & 15) == 0)) {
+                auto dot4_bf = [](uint32_t w4, uint32_t b01, uint32_t b23, float a) {
+                    const float f0 = (float)(int8_t)(w4 & 0xFFu), f1 = (float)(int8_t)((w4 >> 8) & 0xFFu);
+                    const float f2 = (float)(int8_t)((w4 >> 16) & 0xFFu), f3 = (float)(int8_t)((w4 >> 24) & 0xFFu);
+                    return fmaf(f0, bf16_to_f32(b01 & 0xFFFFu), fmaf(f1, bf16_to_f32(b01 >> 16),
+                           fmaf(f2, bf16_to_f32(b23 & 0xFFFFu), fmaf(f3, bf16_to_f32(b23 >> 16), a))));
+                };
+                for (int k = lane * 16; k < D; k += 512) {
+                    const uint4 w16 = *reinterpret_cast<const uint4*>(wr + k);
 #pragma unroll
-                for (int t = 0; t < 7; ++t) {
-                    if (t < n) {
-                        const float4 cv = *reinterpret_cast<const float4*>(hid + (size_t)t * D + k);
-                        acc[t] = fmaf(f0, cv.x, fmaf(f1, cv.y, fmaf(f2, cv.z, fmaf(f3, cv.w, acc[t]))));
+                    for (int t = 0; t < 7; ++t) {
+                        if (t < n) {
+                            const uint4 c0 = *reinterpret_cast<const uint4*>(u.s_bf + t * D + k);
+                            const uint4 c1 = *reinterpret_cast<const uint4*>(u.s_bf + t * D + k + 8);
+                            acc[t] = dot4_bf(w16.x, c0.x, c0.y, acc[t]);
+                            acc[t] = dot4_bf(w16.y, c0.z, c0.w, acc[t]);
+                            acc[t] = dot4_bf(w16.z, c1.x, c1.y, acc[t]);
+                            acc[t] = dot4_bf(w16.w, c1.z, c1.w, acc[t]);
+                        }
+                    }
+                }
+            } else {
+                for (int k = lane * 4; k < D; k += 128) {
+                    const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + k);
+                    const float f0 = (float)(int8_t)(w4 & 0xFFu), f1 = (float)(int8_t)((w4 >> 8) & 0xFFu);
+                    const float f2 = (float)(int8_t)((w4 >> 16) & 0xFFu), f3 = (float)(int8_t)((w4 >> 24) & 0xFFu);
+#pragma unroll
+                    for (int t = 0; t < 7; ++t) {
+                        if (t < n) {
+                            const float4 cv = *reinterpret_cast<const float4*>(hid + (size_t)t * D + k);
+                            acc[t] = fmaf(f0, cv.x, fmaf(f1, cv.y, fmaf(f2, cv.z, fmaf(f3, cv.w, acc[t]))));
+                        }
                     }
                 }
             }

@@ -3771,15 +3771,35 @@ __global__ void __launch_bounds__(256) k_unembed_softcap(
         if (v < V) {
             const float sc = reinterpret_cast<const float*>(unemb_raw)[v];
             const int8_t* wr = reinterpret_cast<const int8_t*>(unemb_raw + static_cast<size_t>(vocab_rows) * 4) + static_cast<size_t>(v) * D;
-            for (int k = lane * 4; k < D; k += 128) {
-                const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + k);
-                const float f0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
-                const float f1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
-                const float f2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
-                const float f3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
-                for (int t = 0; t < n_loc; ++t) {
-                    const float4 xv = *reinterpret_cast<const float4*>(hbs[t] + k);
-                    acc[t] = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, acc[t]))));
+            if (((vocab_rows & 3) == 0) && ((D & 15) == 0)) {
+                auto dot4 = [](uint32_t w4, float4 xv, float a) {
+                    const float f0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
+                    const float f1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+                    const float f2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+                    const float f3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+                    return fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, a))));
+                };
+                for (int k = lane * 16; k < D; k += 512) {
+                    const uint4 w16 = *reinterpret_cast<const uint4*>(wr + k);
+                    for (int t = 0; t < n_loc; ++t) {
+                        const float* ht = hbs[t] + k;
+                        acc[t] = dot4(w16.x, *reinterpret_cast<const float4*>(ht),      acc[t]);
+                        acc[t] = dot4(w16.y, *reinterpret_cast<const float4*>(ht + 4),  acc[t]);
+                        acc[t] = dot4(w16.z, *reinterpret_cast<const float4*>(ht + 8),  acc[t]);
+                        acc[t] = dot4(w16.w, *reinterpret_cast<const float4*>(ht + 12), acc[t]);
+                    }
+                }
+            } else {
+                for (int k = lane * 4; k < D; k += 128) {
+                    const uint32_t w4 = *reinterpret_cast<const uint32_t*>(wr + k);
+                    const float f0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
+                    const float f1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+                    const float f2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+                    const float f3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+                    for (int t = 0; t < n_loc; ++t) {
+                        const float4 xv = *reinterpret_cast<const float4*>(hbs[t] + k);
+                        acc[t] = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, acc[t]))));
+                    }
                 }
             }
             for (int t = 0; t < n_loc; ++t) acc[t] *= sc;
@@ -3845,6 +3865,69 @@ __global__ void __launch_bounds__(256) k_unembed_softcap(
         const float z = wave32_sum(acc[t]);
         if (lane == 0) {
             logits_out[static_cast<size_t>(wi0 + t) * V + v] = softcap * tanhf(z * inv_cap);
+        }
+    }
+}
+
+// One-token unembed + softcap for an F_Q8ROW (fmt == 100) table (decode, n_want == 1):
+// caches the full FP32 h_norm row in LDS once (exact FP32 arithmetic, zero precision loss) and streams
+// R vocab rows per wave using 16-byte (uint4) coalesced int8 loads. Grid: ((V + 8R - 1) / (8R)), Block: 256.
+template <int R>
+__global__ void __launch_bounds__(256) k_unembed_softcap_one_q8row(
+    const uint8_t* __restrict__ unemb_raw, int vocab_rows,
+    const float* __restrict__ h_norm,       // [B, D]
+    const int32_t* __restrict__ want_idx,   // [1]
+    float* __restrict__ logits_out,         // [1, V]
+    int V, int D, float softcap) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int v0 = (blockIdx.x * 8 + wave) * R;
+    const float* h = h_norm + static_cast<size_t>(want_idx[0]) * D;
+    __shared__ alignas(16) float sH[4096];
+    const int n4 = D >> 2;
+    for (int i = tid; i < n4; i += 256) {
+        reinterpret_cast<float4*>(sH)[i] = reinterpret_cast<const float4*>(h)[i];
+    }
+    __syncthreads();
+
+    const int8_t* wbase = reinterpret_cast<const int8_t*>(unemb_raw + static_cast<size_t>(vocab_rows) * 4);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+
+    auto dot4 = [](uint32_t w4, float4 xv, float a) {
+        const float f0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
+        const float f1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+        const float f2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+        const float f3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+        return fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, a))));
+    };
+
+    for (int k = lane * 16; k < D; k += 512) {
+        const float4 x0 = *reinterpret_cast<const float4*>(&sH[k]);
+        const float4 x1 = *reinterpret_cast<const float4*>(&sH[k + 4]);
+        const float4 x2 = *reinterpret_cast<const float4*>(&sH[k + 8]);
+        const float4 x3 = *reinterpret_cast<const float4*>(&sH[k + 12]);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (v0 + r < V) {
+                const uint4 w16 = *reinterpret_cast<const uint4*>(wbase + static_cast<size_t>(v0 + r) * D + k);
+                acc[r] = dot4(w16.x, x0, acc[r]);
+                acc[r] = dot4(w16.y, x1, acc[r]);
+                acc[r] = dot4(w16.z, x2, acc[r]);
+                acc[r] = dot4(w16.w, x3, acc[r]);
+            }
+        }
+    }
+
+    const float inv_cap = 1.0f / softcap;
+    const float* scales = reinterpret_cast<const float*>(unemb_raw);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float z = wave32_sum(acc[r]) * ((v0 + r < V) ? scales[v0 + r] : 0.0f);
+        if (lane == 0 && v0 + r < V) {
+            logits_out[v0 + r] = softcap * tanhf(z * inv_cap);
         }
     }
 }
