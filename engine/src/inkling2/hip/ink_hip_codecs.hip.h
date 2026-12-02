@@ -3431,7 +3431,8 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     const int32_t* __restrict__ topk_ids,     // [B, top_k]
     const half_t* __restrict__ act_in,        // [B * top_k, inter]
     float* __restrict__ y_part,               // [B * top_k, D] (reuses sc_bucket_y_!)
-    int B, int top_k, int D_rt, int inter_rt) {
+    int B, int top_k, int D_rt, int inter_rt,
+    const int32_t* __restrict__ perm = nullptr) {
     const int D = KD > 0 ? KD : D_rt;
     const int inter = KI > 0 ? KI : inter_rt;
     // kPerm: as k_moe_direct_w13_situ_fx (grid (B * top_k, row blocks), pairs in expert order; same arithmetic)
