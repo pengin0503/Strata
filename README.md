@@ -25,23 +25,30 @@ is an unmodified mirror of upstream.
 
 ## What is different from upstream
 
-Engine changes for the Inkling 2 HIP path, measured or staged for the
-machine above:
+Engine changes for the Inkling 2 HIP path (based on upstream engine
+0.1.70), plus the upstream 0.2.24 app refresh with the 7-day archived-chat
+auto-deletion disabled by fork policy:
 
 - Fused SWA prefill (chunk 2048), fused loop control, Q8_G32 dense trunk
 - IQ3_S LDS look-up-table fast paths, FP8 KV cache, 60-CU resource fix
 - Prefill MoE IQ3_S LDS decode and split-KV decode for long contexts
+- Q8_G32 WMMA prefill with early BF16 trunk release
+- Fused O-projection + ShortConv4 + residual path, branchless IQ3_S LDS LUT
+- DXGI WDDM video-memory budget monitoring (ported from the Qwen engine)
 - Adopted upstream work: PRs #7442 and #7446 in full; #7443, #7445 and
-  #7460 in part; issues #6748 (opt-in zero-copy mmap for experts), #7561
-  (VRAM reserve knob) and #7578 (Windows iGPU guard)
+  #7460 in part; #7009 (8-wave grouped MoE) and #7110 (prefill chunk knob);
+  issues #6748 (opt-in zero-copy mmap for experts), #7561 (VRAM reserve
+  knob) and #7578 (Windows iGPU guard)
 
-Measured on the target machine (engine bench, IQ3_S, KV fp8):
+Measured on the target machine (Abiray IQ3_S, KV fp8, DFlash 2), final
+build `85b1bacb` vs stock 0.1.70:
 
-- Prefill, 4096 tokens: 1,391.9 → 2,143.8 tok/s (+54%)
-- Decode: 42.5 → 50.8 tok/s (+19.5%)
-
-Later changes are code-reviewed but still awaiting on-PC build and bench
-verification; numbers will be updated when measured.
+- Trunk VRAM: 1,780 → 551 MiB (−69%)
+- Max context: 32K (fp16) → 128K (fp8 + DFlash 2)
+- Bench prefill, 4096 tokens: 1,391.9 → 2,144.9 tok/s (+54.1%)
+- Bench decode: 42.5 → 51.6 tok/s (+21.4%)
+- Probe decode, plain (code / chat): 49.8 / 49.7 → 58.3 / 58.4 tok/s
+- Probe decode, DFlash 2 (code / chat): 72.8 / 45.7 → 79.9 / 56.5 tok/s
 
 ## No warranty, no support
 
