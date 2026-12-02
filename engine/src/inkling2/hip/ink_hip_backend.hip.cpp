@@ -1040,6 +1040,9 @@ public:
         bool dec780 = false;
         if (const char* ev = std::getenv("STRATA_INK_DECODE_780M"); ev && *ev) dec780 = (ev[0] != '0');
         moe_fixed_shape_ = dec780 && c_.hidden == 2304 && c_.inter == 1152;
+        nt_moe_gfx1101_ = is_gfx1101;
+        if (const char* ev = std::getenv("STRATA_INK_RDNA3_NT_MOE"); ev && *ev)
+            nt_moe_gfx1101_ = (ev[0] != '0') && is_gfx1101;
         unembed_one_row_lds_ = dec780 || is_gfx1101;
         attn_gqa3_ = dec780 && c_.n_kv > 0 && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
         // Prompt attention with the 3 query heads of a KV head in one block (PR #7443 part) and FP8 dense prefill copy (PR #7445).
@@ -7160,6 +7163,10 @@ private:
                 } else if (moe_fixed_shape_) {
                     k_moe_direct_w13_situ_fx<4, 16><<<dim3(1152 / 16, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb);
+                } else if (nt_moe_gfx1101_ && B == 1) {
+                    k_moe_direct_w13_situ<true><<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
                 } else {
                     k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
@@ -10628,6 +10635,7 @@ private:
     bool topup_moe_on(int B) const { return topup_moe_ && B >= 64 && B <= topup_maxb_; }
     bool use_i8_moe_wmma_ = true;
     bool moe_fixed_shape_ = false;
+    bool nt_moe_gfx1101_ = false;
     bool check780_ = false;            // a drafter's 2-8 row check reads shared weights / keys once (k_moe_pairs_by_expert, k3_flash_splitkv_part_gqa_rows)
     bool unembed_one_row_lds_ = false;
     bool attn_gqa3_ = false;

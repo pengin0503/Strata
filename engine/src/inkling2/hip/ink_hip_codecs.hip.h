@@ -3102,9 +3102,31 @@ struct GpuExpertDesc {
     uint16_t pad;
 };
 
+template <bool kNT>
+__device__ __forceinline__ uint8_t ink_ld_u8_nt(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    if constexpr (kNT) return __builtin_nontemporal_load(p);
+#endif
+    return *p;
+}
+
+template <bool kNT>
+__device__ __forceinline__ float ink_ld_f16_nt(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+    if constexpr (kNT) {
+        const uint16_t lo = __builtin_nontemporal_load(p);
+        const uint16_t hi = __builtin_nontemporal_load(p + 1);
+        const uint16_t bits = static_cast<uint16_t>(lo | (hi << 8));
+        return static_cast<float>(__builtin_bit_cast(half_t, bits));
+    }
+#endif
+    return iq_detail::ld_f16(p);
+}
+
 // Stage 1: Fused w13 + SITU across all (b, k) active expert selections (ZERO host sync!)
 // Wave-6: LDS-cached sX[D] (4.6 KB shared by all 8 waves) + 1 KB SF4 LUT + zero-switch S2_K/S3_K hot loops!
 // Grid: ((inter + 3) / 4, B * top_k), Block: 256 (8 waves = 4 pairs of (even=gate, odd=up)!)
+template <bool kNT = false>
 __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     const GpuExpertDesc* __restrict__ exps, // [128]
     const int32_t* __restrict__ topk_ids,   // [B, top_k]
@@ -3228,13 +3250,13 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
             const int nblk = D >> 8;
             for (int b = 0; b < nblk; ++b) {
                 const uint8_t* blk = wr + static_cast<size_t>(b) * 110u;
-                const float d = iq_detail::ld_f16(blk);
-                const uint32_t sc = blk[sc_off];
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
                 const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_sc;
-                const uint32_t qh = blk[qh_off];
-                const uint2 g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
-                const uint2 g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
-                const uint32_t sg = blk[sg_off];
+                const uint32_t qh = ink_ld_u8_nt<kNT>(blk + qh_off);
+                const uint2 g1 = s_lut.iq3s[ink_ld_u8_nt<kNT>(blk + qs_off)     | ((qh << sh1) & 256u)];
+                const uint2 g2 = s_lut.iq3s[ink_ld_u8_nt<kNT>(blk + qs_off + 1) | ((qh << sh2) & 256u)];
+                const uint32_t sg = ink_ld_u8_nt<kNT>(blk + sg_off);
                 const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
                 const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
                 const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
@@ -4110,6 +4132,7 @@ __global__ void __launch_bounds__(128) k_moe_build_buckets(
 // Fused Grouped MoE Stage 1 (w13 + SITU) across ALL 128 experts in ONE launch!
 // Reads each active expert's weights ONCE for all m_e tokens routed to it (processes up to 8 tokens/tile in registers!).
 // Grid: ((inter + 3) / 4, 128), Block: 256 (8 waves = 4 (gate, up) pairs; uses LDS s_e4m3 LUT for MX8!)
+template <bool kNT = false>
 __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
     const GpuExpertDesc* __restrict__ exps,  // [128]
     const int32_t* __restrict__ exp_off,     // [129]
@@ -4240,13 +4263,13 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
             const int nblk = D >> 8;
             for (int b = 0; b < nblk; ++b) {
                 const uint8_t* blk = wr + static_cast<size_t>(b) * 110u;
-                const float d = iq_detail::ld_f16(blk);
-                const uint32_t sc = blk[sc_off];
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
                 const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 15u))) * ext_sc;
-                const uint32_t qh = blk[qh_off];
-                const uint2 g1 = s_lut.iq3s[blk[qs_off]     | ((qh << sh1) & 256u)];
-                const uint2 g2 = s_lut.iq3s[blk[qs_off + 1] | ((qh << sh2) & 256u)];
-                const uint32_t sg = blk[sg_off];
+                const uint32_t qh = ink_ld_u8_nt<kNT>(blk + qh_off);
+                const uint2 g1 = s_lut.iq3s[ink_ld_u8_nt<kNT>(blk + qs_off)     | ((qh << sh1) & 256u)];
+                const uint2 g2 = s_lut.iq3s[ink_ld_u8_nt<kNT>(blk + qs_off + 1) | ((qh << sh2) & 256u)];
+                const uint32_t sg = ink_ld_u8_nt<kNT>(blk + sg_off);
                 const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
                 const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
                 const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);

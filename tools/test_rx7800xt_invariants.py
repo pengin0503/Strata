@@ -162,6 +162,12 @@ class TestForkBugRegressionInvariants(unittest.TestCase):
         self.assertIn("if (((vocab_rows & 3) == 0) && ((D & 15) == 0))", df2)
         self.assertIn("host_codebooks = h.small_vram;", df2)
 
+    def test_infinity_cache_nt_moe_gfx1101_default_on(self):
+        self.assertIn("nt_moe_gfx1101_ = is_gfx1101;", self.backend)
+        self.assertIn("STRATA_INK_RDNA3_NT_MOE", self.backend)
+        self.assertIn("k_moe_direct_w13_situ<true>", self.backend)
+        self.assertIn("__builtin_nontemporal_load", self.codecs)
+
 
 if __name__ == "__main__":
     unittest.main()

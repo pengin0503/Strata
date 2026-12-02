@@ -26725,6 +26725,22 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_RDNA3_NT_MOE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1044,
+     "backend": "hip",
+     "default": "1"
+    }
+   ],
+   "group": "engine",
+   "description": "Use non-temporal (__builtin_nontemporal_load) reads for B=1 IQ3_S MoE W13 experts on gfx1101 to bypass the 64 MiB Infinity Cache (MALL) and keep KV cache resident (default 1 on gfx1101; 0 disables)."
+  },
+  {
    "name": "STRATA_INK_RDNA3_SPLITKV8",
    "backends": [
     "hip"
