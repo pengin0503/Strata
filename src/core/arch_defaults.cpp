@@ -90,14 +90,15 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
     if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         if (defaults026 || (off11 != nullptr && off11[0] == '0')) return t;
-        // 2026-12-03 PC A/B on RX 7800 XT (Sync-M, 64K, q4_0, R7):
+        // 2026-12-03 PC A/B on RX 7800 XT (Sync-M, 64K, q4_0/k8v4, R7):
         // Dropped STRATA_GDN_SPLIT (400 error with Sync-M's --lookup-max-t 12: windows > 8 need batched GDN commit)
         // and STRATA_QL_TQMIX_SMEM (40.54 tok/s vs 42.45 tok/s A10 median, -4.5% regression).
-        // The remaining 7 switches measure 44.30 tok/s median (+4.4% vs A10), post lag 13.40 ms vs 14.34 ms.
+        // Added STRATA_EXPERT_V2 (45.28 vs 43.67 tok/s on Sync-M k8v4 R7, +3.7%, zero VRAM cost, bitwise exact).
         t = {
             {"STRATA_MMVF_ROWS", "1"},        // 4-row bf16 GEMV: bit-identical, parity CTest (S25)
             {"STRATA_ATTN_LANECELL", "1"},    // decode attention scores, one cell per thread: bit-identical (S25)
             {"STRATA_ATTN_MERGE_V2", "1"},    // attention partial merge: bitwise the same output (run 3)
+            {"STRATA_EXPERT_V2", "1"},        // exact expert kernel v2: +3.7% on RX 7800 XT, zero VRAM cost
             {"STRATA_TSUM", "1"},             // transposed butterfly sums: bitwise the same values (S26)
             {"STRATA_LFUSE", "1"},            // shared-expert / KV-append fusions: bitwise the calls they fold (run 3)
             {"STRATA_PLE_BATCH", "1"},        // window PLE key / value at once: the single-row arithmetic (run 3)

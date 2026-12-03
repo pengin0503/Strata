@@ -137,35 +137,34 @@ int main() {
     // / KV-append fusion, the split GDN step, the window PLE batch and the head hyper-connection multi read).  The
     // upstream discrete-RDNA3 exact table carries eight of them; TQMIX_SMEM is this fork's own.  gfx1100 / gfx1102 do not
     // get any.  Off: STRATA_GFX11_DEFAULTS=0, STRATA_DEFAULTS=026, or the switch's own NAME=0.
-    // Spec change, documented in place: OLD (run 3) gfx1101 returned 9 switches; NEW (PC A/B on RX 7800 XT) drops
-    // STRATA_GDN_SPLIT (incompatible with Sync-M --lookup-max-t 12, HTTP 400) and STRATA_QL_TQMIX_SMEM (-4.5% speed
-    // regression), keeping the 7 switches that improved Sync-M by +4.4%.
+    // Spec change, documented in place: RX 7800 XT PC A/B dropped STRATA_GDN_SPLIT & STRATA_QL_TQMIX_SMEM and added
+    // STRATA_EXPERT_V2 (+3.7% on Sync-M k8v4 R7, zero VRAM cost), yielding 8 exact speed switches on gfx1101.
     unset("STRATA_GFX11_DEFAULTS");
     {
-        const char* g11[] = {"STRATA_MMVF_ROWS", "STRATA_ATTN_LANECELL", "STRATA_ATTN_MERGE_V2",
+        const char* g11[] = {"STRATA_MMVF_ROWS", "STRATA_ATTN_LANECELL", "STRATA_ATTN_MERGE_V2", "STRATA_EXPERT_V2",
                              "STRATA_TSUM", "STRATA_LFUSE", "STRATA_PLE_BATCH", "STRATA_HEAD_MIX_MULTI"};
         for (const char* k : g11) unset(k);
         auto has = [](const std::vector<std::pair<std::string, std::string>>& t, const char* name) {
             for (const auto& kv : t) if (kv.first == name) return kv.second == "1";
             return false;
         };
-        auto any_of_seven = [&](const std::vector<std::pair<std::string, std::string>>& t) {
+        auto any_of_eight = [&](const std::vector<std::pair<std::string, std::string>>& t) {
             for (const char* k : g11) if (has(t, k)) return true;
             return false;
         };
         const auto t11 = arch_default_env("gfx1101");
-        CHECK(t11.size() == 7);
+        CHECK(t11.size() == 8);
         for (const char* k : g11) CHECK(has(t11, k));
         CHECK(!has(t11, "STRATA_GDN_SPLIT") && !has(t11, "STRATA_QL_TQMIX_SMEM"));
-        CHECK(arch_default_env("gfx1101:sramecc-:xnack-").size() == 7);
-        CHECK(!any_of_seven(arch_default_env("gfx1100")) && !any_of_seven(arch_default_env("gfx1102")));
+        CHECK(arch_default_env("gfx1101:sramecc-:xnack-").size() == 8);
+        CHECK(!any_of_eight(arch_default_env("gfx1100")) && !any_of_eight(arch_default_env("gfx1102")));
         CHECK(arch_default_env("gfx1101", true).empty());          // STRATA_DEFAULTS=026
         put("STRATA_GFX11_DEFAULTS", "0");
         CHECK(arch_default_env("gfx1101").empty());
         unset("STRATA_GFX11_DEFAULTS");
         put("STRATA_LFUSE", "0");                                  // the user's setting wins, whatever it is
         auto set_one_off = apply_arch_defaults("gfx1101");
-        CHECK(set_one_off.size() == 6);
+        CHECK(set_one_off.size() == 7);
         CHECK(std::getenv("STRATA_LFUSE") != nullptr && std::string(std::getenv("STRATA_LFUSE")) == "0");
         for (const auto& n : set_one_off) CHECK(n != "STRATA_LFUSE");
         for (const char* k : g11) {
@@ -173,10 +172,10 @@ int main() {
             CHECK(std::getenv(k) != nullptr && std::string(std::getenv(k)) == "1");
         }
         for (const char* k : g11) unset(k);
-        CHECK(apply_arch_defaults("gfx1101").size() == 7);         // all seven set when nothing is
+        CHECK(apply_arch_defaults("gfx1101").size() == 8);         // all eight set when nothing is
         for (const char* k : g11) CHECK(std::getenv(k) != nullptr && std::string(std::getenv(k)) == "1");
         for (const char* k : g11) unset(k);
-        for (const char* k : g11) put(k, "1");                     // all seven already set by the user: nothing to do
+        for (const char* k : g11) put(k, "1");                     // all eight already set by the user: nothing to do
         CHECK(apply_arch_defaults("gfx1101").empty());
         for (const char* k : g11) unset(k);
     }
