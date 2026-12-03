@@ -190,6 +190,26 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// Stage 5 STRATA_GPU_POST_FUSE: the same kernel with the 8-token ceiling of the 1..8 call lifted (the launch's
+// grid.y is the token count; nothing in the kernel assumes <= 8).  Kept as a separate entry point so the
+// existing callers' contract is untouched.
+bool native_moe_combine_hits_wide_supported(const float* parts, const float* shared, const float* output, int64_t n_embd,
+                                            int64_t k, int n_tok) {
+    return k == 10 && shared != nullptr && n_tok >= 1 && n_tok <= kMoeCombineWideTokens && n_embd > 0 && (n_embd & 3) == 0 &&
+           (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
+}
+void native_moe_combine_multi_hits_added_wide(const float* parts, const float* hits, const int32_t* dst,
+                                              const int32_t* count, const float* weights, const float* shared, float* output,
+                                              int64_t n_embd, int64_t k, int n_tok, void* stream) {
+    if (!stream || !native_moe_combine_hits_wide_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
+        throw std::invalid_argument("native MoE combine (hits added, wide) requires k = 10, aligned spans, 1..16 tokens");
+    const int64_t n4 = n_embd >> 2;
+    combine_k10_vec4_hits<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
