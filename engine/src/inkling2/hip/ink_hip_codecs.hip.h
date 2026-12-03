@@ -420,6 +420,27 @@ __device__ __forceinline__ void hip_iq4nl_decode_16_f16(
     out1 = make_uint4(p1[0], p1[1], p1[2], p1[3]);
 }
 
+// Fast 16-element Q2_0 (type 42) decode for WMMA prefill (64 elems = 18B block, col multiple of 16; no LDS/sync).
+__device__ __forceinline__ void hip_q2_0_decode_16_f16(
+    const uint8_t* __restrict__ row, int col, float ext_scale,
+    uint4& out0, uint4& out1) {
+    const uint8_t* blk = row + static_cast<size_t>(col >> 6) * 18u;
+    const float d = ld_fp16_as_f32(blk) * ext_scale;
+    const uint8_t* qp = blk + 2 + ((col & 63) >> 2);
+    const uint32_t q = static_cast<uint32_t>(qp[0]) | (static_cast<uint32_t>(qp[1]) << 8)
+                     | (static_cast<uint32_t>(qp[2]) << 16) | (static_cast<uint32_t>(qp[3]) << 24);
+    uint32_t p0[4], p1[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        p0[i] = h2_pack(static_cast<float>(static_cast<int>((q >> (4 * i + 0)) & 3u) - 1) * d,
+                        static_cast<float>(static_cast<int>((q >> (4 * i + 2)) & 3u) - 1) * d);
+        p1[i] = h2_pack(static_cast<float>(static_cast<int>((q >> (16 + 4 * i + 0)) & 3u) - 1) * d,
+                        static_cast<float>(static_cast<int>((q >> (16 + 4 * i + 2)) & 3u) - 1) * d);
+    }
+    out0 = make_uint4(p0[0], p0[1], p0[2], p0[3]);
+    out1 = make_uint4(p1[0], p1[1], p1[2], p1[3]);
+}
+
 // Fast GGUF_RAW -> FP16 unpack kernel (for hipBLASLt L3-resident expert GEMM)
 __global__ void __launch_bounds__(256) k_unpack_gguf_f16(
     const uint8_t* __restrict__ body_dev,
@@ -5870,6 +5891,16 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma(
                             hip_iq3s_decode_16_f16_lds(wr, col, hdr->dn_scale, s_lut.iq3s, o0, o1);
                             *reinterpret_cast<uint4*>(dst)     = o0;
                             *reinterpret_cast<uint4*>(dst + 8) = o1;
+                        } else if (dt == 20u) {
+                            uint4 o0, o1;
+                            hip_iq4nl_decode_16_f16(wr, col, hdr->dn_scale, o0, o1);
+                            *reinterpret_cast<uint4*>(dst)     = o0;
+                            *reinterpret_cast<uint4*>(dst + 8) = o1;
+                        } else if (dt == 42u) {
+                            uint4 o0, o1;
+                            hip_q2_0_decode_16_f16(wr, col, hdr->dn_scale, o0, o1);
+                            *reinterpret_cast<uint4*>(dst)     = o0;
+                            *reinterpret_cast<uint4*>(dst + 8) = o1;
                         } else {
                             *reinterpret_cast<uint4*>(dst)     = hip_gguf_decode_8_f16(dt, wr, col, hdr->dn_scale);
                             *reinterpret_cast<uint4*>(dst + 8) = hip_gguf_decode_8_f16(dt, wr, col + 8, hdr->dn_scale);
@@ -7912,6 +7943,12 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_128(
                         // IQ4_NL (21/24 layers of GSQ-RCO w2): direct 16-elem decode bypassing generic dispatcher
                         uint4 o0, o1;
                         hip_iq4nl_decode_16_f16(wr, col, hdr->dn_scale, o0, o1);
+                        *reinterpret_cast<uint4*>(dst)     = o0;
+                        *reinterpret_cast<uint4*>(dst + 8) = o1;
+                    } else if (dt == 42u) {
+                        // Q2_0 (3/24 layers of GSQ-RCO w2): direct 16-elem decode (completes 24/24 w2 prefill layers)
+                        uint4 o0, o1;
+                        hip_q2_0_decode_16_f16(wr, col, hdr->dn_scale, o0, o1);
                         *reinterpret_cast<uint4*>(dst)     = o0;
                         *reinterpret_cast<uint4*>(dst + 8) = o1;
                     } else {
