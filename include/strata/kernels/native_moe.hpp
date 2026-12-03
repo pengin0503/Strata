@@ -23,6 +23,15 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);
+/// Stage 5 STRATA_GPU_POST_FUSE: the same fold for 1..kMoeCombineWideTokens tokens, so a one-token window (n = 1)
+/// and a batch window past 8 take the hit add and the combine in one launch too (the 1..8 call above is unchanged).
+/// Still only the k = 10 vec4 case and the same add-then-multiply expression; bitwise the separate moe_hit_add + combine.
+inline constexpr int kMoeCombineWideTokens = 16;
+bool native_moe_combine_hits_wide_supported(const float* parts, const float* shared, const float* output, int64_t n_embd,
+                                            int64_t k, int n_tok);
+void native_moe_combine_multi_hits_added_wide(const float* parts, const float* hits, const int32_t* dst,
+                                              const int32_t* count, const float* weights, const float* shared, float* output,
+                                              int64_t n_embd, int64_t k, int n_tok, void* stream);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus
