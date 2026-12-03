@@ -33,8 +33,10 @@ constexpr int N = 2560;         // n_embd
 constexpr int HC = 4;           // streams
 constexpr int D = N * HC;       // 10240
 constexpr int LR = 320;         // hc_lr
-// the latency-hidden norm/up (gr_norm_fast_kernel / gr_up_fast_kernel, STRATA_GR_FAST): gfx906's, built for CUDA too
-#if defined(STRATA_HIP_GFX906) || !defined(__HIPCC__)
+// the latency-hidden norm/up (gr_norm_fast_kernel / gr_up_fast_kernel, STRATA_GR_FAST): gfx906's, built for CUDA too, and for the
+// gfx11 HIP build (STRATA_WMMA_GFX11).  There the fast kernels are wave32-portable as written (8-lane subgroups, masks below 8);
+// the runtime switch stays opt-in and gfx1101-only (gr_fast below), because only gfx906's default has been measured.
+#if defined(STRATA_HIP_GFX906) || !defined(__HIPCC__) || defined(STRATA_WMMA_GFX11)
 #define STRATA_GR_FAST_BUILD 1
 #else
 #define STRATA_GR_FAST_BUILD 0
@@ -1336,8 +1338,8 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     const int n_tok = m.T;
     const bool q8w = m.a[0].s_down != nullptr;   // STRATA_HC_REQ8: w_down / w_up hold int8 codes
 #if STRATA_GR_FAST_BUILD
-    // gfx906: the latency-hidden norm/up (STRATA_GR_FAST=0: off) - the same sums in the same order as the kernels
-    // they replace (gr_parity checks the multi-token read against single-token calls bitwise)
+    // the latency-hidden norm/up (STRATA_GR_FAST=0: off) - the same sums in the same order as the kernels they
+    // replace (gr_parity / fused_gr_bench check them bitwise; on the gfx11 build they are opt-in and gfx1101-only)
     const bool fast = gr_fast();
     if (variant >= kHcSplit) {
         if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
@@ -1427,7 +1429,9 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     if (fast && !q8w) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
     else
 #endif
-#if !STRATA_GR_FAST_BUILD
+#if !STRATA_GR_FAST_BUILD || defined(STRATA_WMMA_GFX11)
+    // HIP (not gfx906), also when the gfx11 build compiles the fast kernels: with STRATA_GR_FAST off this is the path
+    // the gfx11 build took before them (the q8_1 tail of S26 needs the 32-column blocks).
     if (!q8w && m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {
         switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
             case 1: gr_up_q32_kernel<1, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m); break;
@@ -1487,7 +1491,8 @@ std::atomic<int> g_variant[64];
 
 
 #if STRATA_GR_FAST_BUILD
-// ---- AMD fast path (STRATA_GR_FAST, default 1; 0 = the old kernels): the same arithmetic per value in the same order, latency
+// ---- AMD fast path (STRATA_GR_FAST; default 1 on gfx906, opt-in on gfx1101 in the gfx11 build via gr_fast above; 0 = the
+// old kernels): the same arithmetic per value in the same order, latency
 // hidden.  gr_norm: one block per token (as before) but a thread's 10 float4 of R / bo / w_norm are loaded
 // before any is used, and xn stays in registers until rs is known (was: store, then re-read the 40 KB).
 // gr_up: a warp's 8 rows of w_up and their epilogue inputs are loaded before the dots (was: one row's load chain
@@ -3424,7 +3429,9 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-#if !STRATA_GR_FAST_BUILD
+#if !STRATA_GR_FAST_BUILD || defined(STRATA_WMMA_GFX11)
+    // HIP (not gfx906), also when the gfx11 build compiles the fast kernels: this is independent of STRATA_GR_FAST and
+    // stays the q8 read's path there.
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         gr_up_q8_q32_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         return;
@@ -3469,12 +3476,35 @@ void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long 
 
 #if STRATA_GR_FAST_BUILD
 int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// The gfx11 build now carries the fast kernels, but they are unmeasured there: STRATA_GR_FAST=1 is honoured on gfx1101
+// only, so every other gfx11 part (and gfx12 in a multi-arch build) keeps exactly the dispatch it had.
+static bool gr_fast_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    if (!per_dev[dev]) {
+        cudaDeviceProp p{};
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ? 2 : 1;
+        cudaGetLastError();
+    }
+    return per_dev[dev] == 2;
+}
+#endif
 static bool gr_fast() {
     static const int env = [] { const char* v = std::getenv("STRATA_GR_FAST"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (g_gr_fast >= 0) return g_gr_fast != 0;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!gr_fast_device()) return false;
+#endif
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
-    return true;
+#if defined(STRATA_HIP_GFX906)
+    return true;   // gfx906's measured default (docs/AMD_HIP.md); the gfx11 build keeps the old kernels unless STRATA_GR_FAST=1
+#else
+    return false;
+#endif
 #else
     { const char* v = std::getenv("STRATA_SM70_TABLE"); return cur_dev_volta() && v != nullptr && std::atoi(v) != 0; }   // PR 1401: opt-in   // CUDA: on Volta (V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise); elsewhere opt-in
 #endif
