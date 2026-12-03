@@ -2572,11 +2572,16 @@ public:
 
     void presize_kv(int max_ctx) {
         if (mem_info_.is_uma || r9700_ != nullptr) return;
+        int target_ctx = max_ctx;
+        if (const char* env = std::getenv("STRATA_INK_KV_PRESIZE_MAX_CTX")) {
+            const int cap = std::atoi(env);
+            if (cap >= 0 && cap < target_ctx) target_ctx = cap;
+        }
         const size_t reserve = kv_presize_reserve_bytes();
-        if (!glob_pools_.empty()) {
+        if (!glob_pools_.empty() && target_ctx > 0) {
             const int pages = std::min(glob_pools_[0].max_pages_per_slot,
-                                       (max_ctx + kKvPageTokens - 1) / kKvPageTokens);
-            presize_pool_group(glob_pools_, pages, reserve, "Global", max_ctx);
+                                       (target_ctx + kKvPageTokens - 1) / kKvPageTokens);
+            presize_pool_group(glob_pools_, pages, reserve, "Global", target_ctx);
         }
         if (!swa_pools_.empty()) {
             presize_pool_group(swa_pools_, swa_pools_[0].max_pages_per_slot, reserve, "SWA", max_ctx);
