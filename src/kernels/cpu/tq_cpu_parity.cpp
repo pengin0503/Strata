@@ -204,6 +204,30 @@ int check_expert(int gu, int dn, bool hadamard) {
     }
     native_gu_rows(f, blob.data(), a, NT, ffp, 0, FF);
     for (int t = 0; t < NT; ++t) native_quant_h(f, ffs[t].data(), hqs[t].data());
+    // QuantLab (11/14): the pool's fused intermediate (STRATA_QL_POOL_FUSE_INTER) quantizes each gate/up task's rows
+    // from its own tile, one block-aligned span at a time.  The quantizers work a block at a time, so every span must
+    // write exactly the bytes the whole-vector call writes - this is that equality, on the same h vectors (the tq
+    // down activation is Q8_0, so a span is 32 values; no Hadamard/no act dump in the fused path by construction).
+    bool span_ok = true;
+    if (!hadamard && !q2_native_kernels(f.d_type)) {
+        const int span_blocks = native_h_block(f);
+        if (native_act_dump_on()) {
+            std::printf("  quantize h in block spans: SKIPPED (STRATA_ACT_DUMP is recording)\n");
+        } else if (span_blocks <= 0 || FF % span_blocks != 0) {
+            std::printf("  quantize h in block spans: NOT CHECKED (%d-value blocks do not divide FF %d)\n", span_blocks, FF);
+        } else {
+            const size_t block_bytes = f.h_bytes / (size_t) (FF / span_blocks);
+            std::vector<uint8_t> hspan(f.h_bytes);
+            for (int t = 0; t < NT && span_ok; ++t) {
+                for (int b = 0; b < FF; b += span_blocks)
+                    native_quant_h_span(f, ffs[t].data() + b, span_blocks,
+                                        hspan.data() + (size_t) (b / span_blocks) * block_bytes);
+                span_ok = std::memcmp(hspan.data(), hqs[t].data(), f.h_bytes) == 0;
+            }
+            std::printf("  quantize h in %d-value spans vs native_quant_h on the whole vector: %s\n", span_blocks,
+                        span_ok ? "bitwise equal" : "DIFFERENT");
+        }
+    }
     native_down_rows(f, blob.data(), hp, NT, op, 0, H);
     const auto* tg = ggml_get_type_traits_cpu((ggml_type) gu);
     const auto* td = ggml_get_type_traits_cpu((ggml_type) dn);
@@ -234,7 +258,7 @@ int check_expert(int gu, int dn, bool hadamard) {
         native_down_rows(f, blob.data(), h1p, 1, o1p, 0, H);
         bitwise_group = bitwise_group && same_bits(o1.data(), outs[t].data(), H);
     }
-    const bool ok = worst < 2e-3 && bitwise_group;
+    const bool ok = worst < 2e-3 && bitwise_group && span_ok;
     std::printf("  expert %s/%s%s through native_gu_rows/native_down_rows (%s, %s): vs ggml-cpu vec_dot rel %.2e, "
                 "alone vs in a group of %d: %s  %s\n",
                 ggml_type_name((ggml_type) gu), ggml_type_name((ggml_type) dn), hadamard ? " +hadamard" : "",
