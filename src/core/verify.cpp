@@ -2475,6 +2475,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
         return e && e[0] == '1';
     }();
+    // Stage 5 (STRATA_GPU_POST_FUSE=1, opt-in, default OFF on every architecture): the post phase's
+    // adjacent-kernel fusions - SwiGLU+q8_1 in the mixed-layer expert call and the hit-add fold in the combine
+    // for window sizes the STRATA_FUSE_HITS path does not cover (n = 1 and n > 8).  Read once, on the first
+    // window recorded (record_window runs inside the graph capture, but getenv/atoi make no CUDA call), so a
+    // captured graph replays the branch it was captured with - the same convention as the switches above.
+    // Unset, empty or 0 = today's launches, byte for byte.
+    static const bool gpu_post_fuse = [] {
+        const char* e = std::getenv("STRATA_GPU_POST_FUSE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
     auto post = [&](int64_t l, int grp) -> bool {
@@ -2522,7 +2532,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int q = 0; q < 4; ++q) L.p2[m][q] = f.p2[m][q];
                 }
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy, gpu_post_fuse);
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs);
@@ -2605,9 +2615,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                              native_moe_combine_enabled() && n <= 8 &&
-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            // Stage 5: with STRATA_GPU_POST_FUSE the fold also covers the one-token window (n = 1, which used
+            // moe_hit_add + the per-token combine) and n > 8; the same add-then-multiply order, one launch.
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch &&
+                              native_moe_combine_enabled() &&
+                              (gpu_post_fuse
+                                   ? ((((uintptr_t) hit_out & 15u) == 0) &&
+                                      native_moe_combine_hits_wide_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N,
+                                                                             bo_ + tb * N, N, K, n))
+                                   : (n > 1 && n <= 8 &&
+                                      native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N,
+                                                                        bo_ + tb * N, N, K, n)));
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
@@ -2622,8 +2640,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else
         if (hits_in_combine) {
             try {
-                native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
-                                                    shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                if (gpu_post_fuse)
+                    native_moe_combine_multi_hits_added_wide(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1,
+                                                             w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                else
+                    native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                                        shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
