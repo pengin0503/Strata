@@ -11,6 +11,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
 
 #include <cuda_runtime.h>
 
@@ -182,6 +183,75 @@ int main(int argc, char**) {
         }
         std::printf("  %-52s %s (%d cases)\n", (std::string("combine ") + c.name).c_str(), cfg_bad ? "*** NO ***" : "bitwise", cases);
         bad += cfg_bad;
+    }
+
+    // ---- Stage 5 STRATA_GPU_POST_FUSE: the wide (1..kMoeCombineWideTokens tokens) hit-add + combine against the
+    // same contract's host replay, with a hit subset that leaves some tokens without any hit (the empty-mask path).
+    {
+        const int k = 10, NW = 1024;
+        int wide_bad = 0, cases = 0;
+        for (int n = 1; n <= kMoeCombineWideTokens; ++n) {
+            std::vector<float> parts((size_t) n * k * NW), hits(parts.size()), w((size_t) n * k), sh((size_t) n * NW);
+            for (auto& v : parts) v = gauss(rng);
+            for (auto& v : hits) v = gauss(rng);
+            for (auto& v : w) v = (float) (rng() % 1000) / 1000.0f;
+            for (auto& v : sh) v = gauss(rng);
+            std::vector<char> is_hit((size_t) n * k, 0);
+            std::vector<int32_t> dst;
+            for (int i = 0; i < n * k; ++i)
+                if ((i / k) % 2 == 0 && i % 4 == 0) { is_hit[(size_t) i] = 1; dst.push_back(i); }
+            int32_t count = (int32_t) dst.size();
+            float* d_p = up(parts);
+            float* d_h = up(hits);
+            float* d_w = up(w);
+            float* d_s = up(sh);
+            int32_t* d_dst = up(dst);
+            int32_t* d_cnt = up(std::vector<int32_t>{count});
+            float* d_o = nullptr;
+            check(cudaMalloc(&d_o, (size_t) n * NW * 4 + 64), "wide o");
+            if (!native_moe_combine_hits_wide_supported(d_p, d_s, d_o, NW, k, n))
+                std::printf("    *** native_moe_combine_hits_wide_supported n=%d said no ***\n", n);
+            native_moe_combine_multi_hits_added_wide(d_p, d_h, d_dst, d_cnt, d_w, d_s, d_o, NW, k, n, st);
+            check(cudaDeviceSynchronize(), "wide sync");
+            const auto got = down(d_o, (size_t) n * NW);
+            std::vector<float> want((size_t) n * NW);
+            for (int t = 0; t < n; ++t)
+                for (int col = 0; col < NW; ++col) {
+                    float p0 = parts[((size_t) t * k) * NW + col];
+                    if (is_hit[(size_t) t * k]) p0 += hits[((size_t) t * k) * NW + col];
+                    float s = p0 * w[(size_t) t * k];
+                    for (int e = 1; e < k; ++e) {
+                        float p = parts[((size_t) t * k + e) * NW + col];
+                        if (is_hit[(size_t) t * k + e]) p += hits[((size_t) t * k + e) * NW + col];
+                        s = std::fmaf(p, w[(size_t) t * k + e], s);
+                    }
+                    s += sh[(size_t) t * NW + col];
+                    want[(size_t) t * NW + col] = s;
+                }
+            ++cases;
+            if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) {
+                std::printf("    *** native_moe_combine_multi_hits_added_wide n=%d differs from the contract's host replay ***\n", n);
+                ++wide_bad;
+            }
+            // ... and against the two device calls it replaces for these token counts: moe_hit_add then the combine.
+            float* d_p2 = up(parts);
+            float* d_o2 = nullptr;
+            check(cudaMalloc(&d_o2, (size_t) n * NW * 4 + 64), "wide o2");
+            moe_hit_add(d_p2, d_h, d_dst, d_cnt, (int64_t) n * k, NW, st);
+            if (n == 1) native_moe_combine(d_p2, d_w, d_s, d_o2, NW, k, st);
+            else native_moe_combine_multi(d_p2, d_w, d_s, d_o2, NW, k, n, st);
+            check(cudaDeviceSynchronize(), "wide old sync");
+            const auto old = down(d_o2, (size_t) n * NW);
+            if (std::memcmp(got.data(), old.data(), old.size() * 4) != 0) {
+                std::printf("    *** native_moe_combine_multi_hits_added_wide n=%d differs from moe_hit_add + combine ***\n", n);
+                ++wide_bad;
+            }
+            cudaFree(d_p); cudaFree(d_h); cudaFree(d_w); cudaFree(d_s); cudaFree(d_dst); cudaFree(d_cnt); cudaFree(d_o);
+            cudaFree(d_p2); cudaFree(d_o2);
+        }
+        std::printf("  %-52s %s (%d cases, host replay and moe_hit_add + combine)\n",
+                    "combine k=10 + hits, 1..16 tokens (post fuse)", wide_bad ? "*** NO ***" : "bitwise", cases);
+        bad += wide_bad;
     }
 
     std::printf("\nnative_multi: %d failures\n", bad);
