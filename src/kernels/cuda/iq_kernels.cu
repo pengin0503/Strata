@@ -8871,7 +8871,7 @@ void ql_bw_probe(const unsigned long long* d_ptrs, const unsigned long long* d_s
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, bool post_fuse) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
@@ -8929,15 +8929,27 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         else native_gu_tqmix_kernel<false><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
         check("native_expert_grouped/gu (per-expert K)");
         const long long nhq = (long long) cap_entries * L.n_ff;
-        if (!gut) swiglu_entries_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(gate, up, h, nhq);
-        // QuantLab (11/13) STRATA_QL_FUSE_HADQ=1: the rotation and the q8_1 blocks in one launch (the same h, the same hq)
-        if (L.had_block > 0 && ql_fuse_hadq_on())
-            hadamard_q8_1_rows(h, h, hq, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
-        else {
-            if (L.had_block > 0) hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
-            quantize_q8_1_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(h, hq, nhq);
+        // Stage 5 STRATA_GPU_POST_FUSE: SwiGLU + q8_1 in one launch, the h values staying in registers - the
+        // pair swiglu_q8_1_entries_kernel already replaces on the non-mixed path, and its comment is the
+        // bitwise argument (the same expression, the product rounded on its own, the same q8_1_store).  The
+        // fused kernel walks only this call's own entries [grp_start[0], grp_start[*n_groups]), which is all
+        // the down phase reads.  Skipped where h is a real intermediate (Hadamard-folded down weights; the
+        // GUT gate/up+SwiGLU kernel) and in the speed-only probe modes.
+        if (post_fuse && !gut && L.had_block == 0 && tq_probe == 0) {
+            swiglu_q8_1_entries_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                     (int) L.n_ff, hq);
+            check("native_expert_grouped/swiglu+q8_1 (post fuse)");
+        } else {
+            if (!gut) swiglu_entries_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(gate, up, h, nhq);
+            // QuantLab (11/13) STRATA_QL_FUSE_HADQ=1: the rotation and the q8_1 blocks in one launch (the same h, the same hq)
+            if (L.had_block > 0 && ql_fuse_hadq_on())
+                hadamard_q8_1_rows(h, h, hq, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
+            else {
+                if (L.had_block > 0) hadamard_rows(h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, s);
+                quantize_q8_1_kernel<<<(unsigned) ((nhq + 255) / 256), 256, 0, s>>>(h, hq, nhq);
+            }
+            check("native_expert_grouped/swiglu (per-expert K)");
         }
-        check("native_expert_grouped/swiglu (per-expert K)");
         const dim3 gdq((unsigned) ((L.n_embd + 8 * rch - 1) / (8 * rch)), (unsigned) gyq);
         // QuantLab (11/12): the yardstick's sensitivity - STRATA_QL_PERTURB_DOWN=n / STRATA_QL_PERTURB_GATE=n (n a small
         // non-zero integer, the seed): the old down rows' / gate rows' rowbase times 1 + n 2^-23 (n ulp; the old kernels only)
