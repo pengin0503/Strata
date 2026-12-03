@@ -257,6 +257,11 @@ public:
     /// it says how many threads were busy on average; the rest of the wall is the phase's start, tail and end.
     std::atomic<long long> ql_busy_gu_ns{0}, ql_busy_down_ns{0};
     int64_t multi_bytes = 0;
+    /// QuantLab (11/14) STRATA_QL_POOL_FUSE_INTER=1: native batches run through mode 8 (the gate/up task quantizes
+    /// its own blocks from its tile, so the float intermediate never reaches `split_multi_`).  0 on every batch
+    /// that took the default path because the switch is off or the layer is not eligible - a test can read it to
+    /// be sure the fused path really ran.
+    int64_t fused_batches = 0;
 
     /// Total `_mm_pause` iterations spent waiting, over all workers, is no longer counted - see the note on the
     /// atomics below.  It was a LOCKED read-modify-write in the park loop, so measuring the contention added to
@@ -386,6 +391,15 @@ private:
     bool fq_on_ = false;
     std::unique_ptr<std::atomic<int32_t>[]> fq_rows_{new std::atomic<int32_t>[kMaxSplitMulti]};
     void fq_tail(int e, int rows);
+    /// QuantLab (11/14) mode 8 (STRATA_QL_POOL_FUSE_INTER): add the rows this task has computed AND quantized;
+    /// the task that completes `n_ff` releases the expert's down tasks (n_ff + 1), as fq_tail does.
+    void fq_mark(int e, int rows);
+    /// QuantLab (11/14) mode 8: rows [r0, r1) of expert `e`'s gate/up (block-aligned), SwiGLU, then the blocks are
+    /// quantized straight from the task's float tile into `split_multi_[e]` - no float image in memory.
+    void fused_gu_rows(int e, int r0, int r1);
+    /// The mode-8 decision: STRATA_QL_POOL_FUSE_INTER (read once per pool) and the layer's eligibility.
+    bool fuse_inter_ = false;
+    int fuse_qb_ = 0;   ///< mode 8: the down quantizer's block size in values (0: not in a fused batch)
     void wait_intermediate(int e);   // QuantLab (11/13) mode 7
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
