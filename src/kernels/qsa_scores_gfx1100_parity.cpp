@@ -1,4 +1,4 @@
-// GPU contract test for the optional gfx1100 port of PR1825. Synthetic, no model or coding score.
+// GPU contract test for the optional gfx1100 / gfx1101 port of PR1825. Synthetic, no model or coding score.
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -161,7 +161,11 @@ int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { std::puts("SKIP no GPU"); return 77; }
     cudaDeviceProp properties{}; ck(cudaGetDeviceProperties(&properties, 0));
-    if (!k::gfx_arch_is(properties.gcnArchName, "gfx1100") && !k::gfx_arch_is_gfx12(properties.gcnArchName)) { std::puts("SKIP requires gfx1100 or gfx12"); return 77; }
+    if (!k::gfx_arch_is(properties.gcnArchName, "gfx1100") && !k::gfx_arch_is(properties.gcnArchName, "gfx1101") &&
+        !k::gfx_arch_is_gfx12(properties.gcnArchName)) {
+        std::puts("SKIP requires gfx1100, gfx1101 or gfx12");
+        return 77;
+    }
     require(std::getenv("STRATA_SCORES_THREAD") && std::strcmp(std::getenv("STRATA_SCORES_THREAD"), "1") == 0,
             "run with STRATA_SCORES_THREAD=1 so the candidate branch is tested");
     const bool full = argc > 1 && std::strcmp(argv[1], "--full") == 0;
