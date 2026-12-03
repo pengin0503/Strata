@@ -152,3 +152,43 @@
 - `nicejunjie/Strata-rdna3` の直近の主線は 7900 XTX 2 枚のテンソル並列と Qwen で、単一 7800 XT＋Inkling への転用点はなし
 - Linux の DPM クロック固定（llama.cpp ROCm 界隈の定番調整）は Windows / WDDM では対象外
 - INT8 WMMA（`iu8`）は S_K / SF4 経路で既に使用済み。GSQ-RCO の格子は int8 一様ではないため、IQ 系への直接転用は不可
+
+---
+
+## 6. MayaInk-AMD からの転用候補（2026-12-03、Muse 読解調査 — 実装は PC agy brief 参照）
+
+対象: [FeliksMaks/MayaInk-AMD](https://github.com/FeliksMaks/MayaInk-AMD) v1.5.2（`alesha-pro/maya-inkling-mini` の `maya-ik2` エンジン `c520fd1` の HIP 移植、MIT）。コードは読解のみ・未実行。数値は全て作者自己申告（第三者検証なし）だが、交互実行 A/B・llama.cpp リファレンスゲート・試行して捨てた案の一覧まで公開されている。
+
+**相手の実測（参考値、パック違いに注意）**: ISTA-DASLab GSQ-RCO IQ3_S（11.4 GB）/ FP16 KV / ctx 8,192 で、RX 7800 XT: decode 82.9（短）/ 77.8（4K 後）、prefill 2,508 @4K。RX 7900 XT: decode 103〜113、prefill 3,800。うちの現行（Abiray Unbound v3.1 / FP8 KV）: bench decode 64.6 @4K、prefill 2,237.1、probe plain 73.97。
+
+**採用する診断**: GSQ 系の decode は帯域律速ではない（GSQ で約 1.1 GB/token = 帯域の約 1/8）。48 回の layer visit に連なる小カーネルのメモリレイテンシ連鎖が本体。よって転用候補は全て「レイテンシを潰す」系に絞る。
+
+### 6.1 候補（優先順）
+
+| # | 候補 | Maya 実測 | うちの現状 | 期待 / リスク |
+|---|---|---|---|---|
+| M-A | 小さい内積カーネルの**ロード先行バッチ化**（逐次「1 ロード→1 FMA」を「N 本先行ロード→同じ順序で FMA」に変更）: router / loop gates / attention sinks / MoE combine / attn merge | router 単体 93.5→100.4、周辺込み 99.7→108.6（7900 XT, UD） | router は hiocc 化済みだが loop gate の BF16 GEMV 等は逐次ロード型が残存。`res_ctrl` 2.12 ms/tok が主対象 | **加算順不変 = bit-identical**、低リスク。HIP graph 済みでもカーネル内のレイテンシ連鎖は残る |
+| M-B | 出力ヘッドの**複数ブロック先行ロード**（v1.5.2: Q6_K 3 ブロック分を in-flight） | plain +0.5〜1%、DFlash 時 code 129→138（7900 XT） | unemb は LDS 化済みで 1.10 ms/tok 残存 | 小さいが確実。bit-identical |
+| M-C | **FP8 KV decode attention の WMMA 化** + FP8→FP16 ビット操作変換（値 = exact/256、256 を logit/value スケールに畳み込む） | 94.0→103.2 @4K、89.5→95.5 @32K（7900 XT, UD） | A1 は scalar split-KV のまま。FP8 WMMA は gfx1201 専用コードのみ | A1 の実装方針の本命。工数 中〜大、長文脈ほど効く |
+| M-D | Prefill: **型混在エキスパートを同一 WMMA タイル内で処理** + **chunk 4096 の A/B** | 型混在タイル化で prefill 2,510→3,102。chunk 4096 は 2048 比 +4〜8%（VRAM +1.3 GB、満杯時は逆転） | S3 未実施、SWA prefill chunk は 2048 | S3 と同方向。同時にはやらない（§5.4 と同じ規律）。chunk は設定 A/B のみ先行可 |
+| M-E | Loop gate の **down 2 本 + mix の 1 パス融合**（入力と message を 1 回だけ読む） | prefill +3.3〜6.9%（v1.3.0） | A2（res_ctrl 融合）と同方向だが対象は prefill 側 | 加算順が変わる（token が変わり得る）ためリファレンスゲート必須 |
+
+### 6.2 実施済み・対象外（Maya の勝ち筋でも、うちではやらない）
+
+- **REQ8（dense をロード時に Q8_0 化、65→82）**: 発想はうちの Q8_G32 単一経路化と同じで実施済み。二重投資禁止
+- **型別コンパイル済み expert カーネル（IQ3_XXS / IQ4_NL 等）**: Phase 1 で w13 全型 + w2（IQ4_NL / type 42）完了、48/48 テンソル。実施済み
+- **rel-pos bias の in-kernel 計算**: 7900 XT で -6%（Maya 実測）。gfx1101 でも見込み薄
+- **UD-IQ4_XS 対応**: 7800 XT では experts 13.1 GiB が収まらず約 7 tok/s（Maya 実測）。対象外
+- **IK2_PIPE（gate/up+down の 1 dispatch 化、順序仮定あり）**: うちは HIP graph capture 済みで起動統合は不要。仮定が崩れると NaN の設計も採用しない
+- **ロード時 warm-up**: 初回プロンプトのみ（511 で 1,557→2,248）。サーバ常用では優先度 低。やるなら最後
+
+### 6.3 負の知識（Maya の「試して捨てた」一覧から、うちでも試さない）
+
+- decode experts: down ブロックの先行フェッチ、両行の重み in-flight 化 → いずれも悪化
+- Q8 projection の 6/9/18 ステップ先行ロード → 効果なし（M-A は対象カーネルを小さい内積に限定する根拠）
+- トークン途中での queue flush → 悪化
+- prefill expert タイル: 重み 2 ステップ先行、256 行タイル、ダブルバッファ（1 バリア/ステップ）、8 waves/SIMD 指定 → いずれも悪化または効果なし
+
+### 6.4 進め方
+
+PC agy 用 brief: `docs/AGY_BRIEF_MAYAINK.md`（M-A → M-B → M-D(chunk のみ) → M-C の順、M-E は M-A の結果を見て判断）。全ステップ bit-identical ゲート（M-E のみリファレンス合意率ゲート）+ 交互 A/B 計測 + 2 回失敗で停止。
