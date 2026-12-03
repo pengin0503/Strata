@@ -77,14 +77,14 @@ run. `HIP_VISIBLE_DEVICES`, a `"gpu"` in the settings file or `hip_ordinal` is n
 | Package | Table |
 | --- | --- |
 | Windows `rx9070` | gfx1201 (hipBLASLt 1.5.0) |
-| Windows `rdna3` | gfx1100, gfx1151 (1.5.0) |
+| Windows `rdna3` | gfx1100, gfx1101, gfx1151 (1.5.0) |
 | Linux `rx7900` | gfx1100 (1.2.0) |
 | Linux `halo` | gfx1151 (1.4.1) |
 | Linux `rx9070`, `rx6000`, Windows `rdna2` | none |
 
 A table changes which GEMM algorithm runs the prompt, so rounding differs and answers are not bit-identical to plain
-hipBLAS. Packaged engines therefore use the table by default only on Strix Halo (gfx1151). On every other card it is off
-until you ask:
+hipBLAS. Packaged engines therefore use the table by default only on Strix Halo (gfx1151) and on gfx1101 (the Windows
+`rdna3` 1.5.0 table). On every other card it is off until you ask:
 
 | Setting | Effect |
 | --- | --- |
@@ -625,6 +625,7 @@ Tables in `tools/hip`:
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
 | `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
+| `gfx1101-hipblaslt-100500.txt` | RX 7800 XT | 30 rows. Used by default in the Windows `rdna3` package. |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
 | `gfx1200-hipblaslt-100202.txt` | RX 9060 XT | See [Community-validated cards](#community-validated-cards) |
