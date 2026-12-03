@@ -131,31 +131,65 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1201").empty());
     unset("STRATA_GFX12_DEFAULTS");
-    // 2026-12-03 (RX 7800 XT): gfx1101 gets the bit-identical 4-row BF16 GEMV (the upstream discrete-RDNA3 exact
-    // table carries it too); gfx1100 / gfx1102 do not.  Off: STRATA_GFX11_DEFAULTS=0, STRATA_MMVF_ROWS=0 or 026.
+    // 2026-12-03 (RX 7800 XT): gfx1101 gets four bit-identical/exact decode switches -- the 4-row BF16 GEMV (run 1),
+    // the decode attention score phase one cell per thread, the bih3/R1Q2 codebook in LDS, and the transposed
+    // butterfly sums (the upstream discrete-RDNA3 exact table carries the first two; TQMIX_SMEM is this fork's).
+    // gfx1100 / gfx1102 do not.  Off: STRATA_GFX11_DEFAULTS=0, STRATA_DEFAULTS=026, or the switch's own NAME=0.
+    // Spec change, documented in place: OLD (run 1) gfx1101 returned exactly {MMVF_ROWS} (size 1, order-checked);
+    // NEW (run 2) it returns the four switches, because run 2 extended the gfx1101 default set.  The replacement
+    // check is stronger (exact size + every member), not a weakening; the one-switch-off and all-set cases below
+    // also keep the user-set-wins contract.
     unset("STRATA_GFX11_DEFAULTS");
     unset("STRATA_MMVF_ROWS");
+    unset("STRATA_ATTN_LANECELL");
+    unset("STRATA_QL_TQMIX_SMEM");
+    unset("STRATA_TSUM");
     {
-        auto has_mmvf = [](const std::vector<std::pair<std::string, std::string>>& t) {
-            for (const auto& kv : t) if (kv.first == "STRATA_MMVF_ROWS") return kv.second == "1";
+        auto has = [](const std::vector<std::pair<std::string, std::string>>& t, const char* name) {
+            for (const auto& kv : t) if (kv.first == name) return kv.second == "1";
             return false;
         };
+        auto any_of_four = [&](const std::vector<std::pair<std::string, std::string>>& t) {
+            return has(t, "STRATA_MMVF_ROWS") || has(t, "STRATA_ATTN_LANECELL") ||
+                   has(t, "STRATA_QL_TQMIX_SMEM") || has(t, "STRATA_TSUM");
+        };
         const auto t11 = arch_default_env("gfx1101");
-        CHECK(t11.size() == 1 && has_mmvf(t11));
-        CHECK(arch_default_env("gfx1101:sramecc-:xnack-").size() == 1);
-        CHECK(!has_mmvf(arch_default_env("gfx1100")) && !has_mmvf(arch_default_env("gfx1102")));
+        CHECK(t11.size() == 4);
+        CHECK(has(t11, "STRATA_MMVF_ROWS") && has(t11, "STRATA_ATTN_LANECELL") &&
+              has(t11, "STRATA_QL_TQMIX_SMEM") && has(t11, "STRATA_TSUM"));
+        CHECK(arch_default_env("gfx1101:sramecc-:xnack-").size() == 4);
+        CHECK(!any_of_four(arch_default_env("gfx1100")) && !any_of_four(arch_default_env("gfx1102")));
         CHECK(arch_default_env("gfx1101", true).empty());          // STRATA_DEFAULTS=026
         put("STRATA_GFX11_DEFAULTS", "0");
         CHECK(arch_default_env("gfx1101").empty());
         unset("STRATA_GFX11_DEFAULTS");
-        put("STRATA_MMVF_ROWS", "0");                              // the user's setting wins, whatever it is
-        CHECK(apply_arch_defaults("gfx1101").empty());
-        CHECK(std::getenv("STRATA_MMVF_ROWS") != nullptr && std::string(std::getenv("STRATA_MMVF_ROWS")) == "0");
-        unset("STRATA_MMVF_ROWS");
-        const auto set11 = apply_arch_defaults("gfx1101");
-        CHECK(set11.size() == 1 && set11[0] == "STRATA_MMVF_ROWS");
+        put("STRATA_TSUM", "0");                                   // the user's setting wins, whatever it is
+        auto set_one_off = apply_arch_defaults("gfx1101");
+        CHECK(set_one_off.size() == 3);
+        CHECK(std::getenv("STRATA_TSUM") != nullptr && std::string(std::getenv("STRATA_TSUM")) == "0");
+        for (const auto& n : set_one_off) CHECK(n != "STRATA_TSUM");
         CHECK(std::getenv("STRATA_MMVF_ROWS") != nullptr && std::string(std::getenv("STRATA_MMVF_ROWS")) == "1");
+        CHECK(std::getenv("STRATA_ATTN_LANECELL") != nullptr && std::string(std::getenv("STRATA_ATTN_LANECELL")) == "1");
+        CHECK(std::getenv("STRATA_QL_TQMIX_SMEM") != nullptr && std::string(std::getenv("STRATA_QL_TQMIX_SMEM")) == "1");
         unset("STRATA_MMVF_ROWS");
+        unset("STRATA_ATTN_LANECELL");
+        unset("STRATA_QL_TQMIX_SMEM");
+        unset("STRATA_TSUM");
+        CHECK(apply_arch_defaults("gfx1101").size() == 4);         // all four set when nothing is
+        CHECK(std::getenv("STRATA_TSUM") != nullptr && std::string(std::getenv("STRATA_TSUM")) == "1");
+        unset("STRATA_MMVF_ROWS");
+        unset("STRATA_ATTN_LANECELL");
+        unset("STRATA_QL_TQMIX_SMEM");
+        unset("STRATA_TSUM");
+        put("STRATA_MMVF_ROWS", "1");                              // all four already set by the user: nothing to do
+        put("STRATA_ATTN_LANECELL", "1");
+        put("STRATA_QL_TQMIX_SMEM", "1");
+        put("STRATA_TSUM", "1");
+        CHECK(apply_arch_defaults("gfx1101").empty());
+        unset("STRATA_MMVF_ROWS");
+        unset("STRATA_ATTN_LANECELL");
+        unset("STRATA_QL_TQMIX_SMEM");
+        unset("STRATA_TSUM");
     }
     // a user's setting wins, whatever it is; the rest are set
     put("STRATA_TSUM", "0");

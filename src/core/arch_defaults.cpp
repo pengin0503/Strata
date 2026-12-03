@@ -57,10 +57,26 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
     // once for four output rows instead of once per row, and is bit-identical to the multi kernel it replaces
     // (src/kernels/mmvf_rows_parity.cpp, captured under a graph too).  The upstream discrete-RDNA3 exact table
     // also carries this switch.  It is a gain only where measured, so it is on for gfx1101 alone here.
-    // Off: STRATA_GFX11_DEFAULTS=0 (the whole set) or STRATA_MMVF_ROWS=0 (this switch); STRATA_DEFAULTS=026 keeps v0.2.6.
+    //
+    // Run 2 adds three more switches whose bit-identical/exact evidence is in this tree:
+    //   ATTN_LANECELL  the decode attention score phase one cell per thread; scores are bit-identical and lose the
+    //                  12 shuffle reductions per cell (qsa_decode_attn.cu:173, 914-916).
+    //   QL_TQMIX_SMEM  the bih3/R1Q2 expert codebook read from LDS, staged once per block; the same 4 KiB entries,
+    //                  so bitwise the same sums (iq_kernels.cu:2757-2762, 8851-8852).  This is the Sync pack's
+    //                  resident-expert path, so it is the one switch here that is specific to this app.
+    //   TSUM           the rows / fused-GR warp sums as one transposed butterfly, bitwise the same values
+    //                  (native_bf16.cu:185, fused_gr.cu:2033, iq_kernels.cu:8938); the rows path needs MMVF_ROWS on.
+    // Off: STRATA_GFX11_DEFAULTS=0 (the whole set), STRATA_DEFAULTS=026 (v0.2.6), or the switch's own NAME=0;
+    // a value the user sets always wins (apply_arch_defaults skips an existing variable).
     if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-        if (!defaults026 && (off11 == nullptr || off11[0] != '0')) t.push_back({"STRATA_MMVF_ROWS", "1"});
+        if (defaults026 || (off11 != nullptr && off11[0] == '0')) return t;
+        t = {
+            {"STRATA_MMVF_ROWS", "1"},       // 4-row bf16 GEMV: bit-identical, parity CTest (S25)
+            {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread: bit-identical (S25)
+            {"STRATA_QL_TQMIX_SMEM", "1"},   // bih3/R1Q2 codebook in LDS: bitwise the same sums (QuantLab 11/9)
+            {"STRATA_TSUM", "1"},            // transposed butterfly sums: bitwise the same values (S26)
+        };
         return t;
     }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
