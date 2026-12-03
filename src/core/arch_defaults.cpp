@@ -52,15 +52,13 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_EXPDEC", "1"});
         return t;
     }
-    // 2026-12-03 (discrete RDNA3: gfx1100 / gfx1101 / gfx1102): a decode window is 2-8 rows, and the Sync pack's bf16
+    // 2026-12-03 (gfx1101 / RX 7800 XT, pen's machine): a decode window is 2-8 rows, and the Sync pack's bf16
     // dense / HC / router GEMVs all go through bf16_gemv_fp32_mmvf_multi.  Its rows path reads the activations
     // once for four output rows instead of once per row, and is bit-identical to the multi kernel it replaces
     // (src/kernels/mmvf_rows_parity.cpp, captured under a graph too).  The upstream discrete-RDNA3 exact table
-    // carries this switch for the same three architectures.  Measured on pen's gfx1101; pen (2026-12-03): the
-    // default is not required to be gfx1101-only, so the set follows upstream's discrete-RDNA3 table.
+    // also carries this switch.  It is a gain only where measured, so it is on for gfx1101 alone here.
     // Off: STRATA_GFX11_DEFAULTS=0 (the whole set) or STRATA_MMVF_ROWS=0 (this switch); STRATA_DEFAULTS=026 keeps v0.2.6.
-    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1100") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1101") ||
-        strata::kernels::gfx_arch_is(gcn_arch, "gfx1102")) {
+    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         if (!defaults026 && (off11 == nullptr || off11[0] != '0')) t.push_back({"STRATA_MMVF_ROWS", "1"});
         return t;
@@ -168,12 +166,10 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     }
     if (!set.empty()) {
         const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
-        const bool g11d = !g12 && (strata::kernels::gfx_arch_is(gcn_arch, "gfx1100") ||
-                                   strata::kernels::gfx_arch_is(gcn_arch, "gfx1101") ||
-                                   strata::kernels::gfx_arch_is(gcn_arch, "gfx1102"));
+        const bool g11d = !g12 && strata::kernels::gfx_arch_is(gcn_arch, "gfx1101");
         std::fprintf(stderr, "strata: %s: %zu exact speed switches on by default (%s=0 turns "
                              "them off; a switch you set is kept): ",
-                     g12 ? "gfx12 (RDNA4)" : g11d ? "gfx11 (RDNA3)" : "gfx1151 (Strix Halo)", set.size(),
+                     g12 ? "gfx12 (RDNA4)" : g11d ? "gfx1101 (RDNA3)" : "gfx1151 (Strix Halo)", set.size(),
                      g12 ? "STRATA_GFX12_DEFAULTS" : g11d ? "STRATA_GFX11_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
