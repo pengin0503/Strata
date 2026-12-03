@@ -26,7 +26,7 @@ import stage_tuning  # noqa: E402
 #: (platform, variant) -> (archs of the package, hipBLASLt version it bundles, architectures that must carry a table)
 PACKAGES = {
     ("windows-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100500, {"gfx1201"}),
-    ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1151"}),
+    ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1101", "gfx1151"}),
     ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, set()),                    # no table for 1.2.0 on RDNA4 (docs/AMD_HIP.md)
     ("linux-x86_64", "rx7900"): (("gfx1100", "gfx1101", "gfx1102"), 100200, {"gfx1100"}),
     ("linux-x86_64", "halo"): (("gfx1151",), 100401, {"gfx1151"}),
@@ -143,18 +143,34 @@ class Decision(TempDir):
             self.assertIsNone(ht.resolve(pkg, ["gfx1201"], environ={ht.SWITCH: "off"}).path)
 
     def test_the_default_is_the_owners_decision(self):
-        """A table changes the bits of the prompt's dense GEMMs (notes-021-hip.md); the owner chose: on by default for Strix Halo only."""
+        """A table changes the bits of the prompt's dense GEMMs (notes-021-hip.md); the owner chose: on by default for Strix Halo and
+        gfx1101 (whose committed 100500 table is staged into the Windows rdna3 package)."""
         self.assertFalse(ht.AUTO_USES_TABLE)
-        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151",))
+        self.assertEqual(ht.AUTO_ARCHS, ("gfx1151", "gfx1101"))
 
-    def test_auto_uses_the_table_on_strix_halo_only(self):
-        for arch, used in (("gfx1151", True), ("gfx1201", False), ("gfx1100", False)):
+    def test_auto_uses_the_table_on_the_chosen_architectures(self):
+        for arch, used in (("gfx1151", True), ("gfx1101", True), ("gfx1201", False), ("gfx1100", False)):
             root = self.root / arch
             root.mkdir()
             pkg = fake_package(root, tables=((arch, 100500),))
             d = ht.resolve(pkg, [arch], environ=AUTO)
             self.assertEqual(d.path is not None, used, (arch, d.message))
             self.assertIsNone(ht.resolve(pkg, [arch], environ={ht.SWITCH: "off"}).path)
+
+    def test_gfx1101_auto_only_uses_a_matching_table(self):
+        """gfx1101's committed table is 100500; a package whose hipBLASLt is another version keeps plain hipBLAS, and "on" is unchanged."""
+        root = self.root / "match"
+        root.mkdir()
+        pkg = fake_package(root, tables=(("gfx1101", 100500),))
+        self.assertEqual(ht.resolve(pkg, ["gfx1101"], environ=AUTO).path.name, "gfx1101-hipblaslt-100500.txt")
+        self.assertEqual(ht.resolve(pkg, ["gfx1101"], environ={ht.SWITCH: "on"}).path.name, "gfx1101-hipblaslt-100500.txt")
+        self.assertIsNone(ht.resolve(pkg, ["gfx1101"], environ={ht.SWITCH: "off"}).path)
+        other = self.root / "mismatch"
+        other.mkdir()
+        pkg2 = fake_package(other, version=100200, tables=(("gfx1101", 100500),))
+        d = ht.resolve(pkg2, ["gfx1101"], environ=AUTO)
+        self.assertIsNone(d.path)
+        self.assertIn("100200", d.message)
 
     def test_a_table_the_person_set_is_never_replaced(self):
         pkg = fake_package(self.root)
