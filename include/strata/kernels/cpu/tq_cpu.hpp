@@ -143,6 +143,10 @@ void tq_rows_avx512_r1q2(int kb, const int16_t* tab, const uint8_t* w, size_t ro
 /// QuantLab (11/12): the R1Q2 rows of the bih3 types computed (no table): 16 states a ZMM, x_i by VPMULLD, the three
 /// byte planes by VPTERNLOG, VPDPBUSD against the int8 activations, minus 384 * the sub-block sums: the scalar kernel's
 /// exact S[k] (/ 64), so bitwise equal to it.  STRATA_TQ_BIH3_TABLE=1 keeps the table rows instead (A/B).
+/// QuantLab (Stage 4): STRATA_CPU_ZEN5_KERNEL=1 (default off, every CPU) runs a Zen 5 variant of this kernel instead:
+/// the same block bytes, exact int32 sums and per-token float chain, with VPERMI2B byte planes, a four-token ZMM tail
+/// on Zen 5's 512-bit FMA pipes and a software prefetch (STRATA_CPU_ZEN5_PREFETCH bytes ahead, default 2048, 0 = off).
+/// Unset/0 is the kernel above, unchanged.
 void tq_rows_avx512_r1q2_bih3(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                               float* const* out, int r0, int r1, const TqScales& sc);
 /// QuantLab (11/12): STRATA_TQ_BIH3_LANES=1 - the same, the 16 lanes kept apart in floats until the row's end (another
