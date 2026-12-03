@@ -62,6 +62,42 @@ errors, or output corrupts, that is a valid result: record exactly where it
 stopped and revert to the last working ctx. Do not force it (no VRAM-reserve
 tricks, no KV dtype changes, no disabling of the pre-size fallback).
 
+## Step 3 — RAM-resident KV (authorised by pen 2026-12-03, conditional)
+
+Only if Step 2 hit the VRAM wall and the blocker is KV capacity alone.
+Pen has authorised RAM-resident KV and quality-neutral quantisation
+(see the quantisation note below). Design and estimate BEFORE implementing:
+
+- Bandwidth reality check, recorded in SUMMARY before any code: at ctx N,
+  the global-attention visits re-read N × 16 KiB of KV per generated token.
+  At 256K that is ~4 GiB/token; over PCIe (~25–30 GB/s effective) that alone
+  is ~70 ms/token, i.e. a ~14 tok/s ceiling for that portion, vs ~3 ms from
+  VRAM. RAM-resident KV is therefore a *long-context mode* with a large
+  decode-speed cost, never a free upgrade. State the estimate for the
+  target ctx explicitly.
+- Prefer a hybrid split if the pool code allows it (as much global KV in
+  VRAM as fits, the remainder in pinned host RAM) over an all-RAM pool.
+- Implementation, if the estimate is recorded and the split is feasible:
+  same gates as Step 1 (short-prompt parity vs the VRAM build, needle
+  smoke at the target ctx, selfcheck clean), plus decode tok/s measured
+  and reported raw — a working-but-slow result is a valid result.
+- If the pool code cannot address host memory without a rewrite of the
+  decode attention path, stop at the design stage and report that as the
+  finding. Do not rewrite the attention path under this brief.
+
+## Quantisation note (pen, 2026-12-03)
+
+- Quantisation changes are allowed ONLY where quality is demonstrably
+  preserved. The gate is the same style as prior work: KLD / top-1
+  agreement against the current build, reported with numbers.
+- Pen's own expectation, shared by the desk record: the next step down is
+  expected to hurt. Weight requantisation below the current IQ3_S and KV
+  below fp8 both start as presumed-harmful. KV below fp8 additionally has
+  no HIP dtype today (k8v4 is CUDA/CPU-only, KL ~10× fp8 in prior desk
+  work), so treat it as a research item, not part of the ctx ladder.
+- Do not ship a ctx gain bought with a silent quality loss. If a quant
+  candidate fails the gate, record the numbers and drop it.
+
 ## Stop rules and reporting
 
 - Two-failure stop: if the same step fails twice for the same reason, stop
