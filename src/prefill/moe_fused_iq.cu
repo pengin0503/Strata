@@ -1842,13 +1842,26 @@ bool f16_gu(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
 bool f16_d(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q8_0; }
+#if defined(__HIPCC__)
+// STRATA_PF_FUSED=1: the native Q2_0 pack's gate/up on the gfx11 WMMA kernels too (every gfx11 part that has them),
+// where the audit's Q2_0 coverage predicate used to be gfx12-only.  An explicit "=1" read, so with the switch unset
+// the gfx11 default stays MMQ; gfx12 keeps its d.w12 default-on path.  The kernel itself is the same native_w11_kernel
+// gfx12 uses (its Q2_0 gate/up branch, 64-value blocks, is compiled for both), so this is the coverage predicate only.
+bool q2_gu_fused() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+#endif
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if !defined(__HIPCC__)
            || (t == T_Q2_0 && (dev_info().t75 || dev_info().q2n))   // Q2_0 gate/up: the Turing opt-in, or STRATA_PF_FUSED_Q2N=1 on sm_80+
 #endif
 #if defined(__HIPCC__)
-           || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
+           || (t == T_Q2_0 && (dev_info().w12 || q2_gu_fused()))   // gfx12: native default; gfx11 native: STRATA_PF_FUSED=1
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
 #endif
         ;
@@ -1925,7 +1938,7 @@ bool native_supported(int gu_type, int d_type) {
         return v != nullptr && v[0] == '0';
     }();
     // gfx12: fused::available() (the Q2_0 pack's expert_w11_kernel, not ported) stays false, so requested() does too; the
-    // same opt-in (STRATA_PF_FUSED=1) is read here.  Every other device: requested() as before.
+    // same opt-in (STRATA_PF_FUSED=1) is read here (on gfx11 it is also what covers Q2_0 gate/up).  Every other device: requested() as before.
     // unset: on by default on gfx12 for IQ3_S, IQ3_XXS and (148-amd) Q2_0 gate/up (R9700: prompt +13..+20%, first-token KL against the FP16
     // prompt path equal to MMQ's within noise, 96 prompts each; Q2_0: prompt 4K +16.7%, 20K +19.0%, teacher-forced KL 0.0004 / 0.0016,
     // tasks equal to MMQ's); STRATA_PF_FUSED=0 turns it off, =1 keeps the opt-in for every covered format
