@@ -402,6 +402,164 @@ void rows_r1_bih3_lanes_t(const uint8_t* w, size_t row_bytes, int n, const TqAct
     }
 }
 
+// ================================ Zen 5 microkernel (STRATA_CPU_ZEN5_KERNEL) ================================
+//
+// `rows_r1_bih3_t` above is the generic AVX-512 form of the bih3 R1Q2 rows.  This variant computes the same
+// values in the same per-token accumulation order, re-tiled for Zen 5 (Ryzen 7 9700X, EPYC 9005):
+//
+//  * byte planes: T0/T1/T2 were five shifts and three VPTERNLOG per 16-state half; each plane is now one
+//    VPERMI2B, three uops for the same three bytes of the same four state lanes (the plane index table
+//    below is the shift/ternlog selection written out: b1,b2,b3 of x_i and b1 of x_i+1, etc.).  Zen 5's
+//    VPERMB / VPERMI2B run at full rate, and the decode dominates at the ~1.4 tokens a window's expert
+//    group holds (native_expert.cpp's STRATA_KQ256 note).
+//  * token tail: whole groups of four tokens are reduced into one ZMM and take ONE sub / shift / convert /
+//    multiply / FMA instead of four XMM chains, so up to two groups (eight tokens) can use Zen 5's two
+//    512-bit FMA pipes in the same block.  On Zen 4 every 512-bit operation is split into two 256-bit uops,
+//    so the gain there is smaller; on Zen 5 the 512-bit FMA is one uop.  Each lane is one token's k = 0..3
+//    chain, built from the same exact int32 `reduce_halves` the generic kernel uses, so every token sees its
+//    own operations in its own order.
+//  * prefetch: the rows stream from DRAM through 4 KiB pages, where the hardware prefetchers stop at every
+//    page boundary; each block asks for the line STRATA_CPU_ZEN5_PREFETCH bytes ahead (default 2048, the
+//    E-2 default of iq_avx512.cpp / nvfp4_avx512.cpp, 0 = off) - the same distance the pool's IQ and NVFP4
+//    row kernels use.
+//  * the state table, the block bytes, the exact int32 sums, the float accumulation chain and the final
+//    ((v0 + v1) + (v2 + v3)) * 2^-13 * rb fold are `rows_r1_bih3_t`'s, character for character.
+//
+// Reached only from tq_rows_avx512_r1q2_bih3 with STRATA_CPU_ZEN5_KERNEL set to a nonzero value: the
+// default path stays the generic kernel above, unchanged.
+
+// VPERMI2B byte indices of one plane.  For each 32-bit state lane l, output byte j is byte OFF[j] of `a`
+// (SEL[j] == 0) or of `b` (SEL[j] == 1): index (SEL[j] << 6) + 4 * l + OFF[j] in the concatenation of a and b.
+template <int O0, int O1, int O2, int O3, int S0, int S1, int S2, int S3>
+struct Bih3PlaneIdx {
+    alignas(64) uint8_t v[64];
+    constexpr Bih3PlaneIdx() : v() {
+        constexpr int off[4] = {O0, O1, O2, O3};
+        constexpr int sel[4] = {S0, S1, S2, S3};
+        for (int l = 0; l < 16; ++l)
+            for (int j = 0; j < 4; ++j) v[4 * l + j] = (uint8_t) (4 * l + off[j] + (sel[j] ? 64 : 0));
+    }
+};
+// T0 = [x0.b1 x0.b2 x0.b3 x1.b1], T1 = [x1.b2 x1.b3 x2.b1 x2.b2], T2 = [x2.b3 x3.b1 x3.b2 x3.b3]
+using Bih3IdxT0 = Bih3PlaneIdx<1, 2, 3, 1, 0, 0, 0, 1>;
+using Bih3IdxT1 = Bih3PlaneIdx<2, 3, 1, 2, 0, 0, 1, 1>;
+using Bih3IdxT2 = Bih3PlaneIdx<3, 1, 2, 3, 0, 1, 1, 1>;
+
+inline int zen5_prefetch_distance() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_CPU_ZEN5_PREFETCH");
+        return e != nullptr ? std::atoi(e) : 2048;
+    }();
+    return v;
+}
+
+template <int KB>
+void rows_r1_bih3_zen5_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out,
+                         int r0, int r1, const TqScales& sc) {
+    const int nb = n / 128;
+    constexpr size_t bsz = 4 * KB;
+    static const Bih3States<KB> S;
+    const __m512i ix0 = _mm512_load_si512(S.idx[0]), ix1 = _mm512_load_si512(S.idx[1]);
+    const __m512i sh0 = _mm512_load_si512(S.sh[0]), sh1 = _mm512_load_si512(S.sh[1]);
+    const __m512i m15 = _mm512_set1_epi32(0x7FFF);
+    const __m512i c0 = _mm512_set1_epi32((int) 0x9E3779B1u), c1 = _mm512_set1_epi32((int) 0x85EBCA6Bu);
+    const __m512i c2 = _mm512_set1_epi32((int) 0xC2B2AE35u), c3 = _mm512_set1_epi32((int) 0x27D4EB2Fu);
+    constexpr Bih3IdxT0 P0;
+    constexpr Bih3IdxT1 P1;
+    constexpr Bih3IdxT2 P2;
+    const __m512i pi0 = _mm512_load_si512((const void*) P0.v);
+    const __m512i pi1 = _mm512_load_si512((const void*) P1.v);
+    const __m512i pi2 = _mm512_load_si512((const void*) P2.v);
+    const __mmask64 lm = (__mmask64) (bsz >= 64 ? ~0ull : (1ull << bsz) - 1);
+    const int pf = zen5_prefetch_distance();
+    const int n4 = nt / 4;   // whole groups of four tokens: one packed ZMM tail each
+    // per block and token, its four bsum / d values in one ZMM per group (an aligned load in the block loop)
+    alignas(64) int32_t bs[kTqMaxN / 128][kTqMaxTokens][4];
+    alignas(64) float dd[kTqMaxN / 128][kTqMaxTokens][4];
+    for (int i = 0; i < nb; ++i)
+        for (int t = 0; t < 4 * n4; ++t)
+            for (int k = 0; k < 4; ++k) {
+                bs[i][t][k] = a[t]->bsum[4 * i + k];
+                dd[i][t][k] = a[t]->d[4 * i + k];
+            }
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* x = w + (size_t) r * row_bytes;
+        const uint8_t* qr = sc.q + (size_t) r * sc.qbytes;
+        __m512 acc4[(kTqMaxTokens + 3) / 4];
+        for (int c = 0; c < n4; ++c) acc4[c] = _mm512_setzero_ps();
+        __m128 acc[kTqMaxTokens];
+        for (int t = 4 * n4; t < nt; ++t) acc[t] = _mm_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* qs = x + (size_t) i * bsz;
+            if (pf > 0) _mm_prefetch((const char*) qs + pf, _MM_HINT_T0);
+            const __m512i blk = _mm512_maskz_loadu_epi8(lm, qs);
+            __m512i u[6];
+            for (int g = 0; g < 2; ++g) {
+                const __m512i s = _mm512_and_si512(
+                    _mm512_srlv_epi32(_mm512_permutexvar_epi8(g ? ix1 : ix0, blk), g ? sh1 : sh0), m15);
+                const __m512i x0 = _mm512_mullo_epi32(s, c0), x1 = _mm512_mullo_epi32(s, c1);
+                const __m512i x2 = _mm512_mullo_epi32(s, c2), x3 = _mm512_mullo_epi32(s, c3);
+                u[3 * g] = _mm512_permutex2var_epi8(x0, pi0, x1);
+                u[3 * g + 1] = _mm512_permutex2var_epi8(x1, pi1, x2);
+                u[3 * g + 2] = _mm512_permutex2var_epi8(x2, pi2, x3);
+            }
+            const float dxs = tq_half_to_float(sc.colscale[i]) * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3];
+            // one token's four exact sub-block sums (the generic kernel's reduce_halves)
+            auto sub4 = [&](int tt) -> __m128i {
+                const int8_t* a8 = a[tt]->q8 + 128 * i;
+                const __m512i qa = _mm512_load_si512(a8), qb = _mm512_load_si512(a8 + 64);
+                const __m512i z = _mm512_setzero_si512();
+                __m512i A = _mm512_dpbusd_epi32(z, u[0], qa);
+                A = _mm512_dpbusd_epi32(A, u[1], qa);
+                A = _mm512_dpbusd_epi32(A, u[2], qa);
+                __m512i B = _mm512_dpbusd_epi32(z, u[3], qb);
+                B = _mm512_dpbusd_epi32(B, u[4], qb);
+                B = _mm512_dpbusd_epi32(B, u[5], qb);
+                return reduce_halves(A, B);
+            };
+            int t = 0;
+            for (int c = 0; c < n4; ++c, t += 4) {
+                // four tokens' sums in one ZMM (token 4c+j at lanes 4j..4j+3), one sub / shift / cvt / mul / fma
+                __m512i sum4 = _mm512_setzero_si512();
+                sum4 = _mm512_inserti32x4(sum4, sub4(t + 0), 0);
+                sum4 = _mm512_inserti32x4(sum4, sub4(t + 1), 1);
+                sum4 = _mm512_inserti32x4(sum4, sub4(t + 2), 2);
+                sum4 = _mm512_inserti32x4(sum4, sub4(t + 3), 3);
+                const __m512i s = _mm512_slli_epi32(_mm512_sub_epi32(sum4, _mm512_load_si512(&bs[i][t][0])), 6);
+                const __m512 scl = _mm512_mul_ps(_mm512_set1_ps(dxs), _mm512_load_ps(&dd[i][t][0]));
+                acc4[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s), scl, acc4[c]);
+            }
+            for (; t < nt; ++t) {   // the remaining 0..3 tokens: the generic kernel's steps, unchanged
+                const int8_t* a8 = a[t]->q8 + 128 * i;
+                const __m512i qa = _mm512_load_si512(a8), qb = _mm512_load_si512(a8 + 64);
+                const __m512i z = _mm512_setzero_si512();
+                __m512i A = _mm512_dpbusd_epi32(z, u[0], qa);
+                A = _mm512_dpbusd_epi32(A, u[1], qa);
+                A = _mm512_dpbusd_epi32(A, u[2], qa);
+                __m512i B = _mm512_dpbusd_epi32(z, u[3], qb);
+                B = _mm512_dpbusd_epi32(B, u[4], qb);
+                B = _mm512_dpbusd_epi32(B, u[5], qb);
+                const __m128i s1 =
+                    _mm_sub_epi32(reduce_halves(A, B), _mm_load_si128((const __m128i*) (a[t]->bsum + 4 * i)));
+                const __m128i s = _mm_slli_epi32(s1, 6);
+                const __m128 scl = _mm_mul_ps(_mm_set1_ps(dxs), _mm_loadu_ps(a[t]->d + 4 * i));
+                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), scl, acc[t]);
+            }
+        }
+        const float rb = tq_half_to_float(sc.rowbase[r]);
+        alignas(64) float v[4 * kTqMaxTokens];
+        for (int c = 0; c < n4; ++c) _mm512_store_ps(v + 16 * c, acc4[c]);
+        for (int t = 4 * n4; t < nt; ++t) _mm_store_ps(v + 4 * t, acc[t]);
+        for (int t = 0; t < nt; ++t)
+            out[t][r] = (((v[4 * t] + v[4 * t + 1]) + (v[4 * t + 2] + v[4 * t + 3])) * (1.0f / 8192.0f)) * rb;
+    }
+}
+
+void rows_r1_bih3_zen5(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
+                       float* const* out, int r0, int r1, const TqScales& sc) {
+    STRATA_TQ_DISPATCH_K(kb, rows_r1_bih3_zen5_t, w, row_bytes, n, a, nt, out, r0, r1, sc)
+}
+
 // QuantLab (11/4): the AVX2 rows' VNNI copy with the EVEX VPDPWSSD ymm (AVX512-VL/VNNI), so this CPU class tests
 // the AVX-VNNI code of tq_avx2_rows.inl (STRATA_TQ_ISA=avx2e; never chosen by default)
 namespace evex {
@@ -422,6 +580,14 @@ void tq_rows_avx512_r1q2(int kb, const int16_t* table, const uint8_t* w, size_t 
 }
 void tq_rows_avx512_r1q2_bih3(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                               float* const* out, int r0, int r1, const TqScales& sc) {
+    // QuantLab: STRATA_CPU_ZEN5_KERNEL=1 (default off, every CPU): the Zen 5 re-tiled variant of this kernel -
+    // the same block bytes, the same exact int32 sums and the same per-token float chain (see rows_r1_bih3_zen5_t).
+    // Read once, and the branch below is the generic kernel unchanged.
+    static const bool zen5 = [] { const char* v = std::getenv("STRATA_CPU_ZEN5_KERNEL"); return v && std::atoi(v) != 0; }();
+    if (zen5) {
+        rows_r1_bih3_zen5(kb, w, row_bytes, n, a, nt, out, r0, r1, sc);
+        return;
+    }
     // QuantLab (11/13) STRATA_QL_CPU_NTFOLD=1: two or more tokens through the folded tail (the same bits)
     static const bool ntfold = [] { const char* v = std::getenv("STRATA_QL_CPU_NTFOLD"); return v && v[0] == '1'; }();
     if (ntfold && nt >= 2) {
