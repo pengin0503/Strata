@@ -353,6 +353,15 @@ __device__ __forceinline__ uint4 hip_iq2xxs_grid_to_h4(uint64_t g) {
         h2_pack(static_cast<float>((g >> 48) & 255u), static_cast<float>((g >> 56) & 255u)));
 }
 
+// One IQ1_S codebook entry (8 signed int8 values in {-1, 0, +1}) as four half2 (8 x FP16).
+__device__ __forceinline__ uint4 hip_iq1s_grid_to_h4(uint64_t g) {
+    return make_uint4(
+        h2_pack(static_cast<float>(static_cast<int8_t>(g & 255u)), static_cast<float>(static_cast<int8_t>((g >> 8) & 255u))),
+        h2_pack(static_cast<float>(static_cast<int8_t>((g >> 16) & 255u)), static_cast<float>(static_cast<int8_t>((g >> 24) & 255u))),
+        h2_pack(static_cast<float>(static_cast<int8_t>((g >> 32) & 255u)), static_cast<float>(static_cast<int8_t>((g >> 40) & 255u))),
+        h2_pack(static_cast<float>(static_cast<int8_t>((g >> 48) & 255u)), static_cast<float>(static_cast<int8_t>((g >> 56) & 255u))));
+}
+
 __device__ __forceinline__ void hip_iq3s_decode_16_f16_lds(
     const uint8_t* __restrict__ row, int col, float ext_scale,
     const uint2* __restrict__ s_iq3s, uint4& out0, uint4& out1) {
@@ -3419,6 +3428,89 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
                 dot = fdot2_f32(g.w ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
             }
+        } else if (gt == 22u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ2_S path: 256 values = 82 B (d, qs[32], signs[32], qh[8], scales[8]); NT loads + branchless sign XOR + fdot2.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + ib * 4 + l;
+            const int sg_off = 34 + ib * 4 + l;
+            const int qh_off = 66 + ib;
+            const int sc_off = 74 + ib;
+            const int qh_sh  = 8 - 2 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 82u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
+                const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15u) : (sc >> 4))) * 0.25f * ext_sc;
+                const uint32_t qh = ink_ld_u8_nt<kNT>(blk + qh_off);
+                const uint32_t gid = ink_ld_u8_nt<kNT>(blk + qs_off) | ((qh << qh_sh) & 0x300u);
+                const uint32_t sg = ink_ld_u8_nt<kNT>(blk + sg_off);
+                const uint4 g = hip_iq2xxs_grid_to_h4(strata::ink::kInkIq2SGrid[gid]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g.z ^ s45, xv.z, dot);
+                dot = fdot2_f32(g.w ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 17u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ2_XS path: 256 values = 74 B (d, qs[32] u16, scales[8]); NT loads + branchless sign XOR + fdot2.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qv_off = 2 + 8 * ib + 2 * l;
+            const int sc_off = 66 + ib;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 74u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t qv = ink_ld_u16_nt<kNT>(blk + qv_off);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
+                const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15u) : (sc >> 4))) * 0.25f * ext_sc;
+                const uint32_t sg = ink_iq_signs8(qv >> 9);
+                const uint4 g = hip_iq2xxs_grid_to_h4(strata::ink::kInkIq2XsGrid[qv & 511u]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g.z ^ s45, xv.z, dot);
+                dot = fdot2_f32(g.w ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 19u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ1_S path: 256 values = 50 B (d, qs[32], qh[8] u16); sum((g+delta)*x) = dot(g,x) + delta*sum(x).
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + 4 * ib + l;
+            const int qh_off = 34 + 2 * ib;
+            const int qh_sh  = 3 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 50u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t qh = ink_ld_u16_nt<kNT>(blk + qh_off);
+                const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1) * ext_sc;
+                const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+                const uint32_t gid = ink_ld_u8_nt<kNT>(blk + qs_off) | (((qh >> qh_sh) & 7u) << 8);
+                const uint4 g = hip_iq1s_grid_to_h4(strata::ink::kInkIq1SGrid[gid]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                float dot = fdot2_f32(g.x, xv.x, 0.0f);
+                dot = fdot2_f32(g.y, xv.y, dot);
+                dot = fdot2_f32(g.z, xv.z, dot);
+                dot = fdot2_f32(g.w, xv.w, dot);
+                float sx = fdot2_f32(0x3C003C00u, xv.x, 0.0f);
+                sx = fdot2_f32(0x3C003C00u, xv.y, sx);
+                sx = fdot2_f32(0x3C003C00u, xv.z, sx);
+                sx = fdot2_f32(0x3C003C00u, xv.w, sx);
+                acc = fmaf(fmaf(delta, sx, dot), dl, acc);
+            }
         } else {
             for (int u = lane; u < n8; u += 32) {
                 const uint4 wv = hip_gguf_decode_8_f16(gt, wr, u << 3, ext_sc);
@@ -4524,6 +4616,89 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ(
                 dot = fdot2_f32(g.z ^ s45, xv.z, dot);
                 dot = fdot2_f32(g.w ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 22u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ2_S path: 256 values = 82 B (d, qs[32], signs[32], qh[8], scales[8]); NT loads + branchless sign XOR + fdot2.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + ib * 4 + l;
+            const int sg_off = 34 + ib * 4 + l;
+            const int qh_off = 66 + ib;
+            const int sc_off = 74 + ib;
+            const int qh_sh  = 8 - 2 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 82u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
+                const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15u) : (sc >> 4))) * 0.25f * ext_sc;
+                const uint32_t qh = ink_ld_u8_nt<kNT>(blk + qh_off);
+                const uint32_t gid = ink_ld_u8_nt<kNT>(blk + qs_off) | ((qh << qh_sh) & 0x300u);
+                const uint32_t sg = ink_ld_u8_nt<kNT>(blk + sg_off);
+                const uint4 g = hip_iq2xxs_grid_to_h4(strata::ink::kInkIq2SGrid[gid]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g.z ^ s45, xv.z, dot);
+                dot = fdot2_f32(g.w ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 17u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ2_XS path: 256 values = 74 B (d, qs[32] u16, scales[8]); NT loads + branchless sign XOR + fdot2.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qv_off = 2 + 8 * ib + 2 * l;
+            const int sc_off = 66 + ib;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 74u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t qv = ink_ld_u16_nt<kNT>(blk + qv_off);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
+                const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15u) : (sc >> 4))) * 0.25f * ext_sc;
+                const uint32_t sg = ink_iq_signs8(qv >> 9);
+                const uint4 g = hip_iq2xxs_grid_to_h4(strata::ink::kInkIq2XsGrid[qv & 511u]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                const uint32_t s01 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+                const uint32_t s23 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+                const uint32_t s45 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+                const uint32_t s67 = ((sg & 0x40u) <<  9) | ((sg & 0x80u) << 24);
+                float dot = fdot2_f32(g.x ^ s01, xv.x, 0.0f);
+                dot = fdot2_f32(g.y ^ s23, xv.y, dot);
+                dot = fdot2_f32(g.z ^ s45, xv.z, dot);
+                dot = fdot2_f32(g.w ^ s67, xv.w, dot);
+                acc = fmaf(dot, db, acc);
+            }
+        } else if (gt == 19u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
+            // Fast IQ1_S path: 256 values = 50 B (d, qs[32], qh[8] u16); sum((g+delta)*x) = dot(g,x) + delta*sum(x).
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + 4 * ib + l;
+            const int qh_off = 34 + 2 * ib;
+            const int qh_sh  = 3 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 50u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t qh = ink_ld_u16_nt<kNT>(blk + qh_off);
+                const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1) * ext_sc;
+                const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+                const uint32_t gid = ink_ld_u8_nt<kNT>(blk + qs_off) | (((qh >> qh_sh) & 7u) << 8);
+                const uint4 g = hip_iq1s_grid_to_h4(strata::ink::kInkIq1SGrid[gid]);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                float dot = fdot2_f32(g.x, xv.x, 0.0f);
+                dot = fdot2_f32(g.y, xv.y, dot);
+                dot = fdot2_f32(g.z, xv.z, dot);
+                dot = fdot2_f32(g.w, xv.w, dot);
+                float sx = fdot2_f32(0x3C003C00u, xv.x, 0.0f);
+                sx = fdot2_f32(0x3C003C00u, xv.y, sx);
+                sx = fdot2_f32(0x3C003C00u, xv.z, sx);
+                sx = fdot2_f32(0x3C003C00u, xv.w, sx);
+                acc = fmaf(fmaf(delta, sx, dot), dl, acc);
             }
         } else {
             for (int u = lane; u < n8; u += 32) {
