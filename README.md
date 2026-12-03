@@ -59,9 +59,18 @@ Later commits on this branch, measured on the same machine:
 - MALL non-temporal bypass (`2f3de354`): bench decode 53.2 tok/s at 4K,
   plain decode 61.2 tok/s, DFlash 2 86.5 tok/s
 
-Phase 1 S1/S2 (`fc7f72f3`) and the KV-pool pre-sizing (`c093f0d3`) are
-code-only so far — PC build and verification are still pending, so they
-have no numbers yet.
+Phase 1 S1/S2 (`fc7f72f3`) and the KV-pool pre-sizing (`c093f0d3`) —
+PC-verified 2026-12-03 on HEAD `21af3ec6`:
+
+- KV pools pre-size cleanly at 128K (Global 2056 MiB + SWA 85 MiB at slot
+  allocation); bench decode at 128K is now 56.7 tok/s
+- Context raised to **192K (196608), all gates passed**: selfcheck clean,
+  64-token greedy parity vs 128K exact, 153K-token needle test passed
+  (prefill 639.9 tok/s, decode 13.2 tok/s at 153K context)
+- 256K reaches the VRAM reserve wall (SWA pool falls back to lazy
+  allocation, no corruption); 192K is the highest fully pre-sized context
+- Note: pre-sizing trades expert-arena residency for KV capacity, so
+  DFlash 2 probe gains shrink when other programs hold VRAM
 
 ## No warranty, no support
 
