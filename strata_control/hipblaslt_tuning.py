@@ -33,7 +33,9 @@ SWITCH = "STRATA_HIPBLASLT_TABLE"            # on | auto | off
 AUTO_USES_TABLE = False
 #: The owner's decision (2026-10-19): "auto" uses the table on these architectures only. gfx1151 (Strix Halo): a community A/B measured
 #: 251 -> 529 prompt tok/s (2.11x) with the table; on gfx1201 the gain was ~1% and decode lost ~2% (notes-021-hip.md), so it stays opt-in there.
-AUTO_ARCHS = ("gfx1151",)
+#: gfx1101 (RX 7800 XT): the committed table is tools/hip/gfx1101-hipblaslt-100500.txt; a package that carries that matching
+#: table for its bundled hipBLASLt picks it up in "auto" (the Linux rx7900 1.2.0 package has no gfx1101 1.2.0 table, so it stays plain hipBLAS there).
+AUTO_ARCHS = ("gfx1151", "gfx1101")
 ENGINE_VAR = "STRATA_HIPBLASLT_TUNING"       # what the engine reads: the path of one table
 TABLE_DIR = "tuning"                         # inside an engine package
 HEADER = "STRATA_HIPBLASLT_TUNING_V1"
