@@ -82,6 +82,7 @@ export function findControl({ env = process.env, platform = process.platform, ex
 export function sourceServerEnvironment(env = process.env) {
   const next = {
     STRATA_INKLING_SHARED_PREFIX: '1',
+    STRATA_INK_KV_PRESIZE_MAX_CTX: '32768',
     ...env,
     PYTHONUNBUFFERED: '1',
     PYTHONUTF8: '1',
@@ -97,6 +98,7 @@ export function controlEnvironment(control, { env = process.env, components = co
   for (const key of ['PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'VIRTUAL_ENV', 'STRATA_PYTHON', 'STRATA_NATIVE_PYTHON', 'STRATA_API_KEY']) delete next[key];
   const result = {
     STRATA_INKLING_SHARED_PREFIX: '1',
+    STRATA_INK_KV_PRESIZE_MAX_CTX: '32768',
     ...next,
     PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
     STRATA_NO_ACQUIRE: '1', STRATA_COMPONENTS_DIR: components,
