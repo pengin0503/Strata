@@ -62,8 +62,13 @@ Later commits on this branch, measured on the same machine:
   58.2 tok/s at 4K (128K ctx, KV fp8, Global KV 2,056 MiB + SWA 85 MiB pre-sized)
 - Remaining GSQ-RCO `w13` fast paths (`fe91ee0ec`, `IQ2_S`/`IQ2_XS`/`IQ1_S`) +
   opt-in `STRATA_INK_KV_PRESIZE_MAX_CTX=32768` (`8f962440e`, enabled by default
-  in the desktop app host): bench decode **61.0 tok/s** at 4K (51.6 tok/s at 32K),
-  plain probe **73.07 / 73.30 tok/s**, DFlash 2 probe **103.85 / 70.37 tok/s**
+  in the desktop app host) + `w2` `Q2_0` (type 42) fast path (`28a262cb8`,
+  completing 48/48 MoE tensors with RDNA3 NT-bypass + `fdot2_f32`): bench decode
+  **64.6 tok/s** at 4K (prefill **2,206.3 tok/s**), plain probe **73.97 / 73.94
+  tok/s**, DFlash 2 probe **106.25 / 70.29 tok/s**
+- Upstream fixes & Vision speedup: Issue `#7497` RNG seed fix (`e9b9a4fb5`) and
+  PR `#7112` Tiled ViT Full Attention (`65f0fdd1c`; RX 7800 XT GPU vision
+  measured **2.64 s** at 1024×1024 and **9.73 s** at 2048×2048)
 
 Phase 1 S1/S2 (`fc7f72f3`) and the KV-pool pre-sizing (`c093f0d3`) —
 PC-verified 2026-12-03 on HEAD `21af3ec6`:
