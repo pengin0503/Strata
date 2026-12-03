@@ -66,16 +66,40 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
     //                  resident-expert path, so it is the one switch here that is specific to this app.
     //   TSUM           the rows / fused-GR warp sums as one transposed butterfly, bitwise the same values
     //                  (native_bf16.cu:185, fused_gr.cu:2033, iq_kernels.cu:8938); the rows path needs MMVF_ROWS on.
+    //
+    // Run 3 adds the five exact, memory-neutral decode switches that run 2 held for this A/B (GFX11_INVENTORY.md
+    // section 2.2); each file:line below was re-opened in this tree before it was added:
+    //   ATTN_MERGE_V2  the attention partials merged by attn_merge_v2_kernel: "bitwise the same output"
+    //                  (qsa_decode_attn.cu:935, read at :929; parity harness qsa_merge_daily_parity.cpp).  The
+    //                  gfx12 table above already carries it.
+    //   LFUSE          fewer launch boundaries around the shared expert and the KV append: the gate/up pair is
+    //                  "bitwise the two calls" (shared_expert.cu:228), one KV append launch per window keeps
+    //                  "every token's code ... the single launch's" (kv_q8.cu:30-32), and the gated combine uses
+    //                  the same expression and order (native_moe.cu:34-38).
+    //   GDN_SPLIT      the GDN step over 4 blocks per head: "Every column's arithmetic is the original's ...
+    //                  bitwise equal" (verify_kernels.cu:393-401, 1255).  It is on in the gfx1151 table here
+    //                  and measured 0.0% on the R9700 (the gfx12 note above), so its expected gain is neutral.
+    //   PLE_BATCH      the verify window's PLE key / value projections at once: "every row's arithmetic is the
+    //                  single-row call's" (verify.cpp:1525-1527, read at :1528); ple_key_ / ple_val_ are carved
+    //                  unconditionally (verify.cpp:1130), so it allocates nothing.
+    //   HEAD_MIX_MULTI the head's hyper-connection read for the window's rows in one launch: "bitwise the same
+    //                  sums" (verify.cpp:412, mtp.cpp:1223; read at verify.cpp:416 and mtp.cpp:1120).  HIP has no
+    //                  other default route to it (the code is opt-in there), which is why the A/B is its proof.
     // Off: STRATA_GFX11_DEFAULTS=0 (the whole set), STRATA_DEFAULTS=026 (v0.2.6), or the switch's own NAME=0;
     // a value the user sets always wins (apply_arch_defaults skips an existing variable).
     if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         if (defaults026 || (off11 != nullptr && off11[0] == '0')) return t;
         t = {
-            {"STRATA_MMVF_ROWS", "1"},       // 4-row bf16 GEMV: bit-identical, parity CTest (S25)
-            {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread: bit-identical (S25)
-            {"STRATA_QL_TQMIX_SMEM", "1"},   // bih3/R1Q2 codebook in LDS: bitwise the same sums (QuantLab 11/9)
-            {"STRATA_TSUM", "1"},            // transposed butterfly sums: bitwise the same values (S26)
+            {"STRATA_MMVF_ROWS", "1"},        // 4-row bf16 GEMV: bit-identical, parity CTest (S25)
+            {"STRATA_ATTN_LANECELL", "1"},    // decode attention scores, one cell per thread: bit-identical (S25)
+            {"STRATA_ATTN_MERGE_V2", "1"},    // attention partial merge: bitwise the same output (run 3)
+            {"STRATA_QL_TQMIX_SMEM", "1"},    // bih3/R1Q2 codebook in LDS: bitwise the same sums (QuantLab 11/9)
+            {"STRATA_TSUM", "1"},             // transposed butterfly sums: bitwise the same values (S26)
+            {"STRATA_LFUSE", "1"},            // shared-expert / KV-append fusions: bitwise the calls they fold (run 3)
+            {"STRATA_GDN_SPLIT", "1"},        // GDN step over 4 blocks per head: bitwise equal (run 3)
+            {"STRATA_PLE_BATCH", "1"},        // window PLE key / value at once: the single-row arithmetic (run 3)
+            {"STRATA_HEAD_MIX_MULTI", "1"},   // head hyper-connection multi read: bitwise the same sums (run 3)
         };
         return t;
     }
