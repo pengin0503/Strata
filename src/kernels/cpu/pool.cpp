@@ -748,6 +748,14 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    // QuantLab (11/14) STRATA_QL_POOL_FUSE_INTER (off by default, every architecture): the CPU expert pool's native
+    // path (run_split_multi_native) quantizes each gate/up task's rows from its own tile in the same task, so the
+    // float intermediate is never written to `split_multi_` and there is no separate quantization phase.  Read here,
+    // before any worker starts, like the rest of the pool's per-pool settings (a test can then A/B it per pool).
+    fuse_inter_ = [] {
+        const char* v = std::getenv("STRATA_QL_POOL_FUSE_INTER");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -1213,9 +1221,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // row0 = 0) or, under the NUMA split, this thread's slice (slice-local row g -> expert g / h, matrix row
             // row0 + g % h)
             // QuantLab (11/13) mode 7 (STRATA_QL_POOL_ONEPHASE): both phases in one batch, `m` the task's own phase
+            // QuantLab (11/14) mode 8 (STRATA_QL_POOL_FUSE_INTER): the same one batch, and a gate/up task also
+            // quantizes its own blocks (fused_gu_rows), so its ranges are cut at whole quantizer blocks below.
             int m = mode_;
             int64_t R = mrows_, T = mtasks_, j = i;
-            if (mode_ == 7) {
+            if (mode_ == 7 || mode_ == 8) {
                 if ((int) i < t5_) { m = 5; R = mrows5_; T = t5_; }
                 else { m = 6; R = mrows6_; T = t6_; j = (int64_t) i - t5_; }
             }
@@ -1225,15 +1235,26 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
+            int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
+            // mode 8: a task's rows must be whole quantization blocks (it quantizes them itself, and a block's bytes
+            // depend on the block alone), so the equal split is taken over blocks.  R = nb * n_ff is a whole number
+            // of blocks (the eligibility check made n_ff one), and so is each expert's start, so no block is split
+            // between two tasks and the ranges still cover [0, R) exactly, once.
+            if (mode_ == 8 && m == 5 && fuse_qb_ > 0) {
+                const int64_t G = R / fuse_qb_;
+                g0 = G * j / T * fuse_qb_;
+                g1 = G * (j + 1) / T * fuse_qb_;
+            }
             for (int64_t g = g0; g < g1;) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
                 const int r0 = row0 + l0, r1 = row0 + l1;
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
-                if (mode_ == 7 && m == 6) wait_intermediate(e);   // QuantLab (11/13): its intermediate first
-                if (m == 5 && q2_native_kernels(nfmt->gu_type)) {
+                if ((mode_ == 7 || mode_ == 8) && m == 6) wait_intermediate(e);   // QuantLab (11/13): its intermediate first
+                if (m == 5 && mode_ == 8) {
+                    fused_gu_rows(e, r0, r1);
+                } else if (m == 5 && q2_native_kernels(nfmt->gu_type)) {
                     // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
                     float* gp[MAXT];
@@ -1291,7 +1312,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             }
         }
         if (ql_busy_on && mode_ >= 5)
-            (mode_ == 5 || (mode_ == 7 && (int) i < t5_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
+            (mode_ == 5 || ((mode_ == 7 || mode_ == 8) && (int) i < t5_) ? ql_busy_gu_ns : ql_busy_down_ns).fetch_add((long long) (now_ns() - ql_t0), std::memory_order_relaxed);
         if (sliced) {
             NodeSync& ns = nsync_[(size_t) s];
             const uint32_t t = (uint32_t) ns.tasks;
@@ -1315,6 +1336,69 @@ void ExpertPool::fq_tail(int e, int rows) {
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
     // QuantLab (11/13) mode 7: the intermediate is there - n_ff + 1 releases the expert's down tasks
     fq_rows_[(size_t) e].store(n_ff + 1, std::memory_order_release);
+}
+
+// QuantLab (11/14) mode 8 STRATA_QL_POOL_FUSE_INTER: a gate/up task quantized its own blocks - count its rows and,
+// as fq_tail, release the expert's down tasks once every row is there (n_ff + 1)
+void ExpertPool::fq_mark(int e, int rows) {
+    const int n_ff = (int) nfmt_->n_ff;
+    if (fq_rows_[(size_t) e].fetch_add(rows, std::memory_order_acq_rel) + rows != n_ff) return;
+    fq_rows_[(size_t) e].store(n_ff + 1, std::memory_order_release);
+}
+
+// QuantLab (11/14) mode 8 (STRATA_QL_POOL_FUSE_INTER): gate/up rows [r0, r1) of expert e - a whole number of the down
+// quantizer's blocks, from a block boundary (the drain cuts the ranges that way) - into this task's own float tile,
+// then each block quantized straight from the tile into split_multi_[e].  No float image is written to memory and
+// no second pass re-reads one; a task never touches another task's blocks, so the quantized image is the same bytes
+// the default path's native_quant_h/act_quant_any produce from the same floats (the quantizers work a block at a
+// time, and the row kernels give each row the same bits whatever range it is computed in).
+void ExpertPool::fused_gu_rows(int e, int r0, int r1) {
+    ExpertJobMulti& job = mjobs_[e];
+    const NativeFmt& gf = job.fmt != nullptr ? *job.fmt : *nfmt_;   // the gate/up rows, as mode 5 takes them (149-cold)
+    const NativeFmt& qf = *nfmt_;   // the quantizer: the batch's format, as fq_tail / the host pass take it
+    const int nt = job.nt;
+    thread_local float inter[MAXT][FF];   // MAXT x FF floats, 20 KB at MAXT=8/FF=640: L1/L2 resident, thread-private
+    float* ff[MAXT];
+    for (int t = 0; t < nt; ++t) ff[t] = inter[t];
+    if (q2_native_kernels(gf.gu_type)) {
+        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then the same SwiGLU expression as mode 5's
+        thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+        const int nbk = (int) (gf.n_embd / 64);
+        q2_rows_any(job.blob, gf.gu_row, nbk, job.act, nt, gp, r0, r1);
+        q2_rows_any(job.blob + gf.up_off, gf.gu_row, nbk, job.act, nt, up, r0, r1);
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r)
+                inter[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+    } else if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+        native_gu_rows_invariant(gf, job.blob, job.nact, nt, ff, r0, r1);
+    } else {
+        native_gu_rows(gf, job.blob, job.nact, nt, ff, r0, r1);
+    }
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const int qb = fuse_qb_;
+    if (q2_native_kernels(qf.d_type)) {
+        // the down activation is the pool's own Q8_1 image (act_quant_any), QKA values a chunk
+        ActQ tmp;
+        for (int t = 0; t < nt; ++t) {
+            // nchunks and bp_pairs are set once per batch by the host; no block carries a bit-plane image here
+            for (int b = r0 / qb; b < r1 / qb; ++b) {
+                act_quant_any(inter[t] + b * qb, qb, tmp);
+                std::memcpy(sb.a2[t].q + (size_t) b * QKA, tmp.q, (size_t) QKA);
+                sb.a2[t].scale[b] = tmp.scale[0];
+                sb.a2[t].sum[b] = tmp.sum[0];
+                sb.a2[t].hx[b] = tmp.hx[0];
+            }
+        }
+    } else {
+        // the ggml down activation: one span call per token, at its block offset (Q8_0: 34 B a block, Q8_K: 292)
+        const size_t block_bytes = qf.h_bytes / (size_t) (qf.n_ff / qb);
+        for (int t = 0; t < nt; ++t)
+            native_quant_h_span(qf, inter[t] + r0, r1 - r0, sb.hq[t] + (size_t) (r0 / qb) * block_bytes);
+    }
+    fq_mark(e, r1 - r0);
 }
 
 // QuantLab (11/13) mode 7: a down task's expert still being computed (its gate/up tasks were all claimed before this
@@ -1426,11 +1510,50 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     // same native_quant_h call as the host's, STRATA_QL_FUSED_QUANT), and its down tasks start as soon as that is done.
     // The same rows from the same inputs: the same bits.  Not under the NUMA split (its slices keep their phases).
     static const bool one_phase = [] { const char* v = std::getenv("STRATA_QL_POOL_ONEPHASE"); return v != nullptr && std::atoi(v) != 0; }();
+    // QuantLab (11/14) STRATA_QL_POOL_FUSE_INTER=1 (mode 8): one batch like mode 7, and the gate/up task also
+    // quantizes its own blocks from its thread-local float tile (fused_gu_rows) - the intermediate's float image never
+    // reaches split_multi_ and the separate quantization pass disappears.  It stands aside (today's dispatch below,
+    // unchanged) where the block quantizer cannot reproduce the default path bit for bit:
+    //  - the NUMA split (slices keep their phases), like mode 7;
+    //  - a Hadamard-folded down projection (the rotation mixes the whole n_ff vector, not a block);
+    //  - STRATA_ACT_DUMP (it records the whole h vector);
+    //  - a block size that does not divide n_ff (native_fmt refuses those, this is defence in depth);
+    //  - a Q2_0 down on a CPU without AVX-512 with STRATA_Q2_BITPLANE=1: that image is built from the whole vector,
+    //    so the fused path would leave bp_pairs = 0 and the AVX2 Q2_0 rows would silently take their legacy form.
+    const int fuse_qb = fuse_inter_ ? native_h_block(f) : 0;
+    const bool fuse_layer = fuse_inter_ && numa_n_ == 0 && !f.had_d && !native_act_dump_on() && fuse_qb > 0 &&
+                            f.n_ff % fuse_qb == 0 && f.n_ff <= FF &&
+                            !(q2_native_kernels(f.d_type) && q2_bitplane_enabled() && !cpu_avx512_ok());
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
+        if (fuse_layer) {
+            for (int e = 0; e < nb; ++e) {
+                fq_rows_[(size_t) e].store(0, std::memory_order_relaxed);
+                // a Q2_0 down reads an ActQ image: its chunk count and "no bit-plane image" are per batch, written
+                // here (workers are parked before the publish) instead of by every gate/up task
+                if (q2_native_kernels(f.d_type))
+                    for (int t = 0; t < mjobs_[e].nt; ++t) {
+                        split_multi_[(size_t) e].a2[t].nchunks = (int) (f.n_ff / QKA);
+                        split_multi_[(size_t) e].a2[t].bp_pairs = 0;
+                    }
+            }
+            fq_on_ = false;
+            fuse_qb_ = fuse_qb;
+            mrows5_ = (int64_t) nb * f.n_ff;
+            mrows6_ = (int64_t) nb * f.n_embd;
+            t5_ = phase_tasks(mrows5_);
+            t6_ = phase_tasks(mrows6_);
+            const auto a = std::chrono::steady_clock::now();
+            run_phase(8, t5_ + t6_);
+            const auto d = std::chrono::steady_clock::now();
+            fuse_qb_ = 0;
+            ++fused_batches;
+            ms_multi_gu += std::chrono::duration<double, std::milli>(d - a).count();   // both phases: the down wall stays 0
+            continue;
+        }
         if (one_phase && numa_n_ == 0) {
             for (int e = 0; e < nb; ++e) fq_rows_[(size_t) e].store(0, std::memory_order_relaxed);
             fq_on_ = true;
