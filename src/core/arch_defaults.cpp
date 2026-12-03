@@ -93,7 +93,8 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         // 2026-12-03 PC A/B on RX 7800 XT (Sync-M, 64K, q4_0/k8v4, R7):
         // Dropped STRATA_GDN_SPLIT (400 error with Sync-M's --lookup-max-t 12: windows > 8 need batched GDN commit)
         // and STRATA_QL_TQMIX_SMEM (40.54 tok/s vs 42.45 tok/s A10 median, -4.5% regression).
-        // Added STRATA_EXPERT_V2 (45.28 vs 43.67 tok/s on Sync-M k8v4 R7, +3.7%, zero VRAM cost, bitwise exact).
+        // Added STRATA_EXPERT_V2 (45.28 vs 43.67 tok/s on Sync-M k8v4 R7, +3.7%, zero VRAM cost, bitwise exact)
+        // and STRATA_FUSE_HITS (45.58 tok/s, folds moe_hit_add into combine to eliminate redundant MoE read/write).
         t = {
             {"STRATA_MMVF_ROWS", "1"},        // 4-row bf16 GEMV: bit-identical, parity CTest (S25)
             {"STRATA_ATTN_LANECELL", "1"},    // decode attention scores, one cell per thread: bit-identical (S25)
@@ -101,6 +102,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"STRATA_EXPERT_V2", "1"},        // exact expert kernel v2: +3.7% on RX 7800 XT, zero VRAM cost
             {"STRATA_TSUM", "1"},             // transposed butterfly sums: bitwise the same values (S26)
             {"STRATA_LFUSE", "1"},            // shared-expert / KV-append fusions: bitwise the calls they fold (run 3)
+            {"STRATA_FUSE_HITS", "1"},        // fold moe_hit_add into combine: eliminates redundant MoE read/write
             {"STRATA_PLE_BATCH", "1"},        // window PLE key / value at once: the single-row arithmetic (run 3)
             {"STRATA_HEAD_MIX_MULTI", "1"},   // head hyper-connection multi read: bitwise the same sums (run 3)
         };
