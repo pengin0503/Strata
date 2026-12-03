@@ -4015,6 +4015,31 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 dot = fdot2_f32(w23.x, xv.z, dot);
                 acc = fdot2_f32(w23.y, xv.w, dot);
             }
+        } else if (dt == 42u && (inter & 63) == 0 && INK_IQ4NL_FAST_GFX1101) {
+            // Fast Q2_0 (type 42) path: 64-value blocks (FP16 scale + 16B of 2-bit codes), NT loads + deferred scale + fdot2.
+            const float ext_sc = hdr->dn_scale;
+            const int n8q = inter >> 3;
+            for (int u = lane; u < n8q; u += 32) {
+                const int col = u << 3;
+                const int in64 = col & 63;
+                const uint8_t* blk = wr + static_cast<size_t>(col >> 6) * 18u;
+                const float d = ink_ld_f16_nt<kNT>(blk) * ext_sc;
+                const uint32_t q = ink_ld_u16_nt<kNT>(blk + 2 + (in64 >> 2));
+                const uint32_t w0 = h2_pack(static_cast<float>(static_cast<int>((q >>  0) & 3u) - 1),
+                                            static_cast<float>(static_cast<int>((q >>  2) & 3u) - 1));
+                const uint32_t w1 = h2_pack(static_cast<float>(static_cast<int>((q >>  4) & 3u) - 1),
+                                            static_cast<float>(static_cast<int>((q >>  6) & 3u) - 1));
+                const uint32_t w2 = h2_pack(static_cast<float>(static_cast<int>((q >>  8) & 3u) - 1),
+                                            static_cast<float>(static_cast<int>((q >> 10) & 3u) - 1));
+                const uint32_t w3 = h2_pack(static_cast<float>(static_cast<int>((q >> 12) & 3u) - 1),
+                                            static_cast<float>(static_cast<int>((q >> 14) & 3u) - 1));
+                const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (u << 3));
+                float dot = fdot2_f32(w0, xv.x, 0.0f);
+                dot = fdot2_f32(w1, xv.y, dot);
+                dot = fdot2_f32(w2, xv.z, dot);
+                dot = fdot2_f32(w3, xv.w, dot);
+                acc = fmaf(dot, d, acc);
+            }
         } else {
             for (int u = lane; u < n8; u += 32) {
                 const uint4 wv = (KD > 0) ? hip_gguf_decode_8_f16_call(dt, wr, u << 3, hdr->dn_scale)
