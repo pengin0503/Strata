@@ -90,7 +90,7 @@ PC-verified 2026-12-03 on HEAD `21af3ec6`:
 |---|---:|---:|---:|
 | Trunk VRAM | 1,780 MiB | **551 MiB** | **-69%** |
 | Max context | 32K (fp16) | **128K daily / 192K verified** (153K needle PASS) | **4x–6x** |
-| Bench prefill (4K) | 1,391.9 tok/s | **2,206.3 tok/s** | **+58.5%** |
+| Bench prefill (4K) | 1,391.9 tok/s | **2,237.1 tok/s** | **+60.7%** |
 | Bench decode (4K, plain) | 42.5 tok/s | **64.6 tok/s** | **+52.0%** |
 | Probe plain (code / chat) | 49.8 / 49.7 tok/s | **73.97 / 73.94 tok/s** | **+48.5% / +48.8%** |
 | Probe DFlash 2 (code / chat) | 72.8 / 45.7 tok/s | **106.25 / 70.29 tok/s** | **+45.9% / +53.8%** |
