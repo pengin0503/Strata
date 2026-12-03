@@ -31,7 +31,8 @@ int main() {
     using namespace strata::core;
     unset("STRATA_GFX1151_DEFAULTS");
     // other architectures (and CUDA, which passes an empty name): nothing
-    CHECK(arch_default_env("gfx1100").empty());
+    // (gfx1100 used to be listed here as empty; since 2026-12-03 it returns the one-entry discrete-RDNA3
+    // MMVF_ROWS table below — spec change by pen's direction, see the gfx11 block further down.)
     CHECK(arch_default_env("gfx1150").empty());
     CHECK(arch_default_env("gfx1152").empty());
     CHECK(arch_default_env("gfx11510").empty());   // not a prefix match
@@ -131,8 +132,10 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1201").empty());
     unset("STRATA_GFX12_DEFAULTS");
-    // 2026-12-03 (RX 7800 XT): gfx1101 gets the bit-identical 4-row BF16 GEMV (the upstream discrete-RDNA3 exact
-    // table carries it too); gfx1100 / gfx1102 do not.  Off: STRATA_GFX11_DEFAULTS=0, STRATA_MMVF_ROWS=0 or 026.
+    // 2026-12-03 (discrete RDNA3): gfx1100 / gfx1101 / gfx1102 get the bit-identical 4-row BF16 GEMV, the same
+    // set as the upstream discrete-RDNA3 exact table.  Pen (2026-12-03): the default is not required to be
+    // gfx1101-only, so the earlier gfx1101-only checks for gfx1100 / gfx1102 were widened to match.
+    // Off: STRATA_GFX11_DEFAULTS=0, STRATA_MMVF_ROWS=0 or 026.
     unset("STRATA_GFX11_DEFAULTS");
     unset("STRATA_MMVF_ROWS");
     {
@@ -143,7 +146,9 @@ int main() {
         const auto t11 = arch_default_env("gfx1101");
         CHECK(t11.size() == 1 && has_mmvf(t11));
         CHECK(arch_default_env("gfx1101:sramecc-:xnack-").size() == 1);
-        CHECK(!has_mmvf(arch_default_env("gfx1100")) && !has_mmvf(arch_default_env("gfx1102")));
+        CHECK(arch_default_env("gfx1100").size() == 1 && has_mmvf(arch_default_env("gfx1100")));
+        CHECK(arch_default_env("gfx1102").size() == 1 && has_mmvf(arch_default_env("gfx1102")));
+        CHECK(!has_mmvf(arch_default_env("gfx1103")));             // integrated RDNA3 stays out of this table
         CHECK(arch_default_env("gfx1101", true).empty());          // STRATA_DEFAULTS=026
         put("STRATA_GFX11_DEFAULTS", "0");
         CHECK(arch_default_env("gfx1101").empty());
@@ -261,10 +266,16 @@ int main() {
     put("STRATA_IGPU_PROMPT_SET", "0");
     CHECK(igpu_default_env("gfx1103", true).empty());
     put("STRATA_IGPU_PROMPT_SET", "1");
-    // apply: a discrete card sets nothing, an iGPU sets the five, a switch the user set (even to 0) is kept
+    // apply: a discrete card sets none of the iGPU five (since 2026-12-03 it sets only its own discrete-RDNA3
+    // MMVF_ROWS default), an iGPU sets the five, a switch the user set (even to 0) is kept
     const char* five[] = {"STRATA_HIP_WMMA", "STRATA_PF_GEMM", "STRATA_PA_FAST", "STRATA_SELECT_WMMA", "STRATA_HC_UPMIX"};
     for (const char* k : five) unset(k);
-    CHECK(apply_arch_defaults("gfx1100", false).empty());
+    unset("STRATA_MMVF_ROWS");
+    {
+        const auto d = apply_arch_defaults("gfx1100", false);
+        CHECK(d.size() == 1 && d[0] == "STRATA_MMVF_ROWS");
+        unset("STRATA_MMVF_ROWS");
+    }
     // gfx12: a discrete RDNA4 card gets its own nine switches (five prompt, four decode); a second call has nothing to do
     const char* g12[] = {"STRATA_GDN_HEAD", "STRATA_GDN_PP",  "STRATA_GDN_CONVL2",    "STRATA_GDN_NOY", "STRATA_CVEC_FUSE",
                          "STRATA_ATTN_LANECELL", "STRATA_ATTN_MERGE_V2", "STRATA_TSUM", "STRATA_EXPDEC"};
@@ -367,7 +378,8 @@ int main() {
             CHECK(has(t27, "STRATA_ATTN_LANECELL") && has(t27, "STRATA_ATTN_MERGE_V2") && has(t27, "STRATA_TSUM") && has(t27, "STRATA_EXPDEC"));
             CHECK(strata::core::arch_default_env("gfx1200", true).size() == 5);
             CHECK(strata::core::arch_default_env("gfx1151", true) == strata::core::arch_default_env("gfx1151", false));
-            CHECK(strata::core::arch_default_env("gfx1100", true).empty() && strata::core::arch_default_env("gfx1100", false).empty());
+            // gfx1100: empty under 026; since 2026-12-03 the one-entry discrete-RDNA3 MMVF_ROWS table otherwise
+            CHECK(strata::core::arch_default_env("gfx1100", true).empty() && strata::core::arch_default_env("gfx1100", false).size() == 1);
         }
         // the decode miss split start value: 0.15 on gfx12 native packs, 0.55 under 026 or STRATA_PCIE_FRAC_DEFAULT=old; the others do not move
         CHECK(pcie_start_frac(false, true, true, false, false) == 0.15);
