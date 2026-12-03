@@ -1216,10 +1216,11 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
     }
 }
 
-// The exact scorer runs on gfx1100 (the PR's own card) when STRATA_SCORES_THREAD=1, and on gfx12 (RDNA4) unless STRATA_SCORES_THREAD=0:
+// The exact scorer runs on gfx1100 (the PR's own card) and gfx1101 when STRATA_SCORES_THREAD=1, and on gfx12 (RDNA4) unless STRATA_SCORES_THREAD=0:
 // there it is bitwise equal to the warp scorer on an R9700 (qsa_scores_gfx1100_parity --full, 35 cases; exact_pp residual dumps at 70K and
-// 131K tokens) and 3.6-4.4x faster in the scorer stage, +8% (131K) to +15% (230K) on a prompt read.  Other wave32 parts have no measurement.
-// Returns 0 (not offered), 1 (gfx1100: only on request), 2 (gfx12: the default).
+// 131K tokens) and 3.6-4.4x faster in the scorer stage, +8% (131K) to +15% (230K) on a prompt read.  gfx1101 is the same wave32 RDNA3 part
+// as gfx1100 but has no measurement yet: opt-in only.  Other wave32 parts have no measurement.
+// Returns 0 (not offered), 1 (gfx1100 / gfx1101: only on request), 2 (gfx12: the default).
 int scores_thread_arch() {
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) { cudaGetLastError(); return 0; }
@@ -1229,7 +1230,8 @@ int scores_thread_arch() {
         cudaDeviceProp properties{};
         arch = 0;
         if (cudaGetDeviceProperties(&properties, device) == cudaSuccess)
-            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is(properties.gcnArchName, "gfx1100") ? 1 : 0;
+            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2
+                   : (gfx_arch_is(properties.gcnArchName, "gfx1100") || gfx_arch_is(properties.gcnArchName, "gfx1101")) ? 1 : 0;
         cached_device = device;
         cudaGetLastError();
     }
@@ -2124,7 +2126,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
 #if defined(__HIPCC__)
-    // STRATA_SCORES_THREAD: 1 = on (gfx1100, gfx12), 0 = off, unset = on for gfx12 only (gfx1100: off, nothing measured here)
+    // STRATA_SCORES_THREAD: 1 = on (gfx1100, gfx1101, gfx12), 0 = off, unset = on for gfx12 only (gfx1100 / gfx1101: off, nothing measured here)
     static const int thread_env = [] {
         const char* value = std::getenv("STRATA_SCORES_THREAD");
         return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
