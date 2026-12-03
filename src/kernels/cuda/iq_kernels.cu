@@ -2537,16 +2537,25 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 // tq_load without the block's d: the same states and codebook ints from a code-only block (its K's sizeof - 2 bytes)
 // QuantLab (11/9): STAGED reads the int8 codebook from shared memory (s_lut: tq_lut_i8's 2048 u16, staged by the
 // kernel) - the same entries, so the same ints
-template<int TY, bool STAGED = false>
+// QuantLab (12/3, Stage 2): SPLIT (gfx1101 only) stages the same 4 KiB copy but reads only the step's first point
+// from it; the second point comes from the L1-resident global table.  The two lookups of a step are independent, so
+// the four LDS gathers and four global gathers per 16 weights overlap instead of putting all eight on the
+// conflict-bound LDS path (the staging copy and the entries are identical, so the sums are bitwise the same).
+template<int TY, bool STAGED = false, bool SPLIT = false>
 __device__ __forceinline__ TqLane tq_load_codes(const uint8_t* __restrict__ qs, int iqs, const uint16_t* __restrict__ s_lut = nullptr) {
+    static_assert(!SPLIT || STAGED, "SPLIT reads the first point from the staged copy");
     uint32_t s[4];
     tq_states4<TY>(qs, iqs / 4, s);
     TqLane r;
-    const uint16_t* lut = STAGED ? s_lut : tq_lut_i8;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint32_t x = (s[i] & TQ_STATE_MASK) * 0x9e3779b1u;
-        r.q[i] = (int) ((uint32_t) lut[x >> 21] | ((uint32_t) lut[(x >> 10) & 2047u] << 16));
+        if constexpr (SPLIT) {
+            r.q[i] = (int) ((uint32_t) s_lut[x >> 21] | ((uint32_t) tq_lut_i8[(x >> 10) & 2047u] << 16));
+        } else {
+            const uint16_t* lut = STAGED ? s_lut : tq_lut_i8;
+            r.q[i] = (int) ((uint32_t) lut[x >> 21] | ((uint32_t) lut[(x >> 10) & 2047u] << 16));
+        }
     }
     r.d = 0.0f;
     return r;
@@ -2559,7 +2568,7 @@ template<int TY> __host__ __device__ constexpr int tq_k_of() {   // K of a trell
     if constexpr (TY == 144) return 8;
     else return TqInfo<TY>::K;
 }
-template<int TY, int NC, bool STAGED = false, int PROBE = 0>
+template<int TY, int NC, bool STAGED = false, int PROBE = 0, bool SPLIT = false>
 __device__ __forceinline__ void row_dot_multi_r1(const uint8_t* row, const uint16_t* __restrict__ colscale,
                                                  const uint8_t* __restrict__ qrow, const float* __restrict__ p2,
                                                  const block_q8_1* x, const int (&off)[NC], int n, int nb, int lane,
@@ -2656,7 +2665,7 @@ __device__ __forceinline__ void row_dot_multi_r1(const uint8_t* row, const uint1
                 if (c < n) s[c] += dw * (float) v;
             continue;
         }
-        TqLane w = tq_load_codes<TY, STAGED>(row + (size_t) kbx * CB, iqs, s_lut);
+        TqLane w = tq_load_codes<TY, STAGED, SPLIT>(row + (size_t) kbx * CB, iqs, s_lut);
         w.d = tq_h2f(colscale[kbx]) * p2[(qrow[kbx >> 2] >> (2 * (kbx & 3))) & 3];
         if constexpr (PROBE == 1) {
             const int v = w.q[0] ^ (w.q[1] << 1) ^ (w.q[2] << 2) ^ (w.q[3] << 3);
@@ -2711,7 +2720,7 @@ __device__ __forceinline__ void tqmix_down_rows(const uint8_t* wr, const block_q
     }
 }
 
-template<int TY, bool STAGED = false, int PROBE = 0>
+template<int TY, bool STAGED = false, int PROBE = 0, bool SPLIT = false>
 __device__ __forceinline__ void tqmix_gu_rows_r1(const uint8_t* wr, const uint16_t* colscale, const uint8_t* qrow,
                                                  const float* p2, float rbase, const block_q8_1* __restrict__ xq,
                                                  const int32_t* __restrict__ ent_tok, int e0, int e1, int xb, int nb,
@@ -2723,13 +2732,13 @@ __device__ __forceinline__ void tqmix_gu_rows_r1(const uint8_t* wr, const uint16
 #pragma unroll
         for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
         float s[GRP_NC];
-        row_dot_multi_r1<TY, GRP_NC, STAGED, PROBE>(wr, colscale, qrow, p2, xq, off, n, nb, lane, s, s_lut);
+        row_dot_multi_r1<TY, GRP_NC, STAGED, PROBE, SPLIT>(wr, colscale, qrow, p2, xq, off, n, nb, lane, s, s_lut);
 #pragma unroll
         for (int c = 0; c < GRP_NC; ++c)
             if (c < n && lane == c) dst[(size_t) (e + c) * n_ff + r] = s[c] * rbase;
     }
 }
-template<int TY, bool STAGED = false, int PROBE = 0>
+template<int TY, bool STAGED = false, int PROBE = 0, bool SPLIT = false>
 __device__ __forceinline__ void tqmix_down_rows_r1(const uint8_t* wr, const uint16_t* colscale, const uint8_t* qrow,
                                                    const float* p2, float rbase, const block_q8_1* __restrict__ hq,
                                                    const int32_t* __restrict__ ent_dst, int e0, int e1, int hb, int nb,
@@ -2741,7 +2750,7 @@ __device__ __forceinline__ void tqmix_down_rows_r1(const uint8_t* wr, const uint
 #pragma unroll
         for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
         float s[GRP_NC];
-        row_dot_multi_r1<TY, GRP_NC, STAGED, PROBE>(wr, colscale, qrow, p2, hq, off, n, nb, lane, s, s_lut);
+        row_dot_multi_r1<TY, GRP_NC, STAGED, PROBE, SPLIT>(wr, colscale, qrow, p2, hq, off, n, nb, lane, s, s_lut);
 #pragma unroll
         for (int c = 0; c < GRP_NC; ++c)
             if (c < n && lane == c) out[(size_t) ent_dst[e + c] * n_embd + r] = s[c] * rbase;
@@ -2757,8 +2766,11 @@ __device__ __forceinline__ const uint8_t* r1q2_scales_at(const uint8_t* blob, in
 // QuantLab (11/9): STAGED (STRATA_QL_TQMIX_SMEM=1) - the R1Q2 rows read the int8 codebook from shared memory, staged
 // once per block before any warp leaves (a warp's 32 lookups land in ~27 different 32-byte sectors of the 4 KB global
 // table; in shared memory they cost the bank conflicts only).  The same entries, so bitwise the same sums.
+// QuantLab (12/3, Stage 2): SPLIT is the gfx1101 tuning - the staged copy supplies the first codebook point of every
+// trellis step and the L1-resident global table the second, halving the conflict-bound LDS gather stream.  Only the
+// gfx1101 dispatch below instantiates it; every other part still selects SPLIT=false.
 __device__ float g_ql_perturb_gu = 1.0f;   // QuantLab (11/12) STRATA_QL_PERTURB_GATE=n: the old gate rows times 1 + n 2^-23 (test only)
-template<bool STAGED, int PROBE = 0>
+template<bool STAGED, int PROBE = 0, bool SPLIT = false>
 __global__ void __launch_bounds__(256) native_gu_tqmix_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -2769,8 +2781,14 @@ __global__ void __launch_bounds__(256) native_gu_tqmix_kernel(const unsigned lon
     if (blockIdx.y >= ng) return;
     __shared__ __align__(16) uint16_t s_lut[STAGED ? 2048 : 8];
     if constexpr (STAGED) {
-        for (int i = threadIdx.x; i < 1024; i += blockDim.x) ((uint32_t*) s_lut)[i] = ((const uint32_t*) tq_lut_i8)[i];
-        __syncthreads();
+        // QuantLab (12/3, Stage 2): the gfx1101 split variant stages only when this layer reads the codebook.  A bih3
+        // layer computes its points from the state (s_lut unused, iq_kernels.cu's kTqBih3 branch) and a non-R1Q2 layer
+        // takes tqmix_*_rows' global path, so the 4 KiB copy and its barrier would be dead work there.  SPLIT is false
+        // on every other architecture, so the existing staged kernel still copies unconditionally.
+        if (!(SPLIT && (L.tq_bih3 || !L.r1q2))) {
+            for (int i = threadIdx.x; i < 1024; i += blockDim.x) ((uint32_t*) s_lut)[i] = ((const uint32_t*) tq_lut_i8)[i];
+            __syncthreads();
+        }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int ch = 0; ch < rch; ++ch) {   // QuantLab (11/11): rch chunks of GU_ROWS rows per block (1: the old launch)
@@ -2796,7 +2814,7 @@ __global__ void __launch_bounds__(256) native_gu_tqmix_kernel(const unsigned lon
             const uint8_t* qrow = sc + (size_t) L.n_ff * 2 + (size_t) nb * 2 + (size_t) r * qge;
             const float* p2 = L.p2[is_up ? 1 : 0];
             const float rbase = tq_h2f(rb[r]) * (is_up ? 1.0f : g_ql_perturb_gu);   // QuantLab (11/12): 1 unless STRATA_QL_PERTURB_GATE
-#define STRATA_TQ_MIX_GU_R1(K, T) case K: tqmix_gu_rows_r1<T, STAGED, PROBE>(wr, cs, qrow, p2, rbase, xq, ent_tok, e0, e1, xb, nb, lane, dst, L.n_ff, r, s_lut); break;
+#define STRATA_TQ_MIX_GU_R1(K, T) case K: tqmix_gu_rows_r1<T, STAGED, PROBE, SPLIT>(wr, cs, qrow, p2, rbase, xq, ent_tok, e0, e1, xb, nb, lane, dst, L.n_ff, r, s_lut); break;
             if (L.tq_bih3) {   // QuantLab (11/12): a bih3 layer (types 180 + K)
                 switch (kg) {
                     STRATA_TQ_MIX_KS_B(STRATA_TQ_MIX_GU_R1)
@@ -2824,7 +2842,7 @@ __global__ void __launch_bounds__(256) native_gu_tqmix_kernel(const unsigned lon
 }
 
 __device__ float g_ql_perturb_down = 1.0f;   // QuantLab (11/12) STRATA_QL_PERTURB_DOWN=n: 1 + n 2^-23 (test only)
-template<bool STAGED, int PROBE = 0>
+template<bool STAGED, int PROBE = 0, bool SPLIT = false>
 __global__ void __launch_bounds__(256) native_down_tqmix_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
@@ -2835,8 +2853,14 @@ __global__ void __launch_bounds__(256) native_down_tqmix_kernel(const unsigned l
     if (blockIdx.y >= ng) return;
     __shared__ __align__(16) uint16_t s_lut[STAGED ? 2048 : 8];
     if constexpr (STAGED) {
-        for (int i = threadIdx.x; i < 1024; i += blockDim.x) ((uint32_t*) s_lut)[i] = ((const uint32_t*) tq_lut_i8)[i];
-        __syncthreads();
+        // QuantLab (12/3, Stage 2): the gfx1101 split variant stages only when this layer reads the codebook.  A bih3
+        // layer computes its points from the state (s_lut unused, iq_kernels.cu's kTqBih3 branch) and a non-R1Q2 layer
+        // takes tqmix_*_rows' global path, so the 4 KiB copy and its barrier would be dead work there.  SPLIT is false
+        // on every other architecture, so the existing staged kernel still copies unconditionally.
+        if (!(SPLIT && (L.tq_bih3 || !L.r1q2))) {
+            for (int i = threadIdx.x; i < 1024; i += blockDim.x) ((uint32_t*) s_lut)[i] = ((const uint32_t*) tq_lut_i8)[i];
+            __syncthreads();
+        }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int ch = 0; ch < rch; ++ch) {   // QuantLab (11/11): rch chunks of 8 rows per block (1: the old launch)
@@ -2858,7 +2882,7 @@ __global__ void __launch_bounds__(256) native_down_tqmix_kernel(const unsigned l
             const uint16_t* cs = (const uint16_t*) (sc + (size_t) L.n_embd * 2);
             const uint8_t* qrow = sc + (size_t) L.n_embd * 2 + (size_t) nb * 2 + (size_t) r * qdf;
             const float rbase = tq_h2f(rb[r]) * g_ql_perturb_down;   // QuantLab (11/12): 1 + 1 ulp under STRATA_QL_PERTURB_DOWN=1 (the yardstick's sensitivity)
-#define STRATA_TQ_MIX_DOWN_R1(K, T) case K: tqmix_down_rows_r1<T, STAGED, PROBE>(wr, cs, qrow, L.p2[2], rbase, hq, ent_dst, e0, e1, hb, nb, lane, out, L.n_embd, r, s_lut); break;
+#define STRATA_TQ_MIX_DOWN_R1(K, T) case K: tqmix_down_rows_r1<T, STAGED, PROBE, SPLIT>(wr, cs, qrow, L.p2[2], rbase, hq, ent_dst, e0, e1, hb, nb, lane, out, L.n_embd, r, s_lut); break;
             if (L.tq_bih3) {   // QuantLab (11/12): a bih3 layer (types 180 + K)
                 switch (kd) {
                     STRATA_TQ_MIX_KS_B(STRATA_TQ_MIX_DOWN_R1)
@@ -8691,6 +8715,23 @@ bool gfx1151_exp8(int dev) {
     return false;
 #endif
 }
+// QuantLab (12/3, Stage 2): the R1Q2 SMEM retune is gfx1101-only (wave32, and the only part the PC A/B measured the
+// old -4.5 % on).  Exact gcnArchName match, cached per device, the gfx1151_exp8 style above: a multi-arch HIP build
+// keeps the 11/9 staged kernel on every other part and the gfx906 build never compiles this.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+bool tqmix_smem_split() {
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        cudaDeviceProp p;
+        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                               strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101") ? 2 : 1;
+        (void) cudaGetLastError();
+    }
+    return per_dev[dev] == 2;
+}
+#endif
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
@@ -8848,7 +8889,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (L.gu_type == kTqMixedType) {   // QuantLab: a layer of per-expert trellis K (tq_mix.hpp), its own three passes
         const int64_t gyq = (grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
-        // QuantLab (11/9): STRATA_QL_TQMIX_SMEM=1 - the codebook staged in shared memory (bitwise the same sums)
+        // QuantLab (11/9): STRATA_QL_TQMIX_SMEM=1 - the codebook staged in shared memory (bitwise the same sums);
+        // on gfx1101 the Stage 2 split variant (point 0 from LDS, point 1 from the global table) is selected below
         static const bool tq_smem = [] { const char* v = std::getenv("STRATA_QL_TQMIX_SMEM"); return v && v[0] == '1'; }();
         // QuantLab (11/11): STRATA_QL_TQMIX_ROWCH=n (staged kernels only, default 1) - n chunks of rows per block, so the
         // staged codebook is copied once per n chunks (each row computed the same way: bitwise the same)
@@ -8876,7 +8918,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (tq_probe == 1 && !tq_smem) native_gu_tqmix_kernel<false, 1><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
         else if (tq_probe == 2 && !tq_smem) native_gu_tqmix_kernel<false, 2><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
         else if (tq_probe == 3 && !tq_smem) native_gu_tqmix_kernel<false, 3><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        else if (tq_smem) {
+            if (tqmix_smem_split()) native_gu_tqmix_kernel<true, 0, true><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, rch);
+            else native_gu_tqmix_kernel<true><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, rch);
+        }
+#else
         else if (tq_smem) native_gu_tqmix_kernel<true><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, rch);
+#endif
         else native_gu_tqmix_kernel<false><<<gq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, 1);
         check("native_expert_grouped/gu (per-expert K)");
         const long long nhq = (long long) cap_entries * L.n_ff;
@@ -8926,7 +8975,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (tq_probe == 1 && !tq_smem) native_down_tqmix_kernel<false, 1><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
         else if (tq_probe == 2 && !tq_smem) native_down_tqmix_kernel<false, 2><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
         else if (tq_probe == 3 && !tq_smem) native_down_tqmix_kernel<false, 3><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        else if (tq_smem) {
+            if (tqmix_smem_split()) native_down_tqmix_kernel<true, 0, true><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, rch);
+            else native_down_tqmix_kernel<true><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, rch);
+        }
+#else
         else if (tq_smem) native_down_tqmix_kernel<true><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, rch);
+#endif
         else native_down_tqmix_kernel<false><<<gdq, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, 1);
         check("native_expert_grouped/down (per-expert K)");
         return;
