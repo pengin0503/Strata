@@ -34,6 +34,8 @@ auto-deletion disabled by fork policy:
 - Prefill MoE IQ3_S LDS decode and split-KV decode for long contexts
 - Q8_G32 WMMA prefill with early BF16 trunk release
 - Fused O-projection + ShortConv4 + residual path, branchless IQ3_S LDS LUT
+- LDS-cached, vectorised F_Q8ROW unembed and DFlash 2 head (uint4 loads)
+- MALL (64 MB Infinity Cache) non-temporal bypass for B=1 IQ3_S MoE W13
 - DXGI WDDM video-memory budget monitoring (ported from the Qwen engine)
 - Adopted upstream work: PRs #7442 and #7446 in full; #7443, #7445 and
   #7460 in part; #7009 (8-wave grouped MoE) and #7110 (prefill chunk knob);
@@ -49,6 +51,17 @@ build `85b1bacb` vs stock 0.1.70:
 - Bench decode: 42.5 → 51.6 tok/s (+21.4%)
 - Probe decode, plain (code / chat): 49.8 / 49.7 → 58.3 / 58.4 tok/s
 - Probe decode, DFlash 2 (code / chat): 72.8 / 45.7 → 79.9 / 56.5 tok/s
+
+Later commits on this branch, measured on the same machine:
+
+- LDS-cached unembed / DFlash 2 vectorisation (`d02c2730`): plain decode
+  60.9 tok/s, DFlash 2 over 86 tok/s
+- MALL non-temporal bypass (`2f3de354`): bench decode 53.2 tok/s at 4K,
+  plain decode 61.2 tok/s, DFlash 2 86.5 tok/s
+
+Phase 1 S1/S2 (`fc7f72f3`) and the KV-pool pre-sizing (`c093f0d3`) are
+code-only so far — PC build and verification are still pending, so they
+have no numbers yet.
 
 ## No warranty, no support
 
