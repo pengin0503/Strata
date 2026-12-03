@@ -70,6 +70,19 @@ typedef int iv2 __attribute__((ext_vector_type(2)));
 typedef int iv4 __attribute__((ext_vector_type(4)));
 typedef int iv8 __attribute__((ext_vector_type(8)));
 
+// ---- Opt-in switches of the MayaInk-AMD port (M-A load batching, M-B unembed block preload), default OFF ----
+// Parsed once on first use, like rdna2_moe_tiles() / the STRATA_INK_DFLASH2_* switches: the value of the first
+// getenv() wins, and only "1" turns the batched / preloaded path on.  With the switch off the launch selects the
+// original kernel instantiation (the original loop is still in the source, under the off branch of the same kernel).
+inline bool ink_ma_loadbatch() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_INK_MA_LOADBATCH"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+inline bool ink_mb_preload() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_INK_MB_PRELOAD"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
 // ---- Fast LDS barrier (RDNA4 split dscnt wait + barrier) ----
 __device__ __forceinline__ void sync_lds() {
 #if INK_GFX12

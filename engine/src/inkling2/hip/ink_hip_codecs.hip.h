@@ -1901,7 +1901,7 @@ __global__ void __launch_bounds__(256) k_bf16_gemv1_qkvrg(
     float* __restrict__ V_out,
     const float* __restrict__ W_sink,   // nullptr or [n_sink, K] FP32
     float* __restrict__ Sinks_out,      // nullptr or [n_sink] FP32
-    int q_dim, int r_dim, int kv_dim, int tot_n, int n_sink, int K) {
+    int q_dim, int r_dim, int kv_dim, int tot_n, int n_sink, int K, bool loadbatch) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -1919,10 +1919,31 @@ __global__ void __launch_bounds__(256) k_bf16_gemv1_qkvrg(
         const int sr = row - tot_n;
         const float4* w4 = reinterpret_cast<const float4*>(W_sink + static_cast<size_t>(sr) * K);
         float acc = 0.0f;
-        for (int i = lane; i < k4; i += 32) {
-            const float4 wv = w4[i];
-            const float4 xv = sx4[i];
-            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+        if (loadbatch) {
+            // M-A (STRATA_INK_MA_LOADBATCH): 24 values (6 float4 groups) of the FP32 sink row and of X are loaded
+            // before the FMAs; the accumulator still adds i, i + 32, i + 64, ... in that order, so the sum is
+            // bit-identical to the per-step loop below.
+            int i = lane;
+            for (; i + 160 < k4; i += 192) {
+                float4 wv[6], xv[6];
+#pragma unroll
+                for (int j = 0; j < 6; ++j) { wv[j] = w4[i + 32 * j]; xv[j] = sx4[i + 32 * j]; }
+#pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    acc = fmaf(wv[j].x, xv[j].x, fmaf(wv[j].y, xv[j].y, fmaf(wv[j].z, xv[j].z, fmaf(wv[j].w, xv[j].w, acc))));
+                }
+            }
+            for (; i < k4; i += 32) {
+                const float4 wv = w4[i];
+                const float4 xv = sx4[i];
+                acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+            }
+        } else {
+            for (int i = lane; i < k4; i += 32) {
+                const float4 wv = w4[i];
+                const float4 xv = sx4[i];
+                acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+            }
         }
         const float sum = wave32_sum(acc);
         if (lane == 0) Sinks_out[sr] = sum;
@@ -2082,13 +2103,15 @@ __global__ void __launch_bounds__(256) k_f32_gemv_hiocc(
 }
 
 // BF16 linear Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N] (M=1..8 Wave32 GEMV, 128-bit uint4 W loads!)
+// loadbatch (STRATA_INK_MA_LOADBATCH, default off): the three-group preloaded weight path of M-A; false runs the
+// original per-step loop unchanged.
 template <int MT>
 __global__ void __launch_bounds__(256) k_bf16_gemv(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
     const float* __restrict__ bias,
     float* __restrict__ Y,
-    int M, int N, int K) {
+    int M, int N, int K, bool loadbatch) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
@@ -2099,24 +2122,80 @@ __global__ void __launch_bounds__(256) k_bf16_gemv(
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
     const int k8 = K & ~7;
-    for (int k = lane * 8; k < k8; k += 256) {
-        const uint4 w8 = *reinterpret_cast<const uint4*>(wr + k);
-        const float f0 = bf16_to_f32(static_cast<uint16_t>(w8.x & 0xFFFFu));
-        const float f1 = bf16_to_f32(static_cast<uint16_t>(w8.x >> 16));
-        const float f2 = bf16_to_f32(static_cast<uint16_t>(w8.y & 0xFFFFu));
-        const float f3 = bf16_to_f32(static_cast<uint16_t>(w8.y >> 16));
-        const float f4 = bf16_to_f32(static_cast<uint16_t>(w8.z & 0xFFFFu));
-        const float f5 = bf16_to_f32(static_cast<uint16_t>(w8.z >> 16));
-        const float f6 = bf16_to_f32(static_cast<uint16_t>(w8.w & 0xFFFFu));
-        const float f7 = bf16_to_f32(static_cast<uint16_t>(w8.w >> 16));
+    if (loadbatch) {
+        // M-A (STRATA_INK_MA_LOADBATCH): three uint4 weight groups (24 BF16 values) are loaded and decoded before
+        // their FMAs.  Each acc[m] still adds k, k + 256, k + 512, ... in ascending order with the same nested fmaf
+        // expression, so the sums are bit-identical to the per-step loop below; only the load chain is shortened.
+        int k = lane * 8;
+        for (; k + 512 < k8; k += 768) {
+            float f[3][8];
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                const float* xp = X + static_cast<size_t>(m) * K + k;
-                const float4 x0 = *reinterpret_cast<const float4*>(xp);
-                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-                acc[m] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w, acc[m]))));
-                acc[m] = fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, acc[m]))));
+            for (int b = 0; b < 3; ++b) {
+                const uint4 w8 = *reinterpret_cast<const uint4*>(wr + k + 256 * b);
+                f[b][0] = bf16_to_f32(static_cast<uint16_t>(w8.x & 0xFFFFu));
+                f[b][1] = bf16_to_f32(static_cast<uint16_t>(w8.x >> 16));
+                f[b][2] = bf16_to_f32(static_cast<uint16_t>(w8.y & 0xFFFFu));
+                f[b][3] = bf16_to_f32(static_cast<uint16_t>(w8.y >> 16));
+                f[b][4] = bf16_to_f32(static_cast<uint16_t>(w8.z & 0xFFFFu));
+                f[b][5] = bf16_to_f32(static_cast<uint16_t>(w8.z >> 16));
+                f[b][6] = bf16_to_f32(static_cast<uint16_t>(w8.w & 0xFFFFu));
+                f[b][7] = bf16_to_f32(static_cast<uint16_t>(w8.w >> 16));
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float* xp = X + static_cast<size_t>(m) * K + k;
+#pragma unroll
+                    for (int b = 0; b < 3; ++b) {
+                        const float4 x0 = *reinterpret_cast<const float4*>(xp + 256 * b);
+                        const float4 x1 = *reinterpret_cast<const float4*>(xp + 256 * b + 4);
+                        acc[m] = fmaf(f[b][0], x0.x, fmaf(f[b][1], x0.y, fmaf(f[b][2], x0.z, fmaf(f[b][3], x0.w, acc[m]))));
+                        acc[m] = fmaf(f[b][4], x1.x, fmaf(f[b][5], x1.y, fmaf(f[b][6], x1.z, fmaf(f[b][7], x1.w, acc[m]))));
+                    }
+                }
+            }
+        }
+        for (; k < k8; k += 256) {
+            const uint4 w8 = *reinterpret_cast<const uint4*>(wr + k);
+            const float f0 = bf16_to_f32(static_cast<uint16_t>(w8.x & 0xFFFFu));
+            const float f1 = bf16_to_f32(static_cast<uint16_t>(w8.x >> 16));
+            const float f2 = bf16_to_f32(static_cast<uint16_t>(w8.y & 0xFFFFu));
+            const float f3 = bf16_to_f32(static_cast<uint16_t>(w8.y >> 16));
+            const float f4 = bf16_to_f32(static_cast<uint16_t>(w8.z & 0xFFFFu));
+            const float f5 = bf16_to_f32(static_cast<uint16_t>(w8.z >> 16));
+            const float f6 = bf16_to_f32(static_cast<uint16_t>(w8.w & 0xFFFFu));
+            const float f7 = bf16_to_f32(static_cast<uint16_t>(w8.w >> 16));
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float* xp = X + static_cast<size_t>(m) * K + k;
+                    const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+                    acc[m] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w, acc[m]))));
+                    acc[m] = fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, acc[m]))));
+                }
+            }
+        }
+    } else {
+        for (int k = lane * 8; k < k8; k += 256) {
+            const uint4 w8 = *reinterpret_cast<const uint4*>(wr + k);
+            const float f0 = bf16_to_f32(static_cast<uint16_t>(w8.x & 0xFFFFu));
+            const float f1 = bf16_to_f32(static_cast<uint16_t>(w8.x >> 16));
+            const float f2 = bf16_to_f32(static_cast<uint16_t>(w8.y & 0xFFFFu));
+            const float f3 = bf16_to_f32(static_cast<uint16_t>(w8.y >> 16));
+            const float f4 = bf16_to_f32(static_cast<uint16_t>(w8.z & 0xFFFFu));
+            const float f5 = bf16_to_f32(static_cast<uint16_t>(w8.z >> 16));
+            const float f6 = bf16_to_f32(static_cast<uint16_t>(w8.w & 0xFFFFu));
+            const float f7 = bf16_to_f32(static_cast<uint16_t>(w8.w >> 16));
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float* xp = X + static_cast<size_t>(m) * K + k;
+                    const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+                    acc[m] = fmaf(f0, x0.x, fmaf(f1, x0.y, fmaf(f2, x0.z, fmaf(f3, x0.w, acc[m]))));
+                    acc[m] = fmaf(f4, x1.x, fmaf(f5, x1.y, fmaf(f6, x1.z, fmaf(f7, x1.w, acc[m]))));
+                }
             }
         }
     }
@@ -4185,13 +4264,31 @@ __global__ void __launch_bounds__(256) k_moe_direct_reduce(
     const float* __restrict__ y_part,       // [B * top_k, D]
     const float* __restrict__ topk_weights, // [B, top_k]
     float* __restrict__ moe_out,            // [B, D]
-    int B, int top_k, int D) {
+    int B, int top_k, int D, bool loadbatch) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     if (b >= B || d >= D) return;
     float sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        sum = fmaf(y_part[static_cast<size_t>(b * top_k + k) * D + d], topk_weights[b * top_k + k], sum);
+    if (loadbatch) {
+        // M-A (STRATA_INK_MA_LOADBATCH): the whole top_k reduction (top_k = 8 here) is loaded before the FMAs; the
+        // accumulator still adds k = 0, 1, 2, ... in that order, so the sum is bit-identical to the loop below.
+        float yv[8], wv[8];
+        int k = 0;
+        for (; k + 8 <= top_k; k += 8) {
+            const float* yp = y_part + static_cast<size_t>(b * top_k + k) * D + d;
+            const float* wp = topk_weights + b * top_k + k;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { yv[j] = yp[static_cast<size_t>(j) * D]; wv[j] = wp[j]; }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sum = fmaf(yv[j], wv[j], sum);
+        }
+        for (; k < top_k; ++k) {
+            sum = fmaf(y_part[static_cast<size_t>(b * top_k + k) * D + d], topk_weights[b * top_k + k], sum);
+        }
+    } else {
+        for (int k = 0; k < top_k; ++k) {
+            sum = fmaf(y_part[static_cast<size_t>(b * top_k + k) * D + d], topk_weights[b * top_k + k], sum);
+        }
     }
     moe_out[static_cast<size_t>(b) * D + d] = sum;
 }
@@ -4206,7 +4303,7 @@ __global__ void __launch_bounds__(256) k_moe_reduce_sconv_add(
     const int32_t* __restrict__ slot_ids,   // [B]
     uint16_t* __restrict__ hist_pool,       // [max_slots, 3, D]
     float* __restrict__ cur,                // [B, D] (updated in-place!)
-    int B, int top_k, int D) {
+    int B, int top_k, int D, bool loadbatch) {
     // #6671: no FMA contraction here, so the fused and the separate forms of this step round alike (a verify window
     // runs the separate form row by row; the one-token step runs the fused one)
 #pragma clang fp contract(off)
@@ -4214,8 +4311,25 @@ __global__ void __launch_bounds__(256) k_moe_reduce_sconv_add(
     const int b = blockIdx.y;
     if (b >= B || d >= D) return;
     float x0 = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        x0 = fmaf(y_part[static_cast<size_t>(b * top_k + k) * D + d], topk_weights[b * top_k + k], x0);
+    if (loadbatch) {
+        // M-A (STRATA_INK_MA_LOADBATCH): same whole-top_k preload as k_moe_direct_reduce, same k = 0, 1, ... order.
+        float yv[8], wv[8];
+        int k = 0;
+        for (; k + 8 <= top_k; k += 8) {
+            const float* yp = y_part + static_cast<size_t>(b * top_k + k) * D + d;
+            const float* wp = topk_weights + b * top_k + k;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { yv[j] = yp[static_cast<size_t>(j) * D]; wv[j] = wp[j]; }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x0 = fmaf(yv[j], wv[j], x0);
+        }
+        for (; k < top_k; ++k) {
+            x0 = fmaf(y_part[static_cast<size_t>(b * top_k + k) * D + d], topk_weights[b * top_k + k], x0);
+        }
+    } else {
+        for (int k = 0; k < top_k; ++k) {
+            x0 = fmaf(y_part[static_cast<size_t>(b * top_k + k) * D + d], topk_weights[b * top_k + k], x0);
+        }
     }
     const int slot = slot_ids[b];
     uint16_t* h_slot = hist_pool + static_cast<size_t>(slot) * 3 * D;
@@ -5412,15 +5526,38 @@ __global__ void __launch_bounds__(256) k_moe_reduce_buckets(
     const int32_t* __restrict__ slotk_to_bidx,  // [B * top_k]
     const float* __restrict__ topk_weights,     // [B * top_k]
     float* __restrict__ moe_out,                // [B, D]
-    int B, int top_k, int D) {
+    int B, int top_k, int D, bool loadbatch) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     if (d >= D || b >= B) return;
     float acc = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        const int sk = b * top_k + k;
-        const int bi = slotk_to_bidx[sk];
-        acc = fmaf(bucket_y[static_cast<size_t>(bi) * D + d], topk_weights[sk], acc);
+    if (loadbatch) {
+        // M-A (STRATA_INK_MA_LOADBATCH): the whole top_k reduction is preloaded (row index and both operands); the
+        // accumulator still adds k = 0, 1, 2, ... in that order and reads the same addresses as the loop below.
+        float yv[8], wv[8];
+        int k = 0;
+        for (; k + 8 <= top_k; k += 8) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int sk = b * top_k + k + j;
+                const int bi = slotk_to_bidx[sk];
+                yv[j] = bucket_y[static_cast<size_t>(bi) * D + d];
+                wv[j] = topk_weights[sk];
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc = fmaf(yv[j], wv[j], acc);
+        }
+        for (; k < top_k; ++k) {
+            const int sk = b * top_k + k;
+            const int bi = slotk_to_bidx[sk];
+            acc = fmaf(bucket_y[static_cast<size_t>(bi) * D + d], topk_weights[sk], acc);
+        }
+    } else {
+        for (int k = 0; k < top_k; ++k) {
+            const int sk = b * top_k + k;
+            const int bi = slotk_to_bidx[sk];
+            acc = fmaf(bucket_y[static_cast<size_t>(bi) * D + d], topk_weights[sk], acc);
+        }
     }
     moe_out[static_cast<size_t>(b) * D + d] = acc;
 }
@@ -8509,7 +8646,7 @@ inline void launch_bf16_linear(
         if (K <= 4096 && (K & 7) == 0) {
             k_bf16_gemv1_lds<<<grid, 256, 0, st>>>(W, X, bias, Y, N, K);
         } else {
-            k_bf16_gemv<1><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
+            k_bf16_gemv<1><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K, ink_ma_loadbatch());
         }
         return;
     }
@@ -8521,10 +8658,10 @@ inline void launch_bf16_linear(
             else if (M <= 6) k_bf16_gemv_lds_fdot2<6><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
             else             k_bf16_gemv_lds_fdot2<8><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
         } else {
-            if (M == 2)      k_bf16_gemv<2><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
-            else if (M <= 4) k_bf16_gemv<4><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
-            else if (M <= 6) k_bf16_gemv<6><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
-            else             k_bf16_gemv<8><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
+            if (M == 2)      k_bf16_gemv<2><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K, ink_ma_loadbatch());
+            else if (M <= 4) k_bf16_gemv<4><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K, ink_ma_loadbatch());
+            else if (M <= 6) k_bf16_gemv<6><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K, ink_ma_loadbatch());
+            else             k_bf16_gemv<8><<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K, ink_ma_loadbatch());
         }
         return;
     }
@@ -8606,10 +8743,10 @@ inline void launch_bf16_rows_exact(
             else if (mc <= 6) k_bf16_gemv1_mr<6><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K);
             else              k_bf16_gemv1_mr<8><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K);
         } else {
-            if (mc <= 2)      k_bf16_gemv<2><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K);
-            else if (mc <= 4) k_bf16_gemv<4><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K);
-            else if (mc <= 6) k_bf16_gemv<6><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K);
-            else              k_bf16_gemv<8><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K);
+            if (mc <= 2)      k_bf16_gemv<2><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K, ink_ma_loadbatch());
+            else if (mc <= 4) k_bf16_gemv<4><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K, ink_ma_loadbatch());
+            else if (mc <= 6) k_bf16_gemv<6><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K, ink_ma_loadbatch());
+            else              k_bf16_gemv<8><<<grid, 256, 0, st>>>(W, xs, bias, ys, mc, N, K, ink_ma_loadbatch());
         }
     }
 }
@@ -8618,7 +8755,7 @@ inline void launch_bf16_rows_exact(
 // i, i + 32, ... in turn, then the wave32 sum) for MT rows at once, row for row the same bits.
 template <int MT>
 __global__ void __launch_bounds__(256) k_f32_gemv1_sink_mr(
-    const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int M, int N, int K) {
+    const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y, int M, int N, int K, bool loadbatch) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
@@ -8628,13 +8765,48 @@ __global__ void __launch_bounds__(256) k_f32_gemv1_sink_mr(
     float acc[MT];
 #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
-    for (int i = lane; i < k4; i += 32) {
-        const float4 wv = w4[i];
+    if (loadbatch) {
+        // M-A (STRATA_INK_MA_LOADBATCH): 24 values (6 float4 groups) of the FP32 sink row and of each row of X are
+        // loaded before the FMAs; every acc[m] still adds i, i + 32, ... in that order, so the sums are bit-identical
+        // to the per-step loop below.
+        int i = lane;
+        for (; i + 160 < k4; i += 192) {
+            float4 wv[6];
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                const float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K)[i];
-                acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+            for (int j = 0; j < 6; ++j) wv[j] = w4[i + 32 * j];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float4* x4m = reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K);
+                    float4 xv[6];
+#pragma unroll
+                    for (int j = 0; j < 6; ++j) xv[j] = x4m[i + 32 * j];
+#pragma unroll
+                    for (int j = 0; j < 6; ++j) {
+                        acc[m] = fmaf(wv[j].x, xv[j].x, fmaf(wv[j].y, xv[j].y, fmaf(wv[j].z, xv[j].z, fmaf(wv[j].w, xv[j].w, acc[m]))));
+                    }
+                }
+            }
+        }
+        for (; i < k4; i += 32) {
+            const float4 wv = w4[i];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K)[i];
+                    acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < k4; i += 32) {
+            const float4 wv = w4[i];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K)[i];
+                    acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+                }
             }
         }
     }
@@ -8651,10 +8823,10 @@ inline void launch_f32_sink_rows_exact(const float* W, const float* X, float* Y,
         const dim3 grid((N + 7) / 8);
         const float* xs = X + static_cast<size_t>(m0) * K;
         float* ys = Y + static_cast<size_t>(m0) * N;
-        if (mc <= 2)      k_f32_gemv1_sink_mr<2><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K);
-        else if (mc <= 4) k_f32_gemv1_sink_mr<4><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K);
-        else if (mc <= 6) k_f32_gemv1_sink_mr<6><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K);
-        else              k_f32_gemv1_sink_mr<8><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K);
+        if (mc <= 2)      k_f32_gemv1_sink_mr<2><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K, ink_ma_loadbatch());
+        else if (mc <= 4) k_f32_gemv1_sink_mr<4><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K, ink_ma_loadbatch());
+        else if (mc <= 6) k_f32_gemv1_sink_mr<6><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K, ink_ma_loadbatch());
+        else              k_f32_gemv1_sink_mr<8><<<grid, 256, 0, st>>>(W, xs, ys, mc, N, K, ink_ma_loadbatch());
     }
 }
 

@@ -426,7 +426,9 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down(
 
 // Wave-6D High-Occupancy loop_ctrl_down for B<=4: 1 block (256 threads) per rank r=0..63 -> 64 blocks (8x CU occupancy!)
 // Grid: (rank, M), Block: 256
-template <bool BF16_W>
+// M-A (STRATA_INK_MA_LOADBATCH): the LOADBATCH instantiation loads two float4 steps before their FMAs; the terms of
+// each accumulator stay in the order i, i + 256, ... so the sums are bit-identical (8 values per accumulator).
+template <bool BF16_W, bool LOADBATCH = false>
 __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc(
     const float* __restrict__ cur,      // [M, D]
     const float* __restrict__ msg_base, // [M, msg_stride_ch, D]
@@ -455,26 +457,69 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc(
     if constexpr (BF16_W) {
         const uint2* wc2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(w_down) + static_cast<size_t>(r) * (2 * D));
         const uint2* wm2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(w_down) + static_cast<size_t>(r) * (2 * D) + D);
-        for (int i = tid; i < d4; i += 256) {
-            const uint2 wc = wc2[i];
-            const uint2 wm = wm2[i];
-            const float4 xc = c4[i];
-            const float4 xm = m4[i];
-            dot_c = fmaf(bf16_to_f32(wc.x & 0xFFFFu), xc.x, fmaf(bf16_to_f32(wc.x >> 16), xc.y,
-                    fmaf(bf16_to_f32(wc.y & 0xFFFFu), xc.z, fmaf(bf16_to_f32(wc.y >> 16), xc.w, dot_c))));
-            dot_m = fmaf(bf16_to_f32(wm.x & 0xFFFFu), xm.x, fmaf(bf16_to_f32(wm.x >> 16), xm.y,
-                    fmaf(bf16_to_f32(wm.y & 0xFFFFu), xm.z, fmaf(bf16_to_f32(wm.y >> 16), xm.w, dot_m))));
+        if constexpr (LOADBATCH) {
+            auto dot4 = [](uint2 w, float4 x, float a) {
+                return fmaf(bf16_to_f32(w.x & 0xFFFFu), x.x, fmaf(bf16_to_f32(w.x >> 16), x.y,
+                       fmaf(bf16_to_f32(w.y & 0xFFFFu), x.z, fmaf(bf16_to_f32(w.y >> 16), x.w, a))));
+            };
+            int i = tid;
+            for (; i + 256 < d4; i += 512) {
+                const uint2 wc0 = wc2[i], wm0 = wm2[i];
+                const uint2 wc1 = wc2[i + 256], wm1 = wm2[i + 256];
+                const float4 xc0 = c4[i], xm0 = m4[i];
+                const float4 xc1 = c4[i + 256], xm1 = m4[i + 256];
+                dot_c = dot4(wc0, xc0, dot_c);
+                dot_m = dot4(wm0, xm0, dot_m);
+                dot_c = dot4(wc1, xc1, dot_c);
+                dot_m = dot4(wm1, xm1, dot_m);
+            }
+            for (; i < d4; i += 256) {
+                dot_c = dot4(wc2[i], c4[i], dot_c);
+                dot_m = dot4(wm2[i], m4[i], dot_m);
+            }
+        } else {
+            for (int i = tid; i < d4; i += 256) {
+                const uint2 wc = wc2[i];
+                const uint2 wm = wm2[i];
+                const float4 xc = c4[i];
+                const float4 xm = m4[i];
+                dot_c = fmaf(bf16_to_f32(wc.x & 0xFFFFu), xc.x, fmaf(bf16_to_f32(wc.x >> 16), xc.y,
+                        fmaf(bf16_to_f32(wc.y & 0xFFFFu), xc.z, fmaf(bf16_to_f32(wc.y >> 16), xc.w, dot_c))));
+                dot_m = fmaf(bf16_to_f32(wm.x & 0xFFFFu), xm.x, fmaf(bf16_to_f32(wm.x >> 16), xm.y,
+                        fmaf(bf16_to_f32(wm.y & 0xFFFFu), xm.z, fmaf(bf16_to_f32(wm.y >> 16), xm.w, dot_m))));
+            }
         }
     } else {
         const float4* wc4 = reinterpret_cast<const float4*>(static_cast<const float*>(w_down) + static_cast<size_t>(r) * (2 * D));
         const float4* wm4 = reinterpret_cast<const float4*>(static_cast<const float*>(w_down) + static_cast<size_t>(r) * (2 * D) + D);
-        for (int i = tid; i < d4; i += 256) {
-            const float4 wc = wc4[i];
-            const float4 wm = wm4[i];
-            const float4 xc = c4[i];
-            const float4 xm = m4[i];
-            dot_c = fmaf(wc.x, xc.x, fmaf(wc.y, xc.y, fmaf(wc.z, xc.z, fmaf(wc.w, xc.w, dot_c))));
-            dot_m = fmaf(wm.x, xm.x, fmaf(wm.y, xm.y, fmaf(wm.z, xm.z, fmaf(wm.w, xm.w, dot_m))));
+        if constexpr (LOADBATCH) {
+            auto dot4 = [](float4 w, float4 x, float a) {
+                return fmaf(w.x, x.x, fmaf(w.y, x.y, fmaf(w.z, x.z, fmaf(w.w, x.w, a))));
+            };
+            int i = tid;
+            for (; i + 256 < d4; i += 512) {
+                const float4 wc0 = wc4[i], wm0 = wm4[i];
+                const float4 wc1 = wc4[i + 256], wm1 = wm4[i + 256];
+                const float4 xc0 = c4[i], xm0 = m4[i];
+                const float4 xc1 = c4[i + 256], xm1 = m4[i + 256];
+                dot_c = dot4(wc0, xc0, dot_c);
+                dot_m = dot4(wm0, xm0, dot_m);
+                dot_c = dot4(wc1, xc1, dot_c);
+                dot_m = dot4(wm1, xm1, dot_m);
+            }
+            for (; i < d4; i += 256) {
+                dot_c = dot4(wc4[i], c4[i], dot_c);
+                dot_m = dot4(wm4[i], m4[i], dot_m);
+            }
+        } else {
+            for (int i = tid; i < d4; i += 256) {
+                const float4 wc = wc4[i];
+                const float4 wm = wm4[i];
+                const float4 xc = c4[i];
+                const float4 xm = m4[i];
+                dot_c = fmaf(wc.x, xc.x, fmaf(wc.y, xc.y, fmaf(wc.z, xc.z, fmaf(wc.w, xc.w, dot_c))));
+                dot_m = fmaf(wm.x, xm.x, fmaf(wm.y, xm.y, fmaf(wm.z, xm.z, fmaf(wm.w, xm.w, dot_m))));
+            }
         }
     }
     const float wsum = wave32_sum(dot_c * inv_c + dot_m * inv_m);
@@ -487,7 +532,9 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc(
     }
 }
 
-template <bool BF16_W>
+// M-A (STRATA_INK_MA_LOADBATCH): the LOADBATCH instantiation preloads 24 values per accumulator (6 uint2 / 24 float
+// steps) and keeps the r = 0, 1, 2, ... order, so the sums are bit-identical to the per-step loop.
+template <bool BF16_W, bool LOADBATCH = false>
 __global__ void __launch_bounds__(256) k1_loop_ctrl_up(
     const float* __restrict__ cur,      // [M, D]
     const float* __restrict__ msg_base, // [M, msg_stride_ch, D]
@@ -510,30 +557,99 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_up(
     if constexpr (BF16_W) {
         const uint16_t* wg = static_cast<const uint16_t*>(w_gain) + static_cast<size_t>(d) * rank;
         const uint16_t* wf = static_cast<const uint16_t*>(w_forget) + static_cast<size_t>(d) * rank;
-        for (int r = 0; r < rank; r += 4) {
-            const uint2 g4 = *reinterpret_cast<const uint2*>(wg + r);
-            const uint2 f4 = *reinterpret_cast<const uint2*>(wf + r);
-            g_acc = fmaf(bf16_to_f32(g4.x & 0xFFFFu), s_gate[r + 0], g_acc);
-            g_acc = fmaf(bf16_to_f32(g4.x >> 16),     s_gate[r + 1], g_acc);
-            g_acc = fmaf(bf16_to_f32(g4.y & 0xFFFFu), s_gate[r + 2], g_acc);
-            g_acc = fmaf(bf16_to_f32(g4.y >> 16),     s_gate[r + 3], g_acc);
-            f_acc = fmaf(bf16_to_f32(f4.x & 0xFFFFu), s_gate[r + 0], f_acc);
-            f_acc = fmaf(bf16_to_f32(f4.x >> 16),     s_gate[r + 1], f_acc);
-            f_acc = fmaf(bf16_to_f32(f4.y & 0xFFFFu), s_gate[r + 2], f_acc);
-            f_acc = fmaf(bf16_to_f32(f4.y >> 16),     s_gate[r + 3], f_acc);
+        if constexpr (LOADBATCH) {
+            auto dot4 = [](uint2 w, const float* g, int o, float a) {
+                return fmaf(bf16_to_f32(w.x & 0xFFFFu), g[o + 0], fmaf(bf16_to_f32(w.x >> 16), g[o + 1],
+                       fmaf(bf16_to_f32(w.y & 0xFFFFu), g[o + 2], fmaf(bf16_to_f32(w.y >> 16), g[o + 3], a))));
+            };
+            int r = 0;
+            for (; r + 24 <= rank; r += 24) {
+                uint2 wgv[6], wfv[6];
+#pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    wgv[j] = *reinterpret_cast<const uint2*>(wg + r + 4 * j);
+                    wfv[j] = *reinterpret_cast<const uint2*>(wf + r + 4 * j);
+                }
+#pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    g_acc = dot4(wgv[j], s_gate, r + 4 * j, g_acc);
+                    f_acc = dot4(wfv[j], s_gate, r + 4 * j, f_acc);
+                }
+            }
+            for (; r < rank; r += 4) {
+                g_acc = dot4(*reinterpret_cast<const uint2*>(wg + r), s_gate, r, g_acc);
+                f_acc = dot4(*reinterpret_cast<const uint2*>(wf + r), s_gate, r, f_acc);
+            }
+        } else {
+            for (int r = 0; r < rank; r += 4) {
+                const uint2 g4 = *reinterpret_cast<const uint2*>(wg + r);
+                const uint2 f4 = *reinterpret_cast<const uint2*>(wf + r);
+                g_acc = fmaf(bf16_to_f32(g4.x & 0xFFFFu), s_gate[r + 0], g_acc);
+                g_acc = fmaf(bf16_to_f32(g4.x >> 16),     s_gate[r + 1], g_acc);
+                g_acc = fmaf(bf16_to_f32(g4.y & 0xFFFFu), s_gate[r + 2], g_acc);
+                g_acc = fmaf(bf16_to_f32(g4.y >> 16),     s_gate[r + 3], g_acc);
+                f_acc = fmaf(bf16_to_f32(f4.x & 0xFFFFu), s_gate[r + 0], f_acc);
+                f_acc = fmaf(bf16_to_f32(f4.x >> 16),     s_gate[r + 1], f_acc);
+                f_acc = fmaf(bf16_to_f32(f4.y & 0xFFFFu), s_gate[r + 2], f_acc);
+                f_acc = fmaf(bf16_to_f32(f4.y >> 16),     s_gate[r + 3], f_acc);
+            }
         }
     } else {
         const float* wg = static_cast<const float*>(w_gain) + static_cast<size_t>(d) * rank;
         const float* wf = static_cast<const float*>(w_forget) + static_cast<size_t>(d) * rank;
-        for (int r = 0; r < rank; ++r) {
-            const float gr = s_gate[r];
-            g_acc = fmaf(wg[r], gr, g_acc);
-            f_acc = fmaf(wf[r], gr, f_acc);
+        if constexpr (LOADBATCH) {
+            int r = 0;
+            for (; r + 24 <= rank; r += 24) {
+                float gv[24], fv[24];
+#pragma unroll
+                for (int j = 0; j < 24; ++j) { gv[j] = wg[r + j]; fv[j] = wf[r + j]; }
+#pragma unroll
+                for (int j = 0; j < 24; ++j) {
+                    const float gr = s_gate[r + j];
+                    g_acc = fmaf(gv[j], gr, g_acc);
+                    f_acc = fmaf(fv[j], gr, f_acc);
+                }
+            }
+            for (; r < rank; ++r) {
+                const float gr = s_gate[r];
+                g_acc = fmaf(wg[r], gr, g_acc);
+                f_acc = fmaf(wf[r], gr, f_acc);
+            }
+        } else {
+            for (int r = 0; r < rank; ++r) {
+                const float gr = s_gate[r];
+                g_acc = fmaf(wg[r], gr, g_acc);
+                f_acc = fmaf(wf[r], gr, f_acc);
+            }
         }
     }
     const float c = cur[static_cast<size_t>(m) * D + d];
     const float mv = msg_base[(static_cast<size_t>(m) * msg_stride_ch + msg_ch) * D + d];
     out[static_cast<size_t>(m) * D + d] = fmaf(1.0f - tanhf(f_acc), c, tanhf(g_acc) * mv);
+}
+
+// M-A launches: STRATA_INK_MA_LOADBATCH selects the load-batched instantiation, default off = the original loop.
+template <bool BF16_W>
+inline void launch_loop_ctrl_down_hiocc(
+    const float* cur, const float* msg_base, int msg_stride_ch, int msg_ch, const float* inv_c_in, const float* inv_m_in,
+    const void* w_down, float* gate_out, int M, int D, int rank, hipStream_t st) {
+    const dim3 grid(rank, M);
+    if (ink_ma_loadbatch()) {
+        k1_loop_ctrl_down_hiocc<BF16_W, true><<<grid, 256, 0, st>>>(cur, msg_base, msg_stride_ch, msg_ch, inv_c_in, inv_m_in, w_down, gate_out, M, D, rank);
+    } else {
+        k1_loop_ctrl_down_hiocc<BF16_W, false><<<grid, 256, 0, st>>>(cur, msg_base, msg_stride_ch, msg_ch, inv_c_in, inv_m_in, w_down, gate_out, M, D, rank);
+    }
+}
+template <bool BF16_W>
+inline void launch_loop_ctrl_up(
+    const float* cur, const float* msg_base, int msg_stride_ch, int msg_ch, const float* gate_in,
+    const void* w_gain, const void* w_forget, float* out, int M, int D, int rank, hipStream_t st) {
+    const dim3 grid((D + 63) / 64, M);
+    if (ink_ma_loadbatch()) {
+        k1_loop_ctrl_up<BF16_W, true><<<grid, 64, 0, st>>>(cur, msg_base, msg_stride_ch, msg_ch, gate_in, w_gain, w_forget, out, M, D, rank);
+    } else {
+        k1_loop_ctrl_up<BF16_W, false><<<grid, 64, 0, st>>>(cur, msg_base, msg_stride_ch, msg_ch, gate_in, w_gain, w_forget, out, M, D, rank);
+    }
 }
 
 // Wave-6E Batched 3-Channel (attn, k, v) Loop Controllers + 3-Channel RMSNorm for B<=4:
@@ -581,7 +697,12 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_rms3(
 }
 
 // Grid: (rank, M, 3), Block: 256 -> 192 blocks at B=1!
-template <bool BF16_W>
+// M-A (STRATA_INK_MA_LOADBATCH, default off): with LOADBATCH the two float4 steps a lane owns are loaded before
+// their FMAs.  Per accumulator the terms stay in the order i, i + 256, ... (the lambda is the original nested fmaf
+// expression), so the sums are bit-identical to the per-step loop under the off branch; only the DRAM load latency
+// chain is shortened.  8 values per accumulator (2 float4 steps) is the useful depth here: at D = 2304 a lane has
+// only 2..3 steps in total, so 24 values could never enter the batched loop.
+template <bool BF16_W, bool LOADBATCH = false>
 __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc3(
     FPtr3 cur_in,
     const float* __restrict__ msg_base, // [M, 4, D]
@@ -611,27 +732,70 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc3(
         const uint16_t* wd = static_cast<const uint16_t*>(w_down.p[ch]) + static_cast<size_t>(r) * (2 * D);
         const uint2* wc2 = reinterpret_cast<const uint2*>(wd);
         const uint2* wm2 = reinterpret_cast<const uint2*>(wd + D);
-        for (int i = tid; i < d4; i += 256) {
-            const uint2 wc = wc2[i];
-            const uint2 wm = wm2[i];
-            const float4 xc = c4[i];
-            const float4 xm = m4[i];
-            dot_c = fmaf(bf16_to_f32(wc.x & 0xFFFFu), xc.x, fmaf(bf16_to_f32(wc.x >> 16), xc.y,
-                    fmaf(bf16_to_f32(wc.y & 0xFFFFu), xc.z, fmaf(bf16_to_f32(wc.y >> 16), xc.w, dot_c))));
-            dot_m = fmaf(bf16_to_f32(wm.x & 0xFFFFu), xm.x, fmaf(bf16_to_f32(wm.x >> 16), xm.y,
-                    fmaf(bf16_to_f32(wm.y & 0xFFFFu), xm.z, fmaf(bf16_to_f32(wm.y >> 16), xm.w, dot_m))));
+        if constexpr (LOADBATCH) {
+            auto dot4 = [](uint2 w, float4 x, float a) {
+                return fmaf(bf16_to_f32(w.x & 0xFFFFu), x.x, fmaf(bf16_to_f32(w.x >> 16), x.y,
+                       fmaf(bf16_to_f32(w.y & 0xFFFFu), x.z, fmaf(bf16_to_f32(w.y >> 16), x.w, a))));
+            };
+            int i = tid;
+            for (; i + 256 < d4; i += 512) {
+                const uint2 wc0 = wc2[i], wm0 = wm2[i];
+                const uint2 wc1 = wc2[i + 256], wm1 = wm2[i + 256];
+                const float4 xc0 = c4[i], xm0 = m4[i];
+                const float4 xc1 = c4[i + 256], xm1 = m4[i + 256];
+                dot_c = dot4(wc0, xc0, dot_c);
+                dot_m = dot4(wm0, xm0, dot_m);
+                dot_c = dot4(wc1, xc1, dot_c);
+                dot_m = dot4(wm1, xm1, dot_m);
+            }
+            for (; i < d4; i += 256) {
+                dot_c = dot4(wc2[i], c4[i], dot_c);
+                dot_m = dot4(wm2[i], m4[i], dot_m);
+            }
+        } else {
+            for (int i = tid; i < d4; i += 256) {
+                const uint2 wc = wc2[i];
+                const uint2 wm = wm2[i];
+                const float4 xc = c4[i];
+                const float4 xm = m4[i];
+                dot_c = fmaf(bf16_to_f32(wc.x & 0xFFFFu), xc.x, fmaf(bf16_to_f32(wc.x >> 16), xc.y,
+                        fmaf(bf16_to_f32(wc.y & 0xFFFFu), xc.z, fmaf(bf16_to_f32(wc.y >> 16), xc.w, dot_c))));
+                dot_m = fmaf(bf16_to_f32(wm.x & 0xFFFFu), xm.x, fmaf(bf16_to_f32(wm.x >> 16), xm.y,
+                        fmaf(bf16_to_f32(wm.y & 0xFFFFu), xm.z, fmaf(bf16_to_f32(wm.y >> 16), xm.w, dot_m))));
+            }
         }
     } else {
         const float* wd = static_cast<const float*>(w_down.p[ch]) + static_cast<size_t>(r) * (2 * D);
         const float4* wc4 = reinterpret_cast<const float4*>(wd);
         const float4* wm4 = reinterpret_cast<const float4*>(wd + D);
-        for (int i = tid; i < d4; i += 256) {
-            const float4 wc = wc4[i];
-            const float4 wm = wm4[i];
-            const float4 xc = c4[i];
-            const float4 xm = m4[i];
-            dot_c = fmaf(wc.x, xc.x, fmaf(wc.y, xc.y, fmaf(wc.z, xc.z, fmaf(wc.w, xc.w, dot_c))));
-            dot_m = fmaf(wm.x, xm.x, fmaf(wm.y, xm.y, fmaf(wm.z, xm.z, fmaf(wm.w, xm.w, dot_m))));
+        if constexpr (LOADBATCH) {
+            auto dot4 = [](float4 w, float4 x, float a) {
+                return fmaf(w.x, x.x, fmaf(w.y, x.y, fmaf(w.z, x.z, fmaf(w.w, x.w, a))));
+            };
+            int i = tid;
+            for (; i + 256 < d4; i += 512) {
+                const float4 wc0 = wc4[i], wm0 = wm4[i];
+                const float4 wc1 = wc4[i + 256], wm1 = wm4[i + 256];
+                const float4 xc0 = c4[i], xm0 = m4[i];
+                const float4 xc1 = c4[i + 256], xm1 = m4[i + 256];
+                dot_c = dot4(wc0, xc0, dot_c);
+                dot_m = dot4(wm0, xm0, dot_m);
+                dot_c = dot4(wc1, xc1, dot_c);
+                dot_m = dot4(wm1, xm1, dot_m);
+            }
+            for (; i < d4; i += 256) {
+                dot_c = dot4(wc4[i], c4[i], dot_c);
+                dot_m = dot4(wm4[i], m4[i], dot_m);
+            }
+        } else {
+            for (int i = tid; i < d4; i += 256) {
+                const float4 wc = wc4[i];
+                const float4 wm = wm4[i];
+                const float4 xc = c4[i];
+                const float4 xm = m4[i];
+                dot_c = fmaf(wc.x, xc.x, fmaf(wc.y, xc.y, fmaf(wc.z, xc.z, fmaf(wc.w, xc.w, dot_c))));
+                dot_m = fmaf(wm.x, xm.x, fmaf(wm.y, xm.y, fmaf(wm.z, xm.z, fmaf(wm.w, xm.w, dot_m))));
+            }
         }
     }
     const float wsum = wave32_sum(dot_c * inv_c + dot_m * inv_m);
@@ -644,8 +808,21 @@ __global__ void __launch_bounds__(256) k1_loop_ctrl_down_hiocc3(
     }
 }
 
-// Grid: ((D + 63) / 64, M, 3), Block: 64 -> 108 blocks at B=1!
+// M-A launch: STRATA_INK_MA_LOADBATCH selects the load-batched instantiation, default off = the original loop.
 template <bool BF16_W>
+inline void launch_loop_ctrl_down_hiocc3(
+    FPtr3 cur_in, const float* msg_base, const float* inv_c_in, const float* inv_m_in, Ptr3 w_down,
+    float* gate_out, int M, int D, int rank, hipStream_t st) {
+    const dim3 grid(rank, M, 3);
+    if (ink_ma_loadbatch()) {
+        k1_loop_ctrl_down_hiocc3<BF16_W, true><<<grid, 256, 0, st>>>(cur_in, msg_base, inv_c_in, inv_m_in, w_down, gate_out, M, D, rank);
+    } else {
+        k1_loop_ctrl_down_hiocc3<BF16_W, false><<<grid, 256, 0, st>>>(cur_in, msg_base, inv_c_in, inv_m_in, w_down, gate_out, M, D, rank);
+    }
+}
+
+// Grid: ((D + 63) / 64, M, 3), Block: 64 -> 108 blocks at B=1!
+template <bool BF16_W, bool LOADBATCH = false>
 __global__ void __launch_bounds__(64) k1_loop_ctrl_up3(
     FPtr3 cur_in,
     const float* __restrict__ msg_base, // [M, 4, D]
@@ -670,30 +847,91 @@ __global__ void __launch_bounds__(64) k1_loop_ctrl_up3(
     if constexpr (BF16_W) {
         const uint16_t* wg = static_cast<const uint16_t*>(w_gain.p[ch]) + static_cast<size_t>(d) * rank;
         const uint16_t* wf = static_cast<const uint16_t*>(w_forget.p[ch]) + static_cast<size_t>(d) * rank;
-        for (int r = 0; r < rank; r += 4) {
-            const uint2 g4 = *reinterpret_cast<const uint2*>(wg + r);
-            const uint2 f4 = *reinterpret_cast<const uint2*>(wf + r);
-            g_acc = fmaf(bf16_to_f32(g4.x & 0xFFFFu), s_gate[r + 0], g_acc);
-            g_acc = fmaf(bf16_to_f32(g4.x >> 16),     s_gate[r + 1], g_acc);
-            g_acc = fmaf(bf16_to_f32(g4.y & 0xFFFFu), s_gate[r + 2], g_acc);
-            g_acc = fmaf(bf16_to_f32(g4.y >> 16),     s_gate[r + 3], g_acc);
-            f_acc = fmaf(bf16_to_f32(f4.x & 0xFFFFu), s_gate[r + 0], f_acc);
-            f_acc = fmaf(bf16_to_f32(f4.x >> 16),     s_gate[r + 1], f_acc);
-            f_acc = fmaf(bf16_to_f32(f4.y & 0xFFFFu), s_gate[r + 2], f_acc);
-            f_acc = fmaf(bf16_to_f32(f4.y >> 16),     s_gate[r + 3], f_acc);
+        if constexpr (LOADBATCH) {
+            // M-A: 24 values per accumulator (6 uint2 steps) loaded before the FMAs.  Each accumulator still adds
+            // r, r + 4, r + 8, ... in that order, so the sums are bit-identical to the per-step loop below.
+            auto dot4 = [](uint2 w, const float* g, int o, float a) {
+                return fmaf(bf16_to_f32(w.x & 0xFFFFu), g[o + 0], fmaf(bf16_to_f32(w.x >> 16), g[o + 1],
+                       fmaf(bf16_to_f32(w.y & 0xFFFFu), g[o + 2], fmaf(bf16_to_f32(w.y >> 16), g[o + 3], a))));
+            };
+            int r = 0;
+            for (; r + 24 <= rank; r += 24) {
+                uint2 wgv[6], wfv[6];
+#pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    wgv[j] = *reinterpret_cast<const uint2*>(wg + r + 4 * j);
+                    wfv[j] = *reinterpret_cast<const uint2*>(wf + r + 4 * j);
+                }
+#pragma unroll
+                for (int j = 0; j < 6; ++j) {
+                    g_acc = dot4(wgv[j], s_gate, r + 4 * j, g_acc);
+                    f_acc = dot4(wfv[j], s_gate, r + 4 * j, f_acc);
+                }
+            }
+            for (; r < rank; r += 4) {
+                g_acc = dot4(*reinterpret_cast<const uint2*>(wg + r), s_gate, r, g_acc);
+                f_acc = dot4(*reinterpret_cast<const uint2*>(wf + r), s_gate, r, f_acc);
+            }
+        } else {
+            for (int r = 0; r < rank; r += 4) {
+                const uint2 g4 = *reinterpret_cast<const uint2*>(wg + r);
+                const uint2 f4 = *reinterpret_cast<const uint2*>(wf + r);
+                g_acc = fmaf(bf16_to_f32(g4.x & 0xFFFFu), s_gate[r + 0], g_acc);
+                g_acc = fmaf(bf16_to_f32(g4.x >> 16),     s_gate[r + 1], g_acc);
+                g_acc = fmaf(bf16_to_f32(g4.y & 0xFFFFu), s_gate[r + 2], g_acc);
+                g_acc = fmaf(bf16_to_f32(g4.y >> 16),     s_gate[r + 3], g_acc);
+                f_acc = fmaf(bf16_to_f32(f4.x & 0xFFFFu), s_gate[r + 0], f_acc);
+                f_acc = fmaf(bf16_to_f32(f4.x >> 16),     s_gate[r + 1], f_acc);
+                f_acc = fmaf(bf16_to_f32(f4.y & 0xFFFFu), s_gate[r + 2], f_acc);
+                f_acc = fmaf(bf16_to_f32(f4.y >> 16),     s_gate[r + 3], f_acc);
+            }
         }
     } else {
         const float* wg = static_cast<const float*>(w_gain.p[ch]) + static_cast<size_t>(d) * rank;
         const float* wf = static_cast<const float*>(w_forget.p[ch]) + static_cast<size_t>(d) * rank;
-        for (int r = 0; r < rank; ++r) {
-            const float gr = s_gate[r];
-            g_acc = fmaf(wg[r], gr, g_acc);
-            f_acc = fmaf(wf[r], gr, f_acc);
+        if constexpr (LOADBATCH) {
+            // M-A: 24 values per accumulator, then the same r = 0, 1, 2, ... order.
+            int r = 0;
+            for (; r + 24 <= rank; r += 24) {
+                float gv[24], fv[24];
+#pragma unroll
+                for (int j = 0; j < 24; ++j) { gv[j] = wg[r + j]; fv[j] = wf[r + j]; }
+#pragma unroll
+                for (int j = 0; j < 24; ++j) {
+                    const float gr = s_gate[r + j];
+                    g_acc = fmaf(gv[j], gr, g_acc);
+                    f_acc = fmaf(fv[j], gr, f_acc);
+                }
+            }
+            for (; r < rank; ++r) {
+                const float gr = s_gate[r];
+                g_acc = fmaf(wg[r], gr, g_acc);
+                f_acc = fmaf(wf[r], gr, f_acc);
+            }
+        } else {
+            for (int r = 0; r < rank; ++r) {
+                const float gr = s_gate[r];
+                g_acc = fmaf(wg[r], gr, g_acc);
+                f_acc = fmaf(wf[r], gr, f_acc);
+            }
         }
     }
     const float c  = cur_in.p[ch][static_cast<size_t>(m) * D + d];
     const float mv = msg_base[(static_cast<size_t>(m) * 4 + ch) * D + d];
     out_ptrs.p[ch][static_cast<size_t>(m) * D + d] = fmaf(1.0f - tanhf(f_acc), c, tanhf(g_acc) * mv);
+}
+
+// M-A launch: STRATA_INK_MA_LOADBATCH selects the load-batched instantiation, default off = the original loop.
+template <bool BF16_W>
+inline void launch_loop_ctrl_up3(
+    FPtr3 cur_in, const float* msg_base, const float* gate_in, Ptr3 w_gain, Ptr3 w_forget, MutFPtr3 out_ptrs,
+    int M, int D, int rank, hipStream_t st) {
+    const dim3 grid((D + 63) / 64, M, 3);
+    if (ink_ma_loadbatch()) {
+        k1_loop_ctrl_up3<BF16_W, true><<<grid, 64, 0, st>>>(cur_in, msg_base, gate_in, w_gain, w_forget, out_ptrs, M, D, rank);
+    } else {
+        k1_loop_ctrl_up3<BF16_W, false><<<grid, 64, 0, st>>>(cur_in, msg_base, gate_in, w_gain, w_forget, out_ptrs, M, D, rank);
+    }
 }
 
 // Batched 3-Channel RMSNorm: Grid: (3, M), Block: 256 (replaces 3 sequential 1-block launches!)
@@ -2389,7 +2627,7 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
     const float* __restrict__ partials,
     const float* __restrict__ gate_attn,
     float* __restrict__ O_out,
-    int M, int n_q_heads) {
+    int M, int n_q_heads, bool loadbatch) {
     const int lane = threadIdx.x & 31;
     const int qh = blockIdx.x;
     const int m = blockIdx.y;
@@ -2402,15 +2640,50 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
     for (int s = 0; s < KSPLITS; ++s) gmax = fmaxf(gmax, base[s * 130 + 128]);
     float tot_s = 0.0f;
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+    if (loadbatch) {
+        // M-A (STRATA_INK_MA_LOADBATCH): four splits' partial rows and sums are loaded before their FMAs.  s still
+        // runs 0, 1, 2, ... and only a split with ls > 0 contributes, so the merge is bit-identical to the loop below
+        // (the unconditional float4 read stays inside the same [M, n_q_heads, KSPLITS, 130] partial block).
+        int s = 0;
+        for (; s + 4 <= KSPLITS; s += 4) {
+            float lsv[4];
+            float4 pv[4];
 #pragma unroll
-    for (int s = 0; s < KSPLITS; ++s) {
-        const float ls = base[s * 130 + 129];
-        if (ls > 0.0f) {
-            const float wt = __expf(base[s * 130 + 128] - gmax);
-            tot_s += wt * ls;
-            const float4 p = *reinterpret_cast<const float4*>(base + s * 130 + d0);
-            r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
-            r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+            for (int j = 0; j < 4; ++j) {
+                lsv[j] = base[(s + j) * 130 + 129];
+                pv[j] = *reinterpret_cast<const float4*>(base + (s + j) * 130 + d0);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (lsv[j] > 0.0f) {
+                    const float wt = __expf(base[(s + j) * 130 + 128] - gmax);
+                    tot_s += wt * lsv[j];
+                    r0 = fmaf(wt, pv[j].x, r0); r1 = fmaf(wt, pv[j].y, r1);
+                    r2 = fmaf(wt, pv[j].z, r2); r3 = fmaf(wt, pv[j].w, r3);
+                }
+            }
+        }
+        for (; s < KSPLITS; ++s) {
+            const float ls = base[s * 130 + 129];
+            if (ls > 0.0f) {
+                const float wt = __expf(base[s * 130 + 128] - gmax);
+                tot_s += wt * ls;
+                const float4 p = *reinterpret_cast<const float4*>(base + s * 130 + d0);
+                r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+                r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int s = 0; s < KSPLITS; ++s) {
+            const float ls = base[s * 130 + 129];
+            if (ls > 0.0f) {
+                const float wt = __expf(base[s * 130 + 128] - gmax);
+                tot_s += wt * ls;
+                const float4 p = *reinterpret_cast<const float4*>(base + s * 130 + d0);
+                r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+                r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+            }
         }
     }
     const float inv_s = 1.0f / fmaxf(tot_s, 1e-30f);
@@ -2437,7 +2710,7 @@ inline void launch_flash_splitkv_1tok(
     k3_flash_splitkv_part<FP8_KV, KSPLITS><<<dim3(n_q_heads, M, KSPLITS), 256, 0, st>>>(
         Q, rel_bias, sink_logit, slot_ids, pos, page_table, max_pages_per_slot, k_pool, v_pool,
         k_scales, v_scales, partials, M, n_q_heads, n_kv_heads, swa_window, swa_ring, max_rel);
-    k3_flash_splitkv_reduce<KSPLITS><<<dim3(n_q_heads, M), 32, 0, st>>>(partials, gate_attn, O_out, M, n_q_heads);
+    k3_flash_splitkv_reduce<KSPLITS><<<dim3(n_q_heads, M), 32, 0, st>>>(partials, gate_attn, O_out, M, n_q_heads, ink_ma_loadbatch());
 }
 
 // Same two stages for the G query heads of one KV head per block (attn_gqa3_): each key / value is read once for G
@@ -2452,7 +2725,7 @@ inline void launch_flash_splitkv_1tok_gqa(
     k3_flash_splitkv_part_gqa<FP8_KV, KSPLITS, G><<<dim3(n_kv_heads, M, KSPLITS), 256, 0, st>>>(
         Q, rel_bias, sink_logit, slot_ids, pos, page_table, max_pages_per_slot, k_pool, v_pool,
         k_scales, v_scales, partials, M, n_q_heads, n_kv_heads, swa_window, swa_ring, max_rel);
-    k3_flash_splitkv_reduce<KSPLITS><<<dim3(n_q_heads, M), 32, 0, st>>>(partials, gate_attn, O_out, M, n_q_heads);
+    k3_flash_splitkv_reduce<KSPLITS><<<dim3(n_q_heads, M), 32, 0, st>>>(partials, gate_attn, O_out, M, n_q_heads, ink_ma_loadbatch());
 }
 
 // =================================================================================================
@@ -3876,13 +4149,16 @@ __global__ void __launch_bounds__(256) k_unembed_softcap(
 // One-token unembed + softcap for an F_Q8ROW (fmt == 100) table (decode, n_want == 1):
 // caches the full FP32 h_norm row in LDS once (exact FP32 arithmetic, zero precision loss) and streams
 // R vocab rows per wave using 16-byte (uint4) coalesced int8 loads. Grid: ((V + 8R - 1) / (8R)), Block: 256.
+// M-B (STRATA_INK_MB_PRELOAD, default off): with preload the int8 blocks of the next two 512-element K steps are
+// issued before this step's FMAs (three 16-byte blocks per vocab row in flight).  Each acc[r] still runs
+// k = lane*16, + 512, + 1024, ... with the same dot4 expression, so every logit is bit-identical to the off branch.
 template <int R>
 __global__ void __launch_bounds__(256) k_unembed_softcap_one_q8row(
     const uint8_t* __restrict__ unemb_raw, int vocab_rows,
     const float* __restrict__ h_norm,       // [B, D]
     const int32_t* __restrict__ want_idx,   // [1]
     float* __restrict__ logits_out,         // [1, V]
-    int V, int D, float softcap) {
+    int V, int D, float softcap, bool preload) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -3908,19 +4184,69 @@ __global__ void __launch_bounds__(256) k_unembed_softcap_one_q8row(
         return fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, a))));
     };
 
-    for (int k = lane * 16; k < D; k += 512) {
-        const float4 x0 = *reinterpret_cast<const float4*>(&sH[k]);
-        const float4 x1 = *reinterpret_cast<const float4*>(&sH[k + 4]);
-        const float4 x2 = *reinterpret_cast<const float4*>(&sH[k + 8]);
-        const float4 x3 = *reinterpret_cast<const float4*>(&sH[k + 12]);
+    if (preload) {
+        int k = lane * 16;
+        for (; k + 1024 < D; k += 1536) {
+            uint4 w0[R], w1[R], w2[R];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            if (v0 + r < V) {
-                const uint4 w16 = *reinterpret_cast<const uint4*>(wbase + static_cast<size_t>(v0 + r) * D + k);
-                acc[r] = dot4(w16.x, x0, acc[r]);
-                acc[r] = dot4(w16.y, x1, acc[r]);
-                acc[r] = dot4(w16.z, x2, acc[r]);
-                acc[r] = dot4(w16.w, x3, acc[r]);
+            for (int r = 0; r < R; ++r) {
+                if (v0 + r < V) {
+                    const int8_t* wr = wbase + static_cast<size_t>(v0 + r) * D;
+                    w0[r] = *reinterpret_cast<const uint4*>(wr + k);
+                    w1[r] = *reinterpret_cast<const uint4*>(wr + k + 512);
+                    w2[r] = *reinterpret_cast<const uint4*>(wr + k + 1024);
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < 3; ++b) {
+                const int kb = k + 512 * b;
+                const float4 x0 = *reinterpret_cast<const float4*>(&sH[kb]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&sH[kb + 4]);
+                const float4 x2 = *reinterpret_cast<const float4*>(&sH[kb + 8]);
+                const float4 x3 = *reinterpret_cast<const float4*>(&sH[kb + 12]);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (v0 + r < V) {
+                        const uint4 w16 = (b == 0) ? w0[r] : ((b == 1) ? w1[r] : w2[r]);
+                        acc[r] = dot4(w16.x, x0, acc[r]);
+                        acc[r] = dot4(w16.y, x1, acc[r]);
+                        acc[r] = dot4(w16.z, x2, acc[r]);
+                        acc[r] = dot4(w16.w, x3, acc[r]);
+                    }
+                }
+            }
+        }
+        for (; k < D; k += 512) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&sH[k]);
+            const float4 x1 = *reinterpret_cast<const float4*>(&sH[k + 4]);
+            const float4 x2 = *reinterpret_cast<const float4*>(&sH[k + 8]);
+            const float4 x3 = *reinterpret_cast<const float4*>(&sH[k + 12]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (v0 + r < V) {
+                    const uint4 w16 = *reinterpret_cast<const uint4*>(wbase + static_cast<size_t>(v0 + r) * D + k);
+                    acc[r] = dot4(w16.x, x0, acc[r]);
+                    acc[r] = dot4(w16.y, x1, acc[r]);
+                    acc[r] = dot4(w16.z, x2, acc[r]);
+                    acc[r] = dot4(w16.w, x3, acc[r]);
+                }
+            }
+        }
+    } else {
+        for (int k = lane * 16; k < D; k += 512) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&sH[k]);
+            const float4 x1 = *reinterpret_cast<const float4*>(&sH[k + 4]);
+            const float4 x2 = *reinterpret_cast<const float4*>(&sH[k + 8]);
+            const float4 x3 = *reinterpret_cast<const float4*>(&sH[k + 12]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (v0 + r < V) {
+                    const uint4 w16 = *reinterpret_cast<const uint4*>(wbase + static_cast<size_t>(v0 + r) * D + k);
+                    acc[r] = dot4(w16.x, x0, acc[r]);
+                    acc[r] = dot4(w16.y, x1, acc[r]);
+                    acc[r] = dot4(w16.z, x2, acc[r]);
+                    acc[r] = dot4(w16.w, x3, acc[r]);
+                }
             }
         }
     }

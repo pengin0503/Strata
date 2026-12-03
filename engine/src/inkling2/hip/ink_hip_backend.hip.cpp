@@ -5662,7 +5662,7 @@ private:
             k_moe_direct_w2_par<<<dim3((D + 7) / 8, tot_pairs), 256, 0, peer_stream_>>>(
                 p_exps, p_tki, p_act, p_by, B, c_.top_k, D, c_.inter);
             k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, peer_stream_>>>(
-                p_by, p_tkw, p_out, B, c_.top_k, D);
+                p_by, p_tkw, p_out, B, c_.top_k, D, ink_ma_loadbatch());
         } else {
             int32_t* p_off = reinterpret_cast<int32_t*>(peer_sc_exp_off_.dev_ptr);
             int32_t* p_cur = reinterpret_cast<int32_t*>(peer_sc_exp_cur_.dev_ptr);
@@ -6431,24 +6431,24 @@ private:
                     }
                 } else if (is_bf) {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
-                        k1_loop_ctrl_down_hiocc<true><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc<true>(
+                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank, stream_);
                     } else {
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    launch_loop_ctrl_up<true>(
+                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank, stream_);
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
-                        k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc<false>(
+                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank, stream_);
                     } else {
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    launch_loop_ctrl_up<false>(
+                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank, stream_);
                 }
             };
 
@@ -6500,18 +6500,18 @@ private:
                         Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
-                        k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
-                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc3<true>(
+                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank, stream_);
+                        launch_loop_ctrl_up3<true>(
+                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank, stream_);
                     } else {
                         Ptr3 wd{{f32_ptr(c0 + ".down_weight"), f32_ptr(c1 + ".down_weight"), f32_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{f32_ptr(c0 + ".gain_weight"), f32_ptr(c1 + ".gain_weight"), f32_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
-                        k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
-                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc3<false>(
+                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank, stream_);
+                        launch_loop_ctrl_up3<false>(
+                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank, stream_);
                     }
                 } else {
                     if (batch3_ctrl && is_swa) {
@@ -6617,7 +6617,7 @@ private:
                                 w_cat, q_in, q, r_raw, gatea, k_raw, v_raw,
                                 sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                                 sink_is_f32 ? sinks : nullptr,
-                                q_dim, r_dim, kv_dim, tot_n, ns, D);
+                                q_dim, r_dim, kv_dim, tot_n, ns, D, ink_ma_loadbatch());
                         }
                         sink_done = sink_is_f32;
                     } else {
@@ -6646,7 +6646,7 @@ private:
                                 w_cat, q_in, q, r_raw, gatea, nullptr, nullptr,
                                 sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                                 sink_is_f32 ? sinks : nullptr,
-                                q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                                q_dim, r_dim, kv_dim, qrg_n, ns, D, ink_ma_loadbatch());
                         }
                         sink_done = sink_is_f32;
                     } else {
@@ -6946,7 +6946,7 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc,
                         sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head, ink_ma_loadbatch());
             } else if (is_contiguous_single_slot && B >= 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 // Wave32 WMMA FlashAttention-2 Prefill (BQ=64, BK=64, 27 KB LDS = 2 WG/CU, uint2 V + hoisted rel_bias skip!)
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
@@ -7209,7 +7209,7 @@ private:
                             d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                             y_part, B, c_.top_k, D, c_.inter);
                         k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                            y_part, tk_w, moeout, B, c_.top_k, D);
+                            y_part, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
                     } else {
                         int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                         int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
@@ -7316,11 +7316,11 @@ private:
                         y_part, tk_w, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
                         reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                         reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
-                        cur, B, c_.top_k, D);
+                        cur, B, c_.top_k, D, ink_ma_loadbatch());
                     fused_moe_post = true;
                 } else {
                     k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                        y_part, tk_w, moeout, B, c_.top_k, D);
+                        y_part, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
                 }
             } else if (layer_all_gpu_[ip] && B >= blaslt_moe_min_b_ && blaslt_.ready() &&
                        d_exp_w13_f16_.dev_ptr != nullptr && d_exp_w2_f16_.dev_ptr != nullptr && !use_graph) {
@@ -7367,7 +7367,7 @@ private:
                 }
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             } else if (layer_all_gpu_[ip]) {
                 const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
@@ -7628,7 +7628,7 @@ private:
                 }
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             } else if (hybrid_.active() && B <= 16) {
                 // Fast Path B1: Strata Predictive CPU/RAM Hybrid Decode!
                 // Coherent Host Doorbell + Spin-Wait AVX-512/AVX2 CPU Worker Pool overlapped with GPU VRAM + Elastic Cache + 3x-Loop Predictive Async DMA Prefetch!
@@ -8013,7 +8013,7 @@ private:
                 }
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             }
             if (ep2_active_ && !layer_all_ep2_[ip]) {
                 if (!finish_peer_moe_add(B, moeout, err)) return false;
@@ -8521,24 +8521,24 @@ private:
                 const bool is_bf = trunk_bf16_.count(cp + ".down_weight") > 0;
                 if (is_bf) {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
-                        k1_loop_ctrl_down_hiocc<true><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc<true>(
+                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank, stream_);
                     } else {
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    launch_loop_ctrl_up<true>(
+                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank, stream_);
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
-                        k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc<false>(
+                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank, stream_);
                     } else {
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    launch_loop_ctrl_up<false>(
+                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank, stream_);
                 }
             };
 
@@ -8590,18 +8590,18 @@ private:
                         Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
-                        k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
-                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc3<true>(
+                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank, stream_);
+                        launch_loop_ctrl_up3<true>(
+                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank, stream_);
                     } else {
                         Ptr3 wd{{f32_ptr(c0 + ".down_weight"), f32_ptr(c1 + ".down_weight"), f32_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{f32_ptr(c0 + ".gain_weight"), f32_ptr(c1 + ".gain_weight"), f32_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
-                        k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
-                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc3<false>(
+                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank, stream_);
+                        launch_loop_ctrl_up3<false>(
+                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank, stream_);
                     }
                 } else {
                     if (batch3_ctrl && is_swa) {
@@ -8692,7 +8692,7 @@ private:
                                 w_cat, q_in, q, r_raw, gatea, k_raw, v_raw,
                                 sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                                 sink_is_f32 ? sinks : nullptr,
-                                q_dim, r_dim, kv_dim, tot_n, ns, D);
+                                q_dim, r_dim, kv_dim, tot_n, ns, D, ink_ma_loadbatch());
                         }
                         sink_done = sink_is_f32;
                     } else {
@@ -8721,7 +8721,7 @@ private:
                                 w_cat, q_in, q, r_raw, gatea, nullptr, nullptr,
                                 sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                                 sink_is_f32 ? sinks : nullptr,
-                                q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                                q_dim, r_dim, kv_dim, qrg_n, ns, D, ink_ma_loadbatch());
                         }
                         sink_done = sink_is_f32;
                     } else {
@@ -8798,7 +8798,7 @@ private:
                     reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                     kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
                     sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head, ink_ma_loadbatch());
             } else if (is_fp8) {
                 k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                     q, gatea, rbias, sinks, d_tm, pos_dev,
@@ -8912,7 +8912,7 @@ private:
                 }
                 if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
                 k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    y_part, tk_w, moeout, B, c_.top_k, D);
+                    y_part, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             } else {
                 // Grouped MoE for B=2..16 tree verify:
                 // R9700 FAST uses compact active-tile BM=16 exact FP16 WMMA (dedups shared experts, 0 empty WGs, 0 idle waves!)
@@ -8985,7 +8985,7 @@ private:
                 }
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             }
 
             // Tree post-MLP ShortConv + residual add
@@ -9925,24 +9925,24 @@ private:
                 const bool is_bf = trunk_bf16_.count(cp + ".down_weight") > 0;
                 if (is_bf) {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
-                        k1_loop_ctrl_down_hiocc<true><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc<true>(
+                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank, stream_);
                     } else {
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    launch_loop_ctrl_up<true>(
+                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank, stream_);
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
-                        k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
-                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc<false>(
+                            target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank, stream_);
                     } else {
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    launch_loop_ctrl_up<false>(
+                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank, stream_);
                 }
             };
 
@@ -9991,18 +9991,18 @@ private:
                         Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
-                        k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
-                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc3<true>(
+                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank, stream_);
+                        launch_loop_ctrl_up3<true>(
+                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank, stream_);
                     } else {
                         Ptr3 wd{{f32_ptr(c0 + ".down_weight"), f32_ptr(c1 + ".down_weight"), f32_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{f32_ptr(c0 + ".gain_weight"), f32_ptr(c1 + ".gain_weight"), f32_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
-                        k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
-                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        launch_loop_ctrl_down_hiocc3<false>(
+                            src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank, stream_);
+                        launch_loop_ctrl_up3<false>(
+                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank, stream_);
                     }
                 } else {
                     if (batch3_ctrl && is_swa) {
@@ -10142,7 +10142,7 @@ private:
                     reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                     kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
                     sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head, ink_ma_loadbatch());
             } else if (is_fp8) {
                 k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                     q, gatea, rbias, sinks, d_tm, pos_dev,
@@ -10269,7 +10269,7 @@ private:
                 k_halo_moe_grouped_gemv_w2<<<dim3((D + 7) / 8, max_u), 256, 0, stream_>>>(
                     d_exps, d_off, d_act_eids, d_act, d_by, D, c_.inter);
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             } else if (use_direct_moe) {
                 if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
@@ -10280,7 +10280,7 @@ private:
                     d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                     y_part, B, c_.top_k, D, c_.inter);
                 k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    y_part, tk_w, moeout, B, c_.top_k, D);
+                    y_part, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             } else {
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
@@ -10296,7 +10296,7 @@ private:
                 k_moe_grouped_w2_wmma<<<g2, 256, 0, stream_>>>(
                     d_exps, d_off, d_act, d_by, D, c_.inter);
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D, ink_ma_loadbatch());
             }
 
             // Wave-7 Fusion 3B: Bit-exact mlp_sconv + residual add into cur in 1 launch (-48 launches/step!)
@@ -10822,8 +10822,10 @@ private:
         const float cap = c_.logit_softcap;
         if (fmt == 100 && (D & 15) == 0 && D <= 4096 && (pk.info.rows() & 3) == 0) {
             const dim3 grid((V + 31) / 32);   // 8 waves x 4 vocab rows
+            // M-B: the last argument is STRATA_INK_MB_PRELOAD (default off = the original per-step loop inside the
+            // kernel); with it on the kernel issues the next two blocks' loads ahead of the current block's FMAs.
             k_unembed_softcap_one_q8row<4><<<grid, 256, 0, stream_>>>(
-                w, static_cast<int>(pk.info.rows()), h_norm, wi, out, V, D, cap);
+                w, static_cast<int>(pk.info.rows()), h_norm, wi, out, V, D, cap, ink_mb_preload());
             return true;
         }
         if (fmt < CODE_S2_K || fmt > CODE_S8_K || sk_sb_bytes(fmt) <= 0 || (D & 255) != 0 || D > 16 * 256) return false;
