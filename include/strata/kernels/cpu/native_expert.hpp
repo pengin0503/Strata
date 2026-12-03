@@ -69,6 +69,20 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
+/// QuantLab (11/14) STRATA_QL_POOL_FUSE_INTER: the fused intermediate's quantizer seam.  The down activation's
+/// quantizer works one block at a time (32 values for Q8_0/Q8_1, 256 for Q8_K, `ggml_blck_size`), and a block's
+/// bytes depend on that block alone - so a row task that has just computed a whole block's float values can
+/// quantize it while they are still in its own tile, without the float image going out to memory first.
+///
+/// `native_h_block` is that block size in values (0 when this build cannot tell).  `native_quant_h_span`
+/// quantizes exactly `n` values - a whole number of blocks, from a block boundary - into `dst`, exactly as the
+/// same span of `native_quant_h` would.  It does NOT rotate (a Hadamard fold mixes the whole vector) and does not
+/// feed STRATA_ACT_DUMP (which records the whole vector): the caller uses it only for a layer with neither.
+int native_h_block(const NativeFmt& f);
+void native_quant_h_span(const NativeFmt& f, const float* h, int n, void* dst);
+/// STRATA_ACT_DUMP is recording: the block-span quantizer must not be used (it would drop the record).
+bool native_act_dump_on();
+
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
 int native_gu_mt_min(int gu_type);
