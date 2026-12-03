@@ -131,6 +131,32 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(arch_default_env("gfx1201").empty());
     unset("STRATA_GFX12_DEFAULTS");
+    // 2026-12-03 (RX 7800 XT): gfx1101 gets the bit-identical 4-row BF16 GEMV (the upstream discrete-RDNA3 exact
+    // table carries it too); gfx1100 / gfx1102 do not.  Off: STRATA_GFX11_DEFAULTS=0, STRATA_MMVF_ROWS=0 or 026.
+    unset("STRATA_GFX11_DEFAULTS");
+    unset("STRATA_MMVF_ROWS");
+    {
+        auto has_mmvf = [](const std::vector<std::pair<std::string, std::string>>& t) {
+            for (const auto& kv : t) if (kv.first == "STRATA_MMVF_ROWS") return kv.second == "1";
+            return false;
+        };
+        const auto t11 = arch_default_env("gfx1101");
+        CHECK(t11.size() == 1 && has_mmvf(t11));
+        CHECK(arch_default_env("gfx1101:sramecc-:xnack-").size() == 1);
+        CHECK(!has_mmvf(arch_default_env("gfx1100")) && !has_mmvf(arch_default_env("gfx1102")));
+        CHECK(arch_default_env("gfx1101", true).empty());          // STRATA_DEFAULTS=026
+        put("STRATA_GFX11_DEFAULTS", "0");
+        CHECK(arch_default_env("gfx1101").empty());
+        unset("STRATA_GFX11_DEFAULTS");
+        put("STRATA_MMVF_ROWS", "0");                              // the user's setting wins, whatever it is
+        CHECK(apply_arch_defaults("gfx1101").empty());
+        CHECK(std::getenv("STRATA_MMVF_ROWS") != nullptr && std::string(std::getenv("STRATA_MMVF_ROWS")) == "0");
+        unset("STRATA_MMVF_ROWS");
+        const auto set11 = apply_arch_defaults("gfx1101");
+        CHECK(set11.size() == 1 && set11[0] == "STRATA_MMVF_ROWS");
+        CHECK(std::getenv("STRATA_MMVF_ROWS") != nullptr && std::string(std::getenv("STRATA_MMVF_ROWS")) == "1");
+        unset("STRATA_MMVF_ROWS");
+    }
     // a user's setting wins, whatever it is; the rest are set
     put("STRATA_TSUM", "0");
     unset("STRATA_QFUSE");
