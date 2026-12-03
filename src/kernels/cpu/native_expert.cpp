@@ -398,6 +398,26 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act)->from_float(h, dst, f.n_ff);
 }
 
+// QuantLab (11/14) STRATA_QL_POOL_FUSE_INTER: the fused intermediate's quantizer seam (native_expert.hpp).
+bool native_act_dump_on() { return act_dump().on; }
+
+int native_h_block(const NativeFmt& f) {
+    // a Q2_0 down takes the pool's own Q8_1 image in ActQ (act_quant_any), whose block is QKA, not ggml's;
+    // every other down takes the ggml quantizer of its vec_dot_type (Q8_0: 32, Q8_K: 256)
+    if (q2_native_kernels(f.d_type)) return QKA;
+    const int64_t bs = ggml_blck_size((ggml_type) f.d_act);
+    return bs > 0 ? (int) bs : 0;
+}
+
+void native_quant_h_span(const NativeFmt& f, const float* h, int n, void* dst) {
+    // no rotation and no act dump: only reached when the layer has neither (native_act_dump_on / f.had_d are
+    // part of the pool's predicate).  The quantizers loop whole blocks, so a span that starts and ends on a block
+    // boundary writes exactly the bytes the same span of native_quant_h does.
+    if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, n); return; }
+    if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, n); return; }
+    traits(f.d_act)->from_float(h, dst, n);
+}
+
 int native_gu_mt_min(int gu_type) {
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
     // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
