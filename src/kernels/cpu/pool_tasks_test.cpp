@@ -34,6 +34,19 @@ static void make_s2_blob(uint8_t* b, std::mt19937& rng) {
         std::memcpy(b + i, &h, 2);
     }
 }
+// a native Q2_0 (ggml type 42) expert's rows: {fp16 d, codes} blocks of 64 values, filled with valid-but-random
+// contents (a small positive scale, random codes), so the check needs no ggml encoder for a type gguf-py lacks
+static void fill_q2_rows(uint8_t* p, size_t row_bytes, int64_t rows, int64_t n, int64_t block_elems, std::mt19937& rng) {
+    const size_t per_row = (size_t) (n / block_elems);
+    const size_t bb = row_bytes / per_row;   // 18 for Q2_0: 2-byte fp16 d then the code bytes
+    for (int64_t r = 0; r < rows; ++r)
+        for (size_t b = 0; b < per_row; ++b) {
+            uint8_t* blk = p + (size_t) r * row_bytes + b * bb;
+            const uint16_t h = (uint16_t) (0x1C00 + rng() % 0x0800);
+            std::memcpy(blk, &h, 2);
+            for (size_t j = 2; j < bb; ++j) blk[j] = (uint8_t) rng();
+        }
+}
 static bool same_h(const float* a, const float* b) { return std::memcmp(a, b, (size_t) cpu::H * sizeof(float)) == 0; }
 static void nan_h(float* a) { std::fill(a, a + cpu::H, std::numeric_limits<float>::quiet_NaN()); }
 static void unset_env(const char* k) {
@@ -81,7 +94,7 @@ int main(int argc, char** argv) {
         cpu::native_quant_act(f, x.data(), act[t].data());
         cpu::act_quant_any(x.data(), cpu::H, qact[t]);
     }
-    int checks = 0, split_checks = 0, mixed_checks = 0;
+    int checks = 0, split_checks = 0, mixed_checks = 0, fused_checks = 0;
     for (int n : {1, 7, cpu::ExpertPool::kMaxSplitMulti + 1}) {
         std::vector<cpu::ExpertJobMulti> jobs(n);
         std::vector<float> out((size_t) n * cpu::MAXT * cpu::H);
@@ -116,6 +129,135 @@ int main(int argc, char** argv) {
                     ++checks;
                 }
             }
+        // QuantLab (11/14) STRATA_QL_POOL_FUSE_INTER=1: the fused intermediate (gate/up, its own block quantization,
+        // then down in one batch) must give the same bits as the default two-phase path above - the float image never
+        // goes to split_multi_, a task quantizes only its own blocks, and the quantizer is block-local.  `fused_batches`
+        // is required to advance, so a silent fallback cannot make this check vacuous.
+        put_env("STRATA_QL_POOL_FUSE_INTER", "1");
+        const int64_t fused_per_call =
+            ((int64_t) n + cpu::ExpertPool::kMaxSplitMulti - 1) / cpu::ExpertPool::kMaxSplitMulti;   // >96 experts: batches
+        for (bool host : {false, true}) for (int workers : {1, 3})
+            for (int tasks : {0, 1, 41, 256}) {
+                cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                        std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                    pool.run_split_multi_native(f, jobs.data(), n);
+                    if (pool.fused_batches != fused_per_call * (repeat + 1)) {
+                        std::fprintf(stderr, "fused path did not run n=%d workers=%d host=%d tasks=%d (batches %lld)\n",
+                                     n, workers, host, tasks, (long long) pool.fused_batches);
+                        return 1;
+                    }
+                    if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "fused mismatch n=%d workers=%d host=%d tasks=%d repeat=%d\n",
+                                     n, workers, host, tasks, repeat);
+                        return 1;
+                    }
+                    ++fused_checks;
+                }
+                pool.diag(stderr);
+            }
+        // the switch's off values take today's dispatch: no fused batch, and the same bits
+        for (const char* off : {"0", "off", ""}) {
+            put_env("STRATA_QL_POOL_FUSE_INTER", off);
+            cpu::ExpertPool pool(3, false, true);
+            for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+            pool.run_split_multi_native(f, jobs.data(), n);
+            if (pool.fused_batches != 0 || std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "STRATA_QL_POOL_FUSE_INTER=%s changed the default path\n", off);
+                return 1;
+            }
+            ++checks;
+        }
+        unset_env("STRATA_QL_POOL_FUSE_INTER");
+        {   // a native Q2_0 (ggml type 42) gate/up AND down: the pool's q2_rows_any rows on ActQ activations - the
+            // other quantizer branch of the fused intermediate (STRATA_QL_POOL_FUSE_INTER).  Synthesized blocks (no
+            // ggml encoder for this type); skipped only when this build's ggml has no native Q2_0 dot at all.
+            cpu::NativeFmt fq;
+            std::string qerr;
+            if (!cpu::native_fmt(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, cpu::H, cpu::FF, fq, qerr)) {
+                std::printf("pool tasks: native Q2_0 fused check SKIPPED (%s)\n", qerr.c_str());
+            } else {
+                std::mt19937 qrng(11);
+                std::vector<uint8_t> qblob(fq.bytes);
+                const int64_t qblck = ggml_blck_size((ggml_type) GGML_TYPE_Q2_0);
+                fill_q2_rows(qblob.data(), fq.gu_row, 2 * fq.n_ff, fq.n_embd, qblck, qrng);   // gate then up
+                fill_q2_rows(qblob.data() + fq.down_off, fq.d_row, fq.n_embd, fq.n_ff, qblck, qrng);
+                std::vector<std::vector<uint8_t>> qnact(cpu::MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+                std::vector<cpu::ActQ> qa(cpu::MAXT);
+                for (int t = 0; t < cpu::MAXT; ++t) {
+                    for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 29 * t) * 0.037f);
+                    cpu::native_quant_act(fq, x.data(), qnact[(size_t) t].data());
+                    cpu::act_quant_any(x.data(), cpu::H, qa[(size_t) t]);
+                }
+                std::vector<cpu::ExpertJobMulti> qj(2);
+                std::vector<float> qout((size_t) 2 * cpu::MAXT * cpu::H), qref;
+                for (int e = 0; e < 2; ++e) {
+                    qj[(size_t) e].blob = qblob.data();
+                    qj[(size_t) e].nt = e == 0 ? 1 : 4;
+                    for (int t = 0; t < qj[(size_t) e].nt; ++t) {
+                        qj[(size_t) e].act[t] = &qa[(size_t) t];
+                        qj[(size_t) e].nact[t] = qnact[(size_t) t].data();
+                        qj[(size_t) e].out[t] = qout.data() + ((size_t) e * cpu::MAXT + t) * cpu::H;
+                    }
+                }
+                {   // the default two-phase path is the reference
+                    cpu::ExpertPool pool(3, false, true);
+                    pool.run_split_multi_native(fq, qj.data(), 2);
+                }
+                qref = qout;
+                for (float v : qref) if (!std::isfinite(v)) { std::fprintf(stderr, "Q2_0 reference not finite\n"); return 1; }
+                // the fused path stands aside for a Q2_0 down on a non-AVX-512 CPU with the bit-plane image on
+                const bool fuse_expected = !(cpu::q2_native_kernels(fq.d_type) && cpu::q2_bitplane_enabled() &&
+                                             !cpu::cpu_avx512_ok());
+                put_env("STRATA_QL_POOL_FUSE_INTER", "1");
+                for (bool host : {false, true}) for (int workers : {1, 3}) {
+                    cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, 0);
+                    for (const auto& job : qj) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                    pool.run_split_multi_native(fq, qj.data(), 2);
+                    if (pool.fused_batches != (fuse_expected ? 1 : 0) ||
+                        std::memcmp(qref.data(), qout.data(), qout.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "Q2_0 fused mismatch workers=%d host=%d (batches %lld)\n", workers, host,
+                                     (long long) pool.fused_batches);
+                        return 1;
+                    }
+                    ++fused_checks;
+                }
+                unset_env("STRATA_QL_POOL_FUSE_INTER");
+            }
+        }
+        // a Hadamard-folded down projection cannot be quantized per block (the rotation mixes the whole vector), so
+        // the switch must stand aside: the fused arm and the default arm are then the same path, bit for bit
+        {
+            cpu::NativeFmt fhad = f;
+            fhad.had_block = 128;
+            fhad.had_d = true;
+            fhad.d_signs = nullptr;   // identity signs: a real rotation, the same on both arms
+            std::vector<float> had_ref;
+            auto run_had = [&](bool fuse) {
+                if (fuse) put_env("STRATA_QL_POOL_FUSE_INTER", "1");
+                cpu::ExpertPool pool(3, false, true);
+                for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                    std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                pool.run_split_multi_native(fhad, jobs.data(), n);
+                const bool took_fused = pool.fused_batches != 0;
+                if (fuse) unset_env("STRATA_QL_POOL_FUSE_INTER");
+                if (fuse && took_fused) {
+                    std::fprintf(stderr, "the fused path took a Hadamard-folded down projection n=%d\n", n);
+                    return false;
+                }
+                return true;
+            };
+            if (!run_had(false)) return 1;
+            had_ref = out;
+            if (!run_had(true)) return 1;
+            if (std::memcmp(had_ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "Hadamard fallback mismatch n=%d\n", n);
+                return 1;
+            }
+            ++checks;
+        }
         // STRATA_NUMA_SPLIT=test: two slices without a real second node (thread j -> slice j % 2), every worker
         // sleeping between batches (spin 0) so the late-wake path of issue #29 runs constantly
         put_env("STRATA_NUMA_SPLIT", "test");
@@ -367,7 +509,9 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    std::printf("pool tasks: %d bitwise comparisons passed, %d of them in NUMA-split mode (%d with modes 0-4 "
-                "interleaved)\n", checks + split_checks + mixed_checks, split_checks + mixed_checks, mixed_checks);
+    std::printf("pool tasks: %d bitwise comparisons passed, %d of them with the fused intermediate "
+                "(STRATA_QL_POOL_FUSE_INTER), %d in NUMA-split mode (%d with modes 0-4 interleaved)\n",
+                checks + split_checks + mixed_checks + fused_checks, fused_checks, split_checks + mixed_checks,
+                mixed_checks);
     return 0;
 }
