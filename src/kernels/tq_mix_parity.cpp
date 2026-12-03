@@ -1,7 +1,7 @@
 // src/kernels/tq_mix_parity.cpp - QuantLab: a layer of per-expert trellis K (native_experts.txt v6, tq_mix.hpp) on the
 // GPU against the CPU, without a model.
 //
-//     build/tq_mix_parity [--hadamard] [--r1q2] [--lut <codebook>]
+//     build/tq_mix_parity [--hadamard] [--r1q2] [--lut <codebook>] [--post-fuse-check]
 //
 // Twelve random experts, (K gate/up, K down) = (2, 3) .. (13, 14), each its own group of NT tokens, in ONE grouped launch
 // of a mixed layer (kTqMixedType, the K pair in each group pointer's top byte), against the CPU's trellis kernels
@@ -161,6 +161,7 @@ int main(int argc, char** argv) {
     bool had = false, r1q2 = false;
     int time_n = 0;
     bool bw = false;   // QuantLab (11/12) --bw: the read-only yardstick
+    bool post_fuse_check = false;   // Stage 5 --post-fuse-check: the grouped call with the switch off vs on, memcmp
     std::string lut, dump;   // QuantLab (11/9) --dump PREFIX: the grouped GPU output to PREFIX.<grid>.bin
     for (int i = 1; i < argc; ++i) {
         had = had || std::string(argv[i]) == "--hadamard";
@@ -173,6 +174,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--dump" && i + 1 < argc) dump = argv[++i];
         if (std::string(argv[i]) == "--time" && i + 1 < argc) time_n = std::atoi(argv[++i]);   // QuantLab (11/12)
         bw = bw || std::string(argv[i]) == "--bw";
+        post_fuse_check = post_fuse_check || std::string(argv[i]) == "--post-fuse-check";
     }
     if (!lut.empty()) {   // QuantLab (11/4): the codebook on both sides, as the engine sets it from a pack
         std::string err;
@@ -189,8 +191,15 @@ int main(int argc, char** argv) {
                     (double) strata::kernels::tq_lut_max_abs(strata::kernels::tq_lut_f16_host()), copies);
     }
     if (g_bih3 && !r1q2) { std::printf("--bih3 takes --r1q2 (the GPU reads bih3 experts as R1Q2 blobs only)  FAIL\n"); return 1; }
-    std::printf("tq_mix_parity: %d experts of per-expert trellis K in one grouped launch%s%s%s\n", NE, g_bih3 ? " (bih3)" : "",
-                had ? " (Hadamard-folded down: identity signs, block 128)" : "", r1q2 ? " (R1Q2 blobs)" : "");
+    // Stage 5 STRATA_GPU_POST_FUSE: the same branch the verify post phase passes, so the PC can dump the
+    // tq/bih3 kernel's output with the SwiGLU+q8_1 fusion on and off and cmp the two files byte for byte.
+    const bool post_fuse = [] {
+        const char* v = std::getenv("STRATA_GPU_POST_FUSE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    std::printf("tq_mix_parity: %d experts of per-expert trellis K in one grouped launch%s%s%s%s\n", NE, g_bih3 ? " (bih3)" : "",
+                had ? " (Hadamard-folded down: identity signs, block 128)" : "", r1q2 ? " (R1Q2 blobs)" : "",
+                post_fuse ? " (STRATA_GPU_POST_FUSE: SwiGLU+q8_1 fused)" : "");
     // R1Q2's per-matrix table p2[q] = 2^(lo + q * step) (the SAR1Q2 layers' lo ~ -0.25, step ~ 0.17)
     float P2[3][4];
     for (int m = 0; m < 3; ++m)
@@ -317,7 +326,7 @@ int main(int argc, char** argv) {
     }
     for (int64_t gy : {(int64_t) 0, (int64_t) 3}) {   // one block row per group, and a strided launch
         if (!ck(cudaMemsetAsync(d_out, 0, sizeof(float) * cap_e * H, s), "zero")) return 1;
-        k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, gy);
+        k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, gy, post_fuse);
         if (!ck(cudaStreamSynchronize(s), "grouped")) return 1;
         std::vector<float> got((size_t) cap_e * H);
         if (!ck(cudaMemcpy(got.data(), d_out, sizeof(float) * cap_e * H, cudaMemcpyDeviceToHost), "out down")) return 1;
@@ -333,6 +342,21 @@ int main(int argc, char** argv) {
                         kg[e], kd[e], fmt[e].gu_type, fmt[e].d_type, r, ok ? "ok" : "FAIL");
             failures += !ok;
         }
+        if (post_fuse_check) {   // Stage 5: the same inputs twice, switch off and on, byte for byte
+            std::vector<float> off((size_t) cap_e * H), on((size_t) cap_e * H);
+            if (!ck(cudaMemsetAsync(d_out, 0, sizeof(float) * cap_e * H, s), "zero")) return 1;
+            k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, gy, false);
+            if (!ck(cudaStreamSynchronize(s), "post-fuse off") ||
+                !ck(cudaMemcpy(off.data(), d_out, sizeof(float) * cap_e * H, cudaMemcpyDeviceToHost), "off down")) return 1;
+            if (!ck(cudaMemsetAsync(d_out, 0, sizeof(float) * cap_e * H, s), "zero")) return 1;
+            k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, gy, true);
+            if (!ck(cudaStreamSynchronize(s), "post-fuse on") ||
+                !ck(cudaMemcpy(on.data(), d_out, sizeof(float) * cap_e * H, cudaMemcpyDeviceToHost), "on down")) return 1;
+            const bool same = std::memcmp(off.data(), on.data(), sizeof(float) * off.size()) == 0;
+            std::printf("  post-fuse check (grid %s): switch off vs on %s\n", gy ? "strided" : "per group",
+                        same ? "bitwise identical" : "*** DIFFERS ***");
+            failures += !same;
+        }
     }
 
     // QuantLab (11/12) --time N: the grouped launch (one block row per group) N times, microseconds a launch (CUDA events)
@@ -341,10 +365,10 @@ int main(int argc, char** argv) {
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         for (int i = 0; i < 20; ++i)
-            k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, 0);
+            k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, 0, post_fuse);
         cudaEventRecord(e0, s);
         for (int i = 0; i < time_n; ++i)
-            k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, 0);
+            k::native_expert_grouped(L, d_ptr, d_start, d_n, d_dst, d_tok, NE, cap_e, d_xq, d_scr, d_out, s, 0, post_fuse);
         cudaEventRecord(e1, s);
         cudaEventSynchronize(e1);
         float ms = 0.f;
