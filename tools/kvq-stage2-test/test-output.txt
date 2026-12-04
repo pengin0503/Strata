@@ -1,0 +1,11 @@
+./build/kvq-stage2-test ../..
+kvq-stage2-test: SYNTHETIC host checks (no engine build, no GPU)
+SYNTHETIC - f16 query transform vs f32: rel_l2=0.000652
+SYNTHETIC - f16 chunk V inverse vs f32: rel_l2=0.000549
+SYNTHETIC - engine fit path (raw moments centreed -> fit_cov) vs fit_rows: code mismatch 0.016529 (bits equal=1)
+SYNTHETIC - two-tier row coverage: 18432 rows, 130784 coarse, 16672 precise, missing=0 dup=0
+SYNTHETIC - two-tier output vs exact attention: rel_l2=0.033084 (resident 16/head/chunk + tail)
+SYNTHETIC - code tier bytes/token over 8 global visits: codes=3072 f16 tables=519.0 resmap=8.0 total=3599.0 (resident buffer 66.00 MiB)
+kvq-stage2-test: 147634 checks, 0 failed
+kvq-stage2-test: all checks passed
+test exit=0

@@ -6,6 +6,7 @@
 #define INKLING_DEFINE_STBI 1
 #include "ink_backend.h"
 #include "ink_cold_store.hpp"
+#include "ink_kvq_dump.h"
 #include "ink_vision.h"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/router_lookahead_v2.hpp"
@@ -151,6 +152,11 @@ public:
         c_ = model.m.c;
         dspark_cfg_ = model.m.dspark;
         default_kv_dtype_ = opts.kv_dtype;
+
+        // Stage 0 kvq capture: default-OFF.  When STRATA_INK_KVQ_DUMP is unset
+        // this returns nullptr and the attention path below does nothing.
+        kvq_dump_ = InkKvqDump::from_env(c_.n_kv, c_.head_dim, c_.n_head, c_.n_global_visits,
+                                         8192, opts.max_ctx, static_cast<int>(opts.kv_dtype), "cpu");
 
 #ifdef _OPENMP
         if (opts.threads > 0) omp_set_num_threads(opts.threads);
@@ -410,6 +416,13 @@ public:
             }
         }
 
+        // Stage 0 capture is single-sequence: the capture format has no slot
+        // id, so only a batch whose tokens all belong to one slot is recorded.
+        bool capture_batch = (kvq_dump_ != nullptr) && B > 0;
+        for (int b = 1; b < B && capture_batch; ++b) {
+            if (batch.slot_ids[b] != batch.slot_ids[0]) capture_batch = false;
+        }
+
         // 1. Embeddings (image tokens bypass embed_norm!)
         ++step_gen_;
         if (cold_store_.is_open()) cold_store_.notify_active();
@@ -562,6 +575,11 @@ public:
             const bool r_clip_per_head = r_clip_vec.size() >= static_cast<size_t>(c_.n_head * c_.d_rel);
             const float* rel_proj = trunk_f32_.at(p + ".attn.rel_logits_proj.proj").data();  // [16, 1024]
 
+            if (capture_batch && !is_swa) {
+                kvq_dump_->begin_visit(visit, ip, trunk_f32_.at(p + ".attn.wo_ud.weight").data(),
+                                       D, q_dim, c_.d_rel, c_.rel_extent, rel_proj);
+            }
+
             std::vector<float> attn_out(B * q_dim, 0.0f);
             std::vector<float> k_conv(kv_dim), v_conv(kv_dim), h_tmp(3 * kv_dim);
             std::vector<float> k_mem(kv_dim), v_mem(kv_dim);
@@ -623,6 +641,34 @@ public:
                 // Store into paged SWA / Global KV
                 if (is_swa) sl.kv.store_swa(kv_slot, pos_b, k_conv.data(), v_conv.data());
                 else        sl.kv.store_global(kv_slot, pos_b, k_conv.data(), v_conv.data());
+
+                if (capture_batch && !is_swa) {
+                    // Raw engine rows, exactly as stored above (FP8/FP16/K8V8/
+                    // K8V4); the offline tool dequantises them.  The capture
+                    // writes 8-bit engine KV as-is, with its per-token scales.
+                    auto& kvp = sl.kv;
+                    const int pg = pos_b / kKvPageTokens;
+                    const int off = pos_b % kKvPageTokens;
+                    if (pg >= 0 && pg < static_cast<int>(kvp.glob_k_pages[kv_slot].size()) &&
+                        pg < static_cast<int>(kvp.glob_v_pages[kv_slot].size())) {
+                        const size_t kb = kvp.k_row_bytes();
+                        const size_t vb = kvp.v_row_bytes();
+                        const size_t nks = kvp.k_scales_per_tok();
+                        const size_t nvs = kvp.v_scales_per_tok();
+                        const uint8_t* kraw = kvp.glob_k_pages[kv_slot][pg].data() + static_cast<size_t>(off) * kb;
+                        const uint8_t* vraw = kvp.glob_v_pages[kv_slot][pg].data() + static_cast<size_t>(off) * vb;
+                        const float* ksc = (nks && !kvp.glob_k_scales[kv_slot][pg].empty())
+                            ? kvp.glob_k_scales[kv_slot][pg].data() + static_cast<size_t>(off) * nks : nullptr;
+                        const float* vsc = (nvs && !kvp.glob_v_scales[kv_slot][pg].empty())
+                            ? kvp.glob_v_scales[kv_slot][pg].data() + static_cast<size_t>(off) * nvs : nullptr;
+                        kvq_dump_->on_token(visit, pos_b, static_cast<uint8_t>(kvp.dtype), kv_dim,
+                                            kraw, vraw, static_cast<uint32_t>(kb), static_cast<uint32_t>(vb),
+                                            ksc, static_cast<uint32_t>(nks), vsc, static_cast<uint32_t>(nvs),
+                                            qb, rb, sinks.data() + static_cast<size_t>(b) * c_.n_head,
+                                            gate_a.data() + static_cast<size_t>(b) * q_dim,
+                                            c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel);
+                    }
+                }
 
                 // Compute relative-position bias table[h, d] for d in 0..min(pos_b, rel_extent)
                 const int k_start = is_swa ? std::max(0, pos_b - c_.swa_win + 1) : 0;
@@ -1321,6 +1367,7 @@ private:
     std::unordered_map<std::string, std::vector<float>> dspark_f32_;
     std::vector<std::vector<uint8_t>> expert_bodies_;
     InkColdStore cold_store_;
+    std::unique_ptr<InkKvqDump> kvq_dump_;
     uint64_t step_gen_ = 0;
     std::vector<CpuSlot> slots_;
 

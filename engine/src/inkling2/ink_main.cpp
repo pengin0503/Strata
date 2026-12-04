@@ -437,7 +437,16 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     }
     const int32_t n_tok = static_cast<int32_t>(ids.size());
     const int32_t V = mf.m.c.vocab_unpadded;
-    std::vector<float> logits(static_cast<size_t>(n_tok) * V);
+    // Stage 0 kvq capture can reuse this chunked prefill without keeping the
+    // n_tok x vocab logits buffer (26 GiB at 32K, ~105 GiB at 128K).  Default
+    // off; with the flag set no logits are produced and the reference file is
+    // not written.
+    const bool capture_only = [] {
+        const char* e = std::getenv("STRATA_INK_KVQ_DUMP_ONLY");
+        return e && e[0] == '1';
+    }();
+    std::vector<float> logits;
+    if (!capture_only) logits.resize(static_cast<size_t>(n_tok) * V);
     StepBatch batch;
     // INK_DUMP_CHUNK=n feeds the tokens n at a time (1 = the single-token decode kernels), default: all in one batch
     int dump_chunk = n_tok;
@@ -445,11 +454,16 @@ static int cmd_dump_ref(const std::string& model_path, const std::string& out_pa
     for (int i0 = 0; i0 < n_tok; i0 += dump_chunk) {
         const int i1 = std::min<int>(n_tok, i0 + dump_chunk);
         batch.clear();
-        for (int i = i0; i < i1; ++i) batch.push(0, i, ids[i], true);
-        if (!backend->forward_batch(batch, logits.data() + static_cast<size_t>(i0) * V, nullptr, err)) {
+        for (int i = i0; i < i1; ++i) batch.push(0, i, ids[i], !capture_only);
+        float* row = capture_only ? nullptr : logits.data() + static_cast<size_t>(i0) * V;
+        if (!backend->forward_batch(batch, row, nullptr, err)) {
             fprintf(stderr, "forward: %s\n", err.c_str());
             return 1;
         }
+    }
+    if (capture_only) {
+        printf("[dump-ref] capture-only prefill complete: %d tokens (no logits kept)\n", n_tok);
+        return 0;
     }
     FILE* f = std::fopen(out_path.c_str(), "wb");
     if (!f) { fprintf(stderr, "dump-ref: cannot write %s\n", out_path.c_str()); return 1; }

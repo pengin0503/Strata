@@ -14,8 +14,11 @@
 #include "ink_backend.h"
 #include "ink_gguf_transcode.h"
 #include "../ink_cold_store.hpp"
+#include "../ink_kvq_store.h"
+#include "../ink_kvq_two_tier.h"
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
+#include "ink_hip_kvq_ops.hip.h"
 #include "ink_hip_tree.hip.h"
 #include "ink_hip_moe_topup.hip.h"
 #include "ink_hip_blaslt.hpp"
@@ -59,6 +62,22 @@ using namespace strata::inkling2;
 using namespace strata::inkling2::hip;
 using namespace strata::hip_uma;
 using namespace strata::quant::sk;
+
+
+// kvq Stage 2: the host planner (ink2::kvq2) and the HIP kernels (kvq2dev)
+// must agree on the residency geometry; a mismatch is a compile error.
+static_assert(kvq2dev::kChunkRows == ink2::kvq2::kChunkRows, "kvq Stage 2 chunk geometry");
+static_assert(kvq2dev::kSinkRows == ink2::kvq2::kSinkRows, "kvq Stage 2 sink count");
+static_assert(kvq2dev::kResidentSlots == ink2::kvq2::kResidentSlots, "kvq Stage 2 resident slots");
+static_assert(kvq2dev::kCandidateCap == ink2::kvq2::kCandidateCap, "kvq Stage 2 candidate cap");
+static_assert(kvq2dev::kHeadDim == ink2::kvq2::kHeadDim, "kvq Stage 2 head dim");
+static_assert(kvq2dev::kCodeRowBytes == static_cast<int>(ink2::kvq2::kCodeRowBytes), "kvq Stage 2 code row bytes");
+static_assert(kvq2dev::kResidentRowBytes == ink2::kvq2::kResidentRowBytes, "kvq Stage 2 resident row bytes");
+static_assert(kvq2dev::kPartialStride == ink2::kvq2::kPartialStride, "kvq Stage 2 partial stride");
+static_assert(kvq2dev::kResmapWords == ink2::kvq2::kResmapWords, "kvq Stage 2 resmap words");
+static_assert(kvq2dev::kTableBytes == ink2::kvq2::kTableBytes, "kvq Stage 2 table bytes");
+static_assert(kvq2dev::kTableStride == 2 * ink2::kvq2::kTableBytes, "kvq Stage 2 table stride");
+static_assert(kvq2dev::kKvDim == ink2::kvq::kKvDim, "kvq Stage 2 kv_dim");
 
 struct DeviceMemoryInfo {
     char device_name[256]{};
@@ -1079,6 +1098,9 @@ public:
         check780_ = dec780 && moe_fixed_shape_ && attn_gqa3_;
         if (const char* ev = std::getenv("STRATA_INK_CHECK_780M"); ev && *ev) check780_ = (ev[0] != '0') && moe_fixed_shape_ && attn_gqa3_;
         if (const char* ev = std::getenv("STRATA_INK_DFLASH2_COST"); ev && *ev) df2_cost_on_ = (ev[0] != '0');
+        // kvq Stage 1: decide the gate and reserve the shared prefill scratch BEFORE the expert arena is sized, so the
+        // planner sees that VRAM. Gate OFF: no call, no allocation, no log.
+        (void)kvq_enable(err);
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
             const size_t w2_b  = static_cast<size_t>(c_.hidden) * c_.inter * sizeof(half_t);
@@ -2576,6 +2598,11 @@ public:
                      what, pages, static_cast<double>(need) / 1048576.0, ctx);
     }
 
+    // kvq Stage 1: global pools reserve only one reference chunk of pages (not the whole context) while the exact
+    // history lives in pinned host RAM; kKvqVisits is the 8 global visits of Inkling-2 Mini.
+    static constexpr int kKvqGlobalPresizeCapPages = 128;
+    static constexpr int kKvqVisits = 8;
+
     void presize_kv(int max_ctx) {
         if (mem_info_.is_uma || r9700_ != nullptr) return;
         int target_ctx = max_ctx;
@@ -2585,13 +2612,1240 @@ public:
         }
         const size_t reserve = kv_presize_reserve_bytes();
         if (!glob_pools_.empty() && target_ctx > 0) {
-            const int pages = std::min(glob_pools_[0].max_pages_per_slot,
-                                       (target_ctx + kKvPageTokens - 1) / kKvPageTokens);
+            int pages = std::min(glob_pools_[0].max_pages_per_slot,
+                                 (target_ctx + kKvPageTokens - 1) / kKvPageTokens);
+            // kvq Stage 1: the exact global history lives in pinned host RAM during prefill, so the global pools
+            // reserve only a page cap here instead of the whole context. Hydration at prompt end grows them to the
+            // rows the decode path actually reads. Gate OFF keeps today's page count byte-for-byte.
+            if (kvq_stage1_) pages = std::min(pages, kKvqGlobalPresizeCapPages);
             presize_pool_group(glob_pools_, pages, reserve, "Global", target_ctx);
         }
         if (!swa_pools_.empty()) {
             presize_pool_group(swa_pools_, swa_pools_[0].max_pages_per_slot, reserve, "SWA", max_ctx);
         }
+    }
+
+    // =====================================================================
+    // kvq Stage 1: exact tier in pinned host RAM + prefill layer streaming
+    // =====================================================================
+    // All of this is inert unless STRATA_INK_KVQ=1 AND STRATA_INK_KVQ_STAGE>=1
+    // passed kvq_enable(). With the gate OFF no store, scratch, page table,
+    // stream, event, copy or log line from this block exists.
+    static void* kvq_pinned_alloc(size_t bytes, void* /*ctx*/) {
+        void* p = nullptr;
+        unsigned int flags = hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+        flags |= hipHostMallocCoherent;
+#endif
+        if (hipHostMalloc(&p, bytes, flags) != hipSuccess) {
+            (void)hipGetLastError();
+            p = nullptr;
+#ifdef hipHostMallocCoherent
+            if (hipHostMalloc(&p, bytes, hipHostMallocMapped) != hipSuccess) {
+                (void)hipGetLastError();
+                p = nullptr;
+            }
+#endif
+        }
+        return p;
+    }
+    static void kvq_pinned_free(void* p, void* /*ctx*/) {
+        if (p) (void)hipHostFree(p);
+    }
+
+    void kvq_release_device_resources() {
+        if (stream_) (void)hipStreamSynchronize(stream_);
+        if (kvq_copy_stream_) (void)hipStreamSynchronize(kvq_copy_stream_);
+        free_gpu_buffer(kvq_scratch_k_);
+        free_gpu_buffer(kvq_scratch_v_);
+        free_gpu_buffer(kvq_scratch_ks_);
+        free_gpu_buffer(kvq_scratch_vs_);
+        free_gpu_buffer(kvq_pt_);
+        for (int i = 0; i < kKvqVisits; ++i) {
+            if (kvq_ev_attn_[i]) { (void)hipEventDestroy(kvq_ev_attn_[i]); kvq_ev_attn_[i] = nullptr; }
+            if (kvq_ev_ready_[i]) { (void)hipEventDestroy(kvq_ev_ready_[i]); kvq_ev_ready_[i] = nullptr; }
+        }
+        if (kvq_copy_stream_) { (void)hipStreamDestroy(kvq_copy_stream_); kvq_copy_stream_ = nullptr; }
+        kvq_view_ = VisitKvPool{};
+    }
+
+    // Decide once, at init, whether the Stage 1 gate can run on this session.
+    // Every unsupported combination fails closed to the exact fp8 path with one
+    // log line and zero behavioural change.
+    bool kvq_enable(std::string& /*err*/) {
+        if (!ink2::kvq::stage1_gate()) return true;  // fully inert
+        auto disable = [&](const char* why) {
+            kvq_stage1_ = false;
+            std::fprintf(stderr, "[ink-kvq] Stage 1 requested but not used: %s; staying on the exact fp8 path\n", why);
+            return true;
+        };
+        if (max_slots_ != 1) return disable("parallel > 1 (Stage 1 is a single-sequence port)");
+        if (ep2_active_ || gpu1_id_ >= 0) return disable("multi-GPU EP2");
+        if (r9700_ || halo_) return disable("R9700 / Strix Halo opt-in path");
+        if (prompt780_) return disable("3-head prompt kernel");
+        if (default_kv_dtype_ != KvDtype::FP8_E4M3) return disable("KV format is not fp8");
+        if (c_.n_kv * c_.head_dim != ink2::kvq::kKvDim) return disable("unexpected KV geometry");
+        if (c_.n_global_visits <= 0) return disable("no global visits");
+        if (c_.n_global_visits != kKvqVisits) return disable("unexpected global visit count");
+        if (max_ctx_ > 262144) return disable("context above 256K (Stage 1 target is <= 256K)");
+
+        std::string serr;
+        if (!kvq_store_.init(c_.n_global_visits, max_ctx_, ink2::kvq::kChunkRows, kvq_pinned_alloc,
+                             kvq_pinned_free, nullptr, serr)) {
+            return disable(serr.empty() ? "host store init" : serr.c_str());
+        }
+        const int pages = (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens;
+        const size_t rows = static_cast<size_t>(pages) * static_cast<size_t>(kKvPageTokens);
+        const size_t k_bytes = rows * static_cast<size_t>(ink2::kvq::kKvDim);
+        const size_t s_bytes = rows * sizeof(float);
+        if (alloc_gpu_buffer(kvq_scratch_k_, k_bytes, false) != hipSuccess ||
+            alloc_gpu_buffer(kvq_scratch_v_, k_bytes, false) != hipSuccess ||
+            alloc_gpu_buffer(kvq_scratch_ks_, s_bytes, false) != hipSuccess ||
+            alloc_gpu_buffer(kvq_scratch_vs_, s_bytes, false) != hipSuccess) {
+            (void)hipGetLastError();
+            kvq_release_device_resources();
+            return disable("prefill scratch allocation");
+        }
+        std::vector<int32_t> ident(static_cast<size_t>(max_slots_) * static_cast<size_t>(pages));
+        for (int s = 0; s < max_slots_; ++s)
+            for (int p = 0; p < pages; ++p) ident[static_cast<size_t>(s) * pages + p] = p;
+        if (alloc_gpu_buffer(kvq_pt_, ident.size() * sizeof(int32_t), false) != hipSuccess) {
+            (void)hipGetLastError();
+            kvq_release_device_resources();
+            return disable("identity page table allocation");
+        }
+        // Synchronous: the source vector dies when this function returns.
+        if (!hip_ok(hipMemcpy(kvq_pt_.dev_ptr, ident.data(), ident.size() * sizeof(int32_t),
+                              hipMemcpyHostToDevice), "kvq identity pt", serr)) {
+            (void)serr;
+            kvq_release_device_resources();
+            return disable("identity page table upload");
+        }
+        if (hipStreamCreateWithFlags(&kvq_copy_stream_, hipStreamNonBlocking) != hipSuccess) {
+            (void)hipGetLastError();
+            kvq_release_device_resources();
+            return disable("copy stream creation");
+        }
+        for (int i = 0; i < kKvqVisits; ++i) {
+            if (hipEventCreateWithFlags(&kvq_ev_attn_[i], hipEventDisableTiming) != hipSuccess ||
+                hipEventCreateWithFlags(&kvq_ev_ready_[i], hipEventDisableTiming) != hipSuccess) {
+                (void)hipGetLastError();
+                kvq_release_device_resources();
+                return disable("copy event creation");
+            }
+        }
+        kvq_view_ = VisitKvPool{};
+        kvq_view_.is_swa = false;
+        kvq_view_.is_fp8 = true;
+        kvq_view_.is_uma = false;
+        kvq_view_.host_offload = false;
+        kvq_view_.max_slots = max_slots_;
+        kvq_view_.max_pages_per_slot = pages;
+        kvq_view_.kv_dim = ink2::kvq::kKvDim;
+        kvq_view_.cap_pages = pages;
+        kvq_view_.used_pages = 0;
+        kvq_view_.d_pt.dev_ptr = kvq_pt_.dev_ptr;
+        kvq_view_.d_pt.bytes = kvq_pt_.bytes;
+        kvq_view_.k_pool.dev_ptr = kvq_scratch_k_.dev_ptr;
+        kvq_view_.v_pool.dev_ptr = kvq_scratch_v_.dev_ptr;
+        kvq_view_.k_scales.dev_ptr = kvq_scratch_ks_.dev_ptr;
+        kvq_view_.v_scales.dev_ptr = kvq_scratch_vs_.dev_ptr;
+        kvq_prompt_hint_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_prefix_rows_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_usable_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_hydrated_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_stage1_ = true;
+        if (ink2::kvq::stage2_gate()) {
+            std::string q2err;
+            (void)kvq2_enable(q2err);
+        }
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 1 ON: %d global visits exact KV -> chunked pinned host store; shared %zu-row "
+                     "prefill scratch (%.1f MiB), global presize cap %d pages/visit\n",
+                     c_.n_global_visits, rows,
+                     static_cast<double>(kvq_scratch_k_.bytes + kvq_scratch_v_.bytes + kvq_scratch_ks_.bytes +
+                                         kvq_scratch_vs_.bytes) / 1048576.0,
+                     kKvqGlobalPresizeCapPages);
+        return true;
+    }
+
+    void kvq_reserve_prompt(int slot, int prompt_len) {
+        if (!kvq_stage1_ || slot < 0 || slot >= max_slots_) return;
+        if (prompt_len <= 0 || prompt_len > max_ctx_) {
+            kvq_usable_[slot] = 0;
+            std::fprintf(stderr, "[ink-kvq] slot %d: prompt length %d outside the gate, staying on the exact fp8 path\n",
+                         slot, prompt_len);
+            return;
+        }
+        std::string e;
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            if (!kvq_store_.reserve_rows(g, prompt_len, e)) {
+                kvq_stage1_ = false;
+                kvq2_release();
+                kvq_usable_[slot] = 0;
+                // No row of this request has been diverted yet; return the scratch and pinned chunks.
+                kvq_release_device_resources();
+                kvq_store_.release();
+                std::fprintf(stderr, "[ink-kvq] Stage 1 disabled: %s; staying on the exact fp8 path\n",
+                             e.empty() ? "pinned host reserve failed" : e.c_str());
+                return;
+            }
+        }
+        kvq_prompt_hint_[slot] = prompt_len;
+        kvq_prefix_rows_[slot] = 0;
+        kvq_usable_[slot] = 1;
+        kvq_hydrated_[slot] = 0;
+        std::fprintf(stderr, "[ink-kvq] slot %d: %d rows x %d global visits reserved in pinned host RAM (%.1f MiB)\n",
+                     slot, prompt_len, c_.n_global_visits,
+                     static_cast<double>(kvq_store_.pinned_bytes()) / 1048576.0);
+        if (kvq_stage2_) {
+            std::string q2e;
+            if (!kvq2_reserve_prompt(slot, prompt_len, q2e)) {
+                std::fprintf(stderr, "[ink-kvq] Stage 2 reserve failed (%s); Stage 1 stays in charge\n",
+                             q2e.empty() ? "unknown" : q2e.c_str());
+            }
+        }
+    }
+
+    // Copy one global visit's exact rows [row0,row0+n) from the pinned store
+    // into a device buffer whose row 0 corresponds to store row row0.
+    bool kvq_store_rows_to_device(int g, int row0, int n, uint8_t* dk, uint8_t* dv, float* dks, float* dvs,
+                                  std::string& err) {
+        int pos = row0;
+        const int end = row0 + n;
+        while (pos < end) {
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (!c) {
+                err = "[ink-kvq] host store chunk missing";
+                return false;
+            }
+            const int off = kvq_store_.to_row_in_chunk(pos);
+            const int take = std::min(end - pos, kvq_store_.chunk_rows() - off);
+            const size_t dst = static_cast<size_t>(pos - row0) * ink2::kvq::kKvDim;
+            const size_t src = static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(dk + dst, c->k + src, static_cast<size_t>(take) * ink2::kvq::kKvDim,
+                                       hipMemcpyHostToDevice, stream_), "kvq store K H2D", err) ||
+                !hip_ok(hipMemcpyAsync(dv + dst, c->v + src, static_cast<size_t>(take) * ink2::kvq::kKvDim,
+                                       hipMemcpyHostToDevice, stream_), "kvq store V H2D", err) ||
+                !hip_ok(hipMemcpyAsync(dks + (pos - row0), c->k_scale + off, static_cast<size_t>(take) * sizeof(float),
+                                       hipMemcpyHostToDevice, stream_), "kvq store KS H2D", err) ||
+                !hip_ok(hipMemcpyAsync(dvs + (pos - row0), c->v_scale + off, static_cast<size_t>(take) * sizeof(float),
+                                       hipMemcpyHostToDevice, stream_), "kvq store VS H2D", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // Stream one global visit's exact history [0,rows) into the shared scratch.
+    bool kvq_stream_history_to_scratch(int g, int rows, hipStream_t st, std::string& err) {
+        if (rows <= 0) return true;
+        if (!kvq_store_.has_rows(g, rows)) {
+            err = "[ink-kvq] host store has no rows for the streamed history";
+            return false;
+        }
+        int pos = 0;
+        while (pos < rows) {
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (!c) {
+                err = "[ink-kvq] host store chunk missing";
+                return false;
+            }
+            const int off = kvq_store_.to_row_in_chunk(pos);
+            const int take = std::min(rows - pos, kvq_store_.chunk_rows() - off);
+            const size_t dst = static_cast<size_t>(pos) * ink2::kvq::kKvDim;
+            const size_t src = static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(kvq_scratch_k_.dev_ptr + dst, c->k + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyHostToDevice, st),
+                        "kvq history K H2D", err) ||
+                !hip_ok(hipMemcpyAsync(kvq_scratch_v_.dev_ptr + dst, c->v + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyHostToDevice, st),
+                        "kvq history V H2D", err) ||
+                !hip_ok(hipMemcpyAsync(reinterpret_cast<float*>(kvq_scratch_ks_.dev_ptr) + pos, c->k_scale + off,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyHostToDevice, st),
+                        "kvq history KS H2D", err) ||
+                !hip_ok(hipMemcpyAsync(reinterpret_cast<float*>(kvq_scratch_vs_.dev_ptr) + pos, c->v_scale + off,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyHostToDevice, st),
+                        "kvq history VS H2D", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // Write the rows the FP8 store kernel just produced in the scratch back to
+    // the pinned exact tier (the bytes are preserved verbatim).
+    bool kvq_scratch_rows_to_store(int g, int pos0, int n, hipStream_t st, std::string& err) {
+        int pos = pos0;
+        const int end = pos0 + n;
+        while (pos < end) {
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (!c) {
+                err = "[ink-kvq] host store chunk missing";
+                return false;
+            }
+            const int off = kvq_store_.to_row_in_chunk(pos);
+            const int take = std::min(end - pos, kvq_store_.chunk_rows() - off);
+            const size_t src = static_cast<size_t>(pos) * ink2::kvq::kKvDim;
+            const size_t dst = static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(c->k + dst, kvq_scratch_k_.dev_ptr + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq store K D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v + dst, kvq_scratch_v_.dev_ptr + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq store V D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->k_scale + off, reinterpret_cast<const float*>(kvq_scratch_ks_.dev_ptr) + pos,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq store KS D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v_scale + off, reinterpret_cast<const float*>(kvq_scratch_vs_.dev_ptr) + pos,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq store VS D2H", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // A fallback batch wrote its rows to the VRAM pool (B < 64 / non-contiguous).
+    // Mirror exactly those rows into the store so later streamed chunks and the
+    // prompt-end hydration see a complete history.
+    bool kvq_mirror_pool_rows_to_store(int g, int slot, int pos0, int n, hipStream_t st, std::string& err) {
+        if (g < 0 || g >= static_cast<int>(glob_pools_.size())) {
+            err = "[ink-kvq] global pool missing";
+            return false;
+        }
+        const VisitKvPool& p = glob_pools_[g];
+        int pos = pos0;
+        const int end = pos0 + n;
+        while (pos < end) {
+            const int lp = pos / kKvPageTokens;
+            const int off = pos % kKvPageTokens;
+            const int take = std::min(end - pos, kKvPageTokens - off);
+            const int32_t phys = p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp];
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (phys < 0 || !c) {
+                err = "[ink-kvq] cannot mirror a fallback batch (page not mapped)";
+                return false;
+            }
+            const int coff = kvq_store_.to_row_in_chunk(pos);
+            const size_t src_row = static_cast<size_t>(phys) * kKvPageTokens + off;
+            const size_t dst = static_cast<size_t>(coff) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(c->k + dst,
+                                       static_cast<const uint8_t*>(p.k_pool.dev_ptr) + src_row * ink2::kvq::kKvDim,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq mirror K D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v + dst,
+                                       static_cast<const uint8_t*>(p.v_pool.dev_ptr) + src_row * ink2::kvq::kKvDim,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq mirror V D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->k_scale + coff,
+                                       reinterpret_cast<const float*>(p.k_scales.dev_ptr) + src_row,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq mirror KS D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v_scale + coff,
+                                       reinterpret_cast<const float*>(p.v_scales.dev_ptr) + src_row,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq mirror VS D2H", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // At prompt end: put every exact global row back into the VRAM pools so
+    // decode runs the unchanged fp8 path over the same bytes.
+    bool kvq_hydrate_slot(int slot, int rows, std::string& err) {
+        if (slot < 0 || slot >= max_slots_ || rows <= 0) return true;
+        if (rows > kvq_prefix_rows_[slot]) {
+            err = "[ink-kvq] cannot hydrate rows this request has not written";
+            return false;
+        }
+        // The exact rows may have been queued D2H on the copy stream by a fast chunk; never read the store early.
+        if (kvq_copy_stream_ && !hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq hydrate waits copies", err)) return false;
+        const int pages = (rows + kKvPageTokens - 1) / kKvPageTokens;
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            if (!kvq_store_.has_rows(g, rows)) {
+                err = "[ink-kvq] cannot hydrate: host store incomplete";
+                return false;
+            }
+            VisitKvPool& p = glob_pools_[g];
+            for (int lp = 0; lp < pages; ++lp) {
+                if (!p.ensure_page(slot, lp, stream_, err)) return false;
+            }
+            if (!p.sync_pt(stream_, err)) return false;
+            int lp = 0;
+            while (lp < pages) {
+                const int32_t phys0 = p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp];
+                if (phys0 < 0) {
+                    err = "[ink-kvq] hydrate page table hole";
+                    return false;
+                }
+                int run = 1;
+                while (lp + run < pages &&
+                       p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp + run] == phys0 + run) {
+                    ++run;
+                }
+                const int r0 = lp * kKvPageTokens;
+                const int r1 = std::min(rows, (lp + run) * kKvPageTokens);
+                uint8_t* dk = static_cast<uint8_t*>(p.k_pool.dev_ptr) +
+                              static_cast<size_t>(phys0) * kKvPageTokens * ink2::kvq::kKvDim;
+                uint8_t* dv = static_cast<uint8_t*>(p.v_pool.dev_ptr) +
+                              static_cast<size_t>(phys0) * kKvPageTokens * ink2::kvq::kKvDim;
+                float* dks = reinterpret_cast<float*>(p.k_scales.dev_ptr) +
+                             static_cast<size_t>(phys0) * kKvPageTokens;
+                float* dvs = reinterpret_cast<float*>(p.v_scales.dev_ptr) +
+                             static_cast<size_t>(phys0) * kKvPageTokens;
+                if (!kvq_store_rows_to_device(g, r0, r1 - r0, dk, dv, dks, dvs, err)) return false;
+                lp += run;
+            }
+        }
+        return true;
+    }
+
+    bool kvq_finish_prefill(int slot, int rows, bool mirror_fallback, int pos0, int n, std::string& err) {
+        if (!kvq_stage1_ || slot < 0 || slot >= max_slots_ || !kvq_usable_[slot] || kvq_hydrated_[slot]) return true;
+        if (kvq2_can_decode(slot)) return true;  // prompt end already handled by Stage 2
+        if (mirror_fallback) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq_mirror_pool_rows_to_store(g, slot, pos0, n, kvq_copy_stream_, err)) return false;
+            }
+        }
+        if (!hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq copy drain", err)) return false;
+        if (kvq_stage2_ && !kvq2_can_decode(slot)) {
+            // Stage 2 replaces the full prompt-end hydration: fit the last
+            // eligible chunks, keep only the exact tail in the VRAM pools and
+            // run the two-tier decode.  Any failure falls back to the Stage 1
+            // full hydration below (same output, one log line).
+            std::string q2e;
+            if (kvq2_prepare_decode(slot, rows, q2e)) {
+                kvq_hydrated_[slot] = 0;
+                return true;
+            }
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 2 not used for this prompt (%s); hydrating the exact fp8 pools (Stage 1)\n",
+                         q2e.empty() ? "unknown" : q2e.c_str());
+            kvq2_release();
+        }
+        if (!kvq_hydrate_slot(slot, rows, err)) return false;
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq hydrate drain", err)) return false;
+        kvq_hydrated_[slot] = 1;
+        std::fprintf(stderr,
+                     "[ink-kvq] slot %d: prompt complete, %d exact rows x %d visits hydrated to the VRAM fp8 pools "
+                     "for the unchanged decode path\n",
+                     slot, rows, c_.n_global_visits);
+        return true;
+    }
+
+    // Any kvq failure after rows were diverted must first restore the pool from
+    // the host store, then turn the gate off. Never produce different output.
+    bool kvq_fail_closed(int slot, int rows, const char* why, std::string& err) {
+        if (!kvq_stage1_) return true;
+        std::fprintf(stderr, "[ink-kvq] Stage 1 disabled (%s); restoring the exact fp8 pools from the host store\n", why);
+        kvq_stage1_ = false;
+        kvq_usable_[slot] = 0;
+        if (!hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq fail-close copy drain", err)) return false;
+        if (!kvq_hydrate_slot(slot, rows, err)) return false;
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq fail-close hydrate drain", err)) return false;
+        kvq_hydrated_[slot] = 1;
+        return true;
+    }
+
+
+    // =====================================================================
+    // kvq Stage 2: K2V1 code residency + fused two-tier decode attention
+    // =====================================================================
+    // Inert unless STRATA_INK_KVQ=1, STRATA_INK_KVQ_STAGE>=2 AND Stage 1 is
+    // enabled for the session.  Every failure disables Stage 2 with ONE log
+    // line and leaves Stage 1 (then the exact fp8 path) in charge; no pinned
+    // or VRAM allocation happens on the decode thread, and no kernel/copy/log
+    // here runs with the gate OFF.
+    static constexpr int kKvq2Visits = 8;
+    static constexpr int kKvq2Ring = 32;  // one qacc/gacc slot per chunk of <=256K context
+
+    bool kvq2_ensure(GpuBuffer& b, size_t bytes, const char* what, std::string& err) {
+        if (b.bytes >= bytes) return true;
+        free_gpu_buffer(b);
+        invalidate_graph();
+        if (!hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), what, err)) return false;
+        return true;
+    }
+
+    void kvq2_release() {
+        free_gpu_buffer(kvq2_codes_);
+        free_gpu_buffer(kvq2_tables_);
+        free_gpu_buffer(kvq2_part_coarse_);
+        free_gpu_buffer(kvq2_part_precise_);
+        free_gpu_buffer(kvq2_qacc_);
+        free_gpu_buffer(kvq2_gacc_);
+        free_gpu_buffer(kvq2_kcov_);
+        free_gpu_buffer(kvq2_vcov_);
+        free_gpu_buffer(kvq2_kmean_);
+        free_gpu_buffer(kvq2_vmean_);
+        free_gpu_buffer(kvq2_vmetric_);
+        free_gpu_buffer(kvq2_resident_);
+        free_gpu_buffer(kvq2_resident_pos_);
+        free_gpu_buffer(kvq2_resmap_);
+        free_gpu_buffer(kvq2_prep_qt_);
+        free_gpu_buffer(kvq2_prep_meta_);
+        free_gpu_buffer(kvq2_cand_rows_);
+        free_gpu_buffer(kvq2_cand_scores_);
+        free_gpu_buffer(kvq2_fetch_rows_);
+        free_gpu_buffer(kvq2_fetch_slots_);
+        free_gpu_buffer(kvq2_wo_dev_);
+        free_gpu_buffer(kvq2_chunk_kptr_);
+        free_gpu_buffer(kvq2_chunk_vptr_);
+        free_gpu_buffer(kvq2_chunk_ksptr_);
+        free_gpu_buffer(kvq2_chunk_vsptr_);
+        if (kvq2_stage_) {
+            (void)hipHostFree(kvq2_stage_);
+            kvq2_stage_ = nullptr;
+            kvq2_stage_bytes_ = 0;
+        }
+        kvq2_wo_host_.clear();
+        kvq2_res_.clear();
+        kvq2_ready_.clear();
+        kvq2_fitted_.clear();
+        kvq2_qacc_cleared_.clear();
+        kvq2_n_chunks_ = 0;
+        kvq2_fitted_rows_ = 0;
+        kvq2_prefix_rows_ = 0;
+        kvq_stage2_ = false;
+    }
+
+    bool kvq2_enable(std::string& err) {
+        auto disable = [&](const char* why) {
+            kvq2_release();
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 2 requested but not used: %s; Stage 1 behaviour stays in charge\n", why);
+            return true;
+        };
+#if !INK_HAS_WMMA
+        return disable("this target has no f16 WMMA");
+#else
+        if (mem_info_.gen == AmdGen::Rdna2 || mem_info_.gen == AmdGen::Unknown)
+            return disable("RDNA2 / unknown GPU (no f16 WMMA)");
+        if (c_.hidden <= 0 || c_.head_dim != kvq2dev::kHeadDim || c_.n_kv != kvq2::kKvHeads ||
+            c_.n_head <= 0 || (c_.n_head % c_.n_kv) != 0 || (c_.n_head / c_.n_kv) > 4)
+            return disable("unexpected attention geometry (GQA ratio must be 1..4)");
+        const size_t q_dim = static_cast<size_t>(c_.n_head) * c_.head_dim;
+        const size_t resident_bytes =
+            static_cast<size_t>(kKvq2Visits) * c_.n_kv * kvq2dev::kResidentSlots * kvq2dev::kResidentRowBytes;
+        const size_t resmap_bytes =
+            static_cast<size_t>(kKvq2Visits) * 128 * c_.n_kv * kvq2dev::kResmapWords * sizeof(uint32_t);
+        if (!kvq2_ensure(kvq2_resident_, resident_bytes, "kvq2 resident exact", err) ||
+            !kvq2_ensure(kvq2_resident_pos_, static_cast<size_t>(kKvq2Visits) * c_.n_kv * kvq2dev::kResidentSlots * 4,
+                         "kvq2 resident pos", err) ||
+            !kvq2_ensure(kvq2_qacc_, static_cast<size_t>(kKvq2Visits) * kKvq2Ring * c_.n_kv * 128 * 128 * sizeof(double),
+                         "kvq2 qacc", err) ||
+            !kvq2_ensure(kvq2_gacc_, static_cast<size_t>(kKvq2Visits) * kKvq2Ring * q_dim * sizeof(double),
+                         "kvq2 gacc", err) ||
+            !kvq2_ensure(kvq2_kcov_, static_cast<size_t>(c_.n_kv) * 128 * 128 * sizeof(double), "kvq2 kcov", err) ||
+            !kvq2_ensure(kvq2_vcov_, static_cast<size_t>(c_.n_kv) * 128 * 128 * sizeof(double), "kvq2 vcov", err) ||
+            !kvq2_ensure(kvq2_vmetric_, static_cast<size_t>(c_.n_kv) * 128 * 128 * sizeof(double), "kvq2 vmetric", err) ||
+            !kvq2_ensure(kvq2_kmean_, static_cast<size_t>(c_.n_kv) * 128 * sizeof(double), "kvq2 kmean", err) ||
+            !kvq2_ensure(kvq2_vmean_, static_cast<size_t>(c_.n_kv) * 128 * sizeof(double), "kvq2 vmean", err) ||
+            !kvq2_ensure(kvq2_part_precise_,
+                         static_cast<size_t>(kKvq2Visits) * c_.n_kv * (c_.n_head / c_.n_kv) * kvq2dev::kPartialStride *
+                             sizeof(float),
+                         "kvq2 precise partials", err) ||
+            !kvq2_ensure(kvq2_cand_rows_, static_cast<size_t>(kKvq2Visits) * c_.n_kv * kvq2dev::kCandidateCap * 4,
+                         "kvq2 candidate rows", err) ||
+            !kvq2_ensure(kvq2_cand_scores_, static_cast<size_t>(kKvq2Visits) * c_.n_kv * kvq2dev::kCandidateCap * 4,
+                         "kvq2 candidate scores", err) ||
+            !kvq2_ensure(kvq2_fetch_rows_, kvq2dev::kResidentSlots * 4, "kvq2 fetch rows", err) ||
+            !kvq2_ensure(kvq2_fetch_slots_, kvq2dev::kResidentSlots * 4, "kvq2 fetch slots", err) ||
+            !kvq2_ensure(kvq2_resmap_, resmap_bytes, "kvq2 resmap", err)) {
+            return disable("Stage 2 fixed buffer allocation");
+        }
+        // q_dim is fixed by the manifest; the o_proj copy for the V metric is
+        // uploaded once per visit fit (one buffer, reused).
+        if (!kvq2_ensure(kvq2_wo_dev_, static_cast<size_t>(c_.hidden) * q_dim * sizeof(float), "kvq2 o_proj copy", err)) {
+            return disable("Stage 2 o_proj copy allocation");
+        }
+        // Pinned host staging: candidate rows+scores (per visit) and the fetch
+        // plan.  Allocated HERE (init), never on the decode thread.
+        kvq2_stage_bytes_ = 2 * static_cast<size_t>(c_.n_kv) * kvq2dev::kCandidateCap * 4 +
+                            2 * static_cast<size_t>(kvq2dev::kResidentSlots) * 4;
+        void* hp = nullptr;
+        unsigned int flags = hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+        flags |= hipHostMallocCoherent;
+#endif
+        if (hipHostMalloc(&hp, kvq2_stage_bytes_, flags) != hipSuccess) {
+            (void)hipGetLastError();
+            hp = nullptr;
+#ifdef hipHostMallocCoherent
+            if (hipHostMalloc(&hp, kvq2_stage_bytes_, hipHostMallocMapped) != hipSuccess) {
+                (void)hipGetLastError();
+                hp = nullptr;
+            }
+#endif
+        }
+        if (!hp) return disable("Stage 2 pinned staging allocation");
+        kvq2_stage_ = hp;
+        kvq2_ready_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq2_qacc_cleared_.assign(static_cast<size_t>(kKvq2Visits), -1);
+        kvq2_res_.assign(static_cast<size_t>(kKvq2Visits), ink2::kvq2::ResidentSet{});
+        for (auto& r : kvq2_res_) r.init(c_.n_kv, kvq2dev::kResidentSlots, kvq2dev::kSinkRows);
+        kvq2_fitted_.assign(static_cast<size_t>(kKvq2Visits), {});
+        kvq_stage2_ = true;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 2 ON: K2V1 codes %zu B/token codes + %.0f B/token f16 tables over %d global "
+                     "visits; resident exact %.1f MiB, pinned staging %.1f KiB\n",
+                     static_cast<size_t>(c_.n_global_visits) * c_.n_kv * kvq2::kCodeRowBytes,
+                     static_cast<double>(c_.n_global_visits) * c_.n_kv * kvq2dev::kTableBytes / kvq2dev::kChunkRows,
+                     c_.n_global_visits, static_cast<double>(resident_bytes) / 1048576.0,
+                     static_cast<double>(kvq2_stage_bytes_) / 1024.0);
+        return true;
+#endif
+    }
+
+    void kvq2_reset_request(int slot) {
+        if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
+        kvq2_fitted_rows_ = 0;
+        kvq2_prefix_rows_ = 0;
+        for (auto& f : kvq2_fitted_) f.assign(f.size(), 0);
+        for (auto& r : kvq2_res_) r.reset();
+        // Stale resident positions from a previous request must never mark rows
+        // resident (the precise pass would read them as exact).
+        if (kvq2_resident_pos_.dev_ptr && kvq2_resident_pos_.bytes > 0) {
+            (void)hipMemset(kvq2_resident_pos_.dev_ptr, 0xFF, kvq2_resident_pos_.bytes);
+        }
+    }
+
+    // Per-request residency allocation.  Called from kvq_reserve_prompt, i.e.
+    // before prefill, never on the decode thread.
+    bool kvq2_reserve_prompt(int slot, int prompt_len, std::string& err) {
+        if (!kvq_stage2_) return true;
+        kvq2_reset_request(slot);
+        const int nch = prompt_len / kvq2dev::kChunkRows;  // chunks that can ever be fitted
+        kvq2_n_chunks_ = nch;
+        if (nch <= 0) return true;  // nothing can be fitted; Stage 1 stays in charge
+        const size_t nkv = static_cast<size_t>(c_.n_kv);
+        const size_t rep = static_cast<size_t>(c_.n_head / c_.n_kv);
+        const size_t codes = static_cast<size_t>(nch) * kKvq2Visits * nkv * kvq2dev::kChunkRows * kvq2::kCodeRowBytes;
+        const size_t tables = static_cast<size_t>(nch) * kKvq2Visits * nkv * kvq2dev::kTableBytes;
+        const size_t partc = static_cast<size_t>(nch) * kKvq2Visits * nkv * rep * kvq2dev::kPartialStride * sizeof(float);
+        const size_t qt = static_cast<size_t>(nch) * kKvq2Visits * nkv * rep * 128 * sizeof(half_t);
+        const size_t meta = static_cast<size_t>(nch) * kKvq2Visits * nkv * rep * 2 * sizeof(float);
+        const size_t resmap = static_cast<size_t>(nch) * kKvq2Visits * nkv * kvq2dev::kResmapWords * sizeof(uint32_t);
+        const bool ok = kvq2_ensure(kvq2_codes_, codes, "kvq2 code residency", err) &&
+                        kvq2_ensure(kvq2_tables_, tables, "kvq2 table residency", err) &&
+                        kvq2_ensure(kvq2_part_coarse_, partc, "kvq2 coarse partials", err) &&
+                        kvq2_ensure(kvq2_prep_qt_, qt, "kvq2 prepped queries", err) &&
+                        kvq2_ensure(kvq2_prep_meta_, meta, "kvq2 prepped query meta", err) &&
+                        kvq2_ensure(kvq2_resmap_, resmap, "kvq2 resmap", err);
+        if (!ok) {
+            // Fail closed to Stage 1 for this session (the pools were never
+            // touched for this request yet).
+            kvq2_release();
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 2 disabled for this session: code residency allocation failed; "
+                         "Stage 1 prefill streaming stays in charge\n");
+            return true;
+        }
+        for (auto& f : kvq2_fitted_) f.assign(static_cast<size_t>(nch), 0);
+        kvq2_fitted_rows_ = 0;
+        // The pinned store chunks exist now and never move for this request:
+        // publish their device pointers for the exact-row gather.
+        if (!kvq2_upload_chunk_ptrs(nch, err)) {
+            kvq2_release();
+            std::fprintf(stderr, "[ink-kvq] Stage 2 disabled: exact-row pointer table upload failed (%s)\n",
+                         err.empty() ? "unknown" : err.c_str());
+            return true;
+        }
+        // qacc/gacc rings start zeroed (fit consumes whole chunks).
+        if (!hip_ok(hipMemsetAsync(kvq2_qacc_.dev_ptr, 0, kvq2_qacc_.bytes, stream_), "kvq2 qacc zero", err) ||
+            !hip_ok(hipMemsetAsync(kvq2_gacc_.dev_ptr, 0, kvq2_gacc_.bytes, stream_), "kvq2 gacc zero", err) ||
+            !hip_ok(hipMemsetAsync(kvq2_resident_pos_.dev_ptr, 0xFF, kvq2_resident_pos_.bytes, stream_),
+                    "kvq2 resident pos invalid", err)) {
+            kvq2_release();
+            return true;
+        }
+        kvq2_qacc_cleared_.assign(static_cast<size_t>(kKvq2Visits), -1);
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 2 slot %d: %d fit chunks reserved (codes %.1f MiB, tables %.1f MiB)\n", slot, nch,
+                     static_cast<double>(codes) / 1048576.0, static_cast<double>(tables) / 1048576.0);
+        return true;
+    }
+
+    // Device pointer tables of the pinned store's chunk planes, per visit.
+    // k/v/ks/vs bases are hipHostGetDevicePointer()s of the 8,192-row chunks.
+    bool kvq2_upload_chunk_ptrs(int n_chunks, std::string& err) {
+        const size_t n = static_cast<size_t>(kKvq2Visits) * static_cast<size_t>(n_chunks);
+        if (!kvq2_ensure(kvq2_chunk_kptr_, n * sizeof(void*), "kvq2 chunk k ptrs", err) ||
+            !kvq2_ensure(kvq2_chunk_vptr_, n * sizeof(void*), "kvq2 chunk v ptrs", err) ||
+            !kvq2_ensure(kvq2_chunk_ksptr_, n * sizeof(void*), "kvq2 chunk ks ptrs", err) ||
+            !kvq2_ensure(kvq2_chunk_vsptr_, n * sizeof(void*), "kvq2 chunk vs ptrs", err)) {
+            return false;
+        }
+        std::vector<void*> hk(n), hv(n), hks(n), hvs(n);
+        for (int g = 0; g < kKvq2Visits; ++g) {
+            for (int c = 0; c < n_chunks; ++c) {
+                const ink2::kvq::Chunk* ch = kvq_store_.chunk_at(g, c * kvq2dev::kChunkRows);
+                if (!ch) {
+                    err = "[ink-kvq] Stage 2: fitted chunk missing in the host store";
+                    return false;
+                }
+                void* dk = nullptr;
+                void* dv = nullptr;
+                void* dks = nullptr;
+                void* dvs = nullptr;
+                if (hipHostGetDevicePointer(&dk, ch->k, 0) != hipSuccess ||
+                    hipHostGetDevicePointer(&dv, ch->v, 0) != hipSuccess ||
+                    hipHostGetDevicePointer(&dks, ch->k_scale, 0) != hipSuccess ||
+                    hipHostGetDevicePointer(&dvs, ch->v_scale, 0) != hipSuccess) {
+                    (void)hipGetLastError();
+                    err = "[ink-kvq] Stage 2: pinned store is not device-mapped";
+                    return false;
+                }
+                const size_t idx = static_cast<size_t>(g) * n_chunks + c;
+                hk[idx] = dk;
+                hv[idx] = dv;
+                hks[idx] = dks;
+                hvs[idx] = dvs;
+            }
+        }
+        const size_t bytes = n * sizeof(void*);
+        if (!hip_ok(hipMemcpy(kvq2_chunk_kptr_.dev_ptr, hk.data(), bytes, hipMemcpyHostToDevice), "kvq2 kptr H2D", err) ||
+            !hip_ok(hipMemcpy(kvq2_chunk_vptr_.dev_ptr, hv.data(), bytes, hipMemcpyHostToDevice), "kvq2 vptr H2D", err) ||
+            !hip_ok(hipMemcpy(kvq2_chunk_ksptr_.dev_ptr, hks.data(), bytes, hipMemcpyHostToDevice), "kvq2 ksptr H2D", err) ||
+            !hip_ok(hipMemcpy(kvq2_chunk_vsptr_.dev_ptr, hvs.data(), bytes, hipMemcpyHostToDevice), "kvq2 vsptr H2D", err)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Copy exact store rows [r0,r1) of one global visit into its VRAM pool
+    // (Stage 2 replaces the FULL prompt-end hydration with this tail hydration).
+    bool kvq2_hydrate_range(int g, int slot, int r0, int r1, std::string& err) {
+        if (r1 <= r0) return true;
+        VisitKvPool& p = glob_pools_[g];
+        const int lp0 = r0 / kKvPageTokens;
+        const int lp1 = (r1 + kKvPageTokens - 1) / kKvPageTokens;
+        for (int lp = lp0; lp < lp1; ++lp) {
+            if (!p.ensure_page(slot, lp, stream_, err)) return false;
+        }
+        if (!p.sync_pt(stream_, err)) return false;
+        for (int lp = lp0; lp < lp1; ++lp) {
+            const int32_t phys = p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp];
+            if (phys < 0) {
+                err = "[ink-kvq] Stage 2 tail hydration: page table hole";
+                return false;
+            }
+            const int a = std::max(r0, lp * kKvPageTokens);
+            const int b = std::min(r1, (lp + 1) * kKvPageTokens);
+            const int off = a - lp * kKvPageTokens;
+            uint8_t* dk = static_cast<uint8_t*>(p.k_pool.dev_ptr) +
+                          static_cast<size_t>(phys) * kKvPageTokens * ink2::kvq::kKvDim +
+                          static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            uint8_t* dv = static_cast<uint8_t*>(p.v_pool.dev_ptr) +
+                          static_cast<size_t>(phys) * kKvPageTokens * ink2::kvq::kKvDim +
+                          static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            float* dks = reinterpret_cast<float*>(p.k_scales.dev_ptr) +
+                         static_cast<size_t>(phys) * kKvPageTokens + off;
+            float* dvs = reinterpret_cast<float*>(p.v_scales.dev_ptr) +
+                         static_cast<size_t>(phys) * kKvPageTokens + off;
+            if (!kvq_store_rows_to_device(g, a, b - a, dk, dv, dks, dvs, err)) return false;
+        }
+        return true;
+    }
+
+    bool kvq2_load_wo(const std::string& key, std::string& err) {
+        if (kvq2_wo_host_.count(key)) return true;
+        const size_t q_dim = static_cast<size_t>(c_.n_head) * c_.head_dim;
+        const size_t elems = static_cast<size_t>(c_.hidden) * q_dim;
+        std::vector<float> f32;
+        if (trunk_f32_.count(key)) {
+            f32.resize(elems);
+            if (!hip_ok(hipMemcpy(f32.data(), trunk_f32_.at(key).dev_ptr, elems * sizeof(float),
+                                  hipMemcpyDeviceToHost), "kvq2 o_proj D2H", err)) {
+                return false;
+            }
+        } else if (trunk_bf16_.count(key)) {
+            std::vector<uint16_t> bf(elems);
+            if (!hip_ok(hipMemcpy(bf.data(), trunk_bf16_.at(key).dev_ptr, elems * sizeof(uint16_t),
+                                  hipMemcpyDeviceToHost), "kvq2 o_proj D2H", err)) {
+                return false;
+            }
+            f32.resize(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                const uint32_t u = static_cast<uint32_t>(bf[i]) << 16;
+                std::memcpy(&f32[i], &u, sizeof(float));
+            }
+        } else {
+            err = "[ink-kvq] Stage 2: o_proj weight is not host-readable for the V metric";
+            return false;
+        }
+        kvq2_wo_host_[key] = std::move(f32);
+        return true;
+    }
+
+    // Fit every chunk that is now entirely behind the exact tail (fit lag:
+    // two chunks), for every global visit.  Runs at a PREFILL UBATCH BOUNDARY
+    // only; never on the decode thread.
+    bool kvq2_fit_due_chunks(int slot, int rows, std::string& err) {
+        if (!kvq_stage2_ || kvq2_n_chunks_ <= 0) return true;
+        if (kvq2_fitted_rows_ / kvq2dev::kChunkRows >= kvq2_n_chunks_ ||
+            !ink2::kvq2::chunk_fit_eligible(kvq2_fitted_rows_ / kvq2dev::kChunkRows, rows)) {
+            return true;  // nothing due: do not stall the prefill copy pipeline
+        }
+        if (!hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq2 store drain", err)) return false;
+        while (true) {
+            const int c = kvq2_fitted_rows_ / kvq2dev::kChunkRows;
+            if (c >= kvq2_n_chunks_) break;
+            if (!ink2::kvq2::chunk_fit_eligible(c, rows)) break;
+            if (!kvq2_fit_chunk(slot, c, rows, err)) return false;
+            kvq2_fitted_rows_ = (c + 1) * kvq2dev::kChunkRows;
+        }
+        return true;
+    }
+
+    bool kvq2_fit_chunk(int slot, int chunk_idx, int rows, std::string& err) {
+        (void)slot;
+        const int nkv = c_.n_kv;
+        const int nq = c_.n_head;
+        const size_t q_dim = static_cast<size_t>(nq) * c_.head_dim;
+        const size_t nn = 128u * 128u;
+        const size_t cov_bytes = static_cast<size_t>(nkv) * nn * sizeof(double);
+        const size_t mean_bytes = static_cast<size_t>(nkv) * 128u * sizeof(double);
+        std::vector<double> h_kcov(static_cast<size_t>(nkv) * nn);
+        std::vector<double> h_vcov(static_cast<size_t>(nkv) * nn);
+        std::vector<double> h_kmean(static_cast<size_t>(nkv) * 128u);
+        std::vector<double> h_vmean(static_cast<size_t>(nkv) * 128u);
+        std::vector<double> h_vmetric(static_cast<size_t>(nkv) * nn);
+        std::vector<double> h_qacc(static_cast<size_t>(nkv) * nn);
+        std::vector<float> h_kmeanf(static_cast<size_t>(nkv) * 128u);
+        std::vector<float> h_vmeanf(static_cast<size_t>(nkv) * 128u);
+
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            const ink2::kvq::Chunk* ch = kvq_store_.chunk_at(g, chunk_idx * kvq2dev::kChunkRows);
+            if (!ch) {
+                err = "[ink-kvq] Stage 2 fit: chunk missing";
+                return false;
+            }
+            void* dk = nullptr;
+            void* dv = nullptr;
+            void* dks = nullptr;
+            void* dvs = nullptr;
+            if (hipHostGetDevicePointer(&dk, ch->k, 0) != hipSuccess ||
+                hipHostGetDevicePointer(&dv, ch->v, 0) != hipSuccess ||
+                hipHostGetDevicePointer(&dks, ch->k_scale, 0) != hipSuccess ||
+                hipHostGetDevicePointer(&dvs, ch->v_scale, 0) != hipSuccess) {
+                (void)hipGetLastError();
+                err = "[ink-kvq] Stage 2 fit: store not device-mapped";
+                return false;
+            }
+            // V metric needs o_proj; a weight that is not host-readable fails
+            // closed (the tool's identity fallback is NOT silently used).
+            int ip = 0;
+            if (!kvq2_visit_layer(g, ip)) {
+                err = "[ink-kvq] Stage 2 fit: visit -> layer mapping failed";
+                return false;
+            }
+            const std::string wo_key = "model.llm.layers." + std::to_string(ip) + ".attn.wo_ud.weight";
+            if (!kvq2_load_wo(wo_key, err)) return false;
+            const auto& wo = kvq2_wo_host_[wo_key];
+            if (!hip_ok(hipMemcpyAsync(kvq2_wo_dev_.dev_ptr, wo.data(), wo.size() * sizeof(float),
+                                       hipMemcpyHostToDevice, stream_), "kvq2 o_proj H2D", err)) {
+                return false;
+            }
+            const double* gacc = reinterpret_cast<const double*>(kvq2_gacc_.dev_ptr) +
+                                 (static_cast<size_t>(g) * kKvq2Ring + (chunk_idx & (kKvq2Ring - 1))) * q_dim;
+            for (int kh = 0; kh < nkv; ++kh) {
+                kvq2dev::k_kvq_kcov<<<1, 128, 0, stream_>>>(
+                    static_cast<const uint8_t*>(dk), static_cast<const float*>(dks), kvq2dev::kChunkRows, kh,
+                    reinterpret_cast<double*>(kvq2_kcov_.dev_ptr),
+                    reinterpret_cast<double*>(kvq2_kmean_.dev_ptr));
+                kvq2dev::k_kvq_kcov<<<1, 128, 0, stream_>>>(
+                    static_cast<const uint8_t*>(dv), static_cast<const float*>(dvs), kvq2dev::kChunkRows, kh,
+                    reinterpret_cast<double*>(kvq2_vcov_.dev_ptr),
+                    reinterpret_cast<double*>(kvq2_vmean_.dev_ptr));
+                kvq2dev::k_kvq_vmetric<<<1, 128, 0, stream_>>>(
+                    reinterpret_cast<const float*>(kvq2_wo_dev_.dev_ptr), gacc, c_.hidden, nq, nkv, kh,
+                    kvq2dev::kChunkRows, reinterpret_cast<double*>(kvq2_vmetric_.dev_ptr));
+            }
+            if (!hip_ok(hipStreamSynchronize(stream_), "kvq2 fit kernels", err)) return false;
+            if (!hip_ok(hipMemcpy(h_kcov.data(), kvq2_kcov_.dev_ptr, cov_bytes, hipMemcpyDeviceToHost), "kvq2 kcov D2H", err) ||
+                !hip_ok(hipMemcpy(h_vcov.data(), kvq2_vcov_.dev_ptr, cov_bytes, hipMemcpyDeviceToHost), "kvq2 vcov D2H", err) ||
+                !hip_ok(hipMemcpy(h_kmean.data(), kvq2_kmean_.dev_ptr, mean_bytes, hipMemcpyDeviceToHost), "kvq2 kmean D2H", err) ||
+                !hip_ok(hipMemcpy(h_vmean.data(), kvq2_vmean_.dev_ptr, mean_bytes, hipMemcpyDeviceToHost), "kvq2 vmean D2H", err) ||
+                !hip_ok(hipMemcpy(h_vmetric.data(), kvq2_vmetric_.dev_ptr, cov_bytes, hipMemcpyDeviceToHost), "kvq2 vmetric D2H", err) ||
+                !hip_ok(hipMemcpy(h_qacc.data(),
+                                  static_cast<const double*>(kvq2_qacc_.dev_ptr) +
+                                      (static_cast<size_t>(g) * kKvq2Ring + (chunk_idx & (kKvq2Ring - 1))) * nkv * nn,
+                                  cov_bytes, hipMemcpyDeviceToHost), "kvq2 qacc D2H", err)) {
+                return false;
+            }
+            for (size_t i = 0; i < h_kmeanf.size(); ++i) {
+                h_kmeanf[i] = static_cast<float>(h_kmean[i]);
+                h_vmeanf[i] = static_cast<float>(h_vmean[i]);
+            }
+            // The device accumulates raw second moments sum(x x^T) and the mean;
+            // the tool accumulates the CENTERED Gram.  Convert here
+            // (cov -= n*mu*mu^T), in double, before the shared fit.
+            for (int kh = 0; kh < nkv; ++kh) {
+                double* ck = h_kcov.data() + static_cast<size_t>(kh) * nn;
+                double* cv = h_vcov.data() + static_cast<size_t>(kh) * nn;
+                const double* mk_mean = h_kmean.data() + static_cast<size_t>(kh) * 128;
+                const double* mv_mean = h_vmean.data() + static_cast<size_t>(kh) * 128;
+                for (int i = 0; i < 128; ++i) {
+                    for (int j = 0; j < 128; ++j) {
+                        ck[i * 128 + j] -= static_cast<double>(kvq2dev::kChunkRows) * mk_mean[i] * mk_mean[j];
+                        cv[i * 128 + j] -= static_cast<double>(kvq2dev::kChunkRows) * mv_mean[i] * mv_mean[j];
+                    }
+                }
+            }
+            // Host fit (the shared reference codec) + device pack.  One table
+            // per (visit, kv head, chunk).
+            for (int kh = 0; kh < nkv; ++kh) {
+                double* mk = h_qacc.data() + static_cast<size_t>(kh) * nn;
+                double tr = 0.0;
+                for (int i = 0; i < 128; ++i) tr += mk[static_cast<size_t>(i) * 128 + i];
+                if (!(tr > 0.0)) {
+                    for (int i = 0; i < 128; ++i) mk[static_cast<size_t>(i) * 128 + i] += 1e-6;
+                }
+                // The Stage 0 tool adds this ridge to both its metrics; the
+                // V metric is not guaranteed PD without it.
+                for (int i = 0; i < 128; ++i) h_vmetric[static_cast<size_t>(kh) * nn + i * 128 + i] += 1e-6;
+                ::kvq::Table tk, tv;
+                if (!::kvq::fit_cov(tk, h_kmeanf.data() + static_cast<size_t>(kh) * 128,
+                                  h_kcov.data() + static_cast<size_t>(kh) * nn, kvq2dev::kChunkRows, 128, mk, false,
+                                  false) ||
+                    !::kvq::fit_cov(tv, h_vmeanf.data() + static_cast<size_t>(kh) * 128,
+                                  h_vcov.data() + static_cast<size_t>(kh) * nn, kvq2dev::kChunkRows, 128,
+                                  h_vmetric.data() + static_cast<size_t>(kh) * nn, true, false)) {
+                    err = "[ink-kvq] Stage 2 fit: Cholesky/eigendecomposition failed";
+                    return false;
+                }
+                ::kvq::fit_bits(tk, 2.0f);
+                ::kvq::fit_bits(tv, 1.0f);
+                if (::kvq::packed_row_bytes(tk) != 32 || ::kvq::packed_row_bytes(tv) != 16) {
+                    err = "[ink-kvq] Stage 2 fit: bit allocation did not hit 2/1 bit per dim";
+                    return false;
+                }
+                ::kvq::DeviceTable dtk, dtv;
+                if (!::kvq::make_device_table(tk, dtk) || !::kvq::make_device_table(tv, dtv)) {
+                    err = "[ink-kvq] Stage 2 fit: device table layout failed";
+                    return false;
+                }
+                // One table block: K table then V table (the coarse pass reads
+                // the K table, the precise pass the V one; both per kv head).
+                std::vector<uint8_t> kb, vb;
+                ::kvq::serialize_device_table(dtk, kb);
+                ::kvq::serialize_device_table(dtv, vb);
+                const size_t tbl_off =
+                    ((static_cast<size_t>(g) * kvq2_n_chunks_ + chunk_idx) * nkv + kh) * kvq2dev::kTableStride;
+                // Synchronous: kb/vb are local and the next kv head overwrites
+                // them before the async copy would necessarily have read them.
+                if (!hip_ok(hipMemcpy(kvq2_tables_.dev_ptr + tbl_off, kb.data(), kb.size(),
+                                      hipMemcpyHostToDevice), "kvq2 K table H2D", err) ||
+                    !hip_ok(hipMemcpy(kvq2_tables_.dev_ptr + tbl_off + kvq2dev::kTableBytes, vb.data(), vb.size(),
+                                      hipMemcpyHostToDevice), "kvq2 V table H2D", err)) {
+                    return false;
+                }
+                uint8_t* codes_base = kvq2_codes_.dev_ptr +
+                                      (((static_cast<size_t>(g) * kvq2_n_chunks_ + chunk_idx) * nkv + kh) *
+                                       kvq2dev::kChunkRows) * kvq2::kCodeRowBytes;
+                kvq2dev::k_kvq_pack<<<1, 128, 0, stream_>>>(
+                    static_cast<const uint8_t*>(dk), static_cast<const float*>(dks), kvq2dev::kChunkRows, kh,
+                    kvq2_tables_.dev_ptr + tbl_off, codes_base);
+                kvq2dev::k_kvq_pack<<<1, 128, 0, stream_>>>(
+                    static_cast<const uint8_t*>(dv), static_cast<const float*>(dvs), kvq2dev::kChunkRows, kh,
+                    kvq2_tables_.dev_ptr + tbl_off + kvq2dev::kTableBytes, codes_base + 32);
+            }
+            if (!hip_ok(hipStreamSynchronize(stream_), "kvq2 pack drain", err)) return false;
+            kvq2_fitted_[static_cast<size_t>(g)][static_cast<size_t>(chunk_idx)] = 1;
+        }
+        std::fprintf(stderr, "[ink-kvq] Stage 2: fitted chunk %d (%d rows/visit, tail starts at %d)\n", chunk_idx,
+                     kvq2dev::kChunkRows, (chunk_idx + 1) * kvq2dev::kChunkRows);
+        (void)rows;
+        return true;
+    }
+
+    bool kvq2_visit_layer(int g, int& ip) const {
+        int gi = 0;
+        for (int v = 0; v < c_.n_visits; ++v) {
+            if (c_.visit_is_swa[v]) continue;
+            if (gi == g) {
+                ip = c_.visit_to_phys[v];
+                return true;
+            }
+            ++gi;
+        }
+        return false;
+    }
+
+    // Prompt end: fit the last eligible chunks, hydrate ONLY the exact tail to
+    // the VRAM pools, pin the sinks and mark the slot two-tier-ready.  This
+    // replaces Stage 1's full-history hydration when Stage 2 is live.
+    bool kvq2_prepare_decode(int slot, int rows, std::string& err) {
+        if (!kvq_stage2_) return false;
+        if (!kvq2_fit_due_chunks(slot, rows, err)) return false;
+        const int tail_start = kvq2_fitted_rows_;
+        if (tail_start <= 0 || tail_start >= rows) {
+            err = "[ink-kvq] Stage 2: prompt is too short for a fitted chunk (all exact tail)";
+            return false;
+        }
+        // Fresh residency for this prompt: no row from an earlier request may
+        // stay marked resident (the precise pass would read it as exact).
+        for (auto& r : kvq2_res_) r.reset();
+        if (kvq2_resident_pos_.dev_ptr && kvq2_resident_pos_.bytes > 0) {
+            (void)hipMemset(kvq2_resident_pos_.dev_ptr, 0xFF, kvq2_resident_pos_.bytes);
+        }
+        if (!hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq2 prompt drain", err)) return false;
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            if (!kvq2_hydrate_range(g, slot, tail_start, rows, err)) return false;
+        }
+        // Sinks: rows 0..3 are fitted (chunk 0) and pinned in every resident set.
+        std::vector<int32_t> fetch_rows(kvq2dev::kResidentSlots), fetch_slots(kvq2dev::kResidentSlots);
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            const size_t kptr_off = static_cast<size_t>(g) * kvq2_n_chunks_ * sizeof(void*);
+            for (int kh = 0; kh < c_.n_kv; ++kh) {
+                std::vector<ink2::kvq2::ResidentSet::Fetch> fetch;
+                kvq2_res_[static_cast<size_t>(g)].plan(kh, nullptr, 0, fetch);
+                const int n = static_cast<int>(fetch.size());
+                if (n <= 0) continue;
+                for (int i = 0; i < n; ++i) {
+                    fetch_rows[static_cast<size_t>(i)] = fetch[static_cast<size_t>(i)].row;
+                    fetch_slots[static_cast<size_t>(i)] = fetch[static_cast<size_t>(i)].slot;
+                }
+                // Synchronous: the source vectors are re-used per kv head and
+                // must not be read by a pending async copy (prepare is a
+                // prompt-end, non-decode point).
+                if (!hip_ok(hipMemcpy(kvq2_fetch_rows_.dev_ptr, fetch_rows.data(), n * 4,
+                                      hipMemcpyHostToDevice), "kvq2 sink rows H2D", err) ||
+                    !hip_ok(hipMemcpy(kvq2_fetch_slots_.dev_ptr, fetch_slots.data(), n * 4,
+                                      hipMemcpyHostToDevice), "kvq2 sink slots H2D", err)) {
+                    return false;
+                }
+                kvq2dev::k_kvq_gather_resident<<<1, 128, 0, stream_>>>(
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_kptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_vptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_ksptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_vsptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const int32_t*>(kvq2_fetch_rows_.dev_ptr),
+                    reinterpret_cast<const int32_t*>(kvq2_fetch_slots_.dev_ptr), n, kh,
+                    kvq2_resident_.dev_ptr +
+                        ((static_cast<size_t>(g) * c_.n_kv + kh) * kvq2dev::kResidentSlots) * kvq2dev::kResidentRowBytes,
+                    reinterpret_cast<int32_t*>(kvq2_resident_pos_.dev_ptr) +
+                        (static_cast<size_t>(g) * c_.n_kv + kh) * kvq2dev::kResidentSlots);
+            }
+            if (!kvq2_resmap_rebuild(g, err)) return false;
+        }
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq2 prepare drain", err)) return false;
+        if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 1;
+        kvq2_prefix_rows_ = rows;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 2 slot %d: two-tier decode ready: %d fitted rows + %d exact tail rows/visit; "
+                     "code tier %.1f MiB VRAM\n",
+                     slot, tail_start, rows - tail_start,
+                     static_cast<double>(kvq2_codes_.bytes + kvq2_tables_.bytes) / 1048576.0);
+        return true;
+    }
+
+    bool kvq2_resmap_rebuild(int g, std::string& err) {
+        const size_t bytes = static_cast<size_t>(kvq2_n_chunks_) * c_.n_kv * kvq2dev::kResmapWords * sizeof(uint32_t);
+        if (!hip_ok(hipMemsetAsync(kvq2_resmap_.dev_ptr + static_cast<size_t>(g) * bytes, 0, bytes, stream_),
+                    "kvq2 resmap clear", err)) {
+            return false;
+        }
+        for (int kh = 0; kh < c_.n_kv; ++kh) {
+            kvq2dev::k_kvq_resmap_set<<<1, 256, 0, stream_>>>(
+                reinterpret_cast<const int32_t*>(kvq2_resident_pos_.dev_ptr) +
+                    (static_cast<size_t>(g) * c_.n_kv + kh) * kvq2dev::kResidentSlots,
+                reinterpret_cast<uint32_t*>(kvq2_resmap_.dev_ptr) + static_cast<size_t>(g) * bytes / 4,
+                kvq2_n_chunks_, c_.n_kv, kh);
+        }
+        return true;
+    }
+
+    bool kvq2_can_decode(int slot) const {
+        return kvq_stage2_ && slot >= 0 && slot < static_cast<int>(kvq2_ready_.size()) && kvq2_ready_[slot] != 0;
+    }
+
+    // Truncate the fitted plan to `rows` (rollback/rejection): chunks that are
+    // no longer entirely behind the exact tail are invalidated (never served
+    // stale) and the fit cursor moves back so a later prefill-boundary fit
+    // refits them from the exact rows.  Stage 2's B=1 scope has no rollback
+    // today; the function is exercised by tools/kvq-stage2-test and is the hook
+    // Stage 4's speculative rejection will call.
+    void kvq2_truncate(int slot, int rows) {
+        if (!kvq_stage2_) return;
+        if (kvq2_can_decode(slot)) {
+            // A rollback after the two-tier decode began would need the newly
+            // unfitted rows hydrated before the exact path can run.  Stage 2's
+            // B=1 scope has no rollback event; refuse rather than serve stale
+            // or un-hydrated rows (Stage 4 owns reject/rollback).
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 2 truncate after two-tier decode is not supported in this stage; keeping "
+                         "the plan unchanged\n");
+            return;
+        }
+        const int fit = ink2::kvq2::fitted_rows_for(rows);
+        if (fit >= kvq2_fitted_rows_) return;
+        kvq2_fitted_rows_ = fit;
+        for (auto& f : kvq2_fitted_) {
+            for (int c = fit / kvq2dev::kChunkRows; c < static_cast<int>(f.size()); ++c) f[static_cast<size_t>(c)] = 0;
+        }
+        if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
+        kvq2_prefix_rows_ = std::min(kvq2_prefix_rows_, rows);
+    }
+
+    // One global visit's two-tier decode attention.  Synchronous by design:
+    // candidate D2H -> deterministic host LRU -> exact-row gather -> kernels.
+    bool kvq2_decode_visit(int g, int slot, int cur_pos, const float* Q, const float* rel_bias,
+                           const float* sink_logit, const float* gatea, const VisitKvPool& pool,
+                           float* O_out, std::string& err) {
+        if (!kvq_stage2_ || slot < 0 || slot >= static_cast<int>(kvq2_ready_.size()) || !kvq2_ready_[slot])
+            return false;
+        const int nkv = c_.n_kv;
+        const int nq = c_.n_head;
+        const int rep = nq / nkv;
+        const int nc = kvq2_n_chunks_;
+        const int nc_fit = kvq2_fitted_rows_ / kvq2dev::kChunkRows;
+        if (nc_fit <= 0 || nc_fit > nc) return false;
+        const int quota = kvq2dev::kCandidateCap / nc_fit;
+        if (quota < 1) return false;
+        const float qscale = 1.0f / sqrtf(static_cast<float>(c_.head_dim));
+        const size_t cand_bytes = static_cast<size_t>(nkv) * kvq2dev::kCandidateCap * 4;
+        const int max_rel = c_.rel_extent;
+
+        // 1. Query pre-transform: one f16 qt per (chunk, kv head, query).
+        kvq2dev::k_kvq_prep_q<<<dim3(nc_fit, nkv), 128, 0, stream_>>>(
+            Q, kvq2_tables_.dev_ptr, reinterpret_cast<half_t*>(kvq2_prep_qt_.dev_ptr),
+            reinterpret_cast<float*>(kvq2_prep_meta_.dev_ptr), g, nc, nkv, nq, qscale);
+        // 2. Code-domain candidate selection (top-quota per chunk/head).
+        for (int c = 0; c < nc_fit; ++c) {
+            kvq2dev::k_kvq_candidates<<<nkv, 256, 0, stream_>>>(
+                kvq2_codes_.dev_ptr, kvq2_tables_.dev_ptr,
+                reinterpret_cast<const half_t*>(kvq2_prep_qt_.dev_ptr),
+                reinterpret_cast<const float*>(kvq2_prep_meta_.dev_ptr), g, c, nc, nkv, nq, kvq2dev::kChunkRows,
+                quota, reinterpret_cast<int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                            static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
+                reinterpret_cast<float*>(kvq2_cand_scores_.dev_ptr) +
+                    static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap);
+        }
+        // 3. Fetch the candidate list to the host (synchronous Stage 2).
+        int32_t* h_rows = reinterpret_cast<int32_t*>(kvq2_stage_);
+        float* h_scores = reinterpret_cast<float*>(static_cast<uint8_t*>(kvq2_stage_) + cand_bytes);
+        if (!hip_ok(hipMemcpyAsync(h_rows,
+                                   static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                                       static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
+                                   cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidates D2H", err) ||
+            !hip_ok(hipMemcpyAsync(h_scores,
+                                   static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
+                                       static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
+                                   cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidate scores D2H", err) ||
+            !hip_ok(hipStreamSynchronize(stream_), "kvq2 candidate sync", err)) {
+            return false;
+        }
+        // 4. Deterministic host plan: merge the per-chunk lists by (score desc,
+        //    row asc), then LRU-admit in that order.  Depends only on the
+        //    candidate sets, never on thread timing.
+        struct Cand { float s; int32_t r; };
+        std::vector<Cand> merged;
+        merged.reserve(static_cast<size_t>(nc_fit) * quota);
+        const size_t kptr_off = static_cast<size_t>(g) * nc * sizeof(void*);
+        for (int kh = 0; kh < nkv; ++kh) {
+            merged.clear();
+            for (int c = 0; c < nc_fit; ++c) {
+                for (int i = 0; i < quota; ++i) {
+                    const size_t idx = static_cast<size_t>(kh) * kvq2dev::kCandidateCap + static_cast<size_t>(c) * quota + i;
+                    if (h_rows[idx] < 0) continue;
+                    merged.push_back(Cand{h_scores[idx], h_rows[idx]});
+                }
+            }
+            std::sort(merged.begin(), merged.end(), [](const Cand& a, const Cand& b) {
+                if (a.s != b.s) return a.s > b.s;
+                return a.r < b.r;
+            });
+            std::vector<int32_t> cand;
+            cand.reserve(merged.size());
+            for (const auto& m : merged) cand.push_back(m.r);
+            std::vector<ink2::kvq2::ResidentSet::Fetch> fetch;
+            kvq2_res_[static_cast<size_t>(g)].plan(kh, cand.data(), static_cast<int>(cand.size()), fetch);
+            const int n = static_cast<int>(fetch.size());
+            if (n > 0) {
+                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * cand_bytes);
+                int32_t* fs = fr + kvq2dev::kResidentSlots;
+                for (int i = 0; i < n; ++i) {
+                    fr[i] = fetch[static_cast<size_t>(i)].row;
+                    fs[i] = fetch[static_cast<size_t>(i)].slot;
+                }
+                if (!hip_ok(hipMemcpyAsync(kvq2_fetch_rows_.dev_ptr, fr, n * 4, hipMemcpyHostToDevice, stream_),
+                            "kvq2 fetch rows H2D", err) ||
+                    !hip_ok(hipMemcpyAsync(kvq2_fetch_slots_.dev_ptr, fs, n * 4, hipMemcpyHostToDevice, stream_),
+                            "kvq2 fetch slots H2D", err)) {
+                    return false;
+                }
+                kvq2dev::k_kvq_gather_resident<<<1, 128, 0, stream_>>>(
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_kptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_vptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_ksptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_vsptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const int32_t*>(kvq2_fetch_rows_.dev_ptr),
+                    reinterpret_cast<const int32_t*>(kvq2_fetch_slots_.dev_ptr), n, kh,
+                    kvq2_resident_.dev_ptr +
+                        ((static_cast<size_t>(g) * nkv + kh) * kvq2dev::kResidentSlots) * kvq2dev::kResidentRowBytes,
+                    reinterpret_cast<int32_t*>(kvq2_resident_pos_.dev_ptr) +
+                        (static_cast<size_t>(g) * nkv + kh) * kvq2dev::kResidentSlots);
+            }
+        }
+        // 5. Resmap (resident rows masked out of the coarse pass).
+        if (!kvq2_resmap_rebuild(g, err)) return false;
+        // 6. Coarse pass, one block per (chunk, kv head); WMMA in the code domain.
+        for (int c = 0; c < nc_fit; ++c) {
+            kvq2dev::k_kvq_coarse<<<nkv, 128, 0, stream_>>>(
+                kvq2_codes_.dev_ptr, kvq2_tables_.dev_ptr,
+                reinterpret_cast<const half_t*>(kvq2_prep_qt_.dev_ptr),
+                reinterpret_cast<const float*>(kvq2_prep_meta_.dev_ptr), rel_bias, max_rel, cur_pos, g, c, nc,
+                nkv, nq, kvq2dev::kChunkRows,
+                reinterpret_cast<const uint32_t*>(kvq2_resmap_.dev_ptr) +
+                    static_cast<size_t>(g) * nc * nkv * kvq2dev::kResmapWords,
+                reinterpret_cast<float*>(kvq2_part_coarse_.dev_ptr));
+        }
+        // 7. Precise pass over resident + exact tail rows.
+        kvq2dev::k_kvq_precise<<<nkv, 256, 0, stream_>>>(
+            Q, rel_bias, sink_logit, max_rel, cur_pos, kvq2_fitted_rows_, g, nkv, nq, qscale,
+            kvq2_resident_.dev_ptr, reinterpret_cast<const int32_t*>(kvq2_resident_pos_.dev_ptr),
+            reinterpret_cast<const int32_t*>(pool.d_pt.dev_ptr), pool.max_pages_per_slot, slot,
+            static_cast<const uint8_t*>(pool.k_pool.dev_ptr), static_cast<const uint8_t*>(pool.v_pool.dev_ptr),
+            reinterpret_cast<const float*>(pool.k_scales.dev_ptr),
+            reinterpret_cast<const float*>(pool.v_scales.dev_ptr),
+            reinterpret_cast<float*>(kvq2_part_precise_.dev_ptr));
+        // 8. Fixed-order merge + sigmoid gate.
+        kvq2dev::k_kvq_merge<<<nq, 32, 0, stream_>>>(
+            reinterpret_cast<const float*>(kvq2_part_coarse_.dev_ptr),
+            reinterpret_cast<const float*>(kvq2_part_precise_.dev_ptr), gatea, g, nc_fit, nc, nkv, nq, O_out);
+        return true;
+    }
+
+    // Fail-closed from a decode-time Stage 2 failure: put the fitted region back
+    // into the VRAM pools from the exact store, then let the caller run the
+    // unchanged fp8 path for this visit.  One log line, no crash.
+    bool kvq2_fail_closed_decode(int slot, int rows, const char* why, std::string& err) {
+        if (!kvq_stage2_) return true;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 2 disabled at decode (%s); restoring the exact fp8 pools and falling back to "
+                     "the Stage 1 decode path\n",
+                     why);
+        kvq_stage2_ = false;
+        if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq2 fallback drain", err)) return false;
+        const int fitted = kvq2_fitted_rows_;
+        if (fitted > 0 && fitted <= rows) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq2_hydrate_range(g, slot, 0, fitted, err)) return false;
+            }
+        }
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq2 fallback hydrate drain", err)) return false;
+        if (slot >= 0 && slot < static_cast<int>(kvq_hydrated_.size())) kvq_hydrated_[slot] = 1;
+        return true;
     }
 
     bool alloc_slot(int slot, int max_ctx, KvDtype /*kv_dtype*/, std::string& err) override {
@@ -2618,9 +3872,16 @@ public:
 
     void free_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_) return;
+        kvq2_reset_request(slot);
         for (auto& p : swa_pools_) p.free_slot_pages(slot);
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
+        if (!kvq_prompt_hint_.empty() && slot < static_cast<int>(kvq_prompt_hint_.size())) {
+            kvq_prompt_hint_[slot] = 0;
+            kvq_prefix_rows_[slot] = 0;
+            kvq_usable_[slot] = 0;
+            kvq_hydrated_[slot] = 0;
+        }
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // its SWA pages are unmapped
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
@@ -2633,6 +3894,7 @@ public:
 
     void reset_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
+        kvq2_reset_request(slot);
         auto& sl = slots_[slot];
         if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; df2_slot_reset(slot); }
         sl.seq_len = 0;
@@ -2647,6 +3909,12 @@ public:
         sl.tree_cool_rem = 0;
         clear_slot_sconv(slot);
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // as in the CPU and CUDA backends
+        if (!kvq_prompt_hint_.empty() && slot < static_cast<int>(kvq_prompt_hint_.size())) {
+            kvq_prompt_hint_[slot] = 0;
+            kvq_prefix_rows_[slot] = 0;
+            kvq_usable_[slot] = 0;
+            kvq_hydrated_[slot] = 0;
+        }
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
             if (slot < static_cast<int>(r9700_->pend_ckpt.size())) r9700_->pend_ckpt[slot].valid = false;
@@ -3176,6 +4444,9 @@ public:
 
     void hint_prompt_len(int slot, int prompt_len) override {
         if (has_df2_) df2_->hint_prompt(slot, prompt_len);
+        // kvq Stage 1: allocate the pinned exact-tier chunks for this prompt here, before prefill and never on the
+        // decode thread. A failure disables the gate for the session and leaves the exact fp8 path untouched.
+        if (kvq_stage1_) kvq_reserve_prompt(slot, prompt_len);
         // R9700 FP8 rows and the DFlash 2 drafter: FP8 prompt rows change the taps the drafter reads (acceptance fell 5 to 15 points on p620), so while the drafter runs
         // (up to 16 slots) the FP8 trunk / MoE only read the prompt rows the drafter never looks at (older than its window before the prompt's end). STRATA_INK_R9700_FP8_TAIL=n
         // sets the length of the exact tail (default 2304, 0 = FP8 for every prompt row).
@@ -5563,6 +6834,20 @@ private:
         for (const auto& p : glob_pools_) tot += p.allocated_bytes();
         tot += d_sconv_k_all_.bytes + d_sconv_v_all_.bytes + d_sconv_attn_all_.bytes + d_sconv_mlp_all_.bytes;
         if (r9700_) tot += r9700_->allocated_bytes();
+        // kvq Stage 1: the shared prefill scratch is real VRAM; the arena plan must see it (gate OFF adds zero).
+        if (kvq_stage1_) tot += kvq_scratch_k_.bytes + kvq_scratch_v_.bytes + kvq_scratch_ks_.bytes + kvq_scratch_vs_.bytes + kvq_pt_.bytes;
+        // kvq Stage 2 fixed buffers (per-chunk code residency is allocated later,
+        // at prompt reserve, and lives in the VRAM freed by the capped pools).
+        if (kvq_stage2_) {
+            for (const GpuBuffer* b : {&kvq2_resident_, &kvq2_resident_pos_, &kvq2_qacc_, &kvq2_gacc_, &kvq2_kcov_,
+                                       &kvq2_vcov_, &kvq2_kmean_, &kvq2_vmean_, &kvq2_vmetric_, &kvq2_part_precise_,
+                                       &kvq2_cand_rows_, &kvq2_cand_scores_, &kvq2_fetch_rows_, &kvq2_fetch_slots_,
+                                       &kvq2_wo_dev_, &kvq2_codes_, &kvq2_tables_, &kvq2_part_coarse_, &kvq2_prep_qt_,
+                                       &kvq2_prep_meta_, &kvq2_resmap_, &kvq2_chunk_kptr_, &kvq2_chunk_vptr_,
+                                       &kvq2_chunk_ksptr_, &kvq2_chunk_vsptr_}) {
+                tot += b->bytes;
+            }
+        }
         return tot;
     }
 
@@ -5957,6 +7242,93 @@ private:
             (void)hipMemcpyAsync(sc_grp_tok_.dev_ptr, h_grp_tok.data(), h_grp_tok.size() * 4, hipMemcpyHostToDevice, stream_);
         }
 
+        // ---- kvq Stage 1 gate decision for this batch (fully inert when kvq_stage1_ is false) ----
+        const int kvq_s0 = batch.slot_ids[0];
+        const int kvq_hint = (kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_prompt_hint_.size()))
+                                 ? kvq_prompt_hint_[kvq_s0] : 0;
+        bool kvq_contig = kvq_s0 >= 0 && kvq_s0 < max_slots_;
+        for (int b = 1; b < B && kvq_contig; ++b) {
+            if (batch.slot_ids[b] != kvq_s0 || batch.pos[b] != batch.pos[0] + b) kvq_contig = false;
+        }
+        // The store is only authoritative for rows this request wrote, in order. A restored prefix, a replay of an
+        // earlier position, or an un-hinted caller must not stream stale bytes from a previous request's chunks.
+        if (kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_usable_.size()) && kvq_usable_[kvq_s0] &&
+            !kvq_hydrated_[kvq_s0] && kvq_prefix_rows_[kvq_s0] != batch.pos[0]) {
+            const int have_rows = kvq_prefix_rows_[kvq_s0];
+            if (have_rows != 0) {
+                // A gap or a replay after rows were already diverted cannot be made exact; stop rather than guess.
+                err = "[ink-kvq] store prefix discontinuity (have " + std::to_string(have_rows) + ", batch starts at " +
+                      std::to_string(batch.pos[0]) + ")";
+                return false;
+            }
+            // No rows written by this request yet: the engine's own prefix state (pool / checkpoint) is authoritative.
+            kvq_usable_[kvq_s0] = 0;
+            std::fprintf(stderr,
+                         "[ink-kvq] slot %d: prefill starts at %d without store rows for this request "
+                         "(restored checkpoint / prefix reuse); staying on the exact fp8 path for this request\n",
+                         kvq_s0, batch.pos[0]);
+        }
+        const bool kvq_slot_live = kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_usable_.size()) &&
+                                   kvq_usable_[kvq_s0] && !kvq_hydrated_[kvq_s0];
+        const bool kvq_prefill_batch = kvq_slot_live && kvq_hint > 0 && batch.pos[0] >= 0 && batch.pos[0] < kvq_hint;
+        // A stage-2-ready slot keeps only the exact tail in its pools.  Any
+        // batch shape Stage 2 does not serve (verify rows B>=2, multi-slot,
+        // speculative taps) must not read those pools: restore the fitted
+        // region exactly first and stay on the exact fp8 path for the request.
+        if (kvq_stage2_ && kvq_slot_live && kvq2_can_decode(kvq_s0) &&
+            !(B == 1 && !kvq_prefill_batch && kvq_contig)) {
+            if (!kvq2_fail_closed_decode(kvq_s0, batch.pos[B - 1] + 1,
+                                         "a batch shape Stage 2 does not serve", err)) {
+                return false;
+            }
+        }
+        // Evaluated after the guard: if it disabled Stage 2, the statistics
+        // hook and the graph decision below must see that.
+        const bool kvq2_live = kvq_stage2_ && kvq_slot_live;
+        // Stage 2 only takes B == 1 global-visit decode; every other batch shape
+        // (verify rows, bigger batches, SWA) keeps the exact fp8 path.
+        const bool kvq2_decode =
+            kvq2_live && B == 1 && !kvq_prefill_batch && kvq_contig && kvq2_can_decode(kvq_s0);
+        // Last-resort guard: a decode batch must never read a global pool that was left un-hydrated. The normal path
+        // finishes at the last prompt batch; if a caller reached decode without it, hydrate here (logged once).
+        if (kvq_slot_live && !kvq_prefill_batch && kvq_hint > 0 && batch.pos[0] >= kvq_hint &&
+            !kvq2_can_decode(kvq_s0)) {
+            std::fprintf(stderr, "[ink-kvq] slot %d: decode reached before the prompt-end hook; hydrating now\n", kvq_s0);
+            if (!kvq_finish_prefill(kvq_s0, kvq_hint, false, 0, 0, err)) return false;
+        }
+        bool kvq_fast_prefill = kvq_prefill_batch && is_fp8 && B >= 64 && kvq_contig && !r9700_ && !halo_ && !prompt780_ &&
+                                batch.pos[0] + B <= kvq_hint;
+        if (kvq_fast_prefill) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq_store_.has_rows(g, batch.pos[0])) {
+                    kvq_fast_prefill = false;
+                    break;
+                }
+            }
+        }
+        // Rows of a fallback batch (B < 64 / non-contiguous) go to the pool and are mirrored into the store after
+        // the batch, so later streamed chunks and the prompt-end hydration see a complete exact history.
+        const bool kvq_mirror_batch = kvq_prefill_batch && !kvq_fast_prefill;
+        if (kvq_mirror_batch) {
+            static bool kvq_fallback_logged = false;
+            if (!kvq_fallback_logged) {
+                kvq_fallback_logged = true;
+                std::fprintf(stderr,
+                             "[ink-kvq] fallback prefill batch: B=%d contiguous=%d (the streaming path needs B>=64 and "
+                             "one contiguous slot); rows are mirrored into the exact store and the pool is hydrated on demand\n",
+                             B, static_cast<int>(kvq_contig));
+            }
+        }
+        // A two-tier-ready slot has already been "finished" at prompt end; it
+        // must not re-enter the full-hydration path on every decode batch.
+        const bool kvq_prefill_end =
+            kvq_slot_live && !kvq2_can_decode(kvq_s0) && kvq_hint > 0 && batch.pos[B - 1] + 1 >= kvq_hint;
+        // A fallback batch reads the WHOLE history through the pool, and earlier fast chunks never put that history in
+        // VRAM. Hydrate it from the exact store first; this is the only correct way to mix the two prefill paths.
+        if (kvq_mirror_batch && batch.pos[0] > 0) {
+            if (!kvq_hydrate_slot(kvq_s0, batch.pos[0], err)) return false;
+        }
+
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
         // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
         const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
@@ -5968,12 +7340,18 @@ private:
             for (int i = 0; i < c_.n_swa_visits; ++i) {
                 if (!swa_pools_[i].ensure_page(s, swa_lp, stream_, err, kv_headroom)) return false;
             }
-            for (int i = 0; i < c_.n_global_visits; ++i) {
-                if (!glob_pools_[i].ensure_page(s, glb_lp, stream_, err, kv_headroom)) return false;
+            // The gate fast path never touches the global VRAM pools: the scratch holds this chunk and the store
+            // holds the history. This is the allocation that used to starve the expert arena at long context.
+            if (!kvq_fast_prefill) {
+                for (int i = 0; i < c_.n_global_visits; ++i) {
+                    if (!glob_pools_[i].ensure_page(s, glb_lp, stream_, err, kv_headroom)) return false;
+                }
             }
         }
         for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return false;
-        for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return false;
+        if (!kvq_fast_prefill) {
+            for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return false;
+        }
 
         // Upload tiny batch descriptors
         (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, batch.slot_ids.data(), B * 4, hipMemcpyHostToDevice, stream_);
@@ -6185,7 +7563,8 @@ private:
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
 
         const int prof_mode = (std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0);
-        const bool use_graph = (prof_mode < 2) && all_gpu_layers && all_want_logits && max_img_row < 0 && taps_out == nullptr &&
+        const bool kvq2_uncaptured = kvq2_decode;
+        const bool use_graph = (prof_mode < 2) && !kvq2_uncaptured && all_gpu_layers && all_want_logits && max_img_row < 0 && taps_out == nullptr &&
                                !(r9700_ && r9700_->bspec_rec_active) &&
                                ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
                                 (!all_distinct_slots && rec_slot >= 0 && n_groups == 1 && B >= 2 && B <= 8));
@@ -6345,12 +7724,15 @@ private:
         };
 
         int visit = 0;
+        int kvq_gseq = 0;
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
             pmark(0);
             maybe_tap(visit, cur);
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = c_.is_swa[ip] != 0;
             const int kv_slot = c_.visit_kv_slot[visit];
+            const bool kvq_gate_visit = kvq_fast_prefill && !is_swa;
+            const int kvq_g = (!is_swa) ? kvq_gseq++ : -1;
 
             // k1: AttnRes + optional loop controllers + input RMSNorm (zero unnecessary D2D copies + fused AttnRes+Norm!)
             float* q_in = in0;
@@ -6702,7 +8084,13 @@ private:
             const std::string r_sc_k = p + ".attn.rel_l2_clip.scale";
             const int q_sc_stride = (trunk_f32_.at(q_sc_k).bytes >= static_cast<size_t>(c_.n_head) * c_.head_dim * 4) ? c_.head_dim : 0;
             const int r_sc_stride = (trunk_f32_.at(r_sc_k).bytes >= static_cast<size_t>(c_.n_head) * c_.d_rel * 4) ? c_.d_rel : 0;
-            VisitKvPool& kvp = is_swa ? swa_pools_[kv_slot] : glob_pools_[kv_slot];
+            // Gate ON: a global visit reads/writes the shared scratch through the identity page table instead of the
+            // per-visit VRAM pool. The kernels and their arithmetic are byte-for-byte the same; only the addresses move.
+            VisitKvPool& kvp = is_swa ? swa_pools_[kv_slot] : (kvq_gate_visit ? kvq_view_ : glob_pools_[kv_slot]);
+            if (kvq_gate_visit && kvq_g >= 0 && kvq_g < kKvqVisits) {
+                // History for this visit was streamed during the previous visit's compute; wait before the store/attention.
+                if (!hip_ok(hipStreamWaitEvent(stream_, kvq_ev_ready_[kvq_g]), "kvq history wait", err)) return false;
+            }
             const int swa_w = is_swa ? c_.swa_win : 0;
             const int swa_r = is_swa ? swa_ring_ : 0;
             const bool use_r9700_chunk_attn =
@@ -6931,6 +8319,37 @@ private:
                     r_raw, f32_ptr(p + ".attn.rel_logits_proj.proj"), pos_dev, rbias, B, c_.n_head, c_.d_rel, c_.rel_extent);
             }
 
+            // ---- kvq Stage 2 statistics: qacc (K metric) + gacc (V metric) ----
+            // Global visits only; per (visit, kv_head, chunk).  Accumulated in
+            // double by one block per kv head (no atomics), so a refit sees the
+            // same numbers.  Inert unless Stage 2 is live.
+            if (kvq2_live && !is_swa && kvq_g >= 0 && kvq_g < kKvq2Visits) {
+                const size_t q_dim = static_cast<size_t>(c_.n_head) * c_.head_dim;
+                const size_t qa_chunk = static_cast<size_t>(c_.n_kv) * 128 * 128 * sizeof(double);
+                const int c0 = batch.pos[0] / kvq2::kChunkRows;
+                const int c1 = batch.pos[B - 1] / kvq2::kChunkRows;
+                for (int c = std::max(c0, kvq2_qacc_cleared_[kvq_g] + 1); c <= c1; ++c) {
+                    const int slot = c & (kKvq2Ring - 1);
+                    const size_t off = static_cast<size_t>(kvq_g) * kKvq2Ring + slot;
+                    if (!hip_ok(hipMemsetAsync(kvq2_qacc_.dev_ptr + off * qa_chunk, 0, qa_chunk, stream_),
+                                "kvq2 qacc slot zero", err) ||
+                        !hip_ok(hipMemsetAsync(kvq2_gacc_.dev_ptr + off * q_dim * sizeof(double), 0,
+                                               q_dim * sizeof(double), stream_),
+                                "kvq2 gacc slot zero", err)) {
+                        return false;
+                    }
+                    kvq2_qacc_cleared_[kvq_g] = c;
+                }
+                const size_t vbase = static_cast<size_t>(kvq_g) * kKvq2Ring;
+                kvq2dev::k_kvq_qacc<<<c_.n_kv, 128, 0, stream_>>>(
+                    q, pos_dev,
+                    reinterpret_cast<double*>(kvq2_qacc_.dev_ptr) + vbase * c_.n_kv * 128 * 128, B, c_.n_head,
+                    c_.n_kv, kvq2dev::kChunkRows, kKvq2Ring);
+                kvq2dev::k_kvq_gacc<<<1, 256, 0, stream_>>>(
+                    gatea, pos_dev, reinterpret_cast<double*>(kvq2_gacc_.dev_ptr) + vbase * q_dim, B,
+                    static_cast<int>(q_dim), kvq2dev::kChunkRows, kKvq2Ring);
+            }
+
             pmark(3);
             if (check_rows) {
                 // a check: the one-token kernel's partials (same bits per row) with each key read once for 4 rows
@@ -6982,6 +8401,40 @@ private:
                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                }
+            } else if (kvq2_decode && !is_swa) {
+                // Stage 2 fused two-tier decode for this global visit.  The
+                // host-driven LRU/gather lives here, so this batch is excluded
+                // from HIP graph capture (see kvq2_uncaptured above).
+                std::string q2e;
+                if (!kvq2_decode_visit(kvq_g, kvq_s0, batch.pos[B - 1], q, rbias, sinks, gatea, kvp, aout,
+                                       q2e)) {
+                    std::string fe;
+                    if (!kvq2_fail_closed_decode(kvq_s0, batch.pos[B - 1] + 1,
+                                                 q2e.empty() ? "two-tier decode" : q2e.c_str(), fe)) {
+                        err = fe;
+                        return false;
+                    }
+                    // Stage 2 requires the default fp8 path; the split-KV
+                    // contract under the gate is KSPLITS=4 (halo_ refused).
+                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                    const int32_t* slot_ids_dev = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
+                    const int32_t* pt_dev = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
+                    if (attn_gqa3_) {
+                        launch_flash_splitkv_1tok_gqa<true, 4, 3>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr),
+                            reinterpret_cast<const float*>(kvp.v_scales.dev_ptr), sp_part, gatea, aout, B,
+                            c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    } else {
+                        launch_flash_splitkv_1tok<true, 4>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr),
+                            reinterpret_cast<const float*>(kvp.v_scales.dev_ptr), sp_part, gatea, aout, B,
+                            c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    }
                 }
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
@@ -7101,6 +8554,24 @@ private:
                     aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
             }
             }  // end else (!use_r9700_chunk_attn)
+
+            if (kvq_gate_visit && kvq_g >= 0 && kvq_g < kKvqVisits) {
+                // The attention kernel has finished with the scratch rows: write this visit's new exact rows to the
+                // pinned store on the copy stream, and stream the NEXT global visit's history into the same scratch.
+                // That copy overlaps this visit's O-proj / ShortConv / MoE.
+                if (!hip_ok(hipEventRecord(kvq_ev_attn_[kvq_g], stream_), "kvq attn event", err)) return false;
+                if (!hip_ok(hipStreamWaitEvent(kvq_copy_stream_, kvq_ev_attn_[kvq_g]), "kvq copy waits attn", err)) return false;
+                if (!kvq_scratch_rows_to_store(kv_slot, batch.pos[0], B, kvq_copy_stream_, err)) return false;
+                if (kvq_g + 1 < c_.n_global_visits) {
+                    int nv = visit + 1;
+                    while (nv < c_.n_visits && c_.visit_is_swa[nv]) ++nv;
+                    if (nv < c_.n_visits) {
+                        const int ng = c_.visit_kv_slot[nv];
+                        if (!kvq_stream_history_to_scratch(ng, batch.pos[0], kvq_copy_stream_, err)) return false;
+                    }
+                    if (!hip_ok(hipEventRecord(kvq_ev_ready_[kvq_g + 1], kvq_copy_stream_), "kvq next ready event", err)) return false;
+                }
+            }
 
             // O-proj + post-attention ShortConv + AttnRes block boundary rule (1-launch super-fused at B=1 distinct-slot!)
             if (visit == 0) { dbg_hash(196, aout, B, q_dim); dbg_hash(193, q, B, q_dim); dbg_hash(194, k_cv, B, kv_dim); dbg_hash(195, v_cv, B, kv_dim); dbg_hash(197, k_raw, B, kv_dim); dbg_hash(198, sinks, B, c_.n_head); dbg_hash(199, gatea, B, q_dim); dbg_hash(200, rbias, B, c_.n_head * c_.rel_extent); dbg_hash(201, r_raw, B, c_.n_head * c_.d_rel); }
@@ -8092,6 +9563,17 @@ private:
             return true;
         };
 
+        // kvq Stage 1: kick the first global visit's history H2D now; it overlaps the prelude / early SWA visits.
+        if (kvq_fast_prefill) {
+            int v0 = 0;
+            while (v0 < c_.n_visits && c_.visit_is_swa[v0]) ++v0;
+            if (v0 < c_.n_visits) {
+                const int g0 = c_.visit_kv_slot[v0];
+                if (!kvq_stream_history_to_scratch(g0, batch.pos[0], kvq_copy_stream_, err)) return false;
+                if (!hip_ok(hipEventRecord(kvq_ev_ready_[0], kvq_copy_stream_), "kvq first ready event", err)) return false;
+            }
+        }
+
         // 2. Execute all 48 virtual visits: Prelude (0..5) + Core (6..17 x 3 passes) + Coda (18..23)
         for (int ip = 0; ip < c_.core_start; ++ip) {
             if (!run_visit(ip, false)) return false;
@@ -8280,6 +9762,32 @@ private:
                 B, sum, unemb_ms, sum + unemb_ms, (sum + unemb_ms > 0.0 ? B * 1000.0 / (sum + unemb_ms) : 0.0),
                 p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7]);
             for (int i = 0; i < 11; ++i) (void)hipEventDestroy(pev[i]);
+        }
+        if (!ok && kvq_prefill_batch) {
+            // Never leave diverted rows only in the store: restore the pool before the request fails. If even that
+            // cannot be done the request errors; it never returns different values.
+            const std::string orig = err;
+            std::string ferr;
+            (void)kvq_fail_closed(kvq_s0, batch.pos[B - 1] + 1, "prefill batch failure", ferr);
+            err = orig;
+        }
+        if (ok && kvq_mirror_batch && !kvq_prefill_end) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq_mirror_pool_rows_to_store(g, kvq_s0, batch.pos[0], B, kvq_copy_stream_, err)) return false;
+            }
+        }
+        if (ok && kvq_prefill_batch) {
+            kvq_prefix_rows_[kvq_s0] = std::max(kvq_prefix_rows_[kvq_s0], batch.pos[B - 1] + 1);
+            if (kvq_stage2_ && !kvq2_fit_due_chunks(kvq_s0, batch.pos[B - 1] + 1, err)) {
+                std::fprintf(stderr,
+                             "[ink-kvq] Stage 2 fit failed at a prefill boundary (%s); Stage 1 (then the exact fp8 "
+                             "path) stays in charge\n",
+                             err.empty() ? "unknown" : err.c_str());
+                kvq2_release();
+            }
+        }
+        if (ok && kvq_prefill_end) {
+            if (!kvq_finish_prefill(kvq_s0, kvq_hint, kvq_mirror_batch, batch.pos[0], B, err)) return false;
         }
         free_gpu_buffer(d_img_emb);
         return ok;
@@ -10615,6 +12123,14 @@ private:
     bool r9700_taps_fp8_now_ = false;
 
     void cleanup() {
+        kvq2_release();
+        kvq_release_device_resources();
+        kvq_store_.release();  // after both streams are drained above
+        kvq_stage1_ = false;
+        kvq_prompt_hint_.clear();
+        kvq_prefix_rows_.clear();
+        kvq_usable_.clear();
+        kvq_hydrated_.clear();
         invalidate_graph();
         if (r9700_) {
             r9700_->release();
@@ -10945,6 +12461,38 @@ private:
 
     std::vector<VisitKvPool> swa_pools_;
     std::vector<VisitKvPool> glob_pools_;
+
+    // kvq Stage 1 state (all inert unless kvq_stage1_; see kvq_enable).
+    bool kvq_stage1_ = false;
+    ink2::kvq::HostStore kvq_store_;
+    GpuBuffer kvq_scratch_k_, kvq_scratch_v_, kvq_scratch_ks_, kvq_scratch_vs_;
+    GpuBuffer kvq_pt_;                 // identity page table over the shared scratch
+    VisitKvPool kvq_view_;             // aliases the scratch buffers; never released
+    hipStream_t kvq_copy_stream_ = nullptr;
+    hipEvent_t kvq_ev_attn_[kKvqVisits]{};
+    hipEvent_t kvq_ev_ready_[kKvqVisits]{};
+    std::vector<int> kvq_prompt_hint_;
+    std::vector<int> kvq_prefix_rows_;
+    std::vector<uint8_t> kvq_usable_;
+    std::vector<uint8_t> kvq_hydrated_;
+    // kvq Stage 2 state (inert unless kvq_stage2_; see kvq2_enable).
+    bool kvq_stage2_ = false;
+    std::vector<uint8_t> kvq2_ready_;                        // per slot: two-tier decode prepared
+    std::vector<ink2::kvq2::ResidentSet> kvq2_res_;          // one LRU set per global visit
+    std::vector<std::vector<uint8_t>> kvq2_fitted_;          // [visit][chunk] fitted flag
+    std::vector<int> kvq2_qacc_cleared_;                     // per visit: highest zeroed chunk
+    int kvq2_n_chunks_ = 0;                                  // chunk slots allocated this request
+    int kvq2_fitted_rows_ = 0;                               // rows covered by fitted chunks
+    int kvq2_prefix_rows_ = 0;                               // exact rows known for this request
+    std::unordered_map<std::string, std::vector<float>> kvq2_wo_host_;  // o_proj copies for the V metric
+    GpuBuffer kvq2_codes_, kvq2_tables_, kvq2_part_coarse_, kvq2_part_precise_;
+    GpuBuffer kvq2_qacc_, kvq2_gacc_, kvq2_kcov_, kvq2_vcov_, kvq2_kmean_, kvq2_vmean_, kvq2_vmetric_;
+    GpuBuffer kvq2_resident_, kvq2_resident_pos_, kvq2_resmap_;
+    GpuBuffer kvq2_prep_qt_, kvq2_prep_meta_, kvq2_cand_rows_, kvq2_cand_scores_;
+    GpuBuffer kvq2_fetch_rows_, kvq2_fetch_slots_, kvq2_wo_dev_;
+    GpuBuffer kvq2_chunk_kptr_, kvq2_chunk_vptr_, kvq2_chunk_ksptr_, kvq2_chunk_vsptr_;
+    void* kvq2_stage_ = nullptr;                             // pinned host staging (candidates + fetch plan)
+    size_t kvq2_stage_bytes_ = 0;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
     std::vector<GpuSlotMeta> slots_;
     GpuVisionState vision_;
