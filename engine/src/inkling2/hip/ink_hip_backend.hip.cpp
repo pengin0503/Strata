@@ -45,11 +45,16 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -3075,6 +3080,7 @@ public:
     }
 
     void kvq2_release() {
+        kvq3_release();  // stop/join the Stage 3 worker before any buffer it may touch is freed
         free_gpu_buffer(kvq2_codes_);
         free_gpu_buffer(kvq2_tables_);
         free_gpu_buffer(kvq2_part_coarse_);
@@ -3193,6 +3199,15 @@ public:
         for (auto& r : kvq2_res_) r.init(c_.n_kv, kvq2dev::kResidentSlots, kvq2dev::kSinkRows);
         kvq2_fitted_.assign(static_cast<size_t>(kKvq2Visits), {});
         kvq_stage2_ = true;
+        {
+            std::string q3err;
+            if (!kvq3_enable(q3err)) {
+                // Stage 3 never weakens Stage 2: any failure keeps the
+                // synchronous selection and logs one line.
+                std::fprintf(stderr, "[ink-kvq] Stage 3 not used (%s); Stage 2 sync stays active\n", q3err.c_str());
+                kvq3_release();
+            }
+        }
         std::fprintf(stderr,
                      "[ink-kvq] Stage 2 ON: K2V1 codes %zu B/token codes + %.0f B/token f16 tables over %d global "
                      "visits; resident exact %.1f MiB, pinned staging %.1f KiB\n",
@@ -3205,6 +3220,7 @@ public:
     }
 
     void kvq2_reset_request(int slot) {
+        kvq3_reset_request();  // no lookahead plan may survive a prompt/request boundary
         if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
         kvq2_fitted_rows_ = 0;
         kvq2_prefix_rows_ = 0;
@@ -3696,66 +3712,84 @@ public:
         kvq2_prefix_rows_ = std::min(kvq2_prefix_rows_, rows);
     }
 
-    // One global visit's two-tier decode attention.  Synchronous by design:
-    // candidate D2H -> deterministic host LRU -> exact-row gather -> kernels.
-    bool kvq2_decode_visit(int g, int slot, int cur_pos, const float* Q, const float* rel_bias,
-                           const float* sink_logit, const float* gatea, const VisitKvPool& pool,
-                           float* O_out, std::string& err) {
-        if (!kvq_stage2_ || slot < 0 || slot >= static_cast<int>(kvq2_ready_.size()) || !kvq2_ready_[slot])
-            return false;
-        const int nkv = c_.n_kv;
-        const int nq = c_.n_head;
-        const int rep = nq / nkv;
-        const int nc = kvq2_n_chunks_;
-        const int nc_fit = kvq2_fitted_rows_ / kvq2dev::kChunkRows;
-        if (nc_fit <= 0 || nc_fit > nc) return false;
-        const int quota = kvq2dev::kCandidateCap / nc_fit;
-        if (quota < 1) return false;
-        const float qscale = 1.0f / sqrtf(static_cast<float>(c_.head_dim));
-        const size_t cand_bytes = static_cast<size_t>(nkv) * kvq2dev::kCandidateCap * 4;
-        const int max_rel = c_.rel_extent;
+    // ---- Stage 2/3 shared decode helpers ---------------------------------
+    // Request-invariant geometry of one global visit's two-tier decode (fit
+    // never runs during decode, so these stay fixed for the whole token).
+    struct Kvq2VisitGeom {
+        int nkv = 0;
+        int nq = 0;
+        int nc = 0;
+        int nc_fit = 0;
+        int quota = 0;
+        size_t cand_bytes = 0;
+        float qscale = 0.0f;
+        int max_rel = 0;
+    };
 
-        // 1. Query pre-transform: one f16 qt per (chunk, kv head, query).
-        kvq2dev::k_kvq_prep_q<<<dim3(nc_fit, nkv), 128, 0, stream_>>>(
+    bool kvq2_visit_geom(Kvq2VisitGeom& geo) const {
+        geo.nkv = c_.n_kv;
+        geo.nq = c_.n_head;
+        geo.nc = kvq2_n_chunks_;
+        geo.nc_fit = kvq2_fitted_rows_ / kvq2dev::kChunkRows;
+        if (geo.nc_fit <= 0 || geo.nc_fit > geo.nc) return false;
+        geo.quota = kvq2dev::kCandidateCap / geo.nc_fit;
+        if (geo.quota < 1) return false;
+        geo.cand_bytes = static_cast<size_t>(geo.nkv) * kvq2dev::kCandidateCap * 4;
+        geo.qscale = 1.0f / sqrtf(static_cast<float>(c_.head_dim));
+        geo.max_rel = c_.rel_extent;
+        return true;
+    }
+
+    // Query pre-transform + per-chunk code-domain top-quota selection for one
+    // visit.  Stage 2 runs this at the visit with the current query; Stage 3
+    // also runs it at visit v-2 with that visit's final query (the lookahead),
+    // targeting visit v.  Same kernels, same order: only the Q pointer and the
+    // target visit index differ.
+    void kvq2_launch_prep_candidates(const Kvq2VisitGeom& geo, int g, const float* Q, hipStream_t st) {
+        kvq2dev::k_kvq_prep_q<<<dim3(geo.nc_fit, geo.nkv), 128, 0, st>>>(
             Q, kvq2_tables_.dev_ptr, reinterpret_cast<half_t*>(kvq2_prep_qt_.dev_ptr),
-            reinterpret_cast<float*>(kvq2_prep_meta_.dev_ptr), g, nc, nkv, nq, qscale);
-        // 2. Code-domain candidate selection (top-quota per chunk/head).
-        for (int c = 0; c < nc_fit; ++c) {
-            kvq2dev::k_kvq_candidates<<<nkv, 256, 0, stream_>>>(
+            reinterpret_cast<float*>(kvq2_prep_meta_.dev_ptr), g, geo.nc, geo.nkv, geo.nq, geo.qscale);
+        for (int c = 0; c < geo.nc_fit; ++c) {
+            kvq2dev::k_kvq_candidates<<<geo.nkv, 256, 0, st>>>(
                 kvq2_codes_.dev_ptr, kvq2_tables_.dev_ptr,
                 reinterpret_cast<const half_t*>(kvq2_prep_qt_.dev_ptr),
-                reinterpret_cast<const float*>(kvq2_prep_meta_.dev_ptr), g, c, nc, nkv, nq, kvq2dev::kChunkRows,
-                quota, reinterpret_cast<int32_t*>(kvq2_cand_rows_.dev_ptr) +
-                            static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
+                reinterpret_cast<const float*>(kvq2_prep_meta_.dev_ptr), g, c, geo.nc, geo.nkv, geo.nq,
+                kvq2dev::kChunkRows, geo.quota,
+                reinterpret_cast<int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                    static_cast<size_t>(g) * geo.nkv * kvq2dev::kCandidateCap,
                 reinterpret_cast<float*>(kvq2_cand_scores_.dev_ptr) +
-                    static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap);
+                    static_cast<size_t>(g) * geo.nkv * kvq2dev::kCandidateCap);
         }
-        // 3. Fetch the candidate list to the host (synchronous Stage 2).
+    }
+
+    // Stage 2's synchronous selection, unchanged: candidate D2H + a main-stream
+    // sync, the deterministic host LRU plan, then the exact-row gather.  Every
+    // fetched row is written to the same slot image the Stage 3 prefetch writes.
+    bool kvq2_sync_plan_and_gather(const Kvq2VisitGeom& geo, int g, std::string& err) {
+        const int nkv = geo.nkv;
         int32_t* h_rows = reinterpret_cast<int32_t*>(kvq2_stage_);
-        float* h_scores = reinterpret_cast<float*>(static_cast<uint8_t*>(kvq2_stage_) + cand_bytes);
+        float* h_scores = reinterpret_cast<float*>(static_cast<uint8_t*>(kvq2_stage_) + geo.cand_bytes);
         if (!hip_ok(hipMemcpyAsync(h_rows,
                                    static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
                                        static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
-                                   cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidates D2H", err) ||
+                                   geo.cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidates D2H", err) ||
             !hip_ok(hipMemcpyAsync(h_scores,
                                    static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
                                        static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
-                                   cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidate scores D2H", err) ||
+                                   geo.cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidate scores D2H", err) ||
             !hip_ok(hipStreamSynchronize(stream_), "kvq2 candidate sync", err)) {
             return false;
         }
-        // 4. Deterministic host plan: merge the per-chunk lists by (score desc,
-        //    row asc), then LRU-admit in that order.  Depends only on the
-        //    candidate sets, never on thread timing.
         struct Cand { float s; int32_t r; };
         std::vector<Cand> merged;
-        merged.reserve(static_cast<size_t>(nc_fit) * quota);
-        const size_t kptr_off = static_cast<size_t>(g) * nc * sizeof(void*);
+        merged.reserve(static_cast<size_t>(geo.nc_fit) * geo.quota);
+        const size_t kptr_off = static_cast<size_t>(g) * geo.nc * sizeof(void*);
         for (int kh = 0; kh < nkv; ++kh) {
             merged.clear();
-            for (int c = 0; c < nc_fit; ++c) {
-                for (int i = 0; i < quota; ++i) {
-                    const size_t idx = static_cast<size_t>(kh) * kvq2dev::kCandidateCap + static_cast<size_t>(c) * quota + i;
+            for (int c = 0; c < geo.nc_fit; ++c) {
+                for (int i = 0; i < geo.quota; ++i) {
+                    const size_t idx = static_cast<size_t>(kh) * kvq2dev::kCandidateCap +
+                                       static_cast<size_t>(c) * geo.quota + i;
                     if (h_rows[idx] < 0) continue;
                     merged.push_back(Cand{h_scores[idx], h_rows[idx]});
                 }
@@ -3771,7 +3805,7 @@ public:
             kvq2_res_[static_cast<size_t>(g)].plan(kh, cand.data(), static_cast<int>(cand.size()), fetch);
             const int n = static_cast<int>(fetch.size());
             if (n > 0) {
-                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * cand_bytes);
+                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * geo.cand_bytes);
                 int32_t* fs = fr + kvq2dev::kResidentSlots;
                 for (int i = 0; i < n; ++i) {
                     fr[i] = fetch[static_cast<size_t>(i)].row;
@@ -3796,33 +3830,720 @@ public:
                         (static_cast<size_t>(g) * nkv + kh) * kvq2dev::kResidentSlots);
             }
         }
-        // 5. Resmap (resident rows masked out of the coarse pass).
+        return true;
+    }
+
+    // Residency -> attention: resmap, coarse (code domain), precise (resident +
+    // exact tail), fixed-order merge.  `prep_current_query` is true when the
+    // prepped query in the buffer is a lookahead one (Stage 3 join) and must be
+    // replaced by the current query before the coarse pass.
+    bool kvq2_attend_visit(const Kvq2VisitGeom& geo, int g, int slot, int cur_pos, const float* Q,
+                           const float* rel_bias, const float* sink_logit, const float* gatea,
+                           const VisitKvPool& pool, float* O_out, bool prep_current_query,
+                           std::string& err) {
+        if (prep_current_query) {
+            kvq2dev::k_kvq_prep_q<<<dim3(geo.nc_fit, geo.nkv), 128, 0, stream_>>>(
+                Q, kvq2_tables_.dev_ptr, reinterpret_cast<half_t*>(kvq2_prep_qt_.dev_ptr),
+                reinterpret_cast<float*>(kvq2_prep_meta_.dev_ptr), g, geo.nc, geo.nkv, geo.nq, geo.qscale);
+        }
         if (!kvq2_resmap_rebuild(g, err)) return false;
-        // 6. Coarse pass, one block per (chunk, kv head); WMMA in the code domain.
-        for (int c = 0; c < nc_fit; ++c) {
-            kvq2dev::k_kvq_coarse<<<nkv, 128, 0, stream_>>>(
+        for (int c = 0; c < geo.nc_fit; ++c) {
+            kvq2dev::k_kvq_coarse<<<geo.nkv, 128, 0, stream_>>>(
                 kvq2_codes_.dev_ptr, kvq2_tables_.dev_ptr,
                 reinterpret_cast<const half_t*>(kvq2_prep_qt_.dev_ptr),
-                reinterpret_cast<const float*>(kvq2_prep_meta_.dev_ptr), rel_bias, max_rel, cur_pos, g, c, nc,
-                nkv, nq, kvq2dev::kChunkRows,
+                reinterpret_cast<const float*>(kvq2_prep_meta_.dev_ptr), rel_bias, geo.max_rel, cur_pos, g, c,
+                geo.nc, geo.nkv, geo.nq, kvq2dev::kChunkRows,
                 reinterpret_cast<const uint32_t*>(kvq2_resmap_.dev_ptr) +
-                    static_cast<size_t>(g) * nc * nkv * kvq2dev::kResmapWords,
+                    static_cast<size_t>(g) * geo.nc * geo.nkv * kvq2dev::kResmapWords,
                 reinterpret_cast<float*>(kvq2_part_coarse_.dev_ptr));
         }
-        // 7. Precise pass over resident + exact tail rows.
-        kvq2dev::k_kvq_precise<<<nkv, 256, 0, stream_>>>(
-            Q, rel_bias, sink_logit, max_rel, cur_pos, kvq2_fitted_rows_, g, nkv, nq, qscale,
+        kvq2dev::k_kvq_precise<<<geo.nkv, 256, 0, stream_>>>(
+            Q, rel_bias, sink_logit, geo.max_rel, cur_pos, kvq2_fitted_rows_, g, geo.nkv, geo.nq, geo.qscale,
             kvq2_resident_.dev_ptr, reinterpret_cast<const int32_t*>(kvq2_resident_pos_.dev_ptr),
             reinterpret_cast<const int32_t*>(pool.d_pt.dev_ptr), pool.max_pages_per_slot, slot,
             static_cast<const uint8_t*>(pool.k_pool.dev_ptr), static_cast<const uint8_t*>(pool.v_pool.dev_ptr),
             reinterpret_cast<const float*>(pool.k_scales.dev_ptr),
             reinterpret_cast<const float*>(pool.v_scales.dev_ptr),
             reinterpret_cast<float*>(kvq2_part_precise_.dev_ptr));
-        // 8. Fixed-order merge + sigmoid gate.
-        kvq2dev::k_kvq_merge<<<nq, 32, 0, stream_>>>(
+        kvq2dev::k_kvq_merge<<<geo.nq, 32, 0, stream_>>>(
             reinterpret_cast<const float*>(kvq2_part_coarse_.dev_ptr),
-            reinterpret_cast<const float*>(kvq2_part_precise_.dev_ptr), gatea, g, nc_fit, nc, nkv, nq, O_out);
+            reinterpret_cast<const float*>(kvq2_part_precise_.dev_ptr), gatea, g, geo.nc_fit, geo.nc, geo.nkv,
+            geo.nq, O_out);
         return true;
+    }
+
+    // One global visit's two-tier decode attention, Stage 2 synchronous path.
+    bool kvq2_decode_visit(int g, int slot, int cur_pos, const float* Q, const float* rel_bias,
+                           const float* sink_logit, const float* gatea, const VisitKvPool& pool,
+                           float* O_out, std::string& err) {
+        if (!kvq_stage2_ || slot < 0 || slot >= static_cast<int>(kvq2_ready_.size()) || !kvq2_ready_[slot])
+            return false;
+        Kvq2VisitGeom geo;
+        if (!kvq2_visit_geom(geo)) return false;
+        kvq2_launch_prep_candidates(geo, g, Q, stream_);
+        if (!kvq2_sync_plan_and_gather(geo, g, err)) return false;
+        return kvq2_attend_visit(geo, g, slot, cur_pos, Q, rel_bias, sink_logit, gatea, pool, O_out,
+                                 /*prep_current_query=*/false, err);
+    }
+
+    // =====================================================================
+    // Stage 3: N-2 lookahead prefetch, asynchronous LRU/exact-row staging.
+    //
+    // Lead = 2 global visits.  At global visit v-2 the final (post L2 clip)
+    // query of that visit is used as the lookahead query for visit v: the
+    // model's own query two full-attention layers back, scored against visit
+    // v's fitted code tables with the unchanged k_kvq_prep_q/k_kvq_candidates
+    // kernels.  Strata has no trained N-2 lookahead projection (the reference's
+    // is part of its weights), so no synthetic projection is invented; the
+    // first two global visits of a token have no v-2 and keep Stage 2's
+    // synchronous selection.
+    //
+    // The candidate index list is copied D2H on the Stage 1 copy stream,
+    // event-signalled.  A CPU worker thread waits on that copy-stream event,
+    // dedups the candidates against visit v's deterministic LRU, stages only
+    // the missing exact rows from the pinned store into a contiguous pinned
+    // buffer, and uploads (staged rows, slot map) on the copy stream.  Visit v
+    // joins with a single stream-wait on the upload event, scatters the staged
+    // rows (branchless window, per-head trash slot) and runs the unchanged
+    // Stage 2 attention.  A plan row that was not staged is fetched with the
+    // Stage 2 gather kernel at the join, so contents never depend on timing.
+    // =====================================================================
+    static constexpr int kPfSlots = ink2::kvq3::kPlanSlots;
+
+    // One in-flight lookahead plan: its own candidate mirror, staging buffers,
+    // plan-list buffers and events, so a published plan is never overwritten
+    // before the visit it targets has joined it.  Guarded by kvq3_mu_ except
+    // for the device pointers (fixed at enable).
+    struct Kvq3PlanSlot {
+        ink2::kvq3::PrefetchPlan plan;  // worker publishes, join consumes
+        int state = 0;                  // 0 idle, 1 queued, 2 planning, 3 published, -1 failed
+        int visit = -1;
+        uint64_t gen = 0;
+        int job_n_chunks = 0;
+        int job_quota = 0;
+        bool job_force_miss = false;
+        bool job_inflight = false;  // worker still owns this slot (even after a reset/abandon)
+        void* cand_host = nullptr;
+        void* rows_host = nullptr;
+        void* slots_host = nullptr;
+        void* counts_host = nullptr;
+        void* stage_host = nullptr;
+        GpuBuffer stage_dev, rows_dev, slots_dev, counts_dev;
+        hipEvent_t cand_ev = nullptr;
+        hipEvent_t upload_ev = nullptr;
+        hipEvent_t join_ev = nullptr;
+        bool join_ev_posted = false;
+        bool upload_posted = false;
+    };
+
+    void kvq3_release() {
+        kvq3_log_stats("final");
+        if (kvq3_worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(kvq3_mu_);
+                kvq3_stop_ = true;
+            }
+            kvq3_cv_.notify_all();
+            kvq3_worker_.join();
+        }
+        kvq3_async_ = false;
+        kvq3_q_head_ = 0;
+        kvq3_q_count_ = 0;
+        for (auto& s : kvq3_slots_) {
+            s.state = 0;
+            s.visit = -1;
+            s.gen = 0;
+            s.plan.clear();
+            free_gpu_buffer(s.stage_dev);
+            free_gpu_buffer(s.rows_dev);
+            free_gpu_buffer(s.slots_dev);
+            free_gpu_buffer(s.counts_dev);
+            auto free_host = [](void*& p) {
+                if (p) {
+                    (void)hipHostFree(p);
+                    p = nullptr;
+                }
+            };
+            free_host(s.cand_host);
+            free_host(s.rows_host);
+            free_host(s.slots_host);
+            free_host(s.counts_host);
+            free_host(s.stage_host);
+            for (hipEvent_t* e : {&s.cand_ev, &s.upload_ev, &s.join_ev}) {
+                if (*e) {
+                    (void)hipEventDestroy(*e);
+                    *e = nullptr;
+                }
+            }
+            s.join_ev_posted = false;
+            s.upload_posted = false;
+        }
+        kvq3_cand_host_bytes_ = 0;
+        kvq3_stage_host_bytes_ = 0;
+        free_gpu_buffer(kvq3_trash_);
+        free_gpu_buffer(kvq3_trash_pos_);
+        if (kvq3_src_ev_) {
+            (void)hipEventDestroy(kvq3_src_ev_);
+            kvq3_src_ev_ = nullptr;
+        }
+    }
+
+    // New request / prompt boundary: drain any in-flight plan job (bounded),
+    // then drop every plan.  Called on the request thread at reserve/prepare,
+    // never per decode token.
+    void kvq3_reset_request() {
+        {
+            std::unique_lock<std::mutex> lk(kvq3_mu_);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            kvq3_cv_.wait_until(lk, deadline, [this]() {
+                for (const auto& s : kvq3_slots_) {
+                    if (s.state == 2) return false;
+                }
+                return true;
+            });
+            kvq3_q_head_ = 0;
+            kvq3_q_count_ = 0;
+            for (auto& s : kvq3_slots_) {
+                // A slot the worker is actively planning keeps job_inflight until
+                // that job returns (its gen is zeroed, so its publish is
+                // rejected); a queued/dropped job releases its slot here.
+                if (s.state != 2) s.job_inflight = false;
+                s.state = 0;   // invalidates any late worker publish (gen 0 never matches)
+                s.visit = -1;
+                s.gen = 0;
+                s.plan.clear();
+            }
+        }
+        for (int i = 0; i < kKvq2Visits; ++i) kvq3_issued_gen_[i] = 0;
+    }
+
+    bool kvq3_alloc_host(size_t bytes, void** out, const char* what, std::string& err) {
+        void* p = nullptr;
+        if (hipHostMalloc(&p, bytes, hipHostMallocDefault) != hipSuccess || !p) {
+            err = std::string("[ink-kvq] Stage 3 pinned allocation failed: ") + what;
+            *out = nullptr;
+            return false;
+        }
+        std::memset(p, 0, bytes);
+        *out = p;
+        return true;
+    }
+
+    bool kvq3_enable(std::string& err) {
+        if (!kvq_stage2_) return true;
+        // STAGE=2 keeps Stage 2 behaviour regardless of the Stage 3 selectors:
+        // no worker, no buffer, no line from this stage.
+        if (!ink2::kvq3::stage3_gate()) return true;
+        const ink2::kvq3::Selectors sel = ink2::kvq3::selectors_from_env();
+        kvq3_prefetch_ = sel.prefetch;
+        kvq3_graph_ = sel.graph;
+        kvq3_force_miss_ = ink2::kvq3::env_enabled("STRATA_INK_KVQ_PF_FORCE_MISS");
+        if (!sel.prefetch_known) {
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 3: STRATA_INK_KVQ_PREFETCH has an unrecognised value; using sync "
+                         "(Stage 2 selection)\n");
+        }
+        if (!sel.graph_known) {
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 3: STRATA_INK_KVQ_GRAPH has an unrecognised value; using auto "
+                         "(uncaptured kvq decode)\n");
+        }
+        const char* join_ms_env = std::getenv("STRATA_INK_KVQ_PF_JOIN_MS");
+        if (join_ms_env && *join_ms_env) {
+            const long ms = std::strtol(join_ms_env, nullptr, 10);
+            if (ms > 0 && ms <= 5000) kvq3_join_timeout_ms_ = static_cast<int>(ms);
+        }
+        // Graph-capture resolution: no segmentation is attempted at runtime
+        // because the codebase cannot express it (see
+        // docs/research/kvq-stage3-results.md section 3: per-visit host D2H +
+        // LRU decisions, cross-stream worker joins, token-varying host scalar
+        // kernel arguments, and the single-capture/single-exec structure of
+        // forward_batch).  `segment` degrades to uncaptured with one line; the
+        // kvq decode batch was already uncaptured in Stage 2 for the same
+        // reason, and gate-OFF capture is untouched.
+        if (kvq3_graph_ == ink2::kvq3::GraphMode::Segment) {
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 3 GRAPH=segment: graph segmentation is unavailable in this engine "
+                         "(host D2H/LRU per global visit + cross-stream worker join + token-varying kernel scalars); "
+                         "degrading to uncaptured kvq decode -- evidence in docs/research/kvq-stage3-results.md\n");
+        }
+        const char* resolved_graph = "uncaptured";
+        if (kvq3_prefetch_ == ink2::kvq3::PrefetchMode::Sync) {
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 3: prefetch=sync (Stage 2 synchronous selection, unchanged), "
+                         "graph=%s, lead=%d\n",
+                         resolved_graph, ink2::kvq3::kLead);
+            return true;
+        }
+        const int nkv = c_.n_kv;
+        const size_t cand_bytes = 2u * static_cast<size_t>(nkv) * kvq2dev::kCandidateCap * 4u;
+        const size_t list_bytes = static_cast<size_t>(nkv) * kvq2dev::kCandidateCap * 4u;
+        const size_t counts_bytes = static_cast<size_t>(nkv) * 4u;
+        const size_t stage_bytes = ink2::kvq3::kVisitStageBytes;
+        kvq3_cand_host_bytes_ = cand_bytes;
+        kvq3_stage_host_bytes_ = stage_bytes;
+        bool ok = true;
+        for (int i = 0; i < kPfSlots && ok; ++i) {
+            Kvq3PlanSlot& sl = kvq3_slots_[static_cast<size_t>(i)];
+            ok = kvq3_alloc_host(cand_bytes, &sl.cand_host, "candidate mirror", err) &&
+                 kvq3_alloc_host(list_bytes, &sl.rows_host, "plan rows", err) &&
+                 kvq3_alloc_host(list_bytes, &sl.slots_host, "plan slots", err) &&
+                 kvq3_alloc_host(counts_bytes, &sl.counts_host, "plan counts", err) &&
+                 kvq3_alloc_host(stage_bytes, &sl.stage_host, "staged exact rows", err) &&
+                 kvq2_ensure(sl.stage_dev, stage_bytes, "kvq3 staged rows", err) &&
+                 kvq2_ensure(sl.rows_dev, list_bytes, "kvq3 plan rows", err) &&
+                 kvq2_ensure(sl.slots_dev, list_bytes, "kvq3 plan slots", err) &&
+                 kvq2_ensure(sl.counts_dev, counts_bytes, "kvq3 plan counts", err) &&
+                 hipEventCreateWithFlags(&sl.cand_ev, hipEventDisableTiming) == hipSuccess &&
+                 hipEventCreateWithFlags(&sl.upload_ev, hipEventDisableTiming) == hipSuccess &&
+                 hipEventCreateWithFlags(&sl.join_ev, hipEventDisableTiming) == hipSuccess;
+            if (!ok) err = "kvq3 plan slot allocation/event create failed";
+        }
+        if (ok) {
+            ok = kvq2_ensure(kvq3_trash_, static_cast<size_t>(nkv) * kvq2dev::kResidentRowBytes, "kvq3 trash rows",
+                             err) &&
+                 kvq2_ensure(kvq3_trash_pos_, counts_bytes, "kvq3 trash pos", err) &&
+                 hipEventCreateWithFlags(&kvq3_src_ev_, hipEventDisableTiming) == hipSuccess;
+            if (!ok && err.empty()) err = "kvq3 shared scratch allocation failed";
+        }
+        if (!ok) {
+            std::fprintf(stderr, "[ink-kvq] Stage 3 async prefetch unavailable (%s); keeping Stage 2 sync\n",
+                         err.c_str());
+            kvq3_release();
+            return true;
+        }
+        kvq3_stop_ = false;
+        kvq3_worker_ = std::thread([this]() { kvq3_worker_main(); });
+        kvq3_async_ = true;
+        const double pinned_mib =
+            (static_cast<double>(kvq3_cand_host_bytes_ + 3 * list_bytes + counts_bytes + kvq3_stage_host_bytes_) *
+             kPfSlots + counts_bytes) / 1048576.0;
+        const double vram_mib =
+            (static_cast<double>(stage_bytes + 3 * list_bytes + counts_bytes) * kPfSlots +
+             static_cast<size_t>(nkv) * kvq2dev::kResidentRowBytes + counts_bytes) / 1048576.0;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 3 ON: prefetch=async lead=%d slots=%d lookahead=previous-global-visit-final-Q, "
+                     "graph=%s (segment unavailable: see results MD), staging=%.2f MiB pinned + %.2f MiB VRAM, "
+                     "join timeout %d ms\n",
+                     ink2::kvq3::kLead, kPfSlots, resolved_graph, pinned_mib, vram_mib, kvq3_join_timeout_ms_);
+        (void)err;
+        return true;
+    }
+
+    // Graph-capture capability probe for the kvq decode path.  Segmentation
+    // would need: (a) capture boundaries inside run_visit at each global visit,
+    // (b) a cached graphExec per segment plus a new launch path (today there is
+    // one capture region and one graph_exec_), (c) the join's cross-stream wait
+    // on an event recorded outside the capture, and (d) every kvq kernel to
+    // read its token-varying position from device memory (cur_pos/tail_start
+    // are host scalars today).  None of that exists, so this is false by
+    // construction and `segment` degrades to uncaptured.
+    // See docs/research/kvq-stage3-results.md section 3 for the file/line
+    // evidence and what a real segmentation would cost.
+    bool kvq3_graph_segmentation_available() const { return false; }
+
+    // Bounded copy-stream event wait.  The worker must never block cleanup (or
+    // the request thread) forever if the device stopped making progress; a
+    // timeout returns false and the caller fails the plan, which degrades to
+    // Stage 2 synchronous selection with one log line.
+    bool kvq3_wait_event(hipEvent_t ev, int timeout_ms) {
+        if (!ev) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            const hipError_t q = hipEventQuery(ev);
+            if (q == hipSuccess) return true;
+            if (q != hipErrorNotReady) {
+                (void)hipGetLastError();
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lk(kvq3_mu_);
+                if (kvq3_stop_) return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+
+    void kvq3_worker_main() {
+        for (;;) {
+            int slot = -1;
+            uint64_t gen = 0;
+            int visit = -1;
+            int n_chunks = 0;
+            int quota = 0;
+            bool force_miss = false;
+            {
+                std::unique_lock<std::mutex> lk(kvq3_mu_);
+                kvq3_cv_.wait(lk, [this]() { return kvq3_stop_ || kvq3_q_count_ > 0; });
+                if (kvq3_stop_) return;
+                slot = kvq3_queue_[static_cast<size_t>(kvq3_q_head_)];
+                kvq3_q_head_ = (kvq3_q_head_ + 1) % kPfSlots;
+                --kvq3_q_count_;
+                Kvq3PlanSlot& sl = kvq3_slots_[static_cast<size_t>(slot)];
+                gen = sl.gen;
+                visit = sl.visit;
+                n_chunks = sl.job_n_chunks;
+                quota = sl.job_quota;
+                force_miss = sl.job_force_miss || kvq3_force_miss_;
+                sl.state = 2;
+            }
+            const bool ok = kvq3_plan_and_stage(slot, gen, visit, n_chunks, quota, force_miss);
+            {
+                std::lock_guard<std::mutex> lk(kvq3_mu_);
+                Kvq3PlanSlot& sl = kvq3_slots_[static_cast<size_t>(slot)];
+                if (sl.gen == gen && gen != 0) sl.state = ok ? 3 : -1;
+                // else: reset/abandon already returned the slot to idle and it
+                // may even hold a newer job; do not touch its state.
+                sl.job_inflight = false;
+            }
+            kvq3_cv_.notify_all();
+        }
+    }
+
+    // Worker thread body for one lookahead plan.  All pinned/device buffers
+    // were allocated at enable; nothing here allocates or frees pinned memory,
+    // and nothing here synchronises the main (compute) stream.
+    bool kvq3_plan_and_stage(int slot, uint64_t gen, int visit, int n_chunks, int quota, bool force_miss) {
+        Kvq3PlanSlot& sl = kvq3_slots_[static_cast<size_t>(slot)];
+        // 1. Wait for this slot's candidate D2H, which the decode thread
+        //    enqueued on the copy stream.  Copy-stream event only: no
+        //    main-stream sync.
+        if (!kvq3_wait_event(sl.cand_ev, kvq3_join_timeout_ms_ * 4)) return false;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            if (kvq3_stop_ || sl.gen != gen || gen == 0) return false;  // superseded / reset
+        }
+        // A previous upload of this slot must have finished reading the pinned
+        // staging buffer before this plan overwrites it (abandoned joins skip
+        // the device-side wait, so the host must check).
+        if (sl.upload_posted && !kvq3_wait_event(sl.upload_ev, kvq3_join_timeout_ms_)) return false;
+        const int nkv = c_.n_kv;
+        const int nec = n_chunks * quota;
+        if (nec <= 0 || nec > kvq2dev::kCandidateCap) return false;
+        // 2. Candidate mirror -> fixed-size set (head-major, same layout the
+        //    Stage 2 kernel wrote).
+        const int32_t* h_rows = static_cast<const int32_t*>(sl.cand_host);
+        const float* h_scores =
+            reinterpret_cast<const float*>(static_cast<uint8_t*>(sl.cand_host) + kvq3_cand_host_bytes_ / 2);
+        ink2::kvq3::CandidateSet cand;
+        cand.clear();
+        cand.n_chunks = n_chunks;
+        cand.quota = quota;
+        cand.n_heads = nkv;
+        for (int kh = 0; kh < nkv; ++kh) {
+            for (int i = 0; i < nec; ++i) {
+                cand.rows[kh][i] = h_rows[static_cast<size_t>(kh) * kvq2dev::kCandidateCap + i];
+                cand.scores[kh][i] = h_scores[static_cast<size_t>(kh) * kvq2dev::kCandidateCap + i];
+            }
+        }
+        // 3. Deterministic plan against the visit's LRU.  This is the only
+        //    writer of this visit's set during decode.
+        ink2::kvq3::PrefetchPlan plan;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            if (kvq3_stop_ || sl.gen != gen) return false;
+            ink2::kvq3::plan_prefetch(cand, kvq2_res_[static_cast<size_t>(visit)], plan, force_miss);
+            plan.visit = visit;
+            plan.gen = gen;
+        }
+        // 4. Stage only the missing exact rows, in plan (kv head, admission)
+        //    order, into the slot's contiguous pinned buffer.
+        int staged_rows = 0;
+        if (plan.staged) {
+            uint8_t* stage = static_cast<uint8_t*>(sl.stage_host);
+            for (int kh = 0; kh < nkv && plan.staged; ++kh) {
+                for (int i = 0; i < plan.count[kh]; ++i) {
+                    const int32_t row = plan.rows[kh][i];
+                    if (row < 0) continue;
+                    const ink2::kvq::Chunk* ch = kvq_store_.chunk_at(visit, row);
+                    if (!ch || !ch->k || !ch->v) {
+                        // A fitted chunk is always in the pinned store; if it is
+                        // not, fail the plan and let the join use Stage 2.
+                        plan.staged = false;
+                        staged_rows = 0;
+                        break;
+                    }
+                    const int rel = kvq_store_.to_row_in_chunk(row);
+                    const size_t off = (static_cast<size_t>(kh) * kvq2dev::kCandidateCap + i) *
+                                       ink2::kvq3::kRowBytes;
+                    ink2::kvq3::stage_resident_row(
+                        ch->k + static_cast<size_t>(rel) * ink2::kvq::kKvDim + static_cast<size_t>(kh) * 128,
+                        ch->v + static_cast<size_t>(rel) * ink2::kvq::kKvDim + static_cast<size_t>(kh) * 128,
+                        ch->k_scale[rel], ch->v_scale[rel], stage + off);
+                    ++staged_rows;
+                }
+            }
+        }
+        // 5. Upload (staged rows, slot map) on the copy stream and record this
+        //    slot's upload event.  The previous join of this slot must have
+        //    finished reading its device staging before this H2D overwrites it.
+        if (sl.join_ev_posted && hipStreamWaitEvent(kvq_copy_stream_, sl.join_ev) != hipSuccess) {
+            hipGetLastError();
+            return false;
+        }
+        int32_t* pr = static_cast<int32_t*>(sl.rows_host);
+        int32_t* ps = static_cast<int32_t*>(sl.slots_host);
+        int32_t* pc = static_cast<int32_t*>(sl.counts_host);
+        for (int kh = 0; kh < nkv; ++kh) {
+            pc[kh] = plan.count[kh];
+            for (int i = 0; i < plan.count[kh]; ++i) {
+                pr[static_cast<size_t>(kh) * kvq2dev::kCandidateCap + i] = plan.rows[kh][i];
+                ps[static_cast<size_t>(kh) * kvq2dev::kCandidateCap + i] = plan.slots[kh][i];
+            }
+        }
+        const size_t list_bytes = static_cast<size_t>(nkv) * kvq2dev::kCandidateCap * 4u;
+        const size_t counts_bytes = static_cast<size_t>(nkv) * 4u;
+        bool up_ok =
+            hipMemcpyAsync(sl.rows_dev.dev_ptr, pr, list_bytes, hipMemcpyHostToDevice, kvq_copy_stream_) ==
+                hipSuccess &&
+            hipMemcpyAsync(sl.slots_dev.dev_ptr, ps, list_bytes, hipMemcpyHostToDevice, kvq_copy_stream_) ==
+                hipSuccess &&
+            hipMemcpyAsync(sl.counts_dev.dev_ptr, pc, counts_bytes, hipMemcpyHostToDevice, kvq_copy_stream_) ==
+                hipSuccess;
+        if (up_ok && plan.staged && plan.rows_total > 0) {
+            for (int kh = 0; kh < nkv && up_ok; ++kh) {
+                const int cnt = plan.count[kh];
+                if (cnt <= 0) continue;
+                const size_t head_off =
+                    static_cast<size_t>(kh) * kvq2dev::kCandidateCap * ink2::kvq3::kRowBytes;
+                const size_t head_bytes = static_cast<size_t>(cnt) * ink2::kvq3::kRowBytes;
+                up_ok = hipMemcpyAsync(static_cast<uint8_t*>(sl.stage_dev.dev_ptr) + head_off,
+                                       static_cast<const uint8_t*>(sl.stage_host) + head_off, head_bytes,
+                                       hipMemcpyHostToDevice, kvq_copy_stream_) == hipSuccess;
+            }
+        }
+        if (!up_ok || hipEventRecord(sl.upload_ev, kvq_copy_stream_) != hipSuccess) {
+            hipGetLastError();
+            return false;
+        }
+        sl.upload_posted = true;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            if (sl.gen != gen || gen == 0) return false;  // invalidated while uploading
+            sl.plan = plan;
+            ++kvq3_stats_.plans;
+            if (plan.staged) {
+                kvq3_stats_.staged_rows += static_cast<uint64_t>(plan.rows_total);
+                kvq3_stats_.staged_bytes += plan.bytes_total;
+            } else {
+                ++kvq3_stats_.forced_miss;
+            }
+            if (static_cast<uint64_t>(plan.rows_total) > kvq3_stats_.max_plan_rows) {
+                kvq3_stats_.max_plan_rows = static_cast<uint64_t>(plan.rows_total);
+            }
+        }
+        return true;
+    }
+
+    // Decode thread, global visit g: score visit g+kLead's codes with the
+    // current visit's final query, then hand the index list to the worker.
+    bool kvq3_issue_lookahead(int g_target, const float* Q, std::string& err) {
+        if (!kvq3_async_ || g_target < 0 || g_target >= kKvq2Visits) return true;
+        Kvq2VisitGeom geo;
+        if (!kvq2_visit_geom(geo)) return true;  // nothing fitted: sync path handles the visit
+        int slot = -1;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            for (int i = 0; i < kPfSlots; ++i) {
+                const Kvq3PlanSlot& cand = kvq3_slots_[static_cast<size_t>(i)];
+                if (cand.state == 0 && !cand.job_inflight) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot < 0) return true;  // both slots busy: the target visit falls back (counted at its join)
+        Kvq3PlanSlot& sl = kvq3_slots_[static_cast<size_t>(slot)];
+        kvq2_launch_prep_candidates(geo, g_target, Q, stream_);
+        if (!hip_ok(hipEventRecord(kvq3_src_ev_, stream_), "kvq3 lookahead src event", err) ||
+            !hip_ok(hipStreamWaitEvent(kvq_copy_stream_, kvq3_src_ev_), "kvq3 copy waits lookahead", err)) {
+            return false;
+        }
+        const size_t cand_bytes = static_cast<size_t>(geo.nkv) * kvq2dev::kCandidateCap * 4;
+        if (!hip_ok(hipMemcpyAsync(sl.cand_host,
+                                   static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                                       static_cast<size_t>(g_target) * geo.nkv * kvq2dev::kCandidateCap,
+                                   cand_bytes, hipMemcpyDeviceToHost, kvq_copy_stream_),
+                    "kvq3 candidates D2H", err) ||
+            !hip_ok(hipMemcpyAsync(static_cast<uint8_t*>(sl.cand_host) + kvq3_cand_host_bytes_ / 2,
+                                   static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
+                                       static_cast<size_t>(g_target) * geo.nkv * kvq2dev::kCandidateCap,
+                                   cand_bytes, hipMemcpyDeviceToHost, kvq_copy_stream_),
+                    "kvq3 candidate scores D2H", err) ||
+            !hip_ok(hipEventRecord(sl.cand_ev, kvq_copy_stream_), "kvq3 candidate event", err)) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            const uint64_t gen = ++kvq3_gen_;
+            sl.gen = gen;
+            sl.visit = g_target;
+            sl.job_n_chunks = geo.nc_fit;
+            sl.job_quota = geo.quota;
+            sl.job_force_miss = kvq3_force_miss_;
+            sl.state = 1;
+            sl.job_inflight = true;
+            kvq3_issued_gen_[g_target] = gen;
+            kvq3_queue_[static_cast<size_t>((kvq3_q_head_ + kvq3_q_count_) % kPfSlots)] = slot;
+            ++kvq3_q_count_;
+        }
+        kvq3_cv_.notify_one();
+        if (g_target == ink2::kvq3::kLead) kvq3_note_token();
+        return true;
+    }
+
+    // Decode thread, global visit g: join the prefetch plan for g and run the
+    // Stage 2 attention.  Returns false when the async path cannot be used for
+    // this visit (no plan, worker failure, an expired join): the caller then
+    // runs the Stage 2 synchronous selection for the same visit, which is the
+    // fail-closed rung required by the brief.
+    bool kvq3_try_decode_visit(int g, int slot, int cur_pos, const float* Q, const float* rel_bias,
+                               const float* sink_logit, const float* gatea, const VisitKvPool& pool,
+                               float* O_out, std::string& err) {
+        if (!kvq3_async_ || g < 0 || g >= kKvq2Visits) return false;
+        Kvq2VisitGeom geo;
+        if (!kvq2_visit_geom(geo)) return false;
+        int plan_slot = -1;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            const uint64_t want = kvq3_issued_gen_[g];
+            if (want == 0) return false;
+            for (int i = 0; i < kPfSlots; ++i) {
+                const Kvq3PlanSlot& s = kvq3_slots_[static_cast<size_t>(i)];
+                if (s.visit == g && s.gen == want) {
+                    plan_slot = i;
+                    break;
+                }
+            }
+            if (plan_slot < 0) return false;
+        }
+        ink2::kvq3::PrefetchPlan plan;
+        Kvq3PlanSlot& sl = kvq3_slots_[static_cast<size_t>(plan_slot)];
+        {
+            std::unique_lock<std::mutex> lk(kvq3_mu_);
+            const uint64_t want = sl.gen;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(kvq3_join_timeout_ms_);
+            kvq3_cv_.wait_until(lk, deadline, [this, plan_slot]() {
+                const Kvq3PlanSlot& s = kvq3_slots_[static_cast<size_t>(plan_slot)];
+                return s.state == 3 || s.state == -1 || kvq3_stop_;
+            });
+            if (sl.state != 3 || sl.gen != want || !sl.plan.valid || sl.plan.visit != g || sl.plan.gen != want) {
+                ++kvq3_stats_.abandoned;
+                sl.state = 0;  // rejects a late worker publish (gen reset)
+                sl.gen = 0;
+                sl.visit = -1;
+                sl.plan.clear();
+                // The aborted plan may already have been applied to the host LRU
+                // while its rows never reached the device.  Drop the visit's set
+                // so the Stage 2 fallback re-admits (and re-fetches) everything
+                // it wants; the device's resident_pos stays the single source of
+                // truth for the attention, so a stale host view could only
+                // degrade selection, never duplicate or lose a row.
+                kvq2_res_[static_cast<size_t>(g)].reset();
+                lk.unlock();
+                static bool abandoned_logged = false;
+                if (!abandoned_logged) {
+                    abandoned_logged = true;
+                    std::fprintf(stderr,
+                                 "[ink-kvq] Stage 3: prefetch plan for global visit %d was not ready at the join "
+                                 "(timeout %d ms or worker failure); this visit uses Stage 2 synchronous selection "
+                                 "(further occurrences are counted, not logged)\n",
+                                 g, kvq3_join_timeout_ms_);
+                }
+                return false;
+            }
+            plan = sl.plan;
+            sl.state = 0;
+            sl.gen = 0;
+            sl.visit = -1;
+            sl.plan.clear();
+        }
+        // 1. Join the upload; 2. scatter the staged rows; 3. synchronously
+        //    fetch every plan row that was not staged (Stage 2 behaviour, same
+        //    kernel and same resident row image).
+        if (!hip_ok(hipStreamWaitEvent(stream_, sl.upload_ev), "kvq3 join upload", err)) return false;
+        const size_t kptr_off = static_cast<size_t>(g) * geo.nc * sizeof(void*);
+        if (plan.staged) {
+            kvq2dev::k_kvq_scatter_prefetch<<<geo.nkv, 128, 0, stream_>>>(
+                static_cast<const uint8_t*>(sl.stage_dev.dev_ptr),
+                static_cast<const int32_t*>(sl.rows_dev.dev_ptr),
+                static_cast<const int32_t*>(sl.slots_dev.dev_ptr),
+                static_cast<const int32_t*>(sl.counts_dev.dev_ptr),
+                kvq2_resident_.dev_ptr +
+                    static_cast<size_t>(g) * geo.nkv * kvq2dev::kResidentSlots * kvq2dev::kResidentRowBytes,
+                reinterpret_cast<int32_t*>(kvq2_resident_pos_.dev_ptr) +
+                    static_cast<size_t>(g) * geo.nkv * kvq2dev::kResidentSlots,
+                static_cast<uint8_t*>(kvq3_trash_.dev_ptr),
+                reinterpret_cast<int32_t*>(kvq3_trash_pos_.dev_ptr));
+        } else {
+            for (int kh = 0; kh < geo.nkv; ++kh) {
+                const int n = plan.count[kh];
+                if (n <= 0) continue;
+                kvq2dev::k_kvq_gather_resident<<<1, 128, 0, stream_>>>(
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_kptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_vptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_ksptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_vsptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const int32_t*>(sl.rows_dev.dev_ptr) +
+                        static_cast<size_t>(kh) * kvq2dev::kCandidateCap,
+                    reinterpret_cast<const int32_t*>(sl.slots_dev.dev_ptr) +
+                        static_cast<size_t>(kh) * kvq2dev::kCandidateCap,
+                    n, kh,
+                    kvq2_resident_.dev_ptr +
+                        ((static_cast<size_t>(g) * geo.nkv + kh) * kvq2dev::kResidentSlots) *
+                            kvq2dev::kResidentRowBytes,
+                    reinterpret_cast<int32_t*>(kvq2_resident_pos_.dev_ptr) +
+                        (static_cast<size_t>(g) * geo.nkv + kh) * kvq2dev::kResidentSlots);
+            }
+        }
+        // This slot's next plan upload must not overwrite these buffers before
+        // the scatter/gather above has read them.  Attention does not touch
+        // them, so the event is recorded here.
+        if (!hip_ok(hipEventRecord(sl.join_ev, stream_), "kvq3 join event", err)) return false;
+        sl.join_ev_posted = true;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            if (!plan.staged) kvq3_stats_.sync_rows += static_cast<uint64_t>(plan.rows_total);
+        }
+        // 4. Current query pre-transform (the buffer holds the lookahead one),
+        //    then the unchanged Stage 2 attention.
+        return kvq2_attend_visit(geo, g, slot, cur_pos, Q, rel_bias, sink_logit, gatea, pool, O_out,
+                                 /*prep_current_query=*/true, err);
+    }
+
+    void kvq3_note_token() {
+        if (!kvq3_async_) return;
+        uint64_t t = 0;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            t = ++kvq3_stats_.tokens;
+        }
+        if (t % 64 == 0) kvq3_log_stats("periodic");
+    }
+
+    // Gate-ON-only prefetch traffic report (PC protocol item (iv)).
+    void kvq3_log_stats(const char* why) {
+        if (!kvq3_async_) return;
+        ink2::kvq3::PrefetchCounters s;
+        {
+            std::lock_guard<std::mutex> lk(kvq3_mu_);
+            s = kvq3_stats_;
+        }
+        const double tokens = s.tokens ? static_cast<double>(s.tokens) : 1.0;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 3 prefetch traffic (%s): tokens=%llu plans=%llu staged-rows=%llu "
+                     "staged=%.2f MiB (%.0f B/token) sync-fetched-rows=%llu abandoned=%llu forced-miss=%llu "
+                     "max-plan-rows=%llu\n",
+                     why, static_cast<unsigned long long>(s.tokens), static_cast<unsigned long long>(s.plans),
+                     static_cast<unsigned long long>(s.staged_rows),
+                     static_cast<double>(s.staged_bytes) / 1048576.0,
+                     static_cast<double>(s.staged_bytes) / tokens,
+                     static_cast<unsigned long long>(s.sync_rows),
+                     static_cast<unsigned long long>(s.abandoned),
+                     static_cast<unsigned long long>(s.forced_miss),
+                     static_cast<unsigned long long>(s.max_plan_rows));
     }
 
     // Fail-closed from a decode-time Stage 2 failure: put the fitted region back
@@ -6847,6 +7568,11 @@ private:
                                        &kvq2_chunk_ksptr_, &kvq2_chunk_vsptr_}) {
                 tot += b->bytes;
             }
+            // Stage 3 prefetch staging (fixed, allocated at enable; gate OFF adds zero).
+            for (const auto& s : kvq3_slots_) {
+                for (const GpuBuffer* b : {&s.stage_dev, &s.rows_dev, &s.slots_dev, &s.counts_dev}) tot += b->bytes;
+            }
+            tot += kvq3_trash_.bytes + kvq3_trash_pos_.bytes;
         }
         return tot;
     }
@@ -7563,7 +8289,12 @@ private:
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
 
         const int prof_mode = (std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0);
-        const bool kvq2_uncaptured = kvq2_decode;
+        // kvq Stage 3 graph resolution: `segment` is selectable but unavailable
+        // in this codebase (kvq3_graph_segmentation_available() is false by
+        // construction, see its comment), so auto/segment/uncaptured all run the
+        // uncaptured kvq decode; gate-OFF and every non-kvq batch are untouched.
+        const bool kvq3_segmented = kvq3_async_ && kvq3_graph_segmentation_available();
+        const bool kvq2_uncaptured = kvq2_decode && !kvq3_segmented;
         const bool use_graph = (prof_mode < 2) && !kvq2_uncaptured && all_gpu_layers && all_want_logits && max_img_row < 0 && taps_out == nullptr &&
                                !(r9700_ && r9700_->bspec_rec_active) &&
                                ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
@@ -8403,12 +9134,24 @@ private:
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
             } else if (kvq2_decode && !is_swa) {
-                // Stage 2 fused two-tier decode for this global visit.  The
-                // host-driven LRU/gather lives here, so this batch is excluded
+                // Stage 2/3 fused two-tier decode for this global visit.  The
+                // host-driven LRU/join lives here, so this batch is excluded
                 // from HIP graph capture (see kvq2_uncaptured above).
+                //
+                // Stage 3: try the asynchronous lookahead plan first (its join
+                // is one stream-wait on the worker's upload event).  Anything
+                // that is not ready -- first two global visits of the token, a
+                // worker failure, an expired join -- falls through to the
+                // unchanged Stage 2 synchronous selection for this visit: the
+                // fail-closed rung the brief requires.
                 std::string q2e;
-                if (!kvq2_decode_visit(kvq_g, kvq_s0, batch.pos[B - 1], q, rbias, sinks, gatea, kvp, aout,
-                                       q2e)) {
+                bool kvq3_done = false;
+                if (kvq3_async_) {
+                    kvq3_done = kvq3_try_decode_visit(kvq_g, kvq_s0, batch.pos[B - 1], q, rbias, sinks, gatea,
+                                                      kvp, aout, q2e);
+                }
+                if (!kvq3_done && !kvq2_decode_visit(kvq_g, kvq_s0, batch.pos[B - 1], q, rbias, sinks, gatea, kvp,
+                                                     aout, q2e)) {
                     std::string fe;
                     if (!kvq2_fail_closed_decode(kvq_s0, batch.pos[B - 1] + 1,
                                                  q2e.empty() ? "two-tier decode" : q2e.c_str(), fe)) {
@@ -8554,6 +9297,28 @@ private:
                     aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
             }
             }  // end else (!use_r9700_chunk_attn)
+
+            // ---- kvq Stage 3: lookahead for global visit kvq_g + kLead ----
+            // The final query of this visit (post norm/clip, computed above and
+            // not clobbered before the next visit) is the model-derived
+            // lookahead signal available here; the candidate kernels score the
+            // TARGET visit's fitted code tables with it.  Issued only on the
+            // two-tier decode path, and the target's join falls back to Stage 2
+            // if this plan is not ready in time.
+            if (kvq3_async_ && kvq2_decode && !is_swa && kvq_g >= 0 &&
+                kvq_g + ink2::kvq3::kLead < kKvq2Visits) {
+                std::string q3e;
+                if (!kvq3_issue_lookahead(kvq_g + ink2::kvq3::kLead, q, q3e)) {
+                    static bool kvq3_issue_logged = false;
+                    if (!kvq3_issue_logged) {
+                        kvq3_issue_logged = true;
+                        std::fprintf(stderr,
+                                     "[ink-kvq] Stage 3 lookahead issue failed (%s); that target visit keeps "
+                                     "Stage 2 selection (further occurrences are counted, not logged)\n",
+                                     q3e.c_str());
+                    }
+                }
+            }
 
             if (kvq_gate_visit && kvq_g >= 0 && kvq_g < kKvqVisits) {
                 // The attention kernel has finished with the scratch rows: write this visit's new exact rows to the
@@ -12495,6 +13260,27 @@ private:
     GpuBuffer kvq2_chunk_kptr_, kvq2_chunk_vptr_, kvq2_chunk_ksptr_, kvq2_chunk_vsptr_;
     void* kvq2_stage_ = nullptr;                             // pinned host staging (candidates + fetch plan)
     size_t kvq2_stage_bytes_ = 0;
+    // kvq Stage 3 state (inert unless kvq3_async_; see kvq3_enable).
+    bool kvq3_async_ = false;                                // async lookahead prefetch live
+    ink2::kvq3::PrefetchMode kvq3_prefetch_ = ink2::kvq3::PrefetchMode::Async;
+    ink2::kvq3::GraphMode kvq3_graph_ = ink2::kvq3::GraphMode::Auto;
+    bool kvq3_force_miss_ = false;                           // diagnostic: plan, no staging
+    bool kvq3_stop_ = false;
+    int kvq3_join_timeout_ms_ = 25;
+    ink2::kvq3::PrefetchCounters kvq3_stats_;
+    std::mutex kvq3_mu_;
+    std::condition_variable kvq3_cv_;
+    std::thread kvq3_worker_;
+    uint64_t kvq3_gen_ = 0;                                  // last issued plan id (shared)
+    uint64_t kvq3_issued_gen_[kKvq2Visits]{};                // per target visit: plan id
+    int kvq3_queue_[kPfSlots]{};                             // FIFO of plan-slot indices
+    int kvq3_q_head_ = 0;
+    int kvq3_q_count_ = 0;
+    Kvq3PlanSlot kvq3_slots_[kPfSlots];
+    size_t kvq3_cand_host_bytes_ = 0;
+    size_t kvq3_stage_host_bytes_ = 0;
+    GpuBuffer kvq3_trash_, kvq3_trash_pos_;                  // branchless-scatter trash slot(s)
+    hipEvent_t kvq3_src_ev_ = nullptr;                       // shared: main stream -> copy stream
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
     std::vector<GpuSlotMeta> slots_;
     GpuVisionState vision_;

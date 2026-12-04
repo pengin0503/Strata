@@ -14,7 +14,13 @@
 //     are no longer all behind the tail);
 //   * a host reference implementation of fused two-tier attention
 //     (code-domain coarse pass with one inverse transform per chunk and query,
-//     exact precise pass on resident + tail rows, fixed-order LSE merge).
+//     exact precise pass on resident + tail rows, fixed-order LSE merge);
+//
+// Stage 3 adds namespace ink2::kvq3 below: the N-2 lookahead prefetch plan
+// (a pure function of the candidate sets + LRU state), the resident-row
+// staging image, the gate/selector parsers and the prefetch counters.  It is
+// still host-only; the worker thread and the HIP wiring live in
+// hip/ink_hip_backend.hip.cpp.
 //
 // The reference attention is the arithmetic the HIP kernels must reproduce; it
 // is used by tools/kvq-stage2-test and by the PC A/B comparison, and it is the
@@ -25,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -117,8 +124,8 @@ public:
             s.used = 0;
             s.sinks_pinned = false;
             s.free_hint = 0;
+            s.step = 0;
         }
-        step_ = 0;
     }
 
     void reset() {
@@ -133,8 +140,8 @@ public:
             s.used = 0;
             s.sinks_pinned = false;
             s.free_hint = 0;
+            s.step = 0;
         }
-        step_ = 0;
     }
 
     int kv_heads() const { return n_kv_; }
@@ -170,7 +177,7 @@ public:
         fetch.clear();
         if (kh < 0 || kh >= n_kv_) return;
         Set& s = sets_[static_cast<size_t>(kh)];
-        ++step_;
+        ++s.step;
         // Sinks are pinned before any candidate: rows 0..n_sinks-1.
         if (!s.sinks_pinned) {
             s.sinks_pinned = true;
@@ -227,6 +234,12 @@ private:
         int used = 0;
         bool sinks_pinned = false;
         int free_hint = 0;  // first possibly-free slot; monotone while filling
+        // Per-set use counter: stamps (and therefore every snapshot) are a
+        // function of this (visit, kv_head)'s own plan history only, never of
+        // the order in which two heads were planned.  Stage 3 runs the plan on
+        // a worker thread, so a timing-dependent stamp would be a real
+        // determinism hole; this makes the snapshot timing-independent too.
+        uint32_t step = 0;
     };
 
     int find_slot(Set& s, int32_t row) const {
@@ -254,12 +267,12 @@ private:
     void touch(Set& s, int slot) {
         if (slot < 0) return;
         if (s.head == slot) {
-            s.stamp[static_cast<size_t>(slot)] = step_;
+            s.stamp[static_cast<size_t>(slot)] = s.step;
             return;
         }
         list_remove(s, slot);
         list_push_front(s, slot);
-        s.stamp[static_cast<size_t>(slot)] = step_;
+        s.stamp[static_cast<size_t>(slot)] = s.step;
     }
 
     int victim(const Set& s) const {
@@ -290,7 +303,7 @@ private:
             list_remove(s, slot);
         }
         s.row[static_cast<size_t>(slot)] = row;
-        s.stamp[static_cast<size_t>(slot)] = step_;
+        s.stamp[static_cast<size_t>(slot)] = s.step;
         s.index[row] = slot;
         list_push_front(s, slot);
         fetch.push_back(Fetch{row, slot});
@@ -299,7 +312,6 @@ private:
     int n_kv_ = 0;
     int n_slots_ = kResidentSlots;
     int n_sinks_ = kSinkRows;
-    uint32_t step_ = 0;
     std::vector<Set> sets_;
 };
 
@@ -567,4 +579,254 @@ inline void two_tier_ref_attention(int n_q_heads, int n_kv_heads, int cur_pos,
 }
 
 }  // namespace kvq2
+
+// ---------------------------------------------------------------------------
+// Stage 3: N-2 lookahead prefetch, asynchronous LRU/exact-row staging, and the
+// graph-capture resolution selector.
+//
+// Everything in this namespace is host-only, fixed-size and free of HIP/CUDA,
+// so tools/kvq-stage3-test compiles and drives the exact code the backend
+// runs.  The load-bearing property is determinism: a PrefetchPlan is a pure
+// function of (the lookahead candidate sets, this visit's LRU state).  It never
+// depends on when the worker thread ran, which copy completed first, or which
+// kv head was planned first (each head has its own ResidentSet).
+// ---------------------------------------------------------------------------
+namespace kvq3 {
+
+constexpr int kLead = 2;                       // lookahead lead, in global visits
+// Two lookahead plans can be in flight at once: the plan for visit v is issued
+// at v-2, and the plan for v+1 is issued at v-1 (before v's join).  Each slot
+// owns its candidate mirror, staging buffer, plan buffers and events, so the
+// buffers of a published plan are never reused before its join.
+constexpr int kPlanSlots = kLead;
+constexpr int kHeads = kvq2::kKvHeads;
+constexpr int kCandCap = kvq2::kCandidateCap;
+constexpr size_t kRowBytes = static_cast<size_t>(kvq2::kResidentRowBytes);
+// One visit's worst-case staged row image: every (kv head) fills its 1,024
+// candidate cap.  8 * 1024 * 272 = 2,228,224 B (the design target is ~300 KiB
+// per visit once the LRU set is warm; the counters report the real number).
+constexpr size_t kVisitStageBytes = static_cast<size_t>(kHeads) * kCandCap * kRowBytes;
+
+// ---- gate / selector parsing ---------------------------------------------
+// Same enable vocabulary as ink_kvq_store.h (kept local so this header is
+// self-contained for the host test).
+inline bool env_enabled(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return false;
+    char b[8] = {0};
+    size_t n = 0;
+    for (; e[n] && n + 1 < sizeof(b); ++n) {
+        char c = e[n];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        b[n] = c;
+    }
+    if (e[n] != '\0') return false;
+    return std::strcmp(b, "1") == 0 || std::strcmp(b, "true") == 0 ||
+           std::strcmp(b, "on") == 0 || std::strcmp(b, "yes") == 0;
+}
+
+// Stage 3 sub-gate: STRATA_INK_KVQ on and STRATA_INK_KVQ_STAGE >= 3.
+inline bool stage3_gate() noexcept {
+    if (!env_enabled("STRATA_INK_KVQ")) return false;
+    const char* s = std::getenv("STRATA_INK_KVQ_STAGE");
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const long stage = std::strtol(s, &end, 10);
+    if (end == s || (end && *end != '\0')) return false;
+    return stage >= 3;
+}
+
+enum class PrefetchMode { Sync, Async };
+enum class GraphMode { Auto, Segment, Uncaptured };
+
+struct Selectors {
+    PrefetchMode prefetch = PrefetchMode::Async;  // default at STAGE>=3
+    GraphMode graph = GraphMode::Auto;            // default: auto -> uncaptured
+    bool prefetch_known = true;                   // false = unrecognised value
+    bool graph_known = true;
+};
+
+inline bool ieq_ci(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+// Unset/"" -> the STAGE>=3 default (Async).  "async" -> Async, "sync" ->
+// Sync (Stage 2 behaviour exactly).  Anything else -> Sync and known=false:
+// an unrecognised selector must not turn on the new machinery.
+inline PrefetchMode parse_prefetch(const char* v, bool* known = nullptr) noexcept {
+    if (known) *known = true;
+    if (!v || !*v) return PrefetchMode::Async;
+    if (ieq_ci(v, "async")) return PrefetchMode::Async;
+    if (ieq_ci(v, "sync")) return PrefetchMode::Sync;
+    if (known) *known = false;
+    return PrefetchMode::Sync;
+}
+
+// Unset/""/"auto" -> Auto, "segment" -> Segment, "uncaptured" -> Uncaptured.
+// Anything else -> Auto and known=false (auto resolves like uncaptured; the
+// backend logs the unrecognised value).
+inline GraphMode parse_graph(const char* v, bool* known = nullptr) noexcept {
+    if (known) *known = true;
+    if (!v || !*v || ieq_ci(v, "auto")) return GraphMode::Auto;
+    if (ieq_ci(v, "segment")) return GraphMode::Segment;
+    if (ieq_ci(v, "uncaptured")) return GraphMode::Uncaptured;
+    if (known) *known = false;
+    return GraphMode::Auto;
+}
+
+inline const char* prefetch_name(PrefetchMode m) noexcept {
+    return m == PrefetchMode::Async ? "async" : "sync";
+}
+inline const char* graph_name(GraphMode m) noexcept {
+    return m == GraphMode::Segment ? "segment" : (m == GraphMode::Uncaptured ? "uncaptured" : "auto");
+}
+
+inline Selectors selectors_from_env() noexcept {
+    Selectors s;
+    s.prefetch = parse_prefetch(std::getenv("STRATA_INK_KVQ_PREFETCH"), &s.prefetch_known);
+    s.graph = parse_graph(std::getenv("STRATA_INK_KVQ_GRAPH"), &s.graph_known);
+    return s;
+}
+
+// ---- candidate sets and the deterministic prefetch plan --------------------
+// The candidate set a visit's lookahead produced: for each kv head, the
+// per-chunk top-`quota` lists exactly as k_kvq_candidates emitted them
+// (chunk ascending, then rank), with the score that ranked them.  Negative
+// rows are empty slots.
+struct CandidateSet {
+    int n_chunks = 0;   // fitted chunks (kvq2_fitted_rows_ / 8192)
+    int quota = 0;      // candidates emitted per chunk (kCandCap / n_chunks)
+    int n_heads = kHeads;
+    int32_t rows[kHeads][kCandCap];
+    float scores[kHeads][kCandCap];
+
+    void clear() noexcept {
+        for (int h = 0; h < kHeads; ++h) {
+            for (int i = 0; i < kCandCap; ++i) {
+                rows[h][i] = -1;
+                scores[h][i] = 0.0f;
+            }
+        }
+    }
+    int entries_per_head() const noexcept { return n_chunks * quota; }
+    int total_entries() const noexcept { return n_heads * entries_per_head(); }
+};
+
+// The plan: for each kv head, the rows newly admitted (in admission order) and
+// their slots.  `staged` says whether the worker managed to stage the row
+// images; if it did not (FORCE_MISS, or a failed read), every plan row is
+// fetched synchronously at the join with the unchanged Stage 2 gather kernel.
+struct PrefetchPlan {
+    int visit = -1;
+    uint64_t gen = 0;
+    bool valid = false;
+    bool staged = false;
+    int n_heads = kHeads;
+    int32_t count[kHeads];
+    int32_t rows[kHeads][kCandCap];
+    int32_t slots[kHeads][kCandCap];
+    int rows_total = 0;
+    size_t bytes_total = 0;
+
+    void clear() noexcept {
+        visit = -1;
+        gen = 0;
+        valid = false;
+        staged = false;
+        rows_total = 0;
+        bytes_total = 0;
+        for (int h = 0; h < kHeads; ++h) {
+            count[h] = 0;
+            for (int i = 0; i < kCandCap; ++i) {
+                rows[h][i] = -1;
+                slots[h][i] = -1;
+            }
+        }
+    }
+    bool empty() const noexcept { return rows_total <= 0; }
+};
+
+// Merge one head's per-chunk candidate lists by (score desc, row asc) --
+// the same total order Stage 2 used -- then LRU-admit in that order.
+//
+// Pure function of (in, res state) and of nothing else.  `res` is mutated
+// exactly as the decode path's plan step always mutated it.  With
+// `force_miss` the plan is still computed (identical rows/slots) but `staged`
+// is false, which is the PC equivalence hook: same plan, synchronous
+// transport.
+inline void plan_prefetch(const CandidateSet& in, kvq2::ResidentSet& res, PrefetchPlan& out,
+                          bool force_miss) {
+    out.clear();
+    out.visit = -1;
+    out.valid = true;
+    out.staged = !force_miss;
+    out.n_heads = in.n_heads;
+    const int nec = in.entries_per_head();
+    struct Cand {
+        float s;
+        int32_t r;
+    };
+    Cand merged[kCandCap];
+    int32_t cand[kCandCap];
+    for (int kh = 0; kh < in.n_heads; ++kh) {
+        int n = 0;
+        for (int i = 0; i < nec && i < kCandCap; ++i) {
+            const int32_t r = in.rows[kh][i];
+            if (r < 0) continue;
+            merged[n].s = in.scores[kh][i];
+            merged[n].r = r;
+            ++n;
+        }
+        std::sort(merged, merged + n, [](const Cand& a, const Cand& b) {
+            if (a.s != b.s) return a.s > b.s;
+            return a.r < b.r;
+        });
+        for (int i = 0; i < n; ++i) cand[i] = merged[i].r;
+        std::vector<kvq2::ResidentSet::Fetch> fetch;
+        res.plan(kh, cand, n, fetch);
+        const int cnt = static_cast<int>(fetch.size());
+        out.count[kh] = cnt;
+        for (int i = 0; i < cnt; ++i) {
+            out.rows[kh][i] = fetch[static_cast<size_t>(i)].row;
+            out.slots[kh][i] = fetch[static_cast<size_t>(i)].slot;
+        }
+        out.rows_total += cnt;
+    }
+    out.bytes_total = static_cast<size_t>(out.rows_total) * kRowBytes;
+}
+
+// The exact 264-byte resident row image k_kvq_gather_resident writes:
+// K codes (128 B), V codes (128 B), exact K scale (f32), exact V scale (f32).
+// Bytes 264..271 are padding and are deliberately not touched.
+inline void stage_resident_row(const uint8_t* k_row_head, const uint8_t* v_row_head,
+                               float k_scale, float v_scale, uint8_t* dst) noexcept {
+    std::memcpy(dst, k_row_head, static_cast<size_t>(kvq2::kHeadDim));
+    std::memcpy(dst + kvq2::kHeadDim, v_row_head, static_cast<size_t>(kvq2::kHeadDim));
+    std::memcpy(dst + 2 * kvq2::kHeadDim, &k_scale, sizeof(float));
+    std::memcpy(dst + 2 * kvq2::kHeadDim + sizeof(float), &v_scale, sizeof(float));
+}
+
+// Gate-ON-only counters for the PC protocol (iv): prefetch traffic actually
+// moved.  Nothing here is read with the gate off.
+struct PrefetchCounters {
+    uint64_t tokens = 0;
+    uint64_t plans = 0;
+    uint64_t staged_rows = 0;
+    uint64_t staged_bytes = 0;
+    uint64_t sync_rows = 0;      // plan rows fetched synchronously at the join
+    uint64_t abandoned = 0;      // joins that fell back to Stage 2 sync selection
+    uint64_t forced_miss = 0;    // plans published with staged=false on purpose
+    uint64_t max_plan_rows = 0;
+};
+
+}  // namespace kvq3
 }  // namespace ink2
