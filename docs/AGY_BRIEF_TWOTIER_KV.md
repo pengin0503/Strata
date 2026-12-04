@@ -34,7 +34,8 @@ implementation in `src/llama-kvq-*.{h,cpp}` and
 reference; port the design, do not vendor the repo.
 Machine: Ryzen 7 9700X, 32 GB DDR5, RX 7800 XT (gfx1101, 16 GB VRAM,
 PCIe 4.0 x16), Windows 11. Engine: this repo's Strata Inkling engine,
-landing branch `ink-opt/twotier-kv` (create from `rx7800xt-opt` tip).
+working branch `ink-opt/all` — check it out and work there; it
+already contains Stages 0–2 (do NOT create a new branch).
 
 Budget: per-stage budgets in each stage header. When a stage budget is
 exhausted, stop, bring PROGRESS.md and SUMMARY.md up to date, and end
@@ -46,7 +47,7 @@ with `TASK_BLOCKED: budget exhausted`.
 a PC agy session working from this brief alone.** Read this section
 first; it is the current state of the programme.
 
-### Landed on `ink-opt/twotier-kv` (verified, contents-API readback)
+### Landed on `ink-opt/twotier-kv` (verified, contents-API readback; merged into `ink-opt/all` on 2026-12-04 — the `ink-opt/twotier-kv` branch is deleted, and all SHAs below are ancestors of `ink-opt/all`)
 
 | Commit | Content |
 |---|---|
@@ -64,10 +65,10 @@ in the A/B session below is the first compile gate for Stages 1–2.
 
 A VM-side Stage 3 run was stopped by pen mid-Step 3.2 (24:45 of its
 480-min budget). Its partial code is **unverified and was NOT
-landed** (an uncommitted diff in the VM workdir, exported as
-`stage3-partial.patch` there; ask pen/Muse for it if wanted — the
-findings below are the resumable asset and are sufficient to redo
-the step cleanly). Step status:
+landed** (an uncommitted diff in the VM workdir, preserved in this
+repo as `docs/research/kvq-stage3-partial.patch` — unverified,
+reference only; the findings below are the resumable asset and are
+sufficient to redo the step cleanly). Step status:
 
 - **Step 3.1 (design survey): findings recorded** (below). The
   write-up into `docs/research/kvq-stage3-results.md` is still owed.
@@ -429,7 +430,7 @@ Deliverable: `docs/research/kvq-stage4-results.md` + raw logs.
 1. The stage results MD under `docs/research/` (raw numbers verbatim).
 2. Raw timing/KLD logs next to each results MD.
 3. `PROGRESS.md` / `SUMMARY.md` in the working directory per the rules.
-4. Commits on `ink-opt/twotier-kv` only; nothing pushed to
+4. Commits on `ink-opt/all` only; nothing pushed to
    `rx7800xt-opt` or main.
 
 End your final message with exactly `TASK_DONE` — or
