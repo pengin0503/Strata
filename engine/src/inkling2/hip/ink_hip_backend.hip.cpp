@@ -14,6 +14,7 @@
 #include "ink_backend.h"
 #include "ink_gguf_transcode.h"
 #include "../ink_cold_store.hpp"
+#include "../ink_kvq_store.h"
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
 #include "ink_hip_tree.hip.h"
@@ -1079,6 +1080,9 @@ public:
         check780_ = dec780 && moe_fixed_shape_ && attn_gqa3_;
         if (const char* ev = std::getenv("STRATA_INK_CHECK_780M"); ev && *ev) check780_ = (ev[0] != '0') && moe_fixed_shape_ && attn_gqa3_;
         if (const char* ev = std::getenv("STRATA_INK_DFLASH2_COST"); ev && *ev) df2_cost_on_ = (ev[0] != '0');
+        // kvq Stage 1: decide the gate and reserve the shared prefill scratch BEFORE the expert arena is sized, so the
+        // planner sees that VRAM. Gate OFF: no call, no allocation, no log.
+        (void)kvq_enable(err);
         if (blaslt_.ready() && blaslt_moe_min_b_ < 999999) {
             const size_t w13_b = static_cast<size_t>(2 * c_.inter) * c_.hidden * sizeof(half_t);
             const size_t w2_b  = static_cast<size_t>(c_.hidden) * c_.inter * sizeof(half_t);
@@ -2576,6 +2580,11 @@ public:
                      what, pages, static_cast<double>(need) / 1048576.0, ctx);
     }
 
+    // kvq Stage 1: global pools reserve only one reference chunk of pages (not the whole context) while the exact
+    // history lives in pinned host RAM; kKvqVisits is the 8 global visits of Inkling-2 Mini.
+    static constexpr int kKvqGlobalPresizeCapPages = 128;
+    static constexpr int kKvqVisits = 8;
+
     void presize_kv(int max_ctx) {
         if (mem_info_.is_uma || r9700_ != nullptr) return;
         int target_ctx = max_ctx;
@@ -2585,13 +2594,418 @@ public:
         }
         const size_t reserve = kv_presize_reserve_bytes();
         if (!glob_pools_.empty() && target_ctx > 0) {
-            const int pages = std::min(glob_pools_[0].max_pages_per_slot,
-                                       (target_ctx + kKvPageTokens - 1) / kKvPageTokens);
+            int pages = std::min(glob_pools_[0].max_pages_per_slot,
+                                 (target_ctx + kKvPageTokens - 1) / kKvPageTokens);
+            // kvq Stage 1: the exact global history lives in pinned host RAM during prefill, so the global pools
+            // reserve only a page cap here instead of the whole context. Hydration at prompt end grows them to the
+            // rows the decode path actually reads. Gate OFF keeps today's page count byte-for-byte.
+            if (kvq_stage1_) pages = std::min(pages, kKvqGlobalPresizeCapPages);
             presize_pool_group(glob_pools_, pages, reserve, "Global", target_ctx);
         }
         if (!swa_pools_.empty()) {
             presize_pool_group(swa_pools_, swa_pools_[0].max_pages_per_slot, reserve, "SWA", max_ctx);
         }
+    }
+
+    // =====================================================================
+    // kvq Stage 1: exact tier in pinned host RAM + prefill layer streaming
+    // =====================================================================
+    // All of this is inert unless STRATA_INK_KVQ=1 AND STRATA_INK_KVQ_STAGE>=1
+    // passed kvq_enable(). With the gate OFF no store, scratch, page table,
+    // stream, event, copy or log line from this block exists.
+    static void* kvq_pinned_alloc(size_t bytes, void* /*ctx*/) {
+        void* p = nullptr;
+        unsigned int flags = hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+        flags |= hipHostMallocCoherent;
+#endif
+        if (hipHostMalloc(&p, bytes, flags) != hipSuccess) {
+            (void)hipGetLastError();
+            p = nullptr;
+#ifdef hipHostMallocCoherent
+            if (hipHostMalloc(&p, bytes, hipHostMallocMapped) != hipSuccess) {
+                (void)hipGetLastError();
+                p = nullptr;
+            }
+#endif
+        }
+        return p;
+    }
+    static void kvq_pinned_free(void* p, void* /*ctx*/) {
+        if (p) (void)hipHostFree(p);
+    }
+
+    void kvq_release_device_resources() {
+        if (stream_) (void)hipStreamSynchronize(stream_);
+        if (kvq_copy_stream_) (void)hipStreamSynchronize(kvq_copy_stream_);
+        free_gpu_buffer(kvq_scratch_k_);
+        free_gpu_buffer(kvq_scratch_v_);
+        free_gpu_buffer(kvq_scratch_ks_);
+        free_gpu_buffer(kvq_scratch_vs_);
+        free_gpu_buffer(kvq_pt_);
+        for (int i = 0; i < kKvqVisits; ++i) {
+            if (kvq_ev_attn_[i]) { (void)hipEventDestroy(kvq_ev_attn_[i]); kvq_ev_attn_[i] = nullptr; }
+            if (kvq_ev_ready_[i]) { (void)hipEventDestroy(kvq_ev_ready_[i]); kvq_ev_ready_[i] = nullptr; }
+        }
+        if (kvq_copy_stream_) { (void)hipStreamDestroy(kvq_copy_stream_); kvq_copy_stream_ = nullptr; }
+        kvq_view_ = VisitKvPool{};
+    }
+
+    // Decide once, at init, whether the Stage 1 gate can run on this session.
+    // Every unsupported combination fails closed to the exact fp8 path with one
+    // log line and zero behavioural change.
+    bool kvq_enable(std::string& /*err*/) {
+        if (!ink2::kvq::stage1_gate()) return true;  // fully inert
+        auto disable = [&](const char* why) {
+            kvq_stage1_ = false;
+            std::fprintf(stderr, "[ink-kvq] Stage 1 requested but not used: %s; staying on the exact fp8 path\n", why);
+            return true;
+        };
+        if (max_slots_ != 1) return disable("parallel > 1 (Stage 1 is a single-sequence port)");
+        if (ep2_active_ || gpu1_id_ >= 0) return disable("multi-GPU EP2");
+        if (r9700_ || halo_) return disable("R9700 / Strix Halo opt-in path");
+        if (prompt780_) return disable("3-head prompt kernel");
+        if (default_kv_dtype_ != KvDtype::FP8_E4M3) return disable("KV format is not fp8");
+        if (c_.n_kv * c_.head_dim != ink2::kvq::kKvDim) return disable("unexpected KV geometry");
+        if (c_.n_global_visits <= 0) return disable("no global visits");
+        if (c_.n_global_visits != kKvqVisits) return disable("unexpected global visit count");
+        if (max_ctx_ > 262144) return disable("context above 256K (Stage 1 target is <= 256K)");
+
+        std::string serr;
+        if (!kvq_store_.init(c_.n_global_visits, max_ctx_, ink2::kvq::kChunkRows, kvq_pinned_alloc,
+                             kvq_pinned_free, nullptr, serr)) {
+            return disable(serr.empty() ? "host store init" : serr.c_str());
+        }
+        const int pages = (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens;
+        const size_t rows = static_cast<size_t>(pages) * static_cast<size_t>(kKvPageTokens);
+        const size_t k_bytes = rows * static_cast<size_t>(ink2::kvq::kKvDim);
+        const size_t s_bytes = rows * sizeof(float);
+        if (alloc_gpu_buffer(kvq_scratch_k_, k_bytes, false) != hipSuccess ||
+            alloc_gpu_buffer(kvq_scratch_v_, k_bytes, false) != hipSuccess ||
+            alloc_gpu_buffer(kvq_scratch_ks_, s_bytes, false) != hipSuccess ||
+            alloc_gpu_buffer(kvq_scratch_vs_, s_bytes, false) != hipSuccess) {
+            (void)hipGetLastError();
+            kvq_release_device_resources();
+            return disable("prefill scratch allocation");
+        }
+        std::vector<int32_t> ident(static_cast<size_t>(max_slots_) * static_cast<size_t>(pages));
+        for (int s = 0; s < max_slots_; ++s)
+            for (int p = 0; p < pages; ++p) ident[static_cast<size_t>(s) * pages + p] = p;
+        if (alloc_gpu_buffer(kvq_pt_, ident.size() * sizeof(int32_t), false) != hipSuccess) {
+            (void)hipGetLastError();
+            kvq_release_device_resources();
+            return disable("identity page table allocation");
+        }
+        // Synchronous: the source vector dies when this function returns.
+        if (!hip_ok(hipMemcpy(kvq_pt_.dev_ptr, ident.data(), ident.size() * sizeof(int32_t),
+                              hipMemcpyHostToDevice), "kvq identity pt", serr)) {
+            (void)serr;
+            kvq_release_device_resources();
+            return disable("identity page table upload");
+        }
+        if (hipStreamCreateWithFlags(&kvq_copy_stream_, hipStreamNonBlocking) != hipSuccess) {
+            (void)hipGetLastError();
+            kvq_release_device_resources();
+            return disable("copy stream creation");
+        }
+        for (int i = 0; i < kKvqVisits; ++i) {
+            if (hipEventCreateWithFlags(&kvq_ev_attn_[i], hipEventDisableTiming) != hipSuccess ||
+                hipEventCreateWithFlags(&kvq_ev_ready_[i], hipEventDisableTiming) != hipSuccess) {
+                (void)hipGetLastError();
+                kvq_release_device_resources();
+                return disable("copy event creation");
+            }
+        }
+        kvq_view_ = VisitKvPool{};
+        kvq_view_.is_swa = false;
+        kvq_view_.is_fp8 = true;
+        kvq_view_.is_uma = false;
+        kvq_view_.host_offload = false;
+        kvq_view_.max_slots = max_slots_;
+        kvq_view_.max_pages_per_slot = pages;
+        kvq_view_.kv_dim = ink2::kvq::kKvDim;
+        kvq_view_.cap_pages = pages;
+        kvq_view_.used_pages = 0;
+        kvq_view_.d_pt.dev_ptr = kvq_pt_.dev_ptr;
+        kvq_view_.d_pt.bytes = kvq_pt_.bytes;
+        kvq_view_.k_pool.dev_ptr = kvq_scratch_k_.dev_ptr;
+        kvq_view_.v_pool.dev_ptr = kvq_scratch_v_.dev_ptr;
+        kvq_view_.k_scales.dev_ptr = kvq_scratch_ks_.dev_ptr;
+        kvq_view_.v_scales.dev_ptr = kvq_scratch_vs_.dev_ptr;
+        kvq_prompt_hint_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_prefix_rows_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_usable_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_hydrated_.assign(static_cast<size_t>(max_slots_), 0);
+        kvq_stage1_ = true;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 1 ON: %d global visits exact KV -> chunked pinned host store; shared %zu-row "
+                     "prefill scratch (%.1f MiB), global presize cap %d pages/visit\n",
+                     c_.n_global_visits, rows,
+                     static_cast<double>(kvq_scratch_k_.bytes + kvq_scratch_v_.bytes + kvq_scratch_ks_.bytes +
+                                         kvq_scratch_vs_.bytes) / 1048576.0,
+                     kKvqGlobalPresizeCapPages);
+        return true;
+    }
+
+    void kvq_reserve_prompt(int slot, int prompt_len) {
+        if (!kvq_stage1_ || slot < 0 || slot >= max_slots_) return;
+        if (prompt_len <= 0 || prompt_len > max_ctx_) {
+            kvq_usable_[slot] = 0;
+            std::fprintf(stderr, "[ink-kvq] slot %d: prompt length %d outside the gate, staying on the exact fp8 path\n",
+                         slot, prompt_len);
+            return;
+        }
+        std::string e;
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            if (!kvq_store_.reserve_rows(g, prompt_len, e)) {
+                kvq_stage1_ = false;
+                kvq_usable_[slot] = 0;
+                // No row of this request has been diverted yet; return the scratch and pinned chunks.
+                kvq_release_device_resources();
+                kvq_store_.release();
+                std::fprintf(stderr, "[ink-kvq] Stage 1 disabled: %s; staying on the exact fp8 path\n",
+                             e.empty() ? "pinned host reserve failed" : e.c_str());
+                return;
+            }
+        }
+        kvq_prompt_hint_[slot] = prompt_len;
+        kvq_prefix_rows_[slot] = 0;
+        kvq_usable_[slot] = 1;
+        kvq_hydrated_[slot] = 0;
+        std::fprintf(stderr, "[ink-kvq] slot %d: %d rows x %d global visits reserved in pinned host RAM (%.1f MiB)\n",
+                     slot, prompt_len, c_.n_global_visits,
+                     static_cast<double>(kvq_store_.pinned_bytes()) / 1048576.0);
+    }
+
+    // Copy one global visit's exact rows [row0,row0+n) from the pinned store
+    // into a device buffer whose row 0 corresponds to store row row0.
+    bool kvq_store_rows_to_device(int g, int row0, int n, uint8_t* dk, uint8_t* dv, float* dks, float* dvs,
+                                  std::string& err) {
+        int pos = row0;
+        const int end = row0 + n;
+        while (pos < end) {
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (!c) {
+                err = "[ink-kvq] host store chunk missing";
+                return false;
+            }
+            const int off = kvq_store_.to_row_in_chunk(pos);
+            const int take = std::min(end - pos, kvq_store_.chunk_rows() - off);
+            const size_t dst = static_cast<size_t>(pos - row0) * ink2::kvq::kKvDim;
+            const size_t src = static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(dk + dst, c->k + src, static_cast<size_t>(take) * ink2::kvq::kKvDim,
+                                       hipMemcpyHostToDevice, stream_), "kvq store K H2D", err) ||
+                !hip_ok(hipMemcpyAsync(dv + dst, c->v + src, static_cast<size_t>(take) * ink2::kvq::kKvDim,
+                                       hipMemcpyHostToDevice, stream_), "kvq store V H2D", err) ||
+                !hip_ok(hipMemcpyAsync(dks + (pos - row0), c->k_scale + off, static_cast<size_t>(take) * sizeof(float),
+                                       hipMemcpyHostToDevice, stream_), "kvq store KS H2D", err) ||
+                !hip_ok(hipMemcpyAsync(dvs + (pos - row0), c->v_scale + off, static_cast<size_t>(take) * sizeof(float),
+                                       hipMemcpyHostToDevice, stream_), "kvq store VS H2D", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // Stream one global visit's exact history [0,rows) into the shared scratch.
+    bool kvq_stream_history_to_scratch(int g, int rows, hipStream_t st, std::string& err) {
+        if (rows <= 0) return true;
+        if (!kvq_store_.has_rows(g, rows)) {
+            err = "[ink-kvq] host store has no rows for the streamed history";
+            return false;
+        }
+        int pos = 0;
+        while (pos < rows) {
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (!c) {
+                err = "[ink-kvq] host store chunk missing";
+                return false;
+            }
+            const int off = kvq_store_.to_row_in_chunk(pos);
+            const int take = std::min(rows - pos, kvq_store_.chunk_rows() - off);
+            const size_t dst = static_cast<size_t>(pos) * ink2::kvq::kKvDim;
+            const size_t src = static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(kvq_scratch_k_.dev_ptr + dst, c->k + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyHostToDevice, st),
+                        "kvq history K H2D", err) ||
+                !hip_ok(hipMemcpyAsync(kvq_scratch_v_.dev_ptr + dst, c->v + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyHostToDevice, st),
+                        "kvq history V H2D", err) ||
+                !hip_ok(hipMemcpyAsync(reinterpret_cast<float*>(kvq_scratch_ks_.dev_ptr) + pos, c->k_scale + off,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyHostToDevice, st),
+                        "kvq history KS H2D", err) ||
+                !hip_ok(hipMemcpyAsync(reinterpret_cast<float*>(kvq_scratch_vs_.dev_ptr) + pos, c->v_scale + off,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyHostToDevice, st),
+                        "kvq history VS H2D", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // Write the rows the FP8 store kernel just produced in the scratch back to
+    // the pinned exact tier (the bytes are preserved verbatim).
+    bool kvq_scratch_rows_to_store(int g, int pos0, int n, hipStream_t st, std::string& err) {
+        int pos = pos0;
+        const int end = pos0 + n;
+        while (pos < end) {
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (!c) {
+                err = "[ink-kvq] host store chunk missing";
+                return false;
+            }
+            const int off = kvq_store_.to_row_in_chunk(pos);
+            const int take = std::min(end - pos, kvq_store_.chunk_rows() - off);
+            const size_t src = static_cast<size_t>(pos) * ink2::kvq::kKvDim;
+            const size_t dst = static_cast<size_t>(off) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(c->k + dst, kvq_scratch_k_.dev_ptr + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq store K D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v + dst, kvq_scratch_v_.dev_ptr + src,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq store V D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->k_scale + off, reinterpret_cast<const float*>(kvq_scratch_ks_.dev_ptr) + pos,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq store KS D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v_scale + off, reinterpret_cast<const float*>(kvq_scratch_vs_.dev_ptr) + pos,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq store VS D2H", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // A fallback batch wrote its rows to the VRAM pool (B < 64 / non-contiguous).
+    // Mirror exactly those rows into the store so later streamed chunks and the
+    // prompt-end hydration see a complete history.
+    bool kvq_mirror_pool_rows_to_store(int g, int slot, int pos0, int n, hipStream_t st, std::string& err) {
+        if (g < 0 || g >= static_cast<int>(glob_pools_.size())) {
+            err = "[ink-kvq] global pool missing";
+            return false;
+        }
+        const VisitKvPool& p = glob_pools_[g];
+        int pos = pos0;
+        const int end = pos0 + n;
+        while (pos < end) {
+            const int lp = pos / kKvPageTokens;
+            const int off = pos % kKvPageTokens;
+            const int take = std::min(end - pos, kKvPageTokens - off);
+            const int32_t phys = p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp];
+            const ink2::kvq::Chunk* c = kvq_store_.chunk_at(g, pos);
+            if (phys < 0 || !c) {
+                err = "[ink-kvq] cannot mirror a fallback batch (page not mapped)";
+                return false;
+            }
+            const int coff = kvq_store_.to_row_in_chunk(pos);
+            const size_t src_row = static_cast<size_t>(phys) * kKvPageTokens + off;
+            const size_t dst = static_cast<size_t>(coff) * ink2::kvq::kKvDim;
+            if (!hip_ok(hipMemcpyAsync(c->k + dst,
+                                       static_cast<const uint8_t*>(p.k_pool.dev_ptr) + src_row * ink2::kvq::kKvDim,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq mirror K D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v + dst,
+                                       static_cast<const uint8_t*>(p.v_pool.dev_ptr) + src_row * ink2::kvq::kKvDim,
+                                       static_cast<size_t>(take) * ink2::kvq::kKvDim, hipMemcpyDeviceToHost, st),
+                        "kvq mirror V D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->k_scale + coff,
+                                       reinterpret_cast<const float*>(p.k_scales.dev_ptr) + src_row,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq mirror KS D2H", err) ||
+                !hip_ok(hipMemcpyAsync(c->v_scale + coff,
+                                       reinterpret_cast<const float*>(p.v_scales.dev_ptr) + src_row,
+                                       static_cast<size_t>(take) * sizeof(float), hipMemcpyDeviceToHost, st),
+                        "kvq mirror VS D2H", err)) {
+                return false;
+            }
+            pos += take;
+        }
+        return true;
+    }
+
+    // At prompt end: put every exact global row back into the VRAM pools so
+    // decode runs the unchanged fp8 path over the same bytes.
+    bool kvq_hydrate_slot(int slot, int rows, std::string& err) {
+        if (slot < 0 || slot >= max_slots_ || rows <= 0) return true;
+        if (rows > kvq_prefix_rows_[slot]) {
+            err = "[ink-kvq] cannot hydrate rows this request has not written";
+            return false;
+        }
+        // The exact rows may have been queued D2H on the copy stream by a fast chunk; never read the store early.
+        if (kvq_copy_stream_ && !hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq hydrate waits copies", err)) return false;
+        const int pages = (rows + kKvPageTokens - 1) / kKvPageTokens;
+        for (int g = 0; g < c_.n_global_visits; ++g) {
+            if (!kvq_store_.has_rows(g, rows)) {
+                err = "[ink-kvq] cannot hydrate: host store incomplete";
+                return false;
+            }
+            VisitKvPool& p = glob_pools_[g];
+            for (int lp = 0; lp < pages; ++lp) {
+                if (!p.ensure_page(slot, lp, stream_, err)) return false;
+            }
+            if (!p.sync_pt(stream_, err)) return false;
+            int lp = 0;
+            while (lp < pages) {
+                const int32_t phys0 = p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp];
+                if (phys0 < 0) {
+                    err = "[ink-kvq] hydrate page table hole";
+                    return false;
+                }
+                int run = 1;
+                while (lp + run < pages &&
+                       p.h_pt[static_cast<size_t>(slot) * p.max_pages_per_slot + lp + run] == phys0 + run) {
+                    ++run;
+                }
+                const int r0 = lp * kKvPageTokens;
+                const int r1 = std::min(rows, (lp + run) * kKvPageTokens);
+                uint8_t* dk = static_cast<uint8_t*>(p.k_pool.dev_ptr) +
+                              static_cast<size_t>(phys0) * kKvPageTokens * ink2::kvq::kKvDim;
+                uint8_t* dv = static_cast<uint8_t*>(p.v_pool.dev_ptr) +
+                              static_cast<size_t>(phys0) * kKvPageTokens * ink2::kvq::kKvDim;
+                float* dks = reinterpret_cast<float*>(p.k_scales.dev_ptr) +
+                             static_cast<size_t>(phys0) * kKvPageTokens;
+                float* dvs = reinterpret_cast<float*>(p.v_scales.dev_ptr) +
+                             static_cast<size_t>(phys0) * kKvPageTokens;
+                if (!kvq_store_rows_to_device(g, r0, r1 - r0, dk, dv, dks, dvs, err)) return false;
+                lp += run;
+            }
+        }
+        return true;
+    }
+
+    bool kvq_finish_prefill(int slot, int rows, bool mirror_fallback, int pos0, int n, std::string& err) {
+        if (!kvq_stage1_ || slot < 0 || slot >= max_slots_ || !kvq_usable_[slot] || kvq_hydrated_[slot]) return true;
+        if (mirror_fallback) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq_mirror_pool_rows_to_store(g, slot, pos0, n, kvq_copy_stream_, err)) return false;
+            }
+        }
+        if (!hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq copy drain", err)) return false;
+        if (!kvq_hydrate_slot(slot, rows, err)) return false;
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq hydrate drain", err)) return false;
+        kvq_hydrated_[slot] = 1;
+        std::fprintf(stderr,
+                     "[ink-kvq] slot %d: prompt complete, %d exact rows x %d visits hydrated to the VRAM fp8 pools "
+                     "for the unchanged decode path\n",
+                     slot, rows, c_.n_global_visits);
+        return true;
+    }
+
+    // Any kvq failure after rows were diverted must first restore the pool from
+    // the host store, then turn the gate off. Never produce different output.
+    bool kvq_fail_closed(int slot, int rows, const char* why, std::string& err) {
+        if (!kvq_stage1_) return true;
+        std::fprintf(stderr, "[ink-kvq] Stage 1 disabled (%s); restoring the exact fp8 pools from the host store\n", why);
+        kvq_stage1_ = false;
+        kvq_usable_[slot] = 0;
+        if (!hip_ok(hipStreamSynchronize(kvq_copy_stream_), "kvq fail-close copy drain", err)) return false;
+        if (!kvq_hydrate_slot(slot, rows, err)) return false;
+        if (!hip_ok(hipStreamSynchronize(stream_), "kvq fail-close hydrate drain", err)) return false;
+        kvq_hydrated_[slot] = 1;
+        return true;
     }
 
     bool alloc_slot(int slot, int max_ctx, KvDtype /*kv_dtype*/, std::string& err) override {
@@ -2621,6 +3035,12 @@ public:
         for (auto& p : swa_pools_) p.free_slot_pages(slot);
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
+        if (!kvq_prompt_hint_.empty() && slot < static_cast<int>(kvq_prompt_hint_.size())) {
+            kvq_prompt_hint_[slot] = 0;
+            kvq_prefix_rows_[slot] = 0;
+            kvq_usable_[slot] = 0;
+            kvq_hydrated_[slot] = 0;
+        }
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // its SWA pages are unmapped
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
@@ -2647,6 +3067,12 @@ public:
         sl.tree_cool_rem = 0;
         clear_slot_sconv(slot);
         if (slot < static_cast<int>(ckpts_.size())) ckpts_[slot].valid = false;  // as in the CPU and CUDA backends
+        if (!kvq_prompt_hint_.empty() && slot < static_cast<int>(kvq_prompt_hint_.size())) {
+            kvq_prompt_hint_[slot] = 0;
+            kvq_prefix_rows_[slot] = 0;
+            kvq_usable_[slot] = 0;
+            kvq_hydrated_[slot] = 0;
+        }
         if (r9700_) {
             if (slot < static_cast<int>(r9700_->pld.size())) r9700_->pld[slot].clear();
             if (slot < static_cast<int>(r9700_->pend_ckpt.size())) r9700_->pend_ckpt[slot].valid = false;
@@ -3176,6 +3602,9 @@ public:
 
     void hint_prompt_len(int slot, int prompt_len) override {
         if (has_df2_) df2_->hint_prompt(slot, prompt_len);
+        // kvq Stage 1: allocate the pinned exact-tier chunks for this prompt here, before prefill and never on the
+        // decode thread. A failure disables the gate for the session and leaves the exact fp8 path untouched.
+        if (kvq_stage1_) kvq_reserve_prompt(slot, prompt_len);
         // R9700 FP8 rows and the DFlash 2 drafter: FP8 prompt rows change the taps the drafter reads (acceptance fell 5 to 15 points on p620), so while the drafter runs
         // (up to 16 slots) the FP8 trunk / MoE only read the prompt rows the drafter never looks at (older than its window before the prompt's end). STRATA_INK_R9700_FP8_TAIL=n
         // sets the length of the exact tail (default 2304, 0 = FP8 for every prompt row).
@@ -5563,6 +5992,8 @@ private:
         for (const auto& p : glob_pools_) tot += p.allocated_bytes();
         tot += d_sconv_k_all_.bytes + d_sconv_v_all_.bytes + d_sconv_attn_all_.bytes + d_sconv_mlp_all_.bytes;
         if (r9700_) tot += r9700_->allocated_bytes();
+        // kvq Stage 1: the shared prefill scratch is real VRAM; the arena plan must see it (gate OFF adds zero).
+        if (kvq_stage1_) tot += kvq_scratch_k_.bytes + kvq_scratch_v_.bytes + kvq_scratch_ks_.bytes + kvq_scratch_vs_.bytes + kvq_pt_.bytes;
         return tot;
     }
 
@@ -5956,6 +6387,71 @@ private:
             (void)hipMemcpyAsync(sc_grp_tok_.dev_ptr, h_grp_tok.data(), h_grp_tok.size() * 4, hipMemcpyHostToDevice, stream_);
         }
 
+        // ---- kvq Stage 1 gate decision for this batch (fully inert when kvq_stage1_ is false) ----
+        const int kvq_s0 = batch.slot_ids[0];
+        const int kvq_hint = (kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_prompt_hint_.size()))
+                                 ? kvq_prompt_hint_[kvq_s0] : 0;
+        bool kvq_contig = kvq_s0 >= 0 && kvq_s0 < max_slots_;
+        for (int b = 1; b < B && kvq_contig; ++b) {
+            if (batch.slot_ids[b] != kvq_s0 || batch.pos[b] != batch.pos[0] + b) kvq_contig = false;
+        }
+        // The store is only authoritative for rows this request wrote, in order. A restored prefix, a replay of an
+        // earlier position, or an un-hinted caller must not stream stale bytes from a previous request's chunks.
+        if (kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_usable_.size()) && kvq_usable_[kvq_s0] &&
+            !kvq_hydrated_[kvq_s0] && kvq_prefix_rows_[kvq_s0] != batch.pos[0]) {
+            const int have_rows = kvq_prefix_rows_[kvq_s0];
+            if (have_rows != 0) {
+                // A gap or a replay after rows were already diverted cannot be made exact; stop rather than guess.
+                err = "[ink-kvq] store prefix discontinuity (have " + std::to_string(have_rows) + ", batch starts at " +
+                      std::to_string(batch.pos[0]) + ")";
+                return false;
+            }
+            // No rows written by this request yet: the engine's own prefix state (pool / checkpoint) is authoritative.
+            kvq_usable_[kvq_s0] = 0;
+            std::fprintf(stderr,
+                         "[ink-kvq] slot %d: prefill starts at %d without store rows for this request "
+                         "(restored checkpoint / prefix reuse); staying on the exact fp8 path for this request\n",
+                         kvq_s0, batch.pos[0]);
+        }
+        const bool kvq_slot_live = kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_usable_.size()) &&
+                                   kvq_usable_[kvq_s0] && !kvq_hydrated_[kvq_s0];
+        const bool kvq_prefill_batch = kvq_slot_live && kvq_hint > 0 && batch.pos[0] >= 0 && batch.pos[0] < kvq_hint;
+        // Last-resort guard: a decode batch must never read a global pool that was left un-hydrated. The normal path
+        // finishes at the last prompt batch; if a caller reached decode without it, hydrate here (logged once).
+        if (kvq_slot_live && !kvq_prefill_batch && kvq_hint > 0 && batch.pos[0] >= kvq_hint) {
+            std::fprintf(stderr, "[ink-kvq] slot %d: decode reached before the prompt-end hook; hydrating now\n", kvq_s0);
+            if (!kvq_finish_prefill(kvq_s0, kvq_hint, false, 0, 0, err)) return false;
+        }
+        bool kvq_fast_prefill = kvq_prefill_batch && is_fp8 && B >= 64 && kvq_contig && !r9700_ && !halo_ && !prompt780_ &&
+                                batch.pos[0] + B <= kvq_hint;
+        if (kvq_fast_prefill) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq_store_.has_rows(g, batch.pos[0])) {
+                    kvq_fast_prefill = false;
+                    break;
+                }
+            }
+        }
+        // Rows of a fallback batch (B < 64 / non-contiguous) go to the pool and are mirrored into the store after
+        // the batch, so later streamed chunks and the prompt-end hydration see a complete exact history.
+        const bool kvq_mirror_batch = kvq_prefill_batch && !kvq_fast_prefill;
+        if (kvq_mirror_batch) {
+            static bool kvq_fallback_logged = false;
+            if (!kvq_fallback_logged) {
+                kvq_fallback_logged = true;
+                std::fprintf(stderr,
+                             "[ink-kvq] fallback prefill batch: B=%d contiguous=%d (the streaming path needs B>=64 and "
+                             "one contiguous slot); rows are mirrored into the exact store and the pool is hydrated on demand\n",
+                             B, static_cast<int>(kvq_contig));
+            }
+        }
+        const bool kvq_prefill_end = kvq_slot_live && kvq_hint > 0 && batch.pos[B - 1] + 1 >= kvq_hint;
+        // A fallback batch reads the WHOLE history through the pool, and earlier fast chunks never put that history in
+        // VRAM. Hydrate it from the exact store first; this is the only correct way to mix the two prefill paths.
+        if (kvq_mirror_batch && batch.pos[0] > 0) {
+            if (!kvq_hydrate_slot(kvq_s0, batch.pos[0], err)) return false;
+        }
+
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
         // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
         const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
@@ -5967,12 +6463,18 @@ private:
             for (int i = 0; i < c_.n_swa_visits; ++i) {
                 if (!swa_pools_[i].ensure_page(s, swa_lp, stream_, err, kv_headroom)) return false;
             }
-            for (int i = 0; i < c_.n_global_visits; ++i) {
-                if (!glob_pools_[i].ensure_page(s, glb_lp, stream_, err, kv_headroom)) return false;
+            // The gate fast path never touches the global VRAM pools: the scratch holds this chunk and the store
+            // holds the history. This is the allocation that used to starve the expert arena at long context.
+            if (!kvq_fast_prefill) {
+                for (int i = 0; i < c_.n_global_visits; ++i) {
+                    if (!glob_pools_[i].ensure_page(s, glb_lp, stream_, err, kv_headroom)) return false;
+                }
             }
         }
         for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return false;
-        for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return false;
+        if (!kvq_fast_prefill) {
+            for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return false;
+        }
 
         // Upload tiny batch descriptors
         (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, batch.slot_ids.data(), B * 4, hipMemcpyHostToDevice, stream_);
@@ -6341,12 +6843,15 @@ private:
         };
 
         int visit = 0;
+        int kvq_gseq = 0;
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
             pmark(0);
             maybe_tap(visit, cur);
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = c_.is_swa[ip] != 0;
             const int kv_slot = c_.visit_kv_slot[visit];
+            const bool kvq_gate_visit = kvq_fast_prefill && !is_swa;
+            const int kvq_g = (!is_swa) ? kvq_gseq++ : -1;
 
             // k1: AttnRes + optional loop controllers + input RMSNorm (zero unnecessary D2D copies + fused AttnRes+Norm!)
             float* q_in = in0;
@@ -6698,7 +7203,13 @@ private:
             const std::string r_sc_k = p + ".attn.rel_l2_clip.scale";
             const int q_sc_stride = (trunk_f32_.at(q_sc_k).bytes >= static_cast<size_t>(c_.n_head) * c_.head_dim * 4) ? c_.head_dim : 0;
             const int r_sc_stride = (trunk_f32_.at(r_sc_k).bytes >= static_cast<size_t>(c_.n_head) * c_.d_rel * 4) ? c_.d_rel : 0;
-            VisitKvPool& kvp = is_swa ? swa_pools_[kv_slot] : glob_pools_[kv_slot];
+            // Gate ON: a global visit reads/writes the shared scratch through the identity page table instead of the
+            // per-visit VRAM pool. The kernels and their arithmetic are byte-for-byte the same; only the addresses move.
+            VisitKvPool& kvp = is_swa ? swa_pools_[kv_slot] : (kvq_gate_visit ? kvq_view_ : glob_pools_[kv_slot]);
+            if (kvq_gate_visit && kvq_g >= 0 && kvq_g < kKvqVisits) {
+                // History for this visit was streamed during the previous visit's compute; wait before the store/attention.
+                if (!hip_ok(hipStreamWaitEvent(stream_, kvq_ev_ready_[kvq_g]), "kvq history wait", err)) return false;
+            }
             const int swa_w = is_swa ? c_.swa_win : 0;
             const int swa_r = is_swa ? swa_ring_ : 0;
             const bool use_r9700_chunk_attn =
@@ -7074,6 +7585,24 @@ private:
                     aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
             }
             }  // end else (!use_r9700_chunk_attn)
+
+            if (kvq_gate_visit && kvq_g >= 0 && kvq_g < kKvqVisits) {
+                // The attention kernel has finished with the scratch rows: write this visit's new exact rows to the
+                // pinned store on the copy stream, and stream the NEXT global visit's history into the same scratch.
+                // That copy overlaps this visit's O-proj / ShortConv / MoE.
+                if (!hip_ok(hipEventRecord(kvq_ev_attn_[kvq_g], stream_), "kvq attn event", err)) return false;
+                if (!hip_ok(hipStreamWaitEvent(kvq_copy_stream_, kvq_ev_attn_[kvq_g]), "kvq copy waits attn", err)) return false;
+                if (!kvq_scratch_rows_to_store(kv_slot, batch.pos[0], B, kvq_copy_stream_, err)) return false;
+                if (kvq_g + 1 < c_.n_global_visits) {
+                    int nv = visit + 1;
+                    while (nv < c_.n_visits && c_.visit_is_swa[nv]) ++nv;
+                    if (nv < c_.n_visits) {
+                        const int ng = c_.visit_kv_slot[nv];
+                        if (!kvq_stream_history_to_scratch(ng, batch.pos[0], kvq_copy_stream_, err)) return false;
+                    }
+                    if (!hip_ok(hipEventRecord(kvq_ev_ready_[kvq_g + 1], kvq_copy_stream_), "kvq next ready event", err)) return false;
+                }
+            }
 
             // O-proj + post-attention ShortConv + AttnRes block boundary rule (1-launch super-fused at B=1 distinct-slot!)
             if (visit == 0) { dbg_hash(196, aout, B, q_dim); dbg_hash(193, q, B, q_dim); dbg_hash(194, k_cv, B, kv_dim); dbg_hash(195, v_cv, B, kv_dim); dbg_hash(197, k_raw, B, kv_dim); dbg_hash(198, sinks, B, c_.n_head); dbg_hash(199, gatea, B, q_dim); dbg_hash(200, rbias, B, c_.n_head * c_.rel_extent); dbg_hash(201, r_raw, B, c_.n_head * c_.d_rel); }
@@ -8040,6 +8569,17 @@ private:
             return true;
         };
 
+        // kvq Stage 1: kick the first global visit's history H2D now; it overlaps the prelude / early SWA visits.
+        if (kvq_fast_prefill) {
+            int v0 = 0;
+            while (v0 < c_.n_visits && c_.visit_is_swa[v0]) ++v0;
+            if (v0 < c_.n_visits) {
+                const int g0 = c_.visit_kv_slot[v0];
+                if (!kvq_stream_history_to_scratch(g0, batch.pos[0], kvq_copy_stream_, err)) return false;
+                if (!hip_ok(hipEventRecord(kvq_ev_ready_[0], kvq_copy_stream_), "kvq first ready event", err)) return false;
+            }
+        }
+
         // 2. Execute all 48 virtual visits: Prelude (0..5) + Core (6..17 x 3 passes) + Coda (18..23)
         for (int ip = 0; ip < c_.core_start; ++ip) {
             if (!run_visit(ip, false)) return false;
@@ -8227,6 +8767,25 @@ private:
                 B, sum, unemb_ms, sum + unemb_ms, (sum + unemb_ms > 0.0 ? B * 1000.0 / (sum + unemb_ms) : 0.0),
                 p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7]);
             for (int i = 0; i < 11; ++i) (void)hipEventDestroy(pev[i]);
+        }
+        if (!ok && kvq_prefill_batch) {
+            // Never leave diverted rows only in the store: restore the pool before the request fails. If even that
+            // cannot be done the request errors; it never returns different values.
+            const std::string orig = err;
+            std::string ferr;
+            (void)kvq_fail_closed(kvq_s0, batch.pos[B - 1] + 1, "prefill batch failure", ferr);
+            err = orig;
+        }
+        if (ok && kvq_mirror_batch && !kvq_prefill_end) {
+            for (int g = 0; g < c_.n_global_visits; ++g) {
+                if (!kvq_mirror_pool_rows_to_store(g, kvq_s0, batch.pos[0], B, kvq_copy_stream_, err)) return false;
+            }
+        }
+        if (ok && kvq_prefill_batch) {
+            kvq_prefix_rows_[kvq_s0] = std::max(kvq_prefix_rows_[kvq_s0], batch.pos[B - 1] + 1);
+        }
+        if (ok && kvq_prefill_end) {
+            if (!kvq_finish_prefill(kvq_s0, kvq_hint, kvq_mirror_batch, batch.pos[0], B, err)) return false;
         }
         free_gpu_buffer(d_img_emb);
         return ok;
@@ -10561,6 +11120,13 @@ private:
     bool r9700_taps_fp8_now_ = false;
 
     void cleanup() {
+        kvq_release_device_resources();
+        kvq_store_.release();  // after both streams are drained above
+        kvq_stage1_ = false;
+        kvq_prompt_hint_.clear();
+        kvq_prefix_rows_.clear();
+        kvq_usable_.clear();
+        kvq_hydrated_.clear();
         invalidate_graph();
         if (r9700_) {
             r9700_->release();
@@ -10891,6 +11457,20 @@ private:
 
     std::vector<VisitKvPool> swa_pools_;
     std::vector<VisitKvPool> glob_pools_;
+
+    // kvq Stage 1 state (all inert unless kvq_stage1_; see kvq_enable).
+    bool kvq_stage1_ = false;
+    ink2::kvq::HostStore kvq_store_;
+    GpuBuffer kvq_scratch_k_, kvq_scratch_v_, kvq_scratch_ks_, kvq_scratch_vs_;
+    GpuBuffer kvq_pt_;                 // identity page table over the shared scratch
+    VisitKvPool kvq_view_;             // aliases the scratch buffers; never released
+    hipStream_t kvq_copy_stream_ = nullptr;
+    hipEvent_t kvq_ev_attn_[kKvqVisits]{};
+    hipEvent_t kvq_ev_ready_[kKvqVisits]{};
+    std::vector<int> kvq_prompt_hint_;
+    std::vector<int> kvq_prefix_rows_;
+    std::vector<uint8_t> kvq_usable_;
+    std::vector<uint8_t> kvq_hydrated_;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
     std::vector<GpuSlotMeta> slots_;
     GpuVisionState vision_;
