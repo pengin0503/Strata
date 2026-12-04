@@ -57,3 +57,29 @@ First PC compile of Stages 1–4 (`build-inkling-9700x-gfx1101`, target `strata-
 Stages 1–4 compile cleanly on `gfx1101`, activate cleanly under `STRATA_INK_RDNA3=0`, and reduce global KV pre-sizing from 515 MiB to 128 MiB at 32K with only -0.4% prefill delta. However, adoption is blocked until:
 1. `kvq` coexists with `STRATA_INK_RDNA3=1` on RX 7800 XT (otherwise short-context decode regresses > 5% vs default), and
 2. `--serve` (or `--bench` with prompt-length hint) exercises `kvq2_prepare_decode` to measure Stage 0/2/3/4 KLD, 128K/153K decode tok/s, and needle recall.
+
+---
+
+## 5. Follow-up Session (2026-12-04) — RDNA3=1 Coexistence + `--bench` Hint + 32K/128K/153K Measurements
+
+### Fixes landed
+1. **RDNA3=1 coexistence** (`engine/src/inkling2/hip/ink_hip_backend.hip.cpp`): narrowed `halo_` refusal in `kvq_enable()` and `kvq_fast_prefill` to `halo_ && mem_info_.is_uma` (UMA Strix Halo only), allowing discrete RX 7800 XT (`STRATA_INK_RDNA3=1`) to run kvq with Q8 dense trunk + SWA fused prefill intact.
+2. **Q8_G32 `o_proj` V-metric support** (`kvq2_load_wo`): added D2H + Q8_G32 dequant fallback from `halo_->q8_wo[il]` when BF16 `o_proj` was freed by `STRATA_INK_RDNA3_FREE_BF16_TRUNK`.
+3. **Stage 2 table buffer size bug** (`kvq2_reserve_prompt`): fixed `kvq2_tables_` allocation from `kTableBytes` to `kTableStride` (K + V tables).
+4. **Two-tier decode prefix guard** (`forward_batch`): exempted `kvq2_can_decode(kvq_s0)` from the prefill-only `kvq_prefix_rows_` continuity check.
+5. **`--bench` prompt-length hint** (`engine/src/inkling2/ink_main.cpp`): added `backend->hint_prompt_len(s, prompt_len)` in `cmd_bench()` so `--bench` drives `kvq_reserve_prompt` -> `kvq_finish_prefill` -> `kvq2_prepare_decode`.
+
+### Raw Measurements (`STRATA_INK_RDNA3=1`, `--kv fp8`, `gen=32`, RX 7800 XT)
+
+| Context | Config | Global KV pre-sized | Expert arena | Prefill (ppts) | Prefill (s) | Decode (tps) | Decode (s) | Notes |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 32K (32,768) | `OFF` | 515 MiB | 11.24 GiB | 1971.8 | 16.62 | 53.3 | 0.60 | Baseline |
+| 32K (32,768) | `STAGE 1` | 128 MiB + 64.4 MiB scr | 11.16 GiB | 1956.1 | 16.75 | 53.0 | 0.60 | **-0.8% prefill, -0.6% decode** |
+| 32K (32,768) | `STAGE 2` | 128 MiB + 128.4 MiB code + 68 MiB res | 10.81 GiB | 137.6 | 238.08 | 2.6 | 12.52 | 3 chunks fitted (~221s fit); two-tier decode 2.6 tps |
+| 32K (32,768) | `STAGE 3` | same + 4.44 MiB stage | 10.81 GiB | 138.1 | 237.23 | 2.4 | 13.40 | `tokens=32 plans=96 staged=23.60 MiB (773 KB/tok) abandoned=96` |
+| 128K (131,072) | `OFF` | 2057 MiB | 11.24 GiB | 782.7 | 167.46 | 21.1 | 1.52 | Baseline |
+| 128K (131,072) | `STAGE 1` | 128 MiB + 257.1 MiB scr | 10.98 GiB | **1227.4** | **106.78** | 10.6 | 3.02 | **+56.8% prefill speedup**; decode hydrates full 128K |
+| 153K (156,672) | `OFF` | 2459 MiB | 11.24 GiB | 621.6 | 252.05 | 15.5 | 2.07 | Baseline |
+| 153K (156,672) | `STAGE 1` | 128 MiB + 307.3 MiB scr | 10.93 GiB | **1100.5** | **142.36** | 9.8 | 3.28 | **+77.0% prefill speedup**; decode hydrates full 153K |
+
+See `docs/research/kvq-followup-results.md` for full analysis and adoption recommendation.

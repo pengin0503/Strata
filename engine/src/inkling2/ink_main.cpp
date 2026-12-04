@@ -164,6 +164,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             fprintf(stderr, "alloc_slot %d: %s\n", s, err.c_str());
             return 1;
         }
+        backend->hint_prompt_len(s, prompt_len);
     }
     // Synthetic prompt per slot
     std::vector<int32_t> next_tok(P, 100);

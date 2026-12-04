@@ -2686,7 +2686,8 @@ public:
         };
         if (max_slots_ != 1) return disable("parallel > 1 (Stage 1 is a single-sequence port)");
         if (ep2_active_ || gpu1_id_ >= 0) return disable("multi-GPU EP2");
-        if (r9700_ || halo_) return disable("R9700 / Strix Halo opt-in path");
+        const bool halo_blocks_kvq = halo_ && mem_info_.is_uma;
+        if (r9700_ || halo_blocks_kvq) return disable("R9700 / Strix Halo UMA/slab opt-in path");
         if (prompt780_) return disable("3-head prompt kernel");
         if (default_kv_dtype_ != KvDtype::FP8_E4M3) return disable("KV format is not fp8");
         if (c_.n_kv * c_.head_dim != ink2::kvq::kKvDim) return disable("unexpected KV geometry");
@@ -3249,7 +3250,7 @@ public:
         const size_t nkv = static_cast<size_t>(c_.n_kv);
         const size_t rep = static_cast<size_t>(c_.n_head / c_.n_kv);
         const size_t codes = static_cast<size_t>(nch) * kKvq2Visits * nkv * kvq2dev::kChunkRows * kvq2::kCodeRowBytes;
-        const size_t tables = static_cast<size_t>(nch) * kKvq2Visits * nkv * kvq2dev::kTableBytes;
+        const size_t tables = static_cast<size_t>(nch) * kKvq2Visits * nkv * kvq2dev::kTableStride;
         const size_t partc = static_cast<size_t>(nch) * kKvq2Visits * nkv * rep * kvq2dev::kPartialStride * sizeof(float);
         const size_t qt = static_cast<size_t>(nch) * kKvq2Visits * nkv * rep * 128 * sizeof(half_t);
         const size_t meta = static_cast<size_t>(nch) * kKvq2Visits * nkv * rep * 2 * sizeof(float);
@@ -3397,6 +3398,29 @@ public:
             for (size_t i = 0; i < elems; ++i) {
                 const uint32_t u = static_cast<uint32_t>(bf[i]) << 16;
                 std::memcpy(&f32[i], &u, sizeof(float));
+            }
+        } else if (halo_) {
+            int il = -1;
+            const char* p = std::strstr(key.c_str(), "layers.");
+            if (p) il = std::atoi(p + 7);
+            if (il < 0 || il >= c_.n_phys || !halo_->q8_wo[il].ready ||
+                static_cast<size_t>(halo_->q8_wo[il].N) * static_cast<size_t>(halo_->q8_wo[il].K) != elems) {
+                err = "[ink-kvq] Stage 2: o_proj weight is not host-readable for the V metric (q8_wo unavailable)";
+                return false;
+            }
+            const auto& qm = halo_->q8_wo[il];
+            const size_t n_groups = elems / 32;
+            std::vector<int8_t> q8(elems);
+            std::vector<half_t> sc(n_groups);
+            if (!hip_ok(hipMemcpy(q8.data(), qm.d_q8.dev_ptr, elems * sizeof(int8_t), hipMemcpyDeviceToHost),
+                        "kvq2 o_proj q8 D2H", err) ||
+                !hip_ok(hipMemcpy(sc.data(), qm.d_sc.dev_ptr, n_groups * sizeof(half_t), hipMemcpyDeviceToHost),
+                        "kvq2 o_proj sc D2H", err)) {
+                return false;
+            }
+            f32.resize(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                f32[i] = static_cast<float>(q8[i]) * static_cast<float>(sc[i >> 5]);
             }
         } else {
             err = "[ink-kvq] Stage 2: o_proj weight is not host-readable for the V metric";
@@ -8160,7 +8184,7 @@ private:
         // The store is only authoritative for rows this request wrote, in order. A restored prefix, a replay of an
         // earlier position, or an un-hinted caller must not stream stale bytes from a previous request's chunks.
         if (kvq_stage1_ && kvq_s0 >= 0 && kvq_s0 < static_cast<int>(kvq_usable_.size()) && kvq_usable_[kvq_s0] &&
-            !kvq_hydrated_[kvq_s0] && kvq_prefix_rows_[kvq_s0] != batch.pos[0]) {
+            !kvq_hydrated_[kvq_s0] && !kvq2_can_decode(kvq_s0) && kvq_prefix_rows_[kvq_s0] != batch.pos[0]) {
             const int have_rows = kvq_prefix_rows_[kvq_s0];
             if (have_rows != 0) {
                 // A gap or a replay after rows were already diverted cannot be made exact; stop rather than guess.
@@ -8206,7 +8230,8 @@ private:
             std::fprintf(stderr, "[ink-kvq] slot %d: decode reached before the prompt-end hook; hydrating now\n", kvq_s0);
             if (!kvq_finish_prefill(kvq_s0, kvq_hint, false, 0, 0, err)) return false;
         }
-        bool kvq_fast_prefill = kvq_prefill_batch && is_fp8 && B >= 64 && kvq_contig && !r9700_ && !halo_ && !prompt780_ &&
+        const bool halo_blocks_kvq = halo_ && mem_info_.is_uma;
+        bool kvq_fast_prefill = kvq_prefill_batch && is_fp8 && B >= 64 && kvq_contig && !r9700_ && !halo_blocks_kvq && !prompt780_ &&
                                 batch.pos[0] + B <= kvq_hint;
         if (kvq_fast_prefill) {
             for (int g = 0; g < c_.n_global_visits; ++g) {
