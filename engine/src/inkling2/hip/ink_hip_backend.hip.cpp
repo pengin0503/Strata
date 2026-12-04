@@ -3501,7 +3501,7 @@ public:
                 !hip_ok(hipMemcpy(h_vmean.data(), kvq2_vmean_.dev_ptr, mean_bytes, hipMemcpyDeviceToHost), "kvq2 vmean D2H", err) ||
                 !hip_ok(hipMemcpy(h_vmetric.data(), kvq2_vmetric_.dev_ptr, cov_bytes, hipMemcpyDeviceToHost), "kvq2 vmetric D2H", err) ||
                 !hip_ok(hipMemcpy(h_qacc.data(),
-                                  static_cast<const double*>(kvq2_qacc_.dev_ptr) +
+                                  reinterpret_cast<const double*>(kvq2_qacc_.dev_ptr) +
                                       (static_cast<size_t>(g) * kKvq2Ring + (chunk_idx & (kKvq2Ring - 1))) * nkv * nn,
                                   cov_bytes, hipMemcpyDeviceToHost), "kvq2 qacc D2H", err)) {
                 return false;
@@ -3779,11 +3779,11 @@ public:
         int32_t* h_rows = reinterpret_cast<int32_t*>(kvq2_stage_);
         float* h_scores = reinterpret_cast<float*>(static_cast<uint8_t*>(kvq2_stage_) + geo.cand_bytes);
         if (!hip_ok(hipMemcpyAsync(h_rows,
-                                   static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                                   reinterpret_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
                                        static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
                                    geo.cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidates D2H", err) ||
             !hip_ok(hipMemcpyAsync(h_scores,
-                                   static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
+                                   reinterpret_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
                                        static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
                                    geo.cand_bytes, hipMemcpyDeviceToHost, stream_), "kvq2 candidate scores D2H", err) ||
             !hip_ok(hipStreamSynchronize(stream_), "kvq2 candidate sync", err)) {
@@ -4371,12 +4371,12 @@ public:
         }
         const size_t cand_bytes = static_cast<size_t>(geo.nkv) * kvq2dev::kCandidateCap * 4;
         if (!hip_ok(hipMemcpyAsync(sl.cand_host,
-                                   static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                                   reinterpret_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
                                        static_cast<size_t>(g_target) * geo.nkv * kvq2dev::kCandidateCap,
                                    cand_bytes, hipMemcpyDeviceToHost, kvq_copy_stream_),
                     "kvq3 candidates D2H", err) ||
             !hip_ok(hipMemcpyAsync(static_cast<uint8_t*>(sl.cand_host) + kvq3_cand_host_bytes_ / 2,
-                                   static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
+                                   reinterpret_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
                                        static_cast<size_t>(g_target) * geo.nkv * kvq2dev::kCandidateCap,
                                    cand_bytes, hipMemcpyDeviceToHost, kvq_copy_stream_),
                     "kvq3 candidate scores D2H", err) ||
@@ -4477,9 +4477,9 @@ public:
         if (plan.staged) {
             kvq2dev::k_kvq_scatter_prefetch<<<geo.nkv, 128, 0, stream_>>>(
                 static_cast<const uint8_t*>(sl.stage_dev.dev_ptr),
-                static_cast<const int32_t*>(sl.rows_dev.dev_ptr),
-                static_cast<const int32_t*>(sl.slots_dev.dev_ptr),
-                static_cast<const int32_t*>(sl.counts_dev.dev_ptr),
+                reinterpret_cast<const int32_t*>(sl.rows_dev.dev_ptr),
+                reinterpret_cast<const int32_t*>(sl.slots_dev.dev_ptr),
+                reinterpret_cast<const int32_t*>(sl.counts_dev.dev_ptr),
                 kvq2_resident_.dev_ptr +
                     static_cast<size_t>(g) * geo.nkv * kvq2dev::kResidentSlots * kvq2dev::kResidentRowBytes,
                 reinterpret_cast<int32_t*>(kvq2_resident_pos_.dev_ptr) +
@@ -4593,7 +4593,12 @@ public:
         for (auto& r : kvq2_res_) r.reset();
         kvq2_prefix_rows_ = std::min(kvq2_prefix_rows_, keep_len);
         std::string herr;
-        if (!kvq2_hydrate_range(slot, new_fit, std::min(old_fit, keep_len), herr)) {
+        bool hyd_ok = true;
+        const int r1 = std::min(old_fit, keep_len);
+        for (int g = 0; g < kKvq2Visits && hyd_ok; ++g) {
+            hyd_ok = kvq2_hydrate_range(g, slot, new_fit, r1, herr);
+        }
+        if (!hyd_ok) {
             std::fprintf(stderr, "[ink-kvq] Stage 4 rollback hydrate failed (%s); disabling two-tier for slot %d\n",
                          herr.c_str(), slot);
             if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
@@ -4627,12 +4632,12 @@ public:
             const float* Qb = Q + static_cast<size_t>(b) * q_stride;
             kvq2_launch_prep_candidates(geo, g, Qb, stream_);
             if (!hip_ok(hipMemcpyAsync(h_rows,
-                                       static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                                       reinterpret_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
                                            static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
                                        geo.cand_bytes, hipMemcpyDeviceToHost, stream_),
                         "kvq4 verify candidates D2H", err) ||
                 !hip_ok(hipMemcpyAsync(h_scores,
-                                       static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
+                                       reinterpret_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
                                            static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
                                        geo.cand_bytes, hipMemcpyDeviceToHost, stream_),
                         "kvq4 verify scores D2H", err) ||

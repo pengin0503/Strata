@@ -373,6 +373,7 @@ __device__ void bitonic_pairs(float* s, int* r, int n) {
 
 __global__ void __launch_bounds__(256) k_kvq_candidates(
     const uint8_t* __restrict__ codes,  // [visit][chunk][n_kv][8192][48]
+    const uint8_t* __restrict__ tables, // [visit][chunk][n_kv][kTableStride]
     const half_t* __restrict__ qt,      // [visit][chunk][n_kv][16][128]
     const float* __restrict__ meta,     // [visit][chunk][n_kv][G][2]
     int visit, int chunk, int n_chunks_max, int n_kv, int n_q_heads, int nrows,
