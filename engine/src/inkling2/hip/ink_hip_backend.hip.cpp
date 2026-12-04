@@ -7289,6 +7289,7 @@ private:
                 const bool use_nt = (r9700_ && r9700_->cfg.nt_mall && B == 1 &&
                                      (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                      (layer_dn_class_[ip] == 1 || layer_dn_class_[ip] == 2));
+                const bool type_fast2 = (halo_ && halo_->cfg.type_fast2);
                 pmark(6);
                 if (use_nt) {
                     r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
@@ -7305,13 +7306,25 @@ private:
                     k_moe_direct_w13_situ_fx<4, 16><<<dim3(1152 / 16, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B, c_.top_k, c_.situ_beta, c_.situ_lb);
                 } else if (nt_moe_gfx1101_ && B == 1) {
-                    k_moe_direct_w13_situ<true><<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    if (type_fast2) {
+                        k_moe_direct_w13_situ<true, true><<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    } else {
+                        k_moe_direct_w13_situ<true><<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    }
                 } else {
-                    k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    if (type_fast2) {
+                        k_moe_direct_w13_situ<false, true><<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    } else {
+                        k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    }
                 }
                 pmark(7);
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
@@ -7328,13 +7341,25 @@ private:
                     k_moe_direct_w2_par<2304, 1152, 4><<<dim3(2304 / 32, B * c_.top_k), 256, 0, stream_>>>(
                         d_exps, tk_i, act, y_part, B, c_.top_k, D, c_.inter);
                 } else if (nt_moe_gfx1101_ && B == 1) {
-                    k_moe_direct_w2_par<0, 0, 1, false, true><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        y_part, B, c_.top_k, D, c_.inter);
+                    if (type_fast2) {
+                        k_moe_direct_w2_par<0, 0, 1, false, true, true><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    } else {
+                        k_moe_direct_w2_par<0, 0, 1, false, true><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 } else {
-                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        y_part, B, c_.top_k, D, c_.inter);
+                    if (type_fast2) {
+                        k_moe_direct_w2_par<0, 0, 1, false, false, true><<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 }
                 if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
                 if (all_distinct_slots && rec_slot < 0) {
