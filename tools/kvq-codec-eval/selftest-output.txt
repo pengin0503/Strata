@@ -1,0 +1,13 @@
+SYNTHETIC - tool validation only, NOT gate evidence
+SYNTHETIC - standalone K2V1 codec self-test
+SYNTHETIC - kv_dim=1024 rows=8192 seed=12345 threads=8
+SYNTHETIC - fit: K avg_bits=2.0000 (target 2.0), V avg_bits=1.0000 (target 1.0)
+SYNTHETIC - reconstruction K: rel_l2=0.101150 M-weighted_rel=0.010658
+SYNTHETIC - reconstruction V: rel_l2=0.317407 M-weighted_rel=0.199490
+SYNTHETIC - packed codes: K 256 B/row (1024 B/row unpacked), V 128 B/row (1024 B/row unpacked); roundtrip K=ok V=ok
+SYNTHETIC - code-domain K score vs exact dot: rel_l2=0.011466 (raw dot; attention uses 1/sqrt(d))
+SYNTHETIC - attention KL(exact||codec) mean=0.00004630 max=0.00008415
+SYNTHETIC - attention output rel_l2 mean=0.26578570 max=0.34064128
+SYNTHETIC - attention output rms / softmax-averaged V rms mean=0.015101 (small => the softmax average cancels; relative output error inflates)
+SYNTHETIC - attention top-1 agreement 16/16 = 1.0000
+SYNTHETIC - self-test finished (synthetic data; NOT gate evidence)

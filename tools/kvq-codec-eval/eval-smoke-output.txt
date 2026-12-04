@@ -1,0 +1,15 @@
+SYNTHETIC - tool validation only, NOT gate evidence
+PROXY METRICS ONLY - not the programme next-token KLD gate
+capture: /tmp/synth_fp8.kvqcap
+meta.chunk_rows = 2048
+meta.kv_dtype = 1
+meta.model = SYNTHETIC-tool-validation-only
+meta.prompt = SYNTHETIC-random
+meta.q_stride = 512
+resident=512 sinks=4 tail=2048 chunk=2048 avg_bits_k=2.00 avg_bits_v=1.00 v_gain=0
+visit 0 (layer 18): queries=8 query-heads=192 KL mean=0.002693 max=0.129532 out_rel mean=0.002699 max=0.133253 top1=192/192
+visit 1 (layer 19): queries=8 query-heads=192 KL mean=0.002693 max=0.129532 out_rel mean=0.002699 max=0.133253 top1=192/192
+reconstruction proxy: K rel_l2=0.165102 M-weighted=0.075872 (avg bits 2.0000), V rel_l2=0.218584 M-weighted=0.211373 (avg bits 1.0000)
+aggregate: queries=16 query-heads=384 attention KL mean=0.002693 max=0.129532, output rel_l2 mean=0.002699 max=0.133253, top1=384/384
+stage0_proxy_band: proxy-PASS (heuristic; binding gate is PC next-token marginal KLD <=0.006 / >0.010)
+VERDICT: PENDING-PC-CAPTURE
