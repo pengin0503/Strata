@@ -23,7 +23,34 @@
 The optimisations live on the **`rx7800xt-opt`** branch. The `main` branch
 is an unmodified mirror of upstream.
 
-## What is different from upstream
+## Qwen4-35B-A3B (newest work, 2026-12-04)
+
+This fork also runs **Qwen4-35B-A3B** (`qwen4_exp`, unsloth UD-IQ3_S) on
+the RX 7800 XT. Upstream's Qwen4 path (PR #7774) targets NVIDIA / V100 and
+fails on gfx1101; this fork ports and tunes it for RDNA3 in nine waves
+(Waves 0–9, all on 2026-12-04). The engine work is quant-independent by
+design — the current IQ3_S weights are placeholders, and a weight swap
+needs only a re-split, a re-pack and a KLD re-check.
+
+Final mainline (`w9_final`): the 11-switch combo plus
+`STRATA_PF_MOE_FUSED_DEQUANT=1` (fused dequant + GEMM for the MoE prefill
+path), with `--mtp mtp-rt-q4 --spec 3 --kv int8 --prefill 4096` and the
+frequency expert profile. Measured on the target machine, against
+llama.cpp b12973 (Vulkan, same weights):
+
+| Metric | This fork (`w9_final`) | llama.cpp b12973 | Delta |
+|---|---:|---:|---:|
+| Decode 32K (Japanese / code) | **112.49 / 139.40 tok/s** | 36.26 / 40.85 tok/s (MTP on) | **3.10x / 3.41x** |
+| Prefill 16K | **3,575 tok/s** | — | |
+| Prefill 96K (128K ctx) | **3,072 tok/s**, needle 3/3 | does not fit | |
+| Prefill 192K (256K ctx) | **2,506 tok/s**, needle 3/3 | does not fit | |
+| System RAM | **~24 GB** | 29.6–30.4 GB | **-5 to -6 GB** |
+
+Details: `docs/QWEN4_35B.md` and `docs/research/qwen4-wave*-results.md`.
+The PLE (n-gram) table (~11.5 GB) is still read from SSD by design;
+everything else is resident in VRAM + RAM.
+
+## Inkling 2 Mini — what is different from upstream
 
 Engine changes for the Inkling 2 HIP path (based on upstream engine
 0.1.70), plus the upstream 0.2.24 app refresh with the 7-day archived-chat
@@ -50,7 +77,7 @@ auto-deletion disabled by fork policy:
   for experts), #7497 (RNG seed fix), #7561 (VRAM reserve knob) and
   #7578 (Windows iGPU guard)
 
-## Measured results
+## Inkling 2 Mini — measured results
 
 All numbers below are the latest measured on the target machine
 (Abiray IQ3_S pack, KV fp8, DFlash 2 where noted), compared with stock
