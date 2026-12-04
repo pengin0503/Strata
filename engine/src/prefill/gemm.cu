@@ -1151,6 +1151,41 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#if defined(__HIPCC__)
+template <bool kBf16>
+__global__ void hip_gemm_fallback_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                                         float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                                         int64_t ldx, float beta) {
+    const int64_t n = blockIdx.x;
+    const int64_t t = blockIdx.y;
+    if (n >= N || t >= T) return;
+    const uint16_t* __restrict__ w_row = W + n * K;
+    const uint16_t* __restrict__ x_row = X + t * ldx;
+    float sum = 0.0f;
+    for (int64_t k = threadIdx.x; k < K; k += blockDim.x) {
+        float wv, xv;
+        if constexpr (kBf16) {
+            wv = __uint_as_float((uint32_t) w_row[k] << 16);
+            xv = __uint_as_float((uint32_t) x_row[k] << 16);
+        } else {
+            wv = __half2float(*reinterpret_cast<const __half*>(&w_row[k]));
+            xv = __half2float(*reinterpret_cast<const __half*>(&x_row[k]));
+        }
+        sum = fmaf(wv, xv, sum);
+    }
+    __shared__ float smem[256];
+    smem[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float* dst = Y + t * ldy + n;
+        *dst = (beta == 0.0f) ? smem[0] : fmaf(beta, *dst, smem[0]);
+    }
+}
+#endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -1293,10 +1328,35 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
+#if defined(__HIPCC__)
+    static bool rocblas_bf16_broken = false;
+    cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
+    if (!rocblas_bf16_broken) {
+        st = cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                          CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
+                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    }
+    if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
+        if (!rocblas_bf16_broken) {
+            (void) hipGetLastError();
+            rocblas_bf16_broken = true;
+            std::fprintf(stderr,
+                         "prefill gemm: rocBLAS BF16 cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
+                         "switching fallback to HIP kernel\n",
+                         (int) st, (long long) N, (long long) T, (long long) K);
+        }
+        const int64_t ldx_eff = ldx ? ldx : K;
+        dim3 grid((unsigned) N, (unsigned) T);
+        hip_gemm_fallback_kernel<true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, ldx_eff, beta);
+        return;
+    }
+    ck(st, "cublasGemmEx");
+#else
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
+#endif
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
@@ -1379,10 +1439,27 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
     ck(st, "cublasGemmEx f16");
 #else
-    ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
-                    CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-       "cublasGemmEx f16");
+    static bool rocblas_f16_broken = false;
+    cublasStatus_t st = HIPBLAS_STATUS_INTERNAL_ERROR;
+    if (!rocblas_f16_broken) {
+        st = cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                          CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
+                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    }
+    if (st != CUBLAS_STATUS_SUCCESS && K > 0) {
+        if (!rocblas_f16_broken) {
+            (void) hipGetLastError();
+            rocblas_f16_broken = true;
+            std::fprintf(stderr,
+                         "prefill gemm: rocBLAS F16 cublasGemmEx failed (status %d) for N=%lld T=%lld K=%lld; "
+                         "switching fallback to HIP kernel\n",
+                         (int) st, (long long) N, (long long) T, (long long) K);
+        }
+        dim3 grid((unsigned) N, (unsigned) T);
+        hip_gemm_fallback_kernel<false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, K, beta);
+        return;
+    }
+    ck(st, "cublasGemmEx f16");
 #endif
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
