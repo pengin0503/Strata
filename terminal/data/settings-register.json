@@ -22837,6 +22837,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_FDOT2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 215,
+     "backend": "hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "backends/hip",
+   "note": "RX 7800 XT (gfx1101) HIP specialization, opt-in and off by default: the FP8 split-KV part kernel (k3_flash_splitkv_part, FP8_KV=true) replaces the 256-entry FP32 LDS LUT with a branch-free E4M3FN->FP16 bit conversion and the 4-element Q.K dot with two fdot2_f32 instructions (FP32 accumulator). The E4M3->FP16 conversion is exact for all 256 byte values (the 0x7F/0xFF NaN encodings map to +0 exactly like the LUT); the dot's pairwise summation order and the Q rounded to FP16 make the item KLD-class. The LUT path stays the default and the FP16 KV path is untouched. See docs/RX7800XT_NEXT_ROADMAP.md A1 item 2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_FP8_PREFILL_DENSE",
    "backends": [
     "hip"
@@ -23486,6 +23519,39 @@
    "status": "rollback",
    "owner": "program",
    "note": "strata-inkling GGUF loader (0221 INKCUDA): the pages of a range already copied out of the read-only mapping are given back to the OS; =1 keeps them (the old double count in the resident set).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_KSPLITS16",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 212,
+     "backend": "hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "backends/hip",
+   "note": "RX 7800 XT (gfx1101) HIP specialization, opt-in and off by default: a B=1 non-SWA decode row at seq_len >= 32768 uses k3_flash_splitkv_part<FP8_KV,16> + the matching reduce instead of 8/4 splits. The partials scratch is sized for 16 splits when on; SWA, B>1 and shorter contexts keep the old dispatch. Default off keeps byte-identical behaviour. See docs/RX7800XT_NEXT_ROADMAP.md A1 item 1.",
    "retire_after": "",
    "retired_in": ""
   },
