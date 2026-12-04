@@ -91,6 +91,17 @@ inline bool stage1_gate() noexcept {
     return stage >= 1;
 }
 
+// Stage 2 sub-gate: enabled iff STRATA_INK_KVQ is on and STRATA_INK_KVQ_STAGE >= 2.
+inline bool stage2_gate() noexcept {
+    if (!env_enabled("STRATA_INK_KVQ")) return false;
+    const char* s = std::getenv("STRATA_INK_KVQ_STAGE");
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const long stage = std::strtol(s, &end, 10);
+    if (end == s || (end && *end != '\0')) return false;
+    return stage >= 2;
+}
+
 inline size_t align_up(size_t v, size_t a) noexcept {
     return (v + a - 1u) & ~(a - 1u);
 }

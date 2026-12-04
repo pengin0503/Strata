@@ -1,0 +1,8 @@
+make -C ../kvq-codec-eval
+make[1]: Entering directory '/home/hatch/workspace/ink-twotier-kv/repo/tools/kvq-codec-eval'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/home/hatch/workspace/ink-twotier-kv/repo/tools/kvq-codec-eval'
+cd ../kvq-codec-eval && ./build/kvq-codec-eval selftest --dim 1024 --rows 8192 --seed 12345 --threads 8 > /home/hatch/workspace/ink-twotier-kv/repo/tools/kvq-stage2-test/build/tool-selftest.txt 2>&1
+diff ../kvq-codec-eval/selftest-output.txt /home/hatch/workspace/ink-twotier-kv/repo/tools/kvq-stage2-test/build/tool-selftest.txt
+kvq-stage2-test: tool self-test is bit-identical on the shared codec
+equiv exit=0
