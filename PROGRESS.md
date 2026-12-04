@@ -190,3 +190,25 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - **128K (`--max-context 131072`)**: Loads cleanly (`6,153` slots, `8.65 GiB` expert VRAM, `24.50 GB` RAM); `101.92 tok/s` JA / `130.26 tok/s` code; **96,137-token needle test**: **1,994.97 tok/s** prefill, **104.77 tok/s** decode (MTP 84.5% accept, 3.02 tok/round), **3/3 needles hit** (15% / 50% / 85%) under QSA 2,048-token sparse budget.
 - **256K (`--max-context 262144`)**: Loads and generates cleanly with `--kv int8` (`4,998` slots, `7.02 GiB` expert VRAM, `24.46 GB` RAM, `87.40 tok/s` decode).
 - Wrote `docs/research/qwen4-wave7-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 8 (Long-Context Finish: QSA Phase 2 Go/No-Go + 256K Checks) on `rx7800xt-opt`
+
+## Step 0 — Baseline Lock (`w8_base`, 32K & 128K Needle) (completed)
+- 32K `w8_base`: `ja` **111.43 tok/s** (`ΔKLD=0.002232`, `top1=True`), `code` **139.87 tok/s** (`ΔKLD=0.000907`, `top1=True`), `16K` prefill **2,673.71 tok/s** / decode **130.26 tok/s** (`7,005–7,007` slots).
+- 128K `128k_needle` (96,137 tok): prefill **2,009.00 tok/s**, decode **105.09 tok/s**, **3/3 needles hit** (`6,153` slots, `8.65 GiB` VRAM).
+
+## Step 1 — 128K Prefill Breakdown & QSA Phase 2 Go/No-Go (completed; Step 2 Permanently Closed)
+- Profiled 96,136-token prefill with `STRATA_PREFILL_TIMING=1` (`GPU timeline 56,142 ms`):
+  - **QSA indexer path**: `qsa select` 2,271 ms (4.0%) + `qsa: indexer gemms` 53 ms (0.1%) + `qsa indexer` 1 ms (0.0%) = **2,325 ms (4.14%)**.
+  - **MoE**: 37,596 ms (**67.0%**; `gemm gate/up` 24.8%, `gemm down` 18.9%, `dequant` 14.6%).
+  - **HC**: 5,209 ms (9.3%); **GDN**: 5,018 ms (8.9%); **QSA other** (`attn`/`proj`/`prep`): 5,638 ms (10.0%).
+- **Verdict**: `4.14% < 10%` threshold → **QSA Phase 2 (`qsa_block_scores_topk_fused_gfx11`) permanently closed ("費用対効果なし")**. Step 2 skipped; engine binary unchanged from `w7_base`.
+
+## Step 3 — 256K Long-Context Finish (completed)
+- `256k_ja`: **97.90 tok/s** decode (`4,999` slots, `7.02 GiB` VRAM, `24.51 GB` RAM).
+- `256k_code`: **115.20 tok/s** decode (`5,000` slots, `7.02 GiB` VRAM, `24.53 GB` RAM).
+- `256k_needle` (**192,120 tokens**, ~73% of 256K, 3 needles at 15% / 50% / 85%): prefill **1,883.07 tok/s** (102.0 s), decode **87.83 tok/s**, **3/3 exact recall**, `5,000` slots, `24.61 GB` peak RAM.
+- Wrote `docs/research/qwen4-wave8-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.

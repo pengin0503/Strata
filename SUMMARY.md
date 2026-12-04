@@ -1,22 +1,22 @@
-# SUMMARY.md — Qwen4-35B-A3B Wave 7 on `rx7800xt-opt`
+# SUMMARY.md — Qwen4-35B-A3B Wave 8 on `rx7800xt-opt`
 
 ## Status
-**TASK_DONE**: Completed Step 0 (`w7_base` mainline baseline), Step 1 (Strata Desktop Qwen4 registration + launch script + config/env validation), Step 2 (GDN small fusions audited and permanently closed), Step 3 (128K & 256K long-context scope + 96K needle recall measurements), and final verification suite.
+**TASK_DONE**: Completed Step 0 (`w8_base` 32K + 128K needle baseline lock), Step 1 (96K prefill breakdown profiling & QSA Phase 2 permanent closure), and Step 3 (256K decode + 192K 3-point needle recall & prefill benchmark). Engine binary is unchanged from `w7_base`.
 
-## Key Highlights (`docs/research/qwen4-wave7-results.md`)
-- **Step 0 (`w7_base` Mainline, 32K)**: **114.19 tok/s JA / 136.57 tok/s code / 2,661.37 tok/s 16K prefill / 130.36 tok/s 16K decode** (`7,005` expert slots, `9.85 GiB` VRAM, `ΔKLD ≤ 0.000057` vs `w6_final`, `top1=2/2`).
-- **Step 1 (Desktop App Qwen4 Setup)**:
-  - Registered `%LOCALAPPDATA%\Strata\install\strata-qwen4-35b-a3b-ud-iq3_s.json` (`args` + `user_args` + embedded 11 `w7_base` `env` switches + ROCm `lib_dirs`), validated `ok: true, issues: []` via `run-config-check.mjs`.
-  - Added [`tools/launch-strata-desktop-qwen4.bat`](tools/launch-strata-desktop-qwen4.bat) and confirmed env propagation through `control-runtime.mjs` and `terminal/serve/server.py`.
-- **Step 2 (GDN Small Fusions)**: Audited `verify_kernels.cu`, `prefill.cpp`, and `arch_defaults.cpp`; all three items are already covered on `w7_base` (`STRATA_GDN_CONVL2=1`, `STRATA_GDN_FUSE_GFX11=1`, `STRATA_GDN_SPLIT=1`, `gdn_step_commit_layers_kernel`, `gdn_out_norm_kernel<Q>`). **Permanently closed**.
-- **Step 3 (Long-Context Scope)**:
-  - **128K**: Loads cleanly (`6,153` slots, `8.65 GiB` expert VRAM, `24.50 GB` RAM); `101.92 tok/s` JA / `130.26 tok/s` code.
-  - **96K Needle-in-a-Haystack (128K ctx)**: **1,994.97 tok/s** prefill, **104.77 tok/s** decode (MTP 84.5% accept, 3.02 tok/round), **3/3 exact recall** (15% / 50% / 85%) under QSA 2,048-token sparse budget.
-  - **256K**: Loads & generates cleanly with `--kv int8` (`4,998` slots, `7.02 GiB` expert VRAM, `24.46 GB` RAM, `87.40 tok/s` decode).
+## Key Highlights (`docs/research/qwen4-wave8-results.md`)
+- **Step 0 (`w8_base` Baseline Lock)**:
+  - 32K: **111.43 tok/s JA / 139.87 tok/s code / 2,673.71 tok/s 16K prefill / 130.26 tok/s 16K decode** (`ΔKLD ≤ 0.002232` vs `w7_base`, `top1=2/2`).
+  - 128K needle (96,137 tok): **2,009.00 tok/s** prefill, **105.09 tok/s** decode, **3/3 exact recall**.
+- **Step 1 (96K Prefill Profile & QSA Phase 2 Go/No-Go)**:
+  - `STRATA_PREFILL_TIMING=1` (`56,142 ms` GPU timeline): **QSA indexer + select = 2,325 ms (4.14%)** (`qsa select` 4.0%, `indexer gemms` 0.1%, `qsa indexer` 0.0%).
+  - Dominant cost is **MoE at 67.0%** (`gemm gate/up` 24.8%, `gemm down` 18.9%, `dequant` 14.6%).
+  - Since `4.14% < 10%`, **QSA Phase 2 (`qsa_block_scores_topk_fused_gfx11`) is permanently closed** (Step 2 skipped).
+- **Step 3 (256K Long-Context Finish)**:
+  - `256k_ja` / `256k_code`: **97.90 / 115.20 tok/s** decode (`4,999–5,000` slots, `7.02 GiB` expert VRAM, `24.51–24.53 GB` RAM).
+  - `256k_needle` (**192,120 tokens**, 3 needles at ~15% / ~50% / ~85%): **1,883.07 tok/s** prefill, **87.83 tok/s** decode, **3/3 exact recall (100%)**, `24.61 GB` peak RAM.
 
 ## Deliverables
-- `docs/research/qwen4-wave7-results.md`
-- `tools/launch-strata-desktop-qwen4.bat`
+- `docs/research/qwen4-wave8-results.md`
 - `implementation.patch`
 - `PROGRESS.md`
 - `SUMMARY.md`
