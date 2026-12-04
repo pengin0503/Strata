@@ -195,9 +195,42 @@ def main() -> int:
             exp_bytes = ne * blob_bytes
             exp_desc = f"native {gu_enum.name}/{d_enum.name}"
 
+    Q4EXP_MAP = {
+        "nextn.hc_head_norm.weight": "hyper_connection_mixer.hc_norm.weight",
+        "nextn.hc_head_down.weight": "hyper_connection_mixer.input_mix_weight_down.weight",
+        "nextn.hc_head_up.weight": "hyper_connection_mixer.input_mix_weight_up.weight",
+        "nextn.enorm.weight": "pre_fc_norm_embedding.weight",
+        "nextn.hnorm.weight": "pre_fc_norm_hidden.weight",
+        "hc_attn_norm.weight": "attn_hyper_connection.hc_norm.weight",
+        "hc_attn_up.weight": "attn_hyper_connection.input_mix_weight_up.weight",
+        "hc_ffn_norm.weight": "mlp_hyper_connection.hc_norm.weight",
+        "hc_ffn_up.weight": "mlp_hyper_connection.input_mix_weight_up.weight",
+        "attn_q.weight": "self_attn.q_proj.weight",
+        "attn_k.weight": "self_attn.k_proj.weight",
+        "attn_v.weight": "self_attn.v_proj.weight",
+        "attn_output.weight": "self_attn.o_proj.weight",
+        "attn_q_norm.weight": "self_attn.q_norm.weight",
+        "attn_k_norm.weight": "self_attn.k_norm.weight",
+        "ffn_gate_inp.weight": "mlp.gate.weight",
+        "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+        "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+        "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+        "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+    }
+    Q4EXP_BF16_F32 = {"mlp.gate.weight", "mlp.shared_expert_gate.weight"}
+
     lines = []
     off = 0
     with open(out / "dense.bin", "wb") as f:
+        def emit(out_name: str, kind: str, rows: int, cols: int, raw: bytes) -> None:
+            nonlocal off
+            pad = (-off) % 256
+            f.write(b"\0" * pad)
+            off += pad
+            f.write(raw)
+            lines.append(f"{out_name} {kind} {rows} {cols} {off} {len(raw)}")
+            off += len(raw)
+
         for name, t in tens.items():
             if "experts." in name or "_exps." in name or name in ("token_embd.weight", "output.weight"):
                 continue
@@ -208,13 +241,40 @@ def main() -> int:
                 short = short[len("layers.0."):] if short.startswith("layers.0.") else short
             data = np.asarray(t.data)
             tt = int(t.tensor_type)
+            if is_q4exp and short == "nextn.eh_proj.weight":
+                # Split [4096, 2048] Q8_0 along input cols into fc_embedding [2048, 2048] and fc_hidden [2048, 2048]
+                cols, rows = int(t.shape[0]), int(t.shape[1])
+                half_cols = cols // 2
+                row_bytes = (cols // 32) * 34
+                half_bytes = (half_cols // 32) * 34
+                u8 = np.ascontiguousarray(data).view(np.uint8).reshape(rows, row_bytes)
+                emit("fc_embedding.weight", "q8_0", rows, half_cols, np.ascontiguousarray(u8[:, :half_bytes]).tobytes())
+                emit("fc_hidden.weight", "q8_0", rows, half_cols, np.ascontiguousarray(u8[:, half_bytes:]).tobytes())
+                continue
+            if is_q4exp and short in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+                # Split [8192, lr+hc] into down [lr, 8192] and inject [hc, 8192] as bf16
+                cols, rows = int(t.shape[0]), int(t.shape[1])
+                hc = int(r.fields["qwen4exp.hyper_connection.count"].contents()) if "qwen4exp.hyper_connection.count" in r.fields else 4
+                lr = rows - hc
+                f32 = dequant_q8_0(data, rows, cols) if tt == q8_0_id else data.astype(np.float32).reshape(rows, cols)
+                pref = "attn_hyper_connection" if short.startswith("hc_attn") else "mlp_hyper_connection"
+                emit(f"{pref}.input_mix_weight_down.weight", "bf16", lr, cols, f32_to_bf16_bytes(f32[:lr]))
+                emit(f"{pref}.block_inject_weight.weight", "bf16", hc, cols, f32_to_bf16_bytes(f32[lr:]))
+                continue
+            if is_q4exp:
+                if short not in Q4EXP_MAP:
+                    continue
+                short = Q4EXP_MAP[short]
             if tt == 0:        # F32: apply Gemma +1.0 ONLY for non-qwen4exp (qwen4exp already folded +1)
                 arr = data.astype(np.float32) if is_q4exp else (data.astype(np.float32) + 1.0)
                 if arr.ndim == 2:
                     rows, cols = int(arr.shape[0]), int(arr.shape[1])
                 else:
                     rows, cols = 1, int(arr.size)
-                raw, kind = arr.tobytes(), "f32"
+                if is_q4exp and short in Q4EXP_BF16_F32:
+                    raw, kind = f32_to_bf16_bytes(arr), "bf16"
+                else:
+                    raw, kind = arr.tobytes(), "f32"
             elif tt == q8_0_id:
                 cols, rows = int(t.shape[0]), (int(t.shape[1]) if len(t.shape) > 1 else 1)
                 if short in Q8:
@@ -231,12 +291,7 @@ def main() -> int:
                     raw, kind = q8_0(f32), "q8_0"
                 else:
                     raw, kind = u16.tobytes(), "bf16"
-            pad = (-off) % 256
-            f.write(b"\0" * pad)
-            off += pad
-            f.write(raw)
-            lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
-            off += len(raw)
+            emit(short, kind, rows, cols, raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"experts.bin {exp_bytes} B [{exp_desc}], dense.bin {off} B, {len(lines)} tensors -> {out}")
     for l in lines:

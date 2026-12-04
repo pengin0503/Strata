@@ -110,3 +110,17 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - Fixed `MtpDrafter::reserve_mib` hardcoded `512ull` → `kCompiledGeometry.n_expert` in `engine/src/core/mtp.cpp`.
 - Full 27-tensor `qwen4exp` MTP forward pass in `mtp.cpp` (Step 4/6), W2-3 Phase 2 (Step 7), and GDN small fusions (Step 8) recorded as deferred / OFF (fail-closed) in `docs/research/qwen4-wave3-results.md`.
 - Updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 4 (`qwen4exp` MTP Drafter Integration) on `rx7800xt-opt`
+
+## Step 1–3 — `qwen4exp` MTP Drafter Integration & Benchmark (completed)
+- Mapped all 26 `qwen4exp` dense tensors in `terminal/tools/mtp_rt.py` to `MtpDrafter`'s canonical names (splitting `nextn.eh_proj.weight` → `fc_embedding` + `fc_hidden` and `hc_*_down_inject.weight` → `input_mix_weight_down` + `block_inject_weight`, converting router weights to BF16).
+- Regenerated `K:\Qwen4-35B-A3B\strata-iq3s\mtp-rt-q4` (`experts.bin` 432.0 MiB Q4_0 + `dense.bin` 64.6 MiB = 544 MiB VRAM with KV).
+- Verified live on RX 7800 XT (`w2_combo` + `freq_prof`, 32K):
+  - `w4_mtp_d1` (`--mtp --spec 2`): **97.47–105.79 tok/s JA** (84.1% accept, `ΔKLD=0.000679`, **`greedy32=32/32`**), **105.19–105.59 tok/s code** (91.0% accept, `ΔKLD=0.003422`, **`greedy32=32/32`**).
+  - `w4_mtp_d2` (`--mtp --spec 3`): **97.96 tok/s JA** (`ΔKLD=0.001261`), **117.54 tok/s code** (`ΔKLD=0.005560`, `greedy32=32/32`).
+- Step 4 (W2-3 Phase 2) and Step 5 (GDN small fusions) recorded as 未着手.
+- Wrote `docs/research/qwen4-wave4-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.

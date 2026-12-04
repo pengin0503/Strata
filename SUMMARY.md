@@ -1,15 +1,18 @@
-# SUMMARY.md — Qwen4-35B-A3B Wave 3 on `rx7800xt-opt`
+# SUMMARY.md — Qwen4-35B-A3B Wave 4 (`qwen4exp` MTP Drafter) on `rx7800xt-opt`
 
 ## Status
-**TASK_DONE**: Completed Step 1 (MTP sidecar 32-tensor dump), Step 2 (`mtp_rt.py` `qwen4exp` generalization + `--experts-q4` 500 MiB runtime pack), Step 3 (`STRATA_EXPERT_CACHE_MIB` budget mode + A/B), and Step 4 (`mtp.cpp` `reserve_mib` geometry fix). Full 27-tensor `qwen4exp` MTP forward pass (Step 4/6), W2-3 Phase 2 (Step 7), and GDN small fusions (Step 8) are kept OFF / deferred (fail-closed) and documented in `docs/research/qwen4-wave3-results.md`.
+**TASK_DONE**: `qwen4exp` MTP speculative decoding is live on RX 7800 XT (`gfx1101`) via canonical tensor mapping in `terminal/tools/mtp_rt.py`, achieving **97.5–105.8 tok/s (JA)** and **105.2–117.5 tok/s (code)** at 32K context (**2.6x–2.9x faster than `llama.cpp` MTP ON**), with **32/32 greedy exact match** (`d=1`) and `ΔKLD ≤ 0.003422`.
 
-## Key Highlights
-- **MTP Sidecar & Runtime Pack**: Verified `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`qwen4exp`, 32 tensors) converts cleanly via `terminal/tools/mtp_rt.py --experts-q4` into `experts.bin` (**432.0 MiB** Q4_0) + `dense.bin` (**68.1 MiB**, 27 tensors) = **500.1 MiB** total.
-- **Expert Cache Mode (`STRATA_EXPERT_CACHE_MIB`)**: Implemented opt-in VRAM budget cap in `engine/src/program/generate.cpp`; A/B confirms `--expert-cache auto` + `expert-profile-q4lite-freq.bin` (**63.86 tok/s JA / 63.53 tok/s code**) remains the recommended default.
-- **`mtp.cpp` Geometry Fix**: Replaced hardcoded `512ull * BLOB` in `MtpDrafter::reserve_mib` with `kCompiledGeometry.n_expert * BLOB`.
+## Key Results (`docs/research/qwen4-wave4-results.md`)
+- **`mtp_rt.py` Canonical Mapping**: Maps all 26 `qwen4exp` dense tensors to `MtpDrafter` (splitting `nextn.eh_proj.weight` and `hc_*_down_inject.weight`), yielding a **544 MiB VRAM** Q4_0 drafter (`experts` 432 MiB + `dense` 65 MiB + KV) with zero changes to Flash-Next.
+- **32K Natural Decode (`w2_combo` + `freq_prof`)**:
+  - Lookup (`--spec 2`): **64.21 tok/s JA** / **62.77 tok/s code**
+  - **MTP `d=1` (`--mtp --spec 2`)**: **97.47–105.79 tok/s JA** (+52%–+66%, 84.1% accept, `ΔKLD=0.000679`, `greedy32=32/32`) / **105.19–105.59 tok/s code** (+68%, 91.0% accept, `ΔKLD=0.003422`, `greedy32=32/32`)
+  - **MTP `d=2` (`--mtp --spec 3`)**: **97.96 tok/s JA** / **117.54 tok/s code** (+87%, `ΔKLD=0.005560`, `greedy32=32/32`)
+- **Deferred**: Step 4 (W2-3 Phase 2) and Step 5 (GDN small fusions) recorded as 未着手.
 
 ## Deliverables
-- `docs/research/qwen4-wave3-results.md`
+- `docs/research/qwen4-wave4-results.md`
 - `implementation.patch`
 - `PROGRESS.md`
 - `SUMMARY.md`
