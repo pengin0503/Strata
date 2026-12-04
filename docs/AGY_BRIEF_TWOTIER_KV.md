@@ -6,6 +6,25 @@
 > `~/workspace/twotier-kv-survey/REPORT.md` (Muse VM path; the survey
 > summary is reproduced in "Established facts" below so this brief is
 > self-contained).
+>
+> **AMENDMENT — pen, 2026-12-04 09:38 (overrides the Stage 0
+> sequencing below).** Pen overrode the gate sequencing: implementation
+> proceeds NOW, stage to stage, behind the default-OFF env toggles,
+> and PC-side A/B measurement is the judge. Concretely:
+> - The Stage 0 offline KLD verdict is **no longer a precondition**
+>   for Stages 1–4. The Stage 0 capture/eval protocol moves into the
+>   final PC A/B session brief and is executed there.
+> - The KLD bands in this brief (≤ 0.006 adoptable; 0.006–0.010 pen
+>   decides; > 0.010 stays OFF permanently) are **ADOPTION criteria**,
+>   evaluated on PC measurements — not implementation preconditions.
+> - Per-stage stop conditions that remain in force during
+>   implementation: code-side verification failure (patch does not
+>   apply/reverse cleanly, gate-OFF not bit-identical by construction,
+>   an existing test weakened), and any stage whose design cannot
+>   fail closed to the current exact fp8 path.
+> - Adoption itself (ever enabling kvq by default, or pen using it
+>   daily) remains pen's call after the A/B results. The default
+>   stays OFF regardless of A/B outcome.
 
 Read this whole file first. Reference design (open source, MIT —
 llama.cpp): JetBrains-Hardware/llama.cpp, branch `erokhins/inkling`,
@@ -36,10 +55,12 @@ code-domain on the coarse region — nothing is evicted).
   plus per-stage sub-gates). With the gate OFF, behaviour must be
   bit-identical to the branch base.
 - NO releases/tags, NO default changes. Each stage ends with a
-  results report; the next stage starts automatically while the
-  previous stage's gates PASS. STOP (and report, without proceeding)
-  on any gate failure, any KILL condition, and on a Stage 0 MARGINAL
-  verdict.
+  results report; the next stage starts automatically once the
+  previous stage is landed and code-side verified. STOP (and report,
+  without proceeding) on any code-side verification failure or any
+  design that cannot fail closed. Quality/speed KLD bands are
+  adoption criteria judged by the final PC A/B session (see the
+  AMENDMENT at the top), not stage preconditions.
 - The RotG4 microbench brief is superseded by this programme; do not
   run it as part of this brief.
 
@@ -139,12 +160,20 @@ before any engine surgery.
 - Report per capture: KL(b‖a), top-1 agreement %, and needle-style
   recall on any long-range dependency probes present in the prompts.
 
-### Stage 0 gate (hard)
+### Stage 0 gate (SUPERSEDED for sequencing by the 09:38 amendment)
 
-- **KILL: marginal KL > 0.010 at either 32K or 128K kills the whole
-  programme.** Record numbers and STOP.
-- PASS requires marginal KL ≤ 0.006 at both sizes AND top-1 ≥ 98%.
-  Between 0.006 and 0.010: report as MARGINAL and STOP — pen decides.
+- Original hard gate: marginal KL > 0.010 at either 32K or 128K
+  would kill the programme; PASS ≤ 0.006 with top-1 ≥ 98%;
+  0.006–0.010 = MARGINAL, pen decides.
+- **Status after Stage 0 ran:** the tooling and capture
+  instrumentation landed (commit `04819239`), but the gate was
+  **NOT EVALUATED** — this VM has no GPU and no model pack, and the
+  unmodified engine cannot emit K/V (see
+  `docs/research/kvq-stage0-results.md`, verdict
+  `PENDING-PC-CAPTURE`).
+- Per pen's amendment, these bands now apply as **adoption
+  criteria** inside the final PC A/B session. They no longer block
+  Stages 1–4.
 
 Deliverable: `docs/research/kvq-stage0-results.md` (captures, hashes,
 raw KL/top-1 table, verdict line `VERDICT: PASS / MARGINAL / KILL`).
@@ -167,21 +196,29 @@ Budget: max 3 fix rounds per step, max 300 minutes. Gate:
 - Replace KV pre-sizing for global visits with page-cap reservation
   under the gate.
 
-### Stage 1 gates (hard)
+### Stage 1 gates
 
-- Output parity: with the gate ON, greedy output on the standard
-  probe set must match gate-OFF exactly (this stage is lossless by
-  construction; KLD must be 0). Any mismatch = STOP and report.
-- Prefill regression ≤ 5% at 32K/128K; **kill if > 10%**.
+- Output parity (code-side, stays hard): this stage is lossless by
+  construction — the gate-ON path must produce bit-identical results
+  to gate-OFF by design (same Q8 values, same math, only the storage
+  tier and prefill streaming change). The PC A/B session verifies
+  this empirically (greedy parity spot checks, KLD = 0); a design
+  that cannot guarantee it by construction = STOP and report.
+- Prefill regression ≤ 5% at 32K/128K (adoption criterion, PC A/B);
+  > 10% = recommendation stays OFF.
 - Report at 153K: prefill tok/s and expert-arena MiB actually
-  allocated, gate ON vs OFF (this tests the collapse hypothesis).
+  allocated, gate ON vs OFF (this tests the collapse hypothesis;
+  measured in the PC A/B session).
 
 Deliverable: `docs/research/kvq-stage1-results.md` + raw logs.
 
 ## Stage 2 — Codes in VRAM + fused two-tier attention (synchronous)
 
 Budget: max 3 fix rounds per step, max 480 minutes. Sub-gate:
-`STRATA_INK_KVQ_STAGE=2`. Requires Stage 0 PASS and Stage 1 PASS.
+`STRATA_INK_KVQ_STAGE=2`. Requires Stage 1 landed and code-side
+verified (per the 09:38 amendment, NOT a Stage 0 KLD verdict). The
+numeric gates below are adoption criteria, measured in the final
+PC A/B session.
 
 - GPU chunk-fit kernels (HIP port of `kvq-fit`): covariance
   accumulation, bit/step fit, packing; qacc/gacc statistic hooks in
@@ -209,7 +246,9 @@ Deliverable: `docs/research/kvq-stage2-results.md` + raw logs.
 ## Stage 3 — Lookahead prefetch + LRU async (performance stage)
 
 Budget: max 3 fix rounds per step, max 480 minutes. Sub-gate:
-`STRATA_INK_KVQ_STAGE=3`. Requires Stage 2 PASS.
+`STRATA_INK_KVQ_STAGE=3`. Requires Stage 2 landed and code-side
+verified. The numeric gates below are adoption criteria, measured
+in the final PC A/B session.
 
 - N−2 lookahead scoring (striped top-k in code domain), CPU worker
   thread for LRU slot planning + gather (deterministic: slot contents
@@ -231,7 +270,9 @@ Deliverable: `docs/research/kvq-stage3-results.md` + raw logs.
 ## Stage 4 — Speculative integration + prefix sharing
 
 Budget: max 3 fix rounds per step, max 300 minutes. Sub-gate:
-`STRATA_INK_KVQ_STAGE=4`. Requires Stage 3 PASS.
+`STRATA_INK_KVQ_STAGE=4`. Requires Stage 3 landed and code-side
+verified. The numeric gates below are adoption criteria, measured
+in the final PC A/B session.
 
 - Packed two-tier attention for DSpark / DFlash2 verification
   ubatches (union of per-position candidate sets, resident-cap
