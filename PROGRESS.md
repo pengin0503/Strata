@@ -91,3 +91,22 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - Combined `w2_combo` (Step 0 auto-fix + W2-1 + W2-2 + W2-3): **65.83 tok/s JA**, **61.83 tok/s code**, **2,351.39 tok/s 16K prefill**, `ΔKLD ≤ 0.003038`, 4/4 top-1 match.
 - W2-3 Phase 2 (`qsa_block_scores_topk_fused_gfx11`): 未着手 (deferred to next brief).
 - Wrote `docs/research/qwen4-wave2-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 3 (MTP Sidecar/Tooling + Expert Cache Budget + Rollback Audit) on `rx7800xt-opt`
+
+## Step 1 & Step 2 — MTP Sidecar Dump & `mtp_rt.py` Generalization (completed)
+- Dumped all 32 tensors of `MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf` (`qwen4exp`, 1.87 GiB).
+- Generalized `terminal/tools/mtp_rt.py` for `qwen4exp` (dynamic `H/FF/NE` and `blk.<N>.` prefix, Q8_0/BF16/F32 type handling, no double `+1.0` on `qwen4exp` norms, `--experts-q4` Q4_0 requantization).
+- Converted `mtp-Qwen4-35B-A3B-Q8_0.gguf` to `mtp-rt-q4` (`experts.bin` 432.0 MiB + `dense.bin` 68.1 MiB = 500.1 MiB).
+
+## Step 3 — `STRATA_EXPERT_CACHE_MIB` Budget Mode (completed)
+- Implemented `STRATA_EXPERT_CACHE_MIB=<MiB>` (default 0 = OFF) in `engine/src/program/generate.cpp`.
+- A/B vs `auto` + `freq_prof`: `ja` 63.86 vs 63.96 tok/s (`ΔKLD=0.002606`, `top1=True`), `code` 63.53 vs 63.21 tok/s (`ΔKLD=0.0`, `top1=True`). Static `auto` + `freq_prof` remains recommended.
+
+## Step 4–8 — `mtp.cpp` Reserve Fix & Deferred Items
+- Fixed `MtpDrafter::reserve_mib` hardcoded `512ull` → `kCompiledGeometry.n_expert` in `engine/src/core/mtp.cpp`.
+- Full 27-tensor `qwen4exp` MTP forward pass in `mtp.cpp` (Step 4/6), W2-3 Phase 2 (Step 7), and GDN small fusions (Step 8) recorded as deferred / OFF (fail-closed) in `docs/research/qwen4-wave3-results.md`.
+- Updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.

@@ -38,7 +38,9 @@ H, FF, NE = 2560, 640, 512
 BLOB = 3 * (H * FF * 18 // 64)
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
-      "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"}
+      "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight",
+      "nextn.eh_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+      "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}
 
 
 def q8_0(x: np.ndarray) -> bytes:
@@ -55,16 +57,46 @@ def q8_0(x: np.ndarray) -> bytes:
     return out.tobytes()
 
 
-def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
-    """gu: (1280, 720) Q2_0 rows (gate rows 0..639, up rows 640..1279); dn: (2560, 180)."""
-    gub = gu.reshape(2 * FF, H // 64, 18)
+def dequant_q8_0(raw: np.ndarray, rows: int, cols: int) -> np.ndarray:
+    """Dequantize raw Q8_0 uint8 bytes to float32 (rows, cols)."""
+    b = np.ascontiguousarray(raw).view(np.uint8).reshape(rows * (cols // 32), 34)
+    d = b[:, :2].view(np.float16).astype(np.float32)
+    q = b[:, 2:].view(np.int8).astype(np.float32)
+    return (d * q).reshape(rows, cols)
+
+
+def quant_q4_0(x: np.ndarray) -> bytes:
+    """ggml quantize_row_q4_0_ref: 32-value blocks, fp16 d = max_signed / -8, 18 bytes/block."""
+    b = x.reshape(-1, 32).astype(np.float32)
+    idx = np.argmax(np.abs(b), axis=1)
+    amax = b[np.arange(b.shape[0]), idx]
+    d = amax / -8.0
+    inv = np.where(d != 0.0, 1.0 / np.where(d != 0.0, d, 1.0), 0.0).astype(np.float32)
+    q = np.clip(np.floor(b * inv[:, None] + 8.5), 0, 15).astype(np.uint8)
+    packed = (q[:, :16] | (q[:, 16:] << 4)).astype(np.uint8)
+    out = np.empty((b.shape[0], 18), dtype=np.uint8)
+    out[:, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = packed
+    return out.tobytes()
+
+
+def f32_to_bf16_bytes(x: np.ndarray) -> bytes:
+    u32 = np.ascontiguousarray(x.astype(np.float32)).view(np.uint32)
+    u32 = u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return (u32 >> np.uint32(16)).astype(np.uint16).tobytes()
+
+
+def blob_of(gu: np.ndarray, dn: np.ndarray, h: int = H, ff: int = FF) -> bytes:
+    """gu: (2*ff, h//64*18) Q2_0 rows; dn: (h, ff//64*18)."""
+    gub = gu.reshape(2 * ff, h // 64, 18)
     inter = np.empty_like(gub)
-    inter[0::2] = gub[:FF]
-    inter[1::2] = gub[FF:]
-    dnb = dn.reshape(H, FF // 64, 18)
+    inter[0::2] = gub[:ff]
+    inter[1::2] = gub[ff:]
+    dnb = dn.reshape(h, ff // 64, 18)
     parts = [inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(), dnb[:, :, :2].tobytes()]
     out = b"".join(parts)
-    assert len(out) == BLOB, len(out)
+    exp_blob = 3 * (h * ff * 18 // 64)
+    assert len(out) == exp_blob, len(out)
     return out
 
 
@@ -72,72 +104,125 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--experts-q4", action="store_true", help="re-quantize routed experts to Q4_0 (~half VRAM)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     r = gguf.GGUFReader(a.gguf)
+    arch = r.fields["general.architecture"].contents() if "general.architecture" in r.fields else ""
+    is_q4exp = (arch == "qwen4exp")
     tens = {t.name: t for t in r.tensors}
-    gu_t = tens["mtp.layers.0.mlp.experts.gate_up_proj"]
-    dn_t = tens["mtp.layers.0.mlp.experts.down_proj"]
-    gu_type = int(gu_t.tensor_type)
-    d_type = int(dn_t.tensor_type)
-    gu = np.asarray(gu_t.data)
-    dn = np.asarray(dn_t.data)
+
     exp_meta = out / "experts.txt"
     q2_0_id = int(gguf.GGMLQuantizationType.Q2_0)
-    if gu_type == q2_0_id and d_type == q2_0_id:
-        assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
-        with open(out / "experts.bin", "wb") as f:
-            for e in range(NE):
-                f.write(blob_of(gu[e], dn[e]))
-        if exp_meta.exists():
-            exp_meta.unlink()
-        exp_bytes = NE * BLOB
-        exp_desc = "q2_0 (s2)"
-    else:
-        gu_enum = gguf.GGMLQuantizationType(gu_type)
-        d_enum = gguf.GGMLQuantizationType(d_type)
-        gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
-        d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
-        if H % gu_blk != 0 or FF % d_blk != 0:
-            raise ValueError(f"expert dims ({H}, {FF}) incompatible with {gu_enum.name}/{d_enum.name} blocks ({gu_blk}, {d_blk})")
-        gu_row = (H // gu_blk) * gu_bsz
-        d_row = (FF // d_blk) * d_bsz
-        assert gu.shape == (NE, 2 * FF, gu_row) and dn.shape == (NE, H, d_row), (
-            f"unexpected shapes {gu.shape}, {dn.shape}; expected ({NE}, {2 * FF}, {gu_row}), ({NE}, {H}, {d_row})"
-        )
-        # NativeExpertLayout: [gate rows (FF, gu_row) | up rows (FF, gu_row) | down rows (H, d_row)] in raw GGUF blocks.
-        blob_bytes = 2 * FF * gu_row + H * d_row
-        with open(out / "experts.bin", "wb") as f:
-            for e in range(NE):
-                part = np.ascontiguousarray(gu[e]).tobytes() + np.ascontiguousarray(dn[e]).tobytes()
-                assert len(part) == blob_bytes, len(part)
-                f.write(part)
+    q4_0_id = int(gguf.GGMLQuantizationType.Q4_0)
+    q8_0_id = int(gguf.GGMLQuantizationType.Q8_0)
+
+    if is_q4exp:
+        # Find blk.<N>. prefix dynamically (e.g. blk.40.)
+        gate_key = next(k for k in tens if k.endswith(".ffn_gate_exps.weight"))
+        blk_prefix = gate_key[: -len("ffn_gate_exps.weight")]
+        gt, ut, dt = tens[blk_prefix + "ffn_gate_exps.weight"], tens[blk_prefix + "ffn_up_exps.weight"], tens[blk_prefix + "ffn_down_exps.weight"]
+        h, ff, ne = int(gt.shape[0]), int(gt.shape[1]), int(gt.shape[2])
+        gu_type, d_type = int(gt.tensor_type), int(dt.tensor_type)
+        g_arr, u_arr, d_arr = np.asarray(gt.data), np.asarray(ut.data), np.asarray(dt.data)
+        if a.experts_q4 and gu_type == q8_0_id and d_type == q8_0_id:
+            gu_type, d_type = q4_0_id, q4_0_id
+            gu_row = (h // 32) * 18
+            d_row = (ff // 32) * 18
+            blob_bytes = 2 * ff * gu_row + h * d_row
+            with open(out / "experts.bin", "wb") as f:
+                for e in range(ne):
+                    part = (quant_q4_0(dequant_q8_0(g_arr[e], ff, h))
+                            + quant_q4_0(dequant_q8_0(u_arr[e], ff, h))
+                            + quant_q4_0(dequant_q8_0(d_arr[e], h, ff)))
+                    assert len(part) == blob_bytes, len(part)
+                    f.write(part)
+            exp_desc = "native Q4_0/Q4_0 (requant from Q8_0)"
+        else:
+            gu_enum = gguf.GGMLQuantizationType(gu_type)
+            d_enum = gguf.GGMLQuantizationType(d_type)
+            gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
+            d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
+            gu_row = (h // gu_blk) * gu_bsz
+            d_row = (ff // d_blk) * d_bsz
+            blob_bytes = 2 * ff * gu_row + h * d_row
+            with open(out / "experts.bin", "wb") as f:
+                for e in range(ne):
+                    part = (np.ascontiguousarray(g_arr[e]).tobytes()
+                            + np.ascontiguousarray(u_arr[e]).tobytes()
+                            + np.ascontiguousarray(d_arr[e]).tobytes())
+                    assert len(part) == blob_bytes, len(part)
+                    f.write(part)
+            exp_desc = f"native {gu_enum.name}/{d_enum.name}"
         exp_meta.write_text(
-            f"format native\n"
-            f"gu_type {gu_type}\n"
-            f"d_type {d_type}\n"
-            f"n_expert {NE}\n"
-            f"n_embd {H}\n"
-            f"n_ff {FF}\n"
-            f"blob_bytes {blob_bytes}\n",
+            f"format native\ngu_type {gu_type}\nd_type {d_type}\nn_expert {ne}\nn_embd {h}\nn_ff {ff}\nblob_bytes {blob_bytes}\n",
             encoding="utf-8",
         )
-        exp_bytes = NE * blob_bytes
-        exp_desc = f"native {gu_enum.name}/{d_enum.name}"
+        exp_bytes = ne * blob_bytes
+    else:
+        gu_t = tens["mtp.layers.0.mlp.experts.gate_up_proj"]
+        dn_t = tens["mtp.layers.0.mlp.experts.down_proj"]
+        h, ff, ne = int(dn_t.shape[1]), int(gu_t.shape[1]) // 2, int(gu_t.shape[2])
+        gu_type, d_type = int(gu_t.tensor_type), int(dn_t.tensor_type)
+        gu, dn = np.asarray(gu_t.data), np.asarray(dn_t.data)
+        if gu_type == q2_0_id and d_type == q2_0_id:
+            gu_row, d_row = (h // 64) * 18, (ff // 64) * 18
+            assert gu.shape == (ne, 2 * ff, gu_row) and dn.shape == (ne, h, d_row), (gu.shape, dn.shape)
+            with open(out / "experts.bin", "wb") as f:
+                for e in range(ne):
+                    f.write(blob_of(gu[e], dn[e], h, ff))
+            if exp_meta.exists():
+                exp_meta.unlink()
+            exp_bytes = ne * (3 * (h * ff * 18 // 64))
+            exp_desc = "q2_0 (s2)"
+        else:
+            gu_enum = gguf.GGMLQuantizationType(gu_type)
+            d_enum = gguf.GGMLQuantizationType(d_type)
+            gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
+            d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
+            gu_row, d_row = (h // gu_blk) * gu_bsz, (ff // d_blk) * d_bsz
+            blob_bytes = 2 * ff * gu_row + h * d_row
+            with open(out / "experts.bin", "wb") as f:
+                for e in range(ne):
+                    part = np.ascontiguousarray(gu[e]).tobytes() + np.ascontiguousarray(dn[e]).tobytes()
+                    assert len(part) == blob_bytes, len(part)
+                    f.write(part)
+            exp_meta.write_text(
+                f"format native\ngu_type {gu_type}\nd_type {d_type}\nn_expert {ne}\nn_embd {h}\nn_ff {ff}\nblob_bytes {blob_bytes}\n",
+                encoding="utf-8",
+            )
+            exp_bytes = ne * blob_bytes
+            exp_desc = f"native {gu_enum.name}/{d_enum.name}"
+
     lines = []
     off = 0
     with open(out / "dense.bin", "wb") as f:
         for name, t in tens.items():
-            if "experts." in name:
+            if "experts." in name or "_exps." in name or name in ("token_embd.weight", "output.weight"):
                 continue
-            short = name[len("mtp."):]
-            short = short[len("layers.0."):] if short.startswith("layers.0.") else short
+            if is_q4exp:
+                short = name[len(blk_prefix):] if name.startswith(blk_prefix) else name
+            else:
+                short = name[len("mtp."):]
+                short = short[len("layers.0."):] if short.startswith("layers.0.") else short
             data = np.asarray(t.data)
-            if int(t.tensor_type) == 0:        # F32 norm weights: raw GemmaRMSNorm w -> 1 + w
-                arr = (data.astype(np.float32) + 1.0)
-                raw, kind, rows, cols = arr.tobytes(), "f32", 1, arr.size
-            else:                              # BF16
+            tt = int(t.tensor_type)
+            if tt == 0:        # F32: apply Gemma +1.0 ONLY for non-qwen4exp (qwen4exp already folded +1)
+                arr = data.astype(np.float32) if is_q4exp else (data.astype(np.float32) + 1.0)
+                if arr.ndim == 2:
+                    rows, cols = int(arr.shape[0]), int(arr.shape[1])
+                else:
+                    rows, cols = 1, int(arr.size)
+                raw, kind = arr.tobytes(), "f32"
+            elif tt == q8_0_id:
+                cols, rows = int(t.shape[0]), (int(t.shape[1]) if len(t.shape) > 1 else 1)
+                if short in Q8:
+                    raw, kind = np.ascontiguousarray(data).tobytes(), "q8_0"
+                else:
+                    f32 = dequant_q8_0(data, rows, cols)
+                    raw, kind = f32_to_bf16_bytes(f32), "bf16"
+            else:              # BF16
                 u16 = data.view(np.uint16) if data.dtype != np.uint16 else data
                 u16 = u16.reshape(data.shape[0], -1)
                 rows, cols = u16.shape

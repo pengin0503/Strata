@@ -9083,6 +9083,13 @@ int main(int argc, char** argv) {
             (void) cudaGetLastError();
             free_b = strata::core::device_free_bytes();
         }
+        if (const char* cm = std::getenv("STRATA_EXPERT_CACHE_MIB")) {
+            const int64_t cap_mib = std::atoll(cm);
+            if (cap_mib > 0) {
+                const size_t cap_b = (size_t) (cap_mib + std::max(0, o.vram_reserve_mib)) << 20;
+                if (cap_b < free_b) free_b = cap_b;
+            }
+        }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
         {
             cudaDeviceProp wp{};

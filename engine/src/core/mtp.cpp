@@ -210,7 +210,7 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
-    const uint64_t s2_bytes = 512ull * strata::kernels::cpu::BLOB;
+    const uint64_t s2_bytes = (uint64_t) strata::core::kCompiledGeometry.n_expert * strata::kernels::cpu::BLOB;
     if (exp_bytes <= s2_bytes) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - s2_bytes) + (1ull << 20) - 1ull) >> 20;
     return base_mib + (int64_t) extra_mib;
