@@ -1948,10 +1948,37 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa_splitkv(
     }
 }
 
+// A2 item 2: E4M3FN byte -> FP16 bits without the 256-entry FP32 LDS LUT. Every finite E4M3FN value is exactly
+// representable in FP16, so this is the same value as `e4m3fn_to_f32(b)` rounded to FP16 for all 256 bytes. The
+// 0x7F / 0xFF NaN encodings are the one deliberate special case: e4m3fn_to_f32() maps them to +0.0 (not NaN), so this
+// does too. The cases are selects, never branches, so a wave does not split per byte.
+__device__ __forceinline__ uint32_t e4m3fn_to_f16_bits(uint32_t b) {
+    const uint32_t sign = (b & 0x80u) << 8;                 // sign bit 7 -> FP16 bit 15
+    const uint32_t e = (b >> 3) & 0x0Fu;                    // E4M3 exponent (bias 7)
+    const uint32_t m = b & 0x07u;                           // E4M3 mantissa
+    // E4M3 subnormal m * 2^-9 (m = 1..7) is a normal FP16: the leading bit is floor(log2(m)), so the FP16 exponent
+    // is 6 + hi and the remaining mantissa bits shift left by 10 - hi. m = 0 is +-0 and selected below.
+    const uint32_t hi = (m >= 4u) ? 2u : ((m >= 2u) ? 1u : 0u);
+    const uint32_t sub = sign | ((6u + hi) << 10) | ((m - (1u << hi)) << (10u - hi));
+    const uint32_t normal = sign | ((e + 8u) << 10) | (m << 7);  // FP16 bias 15 = E4M3 bias 7 + 8
+    uint32_t bits = (e == 0u) ? sub : normal;
+    bits = ((e == 0u) & (m == 0u)) ? sign : bits;           // +-0 keeps its sign
+    bits = ((e == 15u) & (m == 7u)) ? 0u : bits;            // match the LUT's NaN -> +0
+    return bits;
+}
+
+// Two adjacent E4M3FN bytes (low byte = element 0) packed as one half2 for fdot2_f32.
+__device__ __forceinline__ uint32_t e4m3fn_pair_to_h2(uint32_t w) {
+    return e4m3fn_to_f16_bits(w & 0xFFu) | (e4m3fn_to_f16_bits((w >> 8) & 0xFFu) << 16);
+}
+
 // 2-Stage FlashDecoding Split-KV Attention for B <= 4 (Saturates ALL 64 CUs on R9700 & 40 CUs on Strix Halo!):
 // Stage 1: Grid = (n_q_heads, M, kSplits=4), Block = 256 (8 waves -> 32 parallel KV walkers per head = 768 waves at B=1!)
 // Writes tiny partials [M, n_q_heads, kSplits, 130] (o[128], max_l, sum_e) -> 100% L2-resident!
-template <bool FP8_KV, int KSPLITS = 4>
+// FDOT2 = false (the default) is the original LDS-LUT + scalar-FMA path. FDOT2 = true replaces the FP8 load's LUT
+// lookup with the branch-free E4M3->FP16 conversion above and the 4-element Q.K dot with two fdot2_f32 instructions
+// (FP32 accumulator). The FP16 (FP8_KV = false) instantiation is byte-for-byte the old one either way.
+template <bool FP8_KV, int KSPLITS = 4, bool FDOT2 = false>
 __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float* __restrict__ Q,
     const float* __restrict__ rel_bias,
@@ -1966,8 +1993,8 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float* __restrict__ v_scales,
     float* __restrict__ partials,           // [M, n_q_heads, KSPLITS, 130]
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
-    __shared__ float s_e4m3[256];
-    if constexpr (FP8_KV) {
+    __shared__ float s_e4m3[(FP8_KV && FDOT2) ? 1 : 256];
+    if constexpr (FP8_KV && !FDOT2) {
         s_e4m3[threadIdx.x] = e4m3fn_to_f32(static_cast<uint8_t>(threadIdx.x));
         __syncthreads();
     }
@@ -1992,6 +2019,13 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
     const float scale = rsqrtf(128.0f);
     const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0);
     const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;
+    // fdot2 takes two packed half2 operands, so the FDOT2 path rounds the already scaled Q to FP16 once per block.
+    [[maybe_unused]] uint32_t qh01 = 0;
+    [[maybe_unused]] uint32_t qh23 = 0;
+    if constexpr (FP8_KV && FDOT2) {
+        qh01 = h2_pack(q0, q1);
+        qh23 = h2_pack(q2, q3);
+    }
 
     float max_l = (sp == 0 && wave == 0 && sink_logit) ? sink_logit[static_cast<size_t>(m) * n_q_heads + qh] : -1e30f;
     float sum_exp = (sp == 0 && wave == 0 && sink_logit) ? 1.0f : 0.0f;
@@ -2010,29 +2044,46 @@ __global__ void __launch_bounds__(256) k3_flash_splitkv_part(
         ring_p += 8;
         if (swa_window > 0 && ring_p >= swa_ring) ring_p -= swa_ring;
 
-        float k0, k1, k2, k3, v0, v1, v2, v3;
+        float v0, v1, v2, v3;
         float ks = 1.0f, vs = 1.0f;
+        float sc;
         if constexpr (FP8_KV) {
             ks = k_scales ? k_scales[tok_base] : 1.0f;
             vs = v_scales ? v_scales[tok_base] : 1.0f;
             const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
             const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
-            k0 = s_e4m3[kw & 0xFFu];
-            k1 = s_e4m3[(kw >> 8) & 0xFFu];
-            k2 = s_e4m3[(kw >> 16) & 0xFFu];
-            k3 = s_e4m3[(kw >> 24) & 0xFFu];
-            v0 = s_e4m3[vw & 0xFFu];
-            v1 = s_e4m3[(vw >> 8) & 0xFFu];
-            v2 = s_e4m3[(vw >> 16) & 0xFFu];
-            v3 = s_e4m3[(vw >> 24) & 0xFFu];
+            if constexpr (FDOT2) {
+                const uint32_t klo = e4m3fn_pair_to_h2(kw & 0xFFFFu);
+                const uint32_t khi = e4m3fn_pair_to_h2(kw >> 16);
+                const uint32_t vlo = e4m3fn_pair_to_h2(vw & 0xFFFFu);
+                const uint32_t vhi = e4m3fn_pair_to_h2(vw >> 16);
+                // Pairwise (q2,q3) then (q0,q1), accumulated in FP32. This 4-term summation order differs from the
+                // scalar chain in the default path (that is the KLD-class part; the E4M3->FP16 conversion is exact).
+                sc = fdot2_f32(khi, qh23, 0.0f);
+                sc = fdot2_f32(klo, qh01, sc);
+                h2_unpack(vlo, v0, v1);
+                h2_unpack(vhi, v2, v3);
+            } else {
+                float k0, k1, k2, k3;
+                k0 = s_e4m3[kw & 0xFFu];
+                k1 = s_e4m3[(kw >> 8) & 0xFFu];
+                k2 = s_e4m3[(kw >> 16) & 0xFFu];
+                k3 = s_e4m3[(kw >> 24) & 0xFFu];
+                v0 = s_e4m3[vw & 0xFFu];
+                v1 = s_e4m3[(vw >> 8) & 0xFFu];
+                v2 = s_e4m3[(vw >> 16) & 0xFFu];
+                v3 = s_e4m3[(vw >> 24) & 0xFFu];
+                sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+            }
         } else {
+            float k0, k1, k2, k3;
             const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
             const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
             h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
             h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
+            sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
         }
 
-        float sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
         if constexpr (FP8_KV) sc *= ks;
         const int dist = cur_pos - kp;
         if (rb_row && dist < max_rel) sc += rb_row[dist];
@@ -2426,17 +2477,31 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
 }
 
 // Launches both stages of the one-token split-KV attention with one KSPLITS so the partial stride and the reduce agree.
-// KSPLITS is 4 by default; gfx1101 B=1 global attention passes 8 (Stage 3 Target B).
+// KSPLITS is 4 by default; gfx1101 B=1 global attention passes 8 (Stage 3 Target B) or 16 at >= 32K. fdot2 selects the
+// FP8 branch-free E4M3->FP16 + fdot2 part kernel; it is ignored on the FP16 path and defaults to false (the LUT path).
 template <bool FP8_KV, int KSPLITS>
 inline void launch_flash_splitkv_1tok(
     const float* Q, const float* rel_bias, const float* sink_logit,
     const int32_t* slot_ids, const int32_t* pos, const int32_t* page_table, int max_pages_per_slot,
     const void* k_pool, const void* v_pool, const float* k_scales, const float* v_scales,
     float* partials, const float* gate_attn, float* O_out,
-    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel, hipStream_t st) {
-    k3_flash_splitkv_part<FP8_KV, KSPLITS><<<dim3(n_q_heads, M, KSPLITS), 256, 0, st>>>(
-        Q, rel_bias, sink_logit, slot_ids, pos, page_table, max_pages_per_slot, k_pool, v_pool,
-        k_scales, v_scales, partials, M, n_q_heads, n_kv_heads, swa_window, swa_ring, max_rel);
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel, hipStream_t st,
+    bool fdot2 = false) {
+    if constexpr (FP8_KV) {
+        if (fdot2) {
+            k3_flash_splitkv_part<FP8_KV, KSPLITS, true><<<dim3(n_q_heads, M, KSPLITS), 256, 0, st>>>(
+                Q, rel_bias, sink_logit, slot_ids, pos, page_table, max_pages_per_slot, k_pool, v_pool,
+                k_scales, v_scales, partials, M, n_q_heads, n_kv_heads, swa_window, swa_ring, max_rel);
+        } else {
+            k3_flash_splitkv_part<FP8_KV, KSPLITS, false><<<dim3(n_q_heads, M, KSPLITS), 256, 0, st>>>(
+                Q, rel_bias, sink_logit, slot_ids, pos, page_table, max_pages_per_slot, k_pool, v_pool,
+                k_scales, v_scales, partials, M, n_q_heads, n_kv_heads, swa_window, swa_ring, max_rel);
+        }
+    } else {
+        k3_flash_splitkv_part<FP8_KV, KSPLITS, false><<<dim3(n_q_heads, M, KSPLITS), 256, 0, st>>>(
+            Q, rel_bias, sink_logit, slot_ids, pos, page_table, max_pages_per_slot, k_pool, v_pool,
+            k_scales, v_scales, partials, M, n_q_heads, n_kv_heads, swa_window, swa_ring, max_rel);
+    }
     k3_flash_splitkv_reduce<KSPLITS><<<dim3(n_q_heads, M), 32, 0, st>>>(partials, gate_attn, O_out, M, n_q_heads);
 }
 
