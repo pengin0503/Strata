@@ -137,7 +137,9 @@ alignas(16) static const __device__ uint16_t tq_lut_i8[2048] = {
 };
 
 // QuantLab (11/4): a pack's own codebook (tq_lut_f16.bin, strata/kernels/tq_lut.hpp) overwrites this translation
-// unit's copy of tq_lut_i8 before the first kernel runs (tq_lut_registry.h; CUDA only)
+// unit's copy of tq_lut_i8 before the first kernel runs (tq_lut_registry.h; CUDA and HIP).
+// QuantLab (11/20): the HIP arm mirrors the CUDA one with hipMemcpyToSymbol (audit F7); it is called from a host
+// static initialiser, and every TU that includes this header registers its own copy.
 // QuantLab (11/11): the decode's index mask (iq_kernels.cu tq_load).  2047 = every point (the built-in table); 255 when
 // the uploaded table repeats with period 256 (a 256-point codebook stored as 8 copies, the 11/11 u16_256 table): the
 // same values come from the first 512 bytes, which the lookups then stay inside (a warp's 32 lookups touch 4 cache
@@ -148,16 +150,24 @@ static __constant__ uint32_t tq_lut_mask = 2047u;
 #endif
 // the host's copy of the choice (this translation unit's launches read it: iq_kernels.cu's 256-point mmvq)
 static bool tq_lut_small_host = false;
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__HIP__)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
 #include "tq_lut_registry.h"
 #include <cstdlib>
+#if defined(__HIPCC__) || defined(__HIP__)
+#include <hip/hip_runtime.h>
+#endif
 static const ::strata_tq_lut::Register strata_tq_lut_i8_register([](const uint16_t*, const uint16_t* i8) -> int {
     bool periodic = true;
     for (int i = 256; i < 2048 && periodic; ++i) periodic = i8[i] == i8[i & 255];
     const char* off = std::getenv("STRATA_QL_TQ_SMALL_LUT");
     const uint32_t mask = periodic && !(off && off[0] == '0') ? 255u : 2047u;
     tq_lut_small_host = mask == 255u;
+#if defined(__HIPCC__) || defined(__HIP__)
+    const int rc = (int) hipMemcpyToSymbol(HIP_SYMBOL(tq_lut_i8), i8, sizeof(tq_lut_i8));
+    return rc != 0 ? rc : (int) hipMemcpyToSymbol(HIP_SYMBOL(tq_lut_mask), &mask, sizeof(mask));
+#else
     const int rc = (int) cudaMemcpyToSymbol(tq_lut_i8, i8, sizeof(tq_lut_i8));
     return rc != 0 ? rc : (int) cudaMemcpyToSymbol(tq_lut_mask, &mask, sizeof(mask));
+#endif
 });
 #endif

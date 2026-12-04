@@ -1,10 +1,11 @@
 // third_party/ggml/tq_lut_registry.h - QuantLab (11/4): where the device copies of the trellis codebook are.
 //
 // ggml-common-tq.h (tq_lut_f16, 2048 fp16 pairs) and src/kernels/cuda/tq_lut_i8.cuh (tq_lut_i8, its int8 copy) are
-// `static const __device__` tables: every CUDA translation unit that includes them holds its own copy.  A pack may
-// carry its own codebook (tq_lut_f16.bin, see strata/kernels/tq_lut.hpp); then each of those copies has to be
+// `static const __device__` tables: every CUDA or HIP translation unit that includes them holds its own copy.  A pack
+// may carry its own codebook (tq_lut_f16.bin, see strata/kernels/tq_lut.hpp); then each of those copies has to be
 // overwritten before the first kernel runs.  Each such translation unit registers one upload here at static
-// initialisation (the headers do it, CUDA only); strata::kernels::tq_lut_device_upload calls them all.
+// initialisation (the headers do it, CUDA and HIP); strata::kernels::tq_lut_device_upload calls them all.  A HIP
+// registration's callback writes its TU's copy with hipMemcpyToSymbol (mmq TUs do not take the engine's CUDA shim).
 // Header-only on purpose: the overlay of the ggml-cuda headers copies it next to the two tables.
 #pragma once
 
@@ -13,7 +14,8 @@
 
 namespace strata_tq_lut {
 
-/// Copies f16 (4096 u16) or i8 (2048 u16) into this translation unit's table; returns a cudaError_t as int.
+/// Copies f16 (4096 u16) or i8 (2048 u16) into this translation unit's table; returns the runtime's error code as int
+/// (cudaError_t on CUDA, hipError_t on HIP; 0 is success).
 using Upload = int (*)(const uint16_t* f16, const uint16_t* i8);
 
 inline std::vector<Upload>& uploads() {

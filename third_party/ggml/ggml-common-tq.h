@@ -319,9 +319,20 @@ alignas(16) static const STRATA_TQ_LUT_SPACE uint16_t tq_lut_f16[4096] = {
 };
 
 // QuantLab (11/4): a pack's own codebook (tq_lut_f16.bin, strata/kernels/tq_lut.hpp) overwrites this translation
-// unit's copy of tq_lut_f16 before the first kernel runs (tq_lut_registry.h; CUDA only)
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__HIP__)
+// unit's copy of tq_lut_f16 before the first kernel runs (tq_lut_registry.h; CUDA and HIP).
+// QuantLab (11/20): HIP too (audit F7).  These ggml TUs do not take the engine's HIP shim (which maps
+// cudaMemcpyToSymbol), so the HIP arm calls hipMemcpyToSymbol directly, as third_party/ggml-tq/tq.cuh's bih3 switch
+// does.  Every translation unit that includes this header registers its own copy: the registry reaches all of them.
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
 #include "tq_lut_registry.h"
-static const ::strata_tq_lut::Register strata_tq_lut_f16_register(
-    [](const uint16_t* f16, const uint16_t*) -> int { return (int) cudaMemcpyToSymbol(tq_lut_f16, f16, sizeof(tq_lut_f16)); });
+#if defined(__HIPCC__) || defined(__HIP__)
+#include <hip/hip_runtime.h>
+#endif
+static const ::strata_tq_lut::Register strata_tq_lut_f16_register([](const uint16_t* f16, const uint16_t*) -> int {
+#if defined(__HIPCC__) || defined(__HIP__)
+    return (int) hipMemcpyToSymbol(HIP_SYMBOL(tq_lut_f16), f16, sizeof(tq_lut_f16));
+#else
+    return (int) cudaMemcpyToSymbol(tq_lut_f16, f16, sizeof(tq_lut_f16));
+#endif
+});
 #endif

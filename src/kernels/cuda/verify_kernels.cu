@@ -877,10 +877,23 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
     check("row_top_prob");
 }
 
-#if !defined(__HIPCC__)   // warp-32 kernels: an AMD card keeps the one-block row_top_prob and sampler_greedy_kernel
+// These are 32-lane-warp kernels, shared by CUDA and HIP: on HIP they are opt-in with STRATA_SAMPLER_MULTIBLOCK=1
+// (unset/other keeps the one-block row_top_prob and sample_tokens' one-block sampler_greedy_kernel, as before).
 namespace {
 
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 8;
+
+// HIP: the multi-block family runs only under the switch.  CUDA keeps its existing per-arch/env selection in
+// multi_block_head_ops()/argmax_rows_wanted(), so this predicate only exists on HIP.
+#if defined(__HIPCC__)
+bool sampler_multiblock_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SAMPLER_MULTIBLOCK");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+#endif
 
 // the larger value, on equality the lower index: sampler_greedy_kernel's order
 __device__ __forceinline__ void arg_take(float ov, int oi, float& bv, int& bi) {
@@ -952,6 +965,8 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
         bv = ((volatile const float*) pv)[threadIdx.x];
         bi = ((volatile const int*) pi)[threadIdx.x];
     }
+    // The cross-block combine is arg_take again (larger value, on equality the lower index), never a bare `>`: that
+    // total order is order-independent, so the last block picks exactly the one-block kernel's index.
     arg_block(bv, bi, n);
     if (threadIdx.x == 0) {
         out[row] = bi < n ? bi : 0;   // no value above -inf: 0, as the one-block kernel
@@ -993,10 +1008,21 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 
 }  // namespace
 
-uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
+uint64_t argmax_rows_scratch_bytes(int n_rows) {
+#if defined(__HIPCC__)
+    if (!sampler_multiblock_on()) return 0;   // the one-block path needs no scratch (the pre-switch HIP value)
+#endif
+    return (uint64_t) n_rows * sizeof(ArgRow);
+}
 
 void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream) {
     if (n_rows <= 0) return;
+#if defined(__HIPCC__)
+    if (!sampler_multiblock_on()) {   // not selected: the pre-switch HIP stub's refusal, unchanged
+        std::fprintf(stderr, "argmax_rows: not built for this backend\n");
+        std::exit(1);
+    }
+#endif
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
@@ -1004,27 +1030,26 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
     check("argmax_rows");
 }
 
-uint64_t row_top_prob_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(TopRow); }
+uint64_t row_top_prob_scratch_bytes(int n_rows) {
+#if defined(__HIPCC__)
+    if (!sampler_multiblock_on()) return 0;   // the one-block path needs no scratch (the pre-switch HIP value)
+#endif
+    return (uint64_t) n_rows * sizeof(TopRow);
+}
 
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream) {
     if (n_rows <= 0) return;
+#if defined(__HIPCC__)
+    if (!sampler_multiblock_on()) {   // pre-switch HIP behavior: the one-block kernel
+        row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+        return;
+    }
+#endif
     row_top_prob_split_kernel<<<dim3(kTopBlocks, (unsigned) n_rows), 1024 / kTopBlocks, 0, (cudaStream_t) stream>>>(
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
 }
-#else
-uint64_t argmax_rows_scratch_bytes(int) { return 0; }
-void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_rows: not built for this backend\n");
-    std::exit(1);
-}
-uint64_t row_top_prob_scratch_bytes(int) { return 0; }
-void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
-                        void* stream) {
-    row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
-}
-#endif
 
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
@@ -1051,7 +1076,7 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
 
 bool multi_block_head_ops() {
 #if defined(__HIPCC__)
-    return false;
+    return sampler_multiblock_on();
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
@@ -1063,7 +1088,8 @@ bool multi_block_head_ops() {
 
 bool argmax_rows_wanted() {
 #if defined(__HIPCC__)
-    return false;
+    // gfx1101 opt-in (STRATA_SAMPLER_MULTIBLOCK=1): the same switch selects argmax_rows and row_top_prob_split.
+    return sampler_multiblock_on();
 #else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {

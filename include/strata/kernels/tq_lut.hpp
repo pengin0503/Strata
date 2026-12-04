@@ -44,7 +44,9 @@ void tq_lut_i8_from_f16(const uint16_t* f16, uint16_t* i8);
 float tq_lut_max_abs(const uint16_t* f16);
 
 /// Overwrites every registered device copy (tq_lut_registry.h) on the CURRENT device with f16 / its int8 copy and
-/// synchronizes.  copies: how many tables were written.  CUDA builds only (HIP: false, with an error).
+/// synchronizes.  copies: how many tables were written.  CUDA and HIP builds: the tables are `static` per TU, so the
+/// loop reaches each TU's own copy (cudaMemcpyToSymbol / hipMemcpyToSymbol).  Without a pack codebook this is never
+/// called and the device tables stay the built-in initialisers, byte for byte.
 bool tq_lut_device_upload(const uint16_t* f16, const uint16_t* i8, int& copies, std::string& err);
 
 }  // namespace strata::kernels
