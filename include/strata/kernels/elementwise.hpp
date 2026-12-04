@@ -156,6 +156,10 @@ struct MappedCopy {
     const void* src = nullptr;
     int64_t words = 0;
 };
+/// `STRATA_COPY_MULTI_FUSE=1` (HIP, read once): the copies go in one fused kernel.  Unset/other = one copy a launch,
+/// exactly the pre-switch HIP path.  CUDA always fuses (the predicate returns true there).  Either route moves the
+/// same bytes to the same places, so the output is value-exact by construction.
+bool copy_from_mapped_multi_fused();
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
 
 }  // namespace strata::kernels
