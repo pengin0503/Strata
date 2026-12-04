@@ -452,6 +452,72 @@ lane, not the HIP elastic line (the HIP implementation is `dd3ff7d9`).
 
 ---
 
+## 4. Addendum (2026-12-04) — 0.2.25 "fast mode" for Qwen IQ2_XS / IQ3_S on Intel Arc
+
+Question: the 0.2.25 release notes say Qwen IQ2_XS and IQ3_S on Intel Arc / B-series now
+start in fast mode (the DFlash2 draft layer, ~2× faster, long-answer wording can differ
+run to run, exact mode = drafting Off; IQ3_S fast mode wants ~32 GB system RAM with a
+setup warning below that). Where is it implemented, does it conflict with pen's fork,
+and would a gfx1101 equivalent be settings-only?
+
+**(1) Where implemented: app/Terminal-side Python only — no engine change.** The change
+is commit `f875ea08` (2026-12-03, merge `05361524`), touching only `terminal/` files:
+
+- `terminal/strata_control/drafting.py` — one constant flipped: `INTEL_PLAIN_BY_DEFAULT`
+  `True` → `False`. The constant's own comment defines the scope: Intel Arc (the SYCL
+  engine), **Qwen3.8-Flash-Next** IQ2_XS and IQ3_S packs, Windows only
+  (`INTEL_PLAIN_PLATFORMS = ("win",)`). With it False, "Auto" drafting follows the
+  engine's own rule on those packs again, which picks DFlash2 with `--spec 6`.
+- `terminal/strata_cli/launch/adopt.py` — the plain mode survives as an install-time
+  plan: a Windows Intel install with drafting Off is written with `--suffix-draft 0`
+  (a 2-token window, no draft proposed).
+- `terminal/setup.py` — the RAM warning: `INTEL_FAST_MIN_RAM_GB = 32`; setup warns
+  (does not refuse) when an Intel IQ2_XS/IQ3_S install has < 32 GB, because the
+  drafter keeps host RAM busy (QFN-B70 measurements: free RAM down to 6.2 GiB for
+  IQ3_S, commit 44 GiB).
+- The route itself was enabled earlier the same day by `677027ff`
+  (`QWEN_SYCL_WINDOWS_SHIPPED = True` for Coder IQ1_M / IQ2_XS / IQ3_S).
+
+So the gating to Intel Arc is: SYCL engine route + Windows + (qwen|coder family) +
+(IQ2_XS|IQ3_S pack), evaluated in the Terminal's drafting plan — the engine binary is
+not involved, and the same commit notes the honesty caveat pen's rules care about:
+with these packs, speculative decode is **not bit-equal** to plain decode (near-tie
+flips from token 56), which is exactly the release notes' "wording can differ".
+
+**(2) Conflict with pen's fork: none.** Three reasons:
+
+- It is the **Qwen** engine's Intel/SYCL route. Pen runs no Intel GPU and no SYCL;
+  pen's AMD/HIP path never evaluates that constant (pen's 0.2.24 tree does not even
+  contain `INTEL_PLAIN_BY_DEFAULT` — `grep` over pen's
+  `terminal/strata_control/drafting.py` is empty).
+- Pen's HIP **Inkling** already has the equivalent machinery engine-side and measured:
+  the serve interface takes `--draft auto|dspark|off`
+  (`engine/src/inkling2/ink_main.cpp:1118`, `--draft` family at `:1029-1039`), the
+  DFlash2 draft layer is implemented in the HIP backend
+  (`engine/src/inkling2/ink_dflash2_mix.h`), and the fork's own Stage-3 record
+  measures DFlash 2 decode at **75.9 / 51.7 tok/s** (probe / chat) against the
+  64.6 tok/s plain band (`docs/RX7800XT_STAGE3_PLAN.md:16`). Acceptance was
+  separately found healthy on pen's setup (see §2 table, A3 row).
+- The RAM warning's premise does not transfer either: the 32 GB figure is the
+  Qwen-on-Arc host-RAM footprint (experts/drafter staged through system RAM);
+  pen's Inkling is all-GPU-resident at 128K by design (§1).
+
+**(3) A gfx1101 equivalent default-on drafting preset: settings-only, yes — but it is
+a pen decision, not an intake item.** Upstream's change is itself just a default
+flip in a Python constant plus install-plan text; the pen-side equivalent needs no
+engine work either, because the Inkling engine already exposes drafting as a launch
+choice (`--draft auto`, above). Making DFlash2 the default for pen's daily gfx1101
+launch would be a launch-preset / app-host default change only. Two caveats keep it
+out of this intake program: (i) it changes a **default**, which is pen-gated under
+the fork's rules (upstream made it as an explicit owner decision, `f875ea08`); and
+(ii) it trades exactness for speed — DFlash2 output is not bit-equal to plain decode
+(the same near-tie caveat upstream documents for the Qwen packs), so pen's
+correctness-first daily configuration should only flip after the PC A/B that the
+fork's DSpark/KV brief already scopes. **Recorded as an optional A-stage for pen's
+decision; not implemented here.**
+
+---
+
 ## Assumptions and unconfirmed items
 
 1. **Daily launch environment.** The brief says 128K daily with KV pre-sized to max pages.
