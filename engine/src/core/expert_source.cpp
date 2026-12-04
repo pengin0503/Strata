@@ -6810,6 +6810,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         }
         std::stable_sort(merged.begin(), merged.end(), [](const Ext& a, const Ext& b) { return a.rank < b.rank; });
         for (const Ext& x : merged) need_ranges.emplace_back(x.off, x.len);
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        // Windows ROCm/WDDM exhausts its internal handle table around ~4,500 hipHostRegister ranges (causing
+        // subsequent hipStreamCreateWithFlags / cublasCreate to fail).  When a non-uniform frequency profile
+        // fragments pin-by-need beyond 512 ranges, fall back to prefix/per-layer pinning.
+        if (need_ranges.size() > 512) need_ranges.clear();
+#endif
     }
     // #285: on Windows the per-layer registration runs on a thread ahead of the readers, which wait for their
     // layer's slice (the whole arena registered before the load cost ~2.5 s at 33 GiB of 4 KB pages, not hidden).

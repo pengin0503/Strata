@@ -2277,8 +2277,12 @@ int hip_wmma_arch(int dev) {
 }
 // auto: where the matrix-core kernel beats the FP32 one.  Measured on the R9700 (gfx1201) only; the gfx11 parts take
 // it only when forced with =1.
+bool qsa_prefill_fuse_gfx11_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
-    if (arch != 2) return false;
+    if (arch != 2 && !(arch == 1 && qsa_prefill_fuse_gfx11_on())) return false;
     static const int64_t min_q = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_Q"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
     static const int64_t min_cap = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_CAP"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
     return n_q >= min_q && cap >= min_cap;
@@ -2292,6 +2296,7 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     if (arch == 3) return false;
     if (mode == 1) return true;
     if (mode == 2) return hip_wmma_auto_pick(arch, n_q, cap);
+    if (arch == 1 && qsa_prefill_fuse_gfx11_on()) return hip_wmma_auto_pick(arch, n_q, cap);
     return arch == 2 && strata::core::kGfx12PromptDefaultsOn;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
 }
 

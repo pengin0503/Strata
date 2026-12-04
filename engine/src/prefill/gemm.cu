@@ -1194,7 +1194,11 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const bool wmma_on = [] {
+        const char* v = std::getenv("STRATA_WMMA_GEMM");
+        const char* v2 = std::getenv("STRATA_WMMA_GEMM_V2");
+        return (v && v[0] != 0 && v[0] != '0') || (v2 && std::atoi(v2) > 0);
+    }();
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
     if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
@@ -1366,9 +1370,18 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const bool wmma_on = [] {
+        const char* v = std::getenv("STRATA_WMMA_GEMM");
+        const char* v2 = std::getenv("STRATA_WMMA_GEMM_V2");
+        return (v && v[0] != 0 && v[0] != '0') || (v2 && std::atoi(v2) > 0);
+    }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    static const bool wmma_v2 = [] { const char* v = std::getenv("STRATA_WMMA_GEMM_V2"); return v && std::atoi(v) > 0; }();
+    if (wmma_v2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
     if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
     if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {

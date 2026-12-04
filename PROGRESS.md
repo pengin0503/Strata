@@ -64,3 +64,30 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - Replaced in-memory `add_tensor` + `write_tensors_to_file` in `terminal/tools/qwen4_split_gguf.py` with `add_tensor_info` + 64 MiB chunk streaming copy (`_stream_write_gguf`), and added optional `--mtp-out <path>` (default OFF).
 - Added `test_streaming_sha256_and_mtp_out` in `terminal/tools/test_qwen4_split_gguf.py` verifying SHA-256 bit-identity across chunk sizes and exact `blk.<trunk>.*` MTP extraction (PASSED).
 - Generated `implementation.patch` and updated `SUMMARY.md`.
+
+
+---
+
+# Wave 2 (Step 0: T9 Debug / W2-1 GDN / W2-2 WMMA v2 / W2-3 QSA Phase 1) on `rx7800xt-opt`
+
+## Step 0 — T9 Runtime Bug Fix (completed)
+- Root cause: `expert-profile-q4lite-freq.bin` fragmented `pin by need` into 4,511 `hipHostRegister` ranges, exhausting Windows ROCm/WDDM handles and failing `prefill: copy stream`.
+- Fix: Added Windows HIP safeguard (`if (need_ranges.size() > 512) need_ranges.clear();`) in `engine/src/core/expert_source.cpp`.
+- Verified: `ja` 61.64 → **63.78 tok/s (+3.5%)**, `code` 57.73 → **63.22 tok/s (+9.5%)**, `greedy32 = 32/32`, `ΔKLD ≤ 0.004399`.
+
+## W2-1 — T7 GDN Chunked Prefill Split & gfx11 Fuse (completed)
+- Implemented `gdn_wmma_scan_split_kernel<H16>` (`STRATA_GDN_CHUNKED_SPLIT=1`) with dedicated `tp` buffer + `gdn_out_norm_kernel` and `STRATA_GDN_FUSE_GFX11=1` (FP16 `h` fusion, FP32 state) in `engine/src/prefill/kernels.cu`.
+- Checkpoint 1 A/B vs winner combo (`w2_base` 4K 2,089.11 / 16K 2,282.49):
+  - `STRATA_GDN_FUSE_GFX11=1`: 4K **2,125.47 (+1.7%)**, 16K **2,320.63 (+1.7%)**, `ΔKLD ≤ 0.000246`, `top1=True`.
+  - `STRATA_GDN_CHUNKED_SPLIT=1`: 4K 2,097.51 (+0.4%), 16K 2,287.93 (+0.2%), `ΔKLD ≤ 0.000083`, `top1=True`.
+
+## W2-2 — T5 WMMA GEMM v2 (`gemm_wmma_v2_64x128x32`) (completed)
+- Added `gemm_wmma_v2_64x128x32<ElemT>` (30 KB double-buffered A/B LDS, 8 waves, `__launch_bounds__(256, 2)`) in `engine/src/prefill/wmma_gemm.cu` and `STRATA_WMMA_GEMM_V2` dispatch in `engine/src/prefill/gemm.cu` ahead of `PF_GEMM`.
+- A/B: 4K 2,092.04 (+0.1%), 16K **2,306.28 (+1.0%)**, `ΔKLD ≤ 0.000005`, `top1=True`.
+
+## W2-3 — T6 QSA Prefill Fusion Phase 1 (completed; Phase 2 未着手)
+- Opened `hip_wmma_auto_pick` / `hip_wmma_usable` to `gfx11` (`arch == 1`, `n_q >= 64`) under `STRATA_QSA_PREFILL_FUSE_GFX11=1` in `engine/src/kernels/cuda/qsa_prompt_attn.cu`.
+- A/B: 4K **2,122.22 (+1.6%)**, 16K 2,281.84, `ΔKLD = 0.000000`, `top1=True`.
+- Combined `w2_combo` (Step 0 auto-fix + W2-1 + W2-2 + W2-3): **65.83 tok/s JA**, **61.83 tok/s code**, **2,351.39 tok/s 16K prefill**, `ΔKLD ≤ 0.003038`, 4/4 top-1 match.
+- W2-3 Phase 2 (`qsa_block_scores_topk_fused_gfx11`): 未着手 (deferred to next brief).
+- Wrote `docs/research/qwen4-wave2-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.

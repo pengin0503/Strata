@@ -273,6 +273,125 @@ __global__ void gemm_wmma_64x64_4w(
     store_acc(c_acc3, n_tile + 48);
 }
 
+// ===========================================================================
+// W2-2 (opt-in STRATA_WMMA_GEMM_V2=1|2): 64x128x32, 8 waves (256 threads),
+// A/B double-buffered LDS (30.0 KB total -> 2 WG/CU on gfx1101).
+// ===========================================================================
+template <typename ElemT>
+__global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+
+    using vec_t = typename WmmaTraits<ElemT>::vec_t;
+    const int m_tile = blockIdx.y * 64;
+    const int n_tile = blockIdx.x * 128;
+    if (m_tile >= T || n_tile >= N) return;
+
+    const int tid = threadIdx.x;    // 0..255
+    const int wave_id = tid >> 5;   // 0..7
+    const int wm = wave_id >> 1;    // 0..3 (M wave)
+    const int wn = wave_id & 1;     // 0..1 (N wave)
+    const int lane = tid & 31;      // 0..31
+    const int lane_lo = lane & 15;  // 0..15
+    const int lane_hi = lane >> 4;  // 0 or 1
+
+    v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    // Double-buffered LDS: A [2][64][40] (10 KB) + B [2][128][40] (20 KB) = 30.0 KB
+    alignas(16) __shared__ ElemT a_lds[2][64][40];
+    alignas(16) __shared__ ElemT b_lds[2][128][40];
+
+    // Cooperative load mapping: 256 threads x 8 halfs = 2048 halfs = 64 x 32
+    const int a_row = tid >> 2;          // 0..63
+    const int a_col = (tid & 3) << 3;    // 0, 8, 16, 24
+    const int actual_m = m_tile + a_row;
+
+    const int b_row0 = tid >> 2;         // 0..63
+    const int b_row1 = b_row0 + 64;      // 64..127
+    const int b_col = (tid & 3) << 3;    // 0, 8, 16, 24
+    const int actual_n0 = n_tile + b_row0;
+    const int actual_n1 = n_tile + b_row1;
+
+    auto load_ab = [&](int buf, int k_tile) {
+        const int ak = k_tile + a_col;
+        uint4 va = {0, 0, 0, 0};
+        if (actual_m < T && ak < K) {
+            va = *reinterpret_cast<const uint4*>(X + (int64_t)actual_m * K + ak);
+        }
+        *reinterpret_cast<uint4*>(&a_lds[buf][a_row][a_col]) = va;
+
+        uint4 vb0 = {0, 0, 0, 0}, vb1 = {0, 0, 0, 0};
+        if (actual_n0 < N && ak < K) {
+            vb0 = *reinterpret_cast<const uint4*>(W + (int64_t)actual_n0 * K + ak);
+        }
+        if (actual_n1 < N && ak < K) {
+            vb1 = *reinterpret_cast<const uint4*>(W + (int64_t)actual_n1 * K + ak);
+        }
+        *reinterpret_cast<uint4*>(&b_lds[buf][b_row0][b_col]) = vb0;
+        *reinterpret_cast<uint4*>(&b_lds[buf][b_row1][b_col]) = vb1;
+    };
+
+    load_ab(0, 0);
+    __syncthreads();
+
+    const int m_lds = wm * 16 + lane_lo;
+    const int n_lds = wn * 64 + lane_lo;
+    int cur_buf = 0;
+
+    for (int k_tile = 0; k_tile < K; k_tile += 32) {
+        const int next_buf = 1 - cur_buf;
+        if (k_tile + 32 < K) {
+            load_ab(next_buf, k_tile + 32);
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            vec_t a_frag, b0, b1, b2, b3;
+            __builtin_memcpy(&a_frag, &a_lds[cur_buf][m_lds][ks], sizeof(vec_t));
+            __builtin_memcpy(&b0, &b_lds[cur_buf][n_lds + 0][ks], sizeof(vec_t));
+            __builtin_memcpy(&b1, &b_lds[cur_buf][n_lds + 16][ks], sizeof(vec_t));
+            __builtin_memcpy(&b2, &b_lds[cur_buf][n_lds + 32][ks], sizeof(vec_t));
+            __builtin_memcpy(&b3, &b_lds[cur_buf][n_lds + 48][ks], sizeof(vec_t));
+            c_acc0 = WmmaTraits<ElemT>::mma(a_frag, b0, c_acc0);
+            c_acc1 = WmmaTraits<ElemT>::mma(a_frag, b1, c_acc1);
+            c_acc2 = WmmaTraits<ElemT>::mma(a_frag, b2, c_acc2);
+            c_acc3 = WmmaTraits<ElemT>::mma(a_frag, b3, c_acc3);
+        }
+        __syncthreads();
+        cur_buf = next_buf;
+    }
+
+    const int m_tile_wave = m_tile + wm * 16;
+    const int n_tile_wave = n_tile + wn * 64;
+    auto store_acc = [&](const v8fp32& acc, int n_base) {
+        const int out_n = n_base + lane_lo;
+        if (out_n < N) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int out_m = m_tile_wave + 2 * i + lane_hi;
+                if (out_m < T) {
+                    float* dst = Y + (int64_t)out_m * ldy + out_n;
+                    if (beta == 0.0f) *dst = acc[i];
+                    else *dst = beta * (*dst) + acc[i];
+                }
+            }
+        }
+    };
+    store_acc(c_acc0, n_tile_wave + 0);
+    store_acc(c_acc1, n_tile_wave + 16);
+    store_acc(c_acc2, n_tile_wave + 32);
+    store_acc(c_acc3, n_tile_wave + 48);
+}
+
+static inline int wmma_gemm_v2_mode() {
+    static const int m = [] { const char* v = std::getenv("STRATA_WMMA_GEMM_V2"); return v ? std::atoi(v) : 0; }();
+    return m;
+}
+
 template <typename ElemT>
 static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* W, float* Y,
                                              int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
@@ -288,6 +407,13 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
     if (ldy < N) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
+    const int v2 = wmma_gemm_v2_mode();
+    if (v2 >= 1 && T >= 32 && N >= 64 && (K % 32 == 0)) {
+        dim3 block(256);
+        dim3 grid((uint32_t)((N + 127) / 128), (uint32_t)((T + 63) / 64), 1);
+        gemm_wmma_v2_64x128x32<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
+        return true;
+    }
 
     if (T >= 32 && N >= 32) {
         dim3 block(128);
