@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -178,6 +179,46 @@ __global__ void scalar_score_kernel(
         for(int i=row*R;i<n&&i<(row+1)*R;++i)cells[i]=sum;
     }
 }
+// STRATA_QSA_SCORE_WAVE32=1: one lane per (row, head) work item, so a wave32 runs up to 32
+// independent head-dots at once and one CTA covers WAVE32_ROWS pooled rows. Each lane repeats
+// scalar_score_kernel's serial 128-dim __fmaf_rn chain in the same d order over the same
+// operands, and the per-row combine repeats its __fadd_rn sequence, so every score is
+// bit-identical to the fallback. Lanes past `full` read nothing and write nothing; every lane of
+// a partially live CTA still reaches the barrier (the live extent is device data, not CTA-uniform).
+constexpr int WAVE32_THREADS=128;
+constexpr int WAVE32_ROWS=WAVE32_THREADS/HEADS;
+__global__ __launch_bounds__(WAVE32_THREADS,1) void wave32_score_kernel(
+        const float* __restrict__ pooled,const float* __restrict__ query,
+        const float* __restrict__ bias,const int32_t* __restrict__ step,
+        int max_cells,float* __restrict__ cells) {
+    const int n=step[kStepNKv],full=step[kStepNBid];
+    if(n<1||n>max_cells||step[kStepPos]!=n-1||full!=n/R||
+       step[kStepWidth]!=(n<2051?n:2051))return;
+    const int lane=threadIdx.x,head=lane%HEADS;
+    if(size_t(blockIdx.x)*WAVE32_ROWS>size_t(full))return;   // CTA-uniform: every row here is past full
+    const size_t row=size_t(blockIdx.x)*WAVE32_ROWS+lane/HEADS;
+    const bool live=row<=size_t(full);
+    float dot=0.0f;
+    if(live){
+#pragma unroll
+        for(int d=0;d<D;++d)
+            dot=__fmaf_rn(pooled[row*D+d],query[size_t(head)*D+d],dot);
+    }
+    __shared__ float head_score[WAVE32_ROWS*HEADS];
+    head_score[lane]=dot>0.0f?dot:0.0f;
+    __syncthreads();
+    if(head!=0||!live)return;
+    const float* const hs=head_score+(lane/HEADS)*HEADS;
+    float sum=__fadd_rn(0.0f,hs[0]);
+    sum=__fadd_rn(sum,hs[1]);
+    sum=__fadd_rn(sum,hs[2]);
+    sum=__fadd_rn(sum,hs[3]);
+    if(bias)sum=__fadd_rn(sum,bias[row]);
+    sum=__fadd_rn(sum,row==size_t(full)&&n%R?1e9f:0.0f);
+    sum=__fadd_rn(sum,0.0f);
+    const int lo=int(row)*R;
+    for(int i=lo;i<n&&i<lo+R;++i)cells[i]=sum;
+}
 #endif
 struct Span{const void* p;size_t n;};
 void validate(Span s){
@@ -204,8 +245,21 @@ void native_qsa_score(const float* pooled,const float* query,const float* bias,
     for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
         if(overlaps(spans[i],spans[j]))throw std::invalid_argument("native QSA score spans overlap");
 #if defined(__HIPCC__)
-    scalar_score_kernel<<<unsigned(max_blocks),128,0,static_cast<cudaStream_t>(stream)>>>(
-        pooled,query,bias,step,int(max_cells),cells);
+    // STRATA_QSA_SCORE_WAVE32=1 opts into the lane-per-(row,head) kernel; unset (or any value
+    // other than "1") takes the scalar fallback exactly as before. Read once, like the tree's
+    // other STRATA_ switches.
+    static const bool wave32_env = [] {
+        const char* v = std::getenv("STRATA_QSA_SCORE_WAVE32");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    const int64_t wave32_grid = (max_blocks + WAVE32_ROWS - 1) / WAVE32_ROWS;
+    if (wave32_env && wave32_grid > 0 && wave32_grid <= 0x7fffffff) {
+        wave32_score_kernel<<<unsigned(wave32_grid),WAVE32_THREADS,0,static_cast<cudaStream_t>(stream)>>>(
+            pooled,query,bias,step,int(max_cells),cells);
+    } else {
+        scalar_score_kernel<<<unsigned(max_blocks),128,0,static_cast<cudaStream_t>(stream)>>>(
+            pooled,query,bias,step,int(max_cells),cells);
+    }
 #else
     score_kernel<<<unsigned((max_blocks+ROWS-1)/ROWS),dim3(32,WARPS),0,static_cast<cudaStream_t>(stream)>>>(
         pooled,query,bias,step,int(max_cells),cells);
