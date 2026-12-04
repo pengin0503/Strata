@@ -51,6 +51,8 @@ struct StrixHaloCfg {
     bool sf4_trunk = false;      // Wave-8: SF4 + Outlier-16 trunk + SF4 Coda experts (STRATA_HALO_SF4_TRUNK)
     bool fp8_kv_c64 = false;     // WS8: auto FP8 KV at parallel >= 16 (Fast only)
     bool splitkv8 = false;       // gfx1101 Fast only: 8-way split-KV (instead of 4) for B=1 global-attention decode
+    bool splitkv16 = false;      // gfx1101 Fast only, opt-in: 16-way split-KV for a B=1 global row at seq_len >= 32768
+    bool fdot2 = false;          // gfx1101 Fast only, opt-in: branch-free E4M3->FP16 + fdot2 in the FP8 split-KV part kernel
     bool turbo_tail_skip = false;// WS5 opt-in: Pass 1 & 2 sq.tail_comp <= 6% mass skip (STRATA_INK_STRIXHALO_TURBO=1)
     bool nt_loads = false;       // WS6: non-temporal expert loads (OFF by default on UMA)
 };
@@ -205,6 +207,12 @@ inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int pe
         // Stage 3 Target B: a B=1 global-attention decode row gets KSPLITS=8 instead of 4 (192 blocks against 96 on the
         // 24-head model; 64 against 32 with the 3:1 grouped decode kernel); SWA and B > 1 keep 4.
         cfg.splitkv8 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_RDNA3_SPLITKV8", true);
+        // A2 item 1 (opt-in, default OFF): adaptive 16-way split-KV for a B=1 global decode row at >=32K. It only
+        // changes the online-softmax recombine partitioning; the split-KV 8 switch above keeps its own default.
+        cfg.splitkv16 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_KSPLITS16", false);
+        // A2 item 2 (opt-in, default OFF): the FP8 split-KV part kernel uses the branch-free E4M3->FP16 conversion and
+        // fdot2 for the Q.K dot instead of the FP32 LDS LUT + scalar FMA. Default keeps the LUT path untouched.
+        cfg.fdot2 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_FDOT2", false);
         return cfg;
     }
 
