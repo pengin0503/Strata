@@ -52,5 +52,59 @@ Step 1 → Step 2 の順に上積みする。
   スイッチ: `STRATA_GDN_CHUNKED_SPLIT=1`（既定 0）。
 - Step 2: `STRATA_GDN_FUSE_GFX11=1`（既定 0）で `gdn_fused_impl`（FP16 h 融合）を gfx11 に開放。
   状態（state）は FP32 のまま維持し、h 入力のみ FP16 化。`STRATA_GDN_CHUNKED_MIN` を
-  gfx11 でも有効化（FUSE 時
-...[truncated 3324 chars]
+  gfx11 でも有効化（FUSE 時は既定 2048）。
+- 検証: 単体パリティ（`gdn_chunk_parity` / `gdn_rec_parity`、T=64/512/4096/16384）、
+  needle（4K/16K/32K 全通過）、4K/16K prefill（5回中央値、勝者コンボ対比）。
+- 合否: 4K prefill +5% 以上 かつ 16K +8% 以上、ΔKLD ≤ 0.006、needle 全通過。
+  Step 1 のみで基準に届く場合は Step 2 を無理に進めず、結果を記録して W2-2 へ。
+
+## W2-2. T5 wmma_gemm v2 Phase 1（2セッション）
+Phase 0 で `STRATA_WMMA_GEMM=1` が勝ち、`STRATA_PF_GEMM=1` は q4_lite で no-op だった
+→ 設計の**案 B** が確定する。
+- 新規カーネル `gemm_wmma_v2_64x128x32`（64×128×32、A/B 双方 LDS ダブルバッファ、
+  目標 LDS 30.0 KB で 2 WG/CU）。スイッチ `STRATA_WMMA_GEMM_V2=<0|1|2>`（既定 0）:
+  1 = 勝者経路との補完ハイブリッド（BF16 全形状＋FP16 中小形状）、2 = 全適合形状で最優先。
+- 共存・切替（案 B）: `STRATA_WMMA_GEMM_V2=1` を `Gemm::f16` / `Gemm::bf16` /
+  `Gemm::native`（`STRATA_PF_PAD=1`）の最優先経路として PF_GEMM より前に配置する。
+  運用形は `STRATA_PF_GEMM=0 STRATA_WMMA_GEMM_V2=1`。
+- 負けた側の扱い: PF_GEMM のコードは削除しない（明示 A/B 経路＋将来の大型幾何の
+  互換用に温存）。`gfx11_extra.hpp` の既定変更は、v2 が全形状実測で勝利確定した
+  後にのみ行うこと（本ブリーフ内では既定を変えない）。
+- 必須の監査: ビルド時に `-Rpass-analysis=kernel-resource-usage` で
+  VGPR ≤ 128・scratch = 0 B を確認。beta=1.0f 時の境界外アクセスに注意。
+- 検証: 単体パリティ（`pf_wmma_parity` + `gemm_bf16_parity`、q4_lite 代表形状
+  N=256/512/2048/4096/8192、K=512/2048/4096、T=32/64/128/512/4096、ldx=K と K+64、
+  beta=0/1）、needle 4K/16K、4K/16K prefill を勝者コンボに対して A/B（5回中央値）。
+- 合否: dense GEMM の代表形状で現行 WMMA 比 +20% 級を確認し、prefill 全体で
+  悪化形状がないこと、ΔKLD ≤ 0.006。
+## W2-3. T6 QSA prefill 融合 Phase 1（1セッション）
+対象: `engine/src/kernels/cuda/qsa_prompt_attn.cu`、`engine/src/kernels/cuda/qsa_select.cu`、
+`engine/src/prefill/prefill.cpp`（5371–5394、5540–5575、9445–9475 付近）。
+gfx11 対応の prompt attention 本体（`STRATA_PA_FAST=1` 等）は既存のため、残課題は次の3点。
+1. `hip_wmma_auto_pick`（qsa_prompt_attn.cu:2280 付近、`if (arch != 2) return false;`）を
+   gfx11（arch == 1）にも開放。スイッチ `STRATA_QSA_PREFILL_FUSE_GFX11=1`（既定 0）、
+   `n_q >= 64` ゲートで小バッチの逆転を防ぐ。
+2. `prompt_attn_wmma_body` の G<=8（q4_lite）向けオンライン softmax の遊休解消
+   （現行は 4 waves 中 2 waves しか動かない）。4 waves 全稼働化し、レジスタ圧は
+   `__launch_bounds__(128, 3)` 相当で管理する。
+3. `qsa_select.cu`: `n_kv <= 2048` バッチでスコア計算をスキップする早期短絡の確認・明示化と、
+   CUDA の `STRATA_SELECT_TWO_PASS` を移植元にした gfx11 2-pass モード
+   （1パス目は BF16 1-WMMA の粗スコア、境界帯のみ 6-WMMA 補正）。
+- （任意・Phase 1b）INT8 直接入力プロトタイプを `STRATA_PA_I8_GFX11=1` で検証。
+  本筋が終わって予算が余る場合のみ。
+- 検証: prefill 4K/16K（勝者コンボ対比、5回中央値）、needle 4K/16K/32K、ΔKLD ≤ 0.006。
+  QSA は 10/40 層のため、全体で +2〜4% 級が出れば合格とする（過大な期待をしない）。
+
+## W2-3 Phase 2（条件付き・予算が余った場合のみ、2セッション）
+`qsa_select.cu` に score + topk 単一カーネル融合（`qsa_block_scores_topk_fused_gfx11`）を新設し、
+`m.sel_scores` の DRAM 往復（256K 文脈で約 21.5 GB）を消す。Attention 本体とは
+64 KB LDS 制限のため分離を維持する。128K/256K の prefill で評価し、4K/16K で
+悪化しないことを確認する。予算が不足する場合は着手せず、PROGRESS.md に
+「Phase 2 未着手」と記録して終了してよい（次ブリーフに回す）。
+
+## 成果物・終了条件
+- `docs/research/qwen4-wave2-results.md`（新規）: 全ステップの生数値・ΔKLD・合否を記録。
+- `PROGRESS.md` / `SUMMARY.md` を更新し、`implementation.patch` を生成すること。
+- 完了したら変更一式をコミットし、`rx7800xt-opt` へ push すること。
+- 終了宣言は `TASK_DONE`、致命的な前提不足のみ `TASK_BLOCKED: <理由>`。
+  個別ステップの失敗は BLOCKED ではなく「OFF のまま記録して前進」で処理すること。
