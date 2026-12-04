@@ -4,13 +4,21 @@
 作業ブランチ: **`rx7800xt-opt` に統一**。新規ブランチは作らないこと。
 根拠: マスターガイド（`docs/research/rx7800xt-qwen4-optimization-master-guide.md`）、
 Wave 2 設計深掘り（Muse 検証済み）、Phase 0 実測（`docs/research/qwen4-phase0-results.md`、着地 `8d3cae8f`）。
-**範囲外: Wave 3（MTP）。** 本ブリーフは Step 0 → W2-1 → W2-2 → W2-3 Phase 1 の順。
-W2-3 Phase 2 は最終ステップとして条件付きで含む（予算が余った場合のみ）。
+**範囲外: Wave 3（MTP）。** 本ブリーフは Step 0 → W2-1 → W2-2 → W2-3 Phase 1 → Phase 2 の順。
 
+**進め方（重要）**: ステップ間では止まらず、確認待ちもせず、最後まで通しで進めること。
 Budget: max 2 fix rounds per step. When the budget for a step is exhausted, record the
 findings in `PROGRESS.md`, leave the feature OFF (fail closed), and move to the next step.
 End the run with `TASK_DONE` or `TASK_BLOCKED: <reason>` plus an up-to-date
 `PROGRESS.md` / `SUMMARY.md` / `implementation.patch`.
+
+**計測計画（全ステップ共通・重複計測の禁止）**:
+- 各ステップ中は単体パリティテストのみで前進する（フルスイートは回さない）。
+- フル計測スイート（勝者コンボ対比の A/B・ΔKLD・needle）は **W2-1 終了時と
+  全ステップ完了時の2回だけ**実行する。各ステップの「検証」節に書かれた項目は、
+  この2回のチェックポイントでまとめて実施する内容を指す。
+- 最終計測で問題が出たら、env スイッチの組み合わせで原因ステップを切り分けること
+  （全変更が既定 OFF のスイッチで個別に切り替え可能な設計のため切り分け可能）。
 
 ## 0. 前提（着手前に確認、無ければ TASK_BLOCKED）
 - 先端に Phase 0＋Wave 1 が入っている（`8d3cae8f` 以降）: `make_profile.py --n-layer`、
@@ -95,12 +103,12 @@ gfx11 対応の prompt attention 本体（`STRATA_PA_FAST=1` 等）は既存の�
 - 検証: prefill 4K/16K（勝者コンボ対比、5回中央値）、needle 4K/16K/32K、ΔKLD ≤ 0.006。
   QSA は 10/40 層のため、全体で +2〜4% 級が出れば合格とする（過大な期待をしない）。
 
-## W2-3 Phase 2（条件付き・予算が余った場合のみ、2セッション）
+## W2-3 Phase 2（2セッション）
 `qsa_select.cu` に score + topk 単一カーネル融合（`qsa_block_scores_topk_fused_gfx11`）を新設し、
 `m.sel_scores` の DRAM 往復（256K 文脈で約 21.5 GB）を消す。Attention 本体とは
 64 KB LDS 制限のため分離を維持する。128K/256K の prefill で評価し、4K/16K で
-悪化しないことを確認する。予算が不足する場合は着手せず、PROGRESS.md に
-「Phase 2 未着手」と記録して終了してよい（次ブリーフに回す）。
+悪化しないことを確認する。前のステップがゲートを通過していれば実施すること。
+セッション予算（クォータ等）が物理的に尽きた場合のみ未着手を記録して終了してよい。
 
 ## 成果物・終了条件
 - `docs/research/qwen4-wave2-results.md`（新規）: 全ステップの生数値・ΔKLD・合否を記録。
