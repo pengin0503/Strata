@@ -204,11 +204,15 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
-/// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
-/// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
+/// True where row_top_prob_split runs as its own kernel (CUDA; HIP under STRATA_SAMPLER_MULTIBLOCK=1, otherwise the
+/// one-block row_top_prob, which this wrapper itself calls).  STRATA_MULTI_BLOCK_ARGMAX=0: off on CUDA.  The HIP switch
+/// is exact-or-unset; either way probs is bitwise row_top_prob's (same per-thread sums, same 32 warp sums in the same
+/// order, same final ordered sum).
 bool multi_block_head_ops();
-/// True where the verify head's and the draft's greedy pick should be argmax_rows: sm_80 to sm_89 (the one-block
-/// kernel is slow there; sm_90+ has sample_tokens' cluster kernel, other cards keep sample_tokens).
+/// True where the verify head's and the draft's greedy pick should be argmax_rows: CUDA sm_80 to sm_89 (the one-block
+/// kernel is slow there; sm_90+ has sample_tokens' cluster kernel, other cards keep sample_tokens); HIP only under
+/// STRATA_SAMPLER_MULTIBLOCK=1.  The pick is bitwise the one-block greedy pick: same value/index total order (higher
+/// value, and on equality the lower index) over the same ascending per-thread scans.
 bool argmax_rows_wanted();
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
