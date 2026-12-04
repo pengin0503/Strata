@@ -373,6 +373,7 @@ __device__ void bitonic_pairs(float* s, int* r, int n) {
 
 __global__ void __launch_bounds__(256) k_kvq_candidates(
     const uint8_t* __restrict__ codes,  // [visit][chunk][n_kv][8192][48]
+    const uint8_t* __restrict__ tables, // [visit][chunk][n_kv][kTableStride]
     const half_t* __restrict__ qt,      // [visit][chunk][n_kv][16][128]
     const float* __restrict__ meta,     // [visit][chunk][n_kv][G][2]
     int visit, int chunk, int n_chunks_max, int n_kv, int n_q_heads, int nrows,
@@ -476,6 +477,57 @@ __global__ void __launch_bounds__(128) k_kvq_gather_resident(
         float* scales = reinterpret_cast<float*>(dst + 2 * n);
         scales[0] = ksptrs[chunk][rel];
         scales[1] = vsptrs[chunk][rel];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: scatter the CPU-worker's staged exact rows into the resident slots.
+//
+// The worker copied the same 264-byte image k_kvq_gather_resident builds (K
+// codes, V codes, exact K scale, exact V scale) into a contiguous staging
+// buffer and uploaded it on the copy stream; this kernel writes it to the
+// planned slot and publishes the slot's row id, so a row is bit-identical
+// whether it arrived by prefetch or by the synchronous gather.
+//
+// Branchless for unused lanes: every lane of the 1,024-entry window writes its
+// 272-byte row image, but lanes past `counts[kh]` write into the per-head
+// trash slot, not into residency.  No early return, no divergence on the copy.
+// One block per kv head (grid = n_kv), block 128.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128) k_kvq_scatter_prefetch(
+    const uint8_t* __restrict__ stage,   // [n_kv][kCandidateCap][272], head-major
+    const int32_t* __restrict__ rows,    // [n_kv][kCandidateCap]
+    const int32_t* __restrict__ slots,   // [n_kv][kCandidateCap]
+    const int32_t* __restrict__ counts,  // [n_kv]
+    uint8_t* __restrict__ resident, int32_t* __restrict__ resident_pos,
+    uint8_t* __restrict__ trash,        // [n_kv][272] per-head trash rows
+    int32_t* __restrict__ trash_pos) {  // [n_kv]
+    const int kh = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n = kHeadDim;
+    const int cnt = counts[kh];
+    // resident/resident_pos are the VISIT's base; one head's slice is
+    // kResidentSlots row images / slot ids.
+    resident += static_cast<size_t>(kh) * kResidentSlots * kResidentRowBytes;
+    resident_pos += static_cast<size_t>(kh) * kResidentSlots;
+    trash += static_cast<size_t>(kh) * kResidentRowBytes;
+    trash_pos += kh;
+    const uint8_t* src_base = stage + static_cast<size_t>(kh) * kCandidateCap * kResidentRowBytes;
+    const int32_t* row_base = rows + static_cast<size_t>(kh) * kCandidateCap;
+    const int32_t* slot_base = slots + static_cast<size_t>(kh) * kCandidateCap;
+    for (int i = tid; i < kCandidateCap; i += 128) {
+        const bool live = i < cnt;
+        const int32_t slot = live ? slot_base[i] : -1;
+        uint8_t* dst = live ? resident + static_cast<size_t>(slot) * kResidentRowBytes : trash;
+        int32_t* dst_pos = live ? resident_pos + slot : trash_pos;
+        const uint8_t* src = src_base + static_cast<size_t>(i) * kResidentRowBytes;
+        for (int e = 0; e < 2 * n; e += 4) {
+            *reinterpret_cast<uint32_t*>(dst + e) = *reinterpret_cast<const uint32_t*>(src + e);
+        }
+        *reinterpret_cast<float*>(dst + 2 * n) = *reinterpret_cast<const float*>(src + 2 * n);
+        *(reinterpret_cast<float*>(dst + 2 * n) + 1) =
+            *(reinterpret_cast<const float*>(src + 2 * n) + 1);
+        *dst_pos = live ? row_base[i] : -1;
     }
 }
 
