@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (457)
+## Switches you can turn on (460)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -138,8 +138,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_DYNAMIC_PINNED_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_INK_ELASTIC_1M` | text | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_FAST_KERNELS` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_INK_FDOT2` | on / off | AMD | - |
 | `STRATA_INK_INTELARC` | text | Intel Arc | - |
 | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
+| `STRATA_INK_KSPLITS16` | on / off | AMD | - |
 | `STRATA_INK_KV_FIRST` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_KV_K8V4` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_KV_PREALLOC` | on / off | NVIDIA and AMD | [INKLING_KV.md](INKLING_KV.md) |
@@ -232,6 +234,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_TC_ATTN_SPLITS` | number | NVIDIA and AMD | - |
 | `STRATA_INK_TOPUP_MAXB` | number | AMD | - |
 | `STRATA_INK_TOPUP_MOE` | number | AMD | - |
+| `STRATA_INK_TYPE_FAST2` | on / off | AMD | - |
 | `STRATA_INK_VERIFY_SHARED_KV` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_VERIFY_SHARED_ROWS` | number | NVIDIA and AMD | - |
 | `STRATA_INK_VRAM_RESERVE_MIB` | number | NVIDIA and AMD | - |
@@ -521,7 +524,6 @@ version made it the default.
 | `STRATA_INK_DFLASH2_COST` | on / off | AMD | - | - |
 | `STRATA_INK_EXACT_GRAPH` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_EXACT_ROWS` | on / off | AMD | v0.2.21 | - |
-| `STRATA_INK_FDOT2` | on / off | AMD | - | - |
 | `STRATA_INK_FP8_PREFILL_DENSE` | on / off | AMD | - | - |
 | `STRATA_INK_GGUF_CHUNK256` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_GGUF_COMPACT` | on / off | NVIDIA and AMD | v0.2.23 | - |
@@ -530,7 +532,6 @@ version made it the default.
 | `STRATA_INK_IQ_TC` | on / off | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_IQ_TC_MASK` | number | NVIDIA and AMD | v0.2.23 | - |
 | `STRATA_INK_KEEP_MAPPED_PAGES` | on / off | NVIDIA and AMD | v0.2.21 | - |
-| `STRATA_INK_KSPLITS16` | on / off | AMD | - | - |
 | `STRATA_INK_KV_VMM` | on / off | NVIDIA and AMD | - | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_INK_MOE_V1` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_NO_CAND` | on / off | NVIDIA and AMD | v0.2.21 | - |
