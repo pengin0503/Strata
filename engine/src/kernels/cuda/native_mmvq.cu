@@ -2750,7 +2750,12 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-    const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
+    static const int q8p_grid = [] {
+        const char* e = std::getenv("STRATA_Q8P_GRID");
+        const int v = e ? std::atoi(e) : 0;
+        return v > 0 ? v : Q8P_PERSIST_GRID;
+    }();
+    const int grid = persist ? (std::min)(w.n_out, q8p_grid) : w.n_out;
     if (s26_tsum_on())
         native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
                                                                                           persist ? grid : w.n_out);
