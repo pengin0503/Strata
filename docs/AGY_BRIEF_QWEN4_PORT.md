@@ -46,15 +46,21 @@ exhausted, stop, bring `PROGRESS.md` and `SUMMARY.md` up to date, and end with
   推測で transfer にしない。
 - Step 1 以降はこのマップを入力とする（transfer 項目は適用を優先）。
 
-## Step 1. PR #7774 の取り込み（エンジン側）
-- upstream PR #7774 の差分を本ブランチに取り込む。含まれるもの: q4_lite の形状宣言
-  （in-file MTP の扱い）、`geometry_from_gguf` の nextn_predict_layers 読み取り、
-  `qsa_pattn` の G 導出、`iq_pack` の結合テンソル分割（`qwen4_split_gguf.py`）、
-  `tokenizer.ggml.pre 'qwen4'` の認識、`docs/QWEN4_35B.md`。
+## Step 1. PR #7774 を参考実装とする gfx1101 実装（エンジン側）
+- 方針（pen 指示 2026-12-04）: PR #7774 は NVIDIA/V100 前提の実装とみなし、
+  **そのまま取り込むのではなく、設計とプラットフォーム非依存部分を参考に
+  gfx1101 向けに作り替えてよい**。差分を出発点にすることは妨げないが、
+  HIP で合わない箇所の作り替え・カーネル適合は本ステップの範囲内とする。
+- 参考にするもの: q4_lite の形状宣言（in-file MTP の扱い）、`geometry_from_gguf`
+  の nextn_predict_layers 読み取り、`qsa_pattn` の G 導出、`iq_pack` の結合
+  テンソル分割（`qwen4_split_gguf.py`）、`tokenizer.ggml.pre 'qwen4'` の認識、
+  `docs/QWEN4_35B.md` の run config。スプリッタや形状宣言などのホスト側は
+  プラットフォーム非依存のはずなので、壊れていない限り PR の設計を正とする。
 - **Inkling の既存動作は bit 一致を維持**すること（Qwen4 を使わない経路に差分が
-  出ないことを、既存の検証手順で確認する）。
-- HIP / gfx1101 でビルドが通らない箇所は最小限の適合修正に留める。同じエラーで
-  2回失敗したら、その箇所を記録して停止する（カーネル新規開発はしない）。
+  出ないことを、既存の検証手順で確認する）。新規スイッチは既定OFF。
+- 作り替えが大きな箇所は、項目単位で「PR のまま / 作り替え」の判断と理由を
+  PROGRESS.md に記録する。同じエラーで2回失敗したら、その項目を記録して
+  先に進む（全体を止めない）。
 - 形状の正しさは PR 側の宣言を正とする: 40層 (GDN 30 + QSA 10) / hidden 2048 /
   256 experts top-8 / 語彙 248,320 / n-gram テーブル (layer 2) / MTP は trunk 外。
 
