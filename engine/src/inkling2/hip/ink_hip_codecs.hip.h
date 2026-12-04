@@ -362,6 +362,57 @@ __device__ __forceinline__ uint4 hip_iq1s_grid_to_h4(uint64_t g) {
         h2_pack(static_cast<float>(static_cast<int8_t>((g >> 48) & 255u)), static_cast<float>(static_cast<int8_t>((g >> 56) & 255u))));
 }
 
+// A3 bit-exact staging for IQ1_S: the same per-weight expression as hip_iq_decode_8's type-19 branch
+// (dl * (float(int8(grid byte)) + delta)) followed by the same one-FP16 pack, so the returned uint4 is bit-identical
+// to hip_gguf_decode_8_f16's. Only the staging (hoisted block scalars, one LUT read per 8 weights) differs.
+__device__ __forceinline__ uint4 hip_iq1s_scale8_f16(uint64_t g, float dl, float delta) {
+    const float w0 = dl * (static_cast<float>(static_cast<int8_t>(g & 255u)) + delta);
+    const float w1 = dl * (static_cast<float>(static_cast<int8_t>((g >> 8) & 255u)) + delta);
+    const float w2 = dl * (static_cast<float>(static_cast<int8_t>((g >> 16) & 255u)) + delta);
+    const float w3 = dl * (static_cast<float>(static_cast<int8_t>((g >> 24) & 255u)) + delta);
+    const float w4 = dl * (static_cast<float>(static_cast<int8_t>((g >> 32) & 255u)) + delta);
+    const float w5 = dl * (static_cast<float>(static_cast<int8_t>((g >> 40) & 255u)) + delta);
+    const float w6 = dl * (static_cast<float>(static_cast<int8_t>((g >> 48) & 255u)) + delta);
+    const float w7 = dl * (static_cast<float>(static_cast<int8_t>((g >> 56) & 255u)) + delta);
+    return make_uint4(h2_pack(w0, w1), h2_pack(w2, w3), h2_pack(w4, w5), h2_pack(w6, w7));
+}
+
+// A3 bit-exact staging for IQ2_XS: the same per-weight expression as hip_iq_decode_8's type-17 branch
+// (sign ? -(float(grid byte) * db) : float(grid byte) * db) with the same kInkKsignsIq2 sign byte, then one FP16 pack.
+__device__ __forceinline__ uint4 hip_iq2xs_scale8_f16(uint64_t g, uint32_t sg, float db) {
+    const float v0 = static_cast<float>(g & 255u) * db;
+    const float v1 = static_cast<float>((g >> 8) & 255u) * db;
+    const float v2 = static_cast<float>((g >> 16) & 255u) * db;
+    const float v3 = static_cast<float>((g >> 24) & 255u) * db;
+    const float v4 = static_cast<float>((g >> 32) & 255u) * db;
+    const float v5 = static_cast<float>((g >> 40) & 255u) * db;
+    const float v6 = static_cast<float>((g >> 48) & 255u) * db;
+    const float v7 = static_cast<float>((g >> 56) & 255u) * db;
+    const float w0 = (sg & 0x01u) ? -v0 : v0;
+    const float w1 = (sg & 0x02u) ? -v1 : v1;
+    const float w2 = (sg & 0x04u) ? -v2 : v2;
+    const float w3 = (sg & 0x08u) ? -v3 : v3;
+    const float w4 = (sg & 0x10u) ? -v4 : v4;
+    const float w5 = (sg & 0x20u) ? -v5 : v5;
+    const float w6 = (sg & 0x40u) ? -v6 : v6;
+    const float w7 = (sg & 0x80u) ? -v7 : v7;
+    return make_uint4(h2_pack(w0, w1), h2_pack(w2, w3), h2_pack(w4, w5), h2_pack(w6, w7));
+}
+
+// A3 bit-exact staging for type 42 (Q2_0): the same per-weight expression as hip_iq_decode_8's type-42 branch
+// ((float(code) - 1) * d) followed by the same one-FP16 pack.
+__device__ __forceinline__ uint4 hip_q2_0_scale8_f16(uint32_t q, float d) {
+    const float w0 = (static_cast<float>(static_cast<int>((q >>  0) & 3u)) - 1.0f) * d;
+    const float w1 = (static_cast<float>(static_cast<int>((q >>  2) & 3u)) - 1.0f) * d;
+    const float w2 = (static_cast<float>(static_cast<int>((q >>  4) & 3u)) - 1.0f) * d;
+    const float w3 = (static_cast<float>(static_cast<int>((q >>  6) & 3u)) - 1.0f) * d;
+    const float w4 = (static_cast<float>(static_cast<int>((q >>  8) & 3u)) - 1.0f) * d;
+    const float w5 = (static_cast<float>(static_cast<int>((q >> 10) & 3u)) - 1.0f) * d;
+    const float w6 = (static_cast<float>(static_cast<int>((q >> 12) & 3u)) - 1.0f) * d;
+    const float w7 = (static_cast<float>(static_cast<int>((q >> 14) & 3u)) - 1.0f) * d;
+    return make_uint4(h2_pack(w0, w1), h2_pack(w2, w3), h2_pack(w4, w5), h2_pack(w6, w7));
+}
+
 __device__ __forceinline__ void hip_iq3s_decode_16_f16_lds(
     const uint8_t* __restrict__ row, int col, float ext_scale,
     const uint2* __restrict__ s_iq3s, uint4& out0, uint4& out1) {
@@ -3255,7 +3306,7 @@ __device__ __forceinline__ uint32_t ink_iq_signs8(uint32_t s7) {
 // Stage 1: Fused w13 + SITU across all (b, k) active expert selections (ZERO host sync!)
 // Wave-6: LDS-cached sX[D] (4.6 KB shared by all 8 waves) + 1 KB SF4 LUT + zero-switch S2_K/S3_K hot loops!
 // Grid: ((inter + 3) / 4, B * top_k), Block: 256 (8 waves = 4 pairs of (even=gate, odd=up)!)
-template <bool kNT = false>
+template <bool kNT = false, bool kTF2 = false>
 __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
     const GpuExpertDesc* __restrict__ exps, // [128]
     const int32_t* __restrict__ topk_ids,   // [B, top_k]
@@ -3404,6 +3455,55 @@ __global__ void __launch_bounds__(256) k_moe_direct_w13_situ(
                 dot = fdot2_f32(g2.x ^ s45, xv.z, dot);
                 dot = fdot2_f32(g2.y ^ s67, xv.w, dot);
                 acc = fmaf(dot, db, acc);
+            }
+        } else if (kTF2 && INK_IQ_FAST_GFX1101 && gt == 19u && (D & 255) == 0) {
+            // A3 item 1: bit-exact IQ1_S staging. Every weight is the generic type-19 expression
+            // (dl * (float(int8(grid byte)) + delta)) followed by the same FP16 pack, and the 4-step fdot2 chain is seeded
+            // from acc exactly like the generic else limb below. Only the staging (hoisted block scalars, one grid read
+            // per 8 weights) differs, so the per-weight halves and the accumulator trajectory are bit-identical.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qs_off = 2 + 4 * ib + l;
+            const int qh_off = 34 + 2 * ib;
+            const int qh_sh  = 3 * l;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 50u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t qh = ink_ld_u16_nt<kNT>(blk + qh_off);
+                const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1) * ext_sc;
+                const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+                const uint32_t gid = ink_ld_u8_nt<kNT>(blk + qs_off) | (((qh >> qh_sh) & 7u) << 8);
+                const uint4 wv = hip_iq1s_scale8_f16(strata::ink::kInkIq1SGrid[gid], dl, delta);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                float d2 = fdot2_f32(wv.x, xv.x, acc);
+                d2 = fdot2_f32(wv.y, xv.y, d2);
+                d2 = fdot2_f32(wv.z, xv.z, d2);
+                acc = fdot2_f32(wv.w, xv.w, d2);
+            }
+        } else if (kTF2 && INK_IQ_FAST_GFX1101 && gt == 17u && (D & 255) == 0) {
+            // A3 item 2: bit-exact IQ2_XS staging. Every weight is the generic type-17 expression from put8_u64()
+            // (float(grid byte) * db, sign from the same kInkKsignsIq2 entry, then one FP16 pack), and the fdot2 chain is
+            // the generic else limb's 4-step chain seeded from acc. Only the staging (hoisted block scalars, grid read
+            // per 8 weights) differs.
+            const int ib = lane >> 2;
+            const int l  = lane & 3;
+            const int qv_off = 2 + 8 * ib + 2 * l;
+            const int sc_off = 66 + ib;
+            const int nblk = D >> 8;
+            for (int b = 0; b < nblk; ++b) {
+                const uint8_t* blk = wr + static_cast<size_t>(b) * 74u;
+                const float d = ink_ld_f16_nt<kNT>(blk);
+                const uint32_t qv = ink_ld_u16_nt<kNT>(blk + qv_off);
+                const uint32_t sc = ink_ld_u8_nt<kNT>(blk + sc_off);
+                const float db = d * (0.5f + static_cast<float>((l < 2) ? (sc & 15u) : (sc >> 4))) * 0.25f * ext_sc;
+                const uint32_t sg = strata::ink::kInkKsignsIq2[qv >> 9];
+                const uint4 wv = hip_iq2xs_scale8_f16(strata::ink::kInkIq2XsGrid[qv & 511u], sg, db);
+                const uint4 xv = *reinterpret_cast<const uint4*>(xsrc + (b << 8) + (lane << 3));
+                float d2 = fdot2_f32(wv.x, xv.x, acc);
+                d2 = fdot2_f32(wv.y, xv.y, d2);
+                d2 = fdot2_f32(wv.z, xv.z, d2);
+                acc = fdot2_f32(wv.w, xv.w, d2);
             }
         } else if (gt == 18u && (D & 255) == 0 && INK_IQXXS_FAST_GFX1101) {
             // Fast IQ3_XXS path, same shape as the IQ3_S one above: pre-converted half2 grid LDS LUT, one 32-bit sign/scale
@@ -3875,7 +3975,7 @@ __global__ void __launch_bounds__(256) k_moe_pairs_by_expert(const int32_t* __re
 // Grid: ((D + 7) / 8, B * top_k), Block: 256
 // KD / KI > 0 fix D / inter at compile time (they must equal the D / inter passed) and KRPW rows per wave: same arithmetic.
 // kNT (gfx1101 only) streams the expert weights with non-temporal loads, as k_moe_direct_w13_situ<true> does.
-template <int KD = 0, int KI = 0, int KRPW = 1, bool kPerm = false, bool kNT = false>
+template <int KD = 0, int KI = 0, int KRPW = 1, bool kPerm = false, bool kNT = false, bool kTF2 = false>
 __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     const GpuExpertDesc* __restrict__ exps,   // [128]
     const int32_t* __restrict__ topk_ids,     // [B, top_k]
@@ -4055,6 +4155,26 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
                 dot = fdot2_f32(w01.y, xv.y, dot);
                 dot = fdot2_f32(w23.x, xv.z, dot);
                 acc = fdot2_f32(w23.y, xv.w, dot);
+            }
+        } else if (kTF2 && INK_IQ_FAST_GFX1101 && dt == 42u && (inter & 63) == 0) {
+            // A3 item 3: bit-exact type-42 (Q2_0) staging. Every weight is hip_iq_decode_8's type-42 expression
+            // ((float(code) - 1) * d with d = FP16 block scale * dn_scale) followed by the same FP16 pack, and the fdot2
+            // chain is the generic else limb's 4-step chain seeded from acc. Only the staging (loop shape, packed code
+            // read) differs.
+            const float ext_sc = hdr->dn_scale;
+            const int n8q = inter >> 3;
+            for (int u = lane; u < n8q; u += 32) {
+                const int col = u << 3;
+                const int in64 = col & 63;
+                const uint8_t* blk = wr + static_cast<size_t>(col >> 6) * 18u;
+                const float d = ink_ld_f16_nt<kNT>(blk) * ext_sc;
+                const uint32_t q = ink_ld_u16_nt<kNT>(blk + 2 + (in64 >> 2));
+                const uint4 wv = hip_q2_0_scale8_f16(q, d);
+                const uint4 xv = *reinterpret_cast<const uint4*>(asrc + (u << 3));
+                float d2 = fdot2_f32(wv.x, xv.x, acc);
+                d2 = fdot2_f32(wv.y, xv.y, d2);
+                d2 = fdot2_f32(wv.z, xv.z, d2);
+                acc = fdot2_f32(wv.w, xv.w, d2);
             }
         } else if (dt == 42u && (inter & 63) == 0 && INK_IQ4NL_FAST_GFX1101) {
             // Fast Q2_0 (type 42) path: 64-value blocks (FP16 scale + 16B of 2-bit codes), NT loads + deferred scale + fdot2.
