@@ -1,18 +1,18 @@
-# SUMMARY.md — Qwen4-35B-A3B Wave 4 (`qwen4exp` MTP Drafter) on `rx7800xt-opt`
+# SUMMARY.md — Qwen4-35B-A3B Wave 5 on `rx7800xt-opt`
 
 ## Status
-**TASK_DONE**: `qwen4exp` MTP speculative decoding is live on RX 7800 XT (`gfx1101`) via canonical tensor mapping in `terminal/tools/mtp_rt.py`, achieving **97.5–105.8 tok/s (JA)** and **105.2–117.5 tok/s (code)** at 32K context (**2.6x–2.9x faster than `llama.cpp` MTP ON**), with **32/32 greedy exact match** (`d=1`) and `ΔKLD ≤ 0.003422`.
+**TASK_DONE**: Completed Step 0 (MTP window/cost sweep), Step 1 (17-arm switch sweep), and Step 2 (3 remaining hardcoded-geometry fixes), documented all raw numbers & ΔKLD in `docs/research/qwen4-wave5-results.md`, and pushed to `rx7800xt-opt`. (Step 3 & Step 4 deferred as 未着手.)
 
-## Key Results (`docs/research/qwen4-wave4-results.md`)
-- **`mtp_rt.py` Canonical Mapping**: Maps all 26 `qwen4exp` dense tensors to `MtpDrafter` (splitting `nextn.eh_proj.weight` and `hc_*_down_inject.weight`), yielding a **544 MiB VRAM** Q4_0 drafter (`experts` 432 MiB + `dense` 65 MiB + KV) with zero changes to Flash-Next.
-- **32K Natural Decode (`w2_combo` + `freq_prof`)**:
-  - Lookup (`--spec 2`): **64.21 tok/s JA** / **62.77 tok/s code**
-  - **MTP `d=1` (`--mtp --spec 2`)**: **97.47–105.79 tok/s JA** (+52%–+66%, 84.1% accept, `ΔKLD=0.000679`, `greedy32=32/32`) / **105.19–105.59 tok/s code** (+68%, 91.0% accept, `ΔKLD=0.003422`, `greedy32=32/32`)
-  - **MTP `d=2` (`--mtp --spec 3`)**: **97.96 tok/s JA** / **117.54 tok/s code** (+87%, `ΔKLD=0.005560`, `greedy32=32/32`)
-- **Deferred**: Step 4 (W2-3 Phase 2) and Step 5 (GDN small fusions) recorded as 未着手.
+## Key Highlights (`docs/research/qwen4-wave5-results.md`)
+- **Step 0 (MTP Mainline)**: `--mtp mtp-rt-q4 --spec 3` (**d=2**) achieves **98.89 tok/s JA / 122.81 tok/s code** (`ΔKLD ≤ 0.002041`, **3.01x** vs `llama.cpp` MTP ON).
+- **Step 1 (Switch Sweep on d=2)**:
+  - **ADOPT**: `STRATA_GR_Q8_DOWN_MODE=2 STRATA_GR_Q8_UP_MODE=2` → **97.69 JA (+2.9%) / 119.48 code (+1.3%)**, `ΔKLD ≤ 0.001797`.
+  - **HOLD FOR PEN REVIEW**: `STRATA_VERIFY_QDEDUP=1` → **109.41 JA (+15.2%) / 129.86 code (+10.1%)** (`ja ΔKLD=0.000437`, `code ΔKLD=0.007212` in 0.006–0.010 review band).
+  - **PERMANENTLY OFF**: `STRATA_QFUSE_HC=1` (crash).
+- **Step 2 (Hardcoded Geometry Fixes)**: Fixed `fused_gr.cu` (`LR=256`), `native_flash_attn.cu` (`kCompiledGeometry.n_head`), and `wmma_gemm.cu` (`kernel_hcd_exact<256, 128, 8192>`).
 
 ## Deliverables
-- `docs/research/qwen4-wave4-results.md`
+- `docs/research/qwen4-wave5-results.md`
 - `implementation.patch`
 - `PROGRESS.md`
 - `SUMMARY.md`

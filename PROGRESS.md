@@ -124,3 +124,20 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - `w4_mtp_d2` (`--mtp --spec 3`): **97.96 tok/s JA** (`ΔKLD=0.001261`), **117.54 tok/s code** (`ΔKLD=0.005560`, `greedy32=32/32`).
 - Step 4 (W2-3 Phase 2) and Step 5 (GDN small fusions) recorded as 未着手.
 - Wrote `docs/research/qwen4-wave4-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 5 (MTP Tuning + 17-Arm Switch Sweep + Hardcoded Geometry Fixes) on `rx7800xt-opt`
+
+## Step 0 — MTP Tuning (completed)
+- `--mtp mtp-rt-q4 --spec 3` (d=2) won as single recommendation: **98.89 tok/s JA / 122.81 tok/s code** (`ΔKLD ≤ 0.002041`, 2.55 tok/round on code).
+
+## Step 1 — 17-Arm Switch Sweep (completed)
+- **ADOPT**: `STRATA_GR_Q8_DOWN_MODE=2 STRATA_GR_Q8_UP_MODE=2` (**97.69 JA / 119.48 code**, `ΔKLD ≤ 0.001797`).
+- **HOLD FOR PEN REVIEW**: `STRATA_VERIFY_QDEDUP=1` (**109.41 JA [+15.2%] / 129.86 code [+10.1%]**, `ja ΔKLD=0.000437`, `code ΔKLD=0.007212` in 0.006–0.010 review band).
+- **PERMANENTLY OFF**: `STRATA_QFUSE_HC=1` (crash).
+
+## Step 2 — Hardcoded Geometry Fixes (completed & built)
+- Fixed `fused_gr.cu` (`LR=256`), `native_flash_attn.cu` (`kCompiledGeometry.n_head`), `wmma_gemm.cu` (`kernel_hcd_exact<256, 128, 8192>`).
+- Step 3 & Step 4 recorded as 未着手. Wrote `docs/research/qwen4-wave5-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
