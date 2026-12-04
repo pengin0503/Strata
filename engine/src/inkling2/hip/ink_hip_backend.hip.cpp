@@ -3131,9 +3131,6 @@ public:
                          "[ink-kvq] Stage 2 requested but not used: %s; Stage 1 behaviour stays in charge\n", why);
             return true;
         };
-#if !INK_HAS_WMMA
-        return disable("this target has no f16 WMMA");
-#else
         if (mem_info_.gen == AmdGen::Rdna2 || mem_info_.gen == AmdGen::Unknown)
             return disable("RDNA2 / unknown GPU (no f16 WMMA)");
         if (c_.hidden <= 0 || c_.head_dim != kvq2dev::kHeadDim || c_.n_kv != kvq2::kKvHeads ||
@@ -3225,7 +3222,6 @@ public:
                      c_.n_global_visits, static_cast<double>(resident_bytes) / 1048576.0,
                      static_cast<double>(kvq2_stage_bytes_) / 1024.0);
         return true;
-#endif
     }
 
     void kvq2_reset_request(int slot) {
