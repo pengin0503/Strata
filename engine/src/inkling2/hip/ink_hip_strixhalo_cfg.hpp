@@ -53,6 +53,7 @@ struct StrixHaloCfg {
     bool splitkv8 = false;       // gfx1101 Fast only: 8-way split-KV (instead of 4) for B=1 global-attention decode
     bool splitkv16 = false;      // gfx1101 Fast only, opt-in: 16-way split-KV for a B=1 global row at seq_len >= 32768
     bool fdot2 = false;          // gfx1101 Fast only, opt-in: branch-free E4M3->FP16 + fdot2 in the FP8 split-KV part kernel
+    bool type_fast2 = false;     // gfx1101 Fast only, opt-in: bit-exact fast loops for IQ1_S/IQ2_XS w13 and type-42 w2
     bool turbo_tail_skip = false;// WS5 opt-in: Pass 1 & 2 sq.tail_comp <= 6% mass skip (STRATA_INK_STRIXHALO_TURBO=1)
     bool nt_loads = false;       // WS6: non-temporal expert loads (OFF by default on UMA)
 };
@@ -213,6 +214,10 @@ inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int pe
         // A2 item 2 (opt-in, default OFF): the FP8 split-KV part kernel uses the branch-free E4M3->FP16 conversion and
         // fdot2 for the Q.K dot instead of the FP32 LDS LUT + scalar FMA. Default keeps the LUT path untouched.
         cfg.fdot2 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_FDOT2", false);
+        // A3 (opt-in, default OFF): bit-exact fast loops for the remaining GSQ-RCO w13 types (IQ1_S 19, IQ2_XS 17) and
+        // the type-42 w2 blocks. These limbs round each weight exactly like hip_gguf_decode_8_f16 does; the compile-time
+        // per-limb gates and their existing default dispatch are untouched, so unset keeps the released path.
+        cfg.type_fast2 = !cfg.exact_mode && detail::env_truthy("STRATA_INK_TYPE_FAST2", false);
         return cfg;
     }
 
