@@ -40,6 +40,136 @@ Budget: per-stage budgets in each stage header. When a stage budget is
 exhausted, stop, bring PROGRESS.md and SUMMARY.md up to date, and end
 with `TASK_BLOCKED: budget exhausted`.
 
+## HANDOVER — resume point (2026-12-04, pen's instruction)
+
+**The VM (DSH) side of this programme is DONE. The continuation is
+a PC agy session working from this brief alone.** Read this section
+first; it is the current state of the programme.
+
+### Landed on `ink-opt/twotier-kv` (verified, contents-API readback)
+
+| Commit | Content |
+|---|---|
+| `8bb4bed1` | This programme brief (original issue) |
+| `04819239` | Stage 0: offline K2V1 codec eval tool + default-OFF K/V capture instrumentation. Gate verdict: `PENDING-PC-CAPTURE` (see `docs/research/kvq-stage0-results.md`) |
+| `f0e45b0b` | Brief amendment: pen's 09:38 gate-sequencing override |
+| `5b177d98` | Stage 1: exact tier in pinned host RAM + prefill layer streaming (`docs/research/kvq-stage1-results.md`) |
+| `cf0c297f` | Stage 2: K2V1 code residency + fused two-tier attention, synchronous fetch (`docs/research/kvq-stage2-results.md`) |
+
+Branch base: `rx7800xt-opt` tip `8cc7f663`. **Nothing on this
+branch has ever been compiled** (the VM has no GPU): the PC build
+in the A/B session below is the first compile gate for Stages 1–2.
+
+### Stage 3 — NOT landed; resume here
+
+A VM-side Stage 3 run was stopped by pen mid-Step 3.2 (24:45 of its
+480-min budget). Its partial code is **unverified and was NOT
+landed** (an uncommitted diff in the VM workdir, exported as
+`stage3-partial.patch` there; ask pen/Muse for it if wanted — the
+findings below are the resumable asset and are sufficient to redo
+the step cleanly). Step status:
+
+- **Step 3.1 (design survey): findings recorded** (below). The
+  write-up into `docs/research/kvq-stage3-results.md` is still owed.
+- **Step 3.2 (lookahead + async prefetch): partially implemented,
+  unverified.** Resume here.
+- **Steps 3.3 / 3.4: not started.** For 3.3 the verdict path is
+  already chosen (finding 3 below).
+
+Stage 3 design findings (from the stopped run's PROGRESS.md,
+file/line evidence against `cf0c297f`):
+
+1. Stage 2's synchronous sequence is `kvq2_decode_visit`
+   (`ink_hip_backend.hip.cpp:3701`): prep → candidates → candidate
+   D2H + `hipStreamSynchronize` (3744) → host merge/LRU plan
+   (3750–3771) → fetch-plan H2D + gather kernel (3773–3797) →
+   resmap (3800) → coarse (3802) → precise (3813) → merge (3822),
+   once per global visit, all on the main stream. Stage 3 replaces
+   the D2H/sync/host-plan/gather block with the lookahead pipeline.
+2. **Lookahead source:** the only model-derived query available at
+   global visit v−2 is that visit's final post-L2-clip Q
+   (`k2_qrkv_norm_clip_fused` output, backend line ~8287). Strata
+   has no trained N−2 lookahead projection and none may be invented:
+   the lookahead query for visit v is the final Q of global visit
+   v−2, scored against visit v's fitted tables with the unchanged
+   Stage 2 `k_kvq_prep_q` + `k_kvq_candidates` kernels. The first
+   two global visits of a token have no v−2 → Stage 2 synchronous
+   selection. Assumptions recorded by the run: (A1) async and sync
+   therefore choose different resident sets BY DESIGN; the
+   timing-never-changes-contents rule is enforced per plan row (a
+   prefetched row and the same row fetched synchronously at the
+   join produce the byte-identical 264 B resident image), plus a
+   diagnostic `STRATA_INK_KVQ_PF_FORCE_MISS=1` whose output must be
+   bit-identical to the ordinary async run. (A2) the worker is
+   created at init, owns no pinned allocation (all buffers
+   preallocated at enable), only the worker touches visit v's LRU
+   during decode, bounded condition-variable wait at the join, then
+   fail closed to Stage 2 sync. (A3) single plan in flight (lead 2),
+   single-buffered staging, generation re-check before staging so a
+   stale job can never write live slots. (A4) STAGE=2 stays
+   byte-for-byte Stage 2; STAGE>=3 + `STRATA_INK_KVQ_PREFETCH=sync`
+   is exactly Stage 2; only `PREFETCH=async` (the STAGE>=3 default)
+   uses the worker.
+3. **Graph verdict path:** decode capture is one region
+   (`hipStreamBeginCapture` 7643 → `hipStreamEndCapture` 9586), one
+   cached `graph_exec_`. Positions are uploaded before capture and
+   read from device memory; the kvq kernels instead take
+   token-varying host scalars and the host LRU/D2H is not
+   capturable. Segmentation would need ~16 graph execs/token, a new
+   capture/launch path, and every kvq kernel ABI changed to read
+   positions from device memory. Chosen resolution (brief Step 3.3
+   permits it): ship `STRATA_INK_KVQ_GRAPH=auto|segment|uncaptured`
+   with `segment` degrading to uncaptured with one log line, and
+   document this evidence in the Stage 3 results MD.
+4. Copy primitives to reuse: Stage 1's `kvq_copy_stream_`
+   (hipStreamNonBlocking) + `kvq_ev_attn_/kvq_ev_ready_`, the
+   mapped pinned store planes, ColdStore's pinned-ring + worker
+   pattern (`ink_cold_store.hpp`). No new framework.
+
+### Remaining work, in order
+
+1. **Stage 3** (this brief's Stage 3 section): finish Step 3.2,
+   then 3.3 (selector + evidenced graph write-up), then 3.4
+   (results MD with the PC protocol). Default-OFF rules unchanged.
+2. **Stage 4** (this brief's Stage 4 section): speculative
+   integration + prefix sharing. Note the Stage 2 assumption that
+   `kvq2_truncate` currently refuses after two-tier decode started
+   — Stage 4 owns rollback. **Prefix-cache rule (hard): the prefix
+   cache must never serve entries across different kvq modes — key
+   the cache by kvq mode/stage, or disable prefix reuse while kvq
+   is ON.**
+3. **PC A/B session** (below).
+
+### PC A/B session protocol (the programme's final deliverable)
+
+One PC session, in this order; record ALL raw numbers in
+`docs/research/kvq-ab-results.md`:
+
+1. **Build** the branch (HIP, gfx1101). Fix compile errors
+   minimally; every fix is part of the session's report. If a stage
+   cannot be made to compile without redesign, STOP and report —
+   do not redesign silently.
+2. **Stage 0 codec verdict**: run the capture protocol in
+   `docs/research/kvq-stage0-results.md` (CPU-backend captures at
+   32K + 128K, prose + code; proxy eval; the documented
+   `--dump-ref`/`--kld-eval` binding-gate procedure).
+3. **Stage 1 A/B** (protocol in `kvq-stage1-results.md`): greedy
+   parity ON vs OFF (must be exact), prefill at 32K/128K, and at
+   ~153K prefill tok/s + expert-arena MiB ON vs OFF.
+4. **Stage 2 A/B** (protocol in `kvq-stage2-results.md` §8):
+   marginal KLD at 32K/128K/256K, top-1, needle at 128K/192K/256K,
+   decode at 128K ON vs OFF, GPU-fit vs reference-fit code equality
+   on a real capture, greedy agreement rate.
+5. **Stage 3/4 A/B** (protocols in their results MDs, once landed):
+   short-context decode for OFF vs GRAPH=uncaptured vs
+   GRAPH=segment; 128K sync vs async; 153K decode; sync-vs-async
+   output equivalence; speculative acceptance regression check.
+6. **Adoption recommendation** against the bands: marginal KLD
+   ≤ 0.006 adoptable / 0.006–0.010 pen decides / > 0.010 stays OFF
+   permanently; short-context decode regression ≤ 5%; needle zero
+   misses. **Adoption itself is pen's call; the default stays OFF
+   regardless of the outcome.**
+
 ## What this is — and is not
 
 A staged port of JetBrains' two-tier KV cache to the 8 global-attention
@@ -280,6 +410,10 @@ in the final PC A/B session.
   `pf_cut` / `pf_lost`).
 - Chunk-page sharing for the serve prefix cache (single-user scope:
   shared-prefix reads only; no multi-sequence work).
+- **Prefix-cache safety (hard): the prefix cache must never serve
+  entries across different kvq modes. Key the cache by kvq
+  mode/stage, or disable prefix reuse while kvq is ON —
+  correctness first.**
 
 ### Stage 4 gates (hard)
 
