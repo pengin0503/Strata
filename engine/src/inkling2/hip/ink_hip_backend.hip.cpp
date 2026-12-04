@@ -5767,7 +5767,8 @@ private:
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
-            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 8 * 130 * 4) ||
+            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head *
+                                      ((halo_ && halo_->cfg.splitkv16) ? 16 : 8) * 130 * 4) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -6189,6 +6190,9 @@ private:
                                ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
                                 (!all_distinct_slots && rec_slot >= 0 && n_groups == 1 && B >= 2 && B <= 8));
         const bool is_verify_graph = use_graph && !all_distinct_slots;
+        // A2 item 1: the B=1 global split count is 16 at >= 32K when the opt-in switch is on; include that class in
+        // the decode-graph key (false with the switch off, so the default key is byte-for-byte the old one).
+        const bool graph_split16 = halo_ && halo_->cfg.splitkv16 && B == 1 && !batch.pos.empty() && batch.pos[0] + 1 >= 32768;
 
         auto finish_cand_extract = [&](int n_want) -> bool {
             if (!cand_out || !r9700_) return true;
@@ -6242,7 +6246,7 @@ private:
                 ? (g_exec != nullptr && vgraph_slot_[B] == rec_slot &&
                    vgraph_need_taps_[B] == need_taps && vgraph_kv_gen_[B] == kv_gen_sum && vgraph_scratch_B_[B] == scratch_B_)
                 : (g_exec != nullptr && graph_B_ == B && graph_need_taps_ == need_taps &&
-                   graph_kv_gen_ == kv_gen_sum && graph_scratch_B_ == scratch_B_);
+                   graph_kv_gen_ == kv_gen_sum && graph_scratch_B_ == scratch_B_ && graph_split16_ == graph_split16);
 
             if (g_hit) {
                 if (!hip_ok(hipGraphLaunch(g_exec, stream_), "hipGraphLaunch", err)) return false;
@@ -6986,14 +6990,30 @@ private:
                 // gets KSPLITS=8 instead of 4. On the 24-head model that is 192 blocks (24 x 8) against 96 (24 x 4);
                 // with the 3:1 grouped kernel (attn_gqa3_) it is 64 blocks (8 KV heads x 8) against 32, each block
                 // doing 3 query heads. SWA rows (window/ring path), B > 1 rows and the single-slot speculative-verify
-                // rows (B >= 2) keep KSPLITS=4. The buffer is allocated for max(B,4) * n_head * 8 * 130 floats.
-                const bool split8 = halo_ && halo_->cfg.splitkv8 && B == 1 && !is_swa;
+                // rows (B >= 2) keep KSPLITS=4. The buffer is allocated for max(B,4) * n_head * 8 * 130 floats
+                // (16 when STRATA_INK_KSPLITS16 is on).
+                // A2 item 1 (opt-in, default OFF): a B=1 non-SWA row at seq_len >= 32768 takes the plain 16-way
+                // split-KV kernel + reduce, even when the opt-in grouped kernel is on (the brief specifies
+                // k3_flash_splitkv_part<FP8_KV,16>; it is also the kernel item 2's fdot2 path lives in). The graph
+                // key carries this class (graph_split16_) so a below-threshold capture is not replayed above it.
+                const int seq_len_1tok = batch.pos.empty() ? 0 : batch.pos[0] + 1;
+                const bool split16 = halo_ && halo_->cfg.splitkv16 && B == 1 && !is_swa && seq_len_1tok >= 32768;
+                const bool split8 = !split16 && halo_ && halo_->cfg.splitkv8 && B == 1 && !is_swa;
+                // A2 item 2 (opt-in, default OFF): only the plain k3_flash_splitkv_part FP8 launches take the
+                // branch-free E4M3->FP16 + fdot2 kernel; the opt-in grouped GQA kernel (attn_gqa3_) keeps its LUT path.
+                const bool fdot2_kv = halo_ && halo_->cfg.fdot2;
                 const int32_t* slot_ids_dev = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
                 const int32_t* pt_dev = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
                 const float* k_scales_dev = reinterpret_cast<const float*>(kvp.k_scales.dev_ptr);
                 const float* v_scales_dev = reinterpret_cast<const float*>(kvp.v_scales.dev_ptr);
                 if (is_fp8) {
-                    if (attn_gqa3_) {
+                    if (split16) {
+                        launch_flash_splitkv_1tok<true, 16>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_,
+                            fdot2_kv);
+                    } else if (attn_gqa3_) {
                         // PR #7442: the 3 query heads of each KV head in one block (each key / value read once for 3
                         // heads, same partials and the same reduce as k3_flash_splitkv_part); the 3:1 head ratio of
                         // Inkling-2-Mini and head_dim 128 gate it in attn_gqa3_.
@@ -7012,15 +7032,22 @@ private:
                         launch_flash_splitkv_1tok<true, 8>(
                             q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
-                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_,
+                            fdot2_kv);
                     } else {
                         launch_flash_splitkv_1tok<true, 4>(
                             q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
                             kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, k_scales_dev, v_scales_dev,
-                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_,
+                            fdot2_kv);
                     }
                 } else {
-                    if (attn_gqa3_) {
+                    if (split16) {
+                        launch_flash_splitkv_1tok<false, 16>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            sp_part, gatea, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    } else if (attn_gqa3_) {
                         if (split8) {
                             launch_flash_splitkv_1tok_gqa<false, 8, 3>(
                                 q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
@@ -8117,6 +8144,7 @@ private:
                 graph_need_taps_ = need_taps;
                 graph_kv_gen_ = kv_gen_sum;
                 graph_scratch_B_ = scratch_B_;
+                graph_split16_ = graph_split16;
             }
 
             if (!hip_ok(hipGraphLaunch(g_exec, stream_), "hipGraphLaunch(first)", err)) return false;
@@ -10529,6 +10557,7 @@ private:
         graph_B_ = 0;
         graph_kv_gen_ = 0;
         graph_scratch_B_ = 0;
+        graph_split16_ = false;
         if (r9700_) r9700_->invalidate_graphs();
         if (halo_) halo_->invalidate_graphs();
     }
@@ -10958,6 +10987,10 @@ private:
     bool graph_need_taps_ = false;
     uint64_t graph_kv_gen_ = 0;
     int graph_scratch_B_ = 0;
+    // Part of the decode-graph key only when STRATA_INK_KSPLITS16 is on: the B=1 global split count changes at
+    // seq_len 32768, so a graph captured below the threshold must not be replayed above it (one recapture at the
+    // crossing). Always false with the switch off, so the default key is unchanged.
+    bool graph_split16_ = false;
     hipGraphExec_t graph_verify_exec_[9]{};
     int vgraph_slot_[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
     bool vgraph_need_taps_[9]{};
