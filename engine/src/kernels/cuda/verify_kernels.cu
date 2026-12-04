@@ -1968,7 +1968,22 @@ __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks)
 #endif
     }
 #else
-    (void) s; (void) total_chunks;
+    // HIP / RDNA3 Infinity Cache (MALL/L2) prefetch: touch one 32-bit word per 128 B cache line
+    // via a volatile read-only load without writing anything (bit-exact with prefetch off).
+    uint32_t sink = 0;
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < total_chunks; c += gridDim.x * blockDim.x) {
+        int r = 0;
+        while (r + 1 < s.n && s.first_chunk[r + 1] <= c) ++r;
+        const unsigned long long off = (unsigned long long) (c - s.first_chunk[r]) * kL2PfChunk;
+        const unsigned long long len = (s.bytes[r] - off) < kL2PfChunk ? (s.bytes[r] - off) : kL2PfChunk;
+        const unsigned long long a = s.ptr[r] + off;
+        for (unsigned long long o = 0; o + 4 <= len; o += 128) {
+            sink ^= *reinterpret_cast<const volatile uint32_t*>(a + o);
+        }
+    }
+    if (sink == 0xdeadbeefu && total_chunks == 0xffffffffu) {
+        asm volatile("" : "+v"(sink));
+    }
 #endif
 }
 }  // namespace

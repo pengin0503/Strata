@@ -431,7 +431,11 @@ bool strata_wmma_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y,
                           int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                           void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (!strata_wmma_gfx11_device()) {
+    static const bool use_unsloth = [] {
+        const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    if (use_unsloth || !strata_wmma_gfx11_device()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, K, W, K, Y, T, N, K, ldy, beta, stream);
     }
 #endif
@@ -442,7 +446,11 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (!strata_wmma_gfx11_device()) {
+    static const bool use_unsloth = [] {
+        const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    if (use_unsloth || !strata_wmma_gfx11_device()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_bf16(X, K, W, K, Y, T, N, K, ldy, beta, stream);
     }
 #endif

@@ -1550,19 +1550,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
     // nor under the stage profiler (whose stamps are on `cs`).
-    // BW-5 (STRATA_L2_PF=1, default off; CUDA only): while the graph waits for the CPU experts' rows, a low-priority side
+    // BW-5 (STRATA_L2_PF=1, default off; CUDA and HIP): while the graph waits for the CPU experts' rows, a low-priority side
     // stream pulls the NEXT layer's dense weights (the GGUF-form projections, the hyper-connection and router weights,
-    // the shared expert's) into the L2 cache with prefetch hints.  The hints read and write nothing: the window's values
+    // the shared expert's) into the L2 / Infinity Cache with prefetch hints.  The hints read and write nothing: the window's values
     // are the same bits.  STRATA_L2_PF_MIB=n keeps only the first n MiB of a layer's weights (in the order the layer
     // reads them), STRATA_L2_PF_BLOCKS the grid size.  One-token and all-resident windows are left alone.
     static const int l2pf_env = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
     std::vector<strata::kernels::L2PrefetchSet> l2pf;
-#if defined(STRATA_USE_HIP)
-    constexpr bool l2pf_cuda = false;   // the prefetch hint kernel is CUDA only
-#else
-    constexpr bool l2pf_cuda = true;
-#endif
-    if (l2pf_cuda && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
+    constexpr bool l2pf_supported = true;
+    if (l2pf_supported && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
         static const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
         l2pf.resize((size_t) g.n_layers);
         std::vector<std::vector<std::pair<int, std::pair<const void*, uint64_t>>>> per((size_t) g.n_layers);

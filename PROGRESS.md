@@ -141,3 +141,31 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 ## Step 2 — Hardcoded Geometry Fixes (completed & built)
 - Fixed `fused_gr.cu` (`LR=256`), `native_flash_attn.cu` (`kCompiledGeometry.n_head`), `wmma_gemm.cu` (`kernel_hcd_exact<256, 128, 8192>`).
 - Step 3 & Step 4 recorded as 未着手. Wrote `docs/research/qwen4-wave5-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 6 (`w6_base` Baseline + `SPEC_PROB` Eval + `hip_unsloth_wmma` 128×128 + `STRATA_L2_PF` HIP Port) on `rx7800xt-opt`
+
+## Step 0 — `w6_base` Mainline Baseline (completed)
+- `w6_base` (`w5_base` + `STRATA_GR_Q8_DOWN_MODE=2 STRATA_GR_Q8_UP_MODE=2 STRATA_VERIFY_QDEDUP=1` + `--mtp mtp-rt-q4 --spec 3`): **104.03 tok/s JA** (`ΔKLD=0.000000`), **134.88 tok/s code** (`ΔKLD=0.004375`), **2,302.49 tok/s 16K prefill**, `top1=2/2`.
+
+## Step 1 — `STRATA_SPEC_PROB=1` + `--coupled-draft` Sampling Evaluation (completed)
+- Resolved CLI syntax (`--temperature F --top-p F --seed N`; no code change needed).
+- **Non-thinking (`temp=0.7 / top_p=0.80`)**: **109.88 tok/s JA (+0.6%) / 156.25 tok/s code (+18.8%, 93.1% accept, 3.66 tok/round)**, `ΔKLD ≤ 0.005270`, `top1=2/2` → **WIN (recommended ON)**.
+- **Thinking (`temp=1.0 / top_p=0.95`)**: 104.90 tok/s JA (-6.5%) / 116.91 tok/s code (-7.4%), `ΔKLD ≤ 0.005270`, `top1=2/2` → **OFF recommended**.
+
+## Step 2 — `hip_unsloth_wmma` 128×128 BK=64 GEMM (completed)
+- Added opt-in `STRATA_WMMA_UNSLOTH=1` (default OFF) in `engine/src/prefill/wmma_gemm.cu`.
+- **16K prefill**: **2,594.03 tok/s (+12.7% vs `w6_base`)**, `ja ΔKLD=0.000000`, `top1=True` → **ADOPT (opt-in)**.
+
+## Step 3 — `STRATA_L2_PF=1` HIP / RDNA3 Infinity Cache Port (completed)
+- Ported `STRATA_L2_PF=1` (default OFF) to HIP in `engine/src/core/verify.cpp` and `engine/src/kernels/cuda/verify_kernels.cu` (read-only 128 B cache-line prefetch, no writes).
+- **Decode**: **107.29 tok/s JA (+3.1%, exact 256/256 IDs, `ΔKLD=0.000000`) / 136.02 tok/s code (+0.8%, `ΔKLD=0.005270`, `top1=True`)** → **ADOPT (opt-in)**.
+
+## Step 4 — Optional GDN Small Fusions
+- 未着手 (deferred).
+
+## Final Integrated Suite (`w6_final` = `w6_base + STRATA_WMMA_UNSLOTH=1 + STRATA_L2_PF=1`)
+- **113.46 tok/s JA (+9.1%) / 135.82 tok/s code (+0.7%) / 2,579.90 tok/s 16K prefill (+12.1%)**, `ΔKLD = 0.000000 / 0.005586` (`≤ 0.006`), `top1=2/2`.
+- Wrote `docs/research/qwen4-wave6-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
