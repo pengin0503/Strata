@@ -455,11 +455,27 @@ bool mapped_wide() {
     return on;
 }
 
-#if !defined(__HIPCC__)
+// `STRATA_COPY_MULTI_FUSE=1` (HIP, read once): `copy_from_mapped_multi` runs the fused kernel instead of one copy a
+// launch.  CUDA has always fused, so the predicate is unconditionally true there; the switch is only consulted by the
+// HIP arms.  Both routes move the same bytes (a copy computes nothing), see the boundary notes on the launcher.
+bool copy_from_mapped_multi_fused() {
+#if defined(__HIPCC__)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_COPY_MULTI_FUSE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#else
+    return true;
+#endif
+}
+
 struct MappedCopies {
     MappedCopy c[8];
 };
 
+// CUDA and HIP share this body: plain float4/int32 volatile loads from mapped memory and plain stores, no
+// CUDA-only intrinsic.  A copy is value-exact by construction, so the port is the same bytes to the same places.
 __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
     const MappedCopy c = a.c[blockIdx.y];
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
@@ -473,6 +489,13 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
 }
 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
+#if defined(__HIPCC__)   // AMD default: one copy a launch, exactly today's; STRATA_COPY_MULTI_FUSE=1 fuses it
+    if (!copy_from_mapped_multi_fused()) {
+        for (int i = 0; i < n; ++i)
+            copy_i32_from_mapped((int32_t*) copies[i].dst, (const int32_t*) copies[i].src, copies[i].words, stream);
+        return;
+    }
+#endif
     if (n <= 0) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
     MappedCopies a;
@@ -486,7 +509,6 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     copy_from_mapped_multi_kernel<<<dim3(bx < 1 ? 1 : bx, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(a);
     check_launch("copy_from_mapped_multi");
 }
-#endif
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -499,13 +521,6 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     copy_i32_from_mapped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n);
     check_launch("copy_i32_from_mapped");
 }
-
-#if defined(__HIPCC__)   // AMD keeps one copy a launch
-void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
-    for (int i = 0; i < n; ++i)
-        copy_i32_from_mapped((int32_t*) copies[i].dst, (const int32_t*) copies[i].src, copies[i].words, stream);
-}
-#endif
 
 void doorbell_ring(uint32_t* d_seq, void* stream) {
     if (d_seq == nullptr) return;
