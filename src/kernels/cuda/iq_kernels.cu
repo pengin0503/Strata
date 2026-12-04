@@ -1005,7 +1005,8 @@ template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY =
 // IqGridWords below); no grouped expert kernel is instantiated for them, so the expert launchers are unchanged.
 template<int TY> inline constexpr bool kTqMixType = (TY == 150 || TY == 151 || TY == 162 || TY == 163 || (TY >= 169 && TY <= 174));
 template<int TY> inline constexpr bool kTqAnyType = kTqType<TY> || kTqMixType<TY>;
-// the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
+// the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (CUDA: compute
+// capability 6.0 by default; HIP: opt-in with STRATA_TQ_STAGE=1)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22 || TY == 29 || kTqAnyType<TY>);
 
 template<> inline constexpr bool kSplit<16> = true;
@@ -2154,9 +2155,9 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    // cc 6.0 trellis experts (staged codebook): a block takes the row chunks blockIdx.x, + gridDim.x, ... so the 4 KB
-    // codebook staging above is paid once for several chunks (the launch shrinks the grid to match); every other
-    // launch has one chunk per block and this is the single pass it always was
+    // cc 6.0 (CUDA) / STRATA_TQ_STAGE=1 (HIP) trellis experts (staged codebook): a block takes the row chunks
+    // blockIdx.x, + gridDim.x, ... so the 4 KB codebook staging above is paid once for several chunks (the launch
+    // shrinks the grid to match); every other launch has one chunk per block and this is the single pass it always was
     constexpr bool kRowLoop = kTqType<TG> && STAGE_GRID;
     if constexpr (kRowLoop) {
         // cc 6.0 trellis gate/up: the group's entries (GRP_NC at a time) are copied once to shared memory by the block, and the
@@ -2338,9 +2339,10 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
-        // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
-        // block takes the chunks blockIdx.x, + gridDim.x, ... of one staged codebook and one staged set of activations
-        // (the launch shrinks the grid to match).  The sums are row_dot_40_sub8's, as the IQ4_NL rows.
+        // cc 6.0 (CUDA) / STRATA_TQ_SUB8=1 (HIP) trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape):
+        // 8 lanes a row, 32 rows a chunk, and a block takes the chunks blockIdx.x, + gridDim.x, ... of one staged
+        // codebook and one staged set of activations (the launch shrinks the grid to match).  The sums are
+        // row_dot_40_sub8's, as the IQ4_NL rows.
         if (hb == 20) {
             const int t = threadIdx.x & 7;
             const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
@@ -4331,12 +4333,22 @@ bool stage_tables_on() {
 // grouped expert kernels stage it in shared memory on compute capability 6.0 (Tesla P100: no dp4a, ~28 ALU ops per
 // weight in the decode, the global lookups are replayed per distinct line) and leave it in global memory elsewhere
 // (the newer cards' L1 absorbs it).  STRATA_TQ_STAGE=1 / 0 forces it either way; bitwise the same result both ways.
+// On HIP this path is OPT-IN (fork divergence, default OFF): STRATA_TQ_STAGE=1 only; see the branch below.
 bool tq_stage_on() {
+#if defined(__HIPCC__)
+    // HIP divergence from CUDA (the fork's default-OFF rule): CUDA auto-enables the staged codebook below compute
+    // capability 6.1 and lets any value whose first character is not '0' force it on.  On HIP the staged path is
+    // reachable only through an explicit enable: STRATA_TQ_STAGE=1 (exactly) stages the trellis codebook; unset, 0
+    // or any other value keeps today's global-codebook kernels.  STRATA_IQ_STAGE_GRID=0 still disables every staged
+    // table, as on CUDA.  CUDA's semantics are untouched (the #else arm is byte-for-byte the old code).
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TQ_STAGE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on && g_stage_grid;
+#else
     static const int env = [] { const char* v = std::getenv("STRATA_TQ_STAGE"); return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }();
     if (env >= 0) return env == 1 && g_stage_grid;
-#if defined(__HIPCC__)
-    return false;
-#else
     if (!g_stage_grid) return false;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -4354,10 +4366,22 @@ bool tq_stage_on() {
 // Everywhere but cc 6.0 (tq_stage_on) the trellis kernels stage the codebook too, and the 160-dot gate/up rows are 8-lane rows (4 per
 // warp, 32 per block, row_dot_160_sub8) while the down rows are the staged 8-lane rows above: on an RTX 3060 (Gyro-M, 24 groups of one
 // token) gate/up 221 -> 140 us and down 182 -> 86 us.  Bitwise the same sums as before.  STRATA_TQ_STAGE=0 or STRATA_TQ_SUB8=0 turn it off
-// (CUDA only: the AMD builds keep the old kernels), STRATA_IQ_STAGE_GRID=0 as for every staged table.
+// (CUDA default ON; HIP default OFF, see below), STRATA_IQ_STAGE_GRID=0 as for every staged table.
 bool tq_sub8_on() {
 #if defined(__HIPCC__)
-    return false;
+    // HIP divergence from CUDA (the fork's default-OFF rule): the 8-lane trellis rows are opt-in here, while CUDA
+    // has them on by default and turns them off with STRATA_TQ_STAGE=0 / STRATA_TQ_SUB8=0.  STRATA_TQ_SUB8=1
+    // (exactly) enables them; unset, 0 or any other value keeps today's full-warp kernels.  CUDA's precedence is
+    // kept for the combinations: STRATA_TQ_STAGE=0 disables the sub-8 rows, and STRATA_TQ_STAGE=1 forces the staged
+    // codebook path and leaves the rows to that path (!tq_stage_on()).  CUDA's semantics are untouched (the #else
+    // arm is byte-for-byte the old code).
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_TQ_STAGE");
+        if (v != nullptr && v[0] == '0') return 0;   // as CUDA: STRATA_TQ_STAGE=0 turns the trellis staging off
+        v = std::getenv("STRATA_TQ_SUB8");
+        return v != nullptr && v[0] == '1' && v[1] == '\0' ? 1 : 0;
+    }();
+    return env == 1 && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_TQ_STAGE");
