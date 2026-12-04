@@ -301,6 +301,21 @@ bool ple_copy_stream_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COPY_STREAM"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_PLE_COPY_STREAM_GENERIC=1 (opt-in, T10): upload FP32 PLE rows on m.ple_copy even without STRATA_PLE_COMPACT=1
+bool ple_copy_stream_generic_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_COPY_STREAM_GENERIC"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+// STRATA_PLE_PREISSUE=1 (opt-in, T10): start chunk 0 PLE gather before embedding/handoff setup
+bool ple_preissue_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PLE_PREISSUE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+// STRATA_PLE_WARM_CHUNK=N (opt-in, T10): use a smaller micro-chunk of N tokens for chunk 0 so chunk 1 PLE gather overlaps all 40 layers
+int64_t ple_warm_chunk() {
+    static const int64_t n = [] { const char* v = std::getenv("STRATA_PLE_WARM_CHUNK"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    return n > 0 ? n : 0;
+}
 }  // namespace
 namespace strata::prefill {
 namespace {
@@ -2611,7 +2626,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
     // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
-    if (ple_copy_stream_on() && m.ple_raw_dev != nullptr &&
+    if (((ple_copy_stream_on() && m.ple_raw_dev != nullptr) || ple_copy_stream_generic_on()) &&
         ((!m.ple_copy && cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) ||
          (!m.ple_raw_free && cudaEventCreateWithFlags(&m.ple_raw_free, cudaEventDisableTiming) != cudaSuccess))) {
         // an optional optimization: the raw rows go up on the compute stream as with STRATA_PLE_COMPACT alone
@@ -4332,8 +4347,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(C, n - c0);
+    auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int64_t T, int buf, std::string& e) -> bool {
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -4356,6 +4370,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    const int64_t warm_c = ple_on ? ple_warm_chunk() : 0;
+    auto chunk_len_at = [C, n, warm_c](int64_t c0) -> int64_t {
+        if (c0 == 0 && warm_c > 0 && warm_c < C && n > warm_c) return std::min(warm_c, n);
+        return std::min(C, n - c0);
+    };
+    if (ple_on && ple_preissue_on() && n > 0) {
+        const int64_t T0 = chunk_len_at(0);
+        ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, T0, b = ple_buf] {
+            strata::aux_cpus::pin_current_thread();
+            return ple_gather(0, T0, b, ple_next_err);
+        });
+    }
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -4376,7 +4402,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
-    for (int64_t c0 = 0; c0 < n; c0 += C) {
+    for (int64_t c0 = 0, T = 0; c0 < n; c0 += T) {
+        T = chunk_len_at(c0);
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -4393,7 +4420,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t p0 = pos0 + c0;
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -4527,9 +4554,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
         if (ple_on && !ple_next.valid())
-            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, T, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
-                return ple_gather(c0, b, ple_next_err);
+                return ple_gather(c0, T, b, ple_next_err);
             });
         bool ple_pending = ple_on;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
@@ -4547,13 +4574,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant - the
             // DMA overlaps layer 0 instead of idling the compute queue.  ple_copied still marks that buffer's upload
             // done, on whichever stream ran it, for the host-side reuse guard below.
-            const bool ple_side = m.ple_compact[ple_buf] && m.ple_copy != nullptr;
+            const bool ple_side_compact = m.ple_compact[ple_buf] && m.ple_copy != nullptr;
+            const bool ple_side_generic = !m.ple_compact[ple_buf] && ple_copy_stream_generic_on() &&
+                                          m.ple_copy != nullptr && m.ple_pageable[ple_buf].empty();
+            const bool ple_side = ple_side_compact || ple_side_generic;
             const cudaStream_t ple_up = ple_side ? m.ple_copy : m.cs;
             if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
                 (m.ple_compact[ple_buf]
                      ? cudaMemcpyAsync(m.ple_raw_dev, m.ple_emb_host[ple_buf], raw_bytes, cudaMemcpyHostToDevice, ple_up)
                      : m.ple_pageable[ple_buf].empty()
-                     ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs)
+                     ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, ple_up)
                      : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs)) !=
                     cudaSuccess ||
                 cudaEventRecord(m.ple_copied[ple_buf], ple_up) != cudaSuccess ||
@@ -4563,20 +4593,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             if (m.ple_compact[ple_buf]) {
                 strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
-                if (ple_side && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+                if (ple_side_compact && cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
             }
-            if (c0 + C < n) {
+            if (c0 + T < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
+                const int64_t c1 = c0 + T;
+                const int64_t T1 = chunk_len_at(c1);
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1, T1, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
-                    return ple_gather(c1, b, ple_next_err);
+                    return ple_gather(c1, T1, b, ple_next_err);
                 });
             }
             ple_buf ^= 1;
@@ -7727,6 +7759,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+        if (ple_on && ple_copy_stream_generic_on() && m.ple_copy != nullptr && m.ple_raw_free != nullptr &&
+            cudaEventRecord(m.ple_raw_free, m.cs) != cudaSuccess) {
+            err = std::string("prefill: the PLE rows' release event failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;

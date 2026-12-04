@@ -70,10 +70,38 @@ def merged_splits(meta: dict) -> dict:
     return out
 
 
+STREAM_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MiB streaming copy buffer
+
+
+def _stream_write_gguf(w, src_path: Path, plan: list[tuple[int, int]]) -> None:
+    """Write header, KV, tensor-info table, then stream each (src_offset, nbytes) in 64 MiB chunks."""
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_ti_data_to_file()
+    w._pad(w.fout.tell())
+    with open(src_path, "rb") as fin:
+        for src_off, nbytes in plan:
+            fin.seek(src_off)
+            start = w.fout.tell()
+            rem = nbytes
+            while rem > 0:
+                chunk = fin.read(min(STREAM_CHUNK_BYTES, rem))
+                if not chunk:
+                    raise IOError(f"{src_path}: unexpected EOF at offset {fin.tell()} ({rem} bytes remaining)")
+                w.fout.write(chunk)
+                rem -= len(chunk)
+            if w.fout.tell() - start != nbytes:
+                raise ValueError(f"short write: wrote {w.fout.tell() - start}, expected {nbytes}")
+            w._pad(nbytes)
+    w.state = "weights"
+    w.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--mtp-out", default=None, help="optional path to write the in-file MTP block (blk.<trunk>.*) as a separate GGUF")
     a = ap.parse_args()
     src = Path(a.gguf)
     r = gguf.GGUFReader(str(src))
@@ -93,7 +121,11 @@ def main() -> int:
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
-    written = 0
+    w_mtp = None
+    if a.mtp_out:
+        w_mtp = gguf.GGUFWriter(a.mtp_out, arch="qwen4exp")
+        w_mtp.data_alignment = r.alignment
+
     for key, f in r.fields.items():
         # The output is one shard: split.count / split.no / split.tensors.count of the source would make the
         # engine and the packer look for shards beside it.
@@ -102,6 +134,13 @@ def main() -> int:
         vtype = gguf.GGUFValueType(f.types[0])
         subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
         val = f.contents()
+        if w_mtp is not None:
+            mval = val
+            if key == p + "block_count":
+                mval = max(1, n_mtp)
+            elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
+                mval = list(val)[trunk:]
+            w_mtp.add_key_value(key, mval, vtype, subtype)
         if key == p + "block_count":
             val = trunk
         elif key == p + "nextn_predict_layers":
@@ -110,32 +149,46 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
+    trunk_plan: list[tuple[int, int]] = []
+    mtp_plan: list[tuple[int, int]] = []
+    written = 0
+    mtp_written = 0
     for t in r.tensors:
-        if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
+        src_off = int(t.data_offset)
+        nbytes = int(t.n_bytes)
+        if t.name == "per_layer_token_embd.weight":
             continue
-        data = t.data
+        if t.name.startswith(drop_prefix):
+            if w_mtp is not None:
+                w_mtp.add_tensor_info(t.name, t.data.shape, t.data.dtype, nbytes, raw_dtype=t.tensor_type)
+                mtp_plan.append((src_off, nbytes))
+                mtp_written += 1
+            continue
         if t.name in splits:
             rows = int(t.shape[1]) if len(t.shape) > 1 else 1
             if rows <= 0:
                 print("%s: no output rows" % t.name)
                 return 1
             # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
-            row_bytes = data.nbytes // rows
-            flat = data.reshape(-1).view(np.uint8)
+            row_bytes = nbytes // rows
             for name, r0, r1 in splits[t.name]:
-                part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
-                w.add_tensor(name, part, raw_dtype=t.tensor_type)
+                part_nbytes = (r1 - r0) * row_bytes
+                part_off = src_off + r0 * row_bytes
+                w.add_tensor_info(name, (r1 - r0, row_bytes), np.uint8, part_nbytes, raw_dtype=t.tensor_type)
+                trunk_plan.append((part_off, part_nbytes))
                 written += 1
         else:
-            w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
+            w.add_tensor_info(t.name, t.data.shape, t.data.dtype, nbytes, raw_dtype=t.tensor_type)
+            trunk_plan.append((src_off, nbytes))
             written += 1
         if written % 64 == 0:
             print("%d tensors" % written, flush=True)
 
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    del r
+    _stream_write_gguf(w, src, trunk_plan)
+    if w_mtp is not None:
+        _stream_write_gguf(w_mtp, src, mtp_plan)
+        print("wrote MTP %s: %d tensors" % (a.mtp_out, mtp_written))
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
     return 0

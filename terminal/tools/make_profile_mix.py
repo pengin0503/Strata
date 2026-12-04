@@ -28,9 +28,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("traces", nargs="+", help="TRACE or TRACE:WEIGHT")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--n-layer", type=int, default=mp.N_LAYER)
     ap.add_argument("--n-expert", type=int, default=mp.N_EXPERT)
     a = ap.parse_args()
-    ne = a.n_expert
+    nl, ne = a.n_layer, a.n_expert
     score = defaultdict(float)
     for spec in a.traces:
         path, weight = spec, 1.0
@@ -40,7 +41,7 @@ def main():
                 path, weight = head, float(tail)
             except ValueError:
                 pass
-        freq = mp.read_trace(path, ne)
+        freq = mp.read_trace(path, ne, n_layer=nl)
         total = float(sum(freq.values()))
         if total <= 0:
             print(f"{path}: empty trace, skipped")
@@ -50,11 +51,11 @@ def main():
     ranked = [p for p, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
     seen = set(ranked)
     for e in range(ne):          # the fill, as make_profile.py: the pairs no trace used
-        for layer in range(mp.N_LAYER):
+        for layer in range(nl):
             if (layer, e) not in seen:
                 ranked.append((layer, e))
-    mp.write_profile(a.out, ranked, ne)
-    assert mp.read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
+    mp.write_profile(a.out, ranked, ne, n_layer=nl)
+    assert mp.read_profile(a.out, ne, n_layer=nl) == ranked, "the profile did not survive the round trip"
     print(f"wrote {a.out}: {len(ranked)} ranked pairs, {len(score)} from {len(a.traces)} traces")
 
 

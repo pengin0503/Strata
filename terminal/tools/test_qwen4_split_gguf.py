@@ -10,6 +10,7 @@ canonical pair with the source rows, byte for byte - the parts are slices, never
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import sys
 import tempfile
@@ -113,6 +114,46 @@ class TrunkView(unittest.TestCase):
             hc = vals["blk.0.hc_attn_down_inject.weight"]
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
+
+    def test_streaming_sha256_and_mtp_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "model-00001-of-00002.gguf"
+            out_a = Path(td) / "trunk_a.gguf"
+            out_b = Path(td) / "trunk_b.gguf"
+            mtp_out = Path(td) / "mtp.gguf"
+            vals = write_fixture(src)
+
+            # Run without --mtp-out
+            argv = sys.argv
+            try:
+                sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out_a)]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+                # Run with --mtp-out and small streaming chunk size to exercise multi-chunk streaming
+                old_chunk = SPLIT.STREAM_CHUNK_BYTES
+                SPLIT.STREAM_CHUNK_BYTES = 17
+                try:
+                    sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out_b), "--mtp-out", str(mtp_out)]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(SPLIT.main(), 0)
+                finally:
+                    SPLIT.STREAM_CHUNK_BYTES = old_chunk
+            finally:
+                sys.argv = argv
+
+            sha_a = hashlib.sha256(out_a.read_bytes()).hexdigest()
+            sha_b = hashlib.sha256(out_b.read_bytes()).hexdigest()
+            self.assertEqual(sha_a, sha_b)
+
+            rm = gguf.GGUFReader(str(mtp_out))
+            mmeta = {k: f.contents() for k, f in rm.fields.items()}
+            self.assertEqual(mmeta["qwen4exp.block_count"], 1)
+            self.assertEqual(list(mmeta["qwen4exp.attention.compress_ratios"]), [4])
+            self.assertEqual(list(mmeta["qwen4exp.attention.recurrent_layers"]), [1])
+            mt = {x.name: x for x in rm.tensors}
+            self.assertEqual(list(mt.keys()), ["blk.2.mtp.weight"])
+            np.testing.assert_array_equal(np.asarray(mt["blk.2.mtp.weight"].data), vals["blk.2.mtp.weight"])
+            del mt, rm
 
 
 if __name__ == "__main__":
