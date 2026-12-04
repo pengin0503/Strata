@@ -829,4 +829,29 @@ struct PrefetchCounters {
 };
 
 }  // namespace kvq3
+
+// ---------------------------------------------------------------------------
+// Stage 4: speculative verify ubatch union + rollback + prefix-cache safety.
+// ---------------------------------------------------------------------------
+namespace kvq4 {
+
+inline bool stage4_gate() noexcept {
+    if (!kvq3::env_enabled("STRATA_INK_KVQ")) return false;
+    const char* s = std::getenv("STRATA_INK_KVQ_STAGE");
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    const long stage = std::strtol(s, &end, 10);
+    if (end == s || (end && *end != '\0')) return false;
+    return stage >= 4;
+}
+
+struct VerifyStats {
+    uint64_t verify_batches = 0;
+    uint64_t verify_tokens = 0;
+    uint64_t pf_cut = 0;   // union candidate lists truncated to kCandidateCap
+    uint64_t pf_lost = 0;  // total unique candidates dropped by truncation
+    uint64_t rollbacks = 0;
+};
+
+}  // namespace kvq4
 }  // namespace ink2

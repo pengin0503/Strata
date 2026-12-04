@@ -3080,6 +3080,8 @@ public:
     }
 
     void kvq2_release() {
+        kvq4_log_stats("final");
+        kvq4_live_ = false;
         kvq3_release();  // stop/join the Stage 3 worker before any buffer it may touch is freed
         free_gpu_buffer(kvq2_codes_);
         free_gpu_buffer(kvq2_tables_);
@@ -3199,6 +3201,13 @@ public:
         for (auto& r : kvq2_res_) r.init(c_.n_kv, kvq2dev::kResidentSlots, kvq2dev::kSinkRows);
         kvq2_fitted_.assign(static_cast<size_t>(kKvq2Visits), {});
         kvq_stage2_ = true;
+        kvq4_live_ = ink2::kvq4::stage4_gate();
+        if (kvq4_live_) {
+            kvq4_stats_ = {};
+            std::fprintf(stderr,
+                         "[ink-kvq] Stage 4 ON: speculative verify ubatch union + rollback enabled (prefix reuse "
+                         "disabled by safety rule)\n");
+        }
         {
             std::string q3err;
             if (!kvq3_enable(q3err)) {
@@ -4546,6 +4555,176 @@ public:
                      static_cast<unsigned long long>(s.max_plan_rows));
     }
 
+    // =====================================================================
+    // Stage 4: speculative verify ubatch union + rollback.
+    // =====================================================================
+    void kvq4_log_stats(const char* why) {
+        if (!kvq4_live_) return;
+        std::fprintf(stderr,
+                     "[ink-kvq] Stage 4 verify stats (%s): batches=%llu tokens=%llu pf_cut=%llu pf_lost=%llu "
+                     "rollbacks=%llu\n",
+                     why, static_cast<unsigned long long>(kvq4_stats_.verify_batches),
+                     static_cast<unsigned long long>(kvq4_stats_.verify_tokens),
+                     static_cast<unsigned long long>(kvq4_stats_.pf_cut),
+                     static_cast<unsigned long long>(kvq4_stats_.pf_lost),
+                     static_cast<unsigned long long>(kvq4_stats_.rollbacks));
+    }
+
+    void kvq4_rollback_slot(int slot, int keep_len) {
+        if (!kvq4_live_ || !kvq_stage2_) return;
+        kvq3_reset_request();
+        ++kvq4_stats_.rollbacks;
+        if (!kvq2_can_decode(slot)) {
+            kvq2_truncate(slot, keep_len);
+            return;
+        }
+        if (keep_len >= kvq2_fitted_rows_) {
+            // Fitted chunks [0, kvq2_fitted_rows_) are untouched; only the exact tail rolled back.
+            return;
+        }
+        const int new_fit = ink2::kvq2::fitted_rows_for(keep_len);
+        const int old_fit = kvq2_fitted_rows_;
+        kvq2_fitted_rows_ = new_fit;
+        for (auto& f : kvq2_fitted_) {
+            for (int c = new_fit / kvq2dev::kChunkRows; c < static_cast<int>(f.size()); ++c) {
+                f[static_cast<size_t>(c)] = 0;
+            }
+        }
+        for (auto& r : kvq2_res_) r.reset();
+        kvq2_prefix_rows_ = std::min(kvq2_prefix_rows_, keep_len);
+        std::string herr;
+        if (!kvq2_hydrate_range(slot, new_fit, std::min(old_fit, keep_len), herr)) {
+            std::fprintf(stderr, "[ink-kvq] Stage 4 rollback hydrate failed (%s); disabling two-tier for slot %d\n",
+                         herr.c_str(), slot);
+            if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
+            return;
+        }
+        if (new_fit <= 0) {
+            if (slot >= 0 && slot < static_cast<int>(kvq2_ready_.size())) kvq2_ready_[slot] = 0;
+        }
+    }
+
+    // Packed two-tier attention for B>=2 speculative verification ubatches:
+    // union of per-position candidate sets (max score per row across positions,
+    // truncated to kCandidateCap with pf_cut/pf_lost accounting), single LRU
+    // admission + gather, then per-position coarse + precise + merge.
+    bool kvq4_verify_visit(int g, int slot, int B, const int* pos, const float* Q, const float* rel_bias,
+                           const float* sink_logit, const float* gatea, const VisitKvPool& pool,
+                           float* O_out, std::string& err) {
+        if (!kvq4_live_ || !kvq_stage2_ || B <= 0 || slot < 0 ||
+            slot >= static_cast<int>(kvq2_ready_.size()) || !kvq2_ready_[slot]) {
+            return false;
+        }
+        Kvq2VisitGeom geo;
+        if (!kvq2_visit_geom(geo)) return false;
+        const int nkv = geo.nkv;
+        const int q_stride = c_.n_head * c_.head_dim;
+        int32_t* h_rows = reinterpret_cast<int32_t*>(kvq2_stage_);
+        float* h_scores = reinterpret_cast<float*>(static_cast<uint8_t*>(kvq2_stage_) + geo.cand_bytes);
+
+        std::vector<std::unordered_map<int32_t, float>> union_scores(static_cast<size_t>(nkv));
+        for (int b = 0; b < B; ++b) {
+            const float* Qb = Q + static_cast<size_t>(b) * q_stride;
+            kvq2_launch_prep_candidates(geo, g, Qb, stream_);
+            if (!hip_ok(hipMemcpyAsync(h_rows,
+                                       static_cast<const int32_t*>(kvq2_cand_rows_.dev_ptr) +
+                                           static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
+                                       geo.cand_bytes, hipMemcpyDeviceToHost, stream_),
+                        "kvq4 verify candidates D2H", err) ||
+                !hip_ok(hipMemcpyAsync(h_scores,
+                                       static_cast<const float*>(kvq2_cand_scores_.dev_ptr) +
+                                           static_cast<size_t>(g) * nkv * kvq2dev::kCandidateCap,
+                                       geo.cand_bytes, hipMemcpyDeviceToHost, stream_),
+                        "kvq4 verify scores D2H", err) ||
+                !hip_ok(hipStreamSynchronize(stream_), "kvq4 verify candidate sync", err)) {
+                return false;
+            }
+            for (int kh = 0; kh < nkv; ++kh) {
+                auto& umap = union_scores[static_cast<size_t>(kh)];
+                for (int c = 0; c < geo.nc_fit; ++c) {
+                    for (int i = 0; i < geo.quota; ++i) {
+                        const size_t idx = static_cast<size_t>(kh) * kvq2dev::kCandidateCap +
+                                           static_cast<size_t>(c) * geo.quota + i;
+                        const int32_t r = h_rows[idx];
+                        if (r < 0) continue;
+                        const float s = h_scores[idx];
+                        auto it = umap.find(r);
+                        if (it == umap.end() || s > it->second) umap[r] = s;
+                    }
+                }
+            }
+        }
+
+        struct Cand {
+            float s;
+            int32_t r;
+        };
+        std::vector<Cand> merged;
+        const size_t kptr_off = static_cast<size_t>(g) * geo.nc * sizeof(void*);
+        for (int kh = 0; kh < nkv; ++kh) {
+            const auto& umap = union_scores[static_cast<size_t>(kh)];
+            merged.clear();
+            merged.reserve(umap.size());
+            for (const auto& kv : umap) merged.push_back(Cand{kv.second, kv.first});
+            std::sort(merged.begin(), merged.end(), [](const Cand& a, const Cand& b) {
+                if (a.s != b.s) return a.s > b.s;
+                return a.r < b.r;
+            });
+            if (static_cast<int>(merged.size()) > kvq2dev::kCandidateCap) {
+                ++kvq4_stats_.pf_cut;
+                kvq4_stats_.pf_lost += static_cast<uint64_t>(merged.size() - kvq2dev::kCandidateCap);
+                merged.resize(kvq2dev::kCandidateCap);
+            }
+            std::vector<int32_t> cand(merged.size());
+            for (size_t i = 0; i < merged.size(); ++i) cand[i] = merged[i].r;
+            std::vector<ink2::kvq2::ResidentSet::Fetch> fetch;
+            kvq2_res_[static_cast<size_t>(g)].plan(kh, cand.data(), static_cast<int>(cand.size()), fetch);
+            const int n = static_cast<int>(fetch.size());
+            if (n > 0) {
+                int32_t* fr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(kvq2_stage_) + 2 * geo.cand_bytes);
+                int32_t* fs = fr + kvq2dev::kResidentSlots;
+                for (int i = 0; i < n; ++i) {
+                    fr[i] = fetch[static_cast<size_t>(i)].row;
+                    fs[i] = fetch[static_cast<size_t>(i)].slot;
+                }
+                if (!hip_ok(hipMemcpyAsync(kvq2_fetch_rows_.dev_ptr, fr, static_cast<size_t>(n) * 4,
+                                           hipMemcpyHostToDevice, stream_),
+                            "kvq4 fetch rows H2D", err) ||
+                    !hip_ok(hipMemcpyAsync(kvq2_fetch_slots_.dev_ptr, fs, static_cast<size_t>(n) * 4,
+                                           hipMemcpyHostToDevice, stream_),
+                            "kvq4 fetch slots H2D", err)) {
+                    return false;
+                }
+                kvq2dev::k_kvq_gather_resident<<<1, 128, 0, stream_>>>(
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_kptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const uint8_t* const*>(kvq2_chunk_vptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_ksptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const float* const*>(kvq2_chunk_vsptr_.dev_ptr + kptr_off),
+                    reinterpret_cast<const int32_t*>(kvq2_fetch_rows_.dev_ptr),
+                    reinterpret_cast<const int32_t*>(kvq2_fetch_slots_.dev_ptr), n, kh,
+                    kvq2_resident_.dev_ptr +
+                        ((static_cast<size_t>(g) * nkv + kh) * kvq2dev::kResidentSlots) *
+                            kvq2dev::kResidentRowBytes,
+                    reinterpret_cast<int32_t*>(kvq2_resident_pos_.dev_ptr) +
+                        (static_cast<size_t>(g) * nkv + kh) * kvq2dev::kResidentSlots);
+            }
+        }
+        for (int b = 0; b < B; ++b) {
+            const float* Qb = Q + static_cast<size_t>(b) * q_stride;
+            const float* gateb = gatea + static_cast<size_t>(b) * q_stride;
+            float* Ob = O_out + static_cast<size_t>(b) * q_stride;
+            if (!kvq2_attend_visit(geo, g, slot, pos[b], Qb, rel_bias, sink_logit, gateb, pool, Ob,
+                                   /*prep_current_query=*/true, err)) {
+                return false;
+            }
+        }
+        if (g == 0) {
+            ++kvq4_stats_.verify_batches;
+            kvq4_stats_.verify_tokens += static_cast<uint64_t>(B);
+        }
+        return true;
+    }
+
     // Fail-closed from a decode-time Stage 2 failure: put the fitted region back
     // into the VRAM pools from the exact store, then let the caller run the
     // unchanged fp8 path for this visit.  One log line, no crash.
@@ -4687,6 +4866,7 @@ public:
         sl.dspark_len = std::min(sl.dspark_len, keep_len);
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].truncate(keep_len);
         if (has_df2_) df2_->rollback(slot, keep_len);   // the rows of rejected draft tokens were ingested with the verify batch: only [0, keep_len) is context
+        if (kvq4_live_) kvq4_rollback_slot(slot, keep_len);
         if (sl.has_snap) {
             const int keep_steps = keep_len - sl.snap_seq_len;
             if (sl.dspark_last_draft > 0 && keep_steps >= 1) {
@@ -8001,8 +8181,10 @@ private:
         // batch shape Stage 2 does not serve (verify rows B>=2, multi-slot,
         // speculative taps) must not read those pools: restore the fitted
         // region exactly first and stay on the exact fp8 path for the request.
+        const bool kvq4_verify_shape =
+            kvq4_live_ && B >= 2 && B <= 64 && !kvq_prefill_batch && kvq_contig && kvq2_can_decode(kvq_s0);
         if (kvq_stage2_ && kvq_slot_live && kvq2_can_decode(kvq_s0) &&
-            !(B == 1 && !kvq_prefill_batch && kvq_contig)) {
+            !(B == 1 && !kvq_prefill_batch && kvq_contig) && !kvq4_verify_shape) {
             if (!kvq2_fail_closed_decode(kvq_s0, batch.pos[B - 1] + 1,
                                          "a batch shape Stage 2 does not serve", err)) {
                 return false;
@@ -8011,10 +8193,11 @@ private:
         // Evaluated after the guard: if it disabled Stage 2, the statistics
         // hook and the graph decision below must see that.
         const bool kvq2_live = kvq_stage2_ && kvq_slot_live;
-        // Stage 2 only takes B == 1 global-visit decode; every other batch shape
-        // (verify rows, bigger batches, SWA) keeps the exact fp8 path.
+        // Stage 2 only takes B == 1 global-visit decode; Stage 4 also takes
+        // B in [2, 64] contiguous speculative verification ubatches.
         const bool kvq2_decode =
             kvq2_live && B == 1 && !kvq_prefill_batch && kvq_contig && kvq2_can_decode(kvq_s0);
+        const bool kvq4_verify = kvq2_live && kvq4_verify_shape && kvq2_can_decode(kvq_s0);
         // Last-resort guard: a decode batch must never read a global pool that was left un-hydrated. The normal path
         // finishes at the last prompt batch; if a caller reached decode without it, hydrate here (logged once).
         if (kvq_slot_live && !kvq_prefill_batch && kvq_hint > 0 && batch.pos[0] >= kvq_hint &&
@@ -8294,7 +8477,7 @@ private:
         // construction, see its comment), so auto/segment/uncaptured all run the
         // uncaptured kvq decode; gate-OFF and every non-kvq batch are untouched.
         const bool kvq3_segmented = kvq3_async_ && kvq3_graph_segmentation_available();
-        const bool kvq2_uncaptured = kvq2_decode && !kvq3_segmented;
+        const bool kvq2_uncaptured = (kvq2_decode && !kvq3_segmented) || kvq4_verify;
         const bool use_graph = (prof_mode < 2) && !kvq2_uncaptured && all_gpu_layers && all_want_logits && max_img_row < 0 && taps_out == nullptr &&
                                !(r9700_ && r9700_->bspec_rec_active) &&
                                ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
@@ -9160,6 +9343,34 @@ private:
                     }
                     // Stage 2 requires the default fp8 path; the split-KV
                     // contract under the gate is KSPLITS=4 (halo_ refused).
+                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                    const int32_t* slot_ids_dev = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
+                    const int32_t* pt_dev = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
+                    if (attn_gqa3_) {
+                        launch_flash_splitkv_1tok_gqa<true, 4, 3>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr),
+                            reinterpret_cast<const float*>(kvp.v_scales.dev_ptr), sp_part, gatea, aout, B,
+                            c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    } else {
+                        launch_flash_splitkv_1tok<true, 4>(
+                            q, rbias, sinks, slot_ids_dev, pos_dev, pt_dev, kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr),
+                            reinterpret_cast<const float*>(kvp.v_scales.dev_ptr), sp_part, gatea, aout, B,
+                            c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, stream_);
+                    }
+                }
+            } else if (kvq4_verify && !is_swa) {
+                std::string q4e;
+                if (!kvq4_verify_visit(kvq_g, kvq_s0, B, batch.pos.data(), q, rbias, sinks, gatea, kvp, aout, q4e)) {
+                    std::string fe;
+                    if (!kvq2_fail_closed_decode(kvq_s0, batch.pos[B - 1] + 1,
+                                                 q4e.empty() ? "two-tier verify" : q4e.c_str(), fe)) {
+                        err = fe;
+                        return false;
+                    }
                     float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
                     const int32_t* slot_ids_dev = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
                     const int32_t* pt_dev = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
@@ -13281,6 +13492,9 @@ private:
     size_t kvq3_stage_host_bytes_ = 0;
     GpuBuffer kvq3_trash_, kvq3_trash_pos_;                  // branchless-scatter trash slot(s)
     hipEvent_t kvq3_src_ev_ = nullptr;                       // shared: main stream -> copy stream
+    // kvq Stage 4 state (inert unless kvq4_live_).
+    bool kvq4_live_ = false;
+    ink2::kvq4::VerifyStats kvq4_stats_;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
     std::vector<GpuSlotMeta> slots_;
     GpuVisionState vision_;

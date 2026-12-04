@@ -728,7 +728,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
         int reuse = 0;
-        if (pg.images.empty()) {
+        const bool kvq_no_prefix = []() {
+            const char* e = std::getenv("STRATA_INK_KVQ");
+            if (!e || !*e) return false;
+            return std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                   std::strcmp(e, "on") == 0 || std::strcmp(e, "yes") == 0 ||
+                   std::strcmp(e, "TRUE") == 0 || std::strcmp(e, "ON") == 0 || std::strcmp(e, "YES") == 0;
+        }();
+        if (kvq_no_prefix) {
+            static bool kvq_prefix_logged = false;
+            if (!kvq_prefix_logged) {
+                kvq_prefix_logged = true;
+                std::fprintf(stderr, "[ink-kvq] prefix cache reuse disabled while STRATA_INK_KVQ=1 (safety rule)\n");
+            }
+        }
+        if (pg.images.empty() && !kvq_no_prefix) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
