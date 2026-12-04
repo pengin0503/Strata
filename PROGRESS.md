@@ -212,3 +212,28 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - `256k_code`: **115.20 tok/s** decode (`5,000` slots, `7.02 GiB` VRAM, `24.53 GB` RAM).
 - `256k_needle` (**192,120 tokens**, ~73% of 256K, 3 needles at 15% / 50% / 85%): prefill **1,883.07 tok/s** (102.0 s), decode **87.83 tok/s**, **3/3 exact recall**, `5,000` slots, `24.61 GB` peak RAM.
 - Wrote `docs/research/qwen4-wave8-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 9 (MoE Prefill: Dequant Fusion Audit + Implementation) on `rx7800xt-opt`
+
+## Step 0 — Baseline Lock (`w9_base`) (completed)
+- 32K `w9_base`: `ja` **107.42 tok/s** (`ΔKLD=0.002217`, `top1=True`), `code` **131.73 tok/s** (`ΔKLD=0.002713`, `top1=True`), `16K` prefill **2,680.13 tok/s** / decode **130.02 tok/s** (`7,008–7,009` slots).
+- 128K `128k_needle` (96,137 tok): prefill **2,019.38 tok/s**, decode **105.53 tok/s**, **3/3 needles hit** (`6,155` slots, `8.65 GiB` VRAM).
+
+## Step 1 — Audit & Zero-Code A/B Sweep (completed)
+- **1-1 Dequant audit**: Confirmed all 40 layers of `UD-IQ3_S` ran on the independent FP16 dequant path (`iq_dequant_gu_f16` 4.0 MiB + `iq_dequant_f16` 2.0 MiB = 6.0 MiB write + 6.0 MiB read = 12.0 MiB/expert; ~2.31 TB intermediate VRAM traffic over 96K prefill) because `native_h11p_kernel` only enabled 32-value block `down` types (`Flash-Next` `n_ff=640`), whereas `q4_lite` (`n_ff=512`, `512 % 256 == 0`) uses 256-value super-block `down` types (`IQ4_XS` 16, `Q4_K` 16, `IQ3_S` 8).
+- **1-2 Zero-code A/B**: `--prefill 4096` achieved **3,000.29 tok/s (+11.9%)** at 16K (`ΔKLD=0.000007`, `top1=True`) and **2,421.38 tok/s (+19.9%)** at 96K (`top1=True`). `--prefill 1024` regressed (-26.3% / -31.0%). `--vram-reserve-mib 256/128` gave negligible slot recovery (+60 slots max) and 0% prefill gain → keep `512`.
+- **1-3 Tail audit**: `--prefill 4096` + `native_h11p_kernel` (128-row pair tile with empty-column skip) eliminates small-chunk underfill; separate Candidate 2 topup kernel closed as unneeded.
+
+## Step 2 — Implementation (`STRATA_PF_MOE_FUSED_DEQUANT=1`, opt-in, default OFF) (completed)
+- Added `STRATA_PF_MOE_FUSED_DEQUANT=1` in `engine/src/prefill/moe_fused_iq.cu` and `engine/src/prefill/prefill.cpp` (zero `ink_*` changes; default OFF path byte-identical) to enable `native_h11p_kernel` for all 256-value super-block `down` formats when `D_ROWS_K % 256 == 0` on `gfx11` WMMA.
+- Single-variable A/B (`STRATA_PF_MOE_FUSED_DEQUANT=1`): 32K `ja` decode **112.51** (+4.7%, `ΔKLD=0.000555`), `code` decode **137.24** (+4.2%, `ΔKLD=0.001917`), 16K prefill **3,182.31 (+18.7%)** at `pf=2048` / **3,580.33 (+33.6%)** at `pf=4096` (`ΔKLD=0.000016`), 96K prefill **2,597.23 (+28.6%)** at `pf=2048` / **3,078.50 (+52.4%)** at `pf=4096` (`ΔKLD=0.003075`), all `top1=True`. **ADOPTED**.
+
+## Step 3 — Final Suite (`w9_final`) & Mainline Lock (completed)
+- Mainline `w9_final`: `w8_base` (11 switches) + **`STRATA_PF_MOE_FUSED_DEQUANT=1`** + **`--prefill 4096`**.
+- 32K: `ja` **127.97** pf / **112.49** dec (`ΔKLD=0.001345`), `code` **110.84** pf / **139.40** dec (`top1=True`), `p16k` **3,575.17 (+33.4%)** pf / **130.39** dec (`ΔKLD=0.000016`).
+- 128K (`96,137` tok): **3,071.98 (+52.1%)** pf / **100.11** dec, **3/3 needles hit**, `ΔKLD=0.003075`.
+- 256K (`192,120` tok): **2,505.92 (+33.1% vs w8)** pf / **88.47** dec, **3/3 needles hit** (`5,000` slots).
+- Wrote `docs/research/qwen4-wave9-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.

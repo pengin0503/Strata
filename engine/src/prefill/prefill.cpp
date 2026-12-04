@@ -347,6 +347,8 @@ inline bool staged_group_entry_on() {
 #else
         constexpr bool hip = false;
 #endif
+        const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+        if (fd != nullptr && fd[0] == '1') return true;
         return strata::prefill::staged_group_entry_default(hip, std::getenv("STRATA_PF_FUSED"));
     }();
     return on;

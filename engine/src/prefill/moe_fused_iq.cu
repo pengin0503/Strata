@@ -2346,7 +2346,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     nw_barrier();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
-    constexpr bool GU256 = GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4;
+    constexpr bool GU256 = (WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && WT != T_IQ4_NL && WT != T_Q5_0 && WT != T_Q5_1);
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
         int lo = 0, hi2 = ne - 1;
@@ -3240,6 +3240,17 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
+    if constexpr (D_ROWS_K % 256 == 0) {
+        static const bool fd_on = [] {
+            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (fd_on && d.g11_wmma && !d.w12 &&
+            (t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS ||
+             t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K)) {
+            return true;
+        }
+    }
 #else
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
@@ -3584,6 +3595,18 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         return d_type == T_Q8_0 && d.ok && d.w12 && q6k_hip_requested();
     }
+    // STRATA_PF_MOE_FUSED_DEQUANT=1 (opt-in, default OFF, gfx11 WMMA): fused on-the-fly dequant+WMMA GEMM
+    // (native_h11p_kernel) for both gate/up and 256-value super-block down formats when D_ROWS_K % 256 == 0.
+    if constexpr (D_ROWS_K % 256 == 0) {
+        static const bool pf_fd = [] {
+            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (pf_fd) {
+            const DevInfo& d = dev_info();
+            if (d.ok && d.g11_wmma && !d.w12 && h11p_takes_pair(gu_type, d_type)) return true;
+        }
+    }
     // NVFP4 / NVFP4 pair on gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4> (applies per-expert s_gate/s_up/s_down tail in FP32 epilogue).
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
         static const bool mode_ok = [] { const char* v = std::getenv("STRATA_PREFILL_NVFP4"); return v == nullptr || v[0] == '\0' || std::strcmp(v, "w4a8") == 0; }();
@@ -3664,7 +3687,9 @@ bool h11p_wanted() {
 #if defined(__HIPCC__)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_F16");
-        return v != nullptr && v[0] == '2' && dev_info().g11_wmma && !dev_info().w12;
+        const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+        const bool fd_on = (D_ROWS_K % 256 == 0) && fd != nullptr && fd[0] == '1';
+        return ((v != nullptr && v[0] == '2') || fd_on) && dev_info().g11_wmma && !dev_info().w12;
     }();
     return on;
 #else
@@ -3678,7 +3703,18 @@ bool h11p_takes_pair(int gu_type, int d_type) {
     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
-    const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0;
+    bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0;
+    if constexpr (D_ROWS_K % 256 == 0) {
+        static const bool fd_on = [] {
+            const char* v = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (fd_on) {
+            d_ok = d_ok || d_type == T_IQ2_XXS || d_type == T_IQ2_XS || d_type == T_IQ2_S ||
+                   d_type == T_IQ3_XXS || d_type == T_IQ3_S || d_type == T_IQ4_XS ||
+                   d_type == T_Q4_K || d_type == T_Q5_K;
+        }
+    }
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -3778,7 +3814,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if (g.d_type == T_Q5_1) STRATA_NH_D(T_Q5_1);
             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
             else if (g.d_type == T_NVFP4) STRATA_NH_D(T_NVFP4);
-            else STRATA_NH_D(T_IQ4_NL);
+            else if constexpr (D_ROWS_K % 256 == 0) {
+                if (g.d_type == T_IQ2_XXS) STRATA_NH_D(T_IQ2_XXS);
+                else if (g.d_type == T_IQ2_XS) STRATA_NH_D(T_IQ2_XS);
+                else if (g.d_type == T_IQ2_S) STRATA_NH_D(T_IQ2_S);
+                else if (g.d_type == T_IQ3_XXS) STRATA_NH_D(T_IQ3_XXS);
+                else if (g.d_type == T_IQ3_S) STRATA_NH_D(T_IQ3_S);
+                else if (g.d_type == T_IQ4_XS) STRATA_NH_D(T_IQ4_XS);
+                else if (g.d_type == T_Q4_K) STRATA_NH_D(T_Q4_K);
+                else if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
+                else STRATA_NH_D(T_IQ4_NL);
+            } else STRATA_NH_D(T_IQ4_NL);
 #undef STRATA_NH_D
             ck(cudaGetLastError(), "experts_native (h11p)");
             return;
