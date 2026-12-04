@@ -169,3 +169,24 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 ## Final Integrated Suite (`w6_final` = `w6_base + STRATA_WMMA_UNSLOTH=1 + STRATA_L2_PF=1`)
 - **113.46 tok/s JA (+9.1%) / 135.82 tok/s code (+0.7%) / 2,579.90 tok/s 16K prefill (+12.1%)**, `ΔKLD = 0.000000 / 0.005586` (`≤ 0.006`), `top1=2/2`.
 - Wrote `docs/research/qwen4-wave6-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# Wave 7 (`w7_base` Mainline + Desktop App Setup + GDN Closure + Long-Context Scope) on `rx7800xt-opt`
+
+## Step 0 — `w7_base` Mainline Baseline (completed)
+- `w7_base` (Wave 6 `w6_final` promoted to mainline, 11 `STRATA_*` env switches + `freq_prof` + `--expert-cache auto` + `--mtp mtp-rt-q4 --spec 3`, 32K `--kv int8`): **114.19 tok/s JA** (`ΔKLD=0.000000`), **136.57 tok/s code** (`ΔKLD=0.000057`), **2,661.37 tok/s 16K prefill**, **130.36 tok/s 16K decode**, `top1=2/2`, `7,005` expert slots (`9.85 GiB`).
+
+## Step 1 — Desktop App Qwen4 Registration & Launch Script (completed)
+- Registered `C:\Users\pengin0053\AppData\Local\Strata\install\strata-qwen4-35b-a3b-ud-iq3_s.json` with `args`/`user_args`/`args_written` (CLI-equivalent `--ple-gguf`, `--mtp`, `--spec 3`, `--expert-profile`, etc.), embedded 11 `w7_base` `env` switches, and ROCm `lib_dirs`.
+- Validated via `run-config-check.mjs` (`ok: true, issues: []`) and `native-user-args.mjs` (`24` user_args tokens preserved); verified env inheritance through `control-runtime.mjs` (`...process.env`) and `terminal/serve/server.py` (`cfg.get("env")`).
+- Added `tools/launch-strata-desktop-qwen4.bat` to repo. Manual UI launch & chat check noted for `pen` in `docs/research/qwen4-wave7-results.md`.
+
+## Step 2 — GDN Small Fusions (permanently closed)
+- Audited `verify_kernels.cu`, `prefill.cpp`, and `arch_defaults.cpp`: conv1d+L2 (`STRATA_GDN_CONVL2=1` / `STRATA_GDN_FUSE_GFX11=1`), batched/split GDN state commit (`gdn_step_commit_layers_kernel`, `gdn_conv_commit_layers_kernel`, `STRATA_GDN_SPLIT=1`), and multi-row gated RMSNorm (`gdn_out_norm_kernel<Q>`) are already active on `w7_base`. Permanently closed (not carried over).
+
+## Step 3 — Long-Context Scope Measurements (128K & 256K, completed)
+- **128K (`--max-context 131072`)**: Loads cleanly (`6,153` slots, `8.65 GiB` expert VRAM, `24.50 GB` RAM); `101.92 tok/s` JA / `130.26 tok/s` code; **96,137-token needle test**: **1,994.97 tok/s** prefill, **104.77 tok/s** decode (MTP 84.5% accept, 3.02 tok/round), **3/3 needles hit** (15% / 50% / 85%) under QSA 2,048-token sparse budget.
+- **256K (`--max-context 262144`)**: Loads and generates cleanly with `--kv int8` (`4,998` slots, `7.02 GiB` expert VRAM, `24.46 GB` RAM, `87.40 tok/s` decode).
+- Wrote `docs/research/qwen4-wave7-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
