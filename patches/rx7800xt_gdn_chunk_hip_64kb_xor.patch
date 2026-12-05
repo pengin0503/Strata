@@ -123,7 +123,7 @@ diff --git a/engine/src/prefill/gdn_chunk.cu b/engine/src/prefill/gdn_chunk.cu
                  w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
              check("kkt");
          }
-@@ -632,7 +649,6 @@
+@@ -632,6 +649,5 @@
          cudaEventDestroy(pe1);
      }
 -#endif

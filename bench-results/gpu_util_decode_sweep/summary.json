@@ -1,0 +1,106 @@
+{
+  "tail_skip_1": {
+    "ja": {
+      "decode_tps": 107.22,
+      "prefill_tps": 113.47,
+      "verify_line": "verify window            wait for rings 11.185  pool 0.873  host 0.006  commit 0.057 ms/round; CPU experts 0.46 distinct / 0.52 routed per layer",
+      "cpu_distinct": 0.46,
+      "cpu_routed": 0.52,
+      "rc": 0,
+      "wall_s": 16.17,
+      "kld": 0.002317,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "decode_tps": 136.71,
+      "prefill_tps": 105.98,
+      "verify_line": "verify window            wait for rings 10.855  pool 1.515  host 0.007  commit 0.056 ms/round; CPU experts 0.93 distinct / 1.04 routed per layer",
+      "cpu_distinct": 0.93,
+      "cpu_routed": 1.04,
+      "rc": 0,
+      "wall_s": 15.95,
+      "kld": 0.009714,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "tail_skip_2": {
+    "ja": {
+      "decode_tps": 112.5,
+      "prefill_tps": 130.39,
+      "verify_line": "verify window            wait for rings 10.974  pool 0.920  host 0.006  commit 0.062 ms/round; CPU experts 0.49 distinct / 0.59 routed per layer",
+      "cpu_distinct": 0.49,
+      "cpu_routed": 0.59,
+      "rc": 0,
+      "wall_s": 16.41,
+      "kld": 0.000524,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "decode_tps": 139.81,
+      "prefill_tps": 125.64,
+      "verify_line": "verify window            wait for rings 10.722  pool 1.422  host 0.006  commit 0.055 ms/round; CPU experts 0.87 distinct / 0.96 routed per layer",
+      "cpu_distinct": 0.87,
+      "cpu_routed": 0.96,
+      "rc": 0,
+      "wall_s": 15.47,
+      "kld": 0.000684,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "route_resident": {
+    "ja": {
+      "decode_tps": 111.34,
+      "prefill_tps": 128.19,
+      "verify_line": "verify window            wait for rings 10.888  pool 0.937  host 0.006  commit 0.054 ms/round; CPU experts 0.53 distinct / 0.62 routed per layer",
+      "cpu_distinct": 0.53,
+      "cpu_routed": 0.62,
+      "rc": 0,
+      "wall_s": 16.02,
+      "kld": 0.000783,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "decode_tps": 141.29,
+      "prefill_tps": 119.82,
+      "verify_line": "verify window            wait for rings 10.864  pool 1.518  host 0.006  commit 0.061 ms/round; CPU experts 0.91 distinct / 1.01 routed per layer",
+      "cpu_distinct": 0.91,
+      "cpu_routed": 1.01,
+      "rc": 0,
+      "wall_s": 15.45,
+      "kld": 0.008797,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "tail1_plus_res": {
+    "ja": {
+      "decode_tps": 122.12,
+      "prefill_tps": 133.04,
+      "verify_line": "verify window            wait for rings 11.015  pool 0.795  host 0.006  commit 0.053 ms/round; CPU experts 0.45 distinct / 0.51 routed per layer",
+      "cpu_distinct": 0.45,
+      "cpu_routed": 0.51,
+      "rc": 0,
+      "wall_s": 15.75,
+      "kld": 0.001436,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "decode_tps": 138.83,
+      "prefill_tps": 119.81,
+      "verify_line": "verify window            wait for rings 10.943  pool 1.449  host 0.006  commit 0.059 ms/round; CPU experts 0.88 distinct / 0.97 routed per layer",
+      "cpu_distinct": 0.88,
+      "cpu_routed": 0.97,
+      "rc": 0,
+      "wall_s": 15.49,
+      "kld": 0.006412,
+      "top1": true,
+      "exact": false
+    }
+  }
+}

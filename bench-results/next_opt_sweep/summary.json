@@ -1,0 +1,84 @@
+{
+  "df_ple": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 16.47,
+      "prefill_tps": 124.14,
+      "decode_tps": 96.35,
+      "kld": 0.001567,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 16.21,
+      "prefill_tps": 108.72,
+      "decode_tps": 126.22,
+      "kld": 0.001738,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "fuse_head_gr": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 16.6,
+      "prefill_tps": 134.43,
+      "decode_tps": 108.13,
+      "kld": 0.250032,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 15.75,
+      "prefill_tps": 108.63,
+      "decode_tps": 153.4,
+      "kld": 0.61794,
+      "top1": false,
+      "exact": false
+    }
+  },
+  "spec4": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 17.05,
+      "prefill_tps": 119.63,
+      "decode_tps": 85.07,
+      "kld": 0.002121,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 16.24,
+      "prefill_tps": 123.67,
+      "decode_tps": 116.28,
+      "kld": 0.002249,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "stager_sleep": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 21.53,
+      "prefill_tps": 2270.17,
+      "decode_tps": 137.01,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  },
+  "ring_192": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 21.4,
+      "prefill_tps": 2259.62,
+      "decode_tps": 137.04,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "T2": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 17.02,
+      "prefill_tps": 119.66,
+      "decode_tps": 83.58,
+      "kld": 0.003628,
+      "top1": true,
+      "exact": false,
+      "fired_lines": [
+        "strata verify: alesha-v3 loop ACTIVE (T_window=1, passes=2, total_steps=56)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=3, passes=2, total_steps=56)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=4, passes=2, total_steps=56)"
+      ]
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 16.21,
+      "prefill_tps": 118.13,
+      "decode_tps": 103.53,
+      "kld": 0.00374,
+      "top1": true,
+      "exact": false,
+      "fired_lines": [
+        "strata verify: alesha-v3 loop ACTIVE (T_window=1, passes=2, total_steps=56)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=3, passes=2, total_steps=56)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=4, passes=2, total_steps=56)"
+      ]
+    }
+  },
+  "T3": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 18.0,
+      "prefill_tps": 113.2,
+      "decode_tps": 63.53,
+      "kld": 0.00204,
+      "top1": true,
+      "exact": false,
+      "fired_lines": [
+        "strata verify: alesha-v3 loop ACTIVE (T_window=1, passes=3, total_steps=72)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=3, passes=3, total_steps=72)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=2, passes=3, total_steps=72)"
+      ]
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 17.06,
+      "prefill_tps": 117.43,
+      "decode_tps": 81.07,
+      "kld": 0.001042,
+      "top1": true,
+      "exact": false,
+      "fired_lines": [
+        "strata verify: alesha-v3 loop ACTIVE (T_window=1, passes=3, total_steps=72)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=3, passes=3, total_steps=72)",
+        "strata verify: alesha-v3 loop ACTIVE (T_window=4, passes=3, total_steps=72)"
+      ]
+    }
+  }
+}

@@ -12,6 +12,8 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/alesha_v3_loop.hpp"
+#include "strata/kernels/alesha_v3_kernels.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -780,6 +782,8 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (alesha_a_prelude_) { cudaFree(alesha_a_prelude_); alesha_a_prelude_ = nullptr; }
+    if (alesha_s_prev_) { cudaFree(alesha_s_prev_); alesha_s_prev_ = nullptr; }
     for (auto& row : exec_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
@@ -1675,7 +1679,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     // ---------------------------------------------------------------- pre(l, group): up to the ring
-    auto pre = [&](int64_t l, int grp) -> bool {
+    auto pre = [&](int64_t l, int grp, int64_t step_idx, bool clear_pending = false) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
         const LayerView v(wt, l);
@@ -1690,7 +1694,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
+        bool pending = !clear_pending && l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
@@ -2692,11 +2696,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                              (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                              (uint32_t) (step_idx * G + grp + 1), cs);
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) (step_idx * G + grp + 1), cs);
             else
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
@@ -2779,9 +2783,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }();
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
-    auto post = [&](int64_t l, int grp) -> bool {
+    auto post = [&](int64_t l, int grp, int64_t step_idx) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
+        const uint32_t ring = (uint32_t) (step_idx * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
         const int32_t* p_counts = pl;
@@ -2989,13 +2993,106 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
-    for (int grp = 0; grp < G; ++grp)
-        if (!pre(lb_, grp)) return false;
-    for (int64_t l = lb_; l < le_; ++l)
-        for (int grp = 0; grp < G; ++grp) {
-            if (!post(l, grp)) return false;
-            if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+    const bool alesha_active =
+        ss.alesha_loop != nullptr && ss.alesha_loop->is_active() &&
+        ss.alesha_gpu != nullptr && ss.alesha_gpu->base != nullptr &&
+        lb_ == 0 && le_ == g.n_layers && !batch_rec_ &&
+        g.n_layers == strata::loop::alesha_v3::kNumLayers &&
+        g.hc == strata::loop::alesha_v3::kNumStreams &&
+        g.n_embd == strata::loop::alesha_v3::kHiddenDim;
+
+    if (!alesha_active) {
+        for (int grp = 0; grp < G; ++grp)
+            if (!pre(lb_, grp, 0)) return false;
+        for (int64_t l = lb_; l < le_; ++l)
+            for (int grp = 0; grp < G; ++grp) {
+                if (!post(l, grp, l - lb_)) return false;
+                if (l + 1 < le_ && !pre(l + 1, grp, l + 1 - lb_)) return false;
+            }
+    } else {
+        const int T_passes = ss.alesha_loop->passes();
+        const auto& cfg = ss.alesha_loop->adapter().config();
+        const size_t r_bytes = static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr) {
+            err = "verify: alesha-v3 scratch buffers not allocated";
+            return false;
         }
+        const int total_steps = strata::loop::alesha_v3::kCoreStartLayer +
+                                T_passes * strata::loop::alesha_v3::kCoreNumLayers +
+                                (strata::loop::alesha_v3::kNumLayers - strata::loop::alesha_v3::kCoreEndLayer);
+        std::fprintf(stderr, "strata verify: alesha-v3 loop ACTIVE (T_window=%d, passes=%d, total_steps=%d)\n",
+                     T, T_passes, total_steps);
+        auto flush_pending = [&]() {
+            if (dec_batch && !g_no_multi_gr && T > 1)
+                gr_write_multi(Rt(0), bo_, inj2_, gs, Rt(0), T, cs);
+            else
+                for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+        };
+        int64_t step = 0;
+        // Prelude: layers 0..9
+        for (int64_t l = 0; l < strata::loop::alesha_v3::kCoreStartLayer; ++l) {
+            for (int grp = 0; grp < G; ++grp) {
+                if (!pre(l, grp, step, false)) return false;
+                if (!post(l, grp, step)) return false;
+            }
+            ++step;
+        }
+        flush_pending();
+        for (int t = 0; t < T; ++t) {
+            cudaMemcpyAsync(alesha_a_prelude_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
+                            Rt(t), r_bytes, cudaMemcpyDeviceToDevice, cs);
+        }
+        // Looped core: layers 10..29 repeated T_passes times
+        for (int pass = 0; pass < T_passes; ++pass) {
+            if (pass >= 1) {
+                for (int t = 0; t < T; ++t) {
+                    if (!strata::kernels::alesha_v3_gpu_workspace_entry(
+                            *ss.alesha_gpu, cfg,
+                            alesha_s_prev_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
+                            alesha_a_prelude_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
+                            pass, T_passes, Rt(t), cs, err))
+                        return false;
+                }
+            }
+            bool next_clear = true;
+            for (int64_t l = strata::loop::alesha_v3::kCoreStartLayer; l < strata::loop::alesha_v3::kCoreEndLayer; ++l) {
+                for (int grp = 0; grp < G; ++grp) {
+                    if (!pre(l, grp, step, next_clear)) return false;
+                    if (!post(l, grp, step)) return false;
+                }
+                ++step;
+                next_clear = false;
+                if (pass >= 1) {
+                    const int mixer_idx = strata::loop::alesha_v3::mixer_index_for_layer(static_cast<int>(l));
+                    if (mixer_idx >= 0) {
+                        flush_pending();
+                        for (int t = 0; t < T; ++t) {
+                            if (!strata::kernels::alesha_v3_gpu_cross_pass_mixer(
+                                    *ss.alesha_gpu, cfg, mixer_idx, Rt(t),
+                                    alesha_s_prev_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
+                                    pass, T_passes, Rt(t), cs, err))
+                                return false;
+                        }
+                        next_clear = true;
+                    }
+                }
+            }
+            if (!next_clear) flush_pending();
+            for (int t = 0; t < T; ++t) {
+                cudaMemcpyAsync(alesha_s_prev_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
+                                Rt(t), r_bytes, cudaMemcpyDeviceToDevice, cs);
+            }
+        }
+        // Coda: layers 30..39
+        for (int64_t l = strata::loop::alesha_v3::kCoreEndLayer; l < strata::loop::alesha_v3::kNumLayers; ++l) {
+            const bool cp = (l == strata::loop::alesha_v3::kCoreEndLayer);
+            for (int grp = 0; grp < G; ++grp) {
+                if (!pre(l, grp, step, cp)) return false;
+                if (!post(l, grp, step)) return false;
+            }
+            ++step;
+        }
+    }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
@@ -3263,6 +3360,16 @@ bool Verifier::capture(int T, std::string& err) {
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
 #endif
+    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+        alesha_a_prelude_ == nullptr) {
+        const size_t buf_bytes = static_cast<size_t>(max_t_) *
+                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
+            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+            err = "verify: alesha-v3 scratch cudaMalloc failed";
+            return false;
+        }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -3429,6 +3536,16 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+        alesha_a_prelude_ == nullptr) {
+        const size_t buf_bytes = static_cast<size_t>(max_t_) *
+                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
+            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+            err = "verify: alesha-v3 scratch cudaMalloc failed";
+            return false;
+        }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -3971,7 +4088,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const int64_t steps = (le_ - lb_) * G;
+    const bool alesha_active =
+        ss.alesha_loop != nullptr && ss.alesha_loop->is_active() &&
+        ss.alesha_gpu != nullptr && ss.alesha_gpu->base != nullptr &&
+        lb_ == 0 && le_ == g.n_layers &&
+        g.n_layers == strata::loop::alesha_v3::kNumLayers &&
+        g.hc == strata::loop::alesha_v3::kNumStreams &&
+        g.n_embd == strata::loop::alesha_v3::kHiddenDim;
+    const int alesha_passes = alesha_active ? ss.alesha_loop->passes() : 1;
+    const int64_t alesha_prelude = strata::loop::alesha_v3::kCoreStartLayer;
+    const int64_t alesha_core_len = strata::loop::alesha_v3::kCoreNumLayers;
+    const int64_t alesha_coda = strata::loop::alesha_v3::kNumLayers - strata::loop::alesha_v3::kCoreEndLayer;
+    const int64_t steps = alesha_active ? (alesha_prelude + (int64_t) alesha_passes * alesha_core_len + alesha_coda) * G : (le_ - lb_) * G;
     if (ar_on() && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
@@ -3987,7 +4115,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     } else
     for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k / G;
+        const int64_t step_idx = k / G;
+        int64_t l = lb_ + step_idx;
+        if (alesha_active) {
+            const int64_t core_steps = (int64_t) alesha_passes * alesha_core_len;
+            if (step_idx < alesha_prelude) l = step_idx;
+            else if (step_idx < alesha_prelude + core_steps) l = alesha_prelude + (step_idx - alesha_prelude) % alesha_core_len;
+            else l = strata::loop::alesha_v3::kCoreEndLayer + (step_idx - (alesha_prelude + core_steps));
+        }
         const int grp = (int) (k % G);
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
@@ -4673,6 +4808,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+        alesha_a_prelude_ == nullptr) {
+        const size_t buf_bytes = static_cast<size_t>(max_t_) *
+                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
+            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+            err = "verify: alesha-v3 scratch cudaMalloc failed";
+            return false;
+        }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -4716,6 +4861,16 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+        alesha_a_prelude_ == nullptr) {
+        const size_t buf_bytes = static_cast<size_t>(max_t_) *
+                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
+            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+            err = "verify: alesha-v3 scratch cudaMalloc failed";
+            return false;
+        }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch commit capture failed";
         return false;
@@ -4884,7 +5039,17 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     };
     // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
     if (sex == nullptr) {
-        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+        alesha_a_prelude_ == nullptr) {
+        const size_t buf_bytes = static_cast<size_t>(max_t_) *
+                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
+            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+            err = "verify: alesha-v3 scratch cudaMalloc failed";
+            return false;
+        }
+    }
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin save capture failed";
             return false;
         }
@@ -4914,7 +5079,17 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     }
     // the commit: as capture_commit_batch, replaying the saved rows; the accepted prefixes come from commitd_
     if (cex == nullptr) {
-        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+        alesha_a_prelude_ == nullptr) {
+        const size_t buf_bytes = static_cast<size_t>(max_t_) *
+                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
+            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
+            err = "verify: alesha-v3 scratch cudaMalloc failed";
+            return false;
+        }
+    }
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin deferred commit capture failed";
             return false;
         }

@@ -1,0 +1,74 @@
+{
+  "ja": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 15.99,
+        "prefill_tps": 140.92,
+        "decode_tps": 114.82,
+        "kld": 0.001729,
+        "top1": true,
+        "exact": false
+      },
+      {
+        "rc": 0,
+        "wall_s": 16.33,
+        "prefill_tps": 118.29,
+        "decode_tps": 118.29,
+        "kld": 0.001361,
+        "top1": true,
+        "exact": false
+      }
+    ],
+    "mean_pf": 129.6,
+    "mean_dec": 116.56
+  },
+  "code": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 15.9,
+        "prefill_tps": 110.96,
+        "decode_tps": 140.7,
+        "kld": 0.00643,
+        "top1": true,
+        "exact": false
+      },
+      {
+        "rc": 0,
+        "wall_s": 15.98,
+        "prefill_tps": 127.22,
+        "decode_tps": 141.29,
+        "kld": 0.00314,
+        "top1": true,
+        "exact": false
+      }
+    ],
+    "mean_pf": 119.09,
+    "mean_dec": 141.0
+  },
+  "p16k": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 18.53,
+        "prefill_tps": 3704.7,
+        "decode_tps": 135.55,
+        "kld": 0.0,
+        "top1": true,
+        "exact": true
+      },
+      {
+        "rc": 0,
+        "wall_s": 18.88,
+        "prefill_tps": 3720.68,
+        "decode_tps": 136.0,
+        "kld": 0.0,
+        "top1": true,
+        "exact": true
+      }
+    ],
+    "mean_pf": 3712.69,
+    "mean_dec": 135.78
+  }
+}

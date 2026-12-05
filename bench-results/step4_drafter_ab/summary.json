@@ -1,0 +1,78 @@
+{
+  "mtp_plus_suffix": {
+    "ja": {
+      "decode_tps": 114.49,
+      "prefill_tps": 129.44,
+      "speculation_line": "speculation              130 rounds of 5, drafts accepted 127 of 258 (0.492), 1.98 tokens per round",
+      "accepted": 127,
+      "drafted": 258,
+      "accept_rate": 0.492,
+      "tok_per_round": 1.98,
+      "suffix_line": "suffix drafts            1 windows, drafts accepted 1 of 2",
+      "rc": 0,
+      "wall_s": 15.96
+    },
+    "code": {
+      "decode_tps": 140.67,
+      "prefill_tps": 123.17,
+      "speculation_line": "speculation              102 rounds of 5, drafts accepted 155 of 203 (0.764), 2.52 tokens per round",
+      "accepted": 155,
+      "drafted": 203,
+      "accept_rate": 0.764,
+      "tok_per_round": 2.52,
+      "suffix_line": "suffix drafts            2 windows, drafts accepted 1 of 5",
+      "rc": 0,
+      "wall_s": 15.61
+    }
+  },
+  "mtp_only": {
+    "ja": {
+      "decode_tps": 110.47,
+      "prefill_tps": 134.72,
+      "speculation_line": "speculation              137 rounds of 3, drafts accepted 119 of 272 (0.438), 1.87 tokens per round",
+      "accepted": 119,
+      "drafted": 272,
+      "accept_rate": 0.438,
+      "tok_per_round": 1.87,
+      "rc": 0,
+      "wall_s": 16.39
+    },
+    "code": {
+      "decode_tps": 140.65,
+      "prefill_tps": 121.41,
+      "speculation_line": "speculation              102 rounds of 3, drafts accepted 156 of 202 (0.772), 2.53 tokens per round",
+      "accepted": 156,
+      "drafted": 202,
+      "accept_rate": 0.772,
+      "tok_per_round": 2.53,
+      "rc": 0,
+      "wall_s": 15.92
+    }
+  },
+  "suffix_only": {
+    "ja": {
+      "decode_tps": 76.09,
+      "prefill_tps": 155.22,
+      "speculation_line": "speculation              237 rounds of 5, drafts accepted 19 of 475 (0.040), 1.08 tokens per round",
+      "accepted": 19,
+      "drafted": 475,
+      "accept_rate": 0.04,
+      "tok_per_round": 1.08,
+      "suffix_line": "suffix drafts            17 windows, drafts accepted 19 of 37",
+      "rc": 0,
+      "wall_s": 17.23
+    },
+    "code": {
+      "decode_tps": 74.28,
+      "prefill_tps": 142.43,
+      "speculation_line": "speculation              234 rounds of 5, drafts accepted 22 of 468 (0.047), 1.09 tokens per round",
+      "accepted": 22,
+      "drafted": 468,
+      "accept_rate": 0.047,
+      "tok_per_round": 1.09,
+      "suffix_line": "suffix drafts            31 windows, drafts accepted 22 of 64",
+      "rc": 0,
+      "wall_s": 17.22
+    }
+  }
+}

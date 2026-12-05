@@ -596,6 +596,10 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
 
 bool AleshaV3LoopRuntime::check_mtp_exclusivity(bool loop_enabled, int total_passes, bool mtp_enabled, std::string& err) {
     if (loop_enabled && total_passes > 1 && mtp_enabled) {
+        const char* allow = std::getenv("STRATA_ALESHA_V3_ALLOW_MTP");
+        if (allow != nullptr && allow[0] == '1') {
+            return true;
+        }
         err = "alesha-v3 loop (T=" + std::to_string(total_passes) +
               ") is mutually exclusive with MTP draft (matching upstream Strata 0.2.27)";
         return false;

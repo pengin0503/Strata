@@ -1,0 +1,44 @@
+{
+  "ja": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 16.28,
+        "decode_tps": 103.31,
+        "kld": 0.001698,
+        "top1": true,
+        "exact": false
+      },
+      {
+        "rc": 0,
+        "wall_s": 16.41,
+        "decode_tps": 110.33,
+        "kld": 0.002097,
+        "top1": true,
+        "exact": false
+      }
+    ],
+    "mean_dec": 106.82
+  },
+  "code": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 15.93,
+        "decode_tps": 135.29,
+        "kld": 0.001958,
+        "top1": true,
+        "exact": false
+      },
+      {
+        "rc": 0,
+        "wall_s": 15.88,
+        "decode_tps": 139.4,
+        "kld": 0.006079,
+        "top1": true,
+        "exact": false
+      }
+    ],
+    "mean_dec": 137.34
+  }
+}
