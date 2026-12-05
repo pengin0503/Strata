@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -52,7 +53,7 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     float values[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
-    __syncthreads();
+    __syncwarp();
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
@@ -205,6 +206,85 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
+
+// STRATA_MOE_DECOUPLED_K1 / STRATA_MOE_DECOUPLED_K2 (opt-in, default OFF):
+// Warp-register Decoupled Reference-Set Renormalization (arXiv:2609.04575) for Qwen4 (256/8) & Flash-Next (512/10).
+// Preserves the exact [n_tok, K] output ABI and zero-LDS 1-warp-per-token geometry:
+//   - Scans k_scan = max(k2, K) experts in registers,
+//   - Normalizes top-k1 weights by max(sum_{j < k2} p_(j), 2^-14),
+//   - Zeroes weights for ranks k1..K-1.
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_topk_decoupled(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                     float* __restrict__ weights, int n_tok, int k1, int k2) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    const int k_scan = (k2 > K ? k2 : K);
+    float selected = 0.0f, ref_sum = 0.0f;
+    for (int rank = 0; rank < k_scan; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            if (rank < K) ids[rank] = expert;
+            if (rank < k2) ref_sum += best;
+        }
+        if (rank == lane && rank < k1) selected = best;
+    }
+    ref_sum = max(warp_sum(ref_sum), 6.103515625e-5f);
+    const float inv_ref_sum = 1.0f / ref_sum;
+    if (lane < K) weights[lane] = (lane < k1) ? (selected * inv_ref_sum) : 0.0f;
+}
+
+inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int& k2) {
+    static const int env_k1 = [] {
+        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int env_k2 = [] {
+        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K2");
+        return v ? std::atoi(v) : 0;
+    }();
+    active = (env_k1 > 0 || env_k2 > 0);
+    if (!active) return;
+    k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;
+    k2 = (env_k2 > 0) ? env_k2 : k;
+    if (k2 < k1) k2 = k1;
+    if (k2 > n_expert) k2 = n_expert;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -221,7 +301,15 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    bool dec_active = false;
+    int k1 = 10, k2 = 10;
+    decoupled_env_params(512, 10, dec_active, k1, k2);
+    if (dec_active) {
+        route_topk_decoupled<512, 10><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, 1, k1, k2);
+    } else {
+        route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -229,7 +317,15 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    bool dec_active = false;
+    int k1 = 10, k2 = 10;
+    decoupled_env_params(512, 10, dec_active, k1, k2);
+    if (dec_active) {
+        route_topk_decoupled<512, 10><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, k1, k2);
+    } else {
+        route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -244,8 +340,16 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok);
+    bool dec_active = false;
+    int k1 = 8, k2 = 8;
+    decoupled_env_params(256, 8, dec_active, k1, k2);
+    if (dec_active) {
+        route_topk_decoupled<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, k1, k2);
+    } else {
+        route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

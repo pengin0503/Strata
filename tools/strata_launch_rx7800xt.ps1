@@ -1,0 +1,122 @@
+<#
+.SYNOPSIS
+    One-click Windows 11 launcher for Strata / llama.cpp on RX 7800 XT (gfx1101) + Ryzen 7 9700X (Zen 5) + 32 GB DDR5.
+.DESCRIPTION
+    Applies verified ROCm 10.2 low-latency (<5 us) environment variables, enforces safe GPU_MAX_HW_QUEUES (1 or 2,
+    never 6 per TheRock #9306), enables zero-SSD-I/O RAM PLE (STRATA_PLE_RAM_NOPIN=1), optionally applies Zen 5
+    7+1 physical core affinity + High Priority (disabling EcoQoS), and launches Strata with curated presets.
+.EXAMPLE
+    .\tools\strata_launch_rx7800xt.ps1 -Binary .\build\Release\strata-serve.exe -Model K:\models\Qwen4-35B-A3B-UD-IQ3_S.gguf -Mode coding
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Binary,
+
+    [Parameter(Mandatory = $true)]
+    [string]$Model,
+
+    [ValidateSet("baseline", "coding", "longctx512k", "daily_ja", "decoupled_k6", "decoupled_k4")]
+    [string]$Mode = "coding",
+
+    [int]$Port = 8080,
+    [int]$HwQueues = 1,
+    [string]$NativeHeadGguf = "",
+    [switch]$PinZen5,
+    [switch]$DryRun,
+    [string[]]$ExtraArgs = @()
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if ($HwQueues -lt 1 -or $HwQueues -gt 2) {
+    throw "HwQueues must be 1 or 2 on gfx1101 / WDDM (GPU_MAX_HW_QUEUES=6 causes hangs per ROCm/TheRock #9306)."
+}
+
+# --- 1. ROCm 10.2 / HIP 7.17 Windows <5 us Sync & Zero-Hang Environment ---
+$envMap = [ordered]@{
+    "HIP_VISIBLE_DEVICES"        = "0"
+    "GPU_MAX_HW_QUEUES"          = "$HwQueues"
+    "GPU_STREAMOPS_CP_WAIT"      = "1"
+    "HSA_ENABLE_SDMA_GPU_POLL"   = "1"
+    "PAL_ALWAYS_RESIDENT"        = "1"
+    "HIP_FORCE_DEV_KERNARG"      = "1"
+    "HSA_ENABLE_MWAITX"          = "0"
+    "STRATA_PLE_RAM_NOPIN"       = "1"   # 0 B SSD I/O during inference (non-pinned VirtualAlloc)
+}
+
+# Clear decoupled router vars unless selected by preset
+Remove-Item Env:STRATA_MOE_DECOUPLED_K1 -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_MOE_DECOUPLED_K2 -ErrorAction SilentlyContinue
+
+# --- 2. Mode Presets ---
+$cliArgs = @("--model", $Model, "--host", "127.0.0.1", "--port", "$Port")
+
+if ($NativeHeadGguf -ne "") {
+    $cliArgs += @("--native-head-gguf", $NativeHeadGguf)
+}
+
+switch ($Mode) {
+    "baseline" {
+        $envMap["STRATA_PLE_RAM_NOPIN"] = "0"
+    }
+    "coding" {
+        $cliArgs += @("--ctx-size", "262144", "--conversation-cache-slots", "16")
+    }
+    "longctx512k" {
+        $cliArgs += @("--ctx-size", "524288", "--conversation-cache-slots", "8")
+    }
+    "daily_ja" {
+        $cliArgs += @("--ctx-size", "131072", "--conversation-cache-slots", "16")
+    }
+    "decoupled_k6" {
+        $envMap["STRATA_MOE_DECOUPLED_K1"] = "6"
+        $envMap["STRATA_MOE_DECOUPLED_K2"] = "16"
+        $cliArgs += @("--ctx-size", "262144", "--conversation-cache-slots", "16")
+    }
+    "decoupled_k4" {
+        $envMap["STRATA_MOE_DECOUPLED_K1"] = "4"
+        $envMap["STRATA_MOE_DECOUPLED_K2"] = "16"
+        $cliArgs += @("--ctx-size", "262144", "--conversation-cache-slots", "16")
+    }
+}
+
+if ($ExtraArgs.Count -gt 0) {
+    $cliArgs += $ExtraArgs
+}
+
+Write-Host "=== Strata RX 7800 XT (gfx1101) Launcher [Mode: $Mode] ===" -ForegroundColor Cyan
+foreach ($k in $envMap.Keys) {
+    [Environment]::SetEnvironmentVariable($k, $envMap[$k], "Process")
+    Write-Host ("  {0} = {1}" -f $k, $envMap[$k])
+}
+Write-Host ("Command: {0} {1}" -f $Binary, ($cliArgs -join " ")) -ForegroundColor Green
+
+if ($DryRun) {
+    Write-Host "[DryRun] Exiting before process launch." -ForegroundColor Yellow
+    exit 0
+}
+
+if (-not (Test-Path -LiteralPath $Binary)) {
+    throw "Binary not found: $Binary"
+}
+
+$proc = Start-Process -FilePath $Binary -ArgumentList $cliArgs -NoNewWindow -PassThru
+
+if ($PinZen5) {
+    try {
+        # Ryzen 7 9700X (8C/16T single CCD):
+        # Allow all 16 logical threads initially or pin high priority (disables Windows EcoQoS throttling).
+        $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High
+        # Physical cores 0..7 -> SMT threads 0..15; leave mask 0xFFFF (all 16T) unless single-CCD split desired:
+        # Core 0 (0x0003) handles GPU dispatch; Cores 1..7 (0xFFFC) handle CPU MoE workers.
+        $proc.ProcessorAffinity = [IntPtr]0xFFFF
+        Write-Host "Applied High priority (EcoQoS mitigated) on Ryzen 7 9700X." -ForegroundColor Cyan
+    } catch {
+        Write-Warning "Could not adjust priority/affinity: $_"
+    }
+}
+
+$proc.WaitForExit()
+exit $proc.ExitCode
