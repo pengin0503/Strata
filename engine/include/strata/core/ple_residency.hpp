@@ -114,7 +114,7 @@ inline bool meminfo_free_and_droppable(const std::string& meminfo_text, uint64_t
         uint64_t value = 0;
         if (!(fields >> key >> value)) continue;
         fields >> unit;
-        const uint64_t bytes = unit == "kB" ? value * 1024 : value;
+        const uint64_t bytes = unit == "kB" ? (value > UINT64_MAX / 1024 ? UINT64_MAX : value * 1024) : value;
         if (key == "MemFree:") { free_bytes = bytes; have_free = true; }
         else if (key == "Cached:") { cached = bytes; have_cached = true; }
         else if (key == "Buffers:") buffers = bytes;
@@ -129,7 +129,9 @@ inline bool meminfo_free_and_droppable(const std::string& meminfo_text, uint64_t
     if (!have_free || !have_cached) return false;
     const uint64_t held_a = shmem > UINT64_MAX - dirty ? UINT64_MAX : shmem + dirty;
     const uint64_t held = held_a > UINT64_MAX - mlocked ? UINT64_MAX : held_a + mlocked;
-    droppable_file_bytes = cached + buffers + sreclaimable > held ? cached + buffers + sreclaimable - held : 0;
+    const uint64_t cb = cached > UINT64_MAX - buffers ? UINT64_MAX : cached + buffers;
+    const uint64_t total_file = cb > UINT64_MAX - sreclaimable ? UINT64_MAX : cb + sreclaimable;
+    droppable_file_bytes = total_file > held ? total_file - held : 0;
     if (huge_free_bytes && huge_size == (2ull << 20)) {   // the arena maps MAP_HUGE_2MB: another pool size is not its pool
         const uint64_t pages = huge_pages > huge_rsvd ? huge_pages - huge_rsvd : 0;
         *huge_free_bytes = pages > UINT64_MAX / huge_size ? UINT64_MAX : pages * huge_size;
@@ -179,7 +181,7 @@ inline uint64_t fallback_headroom(std::optional<uint64_t> env_headroom, uint64_t
 
 /// The RAM copy's budget: what is available less the headroom; 0 (no copy: the plain file source) when less than 1 GiB would be left to it.
 inline uint64_t fallback_budget(uint64_t available, uint64_t headroom) {
-    return (headroom <= UINT64_MAX - kGiB && available > headroom + kGiB) ? available - headroom : 0;
+    return (headroom <= UINT64_MAX - kGiB && available >= headroom + kGiB) ? available - headroom : 0;
 }
 
 /// Both decisions at once, for the tests and the startup line.

@@ -13,14 +13,34 @@ using namespace strata::loop::alesha_v3;
 
 constexpr int kBlockThreads = 256;
 
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+#if defined(__HIPCC__)
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        val += __shfl_down(val, off);
+    }
+#else
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, off);
+    }
+#endif
+    return val;
+}
+
 __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     const int tid = threadIdx.x;
-    smem[tid] = val;
+    const int lane = tid & (warpSize - 1);
+    const int wid = tid / warpSize;
+    const int nwarps = kBlockThreads / warpSize;
+    val = warp_reduce_sum(val);
+    if (lane == 0) smem[wid] = val;
     __syncthreads();
-    for (int stride = kBlockThreads >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) smem[tid] += smem[tid + stride];
-        __syncthreads();
+    if (wid == 0) {
+        float wsum = (lane < nwarps) ? smem[lane] : 0.0f;
+        wsum = warp_reduce_sum(wsum);
+        if (lane == 0) smem[0] = wsum;
     }
+    __syncthreads();
     return smem[0];
 }
 
@@ -28,22 +48,33 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
 __global__ void k_alesha_gnorm(const float* __restrict__ x,
                                const float* __restrict__ weight,
                                float* __restrict__ out,
+                               int out_stride,
                                float eps) {
     __shared__ float smem[kBlockThreads];
-    const int h    = blockIdx.x;  // 0..3
-    const int tid  = threadIdx.x;
-    const int base = h * kHiddenDim;
+    const int h      = blockIdx.x;  // 0..3
+    const size_t t   = static_cast<size_t>(blockIdx.y);
+    const int tid    = threadIdx.x;
+    const int base   = h * kHiddenDim;
+    const float* xt  = x   + t * static_cast<size_t>(kStateDim);
+    float*       ot  = out + t * static_cast<size_t>(out_stride);
 
+    constexpr int kElemsPerThread = kHiddenDim / kBlockThreads;  // 8
+    float vals[kElemsPerThread];
     float ss = 0.0f;
-    for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
-        const float v = x[base + d];
+    #pragma unroll
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        const int d = tid + j * kBlockThreads;
+        const float v = xt[base + d];
+        vals[j] = v;
         ss = __fmaf_rn(v, v, ss);
     }
     const float sum_sq = block_reduce_sum(ss, smem);
     const float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kHiddenDim)) + eps);
 
-    for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
-        out[base + d] = (x[base + d] * inv_rms) * weight[base + d];
+    #pragma unroll
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        const int d = tid + j * kBlockThreads;
+        ot[base + d] = (vals[j] * inv_rms) * weight[base + d];
     }
 }
 
@@ -54,16 +85,26 @@ __global__ void k_alesha_proj_a(const float* __restrict__ in,
                                 float* __restrict__ h_mid,
                                 int in_dim) {
     __shared__ float smem[kBlockThreads];
-    const int r   = blockIdx.x;  // 0..127
-    const int tid = threadIdx.x;
-    const float* row = w_a + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
+    const int r       = blockIdx.x;  // 0..127
+    const size_t t    = static_cast<size_t>(blockIdx.y);
+    const int tid     = threadIdx.x;
+    const float* in_t = in + t * static_cast<size_t>(in_dim);
+    const float* row  = w_a + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
 
+    const int in_dim4 = in_dim >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(in_t);
+    const float4* row4 = reinterpret_cast<const float4*>(row);
     float acc = 0.0f;
-    for (int i = tid; i < in_dim; i += kBlockThreads) {
-        acc = __fmaf_rn(in[i], row[i], acc);
+    for (int i = tid; i < in_dim4; i += kBlockThreads) {
+        const float4 a = in4[i];
+        const float4 b = row4[i];
+        acc = __fmaf_rn(a.x, b.x, acc);
+        acc = __fmaf_rn(a.y, b.y, acc);
+        acc = __fmaf_rn(a.z, b.z, acc);
+        acc = __fmaf_rn(a.w, b.w, acc);
     }
     const float sum = block_reduce_sum(acc, smem);
-    if (tid == 0) h_mid[r] = sum;
+    if (tid == 0) h_mid[t * static_cast<size_t>(kRank) + r] = sum;
 }
 
 // 3. Low-rank up-projection: delta[i] = dot(h_mid[0..127], W_b[i, :])
@@ -72,24 +113,33 @@ __global__ void k_alesha_proj_b(const float* __restrict__ h_mid,
                                 const float* __restrict__ w_b,
                                 float* __restrict__ delta) {
     __shared__ float s_mid[kRank];
-    const int tid = threadIdx.x;
-    if (tid < kRank) s_mid[tid] = h_mid[tid];
+    const size_t t  = static_cast<size_t>(blockIdx.y);
+    const int tid   = threadIdx.x;
+    const float* hm = h_mid + t * static_cast<size_t>(kRank);
+    if (tid < kRank) s_mid[tid] = hm[tid];
     __syncthreads();
 
     const int i = blockIdx.x * kBlockThreads + tid;
     if (i >= kStateDim) return;
-    const float* row = w_b + static_cast<size_t>(i) * static_cast<size_t>(kRank);
+    const float4* mid4 = reinterpret_cast<const float4*>(s_mid);
+    const float4* row4 = reinterpret_cast<const float4*>(w_b + static_cast<size_t>(i) * static_cast<size_t>(kRank));
     float acc = 0.0f;
 #pragma unroll 4
-    for (int r = 0; r < kRank; ++r) {
-        acc = __fmaf_rn(s_mid[r], row[r], acc);
+    for (int r = 0; r < kRank / 4; ++r) {
+        const float4 m = mid4[r];
+        const float4 w = row4[r];
+        acc = __fmaf_rn(m.x, w.x, acc);
+        acc = __fmaf_rn(m.y, w.y, acc);
+        acc = __fmaf_rn(m.z, w.z, acc);
+        acc = __fmaf_rn(m.w, w.w, acc);
     }
-    delta[i] = acc;
+    delta[t * static_cast<size_t>(kStateDim) + i] = acc;
 }
 
 // 4a. Fused per-stream HCWorkspaceEntry combine: grid=(4), block=(256)
 __global__ void k_alesha_entry_combine(const float* __restrict__ a,
                                        const float* __restrict__ n_s,
+                                       int ns_stride,
                                        const float* __restrict__ delta,
                                        const float* __restrict__ g_state_base,
                                        const float* __restrict__ g_state_pass_row,
@@ -103,8 +153,13 @@ __global__ void k_alesha_entry_combine(const float* __restrict__ a,
                                        float eps) {
     __shared__ float smem[kBlockThreads];
     const int h    = blockIdx.x;
+    const size_t t = static_cast<size_t>(blockIdx.y);
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
+    a     += t * static_cast<size_t>(kStateDim);
+    n_s   += t * static_cast<size_t>(ns_stride);
+    delta += t * static_cast<size_t>(kStateDim);
+    out   += t * static_cast<size_t>(kStateDim);
 
     float sa = 0.0f, sns = 0.0f, sd = 0.0f;
     for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
@@ -152,8 +207,12 @@ __global__ void k_alesha_mixer_combine(const float* __restrict__ x,
                                        float eps) {
     __shared__ float smem[kBlockThreads];
     const int h    = blockIdx.x;
+    const size_t t = static_cast<size_t>(blockIdx.y);
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
+    x     += t * static_cast<size_t>(kStateDim);
+    delta += t * static_cast<size_t>(kStateDim);
+    out   += t * static_cast<size_t>(kStateDim);
 
     float d_scale = 1.0f;
     if (delta_rms_match) {
@@ -210,12 +269,17 @@ bool alesha_v3_gpu_upload(const AleshaV3Adapter& adapter,
                           size_t device_bytes,
                           AleshaV3DeviceArena& arena,
                           void* stream,
-                          std::string& err) {
+                          std::string& err,
+                          int max_tokens) {
     if (!adapter.is_loaded()) {
         err = "alesha_v3_gpu_upload: adapter is not loaded";
         return false;
     }
-    const size_t need = alesha_v3_gpu_total_bytes();
+    if (max_tokens < 1) {
+        err = "alesha_v3_gpu_upload: max_tokens must be >= 1";
+        return false;
+    }
+    const size_t need = alesha_v3_gpu_total_bytes(max_tokens);
     if (device_base == nullptr || device_bytes < need) {
         err = "alesha_v3_gpu_upload: insufficient device arena bytes";
         return false;
@@ -274,39 +338,48 @@ bool alesha_v3_gpu_upload(const AleshaV3Adapter& adapter,
         if (!copy_vec(mw.norm_weight, dm.norm_weight, cs, err)) return false;
     }
 
-    arena.a_prelude = c.take_f32(kStateDim);
-    arena.s_prev    = c.take_f32(kStateDim);
-    arena.ns_na     = c.take_f32(kEntryInDim);
-    arena.h_mid     = c.take_f32(kRank);
-    arena.delta     = c.take_f32(kStateDim);
+    arena.max_tokens = max_tokens;
+    const size_t nt = static_cast<size_t>(max_tokens);
+    arena.a_prelude = c.take_f32(nt * kStateDim);
+    arena.s_prev    = c.take_f32(nt * kStateDim);
+    arena.ns_na     = c.take_f32(nt * kEntryInDim);
+    arena.h_mid     = c.take_f32(nt * kRank);
+    arena.delta     = c.take_f32(nt * kStateDim);
     return true;
 }
 
-bool alesha_v3_gpu_workspace_entry(const AleshaV3DeviceArena& arena,
-                                   const AdapterSidecarConfig& cfg,
-                                   const float* d_s_prev,
-                                   const float* d_a_prelude,
-                                   int pass_idx,
-                                   int total_passes,
-                                   float* d_out_R,
-                                   void* stream,
-                                   std::string& err) {
-    if (arena.base == nullptr || d_s_prev == nullptr || d_a_prelude == nullptr || d_out_R == nullptr) {
-        err = "alesha_v3_gpu_workspace_entry: null device pointer";
+bool alesha_v3_gpu_workspace_entry_batched(const AleshaV3DeviceArena& arena,
+                                           const AdapterSidecarConfig& cfg,
+                                           const float* d_s_prev,
+                                           const float* d_a_prelude,
+                                           int n_tokens,
+                                           int pass_idx,
+                                           int total_passes,
+                                           float* d_out_R,
+                                           void* stream,
+                                           std::string& err) {
+    if (arena.base == nullptr || d_s_prev == nullptr || d_a_prelude == nullptr ||
+        d_out_R == nullptr || n_tokens < 1 || n_tokens > arena.max_tokens) {
+        err = "alesha_v3_gpu_workspace_entry_batched: invalid argument or null device pointer";
         return false;
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const PassSlot sl = compute_pass_slot(pass_idx, total_passes, cfg.max_trained_slot());
+    const unsigned int nt = static_cast<unsigned int>(n_tokens);
 
     float* d_ns = arena.ns_na;
     float* d_na = arena.ns_na + kStateDim;
 
-    k_alesha_gnorm<<<kNumStreams, kBlockThreads, 0, cs>>>(d_s_prev,    arena.norm_s_weight, d_ns, kRmsEps);
-    k_alesha_gnorm<<<kNumStreams, kBlockThreads, 0, cs>>>(d_a_prelude, arena.norm_a_weight, d_na, kRmsEps);
-    k_alesha_proj_a<<<kRank, kBlockThreads, 0, cs>>>(arena.ns_na, arena.entry_a, arena.h_mid, kEntryInDim);
-    k_alesha_proj_b<<<kStateDim / kBlockThreads, kBlockThreads, 0, cs>>>(arena.h_mid, arena.entry_b, arena.delta);
-    k_alesha_entry_combine<<<kNumStreams, kBlockThreads, 0, cs>>>(
-        d_a_prelude, d_ns, arena.delta,
+    k_alesha_gnorm<<<dim3(kNumStreams, nt), kBlockThreads, 0, cs>>>(
+        d_s_prev, arena.norm_s_weight, d_ns, kEntryInDim, kRmsEps);
+    k_alesha_gnorm<<<dim3(kNumStreams, nt), kBlockThreads, 0, cs>>>(
+        d_a_prelude, arena.norm_a_weight, d_na, kEntryInDim, kRmsEps);
+    k_alesha_proj_a<<<dim3(kRank, nt), kBlockThreads, 0, cs>>>(
+        arena.ns_na, arena.entry_a, arena.h_mid, kEntryInDim);
+    k_alesha_proj_b<<<dim3(kStateDim / kBlockThreads, nt), kBlockThreads, 0, cs>>>(
+        arena.h_mid, arena.entry_b, arena.delta);
+    k_alesha_entry_combine<<<dim3(kNumStreams, nt), kBlockThreads, 0, cs>>>(
+        d_a_prelude, d_ns, kEntryInDim, arena.delta,
         arena.g_state_base,
         arena.g_state_pass + static_cast<size_t>(sl.p_eff) * kStateDim,
         arena.g_state_rem  + static_cast<size_t>(sl.r_eff) * kStateDim,
@@ -320,36 +393,42 @@ bool alesha_v3_gpu_workspace_entry(const AleshaV3DeviceArena& arena,
 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        err = std::string("alesha_v3_gpu_workspace_entry launch failed: ") + cudaGetErrorString(e);
+        err = std::string("alesha_v3_gpu_workspace_entry_batched launch failed: ") + cudaGetErrorString(e);
         return false;
     }
     return true;
 }
 
-bool alesha_v3_gpu_cross_pass_mixer(const AleshaV3DeviceArena& arena,
-                                    const AdapterSidecarConfig& cfg,
-                                    int mixer_idx,
-                                    const float* d_x_R,
-                                    const float* d_m_prev,
-                                    int pass_idx,
-                                    int total_passes,
-                                    float* d_out_R,
-                                    void* stream,
-                                    std::string& err) {
+bool alesha_v3_gpu_cross_pass_mixer_batched(const AleshaV3DeviceArena& arena,
+                                            const AdapterSidecarConfig& cfg,
+                                            int mixer_idx,
+                                            const float* d_x_R,
+                                            const float* d_m_prev,
+                                            int n_tokens,
+                                            int pass_idx,
+                                            int total_passes,
+                                            float* d_out_R,
+                                            void* stream,
+                                            std::string& err) {
     if (arena.base == nullptr || mixer_idx < 0 || mixer_idx >= kNumMixers ||
-        d_x_R == nullptr || d_m_prev == nullptr || d_out_R == nullptr) {
-        err = "alesha_v3_gpu_cross_pass_mixer: invalid argument or null device pointer";
+        d_x_R == nullptr || d_m_prev == nullptr || d_out_R == nullptr ||
+        n_tokens < 1 || n_tokens > arena.max_tokens) {
+        err = "alesha_v3_gpu_cross_pass_mixer_batched: invalid argument or null device pointer";
         return false;
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const auto& dm = arena.mixers[mixer_idx];
     const PassSlot sl = compute_pass_slot(pass_idx, total_passes, cfg.max_trained_slot());
+    const unsigned int nt = static_cast<unsigned int>(n_tokens);
 
     float* d_u = arena.ns_na;
-    k_alesha_gnorm<<<kNumStreams, kBlockThreads, 0, cs>>>(d_m_prev, dm.norm_weight, d_u, kRmsEps);
-    k_alesha_proj_a<<<kRank, kBlockThreads, 0, cs>>>(d_u, dm.mix_a, arena.h_mid, kStateDim);
-    k_alesha_proj_b<<<kStateDim / kBlockThreads, kBlockThreads, 0, cs>>>(arena.h_mid, dm.mix_b, arena.delta);
-    k_alesha_mixer_combine<<<kNumStreams, kBlockThreads, 0, cs>>>(
+    k_alesha_gnorm<<<dim3(kNumStreams, nt), kBlockThreads, 0, cs>>>(
+        d_m_prev, dm.norm_weight, d_u, kStateDim, kRmsEps);
+    k_alesha_proj_a<<<dim3(kRank, nt), kBlockThreads, 0, cs>>>(
+        d_u, dm.mix_a, arena.h_mid, kStateDim);
+    k_alesha_proj_b<<<dim3(kStateDim / kBlockThreads, nt), kBlockThreads, 0, cs>>>(
+        arena.h_mid, dm.mix_b, arena.delta);
+    k_alesha_mixer_combine<<<dim3(kNumStreams, nt), kBlockThreads, 0, cs>>>(
         d_x_R, arena.delta,
         dm.delta_kappa,
         dm.dkappa_pass + static_cast<size_t>(sl.p_eff) * kStateDim,
@@ -363,10 +442,37 @@ bool alesha_v3_gpu_cross_pass_mixer(const AleshaV3DeviceArena& arena,
 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        err = std::string("alesha_v3_gpu_cross_pass_mixer launch failed: ") + cudaGetErrorString(e);
+        err = std::string("alesha_v3_gpu_cross_pass_mixer_batched launch failed: ") + cudaGetErrorString(e);
         return false;
     }
     return true;
+}
+
+bool alesha_v3_gpu_workspace_entry(const AleshaV3DeviceArena& arena,
+                                   const AdapterSidecarConfig& cfg,
+                                   const float* d_s_prev,
+                                   const float* d_a_prelude,
+                                   int pass_idx,
+                                   int total_passes,
+                                   float* d_out_R,
+                                   void* stream,
+                                   std::string& err) {
+    return alesha_v3_gpu_workspace_entry_batched(
+        arena, cfg, d_s_prev, d_a_prelude, 1, pass_idx, total_passes, d_out_R, stream, err);
+}
+
+bool alesha_v3_gpu_cross_pass_mixer(const AleshaV3DeviceArena& arena,
+                                    const AdapterSidecarConfig& cfg,
+                                    int mixer_idx,
+                                    const float* d_x_R,
+                                    const float* d_m_prev,
+                                    int pass_idx,
+                                    int total_passes,
+                                    float* d_out_R,
+                                    void* stream,
+                                    std::string& err) {
+    return alesha_v3_gpu_cross_pass_mixer_batched(
+        arena, cfg, mixer_idx, d_x_R, d_m_prev, 1, pass_idx, total_passes, d_out_R, stream, err);
 }
 
 }  // namespace strata::kernels

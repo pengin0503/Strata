@@ -1,3 +1,4 @@
+#include "strata/kernels/gdn_pairing.hpp"
 // Arithmetic adapted from gated_delta_net.cu at pinned llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d. Only state addressing differs:
 // each warp owns one Strata (head,column) and retains its four rows in registers.
@@ -53,7 +54,7 @@ step(float* __restrict__ state, const float* __restrict__ q, const float* __rest
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int col = blockIdx.z * blockDim.y + threadIdx.y;
-    const int q_head = head % h_k;
+    const int q_head = STRATA_GDN_QH(head, h_k, h_v);
     float s_shard[4], k_reg[4], q_reg[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
@@ -94,7 +95,7 @@ step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int col = blockIdx.z * blockDim.y + threadIdx.y;
-    const int q_head = head % h_k;
+    const int q_head = STRATA_GDN_QH(head, h_k, h_v);
     float s_shard[4], k_reg[4], q_reg[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
