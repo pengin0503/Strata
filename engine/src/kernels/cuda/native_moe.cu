@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -35,10 +36,19 @@ namespace {
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // 10 for Flash-Next: the combine kernels below are written for exactly this many ranks (<= 16: the hit mask is an int)
 static_assert(KU >= 1 && KU <= 16, "native_moe: top-k must be 1..16");
 std::atomic<bool> enabled{false};
+
+inline bool decoupled_skip_zero_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    return on;
+}
+
 // GATED (S26 STRATA_LFUSE): `shared` is the shared expert's unscaled output and sg its raw gate logit per token;
 // the row is scaled here as shared_expert_multi did (native_scalar_sigmoid_multi_kernel's expression, then one
 // rounded multiply = scale_rows_kernel's `out *= g`), then added as before
-template<bool ZADD = false, bool GATED = false>
+template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false>
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
                         int64_t n_embd, int k, const float* __restrict__ sg = nullptr) {
@@ -48,13 +58,27 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col >= n_embd) return;
     // ZADD: a part is 0.0f + hit (the zeroed row plus moe_hit_add of the verify window), rounded as that add
-    float p0 = parts[col];
-    if (ZADD) p0 = 0.0f + p0;
-    float sum = p0 * weights[0];
+    const float w0 = weights[0];
+    float sum = 0.0f;
+    if constexpr (SKIP_ZERO) {
+        if (w0 != 0.0f) {
+            float p0 = parts[col];
+            if (ZADD) p0 = 0.0f + p0;
+            sum = p0 * w0;
+        }
+    } else {
+        float p0 = parts[col];
+        if (ZADD) p0 = 0.0f + p0;
+        sum = p0 * w0;
+    }
     for (int expert = 1; expert < k; ++expert) {
+        const float w = weights[expert];
+        if constexpr (SKIP_ZERO) {
+            if (w == 0.0f) continue;
+        }
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum += p * w;
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
@@ -73,6 +97,7 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     }
     output[col] = sum;
 }
+template<bool SKIP_ZERO = false>
 __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
                                  const float4* __restrict__ shared4, float4* __restrict__ output4,
                                  int64_t n4) {
@@ -84,11 +109,17 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const float w0 = __ldg(weights + 0);
-    const float4 p0 = parts4[c4];
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!SKIP_ZERO || w0 != 0.0f) {
+        const float4 p0 = parts4[c4];
+        sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+    }
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = __ldg(weights + expert);
+        if constexpr (SKIP_ZERO) {
+            if (w == 0.0f) continue;
+        }
         const float4 p = parts4[int64_t(expert) * n4 + c4];
         // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
         // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
@@ -171,14 +202,24 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
+    const bool skip_zero = decoupled_skip_zero_enabled();
     if (k == KU && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k10_vec4<<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4);
+        if (skip_zero) {
+            combine_k10_vec4<true><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        } else {
+            combine_k10_vec4<false><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        }
+    } else if (skip_zero) {
+        combine<false, false, true><<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            parts, weights, shared, output, n_embd, int(k));
     } else {
-        combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        combine<false, false, false><<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k));
     }
     const auto error = cudaGetLastError();
@@ -204,14 +245,24 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    const bool skip_zero = decoupled_skip_zero_enabled();
     if (k == KU && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k10_vec4<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4);
+        if (skip_zero) {
+            combine_k10_vec4<true><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        } else {
+            combine_k10_vec4<false><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        }
+    } else if (skip_zero) {
+        combine<false, false, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            parts, weights, shared, output, n_embd, int(k));
     } else {
-        combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        combine<false, false, false><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k));
     }
     const auto error = cudaGetLastError();
@@ -222,8 +273,13 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
                                          void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
         throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
-    combine<true, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        hits, weights, shared, output, n_embd, int(k), shared_gate);
+    if (decoupled_skip_zero_enabled()) {
+        combine<true, true, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            hits, weights, shared, output, n_embd, int(k), shared_gate);
+    } else {
+        combine<true, true, false><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            hits, weights, shared, output, n_embd, int(k), shared_gate);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -231,8 +287,13 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
                                    int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
-    combine<true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        hits, weights, shared, output, n_embd, int(k));
+    if (decoupled_skip_zero_enabled()) {
+        combine<true, false, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            hits, weights, shared, output, n_embd, int(k));
+    } else {
+        combine<true, false, false><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            hits, weights, shared, output, n_embd, int(k));
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
