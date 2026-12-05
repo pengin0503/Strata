@@ -1,0 +1,62 @@
+{
+  "spec6": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 19.64,
+      "prefill_tps": 169.28,
+      "decode_tps": 39.94,
+      "kld": 0.00166,
+      "top1": true,
+      "spec_line": "speculation              256 rounds of 8, drafts accepted 0 of 1275 (0.000), 1.00 tokens per round",
+      "tail": [
+        "strata generate: DFlash2 drafter on (K:\\Qwen4-35B-A3B\\dflash2-qwen4-q4.pack, graphs captured in 26 ms), no MTP layer is loaded (--draft-fallback none)",
+        "strata verify: captured the 1-token window (upload no error, sync no error) in 21.1 ms",
+        "strata verify: captured the 6-token window (upload no error, sync no error) in 4.4 ms"
+      ]
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 19.84,
+      "prefill_tps": 152.67,
+      "decode_tps": 39.26,
+      "kld": 0.007513,
+      "top1": true,
+      "spec_line": "speculation              256 rounds of 8, drafts accepted 0 of 1275 (0.000), 1.00 tokens per round",
+      "tail": [
+        "strata generate: DFlash2 drafter on (K:\\Qwen4-35B-A3B\\dflash2-qwen4-q4.pack, graphs captured in 26 ms), no MTP layer is loaded (--draft-fallback none)",
+        "strata verify: captured the 1-token window (upload no error, sync no error) in 21.6 ms",
+        "strata verify: captured the 6-token window (upload no error, sync no error) in 4.1 ms"
+      ]
+    }
+  },
+  "spec8": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 21.13,
+      "prefill_tps": 167.22,
+      "decode_tps": 32.24,
+      "kld": 0.001879,
+      "top1": true,
+      "spec_line": "speculation              256 rounds of 8, drafts accepted 0 of 1785 (0.000), 1.00 tokens per round",
+      "tail": [
+        "strata generate: DFlash2 drafter on (K:\\Qwen4-35B-A3B\\dflash2-qwen4-q4.pack, graphs captured in 26 ms), no MTP layer is loaded (--draft-fallback none)",
+        "strata verify: captured the 1-token window (upload no error, sync no error) in 22.0 ms",
+        "strata verify: captured the 8-token window (upload no error, sync no error) in 4.4 ms"
+      ]
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 21.34,
+      "prefill_tps": 155.84,
+      "decode_tps": 31.39,
+      "kld": 0.004201,
+      "top1": true,
+      "spec_line": "speculation              256 rounds of 8, drafts accepted 0 of 1785 (0.000), 1.00 tokens per round",
+      "tail": [
+        "strata generate: DFlash2 drafter on (K:\\Qwen4-35B-A3B\\dflash2-qwen4-q4.pack, graphs captured in 26 ms), no MTP layer is loaded (--draft-fallback none)",
+        "strata verify: captured the 1-token window (upload no error, sync no error) in 21.9 ms",
+        "strata verify: captured the 8-token window (upload no error, sync no error) in 4.2 ms"
+      ]
+    }
+  }
+}
