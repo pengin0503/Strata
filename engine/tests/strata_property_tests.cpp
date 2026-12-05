@@ -1,6 +1,10 @@
 // ============================================================================
 // Strata Property-Based Testing & Exhaustive Formal Invariant Suite (C++17)
 // ============================================================================
+// Turns every bug fixed across Waves 1-25 + formal verification counterexamples
+// into deterministic-seed randomized properties (2,000 trials/property) and
+// exhaustive finite-domain proofs. Zero external dependencies, runs in <1s.
+
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/kernels/alesha_v3_kernels.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
@@ -56,6 +60,7 @@ struct Rng {
         }                                                                       \
     } while (0)
 
+// 1. Exhaustive proof: AleshaV3StateLayout bijection & collision-freedom
 int prop_alesha_state_layout_bijection() {
     using namespace strata::loop::alesha_v3;
     for (int mp = -2; mp <= 8; ++mp) {
@@ -85,11 +90,13 @@ int prop_alesha_state_layout_bijection() {
         PROP_CHECK(static_cast<int>(gdn_seen.size()) == lay.total_gdn_slots, "gdn_slot surjection");
         PROP_CHECK(static_cast<int>(qsa_seen.size()) == lay.total_qsa_pools, "qsa_pool surjection");
     }
+    // QsaIndexerLayers::kMax >= 18 for T=3 single-launch batched commit
     PROP_CHECK(strata::kernels::QsaIndexerLayers::kMax >= 18, "QsaIndexerLayers::kMax must fit T=3 18 QSA pools");
     std::printf("[PASS] prop_alesha_state_layout_bijection (exhaustive mp=-2..8 + QsaIndexerLayers::kMax=24)\n");
     return 0;
 }
 
+// 2. Exhaustive proof: compute_pass_slot bounds & conservation symmetry
 int prop_compute_pass_slot_exhaustive() {
     using namespace strata::loop::alesha_v3;
     for (int T = -2; T <= 12; ++T) {
@@ -109,6 +116,7 @@ int prop_compute_pass_slot_exhaustive() {
     return 0;
 }
 
+// 3. Exhaustive proof: alesha_v3_gpu_total_bytes(max_tokens) alignment & monotonicity
 int prop_alesha_gpu_arena_alignment() {
     using namespace strata::kernels;
     const size_t w = alesha_v3_gpu_weight_bytes();
@@ -128,6 +136,7 @@ int prop_alesha_gpu_arena_alignment() {
     return 0;
 }
 
+// 4. Exhaustive proof: STRATA_GDN_QH bounds & exact partition balance
 int prop_gdn_pairing_balance() {
     for (int h_k : {1, 2, 4, 8, 16, 32}) {
         for (int g : {1, 2, 3, 4, 8}) {
@@ -147,6 +156,7 @@ int prop_gdn_pairing_balance() {
     return 0;
 }
 
+// 5. Randomized property test (2,000 trials): pool_plan invariants & Zen 5 predicate
 int prop_pool_plan_fuzzer() {
     Rng rng(0x1001ULL);
     for (int trial = 0; trial < 2000; ++trial) {
@@ -166,6 +176,7 @@ int prop_pool_plan_fuzzer() {
     return 0;
 }
 
+// 6. Randomized property test (2,000 trials): ubtree_prune_to_budget strict weak ordering & budget
 int prop_ubtree_prune_fuzzer() {
     Rng rng(0x2002ULL);
     for (int trial = 0; trial < 2000; ++trial) {
@@ -173,6 +184,7 @@ int prop_ubtree_prune_fuzzer() {
         const size_t max_nodes = static_cast<size_t>(rng.range_i64(1, 32));
         std::vector<strata::spec::UbTreeNode> cands;
         cands.reserve(n);
+        // Deliberately inject multiple depth==0 roots on 25% of trials (regression for strict-weak-ordering UB)
         const size_t n_roots = (trial % 4 == 0) ? std::min<size_t>(n, 3) : 1;
         for (size_t i = 0; i < n; ++i) {
             strata::spec::UbTreeNode nd;
@@ -186,12 +198,18 @@ int prop_ubtree_prune_fuzzer() {
         PROP_CHECK(kept.size() == std::min(n, max_nodes), "ubtree budget size exact");
         if (!kept.empty()) {
             PROP_CHECK(kept[0].depth == 0, "root must be preserved first");
+            for (size_t i = 0; i < kept.size(); ++i) {
+                PROP_CHECK(kept[i].parent_idx == -1 ||
+                               (kept[i].parent_idx >= 0 && kept[i].parent_idx < static_cast<int32_t>(i)),
+                           "ubtree parent_idx must be valid topological ancestor");
+            }
         }
     }
     std::printf("[PASS] prop_ubtree_prune_fuzzer (2,000 trials including multi-root UB regression)\n");
     return 0;
 }
 
+// 7. Randomized property test (2,000 trials): Controller bounds, negative k clamp & observe OOB guard
 int prop_spec_controller_fuzzer() {
     Rng rng(0x3003ULL);
     strata::spec::CostModel cm;
@@ -208,6 +226,7 @@ int prop_spec_controller_fuzzer() {
         PROP_CHECK(ch.k >= 0 && ch.k <= strata::spec::K_MAX, "choose().k in [0, K_MAX]");
         ctrl.observe(ch, static_cast<int>(rng.range_i64(0, ch.k)), mlen);
     }
+    // Regression: observe() with out-of-range c.k > K_MAX must NOT write OOB
     strata::spec::Choice bad;
     bad.source = strata::spec::Source::Mtp;
     bad.k = strata::spec::K_MAX + 5;
@@ -216,11 +235,14 @@ int prop_spec_controller_fuzzer() {
     return 0;
 }
 
+// 8. Formal regression test: ple_residency.hpp uint64 overflow & >= 1 GiB boundary
 int prop_ple_residency_invariants() {
     using namespace strata::core;
     const uint64_t kGiB = 1ull << 30;
+    // Exact 1 GiB left boundary (counterexample fix)
     PROP_CHECK(fallback_budget(9 * kGiB, 8 * kGiB) == kGiB, "fallback_budget exact 1 GiB left");
     PROP_CHECK(fallback_budget(9 * kGiB - 1, 8 * kGiB) == 0, "fallback_budget < 1 GiB left");
+    // Overflow-safe meminfo parsing
     const std::string huge_meminfo =
         "MemFree: 18014398509481984 kB\n"
         "Cached: 18446744073709551615\n"
@@ -234,20 +256,23 @@ int prop_ple_residency_invariants() {
     return 0;
 }
 
+// 9. Formal regression test: GGUF alignment power-of-2 & same-size mtime cache invalidation
 int prop_gguf_cache_and_alignment() {
+    // Write a minimal valid GGUF v3 file with 1 uint32 metadata KV and 0 tensors
     auto write_min_gguf = [](const std::string& path, uint32_t val, uint64_t align_val, bool include_align) {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         auto w32 = [&](uint32_t x) { f.write(reinterpret_cast<const char*>(&x), 4); };
         auto w64 = [&](uint64_t x) { f.write(reinterpret_cast<const char*>(&x), 8); };
         auto wstr = [&](const std::string& s) { w64(s.size()); f.write(s.data(), static_cast<std::streamsize>(s.size())); };
-        w32(0x46554747u);
-        w32(3u);
-        w64(0u);
-        w64(include_align ? 2u : 1u);
-        wstr("test.val"); w32(4u); w32(val);
+        w32(0x46554747u);  // "GGUF"
+        w32(3u);           // version 3
+        w64(0u);           // n_tensors
+        w64(include_align ? 2u : 1u);  // n_kv
+        wstr("test.val"); w32(4u /*UINT32*/); w32(val);
         if (include_align) {
-            wstr("general.alignment"); w32(10u); w64(align_val);
+            wstr("general.alignment"); w32(10u /*UINT64*/); w64(align_val);
         }
+        // Pad to 256 bytes so file size stays identical across rewrites
         const auto pos = static_cast<size_t>(f.tellp());
         if (pos < 256) {
             std::vector<char> pad(256 - pos, 0);
@@ -256,6 +281,7 @@ int prop_gguf_cache_and_alignment() {
     };
 
     const std::string path1 = "./tmp_pbt_gguf_align.gguf";
+    // Non-power-of-two / UINT64_MAX alignment must safely fall back to 32 (no wraparound data_start_ < c.pos())
     write_min_gguf(path1, 42u, std::numeric_limits<uint64_t>::max(), true);
     {
         strata::GgufFile g(path1);
