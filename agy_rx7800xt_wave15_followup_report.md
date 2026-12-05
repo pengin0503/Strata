@@ -236,3 +236,16 @@
 - **追加環境変数なし実測結果（`--prefill 8192 --mtp mtp-rt-q4 --spec 3`）**:
   - **128K (`96K needle`)**: Prefill **3,639.23 tok/s**（Wave 9 比 **+18.5%**）、Decode **111.30 tok/s**（Wave 9 比 **+11.2%**）、自動 `11 GiB` キャップ（30 slices / 10 GiB）適用確認。
   - **32K (`p16k`)**: Prefill **3,848.57 tok/s**、自動 `13 GiB` ピン留め（37 slices）適用確認。
+
+---
+
+## 15. Wave 22: Adaptive Tier / 7 ワーカー再検証（全件不採用）
+
+Wave 21 既定（スライスピン留め＋`--prefill 8192`＋マルチキュー）の上で、安全な adaptive tier ノブ 2 件および 7 ワーカーを単独 A/B 検証した結果:
+
+| Arm | スイッチ | `ja` Decode (tok/s) | `code` Decode (tok/s) | KLD (`ja` / `code`) | 判定 |
+|---|---|---:|---:|---|---|
+| 基準 (Wave 16/21) | 既定 (6W, blocking adapt) | **117.60** | **142.99** | 0.0004 / 0.0019 | **最速維持** |
+| `adapt_nowait` | `STRATA_ADAPT_NOWAIT=1` | 105.96 | 117.19 | 0.0003 / 0.0047 | **不採用** |
+| `adapt_lag2` | `STRATA_ADAPT_LAG=2` | 104.77 | 119.15 | 0.0005 / 0.0040 | **不採用** |
+| `zen5_7workers` | `STRATA_ZEN5_6WORKERS=0` | 109.00 | 122.43 | 0.0002 / 0.0048 | **不採用**（6W 優位を再確認） |

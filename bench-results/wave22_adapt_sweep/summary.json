@@ -1,0 +1,62 @@
+{
+  "adapt_nowait": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 16.73,
+      "prefill_tps": 120.39,
+      "decode_tps": 105.96,
+      "kld": 0.000336,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 16.48,
+      "prefill_tps": 117.14,
+      "decode_tps": 117.19,
+      "kld": 0.004652,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "adapt_lag2": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 16.51,
+      "prefill_tps": 133.46,
+      "decode_tps": 104.77,
+      "kld": 0.000495,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 16.42,
+      "prefill_tps": 111.59,
+      "decode_tps": 119.15,
+      "kld": 0.003985,
+      "top1": true,
+      "exact": false
+    }
+  },
+  "zen5_7workers": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 16.31,
+      "prefill_tps": 145.01,
+      "decode_tps": 109.0,
+      "kld": 0.000169,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 15.93,
+      "prefill_tps": 124.97,
+      "decode_tps": 122.43,
+      "kld": 0.004838,
+      "top1": true,
+      "exact": false
+    }
+  }
+}
