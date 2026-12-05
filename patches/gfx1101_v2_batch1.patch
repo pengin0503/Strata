@@ -1,0 +1,450 @@
+diff --git a/cmake/hip_backend.cmake b/cmake/hip_backend.cmake
+index 000611d..18dd973 100644
+--- a/cmake/hip_backend.cmake
++++ b/cmake/hip_backend.cmake
+@@ -138,3 +138,13 @@ foreach(_source IN ITEMS tests/hip/intrinsics.cpp tests/hip/native_qsa_score.cpp
+ endforeach()
+ 
++option(STRATA_HIP_RESOURCE_REPORT "Emit AMDGPU kernel VGPR/LDS/spill remarks (-Rpass-analysis=kernel-resource-usage)" OFF)
++if(STRATA_HIP_RESOURCE_REPORT)
++  target_compile_options(strata_hip_runtime INTERFACE "$<$<COMPILE_LANGUAGE:HIP>:-Rpass-analysis=kernel-resource-usage>")
++endif()
++option(STRATA_HOST_THINLTO "Enable -flto=thin on host C++ translation units (lld-link)" OFF)
++if(STRATA_HOST_THINLTO)
++  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-flto=thin>")
++  add_link_options("-flto=thin")
++endif()
++
+ message(STATUS "Strata: HIP enabled, arch ${STRATA_HIP_ARCHS}")
+diff --git a/include/strata/kernels/cpu/pool.hpp b/include/strata/kernels/cpu/pool.hpp
+index 2a1d68b..9e90a93 100644
+--- a/include/strata/kernels/cpu/pool.hpp
++++ b/include/strata/kernels/cpu/pool.hpp
+@@ -338,5 +338,6 @@ private:
+     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
+                              kWaitDone = -12;
+-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
++    struct alignas(64) WorkerState { std::atomic<int32_t> v{kParked}; };
++    std::unique_ptr<WorkerState[]> wstate_;
+     std::atomic<int32_t> hstate_{kIdle};
+     std::atomic<int64_t> hstate_ms_{0};
+diff --git a/include/strata/spec/suffix_drafter.hpp b/include/strata/spec/suffix_drafter.hpp
+index e84593b..4d105c9 100644
+--- a/include/strata/spec/suffix_drafter.hpp
++++ b/include/strata/spec/suffix_drafter.hpp
+@@ -19,5 +19,5 @@ namespace strata::spec {
+ class SuffixDrafter {
+ public:
+-    static constexpr int WAYS = 4;
++    static constexpr int WAYS = 8;
+ 
+     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
+diff --git a/src/core/expert_cache.cpp b/src/core/expert_cache.cpp
+index 1fcd203..19fac54 100644
+--- a/src/core/expert_cache.cpp
++++ b/src/core/expert_cache.cpp
+@@ -271,6 +271,6 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers,
+     auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
+     std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+-        if (res(a) != res(b)) return res(a);
+         if (ht(a) != ht(b)) return ht(a) > ht(b);
++        if (res(a) != res(b)) return res(a);
+         if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
+         return a < b;
+diff --git a/src/core/hip_arena.cu b/src/core/hip_arena.cu
+index 222bd02..24c0c93 100644
+--- a/src/core/hip_arena.cu
++++ b/src/core/hip_arena.cu
+@@ -526,5 +526,5 @@ int choose(size_t bytes) {
+     }
+     (void) hipGetLastError();
+-    if (setup.empty())
++    if (setup.empty() && forced < 0)
+         for (int k = 0; k < 3; ++k) m[k] = measure(k, probe, c);
+     if (c.d_buf != nullptr) (void) hipFree(c.d_buf);
+diff --git a/src/core/pinned.cu b/src/core/pinned.cu
+index 0c45c05..e9a192c 100644
+--- a/src/core/pinned.cu
++++ b/src/core/pinned.cu
+@@ -880,5 +880,5 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
+             if (L >= layers) break;
+             if (ready != nullptr)      // the slice must be registered before its pages are touched
+-                while (ready->load(std::memory_order_acquire) <= (int) L + 1) std::this_thread::yield();
++                while (ready->load(std::memory_order_acquire) < (int) L + 1) std::this_thread::yield();
+             const uint64_t off = layer_off[(size_t) L];
+             uint64_t remaining = layer_bytes[(size_t) L];
+@@ -918,5 +918,6 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
+                     }
+                 }
+-                h = fnv1a64(buf.data(), n, h);
++                static const bool verify_hash = [] { const char* v = std::getenv("STRATA_VERIFY_LOAD_HASH"); return v && v[0] == '1'; }();
++                if (verify_hash) h = fnv1a64(buf.data(), n, h);
+                 copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - t_copy).count();
+diff --git a/src/kernels/cpu/pool.cpp b/src/kernels/cpu/pool.cpp
+index 93ea888..1ddc24b 100644
+--- a/src/kernels/cpu/pool.cpp
++++ b/src/kernels/cpu/pool.cpp
+@@ -728,5 +728,5 @@ void ExpertPool::diag(std::FILE* f) const {
+     std::fprintf(f, "  expert pool threads:");
+     for (int i = 0; i < n_; ++i) {
+-        const int32_t s = wstate_[(size_t) i].load();
++        const int32_t s = wstate_[(size_t) i].v.load();
+         if (s == kParked) std::fprintf(f, " w%d=parked", i);
+         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
+@@ -848,6 +848,6 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
+     if (n_ < 1) n_ = 1;
+     scratch_.resize((size_t) n_);
+-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
+-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
++    wstate_.reset(new WorkerState[(size_t) n_]);
++    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].v.store(kParked);
+     hstate_ms_.store(now_ms());
+     g_diag_pool.store(this);
+@@ -1017,5 +1017,5 @@ void ExpertPool::worker(int id) {
+             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+             std::unique_lock<std::mutex> lk(sleep_mu_);
+-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
++            wstate_[(size_t) id].v.store(kSleeping, std::memory_order_relaxed);
+             sleepers_.fetch_add(1, std::memory_order_seq_cst);
+             sleep_cv_.wait(lk, [&] {
+@@ -1023,5 +1023,5 @@ void ExpertPool::worker(int id) {
+             });
+             sleepers_.fetch_sub(1, std::memory_order_relaxed);
+-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
++            wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+         }
+         if (stop_.load(std::memory_order_acquire)) return;
+@@ -1033,7 +1033,7 @@ void ExpertPool::worker(int id) {
+         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
+         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
+-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
++        wstate_[(size_t) id].v.store(kBetween, std::memory_order_relaxed);
+         drain(id, scratch_[(size_t) id], seen);
+-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
++        wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
+     }
+@@ -1194,6 +1194,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+         static const bool ql_busy_on = [] { const char* v = std::getenv("STRATA_QL_LAYER_CPU"); return v && v[0] == '1'; }();
+         const int64_t ql_t0 = ql_busy_on ? now_ns() : 0;   // QuantLab (11/12): the task's busy time (pool.hpp)
+-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+-        else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
++        if (id >= 0) wstate_[(size_t) id].v.store(ci, std::memory_order_relaxed);
++        else { hstate_.store(ci, std::memory_order_relaxed); }
+         if (mode_ == 0) {
+             const ExpertJob& j = jobs_[i];
+@@ -1226,5 +1226,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
+             }
+-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
++            const auto align16 = [&](int64_t idx) -> int64_t { return (idx <= 0 || idx >= R) ? idx : ((idx + 8) & ~int64_t(15)); };
++            const int64_t g0 = (R >= 64) ? align16(R * j / T) : (R * j / T);
++            const int64_t g1 = (R >= 64) ? align16(R * (j + 1) / T) : (R * (j + 1) / T);
+             for (int64_t g = g0; g < g1;) {
+                 const int e = (int) (g / h), l0 = (int) (g % h);
+@@ -1346,13 +1348,13 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
+     if (host_works_) drain(-1, host_scratch_, e);
+     wait_done(n_tasks);
+-    wait_parked("after a phase");
+-    // Each slice's stamp is stored after its last `done` increment, so `wait_done` can return before it lands; the
+-    // thread that stored it has parked again since (it left the park to claim), and that re-park is what the wait
+-    // above acquired.  So the stamps are read here, not in `wait_done`.
+-    if (numa_phase())
++    // Only wait for workers to re-park here when NUMA slice timestamps must be read; otherwise the next
++    // run_phase()'s wait_parked("before a phase") synchronizes while allowing host post-work to overlap.
++    if (numa_phase()) {
++        wait_parked("after a phase");
+         for (int k = 0; k < numa_n_; ++k) {
+             const int64_t t = nsync_[(size_t) k].drained_ns.load(std::memory_order_acquire);
+             if (t != 0) slice_ms_[k] += (double) (t - pub_ns_) / 1e6;
+         }
++    }
+     hstate_.store(kIdle, std::memory_order_relaxed);
+     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+diff --git a/src/kernels/cpu/tq_avx512.cpp b/src/kernels/cpu/tq_avx512.cpp
+index 837d6f3..737514f 100644
+--- a/src/kernels/cpu/tq_avx512.cpp
++++ b/src/kernels/cpu/tq_avx512.cpp
+@@ -93,4 +93,6 @@ void rows_r1_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n,
+     constexpr size_t bsz = 4 * KB;
+     const long long* tab = (const long long*) table;
++    float col_f[128];
++    for (int i = 0; i < nb; ++i) col_f[i] = tq_half_to_float(sc.colscale[i]);
+     for (int r = r0; r < r1; ++r) {
+         const uint8_t* x = w + (size_t) r * row_bytes;
+@@ -103,5 +105,5 @@ void rows_r1_t(const int16_t* table, const uint8_t* w, size_t row_bytes, int n,
+             const __m512i w0 = rows8<KB>(tab, qs, wr, 0), w1 = rows8<KB>(tab, qs, wr, 8);
+             const __m512i w2 = rows8<KB>(tab, qs, wr, 16), w3 = rows8<KB>(tab, qs, wr, 24);
+-            const __m128 dx = _mm_set1_ps(tq_half_to_float(sc.colscale[i]) * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3]);
++            const __m128 dx = _mm_set1_ps(col_f[i] * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3]);
+             for (int t = 0; t < nt; ++t) {
+                 const __m512i* q = (const __m512i*) (a[t]->q + 128 * i);
+@@ -177,4 +179,6 @@ void rows_r1_bih3_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* cons
+     const __m512i m24 = _mm512_set1_epi32((int) 0xFF000000u), m16 = _mm512_set1_epi32((int) 0xFFFF0000u);
+     const __m512i m8 = _mm512_set1_epi32((int) 0xFFFFFF00u);
++    float col_f[128];
++    for (int i = 0; i < nb; ++i) col_f[i] = tq_half_to_float(sc.colscale[i]);
+     for (int r = r0; r < r1; ++r) {
+         const uint8_t* x = w + (size_t) r * row_bytes;
+@@ -187,6 +191,7 @@ void rows_r1_bih3_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* cons
+             __m512i u[6];
+             for (int g = 0; g < 2; ++g) {
++                const __m512i perm = _mm512_permutexvar_epi8(g ? ix1 : ix0, blk);
+                 const __m512i s = _mm512_and_si512(
+-                    _mm512_srlv_epi32(_mm512_permutexvar_epi8(g ? ix1 : ix0, blk), g ? sh1 : sh0), m15);
++                    (KB != 8) ? _mm512_srlv_epi32(perm, g ? sh1 : sh0) : perm, m15);
+                 const __m512i x0 = _mm512_mullo_epi32(s, c0), x1 = _mm512_mullo_epi32(s, c1);
+                 const __m512i x2 = _mm512_mullo_epi32(s, c2), x3 = _mm512_mullo_epi32(s, c3);
+@@ -196,5 +201,5 @@ void rows_r1_bih3_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* cons
+                 u[3 * g + 2] = _mm512_ternarylogic_epi32(m8, x3, _mm512_srli_epi32(x2, 24), 0xEA);
+             }
+-            const __m128 dx = _mm_set1_ps(tq_half_to_float(sc.colscale[i]) * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3]);
++            const __m128 dx = _mm_set1_ps(col_f[i] * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3]);
+             for (int t = 0; t < nt; ++t) {
+                 const int8_t* a8 = a[t]->q8 + 128 * i;
+@@ -259,4 +264,6 @@ void rows_r1_bih3_fold_t(const uint8_t* w, size_t row_bytes, int n, const TqAct*
+                 dd[i][t][k] = t < nt ? a[t]->d[4 * i + k] : 0.0f;
+             }
++    float col_f[128];
++    for (int i = 0; i < nb; ++i) col_f[i] = tq_half_to_float(sc.colscale[i]);
+     for (int r = r0; r < r1; ++r) {
+         const uint8_t* x = w + (size_t) r * row_bytes;
+@@ -271,6 +278,7 @@ void rows_r1_bih3_fold_t(const uint8_t* w, size_t row_bytes, int n, const TqAct*
+             __m512i u[6];
+             for (int g = 0; g < 2; ++g) {
++                const __m512i perm = _mm512_permutexvar_epi8(g ? ix1 : ix0, blk);
+                 const __m512i s = _mm512_and_si512(
+-                    _mm512_srlv_epi32(_mm512_permutexvar_epi8(g ? ix1 : ix0, blk), g ? sh1 : sh0), m15);
++                    (KB != 8) ? _mm512_srlv_epi32(perm, g ? sh1 : sh0) : perm, m15);
+                 const __m512i x0 = _mm512_mullo_epi32(s, c0), x1 = _mm512_mullo_epi32(s, c1);
+                 const __m512i x2 = _mm512_mullo_epi32(s, c2), x3 = _mm512_mullo_epi32(s, c3);
+@@ -279,5 +287,5 @@ void rows_r1_bih3_fold_t(const uint8_t* w, size_t row_bytes, int n, const TqAct*
+                 u[3 * g + 2] = _mm512_ternarylogic_epi32(m8, x3, _mm512_srli_epi32(x2, 24), 0xEA);
+             }
+-            const float dxs = tq_half_to_float(sc.colscale[i]) * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3];
++            const float dxs = col_f[i] * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3];
+             // token t's VPDPBUSD sums, A and B added lane-pairwise: per 128-bit lane k [A, B, A, B] partial sums
+             auto tok = [&](int t, __m512i& A, __m512i& B) {
+@@ -363,4 +371,6 @@ void rows_r1_bih3_lanes_t(const uint8_t* w, size_t row_bytes, int n, const TqAct
+     const __m512i m24 = _mm512_set1_epi32((int) 0xFF000000u), m16 = _mm512_set1_epi32((int) 0xFFFF0000u);
+     const __m512i m8 = _mm512_set1_epi32((int) 0xFFFFFF00u);
++    float col_f[128];
++    for (int i = 0; i < nb; ++i) col_f[i] = tq_half_to_float(sc.colscale[i]);
+     for (int r = r0; r < r1; ++r) {
+         const uint8_t* x = w + (size_t) r * row_bytes;
+@@ -372,6 +382,7 @@ void rows_r1_bih3_lanes_t(const uint8_t* w, size_t row_bytes, int n, const TqAct
+             __m512i u[6];
+             for (int g = 0; g < 2; ++g) {
++                const __m512i perm = _mm512_permutexvar_epi8(g ? ix1 : ix0, blk);
+                 const __m512i s = _mm512_and_si512(
+-                    _mm512_srlv_epi32(_mm512_permutexvar_epi8(g ? ix1 : ix0, blk), g ? sh1 : sh0), m15);
++                    (KB != 8) ? _mm512_srlv_epi32(perm, g ? sh1 : sh0) : perm, m15);
+                 const __m512i x0 = _mm512_mullo_epi32(s, c0), x1 = _mm512_mullo_epi32(s, c1);
+                 const __m512i x2 = _mm512_mullo_epi32(s, c2), x3 = _mm512_mullo_epi32(s, c3);
+@@ -380,5 +391,5 @@ void rows_r1_bih3_lanes_t(const uint8_t* w, size_t row_bytes, int n, const TqAct
+                 u[3 * g + 2] = _mm512_ternarylogic_epi32(m8, x3, _mm512_srli_epi32(x2, 24), 0xEA);
+             }
+-            const __m512 dw = _mm512_set1_ps(tq_half_to_float(sc.colscale[i]) * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3] *
++            const __m512 dw = _mm512_set1_ps(col_f[i] * sc.p2[(qr[i >> 2] >> (2 * (i & 3))) & 3] *
+                                              (1.0f / 128.0f));
+             for (int t = 0; t < nt; ++t) {
+diff --git a/src/kernels/cuda/dequant_bf16.cu b/src/kernels/cuda/dequant_bf16.cu
+index e0147bb..50c0157 100644
+--- a/src/kernels/cuda/dequant_bf16.cu
++++ b/src/kernels/cuda/dequant_bf16.cu
+@@ -384,11 +384,23 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
+     // sm_75 (and only cc 7.5) takes the vectorised-store form when every group's 32 outputs start on 16 bytes (an
+     // aligned `out` and a row stride of whole 16-byte units); every other SM model keeps the plain kernel
+-    int dev = 0, cmaj = 0, cmin = 0;
+-    const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0 &&
+-                     cudaGetDevice(&dev) == cudaSuccess &&
+-                     cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+-                     cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+-                     strata::core::tc_sm75_enabled(cmaj, cmin);
+-    if (!vec) cudaGetLastError();
++    static int sm75_cache[64];
++    int dev = 0;
++    bool sm75_ok = false;
++    if ((reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0 &&
++        cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
++        if (!sm75_cache[dev]) {
++            int cmaj = 0, cmin = 0;
++            if (cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
++                cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
++                sm75_cache[dev] = strata::core::tc_sm75_enabled(cmaj, cmin) ? 2 : 1;
++            } else {
++                (void) cudaGetLastError();
++            }
++        }
++        sm75_ok = sm75_cache[dev] == 2;
++    } else {
++        (void) cudaGetLastError();
++    }
++    const bool vec = sm75_ok;
+ #define STRATA_DQ(TY)                                                                                     \
+     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);    \
+diff --git a/src/kernels/cuda/kv_q8.cu b/src/kernels/cuda/kv_q8.cu
+index a03e171..c89fb84 100644
+--- a/src/kernels/cuda/kv_q8.cu
++++ b/src/kernels/cuda/kv_q8.cu
+@@ -36,12 +36,12 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
+                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+                                     int head_dim, int page_size, KvHostPools host, int step_stride = 0,
+-                                    int cur_stride = 0) {
++                                    int cur_stride = 0, int planes = 2) {
+     if constexpr (MULTI) {
+-        const int j = blockIdx.z >> 1;
++        const int j = (planes == 1) ? (int) blockIdx.z : (int) (blockIdx.z >> 1);
+         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
+     }
+     const long long pos = (long long) __ldg(step + kStepPos);
+     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+-    const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
++    const bool is_v = (planes == 1) ? false : (MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1);
+     const int groups = head_dim / KV_Q8_GROUP;
+     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+@@ -184,8 +184,9 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
+                        const KvHostPools* host) {
+     validate(s, "kv_append_q8");
+-    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
++    const int planes = (v_q == nullptr || (v_q == k_q && vcur == kcur)) ? 1 : 2;
++    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) planes);
+     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+-        (int) s.page_size, host ? *host : KvHostPools{});
++        (int) s.page_size, host ? *host : KvHostPools{}, 0, 0, planes);
+     check("kv_append_q8 launch");
+ }
+@@ -196,8 +197,9 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
+     validate(s, "kv_append_q8 (steps)");
+     if (n_tok < 1) return;
+-    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
++    const int planes = (v_q == nullptr || (v_q == k_q && vcur == kcur)) ? 1 : 2;
++    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (planes * n_tok));
+     kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
++        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride, planes);
+     check("kv_append_q8 (steps) launch");
+ }
+diff --git a/src/kernels/cuda/qsa_decode_attn.cu b/src/kernels/cuda/qsa_decode_attn.cu
+index fbbef63..ce5c294 100644
+--- a/src/kernels/cuda/qsa_decode_attn.cu
++++ b/src/kernels/cuda/qsa_decode_attn.cu
+@@ -122,5 +122,5 @@ __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
+ // (the body is a device function so the batch window's rows kernel below can run it over each query's own pools without
+ // the default kernel's signature, or the function-pointer types the pre-sm_75 / HIP selections build, changing)
+-template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12>
++template <int KV_MODE, bool LANE_CELL, bool QUERY_SWIZZLE, bool REDUCE12, bool LOWREG = false, bool LDS_PAD = false>
+ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, QsaAttnPools p,
+                                                 const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+@@ -136,6 +136,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
+     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+-    __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
+-    __shared__ float sp[G][CHUNK];                // scores, then probabilities
++    constexpr int HD_STRIDE = LDS_PAD ? (HD + 4) : HD;
++    constexpr int CHUNK_STRIDE = LDS_PAD ? (CHUNK + 1) : CHUNK;
++    __shared__ __align__(16) float sq[G][HD_STRIDE];     // 12 KB (+192 B if LDS_PAD): this KV head's query heads
++    __shared__ float sp[G][CHUNK_STRIDE];                // scores, then probabilities
+     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+     const int n_ids = __ldg(step + kStepWidth);
+@@ -180,4 +182,24 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
+ #pragma unroll
+             for (int j = 0; j < HPT; ++j) sp[h0 + j][c] = -FLT_MAX;
++        } else if constexpr (LOWREG) {
++            // Bit-identical 5-level carry tree in 5-bit bit-reversed order: cuts HPT*32 (96 VGPRs) to HPT*5 (15 VGPRs).
++            float tree[HPT][5];
++#pragma unroll
++            for (int idx = 0; idx < 32; ++idx) {
++                const int l = (int) (__brev((unsigned) idx) >> 27);
++                float k8[8];
++                load8<KV_MODE>(p, false, srow[c], l * 8, k8);
++#pragma unroll
++                for (int j = 0; j < HPT; ++j) {
++                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8]);
++                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8 + 4]);
++                    float val = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
++                                k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
++                    int k = 0;
++                    for (int m = idx; (m & 1) != 0; m >>= 1, ++k) val = tree[j][k] + val;
++                    if (k < 5) tree[j][k] = val;
++                    else sp[h0 + j][c] = val * scale;
++                }
++            }
+         } else {
+             float a[HPT][32];
+@@ -287,5 +309,5 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
+ }
+ 
+-template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false>
++template <int KV_MODE, bool LANE_CELL = false, bool QUERY_SWIZZLE = false, bool REDUCE12 = false, bool LOWREG = false, bool LDS_PAD = false>
+ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                              const int32_t* __restrict__ ids,
+@@ -294,7 +316,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
+                                                              float* __restrict__ part_m, float* __restrict__ part_l,
+                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
+-    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12>(q, p, ids, step, n_kv_heads, page_size, scale,
+-                                                                 part_acc, part_m, part_l, n_chunks, cap,
+-                                                                 scratch_stride);
++    attn_chunk_body<KV_MODE, LANE_CELL, QUERY_SWIZZLE, REDUCE12, LOWREG, LDS_PAD>(q, p, ids, step, n_kv_heads, page_size, scale,
++                                                                                  part_acc, part_m, part_l, n_chunks, cap,
++                                                                                  scratch_stride);
+ }
+ 
+@@ -977,12 +999,19 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
+     }
+ #endif
+-#define STRATA_ATTN_LC(M) attn_chunk_kernel<M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
++    static const bool lc_lowreg = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL_LOWREG"); return v && v[0] == '1'; }();
++    static const bool lc_ldspad = [] { const char* v = std::getenv("STRATA_ATTN_LDS_PAD"); return v && v[0] == '1'; }();
++#define STRATA_ATTN_LC_DISPATCH(M) do { \
++    if (lc_lowreg && lc_ldspad) attn_chunk_kernel<M, true, false, false, true, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
++    else if (lc_lowreg) attn_chunk_kernel<M, true, false, false, true, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
++    else if (lc_ldspad) attn_chunk_kernel<M, true, false, false, false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
++    else attn_chunk_kernel<M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); \
++} while (0)
+     if (lane_cell) {
+-        if (kv_mode == 3) STRATA_ATTN_LC(3);
+-        else if (kv_mode == 2) STRATA_ATTN_LC(2);
+-        else if (kv_mode == 1) STRATA_ATTN_LC(1);
+-        else STRATA_ATTN_LC(0);
++        if (kv_mode == 3) STRATA_ATTN_LC_DISPATCH(3);
++        else if (kv_mode == 2) STRATA_ATTN_LC_DISPATCH(2);
++        else if (kv_mode == 1) STRATA_ATTN_LC_DISPATCH(1);
++        else STRATA_ATTN_LC_DISPATCH(0);
+     } else
+-#undef STRATA_ATTN_LC
++#undef STRATA_ATTN_LC_DISPATCH
+ #if defined(STRATA_HIP_GFX906)
+     // Opt-in INT8 batched attention: prefill, verification and MTP (including n_q=1).
+diff --git a/src/kernels/cuda/qsa_select.cu b/src/kernels/cuda/qsa_select.cu
+index 283aba9..3add2a8 100644
+--- a/src/kernels/cuda/qsa_select.cu
++++ b/src/kernels/cuda/qsa_select.cu
+@@ -1230,5 +1230,5 @@ int scores_thread_arch() {
+         arch = 0;
+         if (cudaGetDeviceProperties(&properties, device) == cudaSuccess)
+-            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is(properties.gcnArchName, "gfx1100") ? 1 : 0;
++            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : (gfx_arch_is(properties.gcnArchName, "gfx1100") || gfx_arch_is(properties.gcnArchName, "gfx1101")) ? 1 : 0;
+         cached_device = device;
+         cudaGetLastError();
+diff --git a/src/kernels/cuda/quantize_act.cu b/src/kernels/cuda/quantize_act.cu
+index 21cfae7..c72713a 100644
+--- a/src/kernels/cuda/quantize_act.cu
++++ b/src/kernels/cuda/quantize_act.cu
+@@ -76,5 +76,5 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
+ /// because a hit and a miss for the same expert on the same layer have to produce the same number.  The CPU
+ /// path is the reference - C1 passes on it - so the hit path is brought to it, not the reverse.
+-#if defined(__HIPCC__)   // AMD keeps the thread-a-block kernel
++#if defined(STRATA_HIP_GFX906)   // wave64 gfx906 keeps the thread-a-block kernel; wave32 RDNA uses warp-a-block
+ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+                                             float* __restrict__ scales, long long n_blocks) {
+@@ -355,5 +355,5 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
+     const long long nb = n / QK8_0;
+     const int threads = 128;
+-#if defined(__HIPCC__)
++#if defined(STRATA_HIP_GFX906)
+     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
+ #else
