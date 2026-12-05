@@ -1,0 +1,80 @@
+{
+  "ja": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 16.64,
+        "prefill_tps": 117.76,
+        "decode_tps": 105.81,
+        "kld": 0.001559,
+        "top1": true,
+        "exact": false,
+        "mtp_line": "mtp                      3.296 ms/round drafting (131 rounds), MTP prompt 44.2 ms, 545 MiB of VRAM"
+      },
+      {
+        "rc": 0,
+        "wall_s": 16.5,
+        "prefill_tps": 139.75,
+        "decode_tps": 104.91,
+        "kld": 0.001813,
+        "top1": true,
+        "exact": false,
+        "mtp_line": "mtp                      3.258 ms/round drafting (135 rounds), MTP prompt 34.5 ms, 545 MiB of VRAM"
+      }
+    ],
+    "mean_pf": 128.75,
+    "mean_dec": 105.36
+  },
+  "code": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 16.11,
+        "prefill_tps": 108.19,
+        "decode_tps": 129.15,
+        "kld": 0.009737,
+        "top1": true,
+        "exact": false,
+        "mtp_line": "mtp                      3.401 ms/round drafting (102 rounds), MTP prompt 41.3 ms, 545 MiB of VRAM"
+      },
+      {
+        "rc": 0,
+        "wall_s": 16.05,
+        "prefill_tps": 113.78,
+        "decode_tps": 138.27,
+        "kld": 0.003458,
+        "top1": true,
+        "exact": false,
+        "mtp_line": "mtp                      3.305 ms/round drafting (99 rounds), MTP prompt 43.1 ms, 545 MiB of VRAM"
+      }
+    ],
+    "mean_pf": 110.98,
+    "mean_dec": 133.71
+  },
+  "p16k": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 18.3,
+        "prefill_tps": 3906.46,
+        "decode_tps": 141.71,
+        "kld": 0.0,
+        "top1": true,
+        "exact": true,
+        "mtp_line": "mtp                      3.466 ms/round drafting (14 rounds), MTP prompt 76.7 ms, 545 MiB of VRAM"
+      },
+      {
+        "rc": 0,
+        "wall_s": 19.12,
+        "prefill_tps": 3823.58,
+        "decode_tps": 64.03,
+        "kld": 0.0,
+        "top1": true,
+        "exact": true,
+        "mtp_line": "mtp                      3.455 ms/round drafting (18 rounds), MTP prompt 111.6 ms, 545 MiB of VRAM"
+      }
+    ],
+    "mean_pf": 3865.02,
+    "mean_dec": 102.87
+  }
+}
