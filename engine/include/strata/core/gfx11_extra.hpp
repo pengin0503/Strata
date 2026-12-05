@@ -76,6 +76,19 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.
         t.push_back({"STRATA_VERIFY_ASYNC_LAUNCH", "1"});
         t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
+        // STRATA_GFX1101_V7=1 (opt-in, default OFF): RX 7800 XT Windows 11 v7.0 low-latency & zero-SSD-I/O bundle.
+        // Uses safe GPU_MAX_HW_QUEUES=1 (never 6 per TheRock #9306); user overrides always take precedence.
+        const char* v7 = std::getenv("STRATA_GFX1101_V7");
+        if (v7 != nullptr && v7[0] == '1') {
+            t.push_back({"STRATA_PLE_RAM_NOPIN", "1"});
+            t.push_back({"STRATA_PCIE_MIN1", "1"});
+            t.push_back({"GPU_MAX_HW_QUEUES", "1"});
+            t.push_back({"GPU_STREAMOPS_CP_WAIT", "1"});
+            t.push_back({"HSA_ENABLE_SDMA_GPU_POLL", "1"});
+            t.push_back({"PAL_ALWAYS_RESIDENT", "1"});
+            t.push_back({"HIP_FORCE_DEV_KERNARG", "1"});
+            t.push_back({"HSA_ENABLE_MWAITX", "0"});
+        }
     }
     return t;
 }

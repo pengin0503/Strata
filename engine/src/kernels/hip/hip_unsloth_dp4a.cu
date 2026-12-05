@@ -16,6 +16,7 @@
 #include "strata/quant/strata-quant-common.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 namespace strata::kernels::hip_unsloth {
@@ -399,7 +400,7 @@ void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, 
 //    - 65535-safe gridDim.y group striding
 //    - Exact NVFP4 s_gate / s_up tail scales
 // ===========================================================================
-template <int TG>
+template <int TG, int RES_STRIDE = 64>
 __global__ void __launch_bounds__(256) hip_exp8_gu_fused_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
@@ -410,7 +411,7 @@ __global__ void __launch_bounds__(256) hip_exp8_gu_fused_kernel(
     block_q8_1* __restrict__ hq) {
     using S = HipSplit<TG>;
     __shared__ uint32_t sgrid[S::has_grid ? 256 : 1];
-    __shared__ float res[kLdsNt][64];
+    __shared__ float res[kLdsNt][RES_STRIDE];
     extern __shared__ int sx_raw[];
 
     const int tid = threadIdx.x;
@@ -685,21 +686,40 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
     const dim3 grid(static_cast<unsigned>(L.n_ff / 32), gy, 1);
     const std::size_t sh = static_cast<std::size_t>(kLdsNt) * static_cast<std::size_t>(L.n_embd / 32) * sizeof(block_q8_1);
     // Keep total LDS (dynamic + static res + optional sgrid) within 64 KiB RDNA limit.
-    if (sh + kLdsNt * 64u * sizeof(float) + 1024u > 65536u) return false;
+    // STRATA_DP4A_LDS_PAD=1 (Wave 10 opt-in, default OFF): pad res[kLdsNt][64] -> [68] to eliminate RDNA3 LDS bank conflicts.
+    static const bool lds_pad = [] {
+        const char* v = std::getenv("STRATA_DP4A_LDS_PAD");
+        return v != nullptr && v[0] == '1';
+    }();
+    const std::size_t res_stride = lds_pad ? 68u : 64u;
+    if (sh + kLdsNt * res_stride * sizeof(float) + 1024u > 65536u) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
     auto* hq = static_cast<block_q8_1*>(h_q8_1);
 
-    switch (L.gu_type) {
-        case 8:  hip_exp8_gu_fused_kernel<8><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        case 12: hip_exp8_gu_fused_kernel<12><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        case 13: hip_exp8_gu_fused_kernel<13><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        case 14: hip_exp8_gu_fused_kernel<14><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        case 18: hip_exp8_gu_fused_kernel<18><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        case 23: hip_exp8_gu_fused_kernel<23><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        case 40: hip_exp8_gu_fused_kernel<40><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
-        default: return false;
+    if (lds_pad) {
+        switch (L.gu_type) {
+            case 8:  hip_exp8_gu_fused_kernel<8, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 12: hip_exp8_gu_fused_kernel<12, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 13: hip_exp8_gu_fused_kernel<13, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 14: hip_exp8_gu_fused_kernel<14, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 18: hip_exp8_gu_fused_kernel<18, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 23: hip_exp8_gu_fused_kernel<23, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 40: hip_exp8_gu_fused_kernel<40, 68><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            default: return false;
+        }
+    } else {
+        switch (L.gu_type) {
+            case 8:  hip_exp8_gu_fused_kernel<8, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 12: hip_exp8_gu_fused_kernel<12, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 13: hip_exp8_gu_fused_kernel<13, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 14: hip_exp8_gu_fused_kernel<14, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 18: hip_exp8_gu_fused_kernel<18, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 23: hip_exp8_gu_fused_kernel<23, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            case 40: hip_exp8_gu_fused_kernel<40, 64><<<grid, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq); break;
+            default: return false;
+        }
     }
     return hipGetLastError() == hipSuccess;
 }

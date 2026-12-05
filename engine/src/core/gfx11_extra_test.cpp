@@ -4,8 +4,11 @@
 // src/core/gfx11_extra_test.cpp - discrete RDNA3 (gfx1100 / gfx1101 / gfx1102) defaults and off switches (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/gfx11_extra.hpp"
+#include "strata/core/tail_skip_default.hpp"
+#include "strata/core/v7_think_controls.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -41,6 +44,11 @@ static void clear_all_gfx11_vars() {
     for (const auto& kv : strata::core::gfx11_discrete_parallel_env("gfx1100", 4, false)) unset_var(kv.first.c_str());
     unset_var("STRATA_GFX11_DEFAULTS");
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
+    unset_var("STRATA_GFX1101_V7");
+    unset_var("STRATA_MOE_DECOUPLED_K1");
+    unset_var("STRATA_LOOP_LAYER_K2");
+    unset_var("STRATA_THINK_HARD_CAP");
+    unset_var("STRATA_THINK_HESITATION_PENALTY");
     unset_var("STRATA_DEFAULTS");
 }
 
@@ -152,6 +160,48 @@ int main() {
         CHECK(p780_lin.safe_blocks == 20 && !p780_lin.can_fuse_fixed);
         CHECK(rdna3_spin_budget_ticks(true) == 15'000'000ULL);            // 150 ms @ 100 MHz
         CHECK(rdna3_spin_budget_ticks(false) == 150'000'000ULL);          // 1,500 ms @ 100 MHz
+    }
+
+    // 6. v7.0 opt-in switches: STRATA_GFX1101_V7, Decoupled k1 tail-skip bridge, and v7_think_controls
+    {
+        clear_all_gfx11_vars();
+        CHECK(tail_skip_rank_from_text(nullptr) == 0);
+        put_var("STRATA_MOE_DECOUPLED_K1", "6");
+        CHECK(tail_skip_rank_from_text(nullptr) == 6);
+        CHECK(tail_skip_rank_from_text("0") == 0);   // explicit STRATA_ROUTE_TAIL_SKIP=0 still wins
+        unset_var("STRATA_MOE_DECOUPLED_K1");
+
+        put_var("STRATA_GFX1101_V7", "1");
+        const auto v7_win = gfx11_discrete_exact_env("gfx1101", false, true);
+        CHECK(v7_win.size() == 34);
+        CHECK(has_kv(v7_win, "STRATA_PLE_RAM_NOPIN", "1"));
+        CHECK(has_kv(v7_win, "GPU_MAX_HW_QUEUES", "1"));
+        CHECK(!has_kv(v7_win, "GPU_MAX_HW_QUEUES", "6"));
+        unset_var("STRATA_GFX1101_V7");
+
+        // v7_think_controls: default OFF invariant
+        const auto def_ctl = v7_think_controls_from_env();
+        CHECK(!def_ctl.loop.enabled);
+        CHECK(def_ctl.think_hard_cap == 0);
+        CHECK(def_ctl.hesitation_penalty == 0.0f);
+        CHECK(!v7_should_loop_layer(def_ctl.loop, 18, true));
+
+        put_var("STRATA_LOOP_LAYER_K2", "1");
+        put_var("STRATA_THINK_HARD_CAP", "2048");
+        put_var("STRATA_THINK_HESITATION_PENALTY", "-2.5");
+        const auto on_ctl = v7_think_controls_from_env();
+        CHECK(on_ctl.loop.enabled);
+        CHECK(v7_should_loop_layer(on_ctl.loop, 16, true));
+        CHECK(v7_should_loop_layer(on_ctl.loop, 23, true));
+        CHECK(!v7_should_loop_layer(on_ctl.loop, 15, true));
+        CHECK(!v7_should_loop_layer(on_ctl.loop, 18, false));   // decode_bypass=true by default
+        CHECK(on_ctl.think_hard_cap == 2048);
+        CHECK(std::fabs(on_ctl.hesitation_penalty - (-2.5f)) < 1e-5f);
+
+        float h[2] = {1.0f, 3.0f};
+        const float gh[2] = {5.0f, 7.0f};
+        v7_apply_damped_euler_f32(h, gh, 2, 0.5f);
+        CHECK(std::fabs(h[0] - 3.0f) < 1e-6f && std::fabs(h[1] - 5.0f) < 1e-6f);
     }
 
     clear_all_gfx11_vars();

@@ -1,0 +1,47 @@
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -1986,6 +1986,29 @@
+     }
+ #endif
+ }
++
++#if defined(__HIPCC__)
++// STRATA_L2_PF=2 (Wave 10 opt-in, default OFF): coalesced 128 B cache-line MALL/Infinity Cache prefetch.
++// Adjacent lanes touch consecutive 128 B lines instead of striding 16 KiB apart per thread (bit-exact).
++__global__ void l2_prefetch_coalesced_kernel(const L2PrefetchSet s) {
++    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
++    const unsigned stride = gridDim.x * blockDim.x;
++    uint32_t sink = 0;
++    for (int r = 0; r < s.n; ++r) {
++        const unsigned long long n_lines = (s.bytes[r] + 127ull) >> 7;
++        const unsigned long long base = s.ptr[r];
++        for (unsigned long long ln = tid; ln < n_lines; ln += stride) {
++            const unsigned long long off = ln << 7;
++            if (off + 4ull <= s.bytes[r]) {
++                sink ^= *reinterpret_cast<const volatile uint32_t*>(base + off);
++            }
++        }
++    }
++    if (sink == 0xdeadbeefu && stride == 0xffffffffu) {
++        asm volatile("" : "+v"(sink));
++    }
++}
++#endif
+ }  // namespace
+ 
+ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
+@@ -2000,6 +2023,14 @@
+     if (total == 0) return;
+     static const int blocks_env = [] { const char* e = std::getenv("STRATA_L2_PF_BLOCKS"); return e != nullptr ? std::atoi(e) : 8; }();
+     const unsigned blocks = (unsigned) std::max(1, std::min(blocks_env, 64));
++#if defined(__HIPCC__)
++    static const int l2_pf_mode = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
++    if (l2_pf_mode == 2) {
++        l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
++        check("l2_prefetch_ranges");
++        return;
++    }
++#endif
+     l2_prefetch_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s, total);
+     check("l2_prefetch_ranges");
+ }

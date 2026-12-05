@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -82,6 +83,63 @@ step(float* __restrict__ state, const float* __restrict__ q, const float* __rest
     }
 }
 
+// STRATA_GDN_NAN_GUARD=1 / STRATA_GDN_READONLY=1 (opt-in, default OFF):
+//   - NAN_GUARD: prevents NaN/Inf state corruption across 256K-512K contexts.
+//   - READONLY: computes output without mutating global recurrent state (for Looped K=2 pass-1 stash).
+template <bool NAN_GUARD, bool READONLY>
+__global__ void __launch_bounds__(128, 2)
+step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
+         const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
+         float* __restrict__ output, int h_k, int h_v, float scale) {
+    const int head = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int col = blockIdx.z * blockDim.y + threadIdx.y;
+    const int q_head = head % h_k;
+    float s_shard[4], k_reg[4], q_reg[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int i = r * 32 + lane;
+        float sv = state[(size_t(i) * h_v + head) * S + col];
+        if constexpr (NAN_GUARD) {
+            if (!isfinite(sv)) sv = 0.0f;
+        }
+        s_shard[r] = sv;
+        k_reg[r] = k[q_head * S + i];
+        q_reg[r] = q[q_head * S + i];
+    }
+    float g_val = expf(gate[head]);
+    if constexpr (NAN_GUARD) {
+        if (!isfinite(g_val)) g_val = 0.0f;
+    }
+    float kv_shard = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) kv_shard += s_shard[r] * k_reg[r];
+    const float kv_col = warp_sum(kv_shard);
+    float delta_col = (v[head * S + col] - g_val * kv_col) * beta[head];
+    if constexpr (NAN_GUARD) {
+        if (!isfinite(delta_col)) delta_col = 0.0f;
+    }
+    float attn_partial = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float sn = g_val * s_shard[r] + k_reg[r] * delta_col;
+        if constexpr (NAN_GUARD) {
+            if (!isfinite(sn)) sn = 0.0f;
+        }
+        s_shard[r] = sn;
+        attn_partial += s_shard[r] * q_reg[r];
+    }
+    const float attn_col = warp_sum(attn_partial);
+    if (lane == 0) output[head * S + col] = (NAN_GUARD && !isfinite(attn_col)) ? 0.0f : (attn_col * scale);
+    if constexpr (!READONLY) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = r * 32 + lane;
+            state[(size_t(i) * h_v + head) * S + col] = s_shard[r];
+        }
+    }
+}
+
 bool valid_span(const void* pointer, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
     return pointer && address % sizeof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -116,8 +174,26 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
-    step<<<dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(
-        state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    static const bool nan_guard = [] {
+        const char* e = std::getenv("STRATA_GDN_NAN_GUARD");
+        return e != nullptr && e[0] == '1';
+    }();
+    static const bool readonly = [] {
+        const char* e = std::getenv("STRATA_GDN_READONLY");
+        return e != nullptr && e[0] == '1';
+    }();
+    const dim3 grid(unsigned(shape.h_v), 1, S / 4);
+    const dim3 block(32, 4);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (nan_guard && readonly) {
+        step_opt<true, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    } else if (nan_guard) {
+        step_opt<true, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    } else if (readonly) {
+        step_opt<false, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    } else {
+        step<<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
