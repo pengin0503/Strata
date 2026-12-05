@@ -9,6 +9,7 @@ Set-Location $RepoRoot
 $patches = @(
     "patches\wave25_dflash2_qwen4_parity.patch",
     "patches\wave25_rdna3_wave32_and_kernels.patch",
+    "patches\wave25_core_headers_and_tools.patch",
     "patches\wave25_pr8118_run_context.patch",
     "patches\wave25_settings_register.patch"
 )
