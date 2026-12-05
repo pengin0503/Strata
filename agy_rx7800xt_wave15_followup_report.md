@@ -176,3 +176,16 @@
 
 - ※ `STRATA_HC_PERSIST=1` は `ja` 116.55 / `code` 140.74（既定と同等・微減）のため不採用。
 - **新推奨実行設定 (Wave 16)**: 既定 4 スイッチ ON + `STRATA_PIN_BY_NEED=0` + `--prefill 8192 --mtp mtp-rt-q4 --spec 3`（`GPU_MAX_HW_QUEUES` は設定しない）。
+
+---
+
+## 10. Wave 17 最適化: `--prefill 16384` で 4,086 tok/s 突破 & WDDM 境界確認
+
+| Arm | 設定 | ケース | Prefill (tok/s) | Decode (tok/s) | KLD vs `base_w9` | Top-1 | 判定 |
+|---|---|---|---:|---:|---:|:---:|---|
+| **`pf16384`** | `--prefill 16384` + `PIN_BY_NEED=0` | `p16k` | **4,086.21 (+14.3% vs W9)** | 117.83 | **0.000000** (exact) | True | **Prefill 特化最速**（スクラッチ増で decode 減） |
+| `pf8192_ring384` | `--prefill 8192` + `RING=384` | `p16k` | 3,777.13 | 114.41 | 0.000000 | True | **不採用** |
+| `vram_res256` | `--vram-reserve-mib 256` | `ja` / `code` / `p16k` | 145.10 / 127.34 / 3,918.69 | 106.52 / 138.69 / 142.95 | 0.0032 / 0.0053 / 0.000002 | True | **不採用**（512 MiB 未満は WDDM 圧迫） |
+
+- **総合推奨 (バランス最速)**: Wave 16 (`--prefill 8192 --vram-reserve-mib 512` + `STRATA_PIN_BY_NEED=0`、`GPU_MAX_HW_QUEUES` 未設定)
+- **長文 Prefill 特化最速**: Wave 17 (`--prefill 16384` + `STRATA_PIN_BY_NEED=0` → **4,086.21 tok/s**, KLD 0.000000)

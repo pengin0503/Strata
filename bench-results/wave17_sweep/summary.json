@@ -1,0 +1,53 @@
+{
+  "pf16384": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 18.23,
+      "prefill_tps": 4086.21,
+      "decode_tps": 117.83,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  },
+  "pf8192_ring384": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 19.16,
+      "prefill_tps": 3777.13,
+      "decode_tps": 114.41,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  },
+  "vram_res256": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 16.22,
+      "prefill_tps": 145.1,
+      "decode_tps": 106.52,
+      "kld": 0.003168,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 15.53,
+      "prefill_tps": 127.34,
+      "decode_tps": 138.69,
+      "kld": 0.005296,
+      "top1": true,
+      "exact": false
+    },
+    "p16k": {
+      "rc": 0,
+      "wall_s": 18.42,
+      "prefill_tps": 3918.69,
+      "decode_tps": 142.95,
+      "kld": 2e-06,
+      "top1": true,
+      "exact": false
+    }
+  }
+}
