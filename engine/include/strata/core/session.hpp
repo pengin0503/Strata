@@ -24,6 +24,13 @@
 #include <string>
 #include <vector>
 
+namespace strata::loop::alesha_v3 {
+class AleshaV3LoopRuntime;
+}
+namespace strata::kernels {
+struct AleshaV3DeviceArena;
+}
+
 namespace strata::core {
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
@@ -45,6 +52,14 @@ struct SessionState {
     void* block_arena = nullptr;
 
     float* R = nullptr;             ///< alias of `block.R`, named for what it means at this level
+    /// Optional Jason Titus alesha-v3 recurrent-depth loop runtime (default nullptr / OFF;
+    /// strictly separate from homemade STRATA_LOOP_LAYER_K2 in v7_think_controls.hpp).
+    const strata::loop::alesha_v3::AleshaV3LoopRuntime* alesha_loop = nullptr;
+    /// Optional GPU-resident alesha-v3 device arena (48.88 MiB weights + 160.5 KiB scratch).
+    /// When non-null, session_loop runs HCWorkspaceEntry/HCCrossPassMixer directly on device s.R.
+    const strata::kernels::AleshaV3DeviceArena* alesha_gpu = nullptr;
+    /// Monotonic counter of actual alesha-v3 loop executions (0 when OFF or T=1).
+    mutable uint64_t alesha_loop_fires = 0;
     int64_t k = 10;                 ///< experts per token
 
     // **THE LAYER-RANGE CARVE (multi-GPU).**  A split stage's session used to carve state for ALL 48 layers
