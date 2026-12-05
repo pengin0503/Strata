@@ -1,4 +1,5 @@
 #include "strata/core/alesha_v3_loop.hpp"
+#include "strata/kernels/alesha_v3_kernels.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -73,7 +74,10 @@ bool write_safetensors(const std::string& path, const std::vector<SyntheticTenso
     for (const auto& t : tensors) {
         const uint64_t bytes = static_cast<uint64_t>(t.data.size()) * 4ull;
         hdr << ",\"" << t.name << "\":{\"dtype\":\"F32\",\"shape\":[";
-        for (size_t i = 0; i < t.shape.size(); ++i) { if (i) hdr << ","; hdr << t.shape[i]; }
+        for (size_t i = 0; i < t.shape.size(); ++i) {
+            if (i) hdr << ",";
+            hdr << t.shape[i];
+        }
         hdr << "],\"data_offsets\":[" << offset << "," << (offset + bytes) << "]}";
         offset += bytes;
     }
@@ -172,8 +176,74 @@ void ref_workspace_entry(const AleshaV3Adapter& ad,
                               double(e.g_mix_pass[size_t(sl.p_eff) * kStateDim + i]) +
                               double(e.g_mix_rem[size_t(sl.r_eff) * kStateDim + i]);
             const double mixed = double(a[i]) + std::tanh(gs) * (s_hat - double(a[i]));
-            out[i] = delta_rms_match ? static_cast<float>(mixed + std::tanh(gm) * (delta[i] * (ra / rd)))
-                                     : static_cast<float>(mixed + gm * delta[i]);
+            if (delta_rms_match) {
+                out[i] = static_cast<float>(mixed + std::tanh(gm) * (delta[i] * (ra / rd)));
+            } else {
+                out[i] = static_cast<float>(mixed + gm * delta[i]);
+            }
+        }
+    }
+}
+
+void ref_cross_pass_mixer(const AleshaV3Adapter& ad,
+                          int mixer_idx,
+                          const float* x,
+                          const float* m_prev,
+                          int pass_idx,
+                          int total_passes,
+                          bool delta_rms_match,
+                          std::vector<float>& out) {
+    out.assign(kStateDim, 0.0f);
+    const auto& mw = ad.mixer(mixer_idx);
+    const PassSlot sl = compute_pass_slot(pass_idx, total_passes, ad.config().max_trained_slot());
+
+    std::vector<double> u(kStateDim);
+    for (int h = 0; h < kNumStreams; ++h) {
+        double sm = 0.0;
+        for (int d = 0; d < kHiddenDim; ++d) {
+            const int i = h * kHiddenDim + d;
+            sm += double(m_prev[i]) * double(m_prev[i]);
+        }
+        const double rm = std::sqrt(sm / kHiddenDim + 1e-6);
+        for (int d = 0; d < kHiddenDim; ++d) {
+            const int i = h * kHiddenDim + d;
+            u[i] = (double(m_prev[i]) / rm) * double(mw.norm_weight[i]);
+        }
+    }
+    std::vector<double> mid(kRank, 0.0);
+    for (int r = 0; r < kRank; ++r) {
+        for (int i = 0; i < kStateDim; ++i) {
+            mid[r] += u[i] * double(mw.mix_a[size_t(r) * kStateDim + i]);
+        }
+    }
+    std::vector<double> delta(kStateDim, 0.0);
+    for (int i = 0; i < kStateDim; ++i) {
+        for (int r = 0; r < kRank; ++r) {
+            delta[i] += mid[r] * double(mw.mix_b[size_t(i) * kRank + r]);
+        }
+    }
+    for (int h = 0; h < kNumStreams; ++h) {
+        double sx = 0.0, sd = 0.0;
+        for (int d = 0; d < kHiddenDim; ++d) {
+            const int i = h * kHiddenDim + d;
+            sx += double(x[i]) * double(x[i]);
+            sd += delta[i] * delta[i];
+        }
+        const double rx = std::sqrt(sx / kHiddenDim + 1e-6);
+        const double rd = std::sqrt(sd / kHiddenDim + 1e-6);
+        for (int d = 0; d < kHiddenDim; ++d) {
+            const int i = h * kHiddenDim + d;
+            const double dk = double(mw.delta_kappa[i]) +
+                              double(mw.dkappa_pass[size_t(sl.p_eff) * kStateDim + i]) +
+                              double(mw.dkappa_rem[size_t(sl.r_eff) * kStateDim + i]);
+            const double gm = double(mw.gamma[i]) +
+                              double(mw.gamma_pass[size_t(sl.p_eff) * kStateDim + i]) +
+                              double(mw.gamma_rem[size_t(sl.r_eff) * kStateDim + i]);
+            if (delta_rms_match) {
+                out[i] = static_cast<float>((1.0 + std::tanh(dk)) * double(x[i]) + std::tanh(gm) * (delta[i] * (rx / rd)));
+            } else {
+                out[i] = static_cast<float>((1.0 + dk) * double(x[i]) + gm * delta[i]);
+            }
         }
     }
 }
@@ -200,6 +270,7 @@ int main() {
                      "\"max_trained_passes\":3,\"mixer_source\":\"core_exit\",\"loop_cd_omega\":0.0}"),
           "write valid sidecar JSON");
 
+    // 1. Valid load + tensor count & zero-LoRA check
     {
         AleshaV3Adapter ad;
         LoadReport rep;
@@ -213,6 +284,7 @@ int main() {
         std::printf("[PASS] 1. Valid alesha-v3 safetensors load (46 active + 4 zero-LoRA verified)\n");
     }
 
+    // 2. Missing tensor rejection
     {
         auto missing = tensors;
         missing.erase(missing.begin() + 12);
@@ -226,6 +298,7 @@ int main() {
         std::printf("[PASS] 2. Missing tensor rejected: %s\n", err.c_str());
     }
 
+    // 3. Wrong tensor shape rejection
     {
         auto bad_shape = tensors;
         bad_shape[0].shape = {64, kEntryInDim};
@@ -240,6 +313,7 @@ int main() {
         std::printf("[PASS] 3. Wrong shape rejected: %s\n", err.c_str());
     }
 
+    // 4. Non-zero LoRA rejection
     {
         auto nonzero_lora = tensors;
         nonzero_lora.back().data[7] = 1e-4f;
@@ -253,6 +327,7 @@ int main() {
         std::printf("[PASS] 4. Non-zero lora_b rejected: %s\n", err.c_str());
     }
 
+    // 5. Unsupported loop_cd_omega != 0 rejection & MTP mutual exclusion
     {
         const std::string bad_json = base + "_badomega.json";
         CHECK(write_text(bad_json, "{\"loop_cd_omega\":0.25}"), "write bad omega json");
@@ -271,11 +346,14 @@ int main() {
         std::printf("[PASS] 5. loop_cd_omega!=0 rejected & MTP mutual exclusion enforced\n");
     }
 
+    // 6. OFF & T=1 byte-identity (memcmp == 0) against stock 40-layer run
     const std::vector<float> R_init = make_vec(kStateDim, 777, 0.25f);
     std::vector<float> R_stock = R_init;
     {
         std::string err;
-        for (int l = 0; l < kNumLayers; ++l) CHECK(toy_layer_step(l, 0, l, R_stock.data(), err), "stock step");
+        for (int l = 0; l < kNumLayers; ++l) {
+            CHECK(toy_layer_step(l, 0, l, R_stock.data(), err), "stock step");
+        }
 
         RuntimeSwitches sw_off;
         AleshaV3LoopRuntime rt_off;
@@ -300,6 +378,7 @@ int main() {
         std::printf("[PASS] 6. OFF and T=1 byte-identical to stock (memcmp == 0 across all 8192 floats)\n");
     }
 
+    // 7. Exact FP32 math parity (HCWorkspaceEntry)
     {
         AleshaV3Adapter ad;
         std::string err;
@@ -315,13 +394,16 @@ int main() {
                 ad.apply_workspace_entry(s_vec.data(), a_vec.data(), /*pass=*/1, /*T=*/3, got.data());
                 ref_workspace_entry(ad, s_vec.data(), a_vec.data(), 1, 3, drm, shm, ref);
                 float max_err = 0.0f;
-                for (int i = 0; i < kStateDim; ++i) max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+                for (int i = 0; i < kStateDim; ++i) {
+                    max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+                }
                 CHECK(max_err < 1e-5f, "HCWorkspaceEntry parity exceeded 1e-5");
             }
         }
         std::printf("[PASS] 7. HCWorkspaceEntry FP32 parity verified (<1e-5) for delta_rms_match={true,false} x s_hat_mode={rms_match,mul_ref_rms}\n");
     }
 
+    // 8. T=2 & T=3 loop execution smoke test + runtime T switching (1->2->3->1)
     {
         RuntimeSwitches sw;
         sw.enabled = true;
@@ -335,30 +417,36 @@ int main() {
         std::vector<float> R_t2 = R_init;
         auto rec_t2 = [&](int l, int p, int slot, float* R, std::string& e) {
             ++calls_t2;
-            if (p == 1 && l >= kCoreStartLayer && l < kCoreEndLayer && slot != kNumLayers + (l - kCoreStartLayer)) {
-                e = "unexpected pass-1 state slot";
-                return false;
+            if (p == 1 && l >= kCoreStartLayer && l < kCoreEndLayer) {
+                if (slot != kNumLayers + (l - kCoreStartLayer)) {
+                    e = "unexpected pass-1 state slot";
+                    return false;
+                }
             }
             return toy_layer_step(l, p, slot, R, e);
         };
         CHECK(rt.execute_40_layers(R_t2.data(), rec_t2, err), ("T=2 exec: " + err).c_str());
         CHECK(calls_t2 == 56, "T=2 must execute 56 layer steps (12 + 2*16 + 12)");
-        CHECK(std::memcmp(R_t2.data(), R_stock.data(), kStateDim * sizeof(float)) != 0, "T=2 output must differ from stock");
+        CHECK(std::memcmp(R_t2.data(), R_stock.data(), kStateDim * sizeof(float)) != 0,
+              "T=2 output must differ from stock");
 
         CHECK(rt.set_passes(3, /*mtp_enabled=*/false, err), "runtime switch T=3");
         int calls_t3 = 0;
         std::vector<float> R_t3 = R_init;
         auto rec_t3 = [&](int l, int p, int slot, float* R, std::string& e) {
             ++calls_t3;
-            if (p == 2 && l >= kCoreStartLayer && l < kCoreEndLayer && slot != kNumLayers + kCoreNumLayers + (l - kCoreStartLayer)) {
-                e = "unexpected pass-2 state slot";
-                return false;
+            if (p == 2 && l >= kCoreStartLayer && l < kCoreEndLayer) {
+                if (slot != kNumLayers + kCoreNumLayers + (l - kCoreStartLayer)) {
+                    e = "unexpected pass-2 state slot";
+                    return false;
+                }
             }
             return toy_layer_step(l, p, slot, R, e);
         };
         CHECK(rt.execute_40_layers(R_t3.data(), rec_t3, err), ("T=3 exec: " + err).c_str());
         CHECK(calls_t3 == 72, "T=3 must execute 72 layer steps (12 + 3*16 + 12)");
-        CHECK(std::memcmp(R_t3.data(), R_t2.data(), kStateDim * sizeof(float)) != 0, "T=3 output must differ from T=2");
+        CHECK(std::memcmp(R_t3.data(), R_t2.data(), kStateDim * sizeof(float)) != 0,
+              "T=3 output must differ from T=2");
 
         CHECK(rt.set_passes(1, /*mtp_enabled=*/false, err), "runtime switch back to T=1");
         std::vector<float> R_back = R_init;
@@ -366,6 +454,43 @@ int main() {
         CHECK(std::memcmp(R_back.data(), R_stock.data(), kStateDim * sizeof(float)) == 0,
               "switching back to T=1 must restore byte-identity");
         std::printf("[PASS] 8. T=2 (56 steps) & T=3 (72 steps) smoke test + runtime 1<->2<->3 switch verified\n");
+    }
+
+    // 9. HCCrossPassMixer FP32 parity across all 4 QSA boundary layers (L15, 19, 23, 27)
+    {
+        AleshaV3Adapter ad;
+        std::string err;
+        CHECK(ad.load(valid_st, valid_json, err), "reload for mixer parity");
+        const std::vector<float> x_vec = make_vec(kStateDim, 4049, 0.05f);
+        const std::vector<float> m_vec = make_vec(kStateDim, 5051, -0.08f);
+        std::vector<float> got(kStateDim), ref;
+        for (int m = 0; m < kNumMixers; ++m) {
+            for (bool drm : {true, false}) {
+                ad.mutable_config().delta_rms_match = drm;
+                ad.apply_cross_pass_mixer(m, x_vec.data(), m_vec.data(), /*pass=*/2, /*T=*/3, got.data());
+                ref_cross_pass_mixer(ad, m, x_vec.data(), m_vec.data(), 2, 3, drm, ref);
+                float max_err = 0.0f;
+                for (int i = 0; i < kStateDim; ++i) {
+                    max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+                }
+                CHECK(max_err < 1e-5f, "HCCrossPassMixer parity exceeded 1e-5");
+            }
+        }
+        std::printf("[PASS] 9. HCCrossPassMixer FP32 parity verified (<1e-5) across all 4 layers (L15,19,23,27) x delta_rms_match={true,false}\n");
+    }
+
+    // 10. GPU VRAM arena planner alignment & exact footprint check
+    {
+        const size_t w_bytes = strata::kernels::alesha_v3_gpu_weight_bytes();
+        const size_t s_bytes = strata::kernels::alesha_v3_gpu_scratch_bytes();
+        const size_t t_bytes = strata::kernels::alesha_v3_gpu_total_bytes();
+        CHECK((w_bytes % 256u) == 0u, "GPU weight arena must be 256B aligned");
+        CHECK((s_bytes % 256u) == 0u, "GPU scratch arena must be 256B aligned");
+        CHECK(t_bytes == w_bytes + s_bytes, "total arena bytes mismatch");
+        CHECK(w_bytes > 45u * 1024u * 1024u && w_bytes < 55u * 1024u * 1024u, "unexpected 46-tensor FP32 VRAM footprint");
+        CHECK(s_bytes == 164352u, "unexpected single-token GPU scratch footprint");
+        std::printf("[PASS] 10. GPU VRAM arena verified: weights=%.2f MiB, scratch=%.1f KiB (256B aligned)\n",
+                    double(w_bytes) / (1024.0 * 1024.0), double(s_bytes) / 1024.0);
     }
 
     std::remove(valid_st.c_str());

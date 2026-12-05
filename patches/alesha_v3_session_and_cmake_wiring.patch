@@ -1,38 +1,45 @@
 diff --git a/engine/include/strata/core/session.hpp b/engine/include/strata/core/session.hpp
 --- a/engine/include/strata/core/session.hpp
 +++ b/engine/include/strata/core/session.hpp
-@@ -24,6 +24,10 @@
+@@ -24,6 +24,13 @@
  #include <string>
  #include <vector>
  
 +namespace strata::loop::alesha_v3 {
 +class AleshaV3LoopRuntime;
 +}
++namespace strata::kernels {
++struct AleshaV3DeviceArena;
++}
 +
  namespace strata::core {
  
  /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
-@@ -45,6 +49,9 @@
+@@ -45,6 +52,12 @@
      void* block_arena = nullptr;
  
      float* R = nullptr;             ///< alias of `block.R`, named for what it means at this level
 +    /// Optional Jason Titus alesha-v3 recurrent-depth loop runtime (default nullptr / OFF;
 +    /// strictly separate from homemade STRATA_LOOP_LAYER_K2 in v7_think_controls.hpp).
 +    const strata::loop::alesha_v3::AleshaV3LoopRuntime* alesha_loop = nullptr;
++    /// Optional GPU-resident alesha-v3 device arena (48.88 MiB weights + 160.5 KiB scratch).
++    /// When non-null, session_loop runs HCWorkspaceEntry/HCCrossPassMixer directly on device s.R.
++    const strata::kernels::AleshaV3DeviceArena* alesha_gpu = nullptr;
      int64_t k = 10;                 ///< experts per token
  
      // **THE LAYER-RANGE CARVE (multi-GPU).**  A split stage's session used to carve state for ALL 48 layers
 diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
 --- a/engine/src/core/session.cpp
 +++ b/engine/src/core/session.cpp
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
  // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
  #include "strata/core/session.hpp"
 +#include "strata/core/alesha_v3_loop.hpp"
++#include "strata/kernels/alesha_v3_kernels.hpp"
  #include "strata/core/pin_budget.hpp"
  #include "strata/kernels/mrope.hpp"
  #include "strata/core/progress.hpp"
-@@ -653,6 +654,77 @@
+@@ -653,6 +655,146 @@
      doorbell_reset(*s.db);
      uint32_t expected = 0;
  
@@ -46,6 +53,75 @@ diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
 +            return false;
 +        }
 +        const size_t r_bytes = static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
++        auto run_gpu_layer = [&](int l, std::string& lerr) -> bool {
++            const cudaError_t le = cudaGraphLaunch(gr.execs[l], cs);
++            if (le != cudaSuccess) {
++                lerr = "session_loop: alesha-v3 launch pre[" + std::to_string(l) + "]: " + cudaGetErrorString(le);
++                return false;
++            }
++            cudaEventRecord(probe, cs);
++            const uint32_t want = ++expected;
++            bool rang = false;
++            volatile uint32_t* const seq = s.db->h_seq;
++            for (;;) {
++                const cudaError_t q = cudaEventQuery(probe);
++                if (!rang && *seq >= want) rang = true;
++                if (q == cudaSuccess) break;
++                if (q != cudaErrorNotReady) {
++                    lerr = "session_loop: alesha-v3 query at layer " + std::to_string(l) + ": " + cudaGetErrorString(q);
++                    return false;
++                }
++                if (rang) break;
++                STRATA_SPIN_PAUSE();
++            }
++            strata_load_fence();
++            if (!rang) {
++                lerr = "session_loop: alesha-v3 layer " + std::to_string(l) + " ended without ringing";
++                return false;
++            }
++            if (hits != nullptr) hits(user, cs, HitPhase::Launch, s.db->h_ids, k);
++            if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, k, y_miss);
++            cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
++            if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
++            const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
++            if (pe != cudaSuccess) {
++                lerr = "session_loop: alesha-v3 launch post[" + std::to_string(l) + "]: " + cudaGetErrorString(pe);
++                return false;
++            }
++            return true;
++        };
++        if (s.alesha_gpu != nullptr && s.alesha_gpu->base != nullptr) {
++            const int T = s.alesha_loop->passes();
++            const auto& cfg = s.alesha_loop->adapter().config();
++            for (int l = 0; l < strata::loop::alesha_v3::kCoreStartLayer; ++l) {
++                if (!run_gpu_layer(l, err)) return false;
++            }
++            cudaMemcpyAsync(s.alesha_gpu->a_prelude, s.R, r_bytes, cudaMemcpyDeviceToDevice, cs);
++            for (int pass = 0; pass < T; ++pass) {
++                if (pass >= 1) {
++                    if (!strata::kernels::alesha_v3_gpu_workspace_entry(
++                            *s.alesha_gpu, cfg, s.alesha_gpu->s_prev, s.alesha_gpu->a_prelude, pass, T, s.R, cs, err))
++                        return false;
++                }
++                for (int l = strata::loop::alesha_v3::kCoreStartLayer; l < strata::loop::alesha_v3::kCoreEndLayer; ++l) {
++                    if (!run_gpu_layer(l, err)) return false;
++                    if (pass >= 1) {
++                        const int m_idx = strata::loop::alesha_v3::mixer_index_for_layer(l);
++                        if (m_idx >= 0) {
++                            if (!strata::kernels::alesha_v3_gpu_cross_pass_mixer(
++                                    *s.alesha_gpu, cfg, m_idx, s.R, s.alesha_gpu->s_prev, pass, T, s.R, cs, err))
++                                return false;
++                        }
++                    }
++                }
++                cudaMemcpyAsync(s.alesha_gpu->s_prev, s.R, r_bytes, cudaMemcpyDeviceToDevice, cs);
++            }
++            for (int l = strata::loop::alesha_v3::kCoreEndLayer; l < strata::loop::alesha_v3::kNumLayers; ++l) {
++                if (!run_gpu_layer(l, err)) return false;
++            }
++            if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: alesha-v3 GPU final sync"; return false; }
++            return true;
++        }
 +        std::vector<float> h_R(strata::loop::alesha_v3::kStateDim, 0.0f);
 +        if (cudaMemcpyAsync(h_R.data(), s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
 +            cudaStreamSynchronize(cs) != cudaSuccess) {
@@ -113,7 +189,15 @@ diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
 diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
 --- a/engine/cmake/strata_gpu_engine.cmake
 +++ b/engine/cmake/strata_gpu_engine.cmake
-@@ -307,7 +307,7 @@
+@@ -101,6 +101,7 @@
+                           src/kernels/cuda/megakernel_gdn.cu
+                           src/kernels/cuda/vhead_bitplane.cu
+                           src/kernels/cuda/dense_i8_tc.cu
++                          src/kernels/cuda/alesha_v3_loop_kernels.cu
+                           src/kernels/ngram.cpp
+                           src/ngram/ple_reader.cpp
+                           src/platform/direct_file.cpp)
+@@ -307,7 +308,7 @@
    # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
    # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
    # about arithmetic, and this one knows the ORDER the arithmetic happens in.
