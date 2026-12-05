@@ -216,3 +216,11 @@
 | `expdec_r2` | `STRATA_EXPDEC_R=2` | 106.06 | 140.12 | 0.0026 / 0.0079 | **不採用** |
 | `expdec_minb4` | `STRATA_EXPDEC_MINB=4` | 94.19 | 136.13 | 0.0020 / 0.0052 | **不採用** |
 | `expdec_r2_minb4` | `R=2` + `MINB=4` | 103.12 | 140.48 | 0.0015 / 0.0081 | **不採用** |
+
+---
+
+## 13. Wave 20: `expdec_gu_64_kernel` (XB=64) 検証と切り捨て
+
+- `n_embd=2048` (`XB=64`) 向けに `IQ3_XXS/IQ3_S/IQ4_XS` 対応の `expdec_gu_64_kernel` を opt-in (`STRATA_EXPDEC_Q4LITE=1`) で実装・ビルド・実測した。
+- 実機ログ上、Qwen4 本体 40 層は `expdec_gu` に到達する手前の `STRATA_EXPERT_V2` / `STRATA_WMMA_UNSLOTH` 経路で既に処理されており、`expdec` がフォールバックしていたのは MTP ドラフト層 (`type 2 = Q4_0`) のみであった。
+- 不要コードを残さないため `engine/src/kernels/cuda/iq_kernels.cu` の変更はリバートした。

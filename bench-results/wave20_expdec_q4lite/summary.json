@@ -1,0 +1,98 @@
+{
+  "ja": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 16.57,
+        "prefill_tps": 122.73,
+        "decode_tps": 110.54,
+        "kld": 0.002113,
+        "top1": true,
+        "exact": false,
+        "expdec_lines": [
+          "strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs",
+          "strata expdec: CUDA0 down type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs"
+        ]
+      },
+      {
+        "rc": 0,
+        "wall_s": 16.76,
+        "prefill_tps": 119.27,
+        "decode_tps": 95.74,
+        "kld": 0.002072,
+        "top1": true,
+        "exact": false,
+        "expdec_lines": [
+          "strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs",
+          "strata expdec: CUDA0 down type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs"
+        ]
+      }
+    ],
+    "mean_pf": 121.0,
+    "mean_dec": 103.14
+  },
+  "code": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 15.72,
+        "prefill_tps": 131.95,
+        "decode_tps": 140.08,
+        "kld": 0.002734,
+        "top1": true,
+        "exact": false,
+        "expdec_lines": [
+          "strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs",
+          "strata expdec: CUDA0 down type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs"
+        ]
+      },
+      {
+        "rc": 0,
+        "wall_s": 15.51,
+        "prefill_tps": 129.31,
+        "decode_tps": 141.34,
+        "kld": 0.003985,
+        "top1": true,
+        "exact": false,
+        "expdec_lines": [
+          "strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs",
+          "strata expdec: CUDA0 down type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs"
+        ]
+      }
+    ],
+    "mean_pf": 130.63,
+    "mean_dec": 140.71
+  },
+  "p16k": {
+    "runs": [
+      {
+        "rc": 0,
+        "wall_s": 18.09,
+        "prefill_tps": 3821.66,
+        "decode_tps": 147.99,
+        "kld": 0.0,
+        "top1": true,
+        "exact": true,
+        "expdec_lines": [
+          "strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs",
+          "strata expdec: CUDA0 down type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs"
+        ]
+      },
+      {
+        "rc": 0,
+        "wall_s": 19.22,
+        "prefill_tps": 3787.16,
+        "decode_tps": 63.53,
+        "kld": 0.0,
+        "top1": true,
+        "exact": true,
+        "expdec_lines": [
+          "strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs",
+          "strata expdec: CUDA0 down type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs"
+        ]
+      }
+    ],
+    "mean_pf": 3804.41,
+    "mean_dec": 105.76
+  }
+}
