@@ -1,0 +1,684 @@
+#include "strata/core/alesha_v3_loop.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <variant>
+
+namespace strata::loop::alesha_v3 {
+
+namespace {
+
+struct JsonValue;
+using JsonObject = std::map<std::string, JsonValue>;
+using JsonArray  = std::vector<JsonValue>;
+
+struct JsonValue {
+    std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject> v = nullptr;
+
+    bool is_object() const noexcept { return std::holds_alternative<JsonObject>(v); }
+    bool is_array()  const noexcept { return std::holds_alternative<JsonArray>(v); }
+    bool is_string() const noexcept { return std::holds_alternative<std::string>(v); }
+    bool is_number() const noexcept { return std::holds_alternative<double>(v); }
+    bool is_bool()   const noexcept { return std::holds_alternative<bool>(v); }
+
+    const JsonObject& as_object() const { return std::get<JsonObject>(v); }
+    const JsonArray&  as_array()  const { return std::get<JsonArray>(v); }
+    const std::string& as_string() const { return std::get<std::string>(v); }
+    double as_number() const { return std::get<double>(v); }
+    bool as_bool() const { return std::get<bool>(v); }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(std::string s) : s_(std::move(s)) {}
+
+    bool parse(JsonValue& out, std::string& err) {
+        skip_ws();
+        if (!parse_value(out, err)) return false;
+        skip_ws();
+        if (pos_ != s_.size()) {
+            err = "trailing characters after JSON root";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    std::string s_;
+    size_t pos_ = 0;
+
+    void skip_ws() {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    }
+
+    bool parse_value(JsonValue& out, std::string& err) {
+        skip_ws();
+        if (pos_ >= s_.size()) {
+            err = "unexpected end of JSON";
+            return false;
+        }
+        const char c = s_[pos_];
+        if (c == '{') return parse_object(out, err);
+        if (c == '[') return parse_array(out, err);
+        if (c == '"') {
+            std::string str;
+            if (!parse_string(str, err)) return false;
+            out.v = std::move(str);
+            return true;
+        }
+        if (c == 't' && s_.compare(pos_, 4, "true") == 0) { pos_ += 4; out.v = true; return true; }
+        if (c == 'f' && s_.compare(pos_, 5, "false") == 0) { pos_ += 5; out.v = false; return true; }
+        if (c == 'n' && s_.compare(pos_, 4, "null") == 0) { pos_ += 4; out.v = nullptr; return true; }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parse_number(out, err);
+        err = std::string("unexpected JSON character '") + c + "'";
+        return false;
+    }
+
+    bool parse_object(JsonValue& out, std::string& err) {
+        ++pos_;
+        JsonObject obj;
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; out.v = std::move(obj); return true; }
+        while (true) {
+            skip_ws();
+            if (pos_ >= s_.size() || s_[pos_] != '"') { err = "expected string key in JSON object"; return false; }
+            std::string key;
+            if (!parse_string(key, err)) return false;
+            skip_ws();
+            if (pos_ >= s_.size() || s_[pos_] != ':') { err = "expected ':' after JSON object key"; return false; }
+            ++pos_;
+            JsonValue val;
+            if (!parse_value(val, err)) return false;
+            obj[std::move(key)] = std::move(val);
+            skip_ws();
+            if (pos_ >= s_.size()) { err = "unterminated JSON object"; return false; }
+            if (s_[pos_] == '}') { ++pos_; out.v = std::move(obj); return true; }
+            if (s_[pos_] != ',') { err = "expected ',' or '}' in JSON object"; return false; }
+            ++pos_;
+        }
+    }
+
+    bool parse_array(JsonValue& out, std::string& err) {
+        ++pos_;
+        JsonArray arr;
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; out.v = std::move(arr); return true; }
+        while (true) {
+            JsonValue val;
+            if (!parse_value(val, err)) return false;
+            arr.push_back(std::move(val));
+            skip_ws();
+            if (pos_ >= s_.size()) { err = "unterminated JSON array"; return false; }
+            if (s_[pos_] == ']') { ++pos_; out.v = std::move(arr); return true; }
+            if (s_[pos_] != ',') { err = "expected ',' or ']' in JSON array"; return false; }
+            ++pos_;
+        }
+    }
+
+    bool parse_string(std::string& out, std::string& err) {
+        ++pos_;
+        out.clear();
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos_ >= s_.size()) { err = "unterminated escape sequence"; return false; }
+                const char e = s_[pos_++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > s_.size()) { err = "truncated \\uXXXX escape"; return false; }
+                        unsigned cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = s_[pos_++];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+                            else { err = "invalid hex digit in \\uXXXX"; return false; }
+                        }
+                        out.push_back(cp < 0x80 ? static_cast<char>(cp) : '?');
+                        break;
+                    }
+                    default: err = std::string("unknown escape \\") + e; return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        err = "unterminated JSON string";
+        return false;
+    }
+
+    bool parse_number(JsonValue& out, std::string& err) {
+        const char* start = s_.c_str() + pos_;
+        char* end = nullptr;
+        const double val = std::strtod(start, &end);
+        if (end == start) { err = "invalid JSON number"; return false; }
+        pos_ = static_cast<size_t>(end - s_.c_str());
+        out.v = val;
+        return true;
+    }
+};
+
+struct TensorMeta {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t begin = 0;
+    uint64_t end   = 0;
+};
+
+float bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+bool decode_tensor_f32(const uint8_t* data_base,
+                       size_t data_size,
+                       const TensorMeta& meta,
+                       const std::string& name,
+                       const std::vector<int64_t>& expected_shape,
+                       std::vector<float>& out,
+                       std::string& err) {
+    if (meta.shape != expected_shape) {
+        std::ostringstream oss;
+        oss << "alesha-v3 tensor '" << name << "' shape mismatch: got [";
+        for (size_t i = 0; i < meta.shape.size(); ++i) { if (i) oss << ","; oss << meta.shape[i]; }
+        oss << "], expected [";
+        for (size_t i = 0; i < expected_shape.size(); ++i) { if (i) oss << ","; oss << expected_shape[i]; }
+        oss << "]";
+        err = oss.str();
+        return false;
+    }
+    size_t numel = 1;
+    for (int64_t d : expected_shape) {
+        if (d <= 0) { err = "invalid non-positive shape dimension for " + name; return false; }
+        numel *= static_cast<size_t>(d);
+    }
+    size_t elem_bytes = 0;
+    if (meta.dtype == "F32") elem_bytes = 4;
+    else if (meta.dtype == "BF16") elem_bytes = 2;
+    else { err = "alesha-v3 tensor '" + name + "' unsupported dtype: " + meta.dtype; return false; }
+    if (meta.end < meta.begin || meta.end > data_size) {
+        err = "alesha-v3 tensor '" + name + "' data_offsets out of file bounds";
+        return false;
+    }
+    const size_t byte_len = static_cast<size_t>(meta.end - meta.begin);
+    if (byte_len != numel * elem_bytes) {
+        err = "alesha-v3 tensor '" + name + "' byte length mismatch";
+        return false;
+    }
+    out.resize(numel);
+    const uint8_t* src = data_base + meta.begin;
+    if (meta.dtype == "F32") {
+        std::memcpy(out.data(), src, byte_len);
+    } else {
+        for (size_t i = 0; i < numel; ++i) {
+            uint16_t raw = 0;
+            std::memcpy(&raw, src + i * 2, 2);
+            out[i] = bf16_to_f32(raw);
+        }
+    }
+    return true;
+}
+
+bool verify_tensor_all_zero(const uint8_t* data_base,
+                            size_t data_size,
+                            const TensorMeta& meta,
+                            const std::string& name,
+                            std::string& err) {
+    if (meta.end < meta.begin || meta.end > data_size) {
+        err = "alesha-v3 lora_b tensor '" + name + "' data_offsets out of bounds";
+        return false;
+    }
+    const size_t byte_len = static_cast<size_t>(meta.end - meta.begin);
+    const uint8_t* src = data_base + meta.begin;
+    if (meta.dtype == "F32") {
+        for (size_t i = 0; i < byte_len / 4; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, src + i * 4, 4);
+            if (std::fabs(v) > 0.0f) {
+                err = "alesha-v3 zero-LoRA check failed: '" + name + "' has non-zero element";
+                return false;
+            }
+        }
+        return true;
+    }
+    if (meta.dtype == "BF16") {
+        for (size_t i = 0; i < byte_len / 2; ++i) {
+            uint16_t raw = 0;
+            std::memcpy(&raw, src + i * 2, 2);
+            if (std::fabs(bf16_to_f32(raw)) > 0.0f) {
+                err = "alesha-v3 zero-LoRA check failed: '" + name + "' has non-zero BF16 element";
+                return false;
+            }
+        }
+        return true;
+    }
+    err = "alesha-v3 lora_b tensor '" + name + "' unsupported dtype: " + meta.dtype;
+    return false;
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) noexcept {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool parse_sidecar_json(const std::string& path, AdapterSidecarConfig& cfg, std::string& err) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) { err = "failed to open alesha-v3 sidecar JSON: " + path; return false; }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    JsonValue root;
+    JsonParser parser(ss.str());
+    if (!parser.parse(root, err) || !root.is_object()) {
+        err = "failed to parse alesha-v3 sidecar JSON '" + path + "': " + err;
+        return false;
+    }
+    const auto& obj = root.as_object();
+    if (auto it = obj.find("s_hat_mode"); it != obj.end() && it->second.is_string()) {
+        const std::string& m = it->second.as_string();
+        if (m == "rms_match") cfg.s_hat_mode = SHatMode::RmsMatch;
+        else if (m == "mul_ref_rms") cfg.s_hat_mode = SHatMode::MulRefRms;
+        else { err = "unsupported alesha-v3 s_hat_mode: " + m; return false; }
+    }
+    if (auto it = obj.find("delta_rms_match"); it != obj.end() && it->second.is_bool()) {
+        cfg.delta_rms_match = it->second.as_bool();
+    }
+    if (auto it = obj.find("max_trained_passes"); it != obj.end() && it->second.is_number()) {
+        cfg.max_trained_passes = static_cast<int>(it->second.as_number());
+    }
+    if (auto it = obj.find("mixer_source"); it != obj.end() && it->second.is_string()) {
+        cfg.mixer_source = it->second.as_string();
+        if (cfg.mixer_source != "core_exit") {
+            err = "unsupported alesha-v3 mixer_source: " + cfg.mixer_source + " (only core_exit supported)";
+            return false;
+        }
+    }
+    if (auto it = obj.find("loop_cd_omega"); it != obj.end() && it->second.is_number()) {
+        cfg.loop_cd_omega = it->second.as_number();
+        if (std::fabs(cfg.loop_cd_omega) > 0.0) {
+            err = "unsupported alesha-v3 loop_cd_omega != 0 (contrastive decoding not supported)";
+            return false;
+        }
+    }
+    return true;
+}
+
+float stream_rms_f32(const float* x_stream, float eps) noexcept {
+    double sum_sq = 0.0;
+    for (int d = 0; d < kHiddenDim; ++d) {
+        const double v = static_cast<double>(x_stream[d]);
+        sum_sq += v * v;
+    }
+    return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(kHiddenDim) + static_cast<double>(eps)));
+}
+
+}  // namespace
+
+RuntimeSwitches RuntimeSwitches::from_env() {
+    RuntimeSwitches sw;
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_LOOP")) sw.enabled = (std::atoi(v) != 0);
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_PASSES")) sw.loop_passes = std::atoi(v);
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_ADAPTER")) sw.adapter_path = v;
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_CONFIG")) sw.config_path = v;
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_DELTA_RMS_MATCH")) sw.delta_rms_override = (std::atoi(v) != 0) ? 1 : 0;
+    if (const char* v = std::getenv("STRATA_ALESHA_V3_S_HAT_MODE")) {
+        if (std::strcmp(v, "rms_match") == 0) sw.s_hat_mode_override = 0;
+        else if (std::strcmp(v, "mul_ref_rms") == 0) sw.s_hat_mode_override = 1;
+    }
+    return sw;
+}
+
+PassSlot compute_pass_slot(int pass_idx, int total_passes, int max_trained_slot) noexcept {
+    const int cap = std::min(kMaxExtraPasses - 1, std::max(0, max_trained_slot));
+    return PassSlot{std::clamp(pass_idx - 1, 0, cap), std::clamp(total_passes - 1 - pass_idx, 0, cap)};
+}
+
+int state_slot_for(int global_layer, int pass_idx) noexcept {
+    if (pass_idx <= 0 || global_layer < kCoreStartLayer || global_layer >= kCoreEndLayer) return global_layer;
+    return kNumLayers + (pass_idx - 1) * kCoreNumLayers + (global_layer - kCoreStartLayer);
+}
+
+int mixer_index_for_layer(int global_layer) noexcept {
+    for (int i = 0; i < kNumMixers; ++i) {
+        if (kMixerGlobalLayers[i] == global_layer) return i;
+    }
+    return -1;
+}
+
+void grouped_rms_norm_f32(const float* x, const float* weight, float* out, float eps) noexcept {
+    for (int h = 0; h < kNumStreams; ++h) {
+        const float* xh = x + h * kHiddenDim;
+        const float* wh = weight + h * kHiddenDim;
+        float* oh       = out + h * kHiddenDim;
+        const float inv_rms = 1.0f / stream_rms_f32(xh, eps);
+        for (int d = 0; d < kHiddenDim; ++d) oh[d] = (xh[d] * inv_rms) * wh[d];
+    }
+}
+
+bool AleshaV3Adapter::load(const std::string& safetensors_path,
+                           const std::string& sidecar_json_path,
+                           std::string& err,
+                           LoadReport* report) {
+    loaded_ = false;
+    cfg_ = AdapterSidecarConfig{};
+
+    std::string json_path = sidecar_json_path;
+    if (json_path.empty() && ends_with(safetensors_path, ".safetensors")) {
+        const std::string candidate =
+            safetensors_path.substr(0, safetensors_path.size() - std::strlen(".safetensors")) + ".json";
+        std::ifstream test_f(candidate);
+        if (test_f.good()) json_path = candidate;
+    }
+    if (!json_path.empty() && !parse_sidecar_json(json_path, cfg_, err)) return false;
+
+    std::ifstream ifs(safetensors_path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) { err = "failed to open alesha-v3 safetensors file: " + safetensors_path; return false; }
+    const std::streamsize file_size_ss = ifs.tellg();
+    if (file_size_ss < 10) { err = "alesha-v3 safetensors file too small: " + safetensors_path; return false; }
+    const size_t file_size = static_cast<size_t>(file_size_ss);
+    ifs.seekg(0, std::ios::beg);
+
+    uint64_t header_len = 0;
+    ifs.read(reinterpret_cast<char*>(&header_len), 8);
+    if (!ifs || header_len == 0 || 8 + header_len > file_size) {
+        err = "invalid safetensors header length in " + safetensors_path;
+        return false;
+    }
+    std::string header_str(static_cast<size_t>(header_len), '\0');
+    ifs.read(header_str.data(), static_cast<std::streamsize>(header_len));
+    if (!ifs) { err = "failed to read safetensors header JSON"; return false; }
+
+    const size_t data_size = file_size - 8 - static_cast<size_t>(header_len);
+    std::vector<uint8_t> data_buf(data_size);
+    if (data_size > 0) {
+        ifs.read(reinterpret_cast<char*>(data_buf.data()), static_cast<std::streamsize>(data_size));
+        if (!ifs) { err = "failed to read safetensors tensor payload"; return false; }
+    }
+
+    JsonValue root;
+    JsonParser parser(header_str);
+    if (!parser.parse(root, err) || !root.is_object()) {
+        err = "invalid safetensors header JSON: " + err;
+        return false;
+    }
+
+    std::map<std::string, TensorMeta> index;
+    std::string header_format;
+    for (const auto& [k, val] : root.as_object()) {
+        if (k == "__metadata__") {
+            if (val.is_object()) {
+                const auto& m = val.as_object();
+                if (auto it = m.find("format"); it != m.end() && it->second.is_string()) header_format = it->second.as_string();
+            }
+            continue;
+        }
+        if (!val.is_object()) continue;
+        const auto& tobj = val.as_object();
+        auto it_dt = tobj.find("dtype");
+        auto it_sh = tobj.find("shape");
+        auto it_of = tobj.find("data_offsets");
+        if (it_dt == tobj.end() || it_sh == tobj.end() || it_of == tobj.end() ||
+            !it_dt->second.is_string() || !it_sh->second.is_array() || !it_of->second.is_array() ||
+            it_of->second.as_array().size() != 2) {
+            err = "malformed safetensors entry for '" + k + "'";
+            return false;
+        }
+        TensorMeta tm;
+        tm.dtype = it_dt->second.as_string();
+        for (const auto& d : it_sh->second.as_array()) {
+            if (!d.is_number()) { err = "non-numeric shape dim for '" + k + "'"; return false; }
+            tm.shape.push_back(static_cast<int64_t>(d.as_number()));
+        }
+        const auto& offs = it_of->second.as_array();
+        tm.begin = static_cast<uint64_t>(offs[0].as_number());
+        tm.end   = static_cast<uint64_t>(offs[1].as_number());
+        index[k] = std::move(tm);
+    }
+
+    auto load_req = [&](const std::string& name, const std::vector<int64_t>& shape, std::vector<float>& dst) -> bool {
+        auto it = index.find(name);
+        if (it == index.end()) { err = "missing required alesha-v3 tensor: " + name; return false; }
+        return decode_tensor_f32(data_buf.data(), data_size, it->second, name, shape, dst, err);
+    };
+
+    if (!load_req("workspace_entry.entry_a",       {kRank, kEntryInDim},         entry_.entry_a)) return false;
+    if (!load_req("workspace_entry.entry_b",       {kStateDim, kRank},           entry_.entry_b)) return false;
+    if (!load_req("workspace_entry.g_mix_base",    {kStateDim},                  entry_.g_mix_base)) return false;
+    if (!load_req("workspace_entry.g_mix_pass",    {kMaxExtraPasses, kStateDim}, entry_.g_mix_pass)) return false;
+    if (!load_req("workspace_entry.g_mix_rem",     {kMaxExtraPasses, kStateDim}, entry_.g_mix_rem)) return false;
+    if (!load_req("workspace_entry.g_state_base",  {kStateDim},                  entry_.g_state_base)) return false;
+    if (!load_req("workspace_entry.g_state_pass",  {kMaxExtraPasses, kStateDim}, entry_.g_state_pass)) return false;
+    if (!load_req("workspace_entry.g_state_rem",   {kMaxExtraPasses, kStateDim}, entry_.g_state_rem)) return false;
+    if (!load_req("workspace_entry.norm_a.weight", {kStateDim},                  entry_.norm_a_weight)) return false;
+    if (!load_req("workspace_entry.norm_s.weight", {kStateDim},                  entry_.norm_s_weight)) return false;
+
+    for (int m = 0; m < kNumMixers; ++m) {
+        auto& mw = mixers_[m];
+        mw.local_step   = kMixerLocalSteps[m];
+        mw.global_layer = kMixerGlobalLayers[m];
+        const std::string pfx = "core_steps." + std::to_string(mw.local_step) + ".mixer.";
+        if (!load_req(pfx + "delta_kappa", {kStateDim},                  mw.delta_kappa)) return false;
+        if (!load_req(pfx + "dkappa_pass", {kMaxExtraPasses, kStateDim}, mw.dkappa_pass)) return false;
+        if (!load_req(pfx + "dkappa_rem",  {kMaxExtraPasses, kStateDim}, mw.dkappa_rem)) return false;
+        if (!load_req(pfx + "gamma",       {kStateDim},                  mw.gamma)) return false;
+        if (!load_req(pfx + "gamma_pass",  {kMaxExtraPasses, kStateDim}, mw.gamma_pass)) return false;
+        if (!load_req(pfx + "gamma_rem",   {kMaxExtraPasses, kStateDim}, mw.gamma_rem)) return false;
+        if (!load_req(pfx + "mix_a",       {kRank, kStateDim},           mw.mix_a)) return false;
+        if (!load_req(pfx + "mix_b",       {kStateDim, kRank},           mw.mix_b)) return false;
+        if (!load_req(pfx + "norm.weight", {kStateDim},                  mw.norm_weight)) return false;
+    }
+
+    size_t zero_lora_b = 0;
+    for (const auto& [name, tm] : index) {
+        if (ends_with(name, ".lora_b")) {
+            if (!verify_tensor_all_zero(data_buf.data(), data_size, tm, name, err)) return false;
+            ++zero_lora_b;
+        }
+    }
+
+    if (!header_format.empty()) cfg_.format = header_format;
+    loaded_ = true;
+    if (report != nullptr) {
+        report->total_tensors_in_file = index.size();
+        report->active_tensors_loaded = 10 + kNumMixers * 9;
+        report->zero_lora_b_verified  = zero_lora_b;
+        report->header_format         = header_format;
+    }
+    return true;
+}
+
+void AleshaV3Adapter::apply_workspace_entry(const float* s_prev,
+                                            const float* a,
+                                            int pass_idx,
+                                            int total_passes,
+                                            float* out) const {
+    const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
+    std::array<float, kStateDim> n_s{}, n_a{};
+    grouped_rms_norm_f32(s_prev, entry_.norm_s_weight.data(), n_s.data(), kRmsEps);
+    grouped_rms_norm_f32(a,      entry_.norm_a_weight.data(), n_a.data(), kRmsEps);
+
+    std::array<float, kRank> h_mid{};
+    for (int r = 0; r < kRank; ++r) {
+        const float* row = entry_.entry_a.data() + static_cast<size_t>(r) * kEntryInDim;
+        double acc = 0.0;
+        for (int i = 0; i < kStateDim; ++i) acc += static_cast<double>(n_s[i]) * static_cast<double>(row[i]);
+        for (int i = 0; i < kStateDim; ++i) acc += static_cast<double>(n_a[i]) * static_cast<double>(row[kStateDim + i]);
+        h_mid[r] = static_cast<float>(acc);
+    }
+
+    std::array<float, kStateDim> delta{};
+    for (int i = 0; i < kStateDim; ++i) {
+        const float* row = entry_.entry_b.data() + static_cast<size_t>(i) * kRank;
+        double acc = 0.0;
+        for (int r = 0; r < kRank; ++r) acc += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
+        delta[i] = static_cast<float>(acc);
+    }
+
+    const float* gs_pass = entry_.g_state_pass.data() + static_cast<size_t>(slot.p_eff) * kStateDim;
+    const float* gs_rem  = entry_.g_state_rem.data()  + static_cast<size_t>(slot.r_eff) * kStateDim;
+    const float* gm_pass = entry_.g_mix_pass.data()   + static_cast<size_t>(slot.p_eff) * kStateDim;
+    const float* gm_rem  = entry_.g_mix_rem.data()    + static_cast<size_t>(slot.r_eff) * kStateDim;
+
+    for (int h = 0; h < kNumStreams; ++h) {
+        const int base = h * kHiddenDim;
+        const float rms_a     = stream_rms_f32(a + base, kRmsEps);
+        const float rms_ns    = stream_rms_f32(n_s.data() + base, kRmsEps);
+        const float rms_delta = cfg_.delta_rms_match ? stream_rms_f32(delta.data() + base, kRmsEps) : 1.0f;
+        const float s_scale   = (cfg_.s_hat_mode == SHatMode::RmsMatch) ? (rms_a / rms_ns) : rms_a;
+        const float d_scale   = cfg_.delta_rms_match ? (rms_a / rms_delta) : 1.0f;
+
+        for (int d = 0; d < kHiddenDim; ++d) {
+            const int i = base + d;
+            const float s_hat = n_s[i] * s_scale;
+            const float g_s   = entry_.g_state_base[i] + gs_pass[i] + gs_rem[i];
+            const float g_m   = entry_.g_mix_base[i]   + gm_pass[i] + gm_rem[i];
+            const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
+            out[i] = cfg_.delta_rms_match ? (mixed + std::tanh(g_m) * (delta[i] * d_scale))
+                                          : (mixed + g_m * delta[i]);
+        }
+    }
+}
+
+void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx,
+                                             const float* x,
+                                             const float* m_prev,
+                                             int pass_idx,
+                                             int total_passes,
+                                             float* out) const {
+    const auto& mw = mixers_[mixer_idx];
+    const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
+    std::array<float, kStateDim> u{};
+    grouped_rms_norm_f32(m_prev, mw.norm_weight.data(), u.data(), kRmsEps);
+
+    std::array<float, kRank> h_mid{};
+    for (int r = 0; r < kRank; ++r) {
+        const float* row = mw.mix_a.data() + static_cast<size_t>(r) * kStateDim;
+        double acc = 0.0;
+        for (int i = 0; i < kStateDim; ++i) acc += static_cast<double>(u[i]) * static_cast<double>(row[i]);
+        h_mid[r] = static_cast<float>(acc);
+    }
+
+    std::array<float, kStateDim> delta{};
+    for (int i = 0; i < kStateDim; ++i) {
+        const float* row = mw.mix_b.data() + static_cast<size_t>(i) * kRank;
+        double acc = 0.0;
+        for (int r = 0; r < kRank; ++r) acc += static_cast<double>(h_mid[r]) * static_cast<double>(row[r]);
+        delta[i] = static_cast<float>(acc);
+    }
+
+    const float* dk_pass = mw.dkappa_pass.data() + static_cast<size_t>(slot.p_eff) * kStateDim;
+    const float* dk_rem  = mw.dkappa_rem.data()  + static_cast<size_t>(slot.r_eff) * kStateDim;
+    const float* gm_pass = mw.gamma_pass.data()  + static_cast<size_t>(slot.p_eff) * kStateDim;
+    const float* gm_rem  = mw.gamma_rem.data()   + static_cast<size_t>(slot.r_eff) * kStateDim;
+
+    for (int h = 0; h < kNumStreams; ++h) {
+        const int base = h * kHiddenDim;
+        const float rms_x     = cfg_.delta_rms_match ? stream_rms_f32(x + base, kRmsEps) : 1.0f;
+        const float rms_delta = cfg_.delta_rms_match ? stream_rms_f32(delta.data() + base, kRmsEps) : 1.0f;
+        const float d_scale   = cfg_.delta_rms_match ? (rms_x / rms_delta) : 1.0f;
+
+        for (int d = 0; d < kHiddenDim; ++d) {
+            const int i = base + d;
+            const float dk = mw.delta_kappa[i] + dk_pass[i] + dk_rem[i];
+            const float gm = mw.gamma[i]       + gm_pass[i] + gm_rem[i];
+            out[i] = cfg_.delta_rms_match ? ((1.0f + std::tanh(dk)) * x[i] + std::tanh(gm) * (delta[i] * d_scale))
+                                          : ((1.0f + dk) * x[i] + gm * delta[i]);
+        }
+    }
+}
+
+bool AleshaV3LoopRuntime::check_mtp_exclusivity(bool loop_enabled, int total_passes, bool mtp_enabled, std::string& err) {
+    if (loop_enabled && total_passes > 1 && mtp_enabled) {
+        err = "alesha-v3 loop (T=" + std::to_string(total_passes) +
+              ") is mutually exclusive with MTP draft (matching upstream Strata 0.2.27)";
+        return false;
+    }
+    return true;
+}
+
+bool AleshaV3LoopRuntime::init(const RuntimeSwitches& sw, bool mtp_enabled, std::string& err, LoadReport* report) {
+    switches_ = sw;
+    if (switches_.loop_passes < 1 || switches_.loop_passes > 3) {
+        err = "STRATA_ALESHA_V3_PASSES must be 1, 2, or 3 (got " + std::to_string(switches_.loop_passes) + ")";
+        return false;
+    }
+    if (!check_mtp_exclusivity(switches_.enabled, switches_.loop_passes, mtp_enabled, err)) return false;
+    if (!switches_.enabled) return true;
+    if (switches_.adapter_path.empty()) {
+        err = "STRATA_ALESHA_V3_LOOP=1 requires STRATA_ALESHA_V3_ADAPTER path";
+        return false;
+    }
+    if (!adapter_.load(switches_.adapter_path, switches_.config_path, err, report)) return false;
+    if (switches_.delta_rms_override == 0) adapter_.mutable_config().delta_rms_match = false;
+    else if (switches_.delta_rms_override == 1) adapter_.mutable_config().delta_rms_match = true;
+    if (switches_.s_hat_mode_override == 0) adapter_.mutable_config().s_hat_mode = SHatMode::RmsMatch;
+    else if (switches_.s_hat_mode_override == 1) adapter_.mutable_config().s_hat_mode = SHatMode::MulRefRms;
+    return true;
+}
+
+bool AleshaV3LoopRuntime::set_passes(int total_passes, bool mtp_enabled, std::string& err) {
+    if (total_passes < 1 || total_passes > 3) {
+        err = "alesha-v3 runtime T must be 1, 2, or 3 (got " + std::to_string(total_passes) + ")";
+        return false;
+    }
+    if (!check_mtp_exclusivity(switches_.enabled, total_passes, mtp_enabled, err)) return false;
+    switches_.loop_passes = total_passes;
+    return true;
+}
+
+bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& step_fn, std::string& err) const {
+    if (R_8192 == nullptr) { err = "alesha-v3 execute_40_layers: null residual buffer R"; return false; }
+    if (!is_active()) {
+        for (int l = 0; l < kNumLayers; ++l) {
+            if (!step_fn(l, 0, l, R_8192, err)) return false;
+        }
+        return true;
+    }
+    const int T = switches_.loop_passes;
+    for (int l = 0; l < kCoreStartLayer; ++l) {
+        if (!step_fn(l, 0, l, R_8192, err)) return false;
+    }
+    std::array<float, kStateDim> a_prelude{}, s_prev{}, tmp_buf{};
+    std::memcpy(a_prelude.data(), R_8192, kStateDim * sizeof(float));
+    for (int pass = 0; pass < T; ++pass) {
+        if (pass >= 1) {
+            adapter_.apply_workspace_entry(s_prev.data(), a_prelude.data(), pass, T, tmp_buf.data());
+            std::memcpy(R_8192, tmp_buf.data(), kStateDim * sizeof(float));
+        }
+        for (int l = kCoreStartLayer; l < kCoreEndLayer; ++l) {
+            const int slot = state_slot_for(l, pass);
+            if (!step_fn(l, pass, slot, R_8192, err)) return false;
+            if (pass >= 1) {
+                const int m_idx = mixer_index_for_layer(l);
+                if (m_idx >= 0) {
+                    adapter_.apply_cross_pass_mixer(m_idx, R_8192, s_prev.data(), pass, T, tmp_buf.data());
+                    std::memcpy(R_8192, tmp_buf.data(), kStateDim * sizeof(float));
+                }
+            }
+        }
+        std::memcpy(s_prev.data(), R_8192, kStateDim * sizeof(float));
+    }
+    for (int l = kCoreEndLayer; l < kNumLayers; ++l) {
+        if (!step_fn(l, 0, l, R_8192, err)) return false;
+    }
+    return true;
+}
+
+}  // namespace strata::loop::alesha_v3
