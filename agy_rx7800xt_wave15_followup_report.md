@@ -189,3 +189,17 @@
 
 - **総合推奨 (バランス最速)**: Wave 16 (`--prefill 8192 --vram-reserve-mib 512` + `STRATA_PIN_BY_NEED=0`、`GPU_MAX_HW_QUEUES` 未設定)
 - **長文 Prefill 特化最速**: Wave 17 (`--prefill 16384` + `STRATA_PIN_BY_NEED=0` → **4,086.21 tok/s**, KLD 0.000000)
+
+---
+
+## 11. Wave 18 長文検証: 128K コンテキスト (`96K needle`, 96,137 トークン)
+
+設定: `--prefill 8192 --max-context 131072 --vram-reserve-mib 512 --mtp mtp-rt-q4 --spec 3` + `STRATA_PIN_BY_NEED=0` + `STRATA_ARENA_PIN_GIB=11`（`GPU_MAX_HW_QUEUES` 未設定）。
+（※ `STRATA_ARENA_PIN_GIB` 未設定・13 GiB ピン留め時は 128K verify バッファ確保で `pinned-memory-exhausted` となるため、`11` GiB 上限が安全・最速）
+
+| メトリクス | Wave 9 (`w9_final`) | **Wave 18 (`rx7800xt-opt`)** | Wave 9 比 |
+|---|---:|---:|---:|
+| **96K Prefill (128K ctx)** | 3,071.98 tok/s | **3,600.47 tok/s** | **+17.2%** (+528.49) |
+| **128K Decode (128 new)** | 100.11 tok/s | **108.16 tok/s** | **+8.0%** (+8.05) |
+| **Needle Recall** | 3/3 (100%) | **3/3 (100%)** | 一致 (`Top-1=True`) |
+| **Wall Time** | — | 41.88 s | — |

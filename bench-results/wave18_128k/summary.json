@@ -1,0 +1,15 @@
+{
+  "rc": 0,
+  "wall_s": 41.88,
+  "prefill_tps": 3600.47,
+  "decode_tps": 108.16,
+  "kld_vs_w9_base": 0.018143,
+  "top1": true,
+  "exact": false,
+  "needle_hits": {
+    "alpha": true,
+    "beta": true,
+    "gamma": true
+  },
+  "needle_score": "3/3"
+}
