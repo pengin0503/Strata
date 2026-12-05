@@ -1593,7 +1593,11 @@ struct Prefill::Impl {
     float* tp_ref_sc = nullptr;           // STRATA_SELECT_TWO_PASS_CHECK=1 when m.attn is too small: today's row and ids
     int32_t* tp_ref_ids = nullptr;
     size_t tp_ref_sc_n = 0, tp_ref_ids_n = 0;
-    int64_t sel_batch = 256, max_blocks = 0;
+    int64_t sel_batch = [] {
+        const char* v = std::getenv("STRATA_QSA_SEL_BATCH");
+        const int b = v ? std::atoi(v) : 256;
+        return (b >= 16 && b <= 256) ? (int64_t) b : (int64_t) 256;
+    }(), max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE

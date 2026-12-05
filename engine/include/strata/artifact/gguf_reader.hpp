@@ -28,7 +28,10 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <cstdlib>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 #include <set>
 #include <stdexcept>
 #include <algorithm>
@@ -476,6 +479,38 @@ private:
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
+        static const bool cache_on = [] {
+            const char* v = std::getenv("STRATA_GGUF_HEADER_CACHE");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (cache_on) {
+            struct CachedHeader {
+                uint64_t size = 0;
+                uint32_t version = 0;
+                uint64_t data_start = 0;
+                uint64_t alignment = 32;
+                std::vector<TensorInfo> tensors;
+                std::map<std::string, MetaValue> meta;
+            };
+            static std::mutex cache_mu;
+            static std::unordered_map<std::string, CachedHeader> header_cache;
+            {
+                std::lock_guard<std::mutex> lk(cache_mu);
+                auto it = header_cache.find(path_);
+                if (it != header_cache.end() && it->second.size == size_) {
+                    version_ = it->second.version;
+                    data_start_ = it->second.data_start;
+                    alignment_ = it->second.alignment;
+                    tensors_ = it->second.tensors;
+                    meta_ = it->second.meta;
+                    return;
+                }
+            }
+            parse();
+            std::lock_guard<std::mutex> lk(cache_mu);
+            header_cache[path_] = CachedHeader{size_, version_, data_start_, alignment_, tensors_, meta_};
+            return;
+        }
         parse();
     }
     void close() {

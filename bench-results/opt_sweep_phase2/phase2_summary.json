@@ -1,0 +1,598 @@
+{
+  "base_w9": {
+    "env": {},
+    "cases": {
+      "ja": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 16.13,
+            "prefill_tps": 134.8,
+            "decode_tps": 108.7,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\base_w9\\ja_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.47,
+            "prefill_tps": 117.29,
+            "decode_tps": 110.4,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\base_w9\\ja_r2.logits",
+            "kld": 0.001301,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 126.05,
+        "mean_dec": 109.55,
+        "mean_wall": 16.3,
+        "all_top1": true,
+        "max_kld": 0.001301,
+        "all_exact": false
+      },
+      "code": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.95,
+            "prefill_tps": 121.77,
+            "decode_tps": 141.25,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\base_w9\\code_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.03,
+            "prefill_tps": 108.15,
+            "decode_tps": 137.43,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\base_w9\\code_r2.logits",
+            "kld": 0.002229,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 114.96,
+        "mean_dec": 139.34,
+        "mean_wall": 15.99,
+        "all_top1": true,
+        "max_kld": 0.002229,
+        "all_exact": false
+      },
+      "p16k": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 21.43,
+            "prefill_tps": 2302.06,
+            "decode_tps": 139.99,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\base_w9\\p16k_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 21.17,
+            "prefill_tps": 2295.07,
+            "decode_tps": 140.6,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\base_w9\\p16k_r2.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          }
+        ],
+        "mean_pf": 2298.57,
+        "mean_dec": 140.3,
+        "mean_wall": 21.3,
+        "all_top1": true,
+        "max_kld": 0.0,
+        "all_exact": true
+      }
+    }
+  },
+  "combo_core3": {
+    "env": {
+      "STRATA_GDN_CHUNK": "2",
+      "STRATA_GGUF_HEADER_CACHE": "1",
+      "STRATA_GDN_NAN_GUARD": "1"
+    },
+    "cases": {
+      "ja": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 16.04,
+            "prefill_tps": 117.56,
+            "decode_tps": 112.5,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3\\ja_r1.logits",
+            "kld": 0.003635,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.28,
+            "prefill_tps": 131.07,
+            "decode_tps": 111.34,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3\\ja_r2.logits",
+            "kld": 0.000287,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 124.31,
+        "mean_dec": 111.92,
+        "mean_wall": 16.16,
+        "all_top1": true,
+        "max_kld": 0.003635,
+        "all_exact": false
+      },
+      "code": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.91,
+            "prefill_tps": 120.27,
+            "decode_tps": 137.72,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3\\code_r1.logits",
+            "kld": 0.007272,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 15.79,
+            "prefill_tps": 111.4,
+            "decode_tps": 142.01,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3\\code_r2.logits",
+            "kld": 0.003236,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 115.84,
+        "mean_dec": 139.87,
+        "mean_wall": 15.85,
+        "all_top1": true,
+        "max_kld": 0.007272,
+        "all_exact": false
+      },
+      "p16k": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 21.35,
+            "prefill_tps": 2302.03,
+            "decode_tps": 137.81,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3\\p16k_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 21.13,
+            "prefill_tps": 2300.33,
+            "decode_tps": 138.8,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3\\p16k_r2.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          }
+        ],
+        "mean_pf": 2301.18,
+        "mean_dec": 138.31,
+        "mean_wall": 21.24,
+        "all_top1": true,
+        "max_kld": 0.0,
+        "all_exact": true
+      }
+    }
+  },
+  "combo_core3_zen5": {
+    "env": {
+      "STRATA_GDN_CHUNK": "2",
+      "STRATA_GGUF_HEADER_CACHE": "1",
+      "STRATA_GDN_NAN_GUARD": "1",
+      "STRATA_ZEN5_6WORKERS": "1"
+    },
+    "cases": {
+      "ja": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.94,
+            "prefill_tps": 134.72,
+            "decode_tps": 111.44,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_zen5\\ja_r1.logits",
+            "kld": 0.001525,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.28,
+            "prefill_tps": 121.6,
+            "decode_tps": 115.99,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_zen5\\ja_r2.logits",
+            "kld": 0.00171,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 128.16,
+        "mean_dec": 113.72,
+        "mean_wall": 16.11,
+        "all_top1": true,
+        "max_kld": 0.00171,
+        "all_exact": false
+      },
+      "code": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.77,
+            "prefill_tps": 108.95,
+            "decode_tps": 143.82,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_zen5\\code_r1.logits",
+            "kld": 0.004261,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 15.82,
+            "prefill_tps": 114.32,
+            "decode_tps": 135.41,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_zen5\\code_r2.logits",
+            "kld": 0.010496,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 111.63,
+        "mean_dec": 139.62,
+        "mean_wall": 15.79,
+        "all_top1": true,
+        "max_kld": 0.010496,
+        "all_exact": false
+      },
+      "p16k": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 21.39,
+            "prefill_tps": 2304.96,
+            "decode_tps": 138.32,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_zen5\\p16k_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 21.18,
+            "prefill_tps": 2296.41,
+            "decode_tps": 138.9,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_zen5\\p16k_r2.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          }
+        ],
+        "mean_pf": 2300.68,
+        "mean_dec": 138.61,
+        "mean_wall": 21.29,
+        "all_top1": true,
+        "max_kld": 0.0,
+        "all_exact": true
+      }
+    }
+  },
+  "combo_core3_qsa64": {
+    "env": {
+      "STRATA_GDN_CHUNK": "2",
+      "STRATA_GGUF_HEADER_CACHE": "1",
+      "STRATA_GDN_NAN_GUARD": "1",
+      "STRATA_QSA_SEL_BATCH": "64"
+    },
+    "cases": {
+      "ja": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.85,
+            "prefill_tps": 117.67,
+            "decode_tps": 117.44,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_qsa64\\ja_r1.logits",
+            "kld": 0.003638,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.04,
+            "prefill_tps": 106.34,
+            "decode_tps": 116.32,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_qsa64\\ja_r2.logits",
+            "kld": 0.002201,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 112.0,
+        "mean_dec": 116.88,
+        "mean_wall": 15.95,
+        "all_top1": true,
+        "max_kld": 0.003638,
+        "all_exact": false
+      },
+      "code": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.73,
+            "prefill_tps": 116.35,
+            "decode_tps": 138.18,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_qsa64\\code_r1.logits",
+            "kld": 0.00311,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 15.52,
+            "prefill_tps": 116.01,
+            "decode_tps": 138.98,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_qsa64\\code_r2.logits",
+            "kld": 0.005895,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 116.18,
+        "mean_dec": 138.58,
+        "mean_wall": 15.62,
+        "all_top1": true,
+        "max_kld": 0.005895,
+        "all_exact": false
+      },
+      "p16k": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 21.42,
+            "prefill_tps": 2240.13,
+            "decode_tps": 137.39,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_qsa64\\p16k_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 21.25,
+            "prefill_tps": 2246.72,
+            "decode_tps": 139.25,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_qsa64\\p16k_r2.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          }
+        ],
+        "mean_pf": 2243.43,
+        "mean_dec": 138.32,
+        "mean_wall": 21.34,
+        "all_top1": true,
+        "max_kld": 0.0,
+        "all_exact": true
+      }
+    }
+  },
+  "combo_core3_dp4a": {
+    "env": {
+      "STRATA_GDN_CHUNK": "2",
+      "STRATA_GGUF_HEADER_CACHE": "1",
+      "STRATA_GDN_NAN_GUARD": "1",
+      "STRATA_DP4A_LDS_PAD": "1"
+    },
+    "cases": {
+      "ja": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 16.01,
+            "prefill_tps": 114.41,
+            "decode_tps": 111.48,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_dp4a\\ja_r1.logits",
+            "kld": 0.003816,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.28,
+            "prefill_tps": 118.38,
+            "decode_tps": 113.8,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_dp4a\\ja_r2.logits",
+            "kld": 0.001161,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 116.39,
+        "mean_dec": 112.64,
+        "mean_wall": 16.15,
+        "all_top1": true,
+        "max_kld": 0.003816,
+        "all_exact": false
+      },
+      "code": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 16.0,
+            "prefill_tps": 98.54,
+            "decode_tps": 134.25,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_dp4a\\code_r1.logits",
+            "kld": 0.009234,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 15.9,
+            "prefill_tps": 119.51,
+            "decode_tps": 139.39,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_dp4a\\code_r2.logits",
+            "kld": 0.001825,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 109.03,
+        "mean_dec": 136.82,
+        "mean_wall": 15.95,
+        "all_top1": true,
+        "max_kld": 0.009234,
+        "all_exact": false
+      },
+      "p16k": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 21.49,
+            "prefill_tps": 2272.71,
+            "decode_tps": 138.21,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_dp4a\\p16k_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 21.08,
+            "prefill_tps": 2297.66,
+            "decode_tps": 138.79,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_core3_dp4a\\p16k_r2.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          }
+        ],
+        "mean_pf": 2285.18,
+        "mean_dec": 138.5,
+        "mean_wall": 21.28,
+        "all_top1": true,
+        "max_kld": 0.0,
+        "all_exact": true
+      }
+    }
+  },
+  "combo_all6": {
+    "env": {
+      "STRATA_GDN_CHUNK": "2",
+      "STRATA_GGUF_HEADER_CACHE": "1",
+      "STRATA_GDN_NAN_GUARD": "1",
+      "STRATA_ZEN5_6WORKERS": "1",
+      "STRATA_QSA_SEL_BATCH": "64",
+      "STRATA_DP4A_LDS_PAD": "1"
+    },
+    "cases": {
+      "ja": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 16.05,
+            "prefill_tps": 136.38,
+            "decode_tps": 108.47,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_all6\\ja_r1.logits",
+            "kld": 0.000173,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 16.43,
+            "prefill_tps": 123.74,
+            "decode_tps": 111.12,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_all6\\ja_r2.logits",
+            "kld": 0.002204,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 130.06,
+        "mean_dec": 109.8,
+        "mean_wall": 16.24,
+        "all_top1": true,
+        "max_kld": 0.002204,
+        "all_exact": false
+      },
+      "code": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 15.86,
+            "prefill_tps": 119.31,
+            "decode_tps": 141.37,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_all6\\code_r1.logits",
+            "kld": 0.002766,
+            "top1": true,
+            "exact": false
+          },
+          {
+            "rc": 0,
+            "wall_s": 15.97,
+            "prefill_tps": 110.05,
+            "decode_tps": 136.94,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_all6\\code_r2.logits",
+            "kld": 0.005819,
+            "top1": true,
+            "exact": false
+          }
+        ],
+        "mean_pf": 114.68,
+        "mean_dec": 139.16,
+        "mean_wall": 15.91,
+        "all_top1": true,
+        "max_kld": 0.005819,
+        "all_exact": false
+      },
+      "p16k": {
+        "runs": [
+          {
+            "rc": 0,
+            "wall_s": 21.58,
+            "prefill_tps": 2257.39,
+            "decode_tps": 138.83,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_all6\\p16k_r1.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          },
+          {
+            "rc": 0,
+            "wall_s": 21.23,
+            "prefill_tps": 2259.01,
+            "decode_tps": 136.21,
+            "logits_path": "K:\\Strata\\bench-results\\opt_sweep_phase2\\combo_all6\\p16k_r2.logits",
+            "kld": 0.0,
+            "top1": true,
+            "exact": true
+          }
+        ],
+        "mean_pf": 2258.2,
+        "mean_dec": 137.52,
+        "mean_wall": 21.41,
+        "all_top1": true,
+        "max_kld": 0.0,
+        "all_exact": true
+      }
+    }
+  }
+}

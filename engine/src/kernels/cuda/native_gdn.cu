@@ -176,7 +176,7 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     const float scale = 1.0f / sqrtf(float(S));
     static const bool nan_guard = [] {
         const char* e = std::getenv("STRATA_GDN_NAN_GUARD");
-        return e != nullptr && e[0] == '1';
+        return e == nullptr || e[0] != '0';
     }();
     static const bool readonly = [] {
         const char* e = std::getenv("STRATA_GDN_READONLY");

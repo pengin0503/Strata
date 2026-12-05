@@ -1,5 +1,7 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/core/alesha_v3_loop.hpp"
+#include "strata/kernels/alesha_v3_kernels.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -652,6 +654,146 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
     doorbell_reset(*s.db);
     uint32_t expected = 0;
+
+    // ---- Jason Titus alesha-v3 recurrent-depth loop path (default OFF; T=1 bypassed above).
+    // When s.alesha_loop is nullptr or !is_active(), the stock path below runs unchanged (byte-identical).
+    if (s.alesha_loop != nullptr && s.alesha_loop->is_active()) {
+        if (g.n_layers != strata::loop::alesha_v3::kNumLayers ||
+            g.hc != strata::loop::alesha_v3::kNumStreams ||
+            g.n_embd != strata::loop::alesha_v3::kHiddenDim) {
+            err = "session_loop: alesha-v3 requires Qwen4-35B-A3B geometry (n_layers=40, hc=4, n_embd=2048)";
+            return false;
+        }
+        const size_t r_bytes = static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
+        auto run_gpu_layer = [&](int l, std::string& lerr) -> bool {
+            const cudaError_t le = cudaGraphLaunch(gr.execs[l], cs);
+            if (le != cudaSuccess) {
+                lerr = "session_loop: alesha-v3 launch pre[" + std::to_string(l) + "]: " + cudaGetErrorString(le);
+                return false;
+            }
+            cudaEventRecord(probe, cs);
+            const uint32_t want = ++expected;
+            bool rang = false;
+            volatile uint32_t* const seq = s.db->h_seq;
+            for (;;) {
+                const cudaError_t q = cudaEventQuery(probe);
+                if (!rang && *seq >= want) rang = true;
+                if (q == cudaSuccess) break;
+                if (q != cudaErrorNotReady) {
+                    lerr = "session_loop: alesha-v3 query at layer " + std::to_string(l) + ": " + cudaGetErrorString(q);
+                    return false;
+                }
+                if (rang) break;
+                STRATA_SPIN_PAUSE();
+            }
+            strata_load_fence();
+            if (!rang) {
+                lerr = "session_loop: alesha-v3 layer " + std::to_string(l) + " ended without ringing";
+                return false;
+            }
+            if (hits != nullptr) hits(user, cs, HitPhase::Launch, s.db->h_ids, k);
+            if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, k, y_miss);
+            cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
+            if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
+            const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
+            if (pe != cudaSuccess) {
+                lerr = "session_loop: alesha-v3 launch post[" + std::to_string(l) + "]: " + cudaGetErrorString(pe);
+                return false;
+            }
+            return true;
+        };
+        if (s.alesha_gpu != nullptr && s.alesha_gpu->base != nullptr) {
+            const int T = s.alesha_loop->passes();
+            const auto& cfg = s.alesha_loop->adapter().config();
+            for (int l = 0; l < strata::loop::alesha_v3::kCoreStartLayer; ++l) {
+                if (!run_gpu_layer(l, err)) return false;
+            }
+            cudaMemcpyAsync(s.alesha_gpu->a_prelude, s.R, r_bytes, cudaMemcpyDeviceToDevice, cs);
+            for (int pass = 0; pass < T; ++pass) {
+                if (pass >= 1) {
+                    if (!strata::kernels::alesha_v3_gpu_workspace_entry(
+                            *s.alesha_gpu, cfg, s.alesha_gpu->s_prev, s.alesha_gpu->a_prelude, pass, T, s.R, cs, err))
+                        return false;
+                }
+                for (int l = strata::loop::alesha_v3::kCoreStartLayer; l < strata::loop::alesha_v3::kCoreEndLayer; ++l) {
+                    if (!run_gpu_layer(l, err)) return false;
+                    if (pass >= 1) {
+                        const int m_idx = strata::loop::alesha_v3::mixer_index_for_layer(l);
+                        if (m_idx >= 0) {
+                            if (!strata::kernels::alesha_v3_gpu_cross_pass_mixer(
+                                    *s.alesha_gpu, cfg, m_idx, s.R, s.alesha_gpu->s_prev, pass, T, s.R, cs, err))
+                                return false;
+                        }
+                    }
+                }
+                cudaMemcpyAsync(s.alesha_gpu->s_prev, s.R, r_bytes, cudaMemcpyDeviceToDevice, cs);
+            }
+            for (int l = strata::loop::alesha_v3::kCoreEndLayer; l < strata::loop::alesha_v3::kNumLayers; ++l) {
+                if (!run_gpu_layer(l, err)) return false;
+            }
+            if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: alesha-v3 GPU final sync"; return false; }
+            return true;
+        }
+        std::vector<float> h_R(strata::loop::alesha_v3::kStateDim, 0.0f);
+        if (cudaMemcpyAsync(h_R.data(), s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "session_loop: alesha-v3 initial R D2H failed";
+            return false;
+        }
+        auto run_single_layer = [&](int l, int /*pass_idx*/, int /*state_slot*/, float* R_host, std::string& lerr) -> bool {
+            if (cudaMemcpyAsync(s.R, R_host, r_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                lerr = "session_loop: alesha-v3 R H2D failed at layer " + std::to_string(l);
+                return false;
+            }
+            const cudaError_t le = cudaGraphLaunch(gr.execs[l], cs);
+            if (le != cudaSuccess) {
+                lerr = "session_loop: alesha-v3 launch pre[" + std::to_string(l) + "]: " + cudaGetErrorString(le);
+                return false;
+            }
+            cudaEventRecord(probe, cs);
+            const uint32_t want = ++expected;
+            bool rang = false;
+            volatile uint32_t* const seq = s.db->h_seq;
+            for (;;) {
+                const cudaError_t q = cudaEventQuery(probe);
+                if (!rang && *seq >= want) rang = true;
+                if (q == cudaSuccess) break;
+                if (q != cudaErrorNotReady) {
+                    lerr = "session_loop: alesha-v3 query at layer " + std::to_string(l) + ": " + cudaGetErrorString(q);
+                    return false;
+                }
+                if (rang) break;
+                STRATA_SPIN_PAUSE();
+            }
+            strata_load_fence();
+            if (!rang) {
+                lerr = "session_loop: alesha-v3 layer " + std::to_string(l) + " ended without ringing";
+                return false;
+            }
+            if (hits != nullptr) hits(user, cs, HitPhase::Launch, s.db->h_ids, k);
+            if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, k, y_miss);
+            cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
+            if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
+            const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
+            if (pe != cudaSuccess) {
+                lerr = "session_loop: alesha-v3 launch post[" + std::to_string(l) + "]: " + cudaGetErrorString(pe);
+                return false;
+            }
+            if (cudaMemcpyAsync(R_host, s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                cudaStreamSynchronize(cs) != cudaSuccess) {
+                lerr = "session_loop: alesha-v3 R D2H failed after layer " + std::to_string(l);
+                return false;
+            }
+            return true;
+        };
+        if (!s.alesha_loop->execute_40_layers(h_R.data(), run_single_layer, err)) return false;
+        if (cudaMemcpyAsync(s.R, h_R.data(), r_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "session_loop: alesha-v3 final R H2D failed";
+            return false;
+        }
+        return true;
+    }
 
     // **`pre[0]` IS LAUNCHED BEFORE THE LOOP SO EVERY ITERATION HAS THE SAME SHAPE**: poll the ring that
     // `pre[l]` published, run the pool on it, combine, then start layer `l+1`'s `pre`.

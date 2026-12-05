@@ -74,6 +74,8 @@
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/alesha_v3_loop.hpp"
+#include "strata/kernels/alesha_v3_kernels.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
@@ -6170,6 +6172,45 @@ int main(int argc, char** argv) {
         return 1;
     }
     void* const main_cs = (void*) main_stream;
+
+    // Optional alesha-v3 looped core runtime (default OFF; T=1/OFF leaves ss.alesha_* == nullptr)
+    strata::loop::alesha_v3::AleshaV3LoopRuntime alesha_rt;
+    strata::kernels::AleshaV3DeviceArena alesha_arena;
+    struct AleshaGpuGuard {
+        void* ptr = nullptr;
+        ~AleshaGpuGuard() { if (ptr) cudaFree(ptr); }
+    } alesha_gpu_guard;
+    {
+        auto alesha_sw = strata::loop::alesha_v3::RuntimeSwitches::from_env();
+        bool alesha_mtp = !o.mtp.empty();
+        std::string alesha_err;
+        if (!strata::loop::alesha_v3::parse_cli_args(argc, argv, alesha_sw, alesha_mtp, alesha_err)) {
+            std::fprintf(stderr, "strata generate: alesha-v3 args: %s\n", alesha_err.c_str());
+            return 2;
+        }
+        alesha_mtp = alesha_mtp || !o.mtp.empty();
+        strata::loop::alesha_v3::LoadReport alesha_rep;
+        if (!alesha_rt.init(alesha_sw, alesha_mtp, alesha_err, &alesha_rep)) {
+            std::fprintf(stderr, "strata generate: alesha-v3 init: %s\n", alesha_err.c_str());
+            return 2;
+        }
+        if (alesha_rt.is_active()) {
+            const size_t total_bytes = strata::kernels::alesha_v3_gpu_total_bytes();
+            if (cudaMalloc(&alesha_gpu_guard.ptr, total_bytes) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: alesha-v3 cudaMalloc (%zu bytes) failed\n", total_bytes);
+                return 1;
+            }
+            if (!strata::kernels::alesha_v3_gpu_upload(alesha_rt.adapter(), alesha_gpu_guard.ptr, total_bytes,
+                                                       alesha_arena, main_cs, alesha_err)) {
+                std::fprintf(stderr, "strata generate: alesha-v3 gpu upload: %s\n", alesha_err.c_str());
+                return 1;
+            }
+            ss.alesha_loop = &alesha_rt;
+            ss.alesha_gpu  = &alesha_arena;
+            std::fprintf(stderr, "strata generate: alesha-v3 active (passes=%d, gpu_arena=%.2f MiB, tensors=%zu)\n",
+                         alesha_rt.passes(), (double) total_bytes / (1024.0 * 1024.0), alesha_rep.active_tensors_loaded);
+        }
+    }
 
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
     // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
