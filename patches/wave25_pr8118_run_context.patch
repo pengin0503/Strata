@@ -1,0 +1,90 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 7315c16..2e1bca7 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -830,8 +830,8 @@ class StrataEngine:
+         self.log_path = log
+         self.proc, self.pump, self.log = None, None, None
+         self.ended, self.unloaded = True, True
+-        ctx_flag = "--max-context" if "--max-context" in args else "--context"
+-        self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
++        from strata_control import run_context
++        self.max_context = run_context.context_tokens({"args": args}) or 4096
+         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
+         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
+         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+diff --git a/terminal/setup.py b/terminal/setup.py
+index e7e1b8f..1327c39 100644
+--- a/terminal/setup.py
++++ b/terminal/setup.py
+@@ -8029,9 +8029,9 @@ def choices_from_config(cfg_path: Path) -> dict:
+         d = special_fams[own]
+         size = next((m for m in sizes_of_family(d) if m.lower() == tag[len(d["tag"]):].lower()), None)
+         a = cfg.get("args", [])
+-        ctx = a[a.index("--max-context") + 1] if "--max-context" in a and a.index("--max-context") + 1 < len(a) else None
++        from strata_control import run_context as _rc
+         vis = cfg.get("vision")
+-        return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
++        return {"family": own, "model": size, "context": _rc.context_tokens(cfg), "kv": None,
+                 "vision": ("yes" if "--vision" in a else "none") if (d.get("hy4") or d.get("inkling")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
+                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
+@@ -8047,7 +8047,7 @@ def choices_from_config(cfg_path: Path) -> dict:
+     esp = val("--control-vector-scaled")
+     esp_path = esp.rsplit(":", 1)[0] if esp else None
+     return {"family": family, "model": model if model in MODELS else None,
+-            "context": int(val("--max-context")) if val("--max-context") else None,
++            "context": __import__("strata_control.run_context", fromlist=["context_tokens"]).context_tokens(cfg),
+             "kv": val("--kv") if val("--kv") in ("int8", "q4_0") else None,
+             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
+             "esp": ("on" if Path(esp_path).name == ESP_VECTOR.name else esp_path) if esp_path else "off",
+diff --git a/terminal/strata_cli/launch/cmd.py b/terminal/strata_cli/launch/cmd.py
+index e0cffe7..e4dcbe5 100644
+--- a/terminal/strata_cli/launch/cmd.py
++++ b/terminal/strata_cli/launch/cmd.py
+@@ -790,14 +790,8 @@ def running_launches() -> list[dict]:
+ 
+ 
+ def _cfg_context(cfg: dict) -> int | None:
+-    args = [str(x) for x in cfg.get("args") or []]
+-    flag = "--context" if cfg.get("arch") == "hy4-flash" else "--max-context"
+-    if flag in args and args.index(flag) + 1 < len(args):
+-        try:
+-            return int(args[args.index(flag) + 1])
+-        except ValueError:
+-            return None
+-    return None
++    from strata_control import run_context
++    return run_context.context_tokens(cfg)
+ 
+ 
+ def launch_info(name: str | None = None) -> dict | None:
+diff --git a/terminal/strata_control/models.py b/terminal/strata_control/models.py
+index 773407b..f5f56d9 100644
+--- a/terminal/strata_control/models.py
++++ b/terminal/strata_control/models.py
+@@ -164,9 +164,8 @@ def _missing_parts(report: dict) -> list[dict]:
+ 
+ 
+ def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
+-    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--max-context")
+-    context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
+-        context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
++    from . import run_context
++    context_tokens = run_context.context_tokens(cfg)
+     backend = cfg.get("backend")
+     row = {"id": model_id, "name": _short(cfg.get("model_name")) or model_id,
+            "source_config": str(path), "source_sha256": hashlib.sha256(raw).hexdigest(),
+diff --git a/terminal/tools/strata_mcp.py b/terminal/tools/strata_mcp.py
+index e7da3e1..3bff353 100644
+--- a/terminal/tools/strata_mcp.py
++++ b/terminal/tools/strata_mcp.py
+@@ -965,7 +965,7 @@ class Strata:
+         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
+         plan = self.removal_plan(path)
+         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
+-                "context": int(val("--max-context")) if str(val("--max-context") or "").isdigit() else None,
++                "context": __import__("strata_control.run_context", fromlist=["context_tokens"]).context_tokens(cfg),
+                 "kv": val("--kv"), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
+                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
+                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
