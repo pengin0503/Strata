@@ -1,0 +1,55 @@
+{
+  "pin_dma": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 18.27,
+      "prefill_tps": 3581.63,
+      "decode_tps": 149.97,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  },
+  "pin_dma_ring256": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 18.22,
+      "prefill_tps": 3603.39,
+      "decode_tps": 145.49,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  },
+  "pf8192": {
+    "p16k": {
+      "rc": 0,
+      "wall_s": 18.13,
+      "prefill_tps": 3976.93,
+      "decode_tps": 139.86,
+      "kld": 0.0,
+      "top1": true,
+      "exact": true
+    }
+  },
+  "hc_persist": {
+    "ja": {
+      "rc": 0,
+      "wall_s": 15.99,
+      "prefill_tps": 138.76,
+      "decode_tps": 116.55,
+      "kld": 0.003439,
+      "top1": true,
+      "exact": false
+    },
+    "code": {
+      "rc": 0,
+      "wall_s": 15.83,
+      "prefill_tps": 116.69,
+      "decode_tps": 140.74,
+      "kld": 0.001711,
+      "top1": true,
+      "exact": false
+    }
+  }
+}
