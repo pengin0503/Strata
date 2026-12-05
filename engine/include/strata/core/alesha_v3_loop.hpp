@@ -118,9 +118,34 @@ struct PassSlot {
     int r_eff = 0;
 };
 
+// Computes clamped pass / remaining-pass embedding slot indices for pass_idx >= 1.
 PassSlot compute_pass_slot(int pass_idx, int total_passes, int max_trained_slot) noexcept;
+
+// Maps (global_layer in [0..39], pass_idx in [0..T-1]) to an isolated GDN/QSA state slot.
 int state_slot_for(int global_layer, int pass_idx) noexcept;
+
+// Per-pass GDN / QSA state-arena planner for multi-pass core isolation (L12..L27).
+// Qwen4-35B-A3B has 30 GDN layers + 10 QSA layers (every 4th: L3,7,11,15,19,23,27,31,35,39).
+// Within Core L12..L27 (16 layers): 12 GDN layers + 4 QSA layers (L15, 19, 23, 27).
+// For max_passes = 3: 30 + 2*12 = 54 GDN slots and 10 + 2*4 = 18 QSA pools (matching aiordanescu/Strata).
+struct AleshaV3StateLayout {
+    int max_passes      = 1;
+    int total_gdn_slots = 30;
+    int total_qsa_pools = 10;
+
+    static AleshaV3StateLayout for_max_passes(int max_passes) noexcept;
+    static bool is_qsa_layer(int global_layer) noexcept;
+    int gdn_slot(int global_layer, int pass_idx) const noexcept;
+    int qsa_pool(int global_layer, int pass_idx) const noexcept;
+};
+
+// Parses --alesha-v3-* CLI flags (plus detects --mtp for mutual exclusion).
+bool parse_cli_args(int argc, const char* const* argv, RuntimeSwitches& sw, bool& mtp_requested, std::string& err);
+
+// Returns mixer index in [0..3] for global_layer in {15, 19, 23, 27}, or -1 otherwise.
 int mixer_index_for_layer(int global_layer) noexcept;
+
+// Exact FP32 per-stream GroupedRMSNorm over H=4, D=2048 (S=8192).
 void grouped_rms_norm_f32(const float* x, const float* weight, float* out, float eps = kRmsEps) noexcept;
 
 class AleshaV3Adapter {
@@ -159,6 +184,8 @@ private:
 class AleshaV3LoopRuntime {
 public:
     using LayerStepFn = std::function<bool(int global_layer, int pass_idx, int state_slot, float* R_8192, std::string& err)>;
+    using BatchedLayerStepFn =
+        std::function<bool(int global_layer, int pass_idx, int state_slot, int n_tokens, float* R_batch_Tx8192, std::string& err)>;
 
     bool init(const RuntimeSwitches& sw, bool mtp_enabled, std::string& err, LoadReport* report = nullptr);
     bool set_passes(int total_passes, bool mtp_enabled, std::string& err);
@@ -166,7 +193,6 @@ public:
 
     bool is_enabled() const noexcept { return switches_.enabled; }
     int passes() const noexcept { return switches_.loop_passes; }
-
     bool is_active() const noexcept {
         return switches_.enabled && adapter_.is_loaded() && switches_.loop_passes > 1;
     }
@@ -175,6 +201,12 @@ public:
     AleshaV3Adapter& mutable_adapter() noexcept { return adapter_; }
 
     bool execute_40_layers(float* R_8192, const LayerStepFn& step_fn, std::string& err) const;
+
+    // Batched prefill driver on [n_tokens, 8192] (row-major per token).
+    bool execute_40_layers_batched(int n_tokens,
+                                   float* R_batch_Tx8192,
+                                   const BatchedLayerStepFn& step_fn,
+                                   std::string& err) const;
 
 private:
     RuntimeSwitches switches_;
