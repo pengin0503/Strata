@@ -13,7 +13,8 @@ double CostModel::step_ms(int k, bool mtp) const {
     const double u = distinct_ratio[n - 1];
     const double uses_per_expert = (double) n / u;
     const double cpu = (1.0 - hit_rate) * cpu_all_miss_ms * u * (1.0 + extra_use_cost * (uses_per_expert - 1.0));
-    const double draft = k * (mtp ? mtp_draft_ms : lookup_draft_ms);
+    const int kc = std::clamp(k, 0, K_MAX);
+    const double draft = kc * (mtp ? mtp_draft_ms : lookup_draft_ms);
     return dense + cpu + sync_ms + draft;
 }
 
@@ -55,7 +56,7 @@ Choice Controller::choose(int lookup_available, int lookup_match, bool mtp_ready
 }
 
 void Controller::observe(const Choice& c, int accepted, int lookup_match) {
-    if (c.source == Source::None || c.k <= 0) return;
+    if (c.source == Source::None || c.k <= 0 || c.k > K_MAX) return;
     accepted = std::clamp(accepted, 0, c.k);
     // Positions 0..accepted-1 were accepted given their prefix; position `accepted` (if drafted) was rejected.
     const int seen = std::min(c.k, accepted + 1);

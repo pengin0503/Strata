@@ -25,8 +25,9 @@ inline std::vector<UbTreeNode> ubtree_prune_to_budget(const std::vector<UbTreeNo
     std::vector<size_t> order(candidates.size());
     for (size_t i = 0; i < candidates.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        if (candidates[a].depth == 0) return true;
-        if (candidates[b].depth == 0) return false;
+        const bool ra = (candidates[a].depth == 0);
+        const bool rb = (candidates[b].depth == 0);
+        if (ra != rb) return ra;
         return candidates[a].log_prob > candidates[b].log_prob;
     });
     std::vector<UbTreeNode> kept;
