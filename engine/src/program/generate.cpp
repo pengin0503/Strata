@@ -8793,7 +8793,16 @@ int main(int argc, char** argv) {
         // such limit, so there the whole arena is pinned (#253).  STRATA_ARENA_PIN_GIB overrides both ways.
         const int pin_env = strata::core::arena_pin_cap_gib();   // -1 unset, -2 "auto" (#243, Windows sliced pin)
         const bool pin_wddm_cap = pin_env < 0 && (o.expert_cache_remote[0] > 0 || multi_gpu) && under_wddm();
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        // Wave 21 (RX 7800 XT / WDDM): at 128K+ context, cap sliced prefix pinning to 11 GiB so verify staging
+        // never hits pinned-memory-exhausted; at <=64K context keep full sliced pin (13 GiB) for peak DMA speed.
+        const bool pin_wddm_longctx_cap = pin_env < 0 && !pin_wddm_cap && under_wddm() && o.max_context >= 131072;
+        const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30
+                                 : pin_wddm_cap ? (8ull << 30)
+                                 : pin_wddm_longctx_cap ? (11ull << 30) : 0;
+#else
         const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (8ull << 30) : 0;
+#endif
         if (pin_env >= 0)
             std::fprintf(stderr, "strata generate: STRATA_ARENA_PIN_GIB=%d: %s\n", pin_env,
                          pin_env == 0 ? "the whole expert arena is pinned" : "the expert arena's pinning is capped");
@@ -8814,11 +8823,10 @@ int main(int argc, char** argv) {
         size_t pin_nonres = 0;                               // (how many of them are the non-resident estimate)
         const char* pn_env = std::getenv("STRATA_PIN_BY_NEED");
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
-        // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
-        const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
-                                         !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && o.peer_device < 1 &&
-                                         !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
+        // Wave 21: pin-by-need registered 0 ranges (0 MiB) on RX 7800 XT under WDDM, leaving all prefill/adaptive-tier
+        // expert transfers unpinned. Default OFF so sliced prefix pinning (13 GiB at <=64K, 11 GiB at 128K+) runs by
+        // default (+9.5% 16K decode, +17.2% 128K prefill). STRATA_PIN_BY_NEED=1 still opts in explicitly.
+        const bool pn_wddm_hip_default = false;
 #else
         const bool pn_wddm_hip_default = false;
 #endif

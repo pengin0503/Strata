@@ -1,0 +1,16 @@
+{
+  "p16k_32k": {
+    "rc": 0,
+    "wall_s": 18.97,
+    "prefill_tps": 3848.57,
+    "decode_tps": 64.05,
+    "arena_line": "strata generate: expert arena: locked 1069 MiB via working-set minimum + VirtualLock; cudaHostRegister of the whole arena FAILED (invalid argument); 37 slices pinned (13 GiB); large pages refused for 15521021952 B (GetLargePageMinimum=2097152, VirtualAlloc error 1314); using 4 KB pages"
+  },
+  "needle_128k": {
+    "rc": 0,
+    "wall_s": 41.29,
+    "prefill_tps": 3639.23,
+    "decode_tps": 111.3,
+    "arena_line": "strata generate: expert arena: locked 3681 MiB via working-set minimum + VirtualLock; cudaHostRegister limited to 11 GiB by the engine (multi-GPU under WDDM, or remote experts); 30 slices pinned (10 GiB); large pages refused for 15521021952 B (GetLargePageMinimum=2097152, VirtualAlloc error 1314); using 4 KB pages"
+  }
+}

@@ -224,3 +224,15 @@
 - `n_embd=2048` (`XB=64`) 向けに `IQ3_XXS/IQ3_S/IQ4_XS` 対応の `expdec_gu_64_kernel` を opt-in (`STRATA_EXPDEC_Q4LITE=1`) で実装・ビルド・実測した。
 - 実機ログ上、Qwen4 本体 40 層は `expdec_gu` に到達する手前の `STRATA_EXPERT_V2` / `STRATA_WMMA_UNSLOTH` 経路で既に処理されており、`expdec` がフォールバックしていたのは MTP ドラフト層 (`type 2 = Q4_0`) のみであった。
 - 不要コードを残さないため `engine/src/kernels/cuda/iq_kernels.cu` の変更はリバートした。
+
+---
+
+## 14. Wave 21: Windows HIP 既定スライスピン留め & 128K 自動 11 GiB キャップ実装
+
+- **変更ファイル**: `engine/src/program/generate.cpp`
+- **実装内容**:
+  - Windows HIP (`STRATA_USE_HIP && _WIN32`) で `0 ranges (0 MiB)` になっていた `pn_wddm_hip_default` を既定 OFF とし、プレフィックス・スライスピン留め（32K 以下: 13 GiB）を既定 ON 化（`STRATA_PIN_BY_NEED=1` で明示 opt-in 可能）。
+  - `max_context >= 131072` の長文実行時のみ自動で `pin_limit = 11 GiB` キャップを適用し、128K verify バッファの `pinned-memory-exhausted` を防止。
+- **追加環境変数なし実測結果（`--prefill 8192 --mtp mtp-rt-q4 --spec 3`）**:
+  - **128K (`96K needle`)**: Prefill **3,639.23 tok/s**（Wave 9 比 **+18.5%**）、Decode **111.30 tok/s**（Wave 9 比 **+11.2%**）、自動 `11 GiB` キャップ（30 slices / 10 GiB）適用確認。
+  - **32K (`p16k`)**: Prefill **3,848.57 tok/s**、自動 `13 GiB` ピン留め（37 slices）適用確認。
