@@ -1,0 +1,274 @@
+// Single-Flight WDDM VRAM Mutual-Exclusion Supervisor (Default OFF)
+// Hardware target: Windows 11 + RX 7800 XT (16 GB VRAM / 15,408 MiB WDDM budget) + 32 GB DDR5
+// Invariants:
+//   - Gated behind STRATA_WDDM_VRAM_SUPERVISOR=1 (default OFF -> zero overhead, zero child helpers)
+//   - Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) prevents orphaned GPU workers on host crash
+//   - 2-sample RX 7800 XT quiescence gate (<=512 MiB dedicated & <=128 MiB shared)
+//   - Qwen4-only PLaMo 3 Translate 2B sidecar auto-stop whenever switching to Gemma 4 / non-Qwen4
+
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+
+const MIB = 1024 * 1024;
+
+export const JOB_BRIDGE_CS = `
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class StrataJobBridge {
+  [StructLayout(LayoutKind.Sequential)] struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+    public uint LimitFlags; public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+    public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct IO_COUNTERS {
+    public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+  }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObjectW(IntPtr lpAttr, string lpName);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint len);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProc);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr hJob, uint exitCode);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+  static readonly Dictionary<string, IntPtr> Jobs = new Dictionary<string, IntPtr>();
+  public static bool Assign(string slot, uint pid) {
+    Terminate(slot);
+    IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
+    if (hJob == IntPtr.Zero) return false;
+    var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+    info.BasicLimitInformation.LimitFlags = 0x00002000u; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (!SetInformationJobObject(hJob, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))) { CloseHandle(hJob); return false; }
+    IntPtr hProc = OpenProcess(0x0101u, false, pid); // PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    if (hProc == IntPtr.Zero) { CloseHandle(hJob); return false; }
+    bool ok = AssignProcessToJobObject(hJob, hProc);
+    CloseHandle(hProc);
+    if (!ok) { CloseHandle(hJob); return false; }
+    Jobs[slot] = hJob;
+    return true;
+  }
+  public static bool Terminate(string slot) {
+    if (!Jobs.TryGetValue(slot, out IntPtr hJob)) return false;
+    Jobs.Remove(slot);
+    TerminateJobObject(hJob, 1u);
+    CloseHandle(hJob);
+    return true;
+  }
+  public static void TerminateAll() {
+    foreach (var k in new List<string>(Jobs.Keys)) Terminate(k);
+  }
+}`;
+
+export function isQwen4Target({ model, config, arch } = {}) {
+  const hay = [model, arch, config?.arch, config?.family, config?.model_name].filter(Boolean).join(' ');
+  return /qwen4/i.test(hay);
+}
+
+export function isGemma4Target({ model, config, arch } = {}) {
+  const hay = [model, arch, config?.arch, config?.family, config?.model_name].filter(Boolean).join(' ');
+  return /gemma[-_ ]?4/i.test(hay);
+}
+
+export function createWddmVramSupervisor({
+  env = process.env,
+  platform = process.platform,
+  fetcher = typeof fetch === 'function' ? fetch : null,
+  spawnFn = spawn,
+  spawnSyncFn = spawnSync,
+  sampleVramFn = null,
+  sleepFn = ms => new Promise(r => setTimeout(r, ms)),
+  nowFn = () => Date.now(),
+} = {}) {
+  const enabled = env.STRATA_WDDM_VRAM_SUPERVISOR === '1';
+  const dedicatedMaxMiB = Number(env.STRATA_WDDM_DEDICATED_MAX_MIB ?? 512);
+  const sharedMaxMiB = Number(env.STRATA_WDDM_SHARED_MAX_MIB ?? 128);
+  const requiredSamples = Math.max(1, Number(env.STRATA_WDDM_QUIESCE_SAMPLES ?? 2));
+  const intervalMs = Math.max(10, Number(env.STRATA_WDDM_QUIESCE_INTERVAL_MS ?? 500));
+  const timeoutMs = Math.max(100, Number(env.STRATA_WDDM_QUIESCE_TIMEOUT_MS ?? 15000));
+  const adapterMatch = String(env.STRATA_WDDM_ADAPTER_MATCH ?? 'RX 7800 XT');
+  const plamoStopUrl = env.STRATA_PLAMO3_STOP_URL ? String(env.STRATA_PLAMO3_STOP_URL) : '';
+  const plamoPidFile = env.STRATA_PLAMO3_PID_FILE ? String(env.STRATA_PLAMO3_PID_FILE) : '';
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      withSingleFlight: async (_owner, fn) => fn(),
+      attachEnginePid: async () => false,
+      attachPlamo3Pid: async () => false,
+      terminateEngineSlot: async () => false,
+      stopPlamo3: async () => ({ stopped: false, reason: 'disabled' }),
+      waitForVramQuiescence: async () => ({ quiescent: true, skipped: true }),
+      status: () => ({ enabled: false }),
+      shutdown: async () => {},
+    };
+  }
+
+  let chain = Promise.resolve();
+  let activeOwner = null;
+  let lastQuiescence = null;
+  let lastPlamoStop = null;
+  const attachedSlots = new Map();
+  let jobBridge = null;
+
+  function ensureJobBridge() {
+    if (platform !== 'win32') return null;
+    if (jobBridge && !jobBridge.killed && jobBridge.exitCode == null) return jobBridge;
+    const ps = [
+      'Add-Type -TypeDefinition @\'',
+      JOB_BRIDGE_CS,
+      '\'@',
+      'while (($line = [Console]::In.ReadLine()) -ne $null) {',
+      '  $parts = $line.Split(" ")',
+      '  if ($parts[0] -eq "ASSIGN" -and $parts.Length -ge 3) { [void][StrataJobBridge]::Assign($parts[1], [uint32]$parts[2]) }',
+      '  elseif ($parts[0] -eq "TERMINATE" -and $parts.Length -ge 2) { [void][StrataJobBridge]::Terminate($parts[1]) }',
+      '  elseif ($parts[0] -eq "CLOSE") { [StrataJobBridge]::TerminateAll(); break }',
+      '}',
+      '[StrataJobBridge]::TerminateAll()',
+    ].join('\n');
+    jobBridge = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true,
+    });
+    return jobBridge;
+  }
+
+  function withSingleFlight(owner, fn) {
+    const run = async () => {
+      activeOwner = owner;
+      try {
+        return await fn();
+      } finally {
+        activeOwner = null;
+      }
+    };
+    const next = chain.then(run, run);
+    chain = next.catch(() => {});
+    return next;
+  }
+
+  async function attachPid(slot, pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    attachedSlots.set(slot, pid);
+    const bridge = ensureJobBridge();
+    if (bridge?.stdin?.writable) {
+      bridge.stdin.write(`ASSIGN ${slot} ${pid}\n`);
+      return true;
+    }
+    return false;
+  }
+
+  async function terminateSlot(slot) {
+    const pid = attachedSlots.get(slot);
+    attachedSlots.delete(slot);
+    if (jobBridge?.stdin?.writable) {
+      jobBridge.stdin.write(`TERMINATE ${slot}\n`);
+    }
+    if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
+      try { spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
+      return true;
+    }
+    return Boolean(pid);
+  }
+
+  async function stopPlamo3(reason, meta = {}) {
+    let stopped = false;
+    if (plamoStopUrl && fetcher) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 2000);
+        await fetcher(plamoStopUrl, { method: 'POST', signal: ctrl.signal });
+        clearTimeout(t);
+        stopped = true;
+      } catch {}
+    }
+    if (await terminateSlot('plamo3')) stopped = true;
+    if (plamoPidFile && existsSync(plamoPidFile)) {
+      try {
+        const pid = Number(readFileSync(plamoPidFile, 'utf8').trim());
+        if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
+          spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          stopped = true;
+        }
+        unlinkSync(plamoPidFile);
+      } catch {}
+    }
+    lastPlamoStop = { stopped, reason, meta, at: nowFn() };
+    return lastPlamoStop;
+  }
+
+  async function defaultSampleVram() {
+    if (platform !== 'win32') return { luid: 'non-win32', dedicatedMiB: 0, sharedMiB: 0 };
+    const ps = `$m = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage,SharedUsage | ConvertTo-Json -Compress; Write-Output $m`;
+    const res = spawnSyncFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    const raw = JSON.parse((res.stdout || '[]').trim() || '[]');
+    const list = Array.isArray(raw) ? raw : [raw];
+    const picked = list.find(r => String(r?.Name ?? '').includes(adapterMatch)) ?? list[0] ?? {};
+    return {
+      luid: String(picked.Name ?? 'unknown'),
+      dedicatedMiB: Number(picked.DedicatedUsage ?? 0) / MIB,
+      sharedMiB: Number(picked.SharedUsage ?? 0) / MIB,
+    };
+  }
+
+  async function waitForVramQuiescence({ reason = 'pre-load', targetModel = '' } = {}) {
+    const start = nowFn();
+    const sampler = sampleVramFn ?? defaultSampleVram;
+    let streak = 0;
+    let last = { luid: 'unknown', dedicatedMiB: Infinity, sharedMiB: Infinity };
+
+    while (true) {
+      last = await sampler({ adapterMatch, reason, targetModel });
+      if (last.dedicatedMiB <= dedicatedMaxMiB && last.sharedMiB <= sharedMaxMiB) {
+        streak += 1;
+        if (streak >= requiredSamples) {
+          lastQuiescence = { ...last, samples: streak, quiescent: true, reason, targetModel };
+          return lastQuiescence;
+        }
+      } else {
+        streak = 0;
+      }
+      if (nowFn() - start >= timeoutMs) {
+        throw new Error(
+          `WDDM_VRAM_NOT_QUIESCENT: ${last.luid} dedicated=${last.dedicatedMiB.toFixed(1)} MiB (max ${dedicatedMaxMiB}), ` +
+          `shared=${last.sharedMiB.toFixed(1)} MiB (max ${sharedMaxMiB})`
+        );
+      }
+      await sleepFn(intervalMs);
+    }
+  }
+
+  async function shutdown() {
+    await stopPlamo3('host-shutdown');
+    for (const slot of [...attachedSlots.keys()]) await terminateSlot(slot);
+    if (jobBridge?.stdin?.writable) {
+      try { jobBridge.stdin.write('CLOSE\n'); jobBridge.stdin.end(); } catch {}
+    }
+    jobBridge = null;
+  }
+
+  return {
+    enabled: true,
+    withSingleFlight,
+    attachEnginePid: (slot, pid) => attachPid(slot, pid),
+    attachPlamo3Pid: pid => attachPid('plamo3', pid),
+    terminateEngineSlot: slot => terminateSlot(slot),
+    stopPlamo3,
+    waitForVramQuiescence,
+    status: () => ({
+      enabled: true,
+      activeOwner,
+      thresholds: { dedicatedMaxMiB, sharedMaxMiB, requiredSamples, intervalMs, timeoutMs, adapterMatch },
+      attachedSlots: [...attachedSlots.keys()],
+      lastQuiescence,
+      lastPlamoStop,
+    }),
+    shutdown,
+  };
+}
