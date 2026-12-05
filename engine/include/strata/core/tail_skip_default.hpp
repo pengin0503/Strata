@@ -11,10 +11,17 @@ namespace strata::core {
 /// The rank when STRATA_ROUTE_TAIL_SKIP is not set.
 constexpr int kTailSkipUnsetRank = 0;
 
-/// The rank an environment text means: not set -> kTailSkipUnsetRank; a whole number from 1 to 9 -> itself; anything else (0, empty, text,
-/// a number outside 1..9) -> 0, as before.
+/// The rank an environment text means: not set -> kTailSkipUnsetRank (or STRATA_MOE_DECOUPLED_K1 when opt-in decoupled routing is active,
+/// so zero-weight tail ranks >= k1 skip PCIe & CPU miss execution automatically); a whole number from 1 to 9 -> itself; anything else -> 0.
 inline int tail_skip_rank_from_text(const char* text) {
-    if (text == nullptr) return kTailSkipUnsetRank;
+    if (text == nullptr) {
+        const char* dec_k1 = std::getenv("STRATA_MOE_DECOUPLED_K1");
+        if (dec_k1 != nullptr) {
+            const int k1 = std::atoi(dec_k1);
+            if (k1 > 0 && k1 < 10) return k1;
+        }
+        return kTailSkipUnsetRank;
+    }
     const int r = std::atoi(text);
     return r > 0 && r < 10 ? r : 0;
 }
