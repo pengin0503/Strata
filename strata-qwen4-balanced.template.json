@@ -1,0 +1,66 @@
+{
+  "family": "qwen4",
+  "model_name": "Qwen4-35B-A3B-Balanced-JA",
+  "exe": "K:\\Strata\\engine\\build\\strata-q4-lite.exe",
+  "lib_dirs": [
+    "K:\\Strata\\engine\\build"
+  ],
+  "port": 8095,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.05,
+    "presence_penalty": 0.0
+  },
+  "env": {
+    "GPU_MAX_HW_QUEUES": "1",
+    "STRATA_HIP_WMMA": "1",
+    "STRATA_RESIDENT_PIN": "1",
+    "STRATA_PARTIAL_PIN": "1",
+    "STRATA_PARTIAL_PIN_GIB": "13.42",
+    "STRATA_SSD_KEEPALIVE": "0",
+    "STRATA_MIN_SAVE_TOKENS": "1000000000",
+    "STRATA_ROOT_RESTORE": "0",
+    "STRATA_QWEN4_JA_PROXY": "0",
+    "STRATA_JA_PROXY_UPSTREAM": "http://127.0.0.1:8096/v1",
+    "STRATA_Q4_KV_KEEP_MAPPED": "0",
+    "STRATA_Q4_WDDM_DXGI_BUDGET": "0",
+    "STRATA_Q4_STRICT_VISION_GATE": "0",
+    "STRATA_Q4_VISION_COMPAT": "0",
+    "STRATA_Q4_PRESERVE_USER_SPEC": "0"
+  },
+  "args": [
+    "--serve",
+    "--pack", "K:\\Models\\Qwen4-35B-A3B-Balanced\\Qwen4-35B-A3B-Balanced.strata",
+    "--ple-gguf", "K:\\Models\\Qwen4-35B-A3B-Balanced\\Qwen4-35B-A3B-PLE-Q4.gguf",
+    "--ple-io", "ram",
+    "--resident-experts",
+    "--stream-token",
+    "--native-head-gguf", "K:\\Models\\Qwen4-35B-A3B-Balanced\\output-head-ja-q8_0.gguf",
+    "--mtp", "K:\\Models\\Qwen4-35B-A3B-Balanced\\Qwen4-35B-A3B-MTP.strata",
+    "--spec", "3",
+    "--max-context", "131072",
+    "--kv", "int8",
+    "--kv-streaming", "off",
+    "--conversation-cache-mib", "1024",
+    "--expert-cache", "auto",
+    "--vram-reserve-mib", "1280",
+    "--pcie-mode", "kernel",
+    "--pool-workers", "7",
+    "--top-k", "20",
+    "--min-p", "0.05"
+  ],
+  "user_args": [
+    "--ple-io", "ram",
+    "--resident-experts",
+    "--stream-token",
+    "--native-head-gguf", "K:\\Models\\Qwen4-35B-A3B-Balanced\\output-head-ja-q8_0.gguf",
+    "--kv-streaming", "off",
+    "--vram-reserve-mib", "1280",
+    "--pcie-mode", "kernel",
+    "--pool-workers", "7",
+    "--top-k", "20",
+    "--min-p", "0.05"
+  ]
+}
