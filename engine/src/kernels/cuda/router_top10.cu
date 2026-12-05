@@ -403,6 +403,106 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
 }
 #endif
 
+
+// STRATA_MOE_DECOUPLED_K1 / STRATA_MOE_DECOUPLED_K2 (opt-in, default OFF):
+// Decoupled Reference-Set Renormalization (Chen & Yao, arXiv:2609.04575).
+// Executes top-k1 experts while normalizing weights by the softmax probability mass of the top-k2 experts:
+//   w_i = p_(i) / max(sum_{j < k2} p_(j), 2**-14)  for 0 <= i < k1,  and  0.0f for k1 <= i < k.
+// Preserves the exact [n_tokens, k] output ABI so downstream MoE execution and HIP/CUDA graphs stay untouched.
+__global__ void router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                                        int k1, int k2, int* __restrict__ ids, float* __restrict__ weights) {
+    extern __shared__ unsigned char s_raw[];
+    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+    unsigned char* s_taken = s_raw;
+    double* s_ex = (double*) (s_raw + taken_bytes);
+    __shared__ float s_red[RT_MAX_THREADS / 32];
+    __shared__ int s_rid[RT_MAX_THREADS / 32];
+    __shared__ double s_sum;
+    __shared__ double s_ref_sum;
+
+    const int t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    const float* l = logits + (size_t) t * n_expert;
+
+    float mx = -INFINITY;
+    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    if ((tid & 31) == 0) s_red[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        const int nw = (nt + 31) >> 5;
+        float v = (tid < nw) ? s_red[tid] : -INFINITY;
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        if (tid == 0) s_red[0] = v;
+    }
+    __syncthreads();
+    mx = s_red[0];
+
+    for (int e = tid; e < n_expert; e += nt) s_ex[e] = exp((double) l[e] - (double) mx);
+    __syncthreads();
+    if (tid == 0) {
+        double sum = 0.0;
+        for (int e = 0; e < n_expert; ++e) sum += s_ex[e];
+        s_sum = sum;
+        s_ref_sum = 0.0;
+    }
+    __syncthreads();
+    const float inv = (float) (1.0 / s_sum);
+    float* s_p = (float*) (s_ex + n_expert);
+    for (int e = tid; e < n_expert; e += nt) {
+        s_p[e] = (float) (s_ex[e] * inv);
+        s_taken[e] = 0;
+    }
+    __syncthreads();
+
+    const int k_scan = (k2 > k ? k2 : k);
+    for (int i = 0; i < k_scan; ++i) {
+        float bv = -INFINITY;
+        int bi = n_expert;
+        for (int e = tid; e < n_expert; e += nt) {
+            if (s_taken[e]) continue;
+            const float pe = s_p[e];
+            if (pe > bv) { bv = pe; bi = e; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((tid & 31) == 0) { s_red[tid >> 5] = bv; s_rid[tid >> 5] = bi; }
+        __syncthreads();
+        if (tid < 32) {
+            const int nw = (nt + 31) >> 5;
+            float v = (tid < nw) ? s_red[tid] : -INFINITY;
+            int ix = (tid < nw) ? s_rid[tid] : n_expert;
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, v, off);
+                const int oi = __shfl_down_sync(0xffffffffu, ix, off);
+                if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+            }
+            if (tid == 0 && ix < n_expert) {
+                s_taken[ix] = 1;
+                if (i < k) {
+                    ids[(size_t) t * k + i] = ix;
+                    weights[(size_t) t * k + i] = (i < k1) ? v : 0.0f;
+                }
+                if (i < k2) s_ref_sum += (double) v;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const double sc = fmax(s_ref_sum, 6.103515625e-05);       // 2**-14
+        for (int i = 0; i < k1; ++i)
+            weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+        for (int i = k1; i < k; ++i)
+            weights[(size_t) t * k + i] = 0.0f;
+    }
+}
+
 }  // namespace
 
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
@@ -421,6 +521,41 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
+    // Opt-in Decoupled Reference-Set Renormalization (arXiv:2609.04575), strictly default OFF.
+    static const int dec_k1_env = [] {
+        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int dec_k2_env = [] {
+        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K2");
+        return v ? std::atoi(v) : 0;
+    }();
+    if ((dec_k1_env > 0 || dec_k2_env > 0) && n_tokens > 0 && n_expert > 0 && k > 0 && k <= 64) {
+        const int k1 = (dec_k1_env > 0 && dec_k1_env <= k) ? dec_k1_env : k;
+        int k2 = (dec_k2_env > 0) ? dec_k2_env : k;
+        if (k2 < k1) k2 = k1;
+        if (k2 > n_expert) k2 = n_expert;
+        int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
+        threads = (threads + 31) & ~31;
+        const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+        const size_t smem =
+            taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
+        router_decoupled_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, k1, k2, ids, weights);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "router_decoupled launch: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        if (stream == nullptr) {
+            const cudaError_t s = cudaDeviceSynchronize();
+            if (s != cudaSuccess) {
+                std::fprintf(stderr, "router_decoupled: %s\n", cudaGetErrorString(s));
+                std::exit(1);
+            }
+        }
+        return;
+    }
 #if defined(__HIPCC__)
     {
 #if defined(STRATA_HIP_GFX906)
