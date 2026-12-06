@@ -12,64 +12,131 @@
 //     s   = max(sum(w), 2**-14)                   ggml_clamp(..., 2**-14, INF)
 //     return ids, w / s
 //
-// The two-step structure matters and is not cosmetic: computing softmax over the selected subset instead is
-// mathematically identical (softmax is shift-invariant) but it moves the renormalisation, and the CLAMP is
-// part of the renormalisation.  Reproducing the gather form is what makes the clamp land in the same place.
-//
-// WHY THIS IS NO LONGER "NAIVE BY DESIGN", AND WHAT THE OLD REASONING GOT WRONG.
-//
-// The first version was ONE THREAD PER TOKEN: k passes over the experts, each pass recomputing
-// `exp((double) l[e] - mx)` for every expert.  Its comment justified that with
-//
-//     "5,120 operations per token against 2.36e9 weights of expert matvec - three orders of magnitude smaller
-//      than the thing it feeds, so the simplest correct version is also fast enough"
-//
-// **That is a statement about OPERATION COUNT and it says nothing about TIME, because all 5,120 operations were
-// on ONE THREAD while the matvec has thousands.**  Measured (round 218, stage-by-stage inside one block):
-//
-//     moe_layer   4.077 ms      router_top10   3.387 ms      bf16 gemv   0.270 ms
-//
-// 3.39 ms per layer x 48 layers = 163 ms of a 289 ms token - **56% of the whole forward pass, in a kernel that
-// reads 2.6 MB.**  It was invisible in `router_top10_parity` because that test runs the kernel ONCE and checks
-// the right ids, and invisible in every per-layer test for the same reason.
-//
-// WHAT IS PARALLELISED AND WHAT IS DELIBERATELY NOT:
-//
-//   * the MAX is a tree reduction of `fmaxf`, which is exact and order-independent - bit-identical to the
-//     serial scan it replaces;
-//   * the 512 EXPONENTIALS are computed ONCE each, in parallel.  The old kernel computed them ELEVEN TIMES
-//     (once for the softmax, then again inside every one of the k passes).  This is where the 3.4 ms was;
-//   * the DOUBLE SUM is still accumulated on ONE thread in ASCENDING order.  512 double adds is about a
-//     microsecond and it keeps the accumulation order - and therefore the last bits - identical to the
-//     reference-faithful serial version.  Parallelising it would be a free speedup and a silent change to the
-//     values, and the exp was the cost, not this;
-//   * the SELECTION is by RANK rather than by k repeated maxima:
-//
-//         rank(e) = #{ f : p[f] > p[e] }  +  #{ f < e : p[f] == p[e] }
-//
-//     which IS "stable descending argsort, ties by ascending index" - the same order the repeated-maximum loop
-//     produced - computed in ONE parallel pass over the experts instead of k serial ones.  It is O(n^2)
-//     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
-//     version was O(k*n) with a serial `exp` inside.
+// PR #19 Wave 2 (W2-05): ROCm 10.2 64-bit kWarpFullMask, Wave32 __launch_bounds__, <= 65536 B/CU LDS static checks,
+// deduplicated warp/block argmax & max reductions, deterministic lowest-index tie-breaking, and NaN-safe softmax
+// normalization (Delta-KLD = 0).
 #include "strata/kernels/router_top10.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::kernels {
 namespace {
 
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
 constexpr int RT_MAX_THREADS = 512;
+constexpr double kRouterRenormFloor = 6.103515625e-05;  // 2**-14
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr std::size_t kRouterStaticLdsBytes =
+    (RT_MAX_THREADS / 32u) * (sizeof(float) + sizeof(int)) + 2u * sizeof(double);
+constexpr std::size_t kRouter512DynLdsBytes =
+    ((512u + 15u) & ~15u) + 512u * sizeof(double) + 512u * sizeof(float);
+static_assert(kRouterStaticLdsBytes + kRouter512DynLdsBytes <= kGfx1101MaxLdsBytes,
+              "router_top10 512-expert LDS exceeds gfx1101 65536 B/CU budget");
+
+__device__ __forceinline__ float warp_max_f(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(kWarpFullMask, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_max_f(float v, float* s_red, int tid, int nt) {
+    v = warp_max_f(v);
+    if ((tid & 31) == 0) s_red[tid >> 5] = v;
+    __syncthreads();
+    if (tid < 32) {
+        const int nw = (nt + 31) >> 5;
+        float r = (tid < nw) ? s_red[tid] : -INFINITY;
+        r = warp_max_f(r);
+        if (tid == 0) s_red[0] = r;
+    }
+    __syncthreads();
+    return s_red[0];
+}
+
+__device__ __forceinline__ void warp_argmax_down(float& bv, int& bi) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(kWarpFullMask, bv, off);
+        const int oi = __shfl_down_sync(kWarpFullMask, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ void warp_argmax_xor(float& bv, int& bi) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(kWarpFullMask, bv, off);
+        const int oi = __shfl_xor_sync(kWarpFullMask, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ void block_argmax(float bv, int bi, float* s_red, int* s_rid, int tid, int nt,
+                                             int n_expert, float& out_v, int& out_i) {
+    warp_argmax_down(bv, bi);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = bv;
+        s_rid[tid >> 5] = bi;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int nw = (nt + 31) >> 5;
+        float v = (tid < nw) ? s_red[tid] : -INFINITY;
+        int ix = (tid < nw) ? s_rid[tid] : n_expert;
+        warp_argmax_down(v, ix);
+        if (tid == 0) {
+            out_v = v;
+            out_i = ix;
+        }
+    }
+}
+
+__device__ __forceinline__ double safe_exp_shifted(float logit, float mx) {
+    return (isfinite(logit) && isfinite(mx)) ? exp((double) logit - (double) mx) : 0.0;
+}
+
+__device__ __forceinline__ float safe_inv_sum(double sum) {
+    return (isfinite(sum) && sum > 0.0) ? (float) (1.0 / sum) : 0.0f;
+}
+
+__device__ __forceinline__ double safe_renorm_denom(double s) {
+    return (isfinite(s) && s > kRouterRenormFloor) ? s : kRouterRenormFloor;
+}
+
+__device__ __forceinline__ void renormalize_row_safe(float* row_w, int k, int k_active, double ref_sum) {
+    const double sc = safe_renorm_denom(ref_sum);
+    for (int i = 0; i < k_active; ++i) {
+        const float wi = row_w[i];
+        row_w[i] = isfinite(wi) ? (float) ((double) wi / sc) : 0.0f;
+    }
+    for (int i = k_active; i < k; ++i) row_w[i] = 0.0f;
+}
 
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
-__global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights) {
-    // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
-    // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
+__global__ void __launch_bounds__(RT_MAX_THREADS)
+router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                    int* __restrict__ ids, float* __restrict__ weights) {
+    // `s_taken` is first so the other two keep their alignment without an offset parameter.
     extern __shared__ unsigned char s_raw[];
     const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
     unsigned char* s_taken = s_raw;
@@ -84,117 +151,72 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     const int nt = blockDim.x;
     const float* l = logits + (size_t) t * n_expert;
 
-    // ---- softmax over ALL experts, for stability: the max.  A tree of `fmaxf` is EXACT and order-independent,
-    // so this is bit-identical to the serial scan.
+    // Max over all finite logits (exact, order-independent tree reduction).
     float mx = -INFINITY;
-    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
-    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
-    if ((tid & 31) == 0) s_red[tid >> 5] = mx;
-    __syncthreads();
-    if (tid < 32) {
-        const int nw = (nt + 31) >> 5;
-        float v = (tid < nw) ? s_red[tid] : -INFINITY;
-        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
-        if (tid == 0) s_red[0] = v;
+    for (int e = tid; e < n_expert; e += nt) {
+        const float v = l[e];
+        if (isfinite(v)) mx = fmaxf(mx, v);
     }
-    __syncthreads();
-    mx = s_red[0];
+    mx = block_max_f(mx, s_red, tid, nt);
 
-    // ---- THE 512 EXPONENTIALS, ONCE EACH AND IN PARALLEL.  `exp` in double is software-emulated on this die
-    // and was 5,632 serial calls before; it is 512 parallel ones now.
-    for (int e = tid; e < n_expert; e += nt) s_ex[e] = exp((double) l[e] - (double) mx);
+    // Exponentials once each, in parallel.
+    for (int e = tid; e < n_expert; e += nt) s_ex[e] = safe_exp_shifted(l[e], mx);
     __syncthreads();
 
-    // ---- the sum, ascending, on one thread: see the note above on why this is NOT parallelised.
+    // Ascending double sum on thread 0 to preserve reference summation order.
     if (tid == 0) {
         double sum = 0.0;
         for (int e = 0; e < n_expert; ++e) sum += s_ex[e];
         s_sum = sum;
     }
     __syncthreads();
-    const float inv = (float) (1.0 / s_sum);
+    const float inv = safe_inv_sum(s_sum);
 
-    // ---- the selection, by rank.  `p[e] = (float)(s_ex[e] * inv)` reproduces the old expression exactly:
-    // `(float)(exp((double) l[e] - (double) mx) * inv)` with `inv` a FLOAT.
-    // ---- p[] ONCE.  The rank loop below compares every expert against every other, so computing
-    // `(float) (s_ex[f] * inv)` INSIDE it did **512 x 512 = 262,144** double multiplies and float converts per
-    // token per layer instead of 512 - and a consumer die runs FP64 at a small fraction of FP32, which is why
-    // this was worth more than the branch.  The shared load stays either way; the ARITHMETIC is what goes.
-    //
-    // THIS IS BIT-IDENTICAL, not merely equivalent: `p[e]` is the same expression it was, computed once instead
-    // of 513 times, and the comparisons then see exactly the same floats.
     float* s_p = (float*) (s_ex + n_expert);
-    for (int e = tid; e < n_expert; e += nt) s_p[e] = (float) (s_ex[e] * inv);
-    __syncthreads();
-
-    // ================================ THE SELECTION, IN k PASSES ================================
-    //
-    // **THE RANK-BY-COUNTING LOOP COMPARED EVERY EXPERT AGAINST EVERY OTHER**: 512 x 512 = 262,144 shared
-    // loads and compares per token per layer, to choose ten things out of 512 - measured at 34.35 us, 63% of
-    // `moe_route`'s accounted cost and the largest single item in the R3 plan.  The comment above records that
-    // the FP64 ARITHMETIC inside that loop was hoisted out once already ("262,144 double multiplies per token
-    // per layer instead of 512"); **the O(n^2) STRUCTURE was left, and it is the structure that costs.**
-    //
-    // `k` passes of a block-wide argmax is 10 x 512 = 5,120 compares - **51x less work** - and it produces the
-    // SAME ORDER.  That is the whole correctness argument: scanning `e` ascending with a strict `>` keeps the
-    // LOWEST index on a tie, which is exactly the rule the rank loop spelled out as
-    // `else if (f < e && pf == pe) ++rank`.  A stable descending top-k, ties by index.
-    for (int e = tid; e < n_expert; e += nt) s_taken[e] = 0;
-    __syncthreads();
-
-    for (int i = 0; i < k; ++i) {
-        float bv = -INFINITY;
-        int bi = n_expert;               // a sentinel that loses to every real index
-        for (int e = tid; e < n_expert; e += nt) {
-            if (s_taken[e]) continue;
-            const float pe = s_p[e];
-            if (pe > bv) { bv = pe; bi = e; }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if ((tid & 31) == 0) { s_red[tid >> 5] = bv; s_rid[tid >> 5] = bi; }
-        __syncthreads();
-        if (tid < 32) {
-            const int nw = (nt + 31) >> 5;
-            float v = (tid < nw) ? s_red[tid] : -INFINITY;
-            int ix = (tid < nw) ? s_rid[tid] : n_expert;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, v, off);
-                const int oi = __shfl_down_sync(0xffffffffu, ix, off);
-                if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
-            }
-            if (tid == 0 && ix < n_expert) {
-                ids[(size_t) t * k + i] = ix;
-                weights[(size_t) t * k + i] = v;
-                s_taken[ix] = 1;
-            }
-        }
-        __syncthreads();
+    for (int e = tid; e < n_expert; e += nt) {
+        s_p[e] = (float) (s_ex[e] * inv);
+        s_taken[e] = 0;
     }
     __syncthreads();
 
-    // ---- renormalise, with ggml's lower clamp.  Order preserved.
+    // k passes of deterministic block-wide argmax (ties broken by ascending expert index).
+    for (int i = 0; i < k; ++i) {
+        float bv = -INFINITY;
+        int bi = n_expert;
+        for (int e = tid; e < n_expert; e += nt) {
+            if (s_taken[e]) continue;
+            const float pe = s_p[e];
+            if (pe > bv || (pe == bv && e < bi)) { bv = pe; bi = e; }
+        }
+        float win_v = -INFINITY;
+        int win_i = n_expert;
+        block_argmax(bv, bi, s_red, s_rid, tid, nt, n_expert, win_v, win_i);
+        if (tid == 0 && win_i < n_expert) {
+            ids[(size_t) t * k + i] = win_i;
+            weights[(size_t) t * k + i] = win_v;
+            s_taken[win_i] = 1;
+        }
+        __syncthreads();
+    }
+
+    // Renormalise with ggml's 2**-14 lower clamp (order preserved, NaN-safe).
     if (tid == 0) {
+        float* row_w = weights + (size_t) t * k;
         double s = 0.0;
-        for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
-        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
-        for (int i = 0; i < k; ++i)
-            weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+        for (int i = 0; i < k; ++i) {
+            const float wi = row_w[i];
+            if (isfinite(wi)) s += (double) wi;
+        }
+        renormalize_row_safe(row_w, k, k, s);
     }
 }
 
 
 #if defined(STRATA_HIP_GFX906)
-// AMD (wave64): the same routing in ONE wavefront per token.  The block-wide kernel above spends its time in
-// barriers - 10 selection passes with two __syncthreads each over 8 logical warps - not in arithmetic (43 us per
-// token on gfx906).  Here every lane holds up to RW_PER probabilities in registers and each pass is a 64-lane
-// butterfly argmax: no LDS round trip, no block barrier.  Bit-identical to the kernel above: fmaxf trees are
-// exact, the exponentials and the (float) products are the same expressions, the sum stays one serial ascending
-// scan, and the argmax keeps the lowest index on a tie (a total order, so the butterfly's association is free).
+// AMD (wave64): the same routing in ONE wavefront per token.
 constexpr int RW_PER = 8;   // n_expert <= 64 * 8
+static_assert(64u * RW_PER * sizeof(double) + sizeof(double) <= kGfx1101MaxLdsBytes,
+              "router_top10_wave_kernel LDS exceeds 65536 B/CU budget");
 __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __restrict__ logits, int n_tokens,
                                                                int n_expert, int k, int* __restrict__ ids,
                                                                float* __restrict__ weights) {
@@ -210,14 +232,14 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
     for (int j = 0; j < RW_PER; ++j) {
         const int e = lane + 64 * j;
         lv[j] = e < n_expert ? l[e] : -INFINITY;
-        mx = fmaxf(mx, lv[j]);
+        if (isfinite(lv[j])) mx = fmaxf(mx, lv[j]);
     }
 #pragma unroll
     for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 64));
 #pragma unroll
     for (int j = 0; j < RW_PER; ++j) {
         const int e = lane + 64 * j;
-        if (e < n_expert) s_ex[e] = exp((double) lv[j] - (double) mx);
+        if (e < n_expert) s_ex[e] = safe_exp_shifted(lv[j], mx);
     }
     __syncthreads();
     if (lane == 0) {
@@ -226,7 +248,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
         s_sum = sum;
     }
     __syncthreads();
-    const float inv = (float) (1.0 / s_sum);
+    const float inv = safe_inv_sum(s_sum);
     float p[RW_PER];
 #pragma unroll
     for (int j = 0; j < RW_PER; ++j) {
@@ -254,34 +276,25 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
         if (lane == 0) { ids[(size_t) t * k + i] = bi; weights[(size_t) t * k + i] = bv; }
     }
     if (lane == 0) {
+        float* row_w = weights + (size_t) t * k;
         double s = 0.0;
-        for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
-        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
-        for (int i = 0; i < k; ++i)
-            weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+        for (int i = 0; i < k; ++i) {
+            const float wi = row_w[i];
+            if (isfinite(wi)) s += (double) wi;
+        }
+        renormalize_row_safe(row_w, k, k, s);
     }
 }
 #endif  // STRATA_HIP_GFX906
 
 #if defined(__HIPCC__)
-// ---- S6, AMD: the same router, BIT-IDENTICAL, without its serial parts. Measured on RDNA4 (gfx1201) the kernel
-// above took 39 us per call in decode (16% of the GPU's decode time): the ascending double sum is 512 dependent FP64
-// adds (~50 cycles each there), the ten selection passes are 20 block barriers, and the renormalisation re-reads its
-// ten weights from global memory one by one.  Here:
-//   * the sum's ONLY use is inv = (float) (1.0 / sum).  Every term is positive and the largest is exactly 1
-//     (exp(0)), so the serial sum and any other summation order both lie within 2^-43 (relative) of the exact sum
-//     (|serial - exact| <= 511u, |tree - exact| <= 21u, u = 2^-53).  1.0 / x and the float cast are monotone: when
-//     the bracket [tree (1 - 2^-40), tree (1 + 2^-40)] maps to ONE float, that float is the serial sum's.  Otherwise
-//     (about 1 row in 1000 in the parity test, or a non-finite sum) thread 0 runs the serial sum as before;
-//   * the selection runs on wave 0 alone with the probabilities in registers (16 per lane): the largest p with the
-//     lowest index on ties is unique, so the butterfly finds the same expert as the block reduction did;
-//   * the renormalisation sums the ten weights in rank order from registers and divides them in parallel.
-// Same expressions, same operands: the ids and weights are bitwise those of router_top10_kernel (hip_router_fast
-// checks it on 65,536 rows with ties, near-ties, NaN rows and the forced serial path). STRATA_HIP_ROUTER_OLD=1: the
-// kernel above.
+// ---- S6, AMD: bit-identical router without serial bottlenecks on Wave32 (gfx1101 / gfx1201).
+// Uses a certified FP64 bracket for `inv = (float)(1.0 / sum)` (falling back to the serial sum on borderline or
+// non-finite rows), Wave32 register butterfly argmax on wave 0, and register-order renormalization.
 template <bool FORCE_SERIAL>
-__global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                         int* __restrict__ ids, float* __restrict__ weights) {
+__global__ void __launch_bounds__(RT_MAX_THREADS)
+router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                         int* __restrict__ ids, float* __restrict__ weights) {
     extern __shared__ unsigned char s_raw[];
     const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
     double* s_ex = (double*) (s_raw + taken_bytes);
@@ -293,27 +306,24 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int nt = blockDim.x, nw = (nt + 31) >> 5;
     const float* l = logits + (size_t) t * n_expert;
-    // the max: as router_top10_kernel (exact, order-independent)
+
+    // Exact max over finite logits.
     float mx = -INFINITY;
-    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
-    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
-    if (lane == 0) s_red[warp] = mx;
-    __syncthreads();
-    if (tid < 32) {
-        float v = (tid < nw) ? s_red[tid] : -INFINITY;
-        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
-        if (tid == 0) s_red[0] = v;
+    for (int e = tid; e < n_expert; e += nt) {
+        const float v = l[e];
+        if (isfinite(v)) mx = fmaxf(mx, v);
     }
-    __syncthreads();
-    mx = s_red[0];
-    // the exponentials (the same expression), and a tree sum of them for the bracket
+    mx = block_max_f(mx, s_red, tid, nt);
+
+    // Exponentials and tree sum for the certified bracket.
     double part = 0.0;
     for (int e = tid; e < n_expert; e += nt) {
-        const double x = exp((double) l[e] - (double) mx);
+        const double x = safe_exp_shifted(l[e], mx);
         s_ex[e] = x;
         part += x;
     }
-    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xffffffffu, part, off);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(kWarpFullMask, part, off);
     if (lane == 0) s_dred[warp] = part;
     __syncthreads();
     double tot = 0.0;
@@ -323,17 +333,18 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     float inv;
     if (!FORCE_SERIAL && tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {
         inv = f_lo;
-    } else {   // block-uniform (every thread computed the same tot): the serial sum, exactly as router_top10_kernel
+    } else {
         if (tid == 0) {
             double sum = 0.0;
             for (int e = 0; e < n_expert; ++e) sum += s_ex[e];
-            s_inv = (float) (1.0 / sum);
+            s_inv = safe_inv_sum(sum);
         }
         __syncthreads();
         inv = s_inv;
     }
     if (warp != 0) return;
-    // wave 0: lane holds experts lane + 32 j; p is router_top10_kernel's expression
+
+    // Wave 0: lane holds experts lane + 32*j.
     constexpr int PER = 16;
     float pv[PER];
     unsigned live = 0;
@@ -347,70 +358,55 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     int my_id = 0, nsel = 0;
     for (int i = 0; i < k; ++i) {
         float bv = -INFINITY;
-        int bi = n_expert;   // a sentinel that loses to every real index
+        int bi = n_expert;
 #pragma unroll
-        for (int j = 0; j < PER; ++j)
-            if (((live >> j) & 1u) && pv[j] > bv) { bv = pv[j]; bi = lane + 32 * j; }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        for (int j = 0; j < PER; ++j) {
+            const int e = lane + 32 * j;
+            if (((live >> j) & 1u) && (pv[j] > bv || (pv[j] == bv && e < bi))) {
+                bv = pv[j];
+                bi = e;
+            }
         }
-        if (bi >= n_expert) break;   // as router_top10_kernel: no rank i or later is written (every p left is NaN)
+        warp_argmax_xor(bv, bi);
+        if (bi >= n_expert) break;
         if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
         if (lane == i) { my_w = bv; my_id = bi; }
         nsel = i + 1;
     }
     if (nsel == k) {
         double s = 0.0;
-        for (int i = 0; i < k; ++i) s += (double) __shfl_sync(0xffffffffu, my_w, i);
-        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
+        for (int i = 0; i < k; ++i) {
+            const float wi = __shfl_sync(kWarpFullMask, my_w, i);
+            if (isfinite(wi)) s += (double) wi;
+        }
+        const double sc = safe_renorm_denom(s);
         if (lane < k) {
             ids[(size_t) t * k + lane] = my_id;
-            weights[(size_t) t * k + lane] = (float) ((double) my_w / sc);
+            weights[(size_t) t * k + lane] = isfinite(my_w) ? (float) ((double) my_w / sc) : 0.0f;
         }
-    } else {   // router_top10_kernel's tail exactly: unwritten ranks keep what the buffer held and are renormalised too
+    } else {
         if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
         __threadfence();
         if (lane == 0) {
+            float* row_w = weights + (size_t) t * k;
             double s = 0.0;
-            for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
-            const double sc = fmax(s, 6.103515625e-05);
-            for (int i = 0; i < k; ++i)
-                weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+            for (int i = 0; i < k; ++i) {
+                const float wi = row_w[i];
+                if (isfinite(wi)) s += (double) wi;
+            }
+            renormalize_row_safe(row_w, k, k, s);
         }
     }
 }
-
-void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
-                    int mode) {   // mode 0: router_top10_kernel, 1: the HIP fast kernel, 2: the fast kernel's serial path
-    int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
-    threads = (threads + 31) & ~31;
-    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
-    const size_t smem = taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
-    if (mode == 1) {
-        router_top10_fast_kernel<false><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-            logits, n_tokens, n_expert, k, ids, weights);
-        return;
-    }
-    if (mode == 2) {
-        router_top10_fast_kernel<true><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-            logits, n_tokens, n_expert, k, ids, weights);
-        return;
-    }
-    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights);
-}
 #endif
-
 
 // STRATA_MOE_DECOUPLED_K1 / STRATA_MOE_DECOUPLED_K2 (opt-in, default OFF):
 // Decoupled Reference-Set Renormalization (Chen & Yao, arXiv:2609.04575).
 // Executes top-k1 experts while normalizing weights by the softmax probability mass of the top-k2 experts:
 //   w_i = p_(i) / max(sum_{j < k2} p_(j), 2**-14)  for 0 <= i < k1,  and  0.0f for k1 <= i < k.
-// Preserves the exact [n_tokens, k] output ABI so downstream MoE execution and HIP/CUDA graphs stay untouched.
-__global__ void router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                        int k1, int k2, int* __restrict__ ids, float* __restrict__ weights) {
+__global__ void __launch_bounds__(RT_MAX_THREADS)
+router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                        int k1, int k2, int* __restrict__ ids, float* __restrict__ weights) {
     extern __shared__ unsigned char s_raw[];
     const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
     unsigned char* s_taken = s_raw;
@@ -427,20 +423,13 @@ __global__ void router_decoupled_kernel(const float* __restrict__ logits, int n_
     const float* l = logits + (size_t) t * n_expert;
 
     float mx = -INFINITY;
-    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
-    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
-    if ((tid & 31) == 0) s_red[tid >> 5] = mx;
-    __syncthreads();
-    if (tid < 32) {
-        const int nw = (nt + 31) >> 5;
-        float v = (tid < nw) ? s_red[tid] : -INFINITY;
-        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
-        if (tid == 0) s_red[0] = v;
+    for (int e = tid; e < n_expert; e += nt) {
+        const float v = l[e];
+        if (isfinite(v)) mx = fmaxf(mx, v);
     }
-    __syncthreads();
-    mx = s_red[0];
+    mx = block_max_f(mx, s_red, tid, nt);
 
-    for (int e = tid; e < n_expert; e += nt) s_ex[e] = exp((double) l[e] - (double) mx);
+    for (int e = tid; e < n_expert; e += nt) s_ex[e] = safe_exp_shifted(l[e], mx);
     __syncthreads();
     if (tid == 0) {
         double sum = 0.0;
@@ -449,7 +438,7 @@ __global__ void router_decoupled_kernel(const float* __restrict__ logits, int n_
         s_ref_sum = 0.0;
     }
     __syncthreads();
-    const float inv = (float) (1.0 / s_sum);
+    const float inv = safe_inv_sum(s_sum);
     float* s_p = (float*) (s_ex + n_expert);
     for (int e = tid; e < n_expert; e += nt) {
         s_p[e] = (float) (s_ex[e] * inv);
@@ -464,44 +453,71 @@ __global__ void router_decoupled_kernel(const float* __restrict__ logits, int n_
         for (int e = tid; e < n_expert; e += nt) {
             if (s_taken[e]) continue;
             const float pe = s_p[e];
-            if (pe > bv) { bv = pe; bi = e; }
+            if (pe > bv || (pe == bv && e < bi)) { bv = pe; bi = e; }
         }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if ((tid & 31) == 0) { s_red[tid >> 5] = bv; s_rid[tid >> 5] = bi; }
-        __syncthreads();
-        if (tid < 32) {
-            const int nw = (nt + 31) >> 5;
-            float v = (tid < nw) ? s_red[tid] : -INFINITY;
-            int ix = (tid < nw) ? s_rid[tid] : n_expert;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, v, off);
-                const int oi = __shfl_down_sync(0xffffffffu, ix, off);
-                if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+        float win_v = -INFINITY;
+        int win_i = n_expert;
+        block_argmax(bv, bi, s_red, s_rid, tid, nt, n_expert, win_v, win_i);
+        if (tid == 0 && win_i < n_expert) {
+            s_taken[win_i] = 1;
+            if (i < k) {
+                ids[(size_t) t * k + i] = win_i;
+                weights[(size_t) t * k + i] = (i < k1) ? win_v : 0.0f;
             }
-            if (tid == 0 && ix < n_expert) {
-                s_taken[ix] = 1;
-                if (i < k) {
-                    ids[(size_t) t * k + i] = ix;
-                    weights[(size_t) t * k + i] = (i < k1) ? v : 0.0f;
-                }
-                if (i < k2) s_ref_sum += (double) v;
-            }
+            if (i < k2 && isfinite(win_v)) s_ref_sum += (double) win_v;
         }
         __syncthreads();
     }
 
     if (tid == 0) {
-        const double sc = fmax(s_ref_sum, 6.103515625e-05);       // 2**-14
-        for (int i = 0; i < k1; ++i)
-            weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
-        for (int i = k1; i < k; ++i)
-            weights[(size_t) t * k + i] = 0.0f;
+        renormalize_row_safe(weights + (size_t) t * k, k, k1, s_ref_sum);
     }
 }
+
+int router_threads(int n_expert) {
+    int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
+    return (threads + 31) & ~31;  // at least one full Wave32 for reductions
+}
+
+size_t router_smem_bytes(int n_expert) {
+    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+    return taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
+}
+
+void check_and_sync(const char* tag, void* stream) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s launch: %s\n", tag, cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) {
+        const cudaError_t s = cudaDeviceSynchronize();
+        if (s != cudaSuccess) {
+            std::fprintf(stderr, "%s: %s\n", tag, cudaGetErrorString(s));
+            std::exit(1);
+        }
+    }
+}
+
+#if defined(__HIPCC__)
+void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
+                    int mode) {   // mode 0: router_top10_kernel, 1: HIP fast kernel, 2: fast kernel serial path
+    const int threads = router_threads(n_expert);
+    const size_t smem = router_smem_bytes(n_expert);
+    if (mode == 1) {
+        router_top10_fast_kernel<false><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+        return;
+    }
+    if (mode == 2) {
+        router_top10_fast_kernel<true><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
+        return;
+    }
+    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+        logits, n_tokens, n_expert, k, ids, weights);
+}
+#endif
 
 }  // namespace
 
@@ -535,50 +551,23 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         int k2 = (dec_k2_env > 0) ? dec_k2_env : k;
         if (k2 < k1) k2 = k1;
         if (k2 > n_expert) k2 = n_expert;
-        int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
-        threads = (threads + 31) & ~31;
-        const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
-        const size_t smem =
-            taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
+        const int threads = router_threads(n_expert);
+        const size_t smem = router_smem_bytes(n_expert);
         router_decoupled_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
             logits, n_tokens, n_expert, k, k1, k2, ids, weights);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "router_decoupled launch: %s\n", cudaGetErrorString(e));
-            std::exit(1);
-        }
-        if (stream == nullptr) {
-            const cudaError_t s = cudaDeviceSynchronize();
-            if (s != cudaSuccess) {
-                std::fprintf(stderr, "router_decoupled: %s\n", cudaGetErrorString(s));
-                std::exit(1);
-            }
-        }
+        check_and_sync("router_decoupled", stream);
         return;
     }
 #if defined(__HIPCC__)
     {
 #if defined(STRATA_HIP_GFX906)
-        // gfx906 (wave64): the one-wavefront kernel below stays the default; the S6 kernel is wave32-shaped and only
-        // runs here on request (STRATA_HIP_ROUTER_FAST=1) until it is measured on this card
         static const bool old = std::getenv("STRATA_HIP_ROUTER_FAST") == nullptr;
 #else
         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
 #endif
         if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
             launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
-            const cudaError_t e = cudaGetLastError();
-            if (e != cudaSuccess) {
-                std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
-                std::exit(1);
-            }
-            if (stream == nullptr) {
-                const cudaError_t s = cudaDeviceSynchronize();
-                if (s != cudaSuccess) {
-                    std::fprintf(stderr, "router_top10: %s\n", cudaGetErrorString(s));
-                    std::exit(1);
-                }
-            }
+            check_and_sync("router_top10", stream);
             return;
         }
     }
@@ -597,36 +586,15 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
         router_top10_wave_kernel<<<(unsigned) n_tokens, 64, 0, (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k,
                                                                                        ids, weights);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
-            std::exit(1);
-        }
-        if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) std::exit(1);
+        check_and_sync("router_top10", stream);
         return;
     }
 #endif
-    int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
-    threads = (threads + 31) & ~31;                  // at least one full warp, for the reductions
-    // the selection's taken-mask, then n_expert doubles for the exponentials, then n_expert floats for the
-    // probabilities.  The mask is first so the two aligned arrays need no offset parameter.
-    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
-    const size_t smem =
-        taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
+    const int threads = router_threads(n_expert);
+    const size_t smem = router_smem_bytes(n_expert);
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
         logits, n_tokens, n_expert, k, ids, weights);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) {
-        const cudaError_t s = cudaDeviceSynchronize();
-        if (s != cudaSuccess) {
-            std::fprintf(stderr, "router_top10: %s\n", cudaGetErrorString(s));
-            std::exit(1);
-        }
-    }
+    check_and_sync("router_top10", stream);
 }
 
 }  // namespace strata::kernels
