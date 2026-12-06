@@ -29,6 +29,9 @@
 
 namespace strata::core {
 
+#ifndef STRATA_CORE_FIXED_BASELINE_KLD_TIER_DEFINED
+#define STRATA_CORE_FIXED_BASELINE_KLD_TIER_DEFINED
+
 constexpr double kFixedBaselineKldGoldCap = 0.001;
 constexpr double kFixedBaselineKldSilverCap = 0.005;
 
@@ -63,6 +66,8 @@ inline FixedBaselineKldTier classify_fixed_baseline_kld(double delta_kld) noexce
     }
     return FixedBaselineKldTier::Reject;
 }
+
+#endif  // STRATA_CORE_FIXED_BASELINE_KLD_TIER_DEFINED
 
 inline bool cold_dynamic_topk_enabled() noexcept {
     const char* raw = std::getenv("STRATA_COLD_DYNAMIC_TOPK");

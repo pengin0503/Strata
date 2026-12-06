@@ -1,0 +1,108 @@
+--- a/engine/src/program/generate.cpp	2026-12-06 01:55:38.054851513 +0000
++++ b/engine/src/program/generate.cpp	2026-12-06 07:34:30.542154622 +0000
+@@ -77,6 +77,7 @@
+ #include "strata/core/alesha_v3_loop.hpp"
+ #include "strata/kernels/alesha_v3_kernels.hpp"
+ #include "strata/core/weights.hpp"
++#include "strata/core/pr18_runtime_hooks.hpp"
+ #include "strata/prefill/moe_fp4_tc.hpp"
+ #include "strata/quant/nvfp4_recipe.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+@@ -6058,6 +6059,11 @@
+                          "skipped: served natively)\n",
+                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
+     mem_mark("the pack weights");
++    strata::core::Pr18RuntimeHooks pr18_hooks;
++    if (pr18_hooks.flags().any_feature_enabled()) {
++        pr18_hooks.on_model_load(14848.0, false, static_cast<uint32_t>(o.max_context));
++        std::fprintf(stderr, "%s\n", pr18_hooks.format_startup_banner().c_str());
++    }
+ 
+     strata::core::NativeDense native_dense;
+     if (!o.native_dense_gguf.empty()) {
+@@ -11619,6 +11625,9 @@
+     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+         if (!kvg.on || cells <= kvg.cells) return true;
+         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
++        if (pr18_hooks.flags().elastic_vram_rebalance) {
++            (void)pr18_hooks.on_context_resize(static_cast<uint32_t>(target));
++        }
+         const int64_t need = strata::core::qsa_kv_elastic_need(target);
+         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+         quiesce();
+--- a/engine/src/core/layer.cpp	2026-12-06 01:52:12.670852786 +0000
++++ b/engine/src/core/layer.cpp	2026-12-06 07:34:30.542154622 +0000
+@@ -4,6 +4,7 @@
+ #include "strata/core/pin_budget.hpp"
+ #include "strata/core/native_dense.hpp"
+ #include "strata/core/native_head.hpp"
++#include "strata/core/pr18_runtime_hooks.hpp"
+ #include "strata/kernels/bf16_bits.hpp"
+ #include "strata/kernels/bf16_gemv.hpp"
+ #include "strata/kernels/elementwise.hpp"
+@@ -49,6 +50,10 @@
+ #include <vector>
+ namespace strata::core {
+ namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
++Pr18RuntimeHooks& pr18_layer_hooks() {
++    static Pr18RuntimeHooks hooks;
++    return hooks;
++}
+ namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
+ constexpr int Q8K_ELEMS_PER_BLOCK = 256;
+ constexpr float RMS_EPS = 1e-6f;
+--- a/engine/CMakeLists.txt	2026-12-06 01:55:38.036851512 +0000
++++ b/engine/CMakeLists.txt	2026-12-06 07:34:30.542154622 +0000
+@@ -928,6 +928,26 @@
+ 
+ if(STRATA_BUILD_TESTS)
+   enable_testing()
++  # PR #18 (Waves K-P) header-only C++17 unit tests (no GPU required; opt-in runtime switchboard)
++  foreach(_pr18_test IN ITEMS
++    pr18_pkg_k1_k2_kld_speed_test
++    wave_l_pkg_l1_l2_test
++    wave_m_pkg_m1_m2_test
++    wave_n_pkg_n2_runtime_hooks_test
++    wave_o_pkg_o1_o3_test
++    wave_o_pkg_o2_remoe_test
++    wave_p_pr18_umbrella_test
++  )
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_pr18_test}.cpp")
++      add_executable(${_pr18_test} tests/${_pr18_test}.cpp)
++      target_include_directories(${_pr18_test} PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}/include
++        ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/core
++      )
++      target_compile_features(${_pr18_test} PRIVATE cxx_std_17)
++      add_test(NAME ${_pr18_test} COMMAND ${_pr18_test})
++    endif()
++  endforeach()
+   # Model-level checks may be absent from source distributions.
+   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+     add_subdirectory(tests)
+--- a/app/host/server/index.mjs	2026-12-06 01:52:12.385852788 +0000
++++ b/app/host/server/index.mjs	2026-12-06 07:34:30.543154622 +0000
+@@ -30,6 +30,7 @@
+ import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+ import { createWorkspaceIndexManager } from './workspace-index.mjs';
+ import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
++import { mountLocalRlhfMiddleware } from './local-rlhf-wiring.mjs';
+ /**
+  * Strata engine host.
+  *
+@@ -135,6 +136,7 @@
+ const hub = new EventHub();
+ /** The chats, as files in the profile's data folder (chat-store.mjs). */
+ const chatStore = createChatStore({ dir: store.DATA_DIR, privateDir: makePrivateDir });
++const localRlhf = mountLocalRlhfMiddleware({ dataDir: store.DATA_DIR });
+ const inFlightChatSaves = new Set();
+ const trackChatSave = fn => {
+   const p = Promise.resolve().then(fn);
+@@ -1154,6 +1156,7 @@
+   }
+ 
+   try {
++    if (await localRlhf.handler(req, res)) return;
+     if (path.startsWith('/api/')) {
+       const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
+       if (modelOperation) modelOperations++;
