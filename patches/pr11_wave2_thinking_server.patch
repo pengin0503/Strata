@@ -1,0 +1,48 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index dba654e..6af9579 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -4870,6 +4870,10 @@ class Service:
+             value = self.reasoning_budget_tokens
+             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
+                 value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
++            if not value and not self.reasoning_budget_configured and not getattr(self, "inkling", False):
++                _env_tb = int(os.environ.get("STRATA_THINK_DEFAULT_BUDGET") or 0)
++                if _env_tb > 0:
++                    value = _env_tb
+         if isinstance(value, float) and value.is_integer():
+             value = int(value)
+         if isinstance(value, bool) or not isinstance(value, int):
+@@ -6433,6 +6437,32 @@ class Service:
+                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                         else:
+                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
++                        # PR #11 Wave 2 (opt-in, default OFF): STRATA_THINK_HESITATION_PENALTY (< 0.0)
++                        # suppresses quantized overthinking markers inside <think> via the existing GPU logit_bias path.
++                        _hp_raw = os.environ.get("STRATA_THINK_HESITATION_PENALTY", "")
++                        if (_hp_raw and not getattr(self, "inkling", False)
++                                and (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1
++                                and not getattr(self.engine, "split_engine", False)):
++                            try:
++                                _hp = float(_hp_raw)
++                            except ValueError:
++                                _hp = 0.0
++                            if -10.0 <= _hp < 0.0:
++                                _h_ids = getattr(self, "_hesitation_bias_ids", None)
++                                if _h_ids is None:
++                                    _h_ids = []
++                                    for _w in ("Wait", " Wait", "Hmm", " Hmm", "Alternatively", " Alternatively", "Actually", " Actually", "Hold", " Hold"):
++                                        _enc = self.tok.encode(_w, parse_special=False)
++                                        if len(_enc) == 1 and _enc[0] not in _h_ids:
++                                            _h_ids.append(_enc[0])
++                                    self._hesitation_bias_ids = tuple(_h_ids)
++                                if self._hesitation_bias_ids:
++                                    pass_sampling = dict(pass_sampling or {})
++                                    _merged_lb = dict(pass_sampling.get("logit_bias") or {})
++                                    for _tid in self._hesitation_bias_ids:
++                                        if _tid not in _merged_lb:
++                                            _merged_lb[_tid] = _hp
++                                    pass_sampling["logit_bias"] = _merged_lb
+                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
+                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
+                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next

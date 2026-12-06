@@ -1,0 +1,164 @@
+diff --git a/engine/include/strata/core/dflash2_attention_mode.hpp b/engine/include/strata/core/dflash2_attention_mode.hpp
+new file mode 100644
+index 0000000..eff3557
+--- /dev/null
++++ b/engine/include/strata/core/dflash2_attention_mode.hpp
+@@ -0,0 +1,14 @@
++// Resolve DFlash2 block-attention mode independently of the device backend (ported from upstream #7927).
++#pragma once
++
++#include <string_view>
++
++namespace strata::core {
++
++inline constexpr bool dflash2_causal_attention(std::string_view mode, std::string_view geometry) {
++    if (mode == "causal") return true;
++    if (mode == "noncausal") return false;
++    return geometry == "q4_lite";
++}
++
++}  // namespace strata::core
+diff --git a/engine/include/strata/kernels/dflash2.hpp b/engine/include/strata/kernels/dflash2.hpp
+index e65c960..1daae5d 100644
+--- a/engine/include/strata/kernels/dflash2.hpp
++++ b/engine/include/strata/kernels/dflash2.hpp
+@@ -45,7 +45,7 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
+ /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+ void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+-                   int nh = 32, int nkv = 8);
++                   int nh = 32, int nkv = 8, bool causal = false);
+ 
+ /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
+ /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
+diff --git a/engine/include/strata/kernels/dflash2_mask.hpp b/engine/include/strata/kernels/dflash2_mask.hpp
+new file mode 100644
+index 0000000..1dfbd8d
+--- /dev/null
++++ b/engine/include/strata/kernels/dflash2_mask.hpp
+@@ -0,0 +1,14 @@
++// Visibility of a key in the speculative block (ported from upstream #7927).
++#pragma once
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define STRATA_DF2_MASK_HD __host__ __device__
++#else
++#define STRATA_DF2_MASK_HD
++#endif
++namespace strata::kernels {
++STRATA_DF2_MASK_HD constexpr bool df2_block_key_visible(bool causal, int query_row, int key_row) {
++    return !causal || key_row <= query_row;
++}
++}  // namespace strata::kernels
++#undef STRATA_DF2_MASK_HD
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index e5ee5cd..6028188 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -1,5 +1,7 @@
+ // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
+ #include "strata/core/dflash2.hpp"
++#include "strata/core/dflash2_attention_mode.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include "strata/core/native_head.hpp"
+ #include "strata/core/on_device.hpp"
+@@ -541,6 +543,10 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
+ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
+     using namespace kernels;
+     try {
++        static const bool causal = [] {
++            const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
++            return dflash2_causal_attention(mode ? mode : "", kGeometryName);
++        }();
+         const int B = kRows;
+         if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
+         stamp("df2_rope_table");
+@@ -567,7 +573,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope)
+             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
+             stamp("df2_norm_rope_qk");
+             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
+-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, NH_, NKV_);
++            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, NH_, NKV_, causal);
+             stamp("df2_attention");
+             if (!skip_part("qkvo")) gemm({op.c_str()}, {o_}, B, cs, xqp_, xdp_);
+             stamp("gemm:o_proj");
+@@ -925,8 +931,8 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t*
+             err = "dflash2: the ring rebuild's scratch does not fit";
+             return false;
+         }
+-        cudaMemset(rb_q_, 0, (cap + kRows) * n_b);
+-        cudaMemset(rb_d_, 0, (cap + kRows) * nb32 * sizeof(float));
++        cudaMemsetAsync(rb_q_, 0, (cap + kRows) * n_b, cs_);
++        cudaMemsetAsync(rb_d_, 0, (cap + kRows) * nb32 * sizeof(float), cs_);
+         rb_bytes_ = (cap + kRows) * (n_b + nb32 * sizeof(float) + sizeof(int32_t));
+         vram_ += rb_bytes_;
+     }
+diff --git a/engine/src/kernels/cuda/dflash2.cu b/engine/src/kernels/cuda/dflash2.cu
+index fc6765a..a89c357 100644
+--- a/engine/src/kernels/cuda/dflash2.cu
++++ b/engine/src/kernels/cuda/dflash2.cu
+@@ -1,5 +1,6 @@
+ // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
+ #include "strata/kernels/dflash2.hpp"
++#include "strata/kernels/dflash2_mask.hpp"
+ 
+ #include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+@@ -189,7 +190,7 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
+ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
+                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
+-                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
++                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
+     __shared__ __align__(16) float Qs[32 * AS];
+     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
+     __shared__ __align__(16) float Ps[32 * PS];
+@@ -280,6 +281,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
+                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
+                     bool ok = k < nkeys;
+                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];   // s + row - j < window, and the slot holds that row
++                    else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
+                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
+                 }
+         }
+@@ -373,7 +375,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
+     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+     const float* __restrict__ kblk, const float* __restrict__ vblk,
+     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
+-    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
++    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
+ #if STRATA_DF2_WMMA_GFX11
+     __shared__ __align__(16) _Float16 Qs[32 * AS_H];
+     __shared__ __align__(16) union {
+@@ -461,6 +463,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
+             const int row = qi >> 2;
+             bool ok = k < nkeys;
+             if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
++            else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
+             Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
+         }
+         __syncthreads();
+@@ -1694,11 +1697,11 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
+ 
+ void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+-                   int nh, int nkv) {
++                   int nh, int nkv, bool causal) {
+     const int n_qgrp = nh >> 2;
+ #if defined(__HIP_PLATFORM_AMD__)
+     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
+-        attn_part_wmma_gfx11_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv);
++        attn_part_wmma_gfx11_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
+         check("attn_part_wmma_gfx11");
+     } else
+ #elif !defined(__HIPCC__)
+@@ -1718,7 +1721,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
+     } else
+ #endif
+     {
+-        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv);
++        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv, causal);
+         check("attn_part");
+     }
+     attn_merge_kernel<<<n_qgrp * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
