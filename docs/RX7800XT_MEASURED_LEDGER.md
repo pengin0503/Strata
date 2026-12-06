@@ -63,7 +63,7 @@ Measured on Qwen4-35B-A3B (`UD-IQ3_S`, `--mtp mtp-rt-q4 --spec 3 --kv int8 --pre
 
 ---
 
-## 4. Active Unmeasured Queue (Consolidated in PR #12)
+## 4. Active Unmeasured Queue (Consolidated in PR #12 — 22 Patches)
 
 All switches below are **opt-in (default OFF)** and ready for single-pass Windows 11 A/B ablation via `docs/NEXT_ACTION.md`:
 
@@ -86,6 +86,14 @@ All switches below are **opt-in (default OFF)** and ready for single-pass Window
 ### Track 3 — Upstream #8212 (`kvg_trim` +19.8% Post-Peak Recovery)
 - `patches/pr12_upstream_8212_kvg_trim_refill.patch`: Fixes permanent -19.8% decode drop after long-context `--kv-grow` spikes on heterogeneous-layer models.
 
+### Track 4 — Upstream #8213 (Knapsack `hits/MiB` MoE Profiles) + #8280 (`STRATA_PF_KQ_OCC=1` K-Quant Extension)
+- `patches/pr12_upstream_8213_knapsack_profiles.patch`:
+  - Runtime `--expert-profile-save` knapsack ranking (`STRATA_PROFILE_KNAPSACK=1`, **opt-in default-OFF** on this fork; bit-exact on uniform-layer models).
+  - Offline `terminal/tools/make_profile.py --audit` / `--gguf` / `--layer-bytes` support for mixed-quantization MoE models (Qwen4-35B-A3B `UD-IQ3_S` / `UD-IQ2_S` and Qwen4-Flash 125B).
+  - Upstream 16 GiB GPU reference: **+40.0% / +42.0%** at 75% partial VRAM residency (`113.12 -> 158.41/160.68 tok/s`) and **+14.5%** at 128K `--kv-grow` (`123.85 -> 141.79 tok/s`).
+- `patches/pr12_upstream_8280_pf_kq_occ_extend.patch`:
+  - Extends opt-in `STRATA_PF_KQ_OCC=1` (default OFF) to `T_Q6_K` gate/up and `T_Q5_K`/`T_Q6_K`/`T_Q4_K` down in `engine/src/prefill/moe_fused_iq.cu` (upstream gfx1201 reference: +2.7% on 30K prefill).
+
 ---
 
 ## 5. Next Roadmap Backlog (PR #13+)
@@ -97,7 +105,6 @@ All switches below are **opt-in (default OFF)** and ready for single-pass Window
      - `#8282`: `--draft-vocab` zero-repack indexed MTP head (**+4.2%–12.0%** on multilingual/code)
      - `#8283`: `<64 SM` `k_hc_nd` gate (test on 60-CU RX 7800 XT)
      - `#8237` / `#8236` / `#8238`: `q4-lite` HIP WMMA / shared-mem scales / pipelined GDN
-     - `#8213`: Knapsack (`hits/MiB`) MoE expert profiles (up to **+42%** under VRAM pressure)
    - Enables direct head-to-head benchmark on the target PC: **`strata-q4-lite.exe` (`.strata` Balanced)** vs **`strata.exe` (GGUF `UD-IQ3_S`)**.
 2. **PR #14 — Qwen4-Flash (125B-A6B + 51B PLE) 32 GB DDR5 + NVMe Runtime Wiring:**
    - Wire `router_lookahead_v2.hpp` + `nvme_expert_prefetch_plan.hpp` into `FileExpertSource::warm_scored`
