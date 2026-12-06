@@ -47,6 +47,16 @@ struct HipCoherentMailboxSpec {
 };
 
 /// 64B cache-line-padded SPSC mailbox slot for GPU <-> CPU MoE cold-expert offload.
+/// 4x64B cache-line-isolated GPU<->CPU doorbell slab for Verifier (Win11 WDDM coherent mapped).
+struct alignas(kMailboxCacheLineBytes) ZeroCopyDoorbellSlab {
+    alignas(kMailboxCacheLineBytes) uint32_t seq;    // GPU -> CPU doorbell counter
+    alignas(kMailboxCacheLineBytes) uint32_t flag;   // CPU -> GPU cold-expert rows ready
+    alignas(kMailboxCacheLineBytes) uint32_t flagA;  // CPU -> GPU plan ready
+    alignas(kMailboxCacheLineBytes) uint32_t flagB;  // CPU -> GPU PCIe DMA ready
+};
+static_assert(sizeof(ZeroCopyDoorbellSlab) == 4 * kMailboxCacheLineBytes,
+              "ZeroCopyDoorbellSlab must place each doorbell word on its own 64B cache line");
+
 struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
     alignas(kMailboxCacheLineBytes) std::atomic<uint64_t> gpu_req_seq{0};
     alignas(kMailboxCacheLineBytes) std::atomic<uint64_t> cpu_done_seq{0};

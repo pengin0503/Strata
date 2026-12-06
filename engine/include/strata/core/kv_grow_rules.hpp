@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::core {
@@ -43,6 +44,39 @@ inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) 
 /// current occupant's blob fits inside the reclaimed front slot. (Ported from upstream #8212.)
 inline bool kv_trim_should_undo_move(uint64_t src_room, uint64_t dst_room, uint64_t occupant_blob_bytes) {
     return dst_room > src_room && occupant_blob_bytes > 0 && occupant_blob_bytes <= src_room;
+}
+
+/// Candidate resident in the loan tail for `kvg_ensure` relocation (ported from upstream #8399).
+struct KvColdCandidate {
+    float heat = 0.0f;
+    int32_t expert = -1;
+    int32_t slot = -1;
+    uint64_t slot_room = 0;
+};
+
+/// Pick the coldest candidate in `cold` (sorted hottest-first, so `cold[n - 1]` is coldest) that is strictly colder
+/// than `moving_heat` and has `slot_room >= need_bytes`. Scanning past smaller-layer tail slots avoids head-of-line
+/// blocking on heterogeneous packs where a single small `cold.back()` cork would otherwise evict hotter large-layer
+/// experts directly to RAM. Breaks exact-heat ties toward the tightest fitting slot. Returns `-1` if none fits.
+inline int64_t kv_ensure_pick_cold_victim(const KvColdCandidate* cold, size_t n, float moving_heat,
+                                          uint64_t need_bytes) {
+    if (cold == nullptr || n == 0 || need_bytes == 0) return -1;
+    int64_t best = -1;
+    for (size_t k = n; k-- > 0;) {
+        if (!(cold[k].heat < moving_heat)) break;   // sorted hottest-first; NaN-safe
+        if (best >= 0 && cold[k].heat > cold[(size_t) best].heat) break;
+        if (cold[k].slot_room >= need_bytes) {
+            if (best < 0 || cold[k].slot_room < cold[(size_t) best].slot_room) best = (int64_t) k;
+        }
+    }
+    return best;
+}
+
+/// Minimum starting slot index `lend()` may borrow from `xcache` (`first = slots - need_p >= min_first`).
+/// While elastic K/V (`--kv-grow`) holds unmapped VMM chunks in `[kvg_lo, kvg_top)`, `#2090`'s earlier-loan
+/// fallback must stay at or above `kvg_top` so prompt buffers never relayout into unmapped VMM pages.
+inline int64_t kv_lend_min_first(int64_t lend_keep, bool kvg_from_cache, int64_t kvg_lo, int64_t kvg_top) {
+    return (kvg_from_cache && kvg_lo < kvg_top) ? std::max<int64_t>(lend_keep, kvg_top) : lend_keep;
 }
 
 }  // namespace strata::core

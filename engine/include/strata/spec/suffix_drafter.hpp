@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace strata::spec {
@@ -41,6 +42,8 @@ public:
     /// Opt-in extensions (see the top of the file); 0 / -1 = off.
     void set_consensus(int single_min) { cons_single_ = single_min; }
     void set_numeric(int digit0) { digit0_ = digit0; }
+    /// Phase H (#8308-inspired): opt-in lazy Suffix Automaton shadow matcher (STRATA_SHADOW_SAM=1, default OFF, ΔKLD=0).
+    void set_shadow_sam(bool on);
     /// set_consensus / set_numeric from STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 when they are set (the GGUF engine's drafters)
     void configure_from_env();
 
@@ -78,6 +81,10 @@ private:
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;
+    bool shadow_sam_on_ = false;
+    size_t sam_synced_ = 0;
+    struct SamHolder;
+    std::shared_ptr<SamHolder> sam_holder_;
 };
 
 }  // namespace strata::spec

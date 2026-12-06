@@ -1,11 +1,17 @@
 // src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/sam_drafter.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <string>
 
 namespace strata::spec {
+
+struct SuffixDrafter::SamHolder {
+    SamDrafter sam;
+    SamHolder() : sam(4096, SamDrafter::env_max_tokens()) {}
+};
 
 namespace {
 uint64_t mix(uint64_t x) {
@@ -186,9 +192,18 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     hist_.reserve(capacity_tokens);
 }
 
+void SuffixDrafter::set_shadow_sam(bool on) {
+    shadow_sam_on_ = on;
+    if (!on) {
+        sam_holder_.reset();
+        sam_synced_ = 0;
+    }
+}
+
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
+    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] == '1') set_shadow_sam(true);
 }
 
 void SuffixDrafter::reset() {
@@ -196,6 +211,8 @@ void SuffixDrafter::reset() {
     std::fill(table_.begin(), table_.end(), Slot{});
     last_match_ = 0;
     last_source_ = 0;
+    sam_synced_ = 0;
+    if (sam_holder_) sam_holder_->sam.reset();
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
@@ -304,6 +321,29 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
         return nn;
     }
     if (nl > 0) last_source_ = 1;
+    // Phase H: opt-in lazy ShadowSam (default OFF). Only syncs/queries on demand when trigram match is short or absent.
+    if (shadow_sam_on_ && hist_.size() >= static_cast<size_t>(min_match_ + 1) && !(nl >= max_k && last_match_ >= 12)) {
+        if (!sam_holder_) sam_holder_ = std::make_shared<SamHolder>();
+        if (sam_synced_ > hist_.size()) {
+            sam_holder_->sam.reset();
+            sam_synced_ = 0;
+        }
+        if (sam_synced_ < hist_.size()) {
+            sam_holder_->sam.append(hist_.data() + sam_synced_, hist_.size() - sam_synced_);
+            sam_synced_ = hist_.size();
+        }
+        const int sm = sam_holder_->sam.match_len();
+        if (sm >= min_match_) {
+            const auto sv = sam_holder_->sam.draft(static_cast<size_t>(std::min(max_k, 32)));
+            const int ns = static_cast<int>(sv.size());
+            if (ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
+                std::copy(sv.begin(), sv.end(), out);
+                last_match_ = sm;
+                last_source_ = 3;
+                return ns;
+            }
+        }
+    }
     return nl;
 }
 

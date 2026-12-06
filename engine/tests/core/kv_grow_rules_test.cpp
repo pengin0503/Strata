@@ -3,6 +3,8 @@
 #include "strata/core/kv_grow_rules.hpp"
 
 #include <cstdio>
+#include <limits>
+#include <vector>
 
 using namespace strata::core;
 
@@ -48,6 +50,35 @@ int main() {
     CHECK(!kv_trim_should_undo_move(1253376, 1122304, 1073152));
     CHECK(!kv_trim_should_undo_move(1073152, 1253376, 1122304));
     CHECK(!kv_trim_should_undo_move(1073152, 1253376, 0));
+    // Phase H (#8399): kv_ensure_pick_cold_victim skips smaller-layer cold.back() corks
+    {
+        std::vector<KvColdCandidate> cold = {
+            {-1000.0f, 10, 500, 1253376},
+            {-4000.0f, 11, 501, 1253376},
+            {-4500.0f, 12, 502, 1122304},
+            {-5000.0f, 13, 503, 1073152},
+        };
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -2000.0f, 1253376) == 1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -2000.0f, 1073152) == 3);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -4200.0f, 1253376) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -5000.0f, 1073152) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), 1000.0f, 2097152) == -1);
+        std::vector<KvColdCandidate> tied = {
+            {-5000.0f, 20, 600, 1073152},
+            {-5000.0f, 21, 601, 1253376},
+        };
+        CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1073152) == 0);
+        CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1253376) == 1);
+        CHECK(kv_ensure_pick_cold_victim(nullptr, 1, 0.0f, 1073152) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), 0, 0.0f, 1073152) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), 0.0f, 0) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), std::numeric_limits<float>::quiet_NaN(), 1073152) == -1);
+    }
+    CHECK(kv_lend_min_first(128, false, 400, 1800) == 128);
+    CHECK(kv_lend_min_first(128, true, 1800, 1800) == 128);
+    CHECK(kv_lend_min_first(128, true, 1200, 1800) == 1800);
+    CHECK(kv_lend_min_first(128, true, 32, 64) == 128);
+
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;
