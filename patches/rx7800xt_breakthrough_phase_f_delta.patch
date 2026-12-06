@@ -1,0 +1,789 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index b08fcd2..7100762 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -949,8 +949,9 @@ if(STRATA_BUILD_TESTS)
+     pr19_lane06_spec_dflash2_test
+     pr19_lane07_vram_startup_test
+     pr19_lane10_full_engine_integration_test
+-    # Breakthrough Phase B/C
++    # Breakthrough Phase B/C/E/F
+     rx7800xt_breakthrough_phase_bc_test
++    rx7800xt_phase_ef_test
+   )
+     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_strata_pr_test}.cpp")
+       add_executable(${_strata_pr_test} "tests/${_strata_pr_test}.cpp")
+diff --git a/engine/include/strata/kernels/cpu/pool.hpp b/engine/include/strata/kernels/cpu/pool.hpp
+index aa0da6f..6774eed 100644
+--- a/engine/include/strata/kernels/cpu/pool.hpp
++++ b/engine/include/strata/kernels/cpu/pool.hpp
+@@ -367,7 +367,13 @@ private:
+     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
+     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
+                              kWaitDone = -12;
+-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
++    struct alignas(64) WorkerState {
++        std::atomic<int32_t> state{kParked};
++        std::atomic<uint8_t> parked{0};
++    };
++    std::unique_ptr<WorkerState[]> wstate_;
++    bool fast_park_ = false;
++    bool fast_wake_ = false;
+     std::atomic<int32_t> hstate_{kIdle};
+     std::atomic<int64_t> hstate_ms_{0};
+     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index e8aaec2..27f4fdc 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -629,8 +629,17 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope)
+     return true;
+ }
+ 
++static bool df2_hip_graph_disabled() {
++#if defined(_WIN32) && defined(STRATA_USE_HIP)
++    const char* v = std::getenv("STRATA_HIP_GRAPH");
++    return !(v != nullptr && v[0] == '1' && v[1] == '\0');
++#else
++    const char* v = std::getenv("STRATA_HIP_GRAPH");
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++#endif
++}
+ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
+-    if (exec_[n]) return true;
++    if (exec_[n] || df2_hip_graph_disabled()) return true;
+     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
+     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+     kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
+@@ -762,7 +771,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
+ 
+ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
+     if (!bound_) { err = "dflash2: not bound"; return false; }
+-    if (prof_ != nullptr) return true;   // the profile runs without graphs
++    if (prof_ != nullptr || df2_hip_graph_disabled()) { graph_taps_ = taps; return true; }   // no graphs on STRATA_HIP_GRAPH=0
+     const OnDevice on_device(device_);
+     const Clock::time_point t0 = Clock::now();
+     for (int i = 0; i < 8; ++i) h_meta_[i] = i;
+@@ -1190,7 +1199,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
+     const OnDevice on_device(device_);
+     const Clock::time_point t0 = Clock::now();
+     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
+-    if (!prof_ && !exec_[n_new]) {
++    if (!prof_ && !df2_hip_graph_disabled() && !exec_[n_new]) {
+         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
+         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
+         if (!capture(n_new, taps, err)) return false;
+@@ -1216,6 +1225,10 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
+         stamp("start");
+         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
+         prof_collect();
++    } else if (df2_hip_graph_disabled()) {
++        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
++        kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);
++        if (!record_context(taps, n_new, cs_, err, false) || !record_block(cs_, err, false)) return false;
+     } else
+     if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+     if (timing_) cudaEventRecord(ev_b_, cs_);
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 6caec40..b04f5ee 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1,6 +1,7 @@
+ // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+ #include "strata/core/mtp.hpp"
+ #include "strata/core/zero_sync_decode.hpp"
++#include "strata/core/format_agnostic_opt.hpp"
+ #include "strata/core/mtp_head_rule.hpp"
+ #include "strata/core/pin_budget.hpp"
+ #include "strata/core/per_device_flag.hpp"
+@@ -1160,10 +1161,7 @@ bool mtp_qfuse_hc_on() {
+ 
+ bool mtp_head_mix_multi_on() {
+ #if defined(STRATA_USE_HIP)
+-    static const bool on = [] {
+-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
+-        return v != nullptr && std::atoi(v) != 0;
+-    }();
++    static const bool on = strata::core::resolve_fusion_flag("STRATA_HEAD_MIX_MULTI", /*fallback_mega_fuse=*/true);
+     return on;
+ #else
+     static const bool on = [] {
+@@ -1345,7 +1343,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
+         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
+-        static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
++        static const bool split_attn = strata::core::resolve_fusion_flag("STRATA_QSA_SPLIT_ATTN", /*fallback_mega_fuse=*/true);
+         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+@@ -2025,7 +2023,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
+         prefetch_ple(drafts[n - 1]);
+         const Clock::time_point t_pre_sync = Clock::now();
+-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
++        const bool skip_tail_sync = strata::core::zero_sync_decode_enabled() && !dt && !g_mp.on && !force_on_;
++        if (!skip_tail_sync && cudaStreamSynchronize(cs_) != cudaSuccess) {
+             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+             return false;
+         }
+diff --git a/engine/src/kernels/cpu/pool.cpp b/engine/src/kernels/cpu/pool.cpp
+index 8920863..2b68b4f 100644
+--- a/engine/src/kernels/cpu/pool.cpp
++++ b/engine/src/kernels/cpu/pool.cpp
+@@ -85,6 +85,31 @@ bool zen5_adaptive_spin_on() noexcept {
+     static const bool on = strata::kernels::zen5_adaptive_spin_enabled();
+     return on;
+ }
++bool zen5_fast_pool_on() noexcept {
++    const char* v = std::getenv("STRATA_ZEN5_FAST_POOL");
++    return (v != nullptr && v[0] == '1' && v[1] == '\0') || zen5_adaptive_spin_on();
++}
++#if defined(_WIN32)
++struct WinAddrSync {
++    using WaitFn = BOOL(WINAPI*)(volatile VOID*, PVOID, SIZE_T, DWORD);
++    using WakeAllFn = VOID(WINAPI*)(PVOID);
++    WaitFn wait = nullptr;
++    WakeAllFn wake_all = nullptr;
++};
++const WinAddrSync& win_addr_sync() {
++    static const WinAddrSync fn = [] {
++        WinAddrSync s;
++        HMODULE mod = GetModuleHandleW(L"api-ms-win-core-synch-l1-2-0.dll");
++        if (!mod) mod = GetModuleHandleW(L"kernelbase.dll");
++        if (mod) {
++            s.wait = reinterpret_cast<WinAddrSync::WaitFn>(GetProcAddress(mod, "WaitOnAddress"));
++            s.wake_all = reinterpret_cast<WinAddrSync::WakeAllFn>(GetProcAddress(mod, "WakeByAddressAll"));
++        }
++        return s;
++    }();
++    return fn;
++}
++#endif
+ bool zen5_l2_tile_blocking_on() noexcept {
+     static const bool on = strata::kernels::zen5_l2_tile_blocking_enabled();
+     return on;
+@@ -803,7 +828,7 @@ void ExpertPool::diag(std::FILE* f) const {
+     if (numa_n_ > 0) std::fprintf(f, "  expert pool NUMA slices:%s\n", numa_counters().c_str());
+     std::fprintf(f, "  expert pool threads:");
+     for (int i = 0; i < n_; ++i) {
+-        const int32_t s = wstate_[(size_t) i].load();
++        const int32_t s = wstate_[(size_t) i].state.load();
+         if (s == kParked) std::fprintf(f, " w%d=parked", i);
+         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
+         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
+@@ -928,8 +953,16 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
+     if (n_ < 1) n_ = 1;
+     scratch_.resize((size_t) n_);
+     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
+-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
+-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
++    wstate_.reset(new WorkerState[(size_t) n_]);
++    for (int i = 0; i < n_; ++i) {
++        wstate_[(size_t) i].state.store(kParked, std::memory_order_relaxed);
++        wstate_[(size_t) i].parked.store(0, std::memory_order_relaxed);
++    }
++    const bool fp_opt = zen5_fast_pool_on();
++    fast_park_ = fp_opt && numa_n_ == 0;
++#if defined(_WIN32)
++    fast_wake_ = fp_opt && win_addr_sync().wait != nullptr && win_addr_sync().wake_all != nullptr;
++#endif
+     hstate_ms_.store(now_ms());
+     g_diag_pool.store(this);
+     strata::core::diag_pool_fn().store(&diag_active_pool);
+@@ -1071,6 +1104,12 @@ void ExpertPool::publish() {
+     // On x86 the fetch_add is a locked xadd either way, so this costs the token path nothing.
+     epoch_.fetch_add(1, std::memory_order_seq_cst);
+     if (sleepers_.load(std::memory_order_seq_cst) != 0) {
++#if defined(_WIN32)
++        if (fast_wake_) {
++            win_addr_sync().wake_all(&epoch_);
++            return;
++        }
++#endif
+         std::lock_guard<std::mutex> lk(sleep_mu_);
+         sleep_cv_.notify_all();
+     }
+@@ -1082,7 +1121,8 @@ void ExpertPool::worker(int id) {
+     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
+     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
+     // first call, which is the good case; a version that deadlocked on the second would be far worse.
+-    parked_of(id).fetch_add(1, std::memory_order_acq_rel);
++    if (fast_park_) wstate_[(size_t) id].parked.store(1, std::memory_order_release);
++    else parked_of(id).fetch_add(1, std::memory_order_acq_rel);
+     for (;;) {
+         // Park: wait for work.  `_mm_pause` rather than a bare spin because it yields the pipeline to the
+         // sibling hyperthread; `epoch_` is bumped once per LAYER, not once per expert, so most of these
+@@ -1143,8 +1183,22 @@ void ExpertPool::worker(int id) {
+ #endif
+                 continue;
+             }
++#if defined(_WIN32)
++            if (fast_wake_) {
++                wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
++                if (adaptive_spin) ++g_zen5_worker_spin[id & (kMaxZen5SpinSlots - 1)].value.sleeps;
++                sleepers_.fetch_add(1, std::memory_order_seq_cst);
++                if (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_acquire)) {
++                    uint32_t expected = seen;
++                    win_addr_sync().wait(&epoch_, &expected, sizeof(expected), INFINITE);
++                }
++                sleepers_.fetch_sub(1, std::memory_order_relaxed);
++                wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
++                continue;
++            }
++#endif
+             std::unique_lock<std::mutex> lk(sleep_mu_);
+-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
++            wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
+             if (adaptive_spin) {
+                 ++g_zen5_worker_spin[id & (kMaxZen5SpinSlots - 1)].value.sleeps;
+             }
+@@ -1153,7 +1207,7 @@ void ExpertPool::worker(int id) {
+                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+             });
+             sleepers_.fetch_sub(1, std::memory_order_relaxed);
+-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
++            wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
+         }
+         if (adaptive_spin) {
+             ++g_zen5_worker_spin[id & (kMaxZen5SpinSlots - 1)].value.wakes;
+@@ -1163,15 +1217,17 @@ void ExpertPool::worker(int id) {
+         seen = epoch_.load(std::memory_order_acquire);
+         if (diag_pool_on() && mode_ >= 5)
+             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+-        parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
++        if (fast_park_) wstate_[(size_t) id].parked.store(0, std::memory_order_release);
++        else parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
+ 
+         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
+         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
+         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
+-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
++        wstate_[(size_t) id].state.store(kBetween, std::memory_order_relaxed);
+         drain(id, scratch_[(size_t) id], seen);
+-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+-        parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
++        wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
++        if (fast_park_) wstate_[(size_t) id].parked.store(1, std::memory_order_release);
++        else parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
+     }
+ }
+ 
+@@ -1199,6 +1255,11 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
+ }
+ 
+ uint32_t ExpertPool::parked_count() const {
++    if (fast_park_) {
++        uint32_t p = 0;
++        for (int i = 0; i < n_; ++i) p += wstate_[(size_t) i].parked.load(std::memory_order_acquire);
++        return p;
++    }
+     if (numa_n_ == 0) return parked_.load(std::memory_order_acquire);
+     uint32_t p = 0;   // each slice's counter is bounded by its own workers, so the sum is n_ only when each is full
+     for (int k = 0; k < numa_n_; ++k) p += nsync_[(size_t) k].parked.load(std::memory_order_acquire);
+@@ -1371,7 +1432,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
+ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+         if (id < 0 || id >= n_) return;
+-        wstate_[(size_t) id].store(id, std::memory_order_relaxed);
++        wstate_[(size_t) id].state.store(id, std::memory_order_relaxed);
+         if (mode_ == 9) prefetch_task(id);
+         else {
+             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
+@@ -1394,7 +1455,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+         const uint32_t i = (uint32_t) ci;
+         const bool dg_task = diag_pool_on() && mode_ >= 5;
+         const int64_t dg_t0 = dg_task ? now_ns() : 0;
+-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
++        if (id >= 0) wstate_[(size_t) id].state.store(ci, std::memory_order_relaxed);
+         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+         if (mode_ == 0) {
+             const ExpertJob& j = jobs_[i];
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index bccaa15..f767899 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -1035,7 +1035,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
+     }
+ #endif
+ #define STRATA_ATTN_LC(M) attn_chunk_kernel<M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+-    if (lane_cell) {
++    if (lane_cell && !rdna3_dpp_attn()) {
+         if (kv_mode == 3) STRATA_ATTN_LC(3);
+         else if (kv_mode == 2) STRATA_ATTN_LC(2);
+         else if (kv_mode == 1) STRATA_ATTN_LC(1);
+diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
+index d749015..bcfa850 100644
+--- a/engine/src/kernels/cuda/qsa_select.cu
++++ b/engine/src/kernels/cuda/qsa_select.cu
+@@ -1003,11 +1003,11 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
+     }
+     const int lane = threadIdx.x & 31;
+     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
++    const bool own = srow.n > 0;
++    const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
+-        const bool own = srow.n > 0;
+         const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+-        const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+         for (int qi = 0; qi < nq; ++qi) {
+             const int64_t n_bid = s_nbid[qi];
+             if (b > n_bid) continue;
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 2def5bf..59b5b02 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -5156,11 +5156,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                 bool hcd = false;
+                 bool hcd_silu = false;
+                 bool hdown = false;
+-                if (pf_hc_fuse() && wd->q8_scale == nullptr && ldx != D && !m.lo16_lo && !xf16 &&
++                if (pf_hc_fuse() && !m.f16_io && (D % 64 == 0) && wd->q8_scale == nullptr && ldx != D && !m.lo16_lo && !xf16 &&
+                     wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
+                     wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC &&
+                     strata_pf_hcdown_silu_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
+-                                               HC, m.lo16, m.inj, T, D, m.f16_io, m.cs)) {
++                                               HC, m.lo16, m.inj, T, D, 1.0f / (float) HC, false, m.cs)) {
+                     hcd = true;
+                     hcd_silu = true;
+                 } else if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown() && hcd_exact()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
+@@ -5905,9 +5905,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             } else {
+                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                             }
+-                            for (size_t kk = k0; kk < k; ++kk) {
+-                                cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
+-                                m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
++                            static const bool pf_batch_rel = [] { const char* e = std::getenv("STRATA_PF_FUSED_BATCH_REL"); return e != nullptr && e[0] == '1'; }();
++                            if (pf_batch_rel && k > k0) {
++                                const int rel = (int) ((k - 1) % (size_t) m.ring);
++                                cudaEventRecord(m.used[rel], m.cs);
++                                for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
++                            } else {
++                                for (size_t kk = k0; kk < k; ++kk) {
++                                    cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
++                                    m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
++                                }
+                             }
+                             if (k > k0) {
+                                 consumed = k;
+diff --git a/engine/src/prefill/wmma_gemm.cu b/engine/src/prefill/wmma_gemm.cu
+index 645911c..3e8c332 100644
+--- a/engine/src/prefill/wmma_gemm.cu
++++ b/engine/src/prefill/wmma_gemm.cu
+@@ -729,7 +729,7 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
+                                                              const uint16_t* __restrict__ Wd,
+                                                              const uint16_t* __restrict__ Wi, int nd, int ni,
+                                                              uint16_t* __restrict__ lo16, float* __restrict__ inj,
+-                                                             int M, int K) {
++                                                             int M, int K, float inv_hc) {
+ #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+     constexpr int BN = 128, WN = 32, TN = 2, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+     __shared__ __align__(16) uint16_t sA[BM][LDK64];
+@@ -804,9 +804,11 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
+                 if (m < M) {
+                     const float v = acc[i][j][e];
+                     if (n < nd) {
+-                        const float s = v / (1.0f + __expf(-v));
++                        const float x = v * inv_hc;
++                        const float s = x / (1.0f + __expf(-x));
+                         if constexpr (OUT_F16) {
+-                            lo16[(size_t) m * nd + n] = __half_as_ushort(__float2half_rn(s));
++                            const float sc = isnan(s) ? s : fminf(fmaxf(s, -65504.0f), 65504.0f);
++                            lo16[(size_t) m * nd + n] = __half_as_ushort(__float2half_rn(sc));
+                         } else {
+                             uint32_t u = __float_as_uint(s);
+                             u += 0x7FFFu + ((u >> 16) & 1u);
+@@ -835,19 +837,20 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
+ }
+ 
+ bool strata_pf_hcdown_silu_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
+-                                int64_t ni, uint16_t* lo16, float* inj, int64_t T, int64_t K, bool out_f16,
+-                                void* stream) {
+-    if (!X || !Wd || !Wi || !lo16 || !inj || T < 64 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0)
++                                int64_t ni, uint16_t* lo16, float* inj, int64_t T, int64_t K, float inv_hc,
++                                bool out_f16, void* stream) {
++    if (!X || !Wd || !Wi || !lo16 || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0)
+         return false;
++    if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
+     if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
+     if (!strata_wmma_gfx11_device()) return false;
+     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
+     const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
+     hipStream_t s = static_cast<hipStream_t>(stream);
+     if (out_f16) {
+-        pfg::kernel_hcdown_silu<true><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K);
++        pfg::kernel_hcdown_silu<true><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
+     } else {
+-        pfg::kernel_hcdown_silu<false><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K);
++        pfg::kernel_hcdown_silu<false><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
+     }
+     return hipGetLastError() == hipSuccess;
+ }
+@@ -940,7 +943,7 @@ bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint
+     return false;
+ }
+ bool strata_pf_hcdown_silu_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, uint16_t*,
+-                                float*, int64_t, int64_t, bool, void*) {
++                                float*, int64_t, int64_t, float, bool, void*) {
+     return false;
+ }
+ bool strata_pf_hcdown_exact_bf16(const uint16_t*, int64_t, const uint16_t*, float*, int64_t, int64_t, int64_t, void*) {
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 73fd22f..29b7993 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -149,6 +149,7 @@
+ #include "strata/program/reply_branch.hpp"
+ #include "strata/spec/draft_policy.hpp"
+ #include "strata/spec/mtp_cum_window.hpp"
++#include "strata/core/phase_sampling.hpp"
+ #include "strata/spec/draft_vocab.hpp"
+ #include "strata/spec/window_rule.hpp"
+ #include "strata/spec/draft_source.hpp"
+@@ -9735,7 +9736,11 @@ int main(int argc, char** argv) {
+                     std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
+                                   (double) ms.ullAvailPageFile / 1073741824.0);
+ #endif
+-                if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
++                const char* fit_env = std::getenv("STRATA_VRAM_FIT_MODE");
++                const bool stepped_fit = fit_env != nullptr && (std::strcmp(fit_env, "stepped") == 0 || std::strcmp(fit_env, "binary") == 0);
++                const int max_fail = stepped_fit ? 16 : 8;
++                const int64_t next_b = stepped_fit ? (cache_bytes() - std::max<int64_t>(cache_bytes() / 16, 128ll << 20)) : (cache_bytes() / 4 * 3);
++                if (auto_cache && failed < max_fail && next_b > 0 && shrink_to(next_b)) {
+                     ++failed;
+                     std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
+                                  commit, o.expert_cache);
+@@ -15579,7 +15584,7 @@ int main(int argc, char** argv) {
+                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                     main_live = true;
+                     host_res[out] = strata::core::kNotResident;
+-                    srcp->prefetch(s.layer, s.out);
++                    if (!src.complement_ready()) srcp->prefetch(s.layer, s.out);
+                     pending.emplace_back((int32_t) in, slot);
+                     if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                     continue;
+@@ -15595,7 +15600,7 @@ int main(int argc, char** argv) {
+                 if (gs) gs->adapt_live = true;
+                 else main_live = true;
+                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
++                if (!src.complement_ready()) srcp->prefetch(s.layer, s.out);   // skip file prefetch when 0-SSD RAM-resident
+                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                 if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
+                     (agate.hland != nullptr
+@@ -18965,6 +18970,8 @@ int main(int argc, char** argv) {
+             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
+             // only).  Absent keys keep today's behavior: greedy, no penalties.
+             float req_temperature = 0.0f, req_top_p = 1.0f;
++            float req_think_temp = -1.0f, req_answer_temp = -1.0f;
++            int32_t req_think_start_id = strata::core::kQwen4ThinkStartId, req_think_end_id = strata::core::kQwen4ThinkEndId;
+             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
+             unsigned long long req_seed = 0;
+             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+@@ -19039,6 +19046,10 @@ int main(int argc, char** argv) {
+                         }
+                     }
+                     else if (key == "temperature") req_temperature = fv;
++                    else if (key == "think_temp") req_think_temp = fv;
++                    else if (key == "answer_temp") req_answer_temp = fv;
++                    else if (key == "think_start_id") req_think_start_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
++                    else if (key == "think_end_id") req_think_end_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "top_p") req_top_p = fv;
+                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
+@@ -21556,7 +21567,15 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+             // per-request sampling for the verify window's head (greedy when temperature is absent)
++            strata::core::PhaseSamplingState req_phase = (req_think_temp >= 0.0f || req_answer_temp >= 0.0f)
++                ? strata::core::PhaseSamplingState::from_params(req_think_temp, req_answer_temp, req_temperature, req_think_start_id, req_think_end_id)
++                : strata::core::PhaseSamplingState::from_env();
++            if (req_phase.enabled) req_phase.init_from_prompt(ids.data(), ids.size());
+             strata::kernels::SamplerParams req_sp = request_sampling();
++            if (req_phase.enabled) {
++                const float pt = req_phase.effective_temp(req_sp.temperature);
++                req_sp.temperature = pt; req_sp.greedy = (pt <= 0.0f);
++            }
+             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+                 std::printf("ERR %s\n", err.c_str());
+                 return 1;
+@@ -23190,6 +23209,8 @@ int main(int argc, char** argv) {
+                                                        outv.data(), [&](int32_t y) {
+                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                     }) - 1;
++                if (req_phase.enabled && !merged)
++                    a = req_phase.bound_accepted(a + 1, outv.data()) - 1;
+                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+                 if (!from_sfx && !first_window)
+@@ -23252,9 +23273,15 @@ int main(int argc, char** argv) {
+                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
+                 first_window = false;
+                 bool eos = false;
++                bool phase_flipped = false;
+                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
+                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
++                    if (req_phase.enabled && req_phase.observe_token(outv[(size_t) i])) phase_flipped = true;
++                    static const bool phase_adapt_on = [] { const char* e = std::getenv("STRATA_PHASE_ADAPT"); return e != nullptr && e[0] == '1' && e[1] == '\0'; }();
++                    if (phase_adapt_on && (int64_t) outv[(size_t) i] == (req_hold_id >= 0 ? req_hold_id : (int64_t) strata::core::kQwen4ThinkEndId)) {
++                        for (float& uv : drive.d.usage) uv *= 0.35f;
++                    }
+                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
+                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                     strata::core::progress_beat();
+@@ -23264,6 +23291,13 @@ int main(int argc, char** argv) {
+                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                 }
+                 std::fflush(stdout);
++                if (phase_flipped && req_phase.enabled) {
++                    const float pt = req_phase.effective_temp(req_temperature);
++                    req_sp.temperature = pt; req_sp.greedy = (pt <= 0.0f);
++                    ver.set_sampling(req_sp);
++                    if (pipe) ver_b.set_sampling(req_sp);
++                    if (use_mtp) mtp.set_draft_sampling(req_sp);
++                }
+                 ++rounds;
+                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
+                 const Clock::time_point tw2 = Clock::now();
+@@ -24925,7 +24959,7 @@ int main(int argc, char** argv) {
+                     return false;
+                 }
+                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
++                if (!src.complement_ready()) srcp->prefetch(s.layer, s.out);   // skip file prefetch when 0-SSD RAM-resident
+                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+             }
+diff --git a/engine/src/q4lite/q4_elastic.cu b/engine/src/q4lite/q4_elastic.cu
+index 2b55d8b..d556deb 100644
+--- a/engine/src/q4lite/q4_elastic.cu
++++ b/engine/src/q4lite/q4_elastic.cu
+@@ -354,7 +354,9 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
+         I.n_ssd = 0;
+         std::fill(I.is_ssd.begin(), I.is_ssd.end(), 0);
+         if (budget) {
+-            uint64_t lo_raw = P > opt.kv_reserve_bytes ? P - opt.kv_reserve_bytes : 0;   // the experts the KV can evict from the prefix need a home in RAM
++            const char* imm_env = std::getenv("STRATA_Q4_IMMUTABLE_MIRROR");
++            const bool imm_mirror = (imm_env != nullptr && imm_env[0] == '1' && imm_env[1] == '\0') && budget >= I.total;
++            uint64_t lo_raw = imm_mirror ? 0 : (P > opt.kv_reserve_bytes ? P - opt.kv_reserve_bytes : 0);   // full RAM mirror eliminates swap D2H
+             I.arena_lo = I.slab_floor(lo_raw);
+             const uint64_t home = P - I.arena_lo;
+             const uint64_t room = budget > home ? budget - home : 0;
+diff --git a/engine/src/q4lite/q4_engine.cu b/engine/src/q4lite/q4_engine.cu
+index af98f0a..8f181cf 100644
+--- a/engine/src/q4lite/q4_engine.cu
++++ b/engine/src/q4lite/q4_engine.cu
+@@ -654,7 +654,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>*
+     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
+     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
+     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
+-    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
++    const bool ple_eager_ok = I.graphs || strata::core::resolve_fusion_flag("STRATA_Q4_D_PLE_EAGER", /*fallback_mega_fuse=*/true);
++    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && ple_eager_ok && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
+     bool ple_collected = !ple_split;
+     if (I.ple && I.has_ple) {
+         bool pok = true;
+diff --git a/engine/src/q4lite/q4_mtp.cu b/engine/src/q4lite/q4_mtp.cu
+index 52a50d7..f9964d2 100644
+--- a/engine/src/q4lite/q4_mtp.cu
++++ b/engine/src/q4lite/q4_mtp.cu
+@@ -1,6 +1,7 @@
+ // src/q4lite/q4_mtp.cu - see q4_mtp.hpp.  The MTP layer on plain fp32 weights (BF16 on file, widened at load), the routed experts through KEXP's kernels (the sidecar's own
+ // Section 3 / 4, layer_base 0), the attention through q4_attn (own KV cache and indexer state), and the greedy speculative loop.
+ #include "q4_mtp.hpp"
++#include "strata/core/phase_sampling.hpp"
+ 
+ #include "q4_attn.hpp"
+ #include "q4_glue.hpp"
+@@ -694,14 +695,15 @@ void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>&
+ }
+ 
+ // the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
+-void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d) {
++void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d, float eff_temp_override = -1.0f) {
++    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
+     const float* lg = lg_in;
+     if (q.has_penalty() && q.pen_last_n != 0) {
+         copy.assign(lg_in, lg_in + V);
+         apply_pen(copy.data(), V, q, seq, scratch);
+         lg = copy.data();
+     }
+-    if (q.temperature <= 0.0f) {
++    if (eff_temp <= 0.0f) {
+         int best = 0;
+         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+         d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
+@@ -719,7 +721,7 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
+         d.idx[p] = i;
+     }
+     double z = 0;
+-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
++    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
+     int cut = n;
+     if (q.min_p > 0.0f) {
+         int c2 = 1;
+@@ -806,7 +808,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
+                          const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
+     using clk = std::chrono::steady_clock;
+     const int K = K_, V = eng_.vocab();
+-    const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
++    strata::core::PhaseSamplingState phase = sp.phase_enabled()
++        ? strata::core::PhaseSamplingState::from_params(sp.think_temp, sp.answer_temp, sp.temperature, sp.think_start_id, sp.think_end_id)
++        : strata::core::PhaseSamplingState::from_env();
++    const bool sampled = force_host || sp.needs_host_sampling() || phase.may_sample_stochastic(sp.temperature);
+     end = DecodeEnd::Done;
+     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
+     const bool host_src = hd_ != nullptr;
+@@ -862,8 +867,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
+             if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+             // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
+             hist = seq;   // penalties see the tokens up to the row's input
++            if (phase.enabled) phase.init_from_prompt(hist);
+             for (int j = 0; j < nd; ++j) {
+-                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
++                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist, phase.effective_temp(sp.temperature));
+                 const int d = win[1 + j];
+                 if (st && src == kSrcMtp) st->tried[j]++;
+                 const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+@@ -871,13 +877,14 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
+                     if (st && src == kSrcMtp) st->accepted[j]++;
+                     ++keep;
+                     hist.push_back(d);
++                    if (phase.enabled) phase.observe_token(d);
+                     continue;
+                 }
+                 next_tok = dist.draw(rng, d);
+                 break;
+             }
+             if (next_tok < 0) {
+-                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
++                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist, phase.effective_temp(sp.temperature));
+                 next_tok = dist.draw(rng);
+             }
+             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
+diff --git a/engine/src/q4lite/q4_mtp.hpp b/engine/src/q4lite/q4_mtp.hpp
+index dcb97b7..b69262b 100644
+--- a/engine/src/q4lite/q4_mtp.hpp
++++ b/engine/src/q4lite/q4_mtp.hpp
+@@ -98,7 +98,11 @@ struct SpecSampling {
+     uint64_t seed = 0;
+     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+     int pen_last_n = 64, pen_from = -1;
++    float think_temp = -1.0f, answer_temp = -1.0f;
++    int think_start_id = 248068, think_end_id = 248069;
+     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
++    bool phase_enabled() const { return think_temp >= 0.0f || answer_temp >= 0.0f; }
++    bool needs_host_sampling() const { return temperature > 0.0f || think_temp > 0.0f || answer_temp > 0.0f || has_penalty(); }
+ };
+ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
+ 
+diff --git a/engine/src/q4lite/q4_serve.hpp b/engine/src/q4lite/q4_serve.hpp
+index 13e2aff..75df4d5 100644
+--- a/engine/src/q4lite/q4_serve.hpp
++++ b/engine/src/q4lite/q4_serve.hpp
+@@ -21,6 +21,8 @@
+ #pragma once
+ 
+ #include "q4_engine.hpp"
++#include "strata/core/format_agnostic_opt.hpp"
++#include "strata/core/phase_sampling.hpp"
+ #include "q4_mtp.hpp"
+ #include "q4_vision.hpp"
+ 
+@@ -145,6 +147,8 @@ struct GenReq {
+     bool has_image = false;
+     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
+     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
++    float think_temp = -1.0f, answer_temp = -1.0f;
++    int think_start_id = 248068, think_end_id = 248069;
+     std::vector<int> ids;
+     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+ };
+@@ -205,6 +209,10 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
+         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
+         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
+         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
++        else if (key == "think_temp") r.think_temp = static_cast<float>(d);
++        else if (key == "answer_temp") r.answer_temp = static_cast<float>(d);
++        else if (key == "think_start_id") r.think_start_id = static_cast<int>(d);
++        else if (key == "think_end_id") r.think_end_id = static_cast<int>(d);
+         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
+         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
+         else {
+@@ -254,8 +262,9 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
+ }
+ 
+ // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
+-inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
+-    if (q.temperature <= 0.0f) {
++inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, float eff_temp_override = -1.0f) {
++    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
++    if (eff_temp <= 0.0f) {
+         int best = 0;
+         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+         return best;
+@@ -273,7 +282,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
+         idx[p] = i;
+     }
+     double pr[64], z = 0;
+-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
++    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += pr[i]; }
+     int cut = n;
+     if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
+         int c2 = 1;
+@@ -455,13 +464,27 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+         long spec_offered = 0, spec_accepted = 0;
+         SpecStats sstats;   // this request's rounds: DONE reports offered / accepted drafts, SPEC the window statistics
+         bool have_stats = false;
++        strata::core::PhaseSamplingState phase = (q.think_temp >= 0.0f || q.answer_temp >= 0.0f)
++            ? strata::core::PhaseSamplingState::from_params(q.think_temp, q.answer_temp, q.temperature, q.think_start_id, q.think_end_id)
++            : strata::core::PhaseSamplingState::from_env();
++        if (phase.enabled) phase.init_from_prompt(tok);
++        const bool dev_greedy = strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true) &&
++                                !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
++        int dev_next = -1;
+         const char* finish = "length";
+         const double t1 = now_s();
+         while (made < limit) {
+-            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+-            apply_penalties(lg.data(), V, q, tok, cnt);
+-            const int next = pick(lg.data(), V, q, rng);
++            int next = -1;
++            if (dev_greedy && dev_next >= 0) {
++                next = dev_next;
++                dev_next = -1;
++            } else {
++                if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
++                apply_penalties(lg.data(), V, q, tok, cnt);
++                next = pick(lg.data(), V, q, rng, phase.effective_temp(q.temperature));
++            }
+             tok.push_back(next);
++            if (phase.enabled) phase.observe_token(next);
+             ++made;
+             proto("T %d", next);
+             if (is_eos(next)) { finish = "stop"; break; }
+@@ -472,6 +495,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 SpecSampling sp;
+                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
++                sp.think_temp = q.think_temp; sp.answer_temp = q.answer_temp; sp.think_start_id = q.think_start_id; sp.think_end_id = q.think_end_id;
+                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
+                 have_stats = true;
+                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
+@@ -498,10 +522,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+                 fed = E.pos();
+                 continue;
+             }
+-            if (!E.forward(&next, 1, 1, &lg, err)) {
++            int nxt_am = -1;
++            if (!E.forward(&next, 1, 1, dev_greedy ? nullptr : &lg, err, dev_greedy ? &nxt_am : nullptr)) {
+                 proto("ERR forward: %s", err.c_str());
+                 return 1;
+             }
++            dev_next = nxt_am;
+             fed = E.pos();
+         }
+         const double decode_ms = (now_s() - t1) * 1000.0;

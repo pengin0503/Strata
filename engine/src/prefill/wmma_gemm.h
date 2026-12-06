@@ -39,11 +39,11 @@ inline bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, con
 /// Returns false (nothing launched) on unsupported shape/device so caller falls back safely.
 #if defined(STRATA_USE_HIP)
 bool strata_pf_hcdown_silu_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
-                                int64_t ni, uint16_t* lo16, float* inj, int64_t T, int64_t K, bool out_f16,
-                                void* stream = nullptr);
+                                int64_t ni, uint16_t* lo16, float* inj, int64_t T, int64_t K, float inv_hc,
+                                bool out_f16, void* stream = nullptr);
 #else
 inline bool strata_pf_hcdown_silu_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t,
-                                       uint16_t*, float*, int64_t, int64_t, bool, void* = nullptr) { return false; }
+                                       uint16_t*, float*, int64_t, int64_t, float, bool, void* = nullptr) { return false; }
 #endif
 /// S (STRATA_HCD_EXACT=1): Y[t, n] = sum_k X[t, k] W[n, k] for N 320, K 10240 (BF16, FP32 out, X token stride ldx >= K, a
 /// multiple of 8), bitwise equal to hipBLASLt solution 1176 / 1177 for that shape (its k order, StaggerU included).
