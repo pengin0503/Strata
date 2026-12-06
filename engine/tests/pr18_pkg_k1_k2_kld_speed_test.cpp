@@ -26,11 +26,15 @@ void require(bool condition, const std::string& msg) {
 }
 
 void set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
     if (value == nullptr) {
         ::unsetenv(name);
     } else {
         ::setenv(name, value, 1);
     }
+#endif
 }
 
 void test_default_off_gates() {
@@ -107,7 +111,7 @@ void test_hot_preservation_and_renormalization() {
     cfg.weight_threshold = 0.025;
 
     // Include a VRAM-hot expert with weight 0.010 (< 0.025) to prove hot experts are NEVER pruned,
-    // plus 2 cold experts below threshold (dropped within max_cold_drops=2 & min_active=6).
+    // plus 3 cold experts below threshold (only 2 may be dropped due to max_cold_drops=2 & min_active=6).
     const std::vector<RoutedExpertCandidate> candidates = {
         {10, 0.340, true},   // hot
         {22, 0.240, true},   // hot
@@ -117,6 +121,7 @@ void test_hot_preservation_and_renormalization() {
         {63, 0.010, true},   // hot BELOW threshold -> MUST BE PRESERVED!
         {78, 0.022, false},  // cold below threshold -> eligible
         {91, 0.014, false},  // cold below threshold -> eligible (smallest cold)
+        // Wait: top-8 exact
     };
 
     const ColdDynamicTopKResult res = prune_cold_tail_experts(candidates, cfg);
@@ -127,6 +132,7 @@ void test_hot_preservation_and_renormalization() {
     require(std::fabs(res.renormalized_weight_sum - 1.0) < 1e-12,
             "Renormalized weights must sum to 1.0");
 
+    // Verify expert 63 (hot, weight 0.010) survived
     bool hot_low_weight_survived = false;
     for (const auto& e : res.kept_experts) {
         if (e.expert_id == 63 && e.is_vram_hot) {
@@ -174,7 +180,7 @@ void test_qwen4_40layer_simulation() {
 void test_mixed_cold_quant_planner() {
     using namespace strata::core;
 
-    // 1. Gold-target plan: Hot-untouched (30%) + IQ3_M (3.70 bpw) cold tail
+    // 1. Gold-target plan: Hot-untouched (25%) + IQ3_M (3.70 bpw) cold tail
     MixedColdQuantConfig gold_cfg;
     gold_cfg.enabled = true;
     gold_cfg.cold_tail_format = ExpertQuantFormat::IQ3_M;
@@ -194,7 +200,7 @@ void test_mixed_cold_quant_planner() {
     require(gold_plan.hit_rate_uplift > 0.0, "Gold plan must increase VRAM hit rate");
     require(gold_plan.mtp_off_tok_s_uplift_pct > 0.0, "Gold plan must increase MTP-off tok/s");
 
-    // 2. Silver-cap plan: Hot-untouched (30%) + IQ3_S (3.50 bpw) cold tail
+    // 2. Silver-cap plan: Hot-untouched (25%) + IQ3_S (3.50 bpw) cold tail
     MixedColdQuantConfig silver_cfg;
     silver_cfg.enabled = true;
     silver_cfg.cold_tail_format = ExpertQuantFormat::IQ3_S;
