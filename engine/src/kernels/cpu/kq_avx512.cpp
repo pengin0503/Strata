@@ -16,6 +16,7 @@
 // The caller checks cpu_avx512_ok() (F/BW/VL/DQ/VNNI/VBMI); native_expert.cpp checks the first use against the quant layer's dot.
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/zen5_expert_fastpath.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -33,6 +34,23 @@ namespace {
 constexpr int kTile = 6;     // tokens a tile of the row walk runs on the decoded row
 constexpr int kMaxNbK = 16;  // Q4_K: blocks of 256 a decoded row may hold (n <= 4096); a longer row goes to the AVX2 kernel
 constexpr int kMaxNb32 = 128;  // Q5_1 / Q8_0: blocks of 32 (n <= 4096)
+
+// Opt-in Zen 5 prefetch & L2 tile blocking controls (default OFF -> Delta-KLD = 0).
+inline bool kq_zen5_nta_on() noexcept {
+    static const bool on = strata::kernels::zen5_nta_prefetch_enabled();
+    return on;
+}
+inline bool kq_zen5_l2_tile_on() noexcept {
+    static const bool on = strata::kernels::zen5_l2_tile_blocking_enabled();
+    return on;
+}
+inline void kq_prefetch_opt(const void* p) noexcept {
+    if (kq_zen5_nta_on()) {
+        strata::kernels::prefetch_nta(p);
+    } else if (kq_zen5_l2_tile_on()) {
+        strata::kernels::prefetch_t0(p);
+    }
+}
 
 inline float h2f(ggml_half h) {
     uint16_t u;
@@ -80,7 +98,12 @@ struct alignas(64) Q4KExp {
 inline void q4k_expand(const block_q4_K* x, int nb, Q4KExp* e) {
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     const __m256i m4 = _mm256_set1_epi8(0xF);
+    const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
     for (int i = 0; i < nb; ++i) {
+        if (do_pf && i + 2 < nb) {
+            kq_prefetch_opt(&x[i + 2]);
+            kq_prefetch_opt(reinterpret_cast<const uint8_t*>(&x[i + 2]) + 64);
+        }
         e[i].xd = half_at(&x[i], 0);
         e[i].xdmin = half_at(&x[i], 1);
         uint32_t utmp[4];
@@ -149,13 +172,15 @@ inline void q4k_tile_n(int k, const Q4KExp* e, int nb, const void* const* act, c
 }
 
 // ---- Q5_1 x Q8_1: ggml's AVX2 dot per token with the integer lanes from vpdpbusd (256-bit: a block's 32 values are one vector)
-struct Q51Exp {
+struct alignas(64) Q51Exp {
     __m256i qx;
     float dx, xm;
 };
 
 inline void q51_expand(const block_q5_1* x, int nb, Q51Exp* e) {
+    const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
     for (int ib = 0; ib < nb; ++ib) {
+        if (do_pf && ib + 4 < nb) kq_prefetch_opt(&x[ib + 4]);
         e[ib].dx = half_at(&x[ib], 0);
         e[ib].xm = half_at(&x[ib], 1);
         __m256i qx = bytes_from_nibbles_32(x[ib].qs);
@@ -200,13 +225,15 @@ inline void q51_tile_n(int k, const Q51Exp* e, int nb, const void* const* act, c
 }
 
 // ---- Q8_0 x Q8_0
-struct Q80Exp {
+struct alignas(64) Q80Exp {
     __m256i qx, ax;
     float xd;
 };
 
 inline void q80_expand(const block_q8_0* x, int nb, Q80Exp* e) {
+    const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
     for (int ib = 0; ib < nb; ++ib) {
+        if (do_pf && ib + 4 < nb) kq_prefetch_opt(&x[ib + 4]);
         e[ib].xd = h2f(x[ib].d);
         e[ib].qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         e[ib].ax = _mm256_sign_epi8(e[ib].qx, e[ib].qx);
@@ -283,11 +310,16 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         return;
     }
     Q4KExp eg[kMaxNbK], eu[kMaxNbK];
-    __m128i q8s_stack[kQ8sStack];
+    alignas(64) __m128i q8s_stack[kQ8sStack];
     const size_t need = (size_t) nt * (size_t) nb;
     __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
     q8s_prep(act, nt, nb, q8s);
+    const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
     for (int r = r0; r < r1; ++r) {
+        if (do_pf && r + 1 < r1) {
+            kq_prefetch_opt(blob + (size_t) (r + 1) * gu_row);
+            kq_prefetch_opt(blob + up_off + (size_t) (r + 1) * gu_row);
+        }
         q4k_expand((const block_q4_K*) (blob + (size_t) r * gu_row), nb, eg);
         q4k_expand((const block_q4_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
         for (int t0 = 0; t0 < nt; t0 += kTile) {
@@ -308,11 +340,13 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         const int nb = n / QK_K;
         if (nb > kMaxNbK) { kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
         Q4KExp e[kMaxNbK];
-        __m128i q8s_stack[kQ8sStack];
+        alignas(64) __m128i q8s_stack[kQ8sStack];
         const size_t need = (size_t) nt * (size_t) nb;
         __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
         q8s_prep(act, nt, nb, q8s);
+        const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
         for (int r = r0; r < r1; ++r) {
+            if (do_pf && r + 1 < r1) kq_prefetch_opt(w + (size_t) (r + 1) * row_bytes);
             q4k_expand((const block_q4_K*) (w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
@@ -331,11 +365,13 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     }
     if (type == 7) {
         Q51Exp e[kMaxNb32];
-        float yt_stack[kYStack];
+        alignas(64) float yt_stack[kYStack];
         const size_t need = 2 * (size_t) nt * (size_t) nb;
         float* yt = need <= kYStack ? yt_stack : (float*) std::malloc(need * sizeof(float));
         q51_prep(act, nt, nb, yt);
+        const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
         for (int r = r0; r < r1; ++r) {
+            if (do_pf && r + 1 < r1) kq_prefetch_opt(w + (size_t) (r + 1) * row_bytes);
             q51_expand((const block_q5_1*) (w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
@@ -347,11 +383,13 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         if (yt != yt_stack) std::free(yt);
     } else {
         Q80Exp e[kMaxNb32];
-        float yd_stack[kYStack];
+        alignas(64) float yd_stack[kYStack];
         const size_t need = (size_t) nt * (size_t) nb;
         float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
         q80_prep(act, nt, nb, yd);
+        const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
         for (int r = r0; r < r1; ++r) {
+            if (do_pf && r + 1 < r1) kq_prefetch_opt(w + (size_t) (r + 1) * row_bytes);
             q80_expand((const block_q8_0*) (w + (size_t) r * row_bytes), nb, e);
             for (int t0 = 0; t0 < nt; t0 += kTile) {
                 const int k = nt - t0 < kTile ? nt - t0 : kTile;
