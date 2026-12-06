@@ -1,7 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Idempotent 1-command Windows 11 apply + build (hip-win11-gfx1101-zen5) + verify script for PR #9 + PR #10 (Waves 1-5).
+    Idempotent 1-command Windows 11 apply + build (hip-win11-gfx1101-zen5) + verify script for PR #9 + PR #10 + PR #11 (14 patches).
+.DESCRIPTION
+    Applies all PR #9, PR #10 (Waves 1-5), and PR #11 (Waves 2-4) patches in canonical order (skipping already-applied ones),
+    locates ROCm / AMD HIP SDK Clang toolchain (clang.exe / clang++.exe), builds the opt-in
+    `hip-win11-gfx1101-zen5` CMake preset (Ryzen 7 9700X Zen 5 + RX 7800 XT gfx1101),
+    checks for the empty CMAKE_HIP_FLAGS_RELEASE (-O0) trap, runs the zero-GPU AMDGPU gfx1101
+    VGPR/scratch spill guard (if llvm-readobj is available), and runs `ctest --preset cpu-check`.
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +22,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $repo
 try {
-    Write-Host "=== [1/4] Idempotent Patch Application (PR #9 + PR #10 Waves 1-5) ===" -ForegroundColor Cyan
+    Write-Host "=== [1/4] Idempotent Patch Application (PR #9 + PR #10 + PR #11 Canonical Order: 14 patches) ===" -ForegroundColor Cyan
     $patches = @(
         'patches/alesha_v3_verify_and_generate.patch',
         'patches/wave_a_gfx1101_critical_fixes.patch',
@@ -28,7 +34,10 @@ try {
         'patches/pr10_batch1_wave2_bugfixes_and_kernels.patch',
         'patches/pr10_batch1_wave3_ew_doorbell_moe.patch',
         'patches/pr10_batch1_wave4_rope_attn_qsa_nt.patch',
-        'patches/pr10_batch1_wave5_prefill_alesha_mmvq.patch'
+        'patches/pr10_batch1_wave5_prefill_alesha_mmvq.patch',
+        'patches/pr11_wave2_thinking_and_adaptive_loop_wiring.patch',
+        'patches/pr11_wave3_adaptive_loop_and_mira_prefetch.patch',
+        'patches/pr11_wave4_win32_pvm_blob.patch'
     )
     foreach ($p in $patches) {
         if (-not (Test-Path $p)) {
@@ -160,7 +169,7 @@ try {
         Pop-Location
     }
 
-    Write-Host "=== ALL DONE: PR #9 + PR #10 (Waves 1-5) applied, built & verified ===" -ForegroundColor Green
+    Write-Host "=== ALL DONE: PR #9 + #10 + #11 (14 patches) applied, hip-win11-gfx1101-zen5 built & verified ===" -ForegroundColor Green
 } finally {
     Pop-Location
 }
