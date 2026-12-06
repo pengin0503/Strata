@@ -12,7 +12,25 @@ import { CONTEXT_TOKENS, VARIANTS, footprint } from './catalog.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
 import { probe, round } from './util.mjs';
 import { utf8Script } from './powershell-utf8.mjs';
-import { DX_ADAPTERS_SCRIPT, parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+import { DX_ADAPTERS_SCRIPT, RX_7800_XT_SAFE_HIP_CAP_GB, RX_7800_XT_SAFE_HIP_CAP_MIB, isRx7800Xt, parseDxAdapters, windowsOtherGpus } from './windows-gpu.mjs';
+
+const GIB = 1024 ** 3;
+const KIB_PER_GIB = 1024 ** 2;
+const CACHE_TTL_MS = 30_000;
+const MEM_AVAIL_RE = /MemAvailable:\s+(\d+)/;
+const PAGE_SIZE_RE = /page size of (\d+)/;
+const VM_STAT_PAGES_RE = /Pages (?:free|inactive|speculative|purgeable):\s+(\d+)/g;
+const LOCAL_SUFFIX_RE = /\.local$/;
+const DISPLAY_RE = /display/i;
+const APPLE_RE = /apple/i;
+const AMD_RE = /amd|radeon/i;
+const INTEL_RE = /intel/i;
+const NVIDIA_RE = /nvidia/i;
+const MB_RE = /MB/i;
+
+const PS_BASE_ARGS = ['-NoProfile', '-NonInteractive', '-Command'];
+const PS_CPU_SCRIPT = utf8Script('Get-CimInstance Win32_Processor | Select-Object DeviceID,SocketDesignation,Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json -Compress');
+const PS_GPU_SCRIPT = utf8Script('Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID | ConvertTo-Json -Compress');
 
 let cached = null;
 let cachedAt = 0;
@@ -40,25 +58,28 @@ function testHardware() {
 }
 
 export async function detect({ force = false } = {}) {
-  if (!force && cached && Date.now() - cachedAt < 30_000) return cached;
+  const now = Date.now();
+  if (!force && cached && now - cachedAt < CACHE_TTL_MS) return cached;
 
   const platform = process.platform;
   const arch = process.arch;
   // Tests only: STRATA_TEST_HARDWARE='{"totalGb":128,"freeGb":100,"gpus":[...]}' stands in for the probes, so a
   // test about routing or lifecycle does not depend on how much memory the machine running it has.
   const forced = testHardware();
-  const totalGb = forced?.totalGb ?? os.totalmem() / 1024 ** 3;
+  const totalGb = forced?.totalGb ?? os.totalmem() / GIB;
   // os.freemem() ignores reclaimable pages, which reads as "0 GB free" on macOS.
-  const freeGb = forced?.freeGb ?? (await availableMemoryGb(platform)) ?? os.freemem() / 1024 ** 3;
-
-  const cpu = await detectCpu(platform);
-  const gpus = forced?.gpus ?? await detectGpus(platform, totalGb);
+  const [freeGbProbe, cpu, gpus] = await Promise.all([
+    forced?.freeGb !== undefined ? Promise.resolve(forced.freeGb) : availableMemoryGb(platform),
+    detectCpu(platform),
+    forced?.gpus ? Promise.resolve(forced.gpus) : detectGpus(platform, totalGb),
+  ]);
+  const freeGb = freeGbProbe ?? os.freemem() / GIB;
   const accelerator = pickAccelerator(gpus, cpu, totalGb);
 
   const hw = {
     probedAt: new Date().toISOString(),
     host: {
-      name: os.hostname().replace(/\.local$/, ''),
+      name: os.hostname().replace(LOCAL_SUFFIX_RE, ''),
       platform: platformLabel(platform),
       release: os.release(),
       arch,
@@ -67,8 +88,8 @@ export async function detect({ force = false } = {}) {
     cpu,
     processors: cpu.processors,
     memory: {
-      totalGb: round(totalGb / 1, 1),
-      freeGb: round(freeGb / 1, 1),
+      totalGb: round(totalGb, 1),
+      freeGb: round(freeGb, 1),
       usedGb: round(totalGb - freeGb, 1),
       pressure: freeGb / totalGb > 0.35 ? 'low' : freeGb / totalGb > 0.18 ? 'medium' : 'high',
     },
@@ -96,43 +117,82 @@ export async function detect({ force = false } = {}) {
 
 /** Reclaimable memory, not just the free list. */
 export async function availableMemoryGb(platform) {
-  if(platform==='linux') {
-    try { const raw=await readFile('/proc/meminfo','utf8'); const available=Number(/MemAvailable:\s+(\d+)/.exec(raw)?.[1]); return available>0?available/1024**2:null; } catch { return null; }
+  if (platform === 'linux') {
+    try {
+      const raw = await readFile('/proc/meminfo', 'utf8');
+      const available = Number(MEM_AVAIL_RE.exec(raw)?.[1]);
+      return available > 0 ? available / KIB_PER_GIB : null;
+    } catch { return null; }
   }
   if (platform !== 'darwin') return null;
   const out = await probe('vm_stat', []);
   if (!out) return null;
-  const pageSize = Number(/page size of (\d+)/.exec(out)?.[1] ?? 4096);
-  const pages = (label) => Number(new RegExp(`Pages ${label}:\\s+(\\d+)`).exec(out)?.[1] ?? 0);
-  const reclaimable = pages('free') + pages('inactive') + pages('speculative') + pages('purgeable');
-  if (!reclaimable) return null;
-  return (reclaimable * pageSize) / 1024 ** 3;
+  const pageSize = Number(PAGE_SIZE_RE.exec(out)?.[1] ?? 4096);
+  let reclaimable = 0;
+  VM_STAT_PAGES_RE.lastIndex = 0;
+  for (let m; (m = VM_STAT_PAGES_RE.exec(out)) !== null;) reclaimable += Number(m[1]);
+  return reclaimable ? (reclaimable * pageSize) / GIB : null;
 }
 
 async function detectCpu(platform) {
   const logical = os.cpus(), threads = logical.length || 1;
-  let model = logical[0]?.model?.trim() ?? 'Unknown processor', ghz=round((logical[0]?.speed??0)/1000,2), processors=[];
-  if(platform==='darwin') {
-    const [brand,physical,threadCount,packages]=await Promise.all([
-      probe('sysctl',['-n','machdep.cpu.brand_string']),probe('sysctl',['-n','hw.physicalcpu']),probe('sysctl',['-n','hw.logicalcpu']),probe('sysctl',['-n','hw.packages'])
+  let model = logical[0]?.model?.trim() ?? 'Unknown processor';
+  const ghz = round((logical[0]?.speed ?? 0) / 1000, 2);
+  let processors = [];
+  if (platform === 'darwin') {
+    const [brand, physical, threadCount, packages] = await Promise.all([
+      probe('sysctl', ['-n', 'machdep.cpu.brand_string']),
+      probe('sysctl', ['-n', 'hw.physicalcpu']),
+      probe('sysctl', ['-n', 'hw.logicalcpu']),
+      probe('sysctl', ['-n', 'hw.packages']),
     ]);
-    if(brand)model=brand;
-    const cores=Number(physical),count=Number(packages),totalThreads=Number(threadCount)||threads;
-    if(cores>0&&count>0&&cores%count===0&&totalThreads%count===0)processors=Array.from({length:count},(_,i)=>({id:`socket-${i}`,socket:String(i),model,cores:cores/count,threads:totalThreads/count,arch:process.arch,ghz,...(count===1?{logicalIds:logical.map((_,index)=>index)}:{})}));
-  } else if(platform==='linux') {
-    const raw=await probe('lscpu',['-b','-p=CPU,CORE,SOCKET']);
-    const names=new Map();
-    try { for(const block of (await readFile('/proc/cpuinfo','utf8')).split(/\n\s*\n/)) {
-      const fields=Object.fromEntries(block.split('\n').filter(l=>l.includes(':')).map(l=>{const i=l.indexOf(':');return [l.slice(0,i).trim(),l.slice(i+1).trim()];}));
-      if(fields['physical id']&&fields['model name'])names.set(fields['physical id'],fields['model name']);
-    }}catch{}
-    processors=parseCpuTopology(raw,model,process.arch,ghz,names);
-  } else if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_Processor | Select-Object DeviceID,SocketDesignation,Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json -Compress')]);
-    processors=parseWindowsProcessors(raw,process.arch);
+    if (brand) model = brand;
+    const cores = Number(physical), count = Number(packages), totalThreads = Number(threadCount) || threads;
+    if (cores > 0 && count > 0 && cores % count === 0 && totalThreads % count === 0) {
+      const logicalIds = count === 1 ? logical.map((_, index) => index) : null;
+      processors = Array.from({ length: count }, (_, i) => ({
+        id: `socket-${i}`, socket: String(i), model, cores: cores / count, threads: totalThreads / count, arch: process.arch, ghz,
+        ...(logicalIds ? { logicalIds } : {}),
+      }));
+    }
+  } else if (platform === 'linux') {
+    const raw = await probe('lscpu', ['-b', '-p=CPU,CORE,SOCKET']);
+    const names = new Map();
+    try {
+      for (const block of (await readFile('/proc/cpuinfo', 'utf8')).split(/\n\s*\n/)) {
+        let physicalId = '', modelName = '';
+        for (const line of block.split('\n')) {
+          const i = line.indexOf(':');
+          if (i < 0) continue;
+          const k = line.slice(0, i).trim();
+          if (k === 'physical id') physicalId = line.slice(i + 1).trim();
+          else if (k === 'model name') modelName = line.slice(i + 1).trim();
+        }
+        if (physicalId && modelName) names.set(physicalId, modelName);
+      }
+    } catch {}
+    processors = parseCpuTopology(raw, model, process.arch, ghz, names);
+  } else if (platform === 'win32') {
+    const raw = await probe('powershell.exe', [...PS_BASE_ARGS, PS_CPU_SCRIPT]);
+    processors = parseWindowsProcessors(raw, process.arch);
   }
-  const names=[...new Set(processors.map(p=>p.model))];
-  return {model:names.length===1?names[0]:names.length>1?names.join(' + '):model,cores:processors.length?processors.reduce((n,p)=>n+p.cores,0):threads,threads:processors.length?processors.reduce((n,p)=>n+p.threads,0):threads,arch:process.arch,ghz,processors,topologyKnown:!!processors.length};
+  const names = new Set();
+  let totalCores = 0, totalThreads = 0;
+  for (const p of processors) {
+    names.add(p.model);
+    totalCores += p.cores;
+    totalThreads += p.threads;
+  }
+  const uniqueNames = [...names];
+  return {
+    model: uniqueNames.length === 1 ? uniqueNames[0] : uniqueNames.length > 1 ? uniqueNames.join(' + ') : model,
+    cores: processors.length ? totalCores : threads,
+    threads: processors.length ? totalThreads : threads,
+    arch: process.arch,
+    ghz,
+    processors,
+    topologyKnown: !!processors.length,
+  };
 }
 
 async function detectGpus(platform, totalGb) {
@@ -146,16 +206,19 @@ async function detectGpus(platform, totalGb) {
         const list = parsed?.SPDisplaysDataType ?? [];
         list.forEach((g, i) => {
           const name = g.sppci_model ?? g._name ?? 'Apple GPU';
-          if (!name || /display/i.test(name)) return;
+          if (!name || DISPLAY_RE.test(name)) return;
           const cores = Number(g.sppci_cores) || 0;
+          const isApple = APPLE_RE.test(name);
+          const unified = isApple && process.arch === 'arm64';
+          const vramText = String(g.sppci_vram ?? g.spdisplays_vram ?? '');
           gpus.push({
             id: `metal:${i}`,
             index: i,
-            vendor: /apple/i.test(name) ? 'apple' : /amd|radeon/i.test(name) ? 'amd' : /intel/i.test(name) ? 'intel' : 'unknown',
+            vendor: isApple ? 'apple' : AMD_RE.test(name) ? 'amd' : INTEL_RE.test(name) ? 'intel' : 'unknown',
             name: cores ? `${name} (${cores}-core GPU)` : name,
             // Apple silicon shares system memory; Metal's default wired limit is ~75%.
-            vramGb: /apple/i.test(name)&&process.arch==='arm64' ? round(totalGb * 0.75, 1) : (Number.parseFloat(String(g.sppci_vram??g.spdisplays_vram??'')) || 0) * (/MB/i.test(String(g.sppci_vram??g.spdisplays_vram??''))?1/1024:1),
-            unified: /apple/i.test(name)&&process.arch==='arm64',
+            vramGb: unified ? round(totalGb * 0.75, 1) : (Number.parseFloat(vramText) || 0) * (MB_RE.test(vramText) ? 1 / 1024 : 1),
+            unified,
             backend: 'metal',
           });
         });
@@ -177,39 +240,47 @@ async function detectGpus(platform, totalGb) {
     }
   }
 
-  const smi = await probe('nvidia-smi', ['--query-gpu=index,uuid,pci.bus_id,name,memory.total,driver_version','--format=csv,noheader,nounits']);
+  const smi = await probe('nvidia-smi', ['--query-gpu=index,uuid,pci.bus_id,name,memory.total,driver_version', '--format=csv,noheader,nounits']);
   gpus.push(...parseNvidiaDevices(smi));
-  if(platform==='linux') {
-    const drm=await detectDrmGpus();
-    for(const gpu of drm) {
-      const existing=gpus.find(g=>g.busId?.replace(/^00000000:/,'0000:')===gpu.busId);
-      if(existing)existing.sensorPath=gpu.sensorPath;else gpus.push(gpu);
+  if (platform === 'linux') {
+    const drm = await detectDrmGpus();
+    const byBus = new Map();
+    for (const g of gpus) {
+      if (g.busId) byBus.set(g.busId.replace(/^00000000:/, '0000:'), g);
+    }
+    for (const gpu of drm) {
+      const existing = gpu.busId ? byBus.get(gpu.busId) : null;
+      if (existing) existing.sensorPath = gpu.sensorPath;
+      else gpus.push(gpu);
     }
   }
-  if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_VideoController | Select-Object Name,PNPDeviceID | ConvertTo-Json -Compress')]);
+  if (platform === 'win32') {
+    const raw = await probe('powershell.exe', [...PS_BASE_ARGS, PS_GPU_SCRIPT]);
     try {
-      const parsed=JSON.parse(raw);
-      const rows=(Array.isArray(parsed)?parsed:[parsed]).filter(row=>row?.Name&&!(/nvidia/i.test(row.Name)&&gpus.some(g=>g.vendor==='nvidia')));
-      const dx=rows.length?parseDxAdapters(await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',DX_ADAPTERS_SCRIPT],8000)):[];
-      for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:'vulkan'});
-    }catch{}
+      const parsed = JSON.parse(raw);
+      const hasNvidia = gpus.some(g => g.vendor === 'nvidia');
+      const rows = (Array.isArray(parsed) ? parsed : [parsed]).filter(row => row?.Name && !(hasNvidia && NVIDIA_RE.test(row.Name)));
+      const dx = rows.length ? parseDxAdapters(await probe('powershell.exe', [...PS_BASE_ARGS, DX_ADAPTERS_SCRIPT], 8000)) : [];
+      for (const card of windowsOtherGpus(rows, dx)) gpus.push({ ...card, index: gpus.length, unified: false, backend: 'vulkan' });
+    } catch {}
   }
-  gpus.forEach((g,i)=>{g.index=i;});
+  for (let i = 0; i < gpus.length; i++) gpus[i].index = i;
 
   return gpus;
 }
 
 function pickAccelerator(gpus, cpu, totalGb) {
-  const best = [...gpus]
-    .filter((g) => g.backend !== 'cpu')
-    .sort((a, b) => b.vramGb - a.vramGb)[0];
+  let best = null;
+  for (const g of gpus) {
+    if (g.backend !== 'cpu' && (!best || g.vramGb > best.vramGb)) best = g;
+  }
   if (best) {
     return {
       backend: best.backend,
       label: best.name,
       usableVramGb: best.vramGb,
       unified: best.unified,
+      ...(isRx7800Xt(best) ? { safeHipCapMib: RX_7800_XT_SAFE_HIP_CAP_MIB, safeHipCapGb: RX_7800_XT_SAFE_HIP_CAP_GB } : {}),
     };
   }
   return {
@@ -307,14 +378,14 @@ function recommend(hw) {
     : hw.accelerator.usableVramGb + hw.memory.totalGb * 0.35;
   const ctx = CONTEXT_TOKENS.recommended;
 
-  const viable = VARIANTS.map((v) => ({ v, fp: footprint(v, ctx) }))
-    .filter(({ fp }) => fp.totalGb <= usable)
-    .sort((a, b) => b.fp.totalGb - a.fp.totalGb);
-
-  if (viable.length) return viable[0].v.id;
-
-  const smallest = [...VARIANTS].sort((a, b) => footprint(a, ctx).totalGb - footprint(b, ctx).totalGb)[0];
-  return smallest?.id ?? VARIANTS[0].id;
+  let bestViable = null, bestViableGb = -1;
+  let smallest = null, smallestGb = Infinity;
+  for (const v of VARIANTS) {
+    const totalGb = footprint(v, ctx).totalGb;
+    if (totalGb <= usable && totalGb > bestViableGb) { bestViable = v; bestViableGb = totalGb; }
+    if (totalGb < smallestGb) { smallest = v; smallestGb = totalGb; }
+  }
+  return bestViable?.id ?? smallest?.id ?? VARIANTS[0].id;
 }
 
 function platformLabel(platform) {

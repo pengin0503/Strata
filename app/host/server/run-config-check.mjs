@@ -13,6 +13,7 @@
 import { NATIVE_FIELDS } from './native-settings.mjs';
 import { isHy4 } from './hy4.mjs';
 import { isInkling } from './inkling.mjs';
+import { RX_7800_XT_SAFE_HIP_CAP_MIB, isRx7800Xt } from './windows-gpu.mjs';
 
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
 export const KNOWN_KEYS = new Set([
@@ -27,13 +28,16 @@ export const KNOWN_KEYS = new Set([
   'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
 ]);
 
+const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
+const MANAGED_ARGS = new Set(['--host', '--port', '--api-key']);
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
 const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
-const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
 const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
 const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
+const TRUTHY_ENV_RE = /^(?:1|true|on|yes)$/i;
+const SAFE_CAP_KEYS = new Set(['elastic_mib', 'vram_segment_mib']);
 
 function distance(a, b) {
   const row = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -55,35 +59,73 @@ export function nearestKey(key, known = KNOWN_KEYS) {
 }
 
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const stripBom = text => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
+function lineAt(text, index) {
+  let line = 1;
+  const end = Math.min(index, text.length);
+  for (let i = 0; i < end; i++) if (text.charCodeAt(i) === 10) line++;
+  return line;
+}
+
 /** 1-based line of a top-level key in the text, or null. */
 function lineOf(text, key) {
   const m = new RegExp(`^[ \\t]{0,8}"${escape(key)}"\\s*:`, 'm').exec(text);
-  return m ? text.slice(0, m.index).split('\n').length : null;
+  return m ? lineAt(text, m.index) : null;
 }
 
 const show = v => { const t = JSON.stringify(v); return t === undefined ? 'nothing' : t.length > 40 ? `${t.slice(0, 37)}…` : t; };
 
 /**
- * `text` is the file as it is on disk. Returns { ok, issues } where ok means no errors (warnings may remain). Never throws.
+ * Non-blocking Windows 11 / RX 7800 XT (gfx1101) HIP environment safety checks.
+ * Flags GPU_MAX_HW_QUEUES when set and STRATA_HIP_GRAPH when enabled (=1/true/on/yes).
  */
-export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
+export function checkRx7800XtWin11Env(env) {
+  if (!env || typeof env !== 'object') return [];
+  const warnings = [];
+  const hwQueues = env.GPU_MAX_HW_QUEUES;
+  if (typeof hwQueues === 'string' && hwQueues.trim() !== '') {
+    warnings.push({
+      level: 'warning',
+      code: 'win11-hip-hw-queues',
+      key: 'env',
+      params: { name: 'GPU_MAX_HW_QUEUES', value: show(hwQueues) },
+      message: 'GPU_MAX_HW_QUEUES is set; on Windows 11 RX 7800 XT (gfx1101) it should remain unset to avoid HIP queue instability.',
+    });
+  }
+  const hipGraph = env.STRATA_HIP_GRAPH;
+  if (typeof hipGraph === 'string' && TRUTHY_ENV_RE.test(hipGraph.trim())) {
+    warnings.push({
+      level: 'warning',
+      code: 'win11-hip-graph',
+      key: 'env',
+      params: { name: 'STRATA_HIP_GRAPH', value: show(hipGraph) },
+      message: 'STRATA_HIP_GRAPH=1 is unsafe on Windows 11 HIP (RX 7800 XT / gfx1101); set STRATA_HIP_GRAPH=0 or leave it unset.',
+    });
+  }
+  return warnings;
+}
+
+function validateRunConfig(text, { known = KNOWN_KEYS, hardware = null } = {}) {
   text = String(text ?? '');
   const issues = [];
   const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(text, key) : null, params, message });
   let config;
-  try { config = JSON.parse(text.replace(/^﻿/, '')); }
+  try { config = JSON.parse(stripBom(text)); }
   catch (e) {
     const position = /position (\d+)/.exec(e.message ?? '');
-    const line = position ? text.slice(0, Number(position[1])).split('\n').length : null;
-    issues.push({ level: 'error', code: 'json', key: null, line, params: { line: line ?? 0 },
-      message: `The settings file is not valid JSON${line ? `; look near line ${line}` : ''}. Check for a missing comma between two entries, a comma after the last entry, or a missing quote.` });
-    return { ok: false, issues };
+    const line = position ? lineAt(text, Number(position[1])) : null;
+    issues.push({
+      level: 'error', code: 'json', key: null, line, params: { line: line ?? 0 },
+      message: `The settings file is not valid JSON${line ? `; look near line ${line}` : ''}. Check for a missing comma between two entries, a comma after the last entry, or a missing quote.`,
+    });
+    return { ok: false, issues, config: null };
   }
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     issues.push({ level: 'error', code: 'not-object', key: null, line: null, params: {}, message: 'The settings file must hold one object, { … }, with the settings inside.' });
-    return { ok: false, issues };
+    return { ok: false, issues, config: null };
   }
-  const fields = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
+  const hasRx7800Xt = Boolean(hardware?.gpus?.some(isRx7800Xt) || isRx7800Xt(hardware));
   for (const [key, value] of Object.entries(config)) {
     if (!known.has(key) && !key.startsWith('ui_')) {   // ui_* are the app's own notes in the file (resource profile, picture device)
       const near = nearestKey(key, known);
@@ -93,11 +135,14 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
     if (value === null) continue;
     if (key === 'args') {
       if (!Array.isArray(value) || value.some(v => typeof v !== 'string')) add('error', 'args-type', key, {}, '"args" must be a list of quoted text entries, for example ["--ple-io", "mmap"]. Numbers need quotes too.');
-      else if (value.some(v => ['--host', '--port', '--api-key'].includes(v))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
+      else if (value.some(v => MANAGED_ARGS.has(v))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
     } else if (key === 'env') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'env-type', key, {}, '"env" must be an object of names with quoted text values, for example { "STRATA_X": "1" }.');
-      else for (const [name, v] of Object.entries(value)) {
-        if (typeof v !== 'string') add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
+      else {
+        for (const [name, v] of Object.entries(value)) {
+          if (typeof v !== 'string') add('error', 'env-value', key, { name }, `"env" entry ${name} must be quoted text, for example "1", not ${show(v)}.`);
+        }
+        for (const w of checkRx7800XtWin11Env(value)) add(w.level, w.code, w.key, w.params, w.message);
       }
     } else if (key === 'sampling') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'sampling-type', key, {}, '"sampling" must be an object such as { "temperature": 0.7 }.');
@@ -106,10 +151,11 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
         if (name === 'experimental_speed_projection') { if (typeof n !== 'boolean') add('error', 'bool', key, { key: `sampling.${name}` }, `"sampling.${name}" must be true or false.`); continue; }
         if (!SAMPLING[name]) { add('warning', 'unknown-key', key, { key: `sampling.${name}`, near: '' }, `"sampling.${name}" is not a setting Strata reads, so it is ignored.`); continue; }
         const [lo, hi] = SAMPLING[name];
-        if (typeof n !== 'number' || !Number.isFinite(n) || n < lo || n > hi || (WHOLE.has(name) && !Number.isInteger(n))) add('error', WHOLE.has(name) ? 'whole-range' : 'number-range', key, { key: `sampling.${name}`, min: lo, max: hi, value: show(n) }, `"sampling.${name}" must be ${WHOLE.has(name) ? 'a whole ' : 'a '}number from ${lo} to ${hi}, not ${show(n)}.`);
+        const whole = WHOLE.has(name);
+        if (typeof n !== 'number' || !Number.isFinite(n) || n < lo || n > hi || (whole && !Number.isInteger(n))) add('error', whole ? 'whole-range' : 'number-range', key, { key: `sampling.${name}`, min: lo, max: hi, value: show(n) }, `"sampling.${name}" must be ${whole ? 'a whole ' : 'a '}number from ${lo} to ${hi}, not ${show(n)}.`);
       }
-    } else if (fields.has(key)) {
-      const f = fields.get(key);
+    } else if (NATIVE_FIELD_MAP.has(key)) {
+      const f = NATIVE_FIELD_MAP.get(key);
       if (value === '') continue;
       const maxVal = (key === 'parallel' && isInkling(config)) ? 64 : f.max;
       if (f.type === 'number' && (typeof value !== 'number' || !Number.isInteger(value) || value < f.min || value > maxVal)) add('error', 'whole-range', key, { key, min: f.min, max: maxVal, value: show(value) }, `"${key}" must be a whole number from ${f.min} to ${maxVal}, not ${show(value)}.`);
@@ -130,22 +176,30 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : REASONING;
+      const allowed = isInkling(config) ? REASONING : isHy4(config) ? HY4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);
       if (!ok) add('error', 'gpu', key, {}, '"gpu" must be a graphics card number such as 0, or a list such as [0, 1].');
+    } else if (hasRx7800Xt && SAFE_CAP_KEYS.has(key) && typeof value === 'number' && Number.isFinite(value) && value > RX_7800_XT_SAFE_HIP_CAP_MIB) {
+      add('warning', 'rx7800xt-safe-hip-cap', key, { key, capMib: RX_7800_XT_SAFE_HIP_CAP_MIB, value: show(value) }, `"${key}" (${value} MiB) exceeds the RX 7800 XT (gfx1101) Windows 11 safe HIP cap of ${RX_7800_XT_SAFE_HIP_CAP_MIB} MiB.`);
     }
   }
-  return { ok: !issues.some(i => i.level === 'error'), issues };
+  const ok = !issues.some(i => i.level === 'error');
+  return { ok, issues, config: ok ? config : null };
+}
+
+/**
+ * `text` is the file as it is on disk. Returns { ok, issues } where ok means no errors (warnings may remain). Never throws.
+ */
+export function checkRunConfig(text, options) {
+  const { ok, issues } = validateRunConfig(text, options);
+  return { ok, issues };
 }
 
 /** Validate and parse one captured text value, so callers use the checked snapshot. */
 export function checkAndParseRunConfig(text, options) {
-  text = String(text ?? '');
-  const checked = checkRunConfig(text, options);
-  if (!checked.ok) return { ...checked, config: null };
-  return { ...checked, config: JSON.parse(text.replace(/^\uFEFF/, '')) };
+  return validateRunConfig(text, options);
 }
 
 /** The English lines of the issues, `Line 12: …`, for the Details of a refused start. */

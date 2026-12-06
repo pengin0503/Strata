@@ -12,48 +12,106 @@
 import { createPowerShellLoop, endWithHost, untrackWithHost } from './windows-poll.mjs';
 import { utf8Script } from './powershell-utf8.mjs';
 
+const GIB = 1024 ** 3;
+const NON_ALNUM_RE = /[^a-z0-9]/g;
+const VIRTUAL_RE = /virtual|remote|indirect|mirror|basic render|meta |parsec|displaylink|idd/i;
+const AMD_RE = /amd|radeon/i;
+const INTEL_RE = /intel/i;
+const RX_7800_XT_RE = /\brx\s*7800\s*xt\b|\bgfx1101\b/i;
+const GPU_COUNTER_RE = /^G\s+(luid_0x[0-9a-f]+_0x[0-9a-f]+)\s+(\d+(?:\.\d+)?)\s+(\d+)(?:\s+(-?\d+))?\s*$/i;
+
+/** Stock RX 7800 XT (gfx1101) Windows 11 safe HIP VRAM allocation cap (14848 MiB = 14.5 GiB). */
+export const RX_7800_XT_SAFE_HIP_CAP_MIB = 14848;
+export const RX_7800_XT_SAFE_HIP_CAP_GB = RX_7800_XT_SAFE_HIP_CAP_MIB / 1024;
+
 export const DX_ADAPTERS_SCRIPT = utf8Script(
   "Get-ChildItem HKLM:\\SOFTWARE\\Microsoft\\DirectX | ForEach-Object { $p = Get-ItemProperty $_.PSPath; " +
   "if ($p.Description -and $null -ne $p.AdapterLuid) { [pscustomobject]@{ Description = [string]$p.Description; VendorId = [string]$p.VendorId; " +
   "Luid = [string]$p.AdapterLuid; Dedicated = [string]$p.DedicatedVideoMemory; Software = [string]$p.SoftwareAdapter } } } | ConvertTo-Json -Compress");
 
+/** True when a GPU name or descriptor identifies an AMD Radeon RX 7800 XT (gfx1101). */
+export function isRx7800Xt(nameOrDevice) {
+  if (!nameOrDevice) return false;
+  if (typeof nameOrDevice === 'string') return RX_7800_XT_RE.test(nameOrDevice);
+  return RX_7800_XT_RE.test(String(nameOrDevice.name ?? '')) || RX_7800_XT_RE.test(String(nameOrDevice.arch ?? ''));
+}
+
+/**
+ * Compute VRAM headroom relative to the RX 7800 XT (gfx1101) 14848 MiB safe HIP cap.
+ * Returns null-valued usage fields when vramUsedGb is unavailable instead of inventing 0.
+ */
+export function safeHipCapHeadroom(vramUsedGb, { capMib = RX_7800_XT_SAFE_HIP_CAP_MIB } = {}) {
+  const capGb = Math.round((capMib / 1024) * 100) / 100;
+  if (typeof vramUsedGb !== 'number' || !Number.isFinite(vramUsedGb) || vramUsedGb < 0) {
+    return { capMib, capGb, usedMib: null, headroomMib: null, headroomGb: null, utilizationPct: null, overCap: false };
+  }
+  const usedMib = Math.round(vramUsedGb * 1024);
+  const headroomMib = capMib - usedMib;
+  return {
+    capMib,
+    capGb,
+    usedMib,
+    headroomMib,
+    headroomGb: Math.round((headroomMib / 1024) * 100) / 100,
+    utilizationPct: capMib > 0 ? Math.round((usedMib / capMib) * 1000) / 10 : null,
+    overCap: usedMib > capMib,
+  };
+}
+
 /** luid_0x<high>_0x<low> in the spelling of the performance counters, from the registry's 64-bit number. */
 export function luidName(value) {
   try {
     const n = BigInt.asUintN(64, BigInt(String(value)));
-    const hex = v => '0x' + v.toString(16).padStart(8, '0');
-    return `luid_${hex(n >> 32n)}_${hex(n & 0xffffffffn)}`;
+    const hi = (n >> 32n).toString(16).padStart(8, '0');
+    const lo = (n & 0xffffffffn).toString(16).padStart(8, '0');
+    return `luid_0x${hi}_0x${lo}`;
   } catch { return null; }
 }
 
 /** The adapters the DirectX registry lists: [{ description, vendorId, luid, bytes, software }]. Never throws. */
 export function parseDxAdapters(raw) {
+  if (!raw) return [];
   try {
     const parsed = JSON.parse(raw), rows = Array.isArray(parsed) ? parsed : [parsed];
-    return rows.filter(r => r?.Description).map(r => ({
-      description: String(r.Description), vendorId: Number(r.VendorId) || 0, luid: luidName(r.Luid),
-      bytes: Number(r.Dedicated) || 0, software: String(r.Software) === '1' || String(r.Software).toLowerCase() === 'true',
-    }));
+    const out = [];
+    for (const r of rows) {
+      if (!r?.Description) continue;
+      const sw = String(r.Software);
+      out.push({
+        description: String(r.Description),
+        vendorId: Number(r.VendorId) || 0,
+        luid: luidName(r.Luid),
+        bytes: Number(r.Dedicated) || 0,
+        software: sw === '1' || sw.toLowerCase() === 'true',
+      });
+    }
+    return out;
   } catch { return []; }
 }
 
-const norm = text => String(text ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
-const VIRTUAL = /virtual|remote|indirect|mirror|basic render|meta |parsec|displaylink|idd/i;
+const norm = text => String(text ?? '').toLowerCase().replace(NON_ALNUM_RE, '');
 
 /**
  * Win32_VideoController rows + the DirectX adapter list -> the cards this app can show. A card keeps the size from the registry;
  * a display driver for a virtual monitor (no size, no known maker) is not a graphics card and is dropped.
  */
 export function windowsOtherGpus(videoRows, dx) {
-  const used = new Set();
+  const byName = new Map();
+  for (const a of dx ?? []) {
+    if (a.software) continue;
+    const key = norm(a.description);
+    let bucket = byName.get(key);
+    if (!bucket) { bucket = []; byName.set(key, bucket); }
+    bucket.push(a);
+  }
   const out = [];
-  for (const row of videoRows) {
+  for (const row of videoRows ?? []) {
     if (!row?.Name) continue;
-    const match = dx.find((a, i) => !used.has(i) && !a.software && norm(a.description) === norm(row.Name));
-    if (match) used.add(dx.indexOf(match));
-    const vendor = /amd|radeon/i.test(row.Name) ? 'amd' : /intel/i.test(row.Name) ? 'intel' : 'unknown';
-    const vramGb = match?.bytes ? Math.round(match.bytes / 1024 ** 3 * 10) / 10 : 0;
-    if (vendor === 'unknown' && (!vramGb || VIRTUAL.test(row.Name))) continue;
+    const bucket = byName.get(norm(row.Name));
+    const match = bucket?.length ? bucket.shift() : null;
+    const vendor = AMD_RE.test(row.Name) ? 'amd' : INTEL_RE.test(row.Name) ? 'intel' : 'unknown';
+    const vramGb = match?.bytes ? Math.round((match.bytes / GIB) * 10) / 10 : 0;
+    if (vendor === 'unknown' && (!vramGb || VIRTUAL_RE.test(row.Name))) continue;
     out.push({ id: String(row.PNPDeviceID), vendor, name: row.Name, vramGb, luid: match?.luid ?? null });
   }
   return out;
@@ -67,8 +125,15 @@ export function d3dkmtTemperatureC(deci) {
 
 /** One counter line: "G <luid> <load percent> <dedicated bytes in use> [<temperature in tenths of a degree>]". */
 export function parseGpuCounterLine(line) {
-  const m = /^G\s+(luid_0x[0-9a-f]+_0x[0-9a-f]+)\s+(\d+(?:\.\d+)?)\s+(\d+)(?:\s+(-?\d+))?\s*$/i.exec(String(line));
-  return m ? { luid: m[1].toLowerCase(), utilizationPct: Math.max(0, Math.min(100, Number(m[2]))), memoryUsedGb: Number(m[3]) / 1024 ** 3, temperatureC: d3dkmtTemperatureC(m[4]) } : null;
+  const m = GPU_COUNTER_RE.exec(String(line));
+  if (!m) return null;
+  const load = Number(m[2]);
+  return {
+    luid: m[1].toLowerCase(),
+    utilizationPct: load < 0 ? 0 : load > 100 ? 100 : load,
+    memoryUsedGb: Number(m[3]) / GIB,
+    temperatureC: d3dkmtTemperatureC(m[4]),
+  };
 }
 
 /** The C# that asks D3DKMT (KMTQAITYPE_ADAPTERPERFDATA = 62, 64-byte D3DKMT_ADAPTER_PERFDATA, Temperature at byte 56) for one LUID; -1 = no answer. */
@@ -76,6 +141,7 @@ export const GPU_TEMP_CSHARP = 'using System;using System.Runtime.InteropService
 
 export function createWindowsGpuReader({ spawnFn, intervalSec = 4, maxStarts = 3, now = Date.now } = {}) {
   const readings = new Map();
+  const staleMs = 6 * intervalSec * 1000;
   const script = utf8Script(
     `$t=$false;try{Add-Type -TypeDefinition '${GPU_TEMP_CSHARP}';$t=$true}catch{};` +
     `while($true){` +
@@ -86,11 +152,17 @@ export function createWindowsGpuReader({ spawnFn, intervalSec = 4, maxStarts = 3
     `[Console]::Out.Flush();Start-Sleep -Seconds ${intervalSec}}`);
   const loop = createPowerShellLoop({ script, spawnFn, maxStarts, onLine: line => {
     const parsed = parseGpuCounterLine(line);
-    if (parsed) readings.set(parsed.luid, { ...parsed, at: now() });
-    return !!parsed;
+    if (!parsed) return false;
+    parsed.at = now();
+    readings.set(parsed.luid, parsed);
+    return true;
   } });
   return {
-    read(luid) { loop.start(); const r = readings.get(String(luid ?? '').toLowerCase()); return r && now() - r.at < 6 * intervalSec * 1000 ? r : null; },
+    read(luid) {
+      loop.start();
+      const r = readings.get(String(luid ?? '').toLowerCase());
+      return r && now() - r.at < staleMs ? r : null;
+    },
     stop() { loop.stop(); },
   };
 }
