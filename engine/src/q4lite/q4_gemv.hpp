@@ -13,4 +13,8 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
 // the same over the file form of an S8_K matrix (262-byte superblocks), bit-identical to gemv_s8_split of the packed copy; N = 1..4, K % 256 == 0
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 
+// Fused gemv2_swiglu_s8 + fwht128 (opt-in STRATA_Q4_D_SH_FWHT=1, Delta-KLD=0): saves 40 launches/step.
+void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N,
+                             float* tmp, float* out, int out_stride, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu
