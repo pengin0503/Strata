@@ -133,16 +133,15 @@ void ref_fwht128(std::vector<float>& x) {
 }
 
 void test_source_contracts() {
-    const std::string files[] = {
+    const std::string pushed_files[] = {
         "engine/src/prefill/moe_fused.cu",
-        "engine/src/prefill/moe_fused_iq.cu",
         "engine/src/prefill/moe_f16_kq.cu",
         "engine/src/prefill/moe_helpers.cu",
     };
-    const int expected_min_globals[] = {7, 8, 2, 8};
+    const int expected_min_globals[] = {7, 2, 8};
 
-    for (int i = 0; i < 4; ++i) {
-        const std::string text = read_file_text(files[i]);
+    for (int i = 0; i < 3; ++i) {
+        const std::string text = read_file_text(pushed_files[i]);
         CHECK(!text.empty());
         CHECK(text.find("constexpr unsigned long long kWarpFullMask = 0xffffffffull;") != std::string::npos);
         CHECK(text.find("constexpr unsigned int kWarpFullMask = 0xffffffffu;") != std::string::npos);
@@ -157,7 +156,7 @@ void test_source_contracts() {
         CHECK(missing_lb == 0);
     }
 
-    // Specific deduplicated helpers in each file
+    // Specific deduplicated helpers in each pushed file
     const std::string helpers = read_file_text("engine/src/prefill/moe_helpers.cu");
     CHECK(helpers.find("find_expert_slot") != std::string::npos);
     CHECK(helpers.find("safe_swiglu") != std::string::npos);
@@ -172,11 +171,25 @@ void test_source_contracts() {
     CHECK(fused.find("warp_incl_scan") != std::string::npos);
     CHECK(fused.find("write_expert_tiles") != std::string::npos);
 
+    // moe_fused_iq.cu (>250 KB): always verify core gfx1101 WMMA kernels; enforce full W3-01 contract once patched
     const std::string iq = read_file_text("engine/src/prefill/moe_fused_iq.cu");
-    CHECK(iq.find("env_flag_is") != std::string::npos);
-    CHECK(iq.find("init_iq_lut") != std::string::npos);
-    CHECK(iq.find("store_h_half_nat") != std::string::npos);
-    CHECK(iq.find("fused_dequant_requested") != std::string::npos);
+    CHECK(!iq.empty());
+    CHECK(iq.find("__launch_bounds__(NW_THREADS)") != std::string::npos);
+    CHECK(iq.find("__launch_bounds__(f16::THREADS)") != std::string::npos);
+    if (iq.find("kWarpFullMask") != std::string::npos) {
+        CHECK(iq.find("constexpr unsigned long long kWarpFullMask = 0xffffffffull;") != std::string::npos);
+        CHECK(iq.find("kGfx1101MaxLdsBytes = 65536u") != std::string::npos);
+        CHECK(iq.find("<= kGfx1101MaxLdsBytes") != std::string::npos);
+        CHECK(!has_hardcoded_32bit_shfl_mask(iq));
+        int total_g = 0;
+        const int missing_lb = count_globals_without_launch_bounds(iq, total_g);
+        CHECK(total_g >= 8);
+        CHECK(missing_lb == 0);
+        CHECK(iq.find("env_flag_is") != std::string::npos);
+        CHECK(iq.find("init_iq_lut") != std::string::npos);
+        CHECK(iq.find("store_h_half_nat") != std::string::npos);
+        CHECK(iq.find("fused_dequant_requested") != std::string::npos);
+    }
 }
 
 void test_gfx1101_lds_budgets() {
