@@ -369,3 +369,10 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - **`qsa_decode_attn.cu` (-81 VGPR bit-exact carry-stack)**: `ja` 104.89 (-11.1% vs Step 11 `118.00`), `code` 138.83, `p16k` pf 3,897.06 (r1 4,001.94) / dec 123.97, `128k` dec 105.41 (-5.3% vs Step 9 `111.35`) → **REJECT**（bit-reversed ロードによるキャッシュ局所性低下が VGPR 削減効果を上回る）
 - **`STRATA_QSA_SEL_NT=1`**: `128k_needle` pf 3,718.72 → 3,715.10 / dec 105.41 → 99.46 (-5.6%) → **REJECT**
 - 処置: `qsa_decode_attn.cu`・`qsa_select.cu` をクリーンに revert 済み（再検証禁止リスト入り）。
+
+### 2026-12-06 Step 13 — Track 4 upstream #8280 (`STRATA_PF_KQ_OCC=1` opt-in) 適用・ビルド・実測完了（KEEP OPT-IN）
+- 証拠: `K:\Strata\bench-results\step13_pf_kq_occ.log`, `K:\Strata\bench-results\step13_pf_kq_occ\summary.json`（10/10 `rc=0`、`p16k kld=0.0` bit-exact、`128k needle 3/3`）
+- **`p16k` (`--prefill 16384`)**: OFF `4,076.69` → ON **`4,135.60 tok/s` (+1.4%, peak `4,154.02` / dec `147.29`, `kld=0.0` Gold)**
+- **`128k_needle` (`--prefill 8192`)**: OFF `3,670.46` → ON **`3,677.86 tok/s` (+0.2%, needle `3/3`)**
+- **`p16k` (`--prefill 8192`)**: OFF `3,880.84` → ON `3,834.60` (-1.2%)
+- 判定: **KEEP OPT-IN（デフォルト OFF）** — `--prefill 16384` の長大チャンクで +1.4% かつ `kld=0.0` のため `engine/src/prefill/moe_fused_iq.cu` に opt-in で統合・push 済み。
