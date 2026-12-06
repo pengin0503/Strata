@@ -8,15 +8,18 @@ Pure Python 3.11+ standard-library-only (zero third-party deps, zero subprocess/
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+import contextlib
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
 import re
 import statistics
 import sys
+import tempfile
 from typing import Any, Mapping, Sequence
 
 LENGTH_BIAS_RATIO_THRESHOLD: float = 1.35
@@ -34,6 +37,15 @@ _CODE_HINT_RE = re.compile(
     r"npm\s+test|git\s+diff)\b)",
     re.IGNORECASE,
 )
+_BLOCKED_IQ2_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])IQ2(?:_[A-Za-z0-9]+)?(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_blocked_iq2(*values: str) -> bool:
+    """Return True if any identifier/note/quant string references blocked IQ2 quantization."""
+    return any(bool(v and _BLOCKED_IQ2_RE.search(str(v))) for v in values)
 
 
 @dataclass(frozen=True)
@@ -166,6 +178,20 @@ class CheckpointKldRecord:
     tier: str
     accepted: bool
     note: str = ""
+    promotion_blocked_reason: str = ""
+
+
+@dataclass(frozen=True)
+class PromotionGuardSummary:
+    promotion_status: str
+    promoted_checkpoint_id: str | None
+    allow_baseline_rebase: bool
+    iq2_blocked: bool
+    gold_count: int
+    silver_count: int
+    rejected_count: int
+    all_checkpoints_accepted: bool
+    blocked_reasons: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -179,6 +205,7 @@ class SessionDiagnostics:
     fixed_baseline: FixedBaseline | None
     kld_records: tuple[CheckpointKldRecord, ...]
     active_checkpoint_id: str | None
+    promotion_guard: PromotionGuardSummary | None = None
 
 
 def analyze_verbosity_bias(pairs: Sequence[PreferencePair], threshold: float = LENGTH_BIAS_RATIO_THRESHOLD) -> VerbosityReport:
@@ -322,8 +349,9 @@ def classify_kld_tier(kld_value: float) -> tuple[str, bool]:
 
 
 class FixedBaselineKldTracker:
-    def __init__(self, baseline: FixedBaseline) -> None:
+    def __init__(self, baseline: FixedBaseline, *, require_gold: bool = False) -> None:
         self._baseline = baseline
+        self._require_gold = bool(require_gold)
         self._records: list[CheckpointKldRecord] = []
         self._active_checkpoint_id: str | None = None
 
@@ -339,6 +367,10 @@ class FixedBaselineKldTracker:
     def active_checkpoint_id(self) -> str | None:
         return self._active_checkpoint_id
 
+    @property
+    def require_gold(self) -> bool:
+        return self._require_gold
+
     def record_checkpoint(
         self,
         checkpoint_id: str,
@@ -347,6 +379,8 @@ class FixedBaselineKldTracker:
         candidate_probs: Sequence[float] | None = None,
         declared_baseline_id: str | None = None,
         note: str = "",
+        quant_format: str = "",
+        require_gold: bool | None = None,
     ) -> CheckpointKldRecord:
         if not checkpoint_id.strip():
             raise ValueError("checkpoint_id must be non-empty.")
@@ -361,20 +395,176 @@ class FixedBaselineKldTracker:
         else:
             raise ValueError("Either kld_vs_fixed_baseline or candidate_probs must be provided.")
 
+        gold_only = self._require_gold if require_gold is None else bool(require_gold)
         tier, accepted = classify_kld_tier(kld)
-        record = CheckpointKldRecord(len(self._records) + 1, checkpoint_id, self._baseline.baseline_id, self._baseline.fingerprint, round(kld, 6), tier, accepted, note)
+        blocked_reason = ""
+
+        if is_blocked_iq2(checkpoint_id, quant_format, note):
+            tier = "Reject"
+            accepted = False
+            blocked_reason = "IQ2_BLOCKED"
+        elif not accepted:
+            blocked_reason = "KLD_EXCEEDS_SILVER_CAP"
+        elif gold_only and tier != "Gold":
+            accepted = False
+            blocked_reason = "REQUIRE_GOLD_ONLY"
+
+        record = CheckpointKldRecord(
+            len(self._records) + 1,
+            checkpoint_id,
+            self._baseline.baseline_id,
+            self._baseline.fingerprint,
+            round(kld, 6),
+            tier,
+            accepted,
+            note,
+            blocked_reason,
+        )
         self._records.append(record)
         if accepted:
             self._active_checkpoint_id = checkpoint_id
         return record
 
 
-def analyze_session(pairs: Sequence[PreferencePair], *, session_id: str = "strata-local-rlhf-session", tracker: FixedBaselineKldTracker | None = None, generated_at: str | None = None) -> SessionDiagnostics:
+def evaluate_promotion_guard(tracker: FixedBaselineKldTracker | None) -> PromotionGuardSummary:
+    if tracker is None or not tracker.records:
+        return PromotionGuardSummary(
+            promotion_status="HOLD_BASELINE",
+            promoted_checkpoint_id=tracker.active_checkpoint_id if tracker else None,
+            allow_baseline_rebase=False,
+            iq2_blocked=True,
+            gold_count=0,
+            silver_count=0,
+            rejected_count=0,
+            all_checkpoints_accepted=True,
+            blocked_reasons=(),
+        )
+
+    records = tracker.records
+    gold_count = sum(1 for r in records if r.tier == "Gold" and r.accepted)
+    silver_count = sum(1 for r in records if r.tier == "Silver" and r.accepted)
+    rejected_count = sum(1 for r in records if not r.accepted)
+    blocked_reasons = tuple(
+        f"{r.checkpoint_id}:{r.promotion_blocked_reason}"
+        for r in records
+        if r.promotion_blocked_reason
+    )
+    active_id = tracker.active_checkpoint_id
+    active_rec = next((r for r in reversed(records) if r.checkpoint_id == active_id and r.accepted), None)
+    if active_rec is not None:
+        status = "PROMOTE_GOLD" if active_rec.tier == "Gold" else "ACCEPT_SILVER"
+    else:
+        status = "REJECTED" if rejected_count > 0 else "HOLD_BASELINE"
+
+    return PromotionGuardSummary(
+        promotion_status=status,
+        promoted_checkpoint_id=active_id,
+        allow_baseline_rebase=False,
+        iq2_blocked=True,
+        gold_count=gold_count,
+        silver_count=silver_count,
+        rejected_count=rejected_count,
+        all_checkpoints_accepted=(rejected_count == 0),
+        blocked_reasons=blocked_reasons,
+    )
+
+
+def analyze_session(
+    pairs: Sequence[PreferencePair],
+    *,
+    session_id: str = "strata-local-rlhf-session",
+    tracker: FixedBaselineKldTracker | None = None,
+    generated_at: str | None = None,
+) -> SessionDiagnostics:
     vote_counts = {"A": 0, "B": 0, "tie": 0}
     for pair in pairs:
         vote_counts[pair.vote] += 1
     ts = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return SessionDiagnostics(session_id, ts, len(pairs), vote_counts, analyze_verbosity_bias(pairs), tune_hybrid_alpha(pairs), tracker.baseline if tracker else None, tracker.records if tracker else (), tracker.active_checkpoint_id if tracker else None)
+    guard = evaluate_promotion_guard(tracker)
+    return SessionDiagnostics(
+        session_id,
+        ts,
+        len(pairs),
+        vote_counts,
+        analyze_verbosity_bias(pairs),
+        tune_hybrid_alpha(pairs),
+        tracker.baseline if tracker else None,
+        tracker.records if tracker else (),
+        tracker.active_checkpoint_id if tracker else None,
+        guard,
+    )
+
+
+def diagnostics_to_dict(diag: SessionDiagnostics) -> dict[str, Any]:
+    """Convert SessionDiagnostics into a deterministic, JSON-serializable dictionary."""
+    guard = diag.promotion_guard or PromotionGuardSummary(
+        promotion_status="HOLD_BASELINE",
+        promoted_checkpoint_id=diag.active_checkpoint_id,
+        allow_baseline_rebase=False,
+        iq2_blocked=True,
+        gold_count=sum(1 for r in diag.kld_records if r.tier == "Gold" and r.accepted),
+        silver_count=sum(1 for r in diag.kld_records if r.tier == "Silver" and r.accepted),
+        rejected_count=sum(1 for r in diag.kld_records if not r.accepted),
+        all_checkpoints_accepted=all(r.accepted for r in diag.kld_records),
+        blocked_reasons=tuple(
+            f"{r.checkpoint_id}:{r.promotion_blocked_reason}"
+            for r in diag.kld_records
+            if r.promotion_blocked_reason
+        ),
+    )
+
+    fb_dict: dict[str, Any] | None = None
+    if diag.fixed_baseline is not None:
+        fb_dict = {
+            "baseline_id": diag.fixed_baseline.baseline_id,
+            "model_name": diag.fixed_baseline.model_name,
+            "created_at": diag.fixed_baseline.created_at,
+            "fingerprint": diag.fixed_baseline.fingerprint,
+            "reference_probs": (
+                [round(p, 8) for p in diag.fixed_baseline.reference_probs]
+                if diag.fixed_baseline.reference_probs is not None
+                else None
+            ),
+        }
+
+    recommended_params = {
+        "simpo_length_normalization": True,
+        "gamma_length_penalty": diag.verbosity.gamma_length_penalty,
+        "hybrid_rlvr_alpha": diag.alpha_tuning.recommended_alpha,
+        "hybrid_ja_human_weight": diag.alpha_tuning.human_ja_weight,
+        "fixed_baseline_id": diag.fixed_baseline.baseline_id if diag.fixed_baseline else None,
+        "kld_gold_threshold": KLD_GOLD_MAX,
+        "kld_silver_threshold": KLD_SILVER_MAX,
+        "allow_baseline_rebase": False,
+        "iq2_blocked": True,
+    }
+
+    return {
+        "schema_version": "strata.rlhf_auto_tuner.v1",
+        "ok": guard.all_checkpoints_accepted,
+        "session_id": diag.session_id,
+        "generated_at": diag.generated_at,
+        "total_pairs": diag.total_pairs,
+        "vote_counts": {k: int(diag.vote_counts.get(k, 0)) for k in ("A", "B", "tie")},
+        "verbosity": asdict(diag.verbosity),
+        "alpha_tuning": asdict(diag.alpha_tuning),
+        "fixed_baseline": fb_dict,
+        "kld_records": [asdict(r) for r in diag.kld_records],
+        "active_checkpoint_id": diag.active_checkpoint_id,
+        "promotion_guard": {
+            **asdict(guard),
+            "blocked_reasons": list(guard.blocked_reasons),
+        },
+        "recommended_training_params": recommended_params,
+    }
+
+
+def render_session_json(diag: SessionDiagnostics, *, compact: bool = True) -> str:
+    """Serialize SessionDiagnostics to deterministic JSON (sorted keys)."""
+    payload = diagnostics_to_dict(diag)
+    if compact:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
 
 
 def render_session_report_md(diag: SessionDiagnostics) -> str:
@@ -405,7 +595,7 @@ def render_session_report_md(diag: SessionDiagnostics) -> str:
         f"- RLVR vs 人間投票一致率: **{rlvr_str}** | 日本語スコア一致率: **{ja_str}**",
         f"- 根拠: {a.rationale_ja}",
         "",
-        "## 3. 固定ベースライン KLD トラッカー (リベース禁止)",
+        "## 3. 固定ベースライン KLD トラッカー (リベース禁止・IQ2禁止)",
         "",
     ]
 
@@ -415,12 +605,15 @@ def render_session_report_md(diag: SessionDiagnostics) -> str:
         fb = diag.fixed_baseline
         lines.append(f"- 固定ベースライン (不変): **`{fb.baseline_id}`** (モデル: `{fb.model_name}`, fingerprint: `{fb.fingerprint}`)")
         lines.append(f"- 現在の採用アダプタ: **`{diag.active_checkpoint_id or fb.baseline_id}`**")
+        if diag.promotion_guard is not None:
+            lines.append(f"- 昇格ガード判定: **`{diag.promotion_guard.promotion_status}`**")
         lines.append("")
         if diag.kld_records:
             lines.append("| Step | Checkpoint | 基準ベースライン | KLD (対固定) | ティア | 採用 | 備考 |")
             lines.append("|---:|---|---|---:|---|---|---|")
             for rec in diag.kld_records:
-                lines.append(f"| {rec.step} | `{rec.checkpoint_id}` | `{rec.baseline_id}` | `{rec.kld_vs_fixed_baseline:.6f}` | **{rec.tier}** | {'採用' if rec.accepted else '却下'} | {rec.note or '-'} |")
+                note_col = rec.note or rec.promotion_blocked_reason or "-"
+                lines.append(f"| {rec.step} | `{rec.checkpoint_id}` | `{rec.baseline_id}` | `{rec.kld_vs_fixed_baseline:.6f}` | **{rec.tier}** | {'採用' if rec.accepted else '却下'} | {note_col} |")
 
     lines.extend([
         "",
@@ -436,6 +629,7 @@ def render_session_report_md(diag: SessionDiagnostics) -> str:
             "kld_gold_threshold": KLD_GOLD_MAX,
             "kld_silver_threshold": KLD_SILVER_MAX,
             "allow_baseline_rebase": False,
+            "iq2_blocked": True,
         }, ensure_ascii=False, indent=2),
         "```",
         "",
@@ -443,7 +637,11 @@ def render_session_report_md(diag: SessionDiagnostics) -> str:
     return "\n".join(lines)
 
 
-def load_session_file(path: Path) -> tuple[list[PreferencePair], FixedBaselineKldTracker | None, str]:
+def load_session_file(
+    path: Path,
+    *,
+    require_gold: bool = False,
+) -> tuple[list[PreferencePair], FixedBaselineKldTracker | None, str]:
     text = path.read_text(encoding="utf-8").strip()
     if not text:
         return [], None, path.stem
@@ -472,21 +670,26 @@ def load_session_file(path: Path) -> tuple[list[PreferencePair], FixedBaselineKl
                     created_at=str(baseline_raw.get("createdAt", baseline_raw.get("created_at", "2026-12-06T00:00:00Z"))),
                     reference_probs=tuple(float(x) for x in ref_probs_raw) if isinstance(ref_probs_raw, list) else None,
                 )
-                tracker = FixedBaselineKldTracker(baseline)
+                tracker = FixedBaselineKldTracker(baseline, require_gold=require_gold)
                 for ckpt in parsed.get("checkpoints", []):
                     if isinstance(ckpt, Mapping):
+                        cand_probs = ckpt.get("candidateProbs", ckpt.get("candidate_probs"))
+                        decl_base = ckpt.get("baselineId", ckpt.get("baseline_id"))
+                        kld_raw = ckpt.get("kld", ckpt.get("kld_vs_fixed_baseline"))
+                        quant_raw = ckpt.get("quantFormat", ckpt.get("quant_format", ""))
                         tracker.record_checkpoint(
                             checkpoint_id=str(ckpt.get("checkpointId", ckpt.get("checkpoint_id", "ckpt"))),
-                            kld_vs_fixed_baseline=float(ckpt["kld"]) if "kld" in ckpt and ckpt["kld"] is not None else None,
-                            candidate_probs=[float(x) for x in ckpt["candidateProbs"]] if isinstance(ckpt.get("candidateProbs"), list) else None,
-                            declared_baseline_id=str(ckpt["baselineId"]) if ckpt.get("baselineId") is not None else None,
+                            kld_vs_fixed_baseline=float(kld_raw) if kld_raw is not None else None,
+                            candidate_probs=[float(x) for x in cand_probs] if isinstance(cand_probs, list) else None,
+                            declared_baseline_id=str(decl_base) if decl_base is not None else None,
                             note=str(ckpt.get("note", "")),
+                            quant_format=str(quant_raw or ""),
                         )
     return [PreferencePair.from_dict(item) for item in raw_pairs], tracker, session_id
 
 
 def run_self_test() -> int:
-    print("[SELF-TEST] Starting Wave M Package M3 verification...")
+    print("[SELF-TEST] Starting PR #19 Lane 09 RLHF Auto-Tuner verification...")
     balanced = [
         PreferencePair("Pythonで辞書のキー一覧は？", "list(d.keys()) を使います。", "dict.keys() を list() で囲みます。", "A"),
         PreferencePair("Gitで直前のコミット取消", "git reset --soft HEAD~1 を使います。", "git reset --soft HEAD~1 を実行してください。", "B"),
@@ -516,7 +719,43 @@ def run_self_test() -> int:
     c4 = tracker.record_checkpoint("lora-step-400", kld_vs_fixed_baseline=0.00085, declared_baseline_id=fb.baseline_id)
     assert c1.tier == "Gold" and c2.tier == "Silver" and c3.tier == "Reject" and c4.tier == "Gold" and tracker.active_checkpoint_id == "lora-step-400"
 
-    md = render_session_report_md(analyze_session(verbose + code_pairs[:2] + ja_pairs[:2], tracker=tracker))
+    # IQ2 block guard
+    c5 = tracker.record_checkpoint("lora-step-500-iq2", kld_vs_fixed_baseline=0.0002, declared_baseline_id=fb.baseline_id, quant_format="IQ2_XS")
+    assert c5.tier == "Reject" and not c5.accepted and c5.promotion_blocked_reason == "IQ2_BLOCKED"
+    assert tracker.active_checkpoint_id == "lora-step-400"
+
+    # Rebase attempt must raise ValueError
+    rebase_blocked = False
+    try:
+        tracker.record_checkpoint("lora-step-600", kld_vs_fixed_baseline=0.0001, declared_baseline_id="lora-step-400")
+    except ValueError:
+        rebase_blocked = True
+    assert rebase_blocked
+
+    # Deterministic JSON output check
+    fixed_ts = "2026-12-06T12:00:00Z"
+    diag_a = analyze_session(verbose + code_pairs[:2] + ja_pairs[:2], tracker=tracker, generated_at=fixed_ts)
+    diag_b = analyze_session(verbose + code_pairs[:2] + ja_pairs[:2], tracker=tracker, generated_at=fixed_ts)
+    json_a = render_session_json(diag_a, compact=True)
+    json_b = render_session_json(diag_b, compact=True)
+    assert json_a == json_b and "\n" not in json_a
+    parsed_json = json.loads(json_a)
+    assert parsed_json["promotion_guard"]["promotion_status"] == "PROMOTE_GOLD"
+    assert parsed_json["promotion_guard"]["allow_baseline_rebase"] is False
+    assert parsed_json["promotion_guard"]["iq2_blocked"] is True
+    assert parsed_json["recommended_training_params"]["iq2_blocked"] is True
+
+    # CLI --json-only single-line emission check
+    with tempfile.TemporaryDirectory() as tmpdir:
+        p = Path(tmpdir) / "session.json"
+        p.write_text(json.dumps({"session_id": "cli-test", "pairs": [{"prompt": "a", "responseA": "短い", "responseB": "短い", "vote": "A"}]}), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(["--pairs-json", str(p), "--json-only"])
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        assert rc == 0 and len(lines) == 1 and json.loads(lines[0])["session_id"] == "cli-test"
+
+    md = render_session_report_md(diag_a)
     assert "**Gold**" in md and "**Silver**" in md and "**Reject**" in md and '"allow_baseline_rebase": false' in md
     print("[SELF-TEST] ALL CHECKS PASSED (exit=0).")
     return 0
@@ -527,18 +766,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--pairs-json", type=Path, default=None)
     parser.add_argument("--out-md", type=Path, default=None)
+    parser.add_argument("--out-json", type=Path, default=None)
+    parser.add_argument("--json-only", action="store_true", help="Emit single-line compact deterministic JSON to stdout.")
+    parser.add_argument("--require-gold", action="store_true", help="Only promote Gold (KLD <= 0.001) checkpoints.")
+    parser.add_argument("--strict", action="store_true", help="Exit with code 2 if any checkpoint is rejected/blocked.")
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
     if args.pairs_json is None:
         parser.error("Provide --self-test or --pairs-json <path>.")
-    pairs, tracker, session_id = load_session_file(args.pairs_json)
-    md = render_session_report_md(analyze_session(pairs, session_id=session_id, tracker=tracker))
+    pairs, tracker, session_id = load_session_file(args.pairs_json, require_gold=args.require_gold)
+    diag = analyze_session(pairs, session_id=session_id, tracker=tracker)
+
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(render_session_json(diag, compact=False) + "\n", encoding="utf-8")
+
+    md = render_session_report_md(diag)
     if args.out_md is not None:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)
         args.out_md.write_text(md, encoding="utf-8")
-    else:
+
+    if args.json_only:
+        print(render_session_json(diag, compact=True))
+    elif args.out_md is None and args.out_json is None:
         print(md)
+
+    if args.strict and diag.promotion_guard is not None and not diag.promotion_guard.all_checkpoints_accepted:
+        return 2
     return 0
 
 

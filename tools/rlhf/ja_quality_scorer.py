@@ -25,6 +25,7 @@ SCORE_WEIGHTS: dict[str, float] = {
     "conciseness_score": 0.12,
 }
 
+# Strictly Simplified-Chinese-only characters (zero overlap with Japanese JIS Joyo/Jinmeiyo kanji)
 STRICT_SC_CHARS: frozenset[str] = frozenset(
     "这们为说请觉欢经经过进还运选"
     "么书买产亲仅从众优伤价伟传关兴养农创别动务华协厂历厉发变听员"
@@ -33,11 +34,19 @@ STRICT_SC_CHARS: frozenset[str] = frozenset(
     "续维网罗习联节获补见观规视认让议记讲许论证评识词译试话详语误"
     "读课调谈谢负贡财责质费资赛车转轮软轻载较输达连远违适逻错键长"
     "门闭阅队阳难页项顺须预领频风飞马验鱼鸟"
+    "个头络码写库执览盘缓帧图乐汇辑级稳环启签栏块链单夹档账户钥锁卫险"
 )
 
 JAPANESE_BOTSU_COMPOUNDS_RE = re.compile(
     r"(?:没収|没頭|没落|没後|没年|没交渉|没個性|没常識|埋没|日没|出没|沈没|水没|全没|戦没|病没|死没|陥没)"
 )
+
+# Strictly non-Japanese Chinese discourse/grammar phrases that leak even without SC characters
+ZH_PHRASE_LEAK_RE = re.compile(
+    r"(?:可以|但是|或者|而是|您好|如下所示|以及|由于|因此|此外|首先|其次|例如|比如|就是|正在|目前)"
+)
+
+_ZERO_WIDTH_RE = re.compile(r"[\x00\u200b\u200c\u200d\ufeff]")
 
 FENCED_CODE_BLOCK_RE = re.compile(r"(?m)^[ \t]{0,3}```[^\n]*\n.*?^[ \t]{0,3}```[ \t]*$", re.DOTALL)
 UNCLOSED_FENCE_TAIL_RE = re.compile(r"(?m)^[ \t]{0,3}```[^\n]*\n.*$", re.DOTALL)
@@ -50,6 +59,7 @@ HIRAGANA_RE = re.compile(r"[\u3040-\u309F]")
 KATAKANA_RE = re.compile(r"[\u30A0-\u30FF\uFF66-\uFF9F]")
 KANJI_RE = re.compile(r"[\u4E00-\u9FFF]")
 LATIN_RE = re.compile(r"[A-Za-z]")
+CONTENT_CHAR_RE = re.compile(r"[\u3040-\u30FF\u4E00-\u9FFFA-Za-z0-9]")
 
 TRANSLATIONESE_PATTERNS: tuple[tuple[re.Pattern[str], float], ...] = (
     (re.compile(r"(?:それは|これは|それらは|これらは)[^。！？\n]{1,35}です(?:[。！]|が|ね|よ|$)"), 1.25),
@@ -63,6 +73,9 @@ TRANSLATIONESE_PATTERNS: tuple[tuple[re.Pattern[str], float], ...] = (
     (re.compile(r"という事実(?:は|が|を|に)"), 1.00),
     (re.compile(r"以下の(?:手順|ステップ|ポイント|理由|方法)(?:に従う|を確認する|を使用する)ことで"), 0.95),
     (re.compile(r"(?:私|わたし)は[^。！？\n]{1,25}(?:だと思います|と考えます|を提案します)"), 0.85),
+    (re.compile(r"において(?:非常に)?重要な役割を果た(?:します|しています|す)"), 1.10),
+    (re.compile(r"を考慮に入れること(?:が|は)(?:重要|大切|必要)です"), 1.15),
+    (re.compile(r"に留意(?:してください|する必要があります)"), 0.90),
 )
 
 FILLER_PATTERNS: tuple[tuple[re.Pattern[str], float], ...] = (
@@ -107,6 +120,15 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _sanitize_input(text: Any) -> str:
+    if text is None:
+        return ""
+    raw = text if isinstance(text, str) else str(text)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    raw = _ZERO_WIDTH_RE.sub("", raw)
+    return raw
+
+
 def _strip_code_and_urls(text: str) -> str:
     prose = FENCED_CODE_BLOCK_RE.sub("\n", text)
     if len(FENCE_LINE_RE.findall(prose)) % 2 == 1:
@@ -127,13 +149,19 @@ def _score_repetition_loop(text: str, prose: str) -> tuple[float, dict[str, Any]
         penalty += min(0.45, 0.20 * len(char_runs))
 
     normalized_no_ws = re.sub(r"[ \t]+", " ", prose)
-    loop_matches = list(CONSECUTIVE_LOOP_RE.finditer(normalized_no_ws))
+    # Guard against regex backtracking on very large inputs
+    loop_scan_text = (
+        normalized_no_ws[:8000] + "\n" + normalized_no_ws[-4000:]
+        if len(normalized_no_ws) > 12000
+        else normalized_no_ws
+    )
+    loop_matches = list(CONSECUTIVE_LOOP_RE.finditer(loop_scan_text))
     meaningful_loops = [
-        m for m in loop_matches if re.search(r"[\u3040-\u30FF\u4E00-\u9FFFA-Za-z0-9]", m.group(1))
+        m for m in loop_matches if CONTENT_CHAR_RE.search(m.group(1))
     ]
     if meaningful_loops:
         max_loop_span = max(m.end() - m.start() for m in meaningful_loops)
-        loop_ratio = max_loop_span / max(1, len(normalized_no_ws))
+        loop_ratio = max_loop_span / max(1, len(loop_scan_text))
         penalty += min(0.85, 0.38 + 0.18 * (len(meaningful_loops) - 1) + 0.65 * loop_ratio)
 
     tail = normalized_no_ws[-220:]
@@ -145,7 +173,7 @@ def _score_repetition_loop(text: str, prose: str) -> tuple[float, dict[str, Any]
             counts = Counter(tail[i : i + gram_len] for i in range(0, len(tail) - gram_len + 1, 2))
             if counts:
                 top_gram, top_cnt = counts.most_common(1)[0]
-                if top_cnt >= 3 and re.search(r"[\u3040-\u30FF\u4E00-\u9FFFA-Za-z0-9]", top_gram):
+                if top_cnt >= 3 and CONTENT_CHAR_RE.search(top_gram):
                     tail_loop = True
                     break
     if tail_loop:
@@ -253,7 +281,12 @@ def _score_script_balance(prose: str) -> tuple[float, dict[str, Any]]:
         if ch == "没":
             sc_found.append(ch)
 
+    zh_phrases: list[str] = ZH_PHRASE_LEAK_RE.findall(prose)
+    zh_leak_detected = bool(sc_found or zh_phrases)
+
     sc_penalty = min(0.88, 0.28 + 0.12 * len(sc_found)) if sc_found else 0.0
+    zh_phrase_penalty = min(0.75, 0.22 + 0.14 * len(zh_phrases)) if zh_phrases else 0.0
+    zh_total_penalty = min(0.92, sc_penalty + zh_phrase_penalty)
 
     ratio_penalty = 0.0
     hira_ratio = hira / jp_total if jp_total > 0 else 0.0
@@ -273,7 +306,7 @@ def _score_script_balance(prose: str) -> tuple[float, dict[str, Any]]:
         if kanji_ratio > 0.65:
             ratio_penalty += min(0.35, (kanji_ratio - 0.65) * 1.4)
 
-    score = _clamp01(1.0 - sc_penalty - ratio_penalty)
+    score = _clamp01(1.0 - zh_total_penalty - ratio_penalty)
     return round(score, 4), {
         "hiragana": hira,
         "katakana": kata,
@@ -284,6 +317,9 @@ def _score_script_balance(prose: str) -> tuple[float, dict[str, Any]]:
         "kanji_ratio": round(kanji_ratio, 3),
         "sc_chars_found": sorted(set(sc_found)),
         "sc_char_count": len(sc_found),
+        "zh_phrase_leaks": sorted(set(zh_phrases)),
+        "zh_phrase_count": len(zh_phrases),
+        "zh_leak_detected": zh_leak_detected,
     }
 
 
@@ -317,7 +353,8 @@ def _score_structure_integrity(text: str, prose: str) -> tuple[float, dict[str, 
 
     truncated_ending = False
     ends_with_closed_fence = (not unclosed_fence) and stripped.endswith("```")
-    last_line = stripped.splitlines()[-1].strip()
+    lines = stripped.splitlines()
+    last_line = lines[-1].strip() if lines else ""
     ends_with_table_or_heading = last_line.startswith(("#", "|"))
 
     if not ends_with_closed_fence and not ends_with_table_or_heading and len(stripped) >= 15:
@@ -379,10 +416,14 @@ def _build_badges(sub_scores: dict[str, float], diagnostics: dict[str, Any], ja_
     if sub_scores["register_consistency_score"] < 0.80:
         badges.append("文体混在(敬体/常体)")
 
-    sc_count = diagnostics["script_balance"]["sc_char_count"]
+    sb_diag = diagnostics["script_balance"]
+    sc_count = sb_diag["sc_char_count"]
+    zh_phrase_count = sb_diag.get("zh_phrase_count", 0)
     if sc_count > 0:
         badges.append(f"簡体字混入({sc_count}文字)")
-    elif sub_scores["script_balance_score"] < 0.75:
+    if zh_phrase_count > 0:
+        badges.append(f"中国語表現混入({zh_phrase_count}件)")
+    if sc_count == 0 and zh_phrase_count == 0 and sub_scores["script_balance_score"] < 0.75:
         badges.append("文字種バランス偏り")
 
     struct_diag = diagnostics["structure_integrity"]
@@ -406,17 +447,71 @@ def _build_badges(sub_scores: dict[str, float], diagnostics: dict[str, Any], ja_
     return badges
 
 
-def score_japanese_response(text: str) -> dict[str, Any]:
-    if not isinstance(text, str):
-        text = str(text)
+def score_japanese_response(text: Any) -> dict[str, Any]:
+    clean_text = _sanitize_input(text)
 
-    prose = _strip_code_and_urls(text)
-    rep_score, rep_diag = _score_repetition_loop(text, prose)
+    if not clean_text.strip():
+        zero_subs: dict[str, float] = {k: 0.0 for k in SCORE_WEIGHTS}
+        empty_diag: dict[str, Any] = {
+            "is_empty": True,
+            "repetition_loop": {"char_runs": 0, "consecutive_loops": 0, "tail_loop": False, "dup_sentence_ratio": 0.0},
+            "translationese": {"hit_count": 0, "weighted_hits": 0.0},
+            "register_consistency": {"polite_sentences": 0, "plain_sentences": 0, "dominant": "neutral"},
+            "script_balance": {
+                "hiragana": 0,
+                "katakana": 0,
+                "kanji": 0,
+                "latin": 0,
+                "hiragana_ratio": 0.0,
+                "katakana_ratio": 0.0,
+                "kanji_ratio": 0.0,
+                "sc_chars_found": [],
+                "sc_char_count": 0,
+                "zh_phrase_leaks": [],
+                "zh_phrase_count": 0,
+                "zh_leak_detected": False,
+            },
+            "structure_integrity": {"unclosed_code_fence": False, "unbalanced_brackets": 0, "truncated_ending": True},
+            "conciseness": {"filler_hits": 0, "excess_blank_lines": 0},
+        }
+        return {
+            "ja_score": 0.0,
+            "grade": "D",
+            "badges": ["空の回答"],
+            "sub_scores": zero_subs,
+            **zero_subs,
+            "diagnostics": empty_diag,
+        }
+
+    prose = _strip_code_and_urls(clean_text)
+    if not CONTENT_CHAR_RE.search(clean_text):
+        zero_subs = {k: 0.0 for k in SCORE_WEIGHTS}
+        _, struct_diag = _score_structure_integrity(clean_text, prose)
+        _, sb_diag = _score_script_balance(prose)
+        punct_diag: dict[str, Any] = {
+            "is_empty": False,
+            "repetition_loop": {"char_runs": 0, "consecutive_loops": 0, "tail_loop": False, "dup_sentence_ratio": 0.0},
+            "translationese": {"hit_count": 0, "weighted_hits": 0.0},
+            "register_consistency": {"polite_sentences": 0, "plain_sentences": 0, "dominant": "neutral"},
+            "script_balance": sb_diag,
+            "structure_integrity": struct_diag,
+            "conciseness": {"filler_hits": 0, "excess_blank_lines": 0},
+        }
+        return {
+            "ja_score": 0.0,
+            "grade": "D",
+            "badges": ["実質内容なし"],
+            "sub_scores": zero_subs,
+            **zero_subs,
+            "diagnostics": punct_diag,
+        }
+
+    rep_score, rep_diag = _score_repetition_loop(clean_text, prose)
     trans_score, trans_diag = _score_translationese(prose)
     reg_score, reg_diag = _score_register_consistency(prose)
     script_score, script_diag = _score_script_balance(prose)
-    struct_score, struct_diag = _score_structure_integrity(text, prose)
-    concise_score, concise_diag = _score_conciseness(text, prose)
+    struct_score, struct_diag = _score_structure_integrity(clean_text, prose)
+    concise_score, concise_diag = _score_conciseness(clean_text, prose)
 
     sub_scores: dict[str, float] = {
         "repetition_loop_score": rep_score,
@@ -429,6 +524,7 @@ def score_japanese_response(text: str) -> dict[str, Any]:
     ja_score = round(sum(sub_scores[k] * w for k, w in SCORE_WEIGHTS.items()), 4)
     grade = "A" if ja_score >= 0.90 else ("B" if ja_score >= 0.80 else ("C" if ja_score >= 0.65 else "D"))
     diagnostics: dict[str, Any] = {
+        "is_empty": False,
         "repetition_loop": rep_diag,
         "translationese": trans_diag,
         "register_consistency": reg_diag,
@@ -457,7 +553,8 @@ _METRIC_LABELS_JA: dict[str, str] = {
 }
 
 
-def compare_japanese_pair(response_a: str, response_b: str, tie_threshold: float = 0.02) -> dict[str, Any]:
+def compare_japanese_pair(response_a: Any, response_b: Any, tie_threshold: float = 0.02) -> dict[str, Any]:
+    thresh = max(0.0, float(tie_threshold))
     detail_a = score_japanese_response(response_a)
     detail_b = score_japanese_response(response_b)
     score_a = detail_a["ja_score"]
@@ -465,7 +562,7 @@ def compare_japanese_pair(response_a: str, response_b: str, tie_threshold: float
     diff = score_a - score_b
     margin = round(abs(diff), 4)
 
-    preferred = "A" if diff > tie_threshold else ("B" if diff < -tie_threshold else "tie")
+    preferred = "A" if diff > thresh else ("B" if diff < -thresh else "tie")
     deltas = [(detail_a["sub_scores"][k] - detail_b["sub_scores"][k], k) for k in SCORE_WEIGHTS]
 
     if preferred == "tie":
@@ -516,6 +613,11 @@ def _run_self_test() -> int:
         "请確認してください。没有問題であれば、そのまま进めて大丈夫です。\n"
         "经过テストの結果、非常に安定して运行しています。"
     )
+    zh_phrase_leaked_ja = (
+        "您好、モデルの推論設定について説明します。\n"
+        "首先、VRAM上限を14848MiBに設定してください。但是、HIP Graphsは無効にします。\n"
+        "因此、安定した性能を維持できます。例如、Q4_K_M形式が推奨されます。"
+    )
     repetition_loop_ja = (
         "推論速度を改善するにはキャッシュ設定を見直します。\n"
         "キャッシュ設定を見直します。キャッシュ設定を見直します。"
@@ -549,6 +651,7 @@ def _run_self_test() -> int:
     )
 
     tests_passed = 0
+    total_tests = 8
 
     def _check(name: str, condition: bool, detail: str) -> None:
         nonlocal tests_passed
@@ -561,7 +664,7 @@ def _run_self_test() -> int:
     _check("Test 1 (Clean >= 0.85 & beats translationese)", res_clean["ja_score"] >= 0.85 and res_clean["ja_score"] > res_trans["ja_score"], f"clean={res_clean['ja_score']:.4f} vs trans={res_trans['ja_score']:.4f}")
 
     res_sc = score_japanese_response(sc_leaked_ja)
-    _check("Test 2 (Natural beats Simplified-Chinese-leaked)", res_clean["ja_score"] > res_sc["ja_score"] and res_sc["diagnostics"]["script_balance"]["sc_char_count"] >= 5, f"clean={res_clean['ja_score']:.4f} vs sc={res_sc['ja_score']:.4f}")
+    _check("Test 2 (Natural beats Simplified-Chinese-leaked)", res_clean["ja_score"] > res_sc["ja_score"] and res_sc["diagnostics"]["script_balance"]["sc_char_count"] >= 5 and res_sc["diagnostics"]["script_balance"]["zh_leak_detected"], f"clean={res_clean['ja_score']:.4f} vs sc={res_sc['ja_score']:.4f}")
 
     res_rep = score_japanese_response(repetition_loop_ja)
     _check("Test 3 (Natural beats repetition-loop)", res_clean["ja_score"] > res_rep["ja_score"] and res_rep["repetition_loop_score"] < 0.60, f"clean={res_clean['ja_score']:.4f} vs rep={res_rep['ja_score']:.4f}")
@@ -577,8 +680,17 @@ def _run_self_test() -> int:
     cmp_tie = compare_japanese_pair(clean_ja, clean_ja_alt)
     _check("Test 6 (Pairwise A / B / tie)", cmp_a["preferred"] == "A" and cmp_b["preferred"] == "B" and cmp_tie["preferred"] == "tie", f"A={cmp_a['preferred']}, B={cmp_b['preferred']}, tie={cmp_tie['preferred']}")
 
-    print(f"\nSelf-test summary: {tests_passed}/6 passed.")
-    return 0 if tests_passed == 6 else 1
+    res_zh_phrase = score_japanese_response(zh_phrase_leaked_ja)
+    _check("Test 7 (ZH discourse phrase leak detection)", res_zh_phrase["diagnostics"]["script_balance"]["zh_leak_detected"] and res_zh_phrase["diagnostics"]["script_balance"]["zh_phrase_count"] >= 4 and res_clean["ja_score"] > res_zh_phrase["ja_score"], f"zh_phrases={res_zh_phrase['diagnostics']['script_balance']['zh_phrase_leaks']}")
+
+    res_empty = score_japanese_response("")
+    res_none = score_japanese_response(None)
+    res_ws = score_japanese_response("   \n\t\u200b  ")
+    res_punct = score_japanese_response("。。。！？")
+    _check("Test 8 (Empty/None/whitespace/punct resilience)", res_empty["ja_score"] == 0.0 and res_none["ja_score"] == 0.0 and res_ws["ja_score"] == 0.0 and res_punct["ja_score"] == 0.0 and res_empty["grade"] == "D", f"empty={res_empty['ja_score']}, none={res_none['ja_score']}, punct={res_punct['ja_score']}")
+
+    print(f"\nSelf-test summary: {tests_passed}/{total_tests} passed.")
+    return 0 if tests_passed == total_tests else 1
 
 
 def _load_compare_payload(path_arg: str | None) -> dict[str, Any]:
@@ -589,22 +701,32 @@ def _load_compare_payload(path_arg: str | None) -> dict[str, Any]:
     return data
 
 
+def _dump_json(payload: dict[str, Any], *, json_only: bool = False) -> str:
+    if json_only:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fast Japanese Naturalness & Quality Auto-Scorer for Strata Desktop RLHF.")
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit tests and exit with 0 on success.")
     parser.add_argument("--compare-json", metavar="PATH", help="Path to JSON file (or '-' for stdin) containing responseA and responseB.")
     parser.add_argument("--score-text", metavar="TEXT", help="Score a single Japanese response string and print JSON output.")
+    parser.add_argument("--json-only", action="store_true", help="Emit single-line compact deterministic JSON.")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return _run_self_test()
     if args.score_text is not None:
-        print(json.dumps(score_japanese_response(args.score_text), ensure_ascii=False, indent=2))
+        print(_dump_json(score_japanese_response(args.score_text), json_only=args.json_only))
         return 0
     if args.compare_json is not None or not sys.stdin.isatty():
         payload = _load_compare_payload(args.compare_json)
-        result = compare_japanese_pair(str(payload.get("responseA", payload.get("response_a", ""))), str(payload.get("responseB", payload.get("response_b", ""))))
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        result = compare_japanese_pair(
+            payload.get("responseA", payload.get("response_a", "")),
+            payload.get("responseB", payload.get("response_b", "")),
+        )
+        print(_dump_json(result, json_only=args.json_only))
         return 0
     parser.print_help()
     return 2

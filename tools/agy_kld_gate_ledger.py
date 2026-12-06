@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-agy_kld_gate_ledger.py — Wave P Package P2 (Wave O Sync): AGY (Neon) JSON-First
-Fixed-Baseline KLD Gate & Ledger.
+agy_kld_gate_ledger.py — PR #19 Lane 09 (Wave P + PR #19 Audit Sync):
+AGY (Neon) JSON-First Fixed-Baseline KLD Gate, Hardware Safety & PR #19 Ledger.
 
 Target repo path: tools/agy_kld_gate_ledger.py
 Python 3.11+ stdlib-only.
@@ -15,20 +15,24 @@ AMD Radeon RX 7800 XT (gfx1101, 16 GiB) + Ryzen 7 9700X on Windows 11:
       delta_kld <= 0.001               -> "GOLD_AUTO_ACCEPT"
       0.001 < delta_kld <= 0.005       -> "SILVER_ACCEPTABLE"
       delta_kld > 0.005                -> "REJECT"
+      IQ2 quantization                 -> UNCONDITIONALLY BLOCKED
   - Hardware Safety Invariants:
       1. GPU_MAX_HW_QUEUES MUST be unset (setting it degrades 16K prefill by -38.1%).
       2. Peak VRAM MUST be <= 14848 MiB (14.50 GiB safe ceiling on 16 GiB RX 7800 XT).
-      3. HIP Graphs remain strictly OFF.
-  - Wave O Unified Pack Metadata (STRATA_PR18_PACK=off|zero_kld|gold|silver):
-      Tracks o1_dflash2 (STRATA_DFLASH2_BLOCK_DRAFT),
-      o2_remoe (STRATA_REMOE_TRUSTKL_ROUTER), and
-      o3_fused_gdn (STRATA_FUSED_GDN_GFX1101) in agy_summary.json and ledgers.
+      3. HIP Graphs remain strictly OFF (STRATA_HIP_GRAPH=0, STRATA_ENABLE_HIP_GRAPHS unset).
+  - PR #19 Audit & CTest Aggregation:
+      Aggregates per-lane pass/fail (lane01..lane10) and hardware-safety invariants
+      (gpu_max_hw_queues_unset, hip_graphs_off, vram_safe_cap_mib: 14848,
+      pr19_lanes_verified) into flat agy_summary.json while maintaining 100%
+      backward compatibility with Quick / Qwen4_27B_Dense / Full presets.
 
 Usage:
   python tools/agy_kld_gate_ledger.py --self-test
   python tools/agy_kld_gate_ledger.py \
       --baseline bench-results/fixed_baseline.json \
       --candidates bench-results/candidates.json \
+      --ctest-json bench-results/ctest_PR19_Audit.json \
+      --preset PR19_Audit \
       --out-json bench-results/agy_kld_ledger.json \
       --out-md bench-results/agy_kld_ledger.md \
       --out-agy-summary bench-results/agy_summary.json \
@@ -43,6 +47,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -57,11 +62,20 @@ GOLD_MAX_DELTA_KLD: float = 0.001
 SILVER_MAX_DELTA_KLD: float = 0.005
 VRAM_SAFE_CAP_MIB: float = 14848.0  # 14.50 GiB (14.5 * 1024)
 FORBIDDEN_ENV_VAR: str = "GPU_MAX_HW_QUEUES"
+HIP_GRAPH_ENV_VAR: str = "STRATA_HIP_GRAPH"
+HIP_GRAPH_ENABLE_ENV_VAR: str = "STRATA_ENABLE_HIP_GRAPHS"
+
+BLOCKED_IQ2_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])IQ2(?:_[A-Za-z0-9]+)?(?:$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 TIER_GOLD: str = "GOLD_AUTO_ACCEPT"
 TIER_SILVER: str = "SILVER_ACCEPTABLE"
 TIER_REJECT: str = "REJECT"
 VERDICT_REJECT_HW_SAFETY: str = "REJECT_HW_SAFETY"
+
+PR19_CANONICAL_LANES: Tuple[str, ...] = tuple(f"lane{i:02d}" for i in range(1, 11))
 
 WAVE_O_FEATURES: Tuple[str, ...] = (
     "o1_dflash2",
@@ -83,7 +97,7 @@ WAVE_O_PACK_MATRIX: Dict[str, Dict[str, bool]] = {
     "silver": {"o1_dflash2": True, "o2_remoe": True, "o3_fused_gdn": True},
 }
 
-# Canonical PR #12-#18 optimization switch catalog (including Waves L, M, N2, and O)
+# Canonical PR #12-#19 optimization switch catalog (including Waves L, M, N2, O)
 PR12_PR18_SWITCH_CATALOG: Tuple[Dict[str, str], ...] = (
     {"pr": "PR #12", "switch": "STRATA_GFX1101_V7", "category": "Baseline/RDNA3"},
     {"pr": "PR #12", "switch": "STRATA_RESIDENT_PIN", "category": "VRAM Residency"},
@@ -126,6 +140,10 @@ AGY_SUMMARY_REQUIRED_KEYS: Tuple[str, ...] = (
     "best_delta_kld",
     "recommended_env",
     "all_hardware_safe",
+    "gpu_max_hw_queues_unset",
+    "hip_graphs_off",
+    "vram_safe_cap_mib",
+    "pr19_lanes_verified",
     "failed_checks",
     "next_action",
     "next_command",
@@ -133,7 +151,7 @@ AGY_SUMMARY_REQUIRED_KEYS: Tuple[str, ...] = (
 
 
 # ---------------------------------------------------------------------------
-# Wave O Pack Resolution Helpers
+# Wave O Pack & PR #19 CTest Resolution Helpers
 # ---------------------------------------------------------------------------
 
 def _is_switch_active(val: Any) -> bool:
@@ -181,6 +199,140 @@ def resolve_wave_o_coverage(
     return cov
 
 
+def detect_blocked_iq2(
+    *,
+    name: str = "",
+    quant: str = "",
+    switches: Optional[Mapping[str, Any]] = None,
+) -> List[str]:
+    """Detect unconditionally blocked IQ2 quantization references."""
+    violations: List[str] = []
+    if quant and BLOCKED_IQ2_RE.search(str(quant)):
+        violations.append(
+            f"IQ2_BLOCKED: quant={str(quant)!r} is unconditionally blocked by Fixed-Baseline KLD policy"
+        )
+    if name and BLOCKED_IQ2_RE.search(str(name)):
+        violations.append(
+            f"IQ2_BLOCKED: profile name={str(name)!r} references blocked IQ2 quantization"
+        )
+    if switches:
+        for k, v in switches.items():
+            if v is not None and BLOCKED_IQ2_RE.search(str(v)):
+                violations.append(
+                    f"IQ2_BLOCKED: switch {k}={str(v)!r} references blocked IQ2 quantization"
+                )
+    return violations
+
+
+_CTEST_LINE_RE = re.compile(
+    r"Test\s+#\d+:\s+(?P<name>\S+)\s+.*?(?P<status>Passed|\*\*\*Failed|\*\*\*Timeout|\*\*\*Not Run)",
+    re.IGNORECASE,
+)
+_LANE_NUM_RE = re.compile(r"(?:pr19[_-]?)?lane[_-]?0?(?P<num>10|[1-9])(?:[^0-9]|$)", re.IGNORECASE)
+
+
+def parse_ctest_output(raw_text: str) -> Dict[str, Any]:
+    """Parse standard CTest stdout into structured test and per-lane pass/fail records."""
+    tests: List[Dict[str, Any]] = []
+    lanes: Dict[str, bool] = {}
+    failed_tests: List[str] = []
+
+    for line in (raw_text or "").splitlines():
+        m = _CTEST_LINE_RE.search(line)
+        if not m:
+            continue
+        t_name = m.group("name").strip()
+        passed = m.group("status").lower() == "passed"
+        tests.append({"name": t_name, "passed": passed})
+        if not passed:
+            failed_tests.append(t_name)
+
+        lane_m = _LANE_NUM_RE.search(t_name)
+        if lane_m:
+            lane_key = f"lane{int(lane_m.group('num')):02d}"
+            # A lane passes only if all tests mapped to it pass
+            lanes[lane_key] = lanes.get(lane_key, True) and passed
+
+    passed_count = sum(1 for t in tests if t["passed"])
+    failed_count = len(tests) - passed_count
+    sorted_lanes = {k: lanes[k] for k in sorted(lanes)}
+
+    return {
+        "total": len(tests),
+        "passed": passed_count,
+        "failed": failed_count,
+        "ok": len(tests) > 0 and failed_count == 0,
+        "lanes": sorted_lanes,
+        "failed_tests": failed_tests,
+        "tests": tests,
+    }
+
+
+def normalize_ctest_results(
+    raw: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Normalize structured CTest JSON (from PowerShell -RunCTest / PR19_Audit)."""
+    if raw is None:
+        return None
+
+    parsed_from_text: Dict[str, Any] = {}
+    if isinstance(raw.get("raw_output"), str) and raw["raw_output"].strip():
+        parsed_from_text = parse_ctest_output(raw["raw_output"])
+
+    lanes_raw = raw.get("pr19_lanes_verified")
+    if not isinstance(lanes_raw, Mapping):
+        lanes_raw = raw.get("lanes")
+
+    lanes: Dict[str, bool] = {}
+    if isinstance(lanes_raw, Mapping):
+        for k, v in sorted(lanes_raw.items()):
+            if isinstance(v, bool):
+                lanes[str(k)] = v
+            elif isinstance(v, str):
+                lanes[str(k)] = v.strip().upper() in ("PASS", "PASSED", "TRUE", "OK", "1")
+            else:
+                lanes[str(k)] = bool(v)
+    elif parsed_from_text:
+        lanes = dict(parsed_from_text.get("lanes", {}))
+
+    exit_code = int(raw.get("exit_code", 0 if raw.get("ok", True) else 1))
+    total = int(raw.get("total", parsed_from_text.get("total", len(lanes))))
+    passed = int(
+        raw.get(
+            "passed",
+            parsed_from_text.get("passed", sum(1 for v in lanes.values() if v)),
+        )
+    )
+    failed = int(
+        raw.get(
+            "failed",
+            parsed_from_text.get("failed", max(0, total - passed)),
+        )
+    )
+    failed_tests_raw = raw.get("failed_tests", parsed_from_text.get("failed_tests", []))
+    failed_tests = [str(x) for x in failed_tests_raw] if isinstance(failed_tests_raw, list) else []
+
+    lanes_all_ok = all(lanes.values()) if lanes else True
+    explicit_ok = raw.get("ok")
+    if explicit_ok is None:
+        ok = (exit_code == 0) and (failed == 0) and lanes_all_ok
+    else:
+        ok = bool(explicit_ok) and (exit_code == 0) and (failed == 0) and lanes_all_ok
+
+    return {
+        "ran": True,
+        "ok": ok,
+        "exit_code": exit_code,
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "lanes": lanes,
+        "failed_tests": failed_tests,
+        "build_dir": str(raw.get("build_dir", "")),
+        "dry_run": bool(raw.get("dry_run", False)),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Data Structures
 # ---------------------------------------------------------------------------
@@ -200,6 +352,7 @@ class RunRecord:
     notes: str = ""
     pr18_pack: str = ""
     wave_o_coverage: Dict[str, bool] = field(default_factory=dict)
+    quant: str = ""
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "RunRecord":
@@ -224,6 +377,7 @@ class RunRecord:
             pr18_pack=pack,
             explicit_coverage=explicit_cov if isinstance(explicit_cov, Mapping) else None,
         )
+        quant_val = str(raw.get("quant", raw.get("quant_type", "")) or "").strip()
         return cls(
             name=str(raw["name"]),
             wave=int(raw.get("wave", 0)),
@@ -236,6 +390,7 @@ class RunRecord:
             notes=str(raw.get("notes", "")),
             pr18_pack=pack,
             wave_o_coverage=cov,
+            quant=quant_val,
         )
 
 
@@ -294,15 +449,48 @@ def validate_hardware_safety(
     env: Optional[Mapping[str, Any]] = None,
     *,
     check_process_env: bool = False,
+    switches: Optional[Mapping[str, Any]] = None,
+    name: str = "",
+    quant: str = "",
 ) -> Tuple[bool, List[str]]:
     violations: List[str] = []
 
     if env:
         for k, v in env.items():
-            if k.upper() == FORBIDDEN_ENV_VAR and v is not None and str(v).strip() != "":
+            ku = k.upper()
+            if ku == FORBIDDEN_ENV_VAR and v is not None and str(v).strip() != "":
                 violations.append(
                     f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in run environment "
                     f"(MUST be unset)"
+                )
+            elif ku == HIP_GRAPH_ENV_VAR and v is not None and _is_switch_active(v):
+                violations.append(
+                    f"{HIP_GRAPH_ENV_VAR} is set to {str(v)!r} in run environment "
+                    f"(MUST be '0'; HIP Graphs OFF)"
+                )
+            elif ku == HIP_GRAPH_ENABLE_ENV_VAR and v is not None and _is_switch_active(v):
+                violations.append(
+                    f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {str(v)!r} in run environment "
+                    f"(MUST be unset; HIP Graphs OFF)"
+                )
+
+    if switches:
+        for k, v in switches.items():
+            ku = k.upper()
+            if ku == FORBIDDEN_ENV_VAR and v is not None and str(v).strip() != "":
+                violations.append(
+                    f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in profile switches "
+                    f"(MUST be unset)"
+                )
+            elif ku == HIP_GRAPH_ENV_VAR and v is not None and _is_switch_active(v):
+                violations.append(
+                    f"{HIP_GRAPH_ENV_VAR} is set to {str(v)!r} in profile switches "
+                    f"(MUST be '0'; HIP Graphs OFF)"
+                )
+            elif ku == HIP_GRAPH_ENABLE_ENV_VAR and v is not None and _is_switch_active(v):
+                violations.append(
+                    f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {str(v)!r} in profile switches "
+                    f"(MUST be unset; HIP Graphs OFF)"
                 )
 
     if check_process_env:
@@ -311,6 +499,18 @@ def validate_hardware_safety(
             violations.append(
                 f"{FORBIDDEN_ENV_VAR} is set to {live_val!r} in process environment "
                 f"(MUST be unset)"
+            )
+        live_hip_graph = os.environ.get(HIP_GRAPH_ENV_VAR)
+        if live_hip_graph is not None and _is_switch_active(live_hip_graph):
+            violations.append(
+                f"{HIP_GRAPH_ENV_VAR} is set to {live_hip_graph!r} in process environment "
+                f"(MUST be '0'; HIP Graphs OFF)"
+            )
+        live_hip_enable = os.environ.get(HIP_GRAPH_ENABLE_ENV_VAR)
+        if live_hip_enable is not None and _is_switch_active(live_hip_enable):
+            violations.append(
+                f"{HIP_GRAPH_ENABLE_ENV_VAR} is set to {live_hip_enable!r} in process environment "
+                f"(MUST be unset; HIP Graphs OFF)"
             )
 
     vram = float(peak_vram_mib)
@@ -321,6 +521,8 @@ def validate_hardware_safety(
             f"peak_vram_mib={vram:.2f} MiB exceeds safe cap of "
             f"{VRAM_SAFE_CAP_MIB:.0f} MiB (14.50 GiB)"
         )
+
+    violations.extend(detect_blocked_iq2(name=name, quant=quant, switches=switches))
 
     return (len(violations) == 0), violations
 
@@ -341,6 +543,9 @@ def evaluate_against_fixed_baseline(
             rec.peak_vram_mib,
             rec.env,
             check_process_env=check_process_env,
+            switches=rec.switches,
+            name=rec.name,
+            quant=rec.quant,
         )
         verdict = kld_tier if safety_ok else VERDICT_REJECT_HW_SAFETY
         speedup = (rec.tok_per_s / base_tok) if base_tok > 0.0 else 0.0
@@ -437,10 +642,27 @@ def build_agy_summary(
     candidate_evals: Sequence[GateEvaluation],
     *,
     generated_at: Optional[str] = None,
+    ctest_results: Optional[Mapping[str, Any]] = None,
+    preset: str = "",
 ) -> Dict[str, Any]:
     ts = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
     all_evals = [baseline_eval, *candidate_evals]
     all_hardware_safe = all(e.safety_ok for e in all_evals)
+
+    gpu_max_hw_queues_unset = not any(
+        FORBIDDEN_ENV_VAR in v for e in all_evals for v in e.safety_violations
+    )
+    hip_graphs_off = not any(
+        (HIP_GRAPH_ENV_VAR in v or HIP_GRAPH_ENABLE_ENV_VAR in v)
+        for e in all_evals
+        for v in e.safety_violations
+    )
+
+    ctest_norm = normalize_ctest_results(ctest_results)
+    pr19_lanes_verified: Dict[str, bool] = (
+        dict(ctest_norm["lanes"]) if ctest_norm is not None else {}
+    )
+    ctest_ok: Optional[bool] = ctest_norm["ok"] if ctest_norm is not None else None
 
     failed_checks: List[str] = []
     for ev in all_evals:
@@ -450,6 +672,15 @@ def build_agy_summary(
         elif ev.verdict == TIER_REJECT:
             failed_checks.append(
                 f"{ev.name}:KLD_REJECT:delta_kld={ev.delta_kld:+.6f}>{SILVER_MAX_DELTA_KLD}"
+            )
+
+    if ctest_norm is not None and not ctest_norm["ok"]:
+        for lane, lane_ok in sorted(pr19_lanes_verified.items()):
+            if not lane_ok:
+                failed_checks.append(f"PR19_LANE_FAILED:{lane}")
+        if not any(fc.startswith("PR19_LANE_FAILED:") for fc in failed_checks):
+            failed_checks.append(
+                f"CTEST_FAILED:exit_code={ctest_norm['exit_code']}:failed={ctest_norm['failed']}"
             )
 
     gold_candidates = [e for e in candidate_evals if e.verdict == TIER_GOLD]
@@ -469,16 +700,22 @@ def build_agy_summary(
     )
 
     if best_overall is not None:
-        rec_env: Dict[str, str] = {"STRATA_HIP_SAFE_CAP_MIB": str(int(VRAM_SAFE_CAP_MIB))}
+        rec_env: Dict[str, str] = {
+            "STRATA_HIP_SAFE_CAP_MIB": str(int(VRAM_SAFE_CAP_MIB)),
+            "STRATA_HIP_GRAPH": "0",
+        }
         for k, v in best_overall.switches.items():
-            if k.upper() != FORBIDDEN_ENV_VAR and _is_switch_active(v):
+            if k.upper() not in (FORBIDDEN_ENV_VAR, HIP_GRAPH_ENABLE_ENV_VAR) and _is_switch_active(v):
                 rec_env[k] = str(v)
         best_tok_per_s = best_overall.tok_per_s
         best_speedup_vs_fixed = best_overall.speedup_vs_fixed_baseline
         best_delta_kld = best_overall.delta_kld
         best_verdict = best_overall.verdict
     else:
-        rec_env = {"STRATA_HIP_SAFE_CAP_MIB": str(int(VRAM_SAFE_CAP_MIB))}
+        rec_env = {
+            "STRATA_HIP_SAFE_CAP_MIB": str(int(VRAM_SAFE_CAP_MIB)),
+            "STRATA_HIP_GRAPH": "0",
+        }
         best_tok_per_s = baseline_eval.tok_per_s
         best_speedup_vs_fixed = 1.0
         best_delta_kld = 0.0
@@ -486,17 +723,28 @@ def build_agy_summary(
             VERDICT_REJECT_HW_SAFETY if not all_hardware_safe else TIER_REJECT
         )
 
-    ok = bool(all_hardware_safe and best_overall is not None)
+    ok = bool(
+        all_hardware_safe
+        and best_overall is not None
+        and (ctest_ok is not False)
+    )
 
     if not all_hardware_safe:
         next_action = (
-            f"FIX HARDWARE SAFETY FIRST (unset {FORBIDDEN_ENV_VAR} and keep peak VRAM "
-            f"<= {int(VRAM_SAFE_CAP_MIB)} MiB), then re-run benchmark."
+            f"FIX HARDWARE SAFETY FIRST (unset {FORBIDDEN_ENV_VAR}, keep {HIP_GRAPH_ENV_VAR}=0, "
+            f"block IQ2, and keep peak VRAM <= {int(VRAM_SAFE_CAP_MIB)} MiB), then re-run benchmark."
         )
         next_command = (
             "Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue; "
-            "$env:STRATA_HIP_SAFE_CAP_MIB='14848'; "
+            "$env:STRATA_HIP_SAFE_CAP_MIB='14848'; $env:STRATA_HIP_GRAPH='0'; "
             ".\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Quick -JsonOnly"
+        )
+    elif ctest_ok is False:
+        failed_lanes = [k for k, v in sorted(pr19_lanes_verified.items()) if not v]
+        lane_desc = ", ".join(failed_lanes) if failed_lanes else f"exit_code={ctest_norm['exit_code']}"
+        next_action = f"FIX PR19 CTEST FAILURES ({lane_desc}) before promoting benchmark profile."
+        next_command = (
+            ".\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset PR19_Audit -JsonOnly"
         )
     elif best_gold is not None and best_overall is not None and best_gold.name == best_overall.name:
         next_action = (
@@ -537,7 +785,7 @@ def build_agy_summary(
     best_profile_name = best_overall.name if best_overall else None
     wave_o_meta = _build_wave_o_pack_metadata(all_evals, best_overall)
 
-    return {
+    summary: Dict[str, Any] = {
         "schema_version": "strata.agy_summary.v1",
         "generated_at_utc": ts,
         "ok": ok,
@@ -550,12 +798,22 @@ def build_agy_summary(
         "best_delta_kld": best_delta_kld,
         "recommended_env": rec_env,
         "all_hardware_safe": all_hardware_safe,
-        "hip_graphs_off": True,
+        "gpu_max_hw_queues_unset": gpu_max_hw_queues_unset,
+        "hip_graphs_off": hip_graphs_off,
+        "vram_safe_cap_mib": int(VRAM_SAFE_CAP_MIB),
+        "pr19_lanes_verified": pr19_lanes_verified,
+        "pr19_lanes_passed_count": sum(1 for v in pr19_lanes_verified.values() if v),
+        "pr19_lanes_total_count": len(pr19_lanes_verified),
+        "ctest_ok": ctest_ok,
+        "ctest_summary": ctest_norm,
         "wave_o_pack": wave_o_meta,
         "failed_checks": failed_checks,
         "next_action": next_action,
         "next_command": next_command,
     }
+    if preset:
+        summary["preset"] = preset
+    return summary
 
 
 def build_ledger_payload(
@@ -564,9 +822,12 @@ def build_ledger_payload(
     candidate_evals: Sequence[GateEvaluation],
     *,
     generated_at: Optional[str] = None,
+    ctest_results: Optional[Mapping[str, Any]] = None,
+    preset: str = "",
 ) -> Dict[str, Any]:
     ts = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
     all_evals = [baseline_eval, *candidate_evals]
+    ctest_norm = normalize_ctest_results(ctest_results)
 
     switch_summary: List[Dict[str, Any]] = []
     seen_switches = set()
@@ -644,7 +905,7 @@ def build_ledger_payload(
         else None
     )
 
-    return {
+    payload: Dict[str, Any] = {
         "schema_version": "strata.agy_kld_gate_ledger.v1",
         "generated_at_utc": ts,
         "policy": {
@@ -660,19 +921,25 @@ def build_ledger_payload(
                 "max_vram_mib": VRAM_SAFE_CAP_MIB,
                 "max_vram_gib": 14.50,
                 "hip_graphs_off": True,
+                "iq2_blocked": True,
             },
         },
         "fixed_baseline": baseline_eval.to_dict(),
         "candidates": [e.to_dict() for e in candidate_evals],
         "wave_o_pack": _build_wave_o_pack_metadata(all_evals, best_overall),
         "pr12_pr18_switch_ledger": switch_summary,
+        "pr19_audit": ctest_norm,
         "summary": {
             "total_profiles": len(all_evals),
             "total_candidates": len(candidate_evals),
             "verdict_counts": counts,
             "all_hardware_safe": all(e.safety_ok for e in all_evals),
+            "ctest_ok": ctest_norm["ok"] if ctest_norm is not None else None,
         },
     }
+    if preset:
+        payload["preset"] = preset
+    return payload
 
 
 def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
@@ -680,19 +947,20 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
     candidates = payload["candidates"]
     switches = payload["pr12_pr18_switch_ledger"]
     summary = payload["summary"]
+    pr19_audit = payload.get("pr19_audit")
 
     lines: List[str] = [
-        "# Strata PR #12-#18 Fixed-Baseline KLD Gate Ledger (Windows 11 RX 7800 XT)",
+        "# Strata PR #12-#19 Fixed-Baseline KLD Gate Ledger (Windows 11 RX 7800 XT)",
         "",
         f"- **Generated (UTC):** `{payload['generated_at_utc']}`",
         f"- **Fixed Baseline:** `{base['name']}` "
         f"(Speed: `{base['tok_per_s']:.2f} tok/s`, KLD: `{base['candidate_kld']:.6f}`, "
         f"Peak VRAM: `{base['peak_vram_mib']:.1f} MiB`)",
-        "- **Policy:** `delta_kld = candidate_kld - fixed_baseline_kld` (NEVER rebased onto Wave N-1)",
+        "- **Policy:** `delta_kld = candidate_kld - fixed_baseline_kld` (NEVER rebased onto Wave N-1; IQ2 blocked)",
         f"- **Tiers:** `{TIER_GOLD}` (<= {GOLD_MAX_DELTA_KLD}) | "
         f"`{TIER_SILVER}` (<= {SILVER_MAX_DELTA_KLD}) | `{TIER_REJECT}` (> {SILVER_MAX_DELTA_KLD})",
         f"- **Hardware Safety:** `{FORBIDDEN_ENV_VAR}` MUST be unset | "
-        f"Peak VRAM <= `{VRAM_SAFE_CAP_MIB:.0f} MiB` (`14.50 GiB`) | HIP Graphs OFF",
+        f"Peak VRAM <= `{VRAM_SAFE_CAP_MIB:.0f} MiB` (`14.50 GiB`) | HIP Graphs OFF (`{HIP_GRAPH_ENV_VAR}=0`)",
         "",
         "## Wave / Profile Evaluation (vs Fixed Baseline)",
         "",
@@ -716,10 +984,27 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
             f"| {safety_str} | **{row['verdict']}** |"
         )
 
+    if isinstance(pr19_audit, Mapping):
+        lines.extend(
+            [
+                "",
+                "## PR #19 CTest & Per-Lane Verification",
+                "",
+                f"- **CTest Status:** `{'PASS' if pr19_audit.get('ok') else 'FAIL'}` "
+                f"(Passed: `{pr19_audit.get('passed', 0)}/{pr19_audit.get('total', 0)}`, "
+                f"Exit Code: `{pr19_audit.get('exit_code', 0)}`)",
+            ]
+        )
+        lanes = pr19_audit.get("lanes") or {}
+        if lanes:
+            lines.extend(["", "| Lane | Status |", "| :--- | :--- |"])
+            for lane_name, lane_ok in sorted(lanes.items()):
+                lines.append(f"| `{lane_name}` | **{'PASS' if lane_ok else 'FAIL'}** |")
+
     lines.extend(
         [
             "",
-            "## PR #12-#18 Switch Summary",
+            "## PR #12-#19 Switch Summary",
             "",
             "| PR | Switch | Category | Best Passing Profile | Speed (tok/s) | Speedup vs Fixed | Fixed-Baseline delta_kld | Tier Verdict |",
             "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
@@ -791,6 +1076,13 @@ def load_candidate_records(paths: Iterable[Path]) -> List[RunRecord]:
         else:
             raise ValueError(f"Unsupported candidate JSON structure in {p}")
     return records
+
+
+def load_ctest_results(path: Path) -> Dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -925,6 +1217,14 @@ def run_self_test() -> int:
     ok_set, v_set = validate_hardware_safety(14000.0, env={"GPU_MAX_HW_QUEUES": "1"})
     _assert(not ok_set and any(FORBIDDEN_ENV_VAR in m for m in v_set), "Set GPU_MAX_HW_QUEUES must fail")
 
+    ok_hg, v_hg = validate_hardware_safety(14000.0, env={"STRATA_HIP_GRAPH": "1"})
+    _assert(not ok_hg and any(HIP_GRAPH_ENV_VAR in m for m in v_hg), "STRATA_HIP_GRAPH=1 must fail")
+
+    ok_iq2, v_iq2 = validate_hardware_safety(
+        14000.0, env={}, switches={"STRATA_MIXED_COLD_QUANT": "IQ2_XS"}
+    )
+    _assert(not ok_iq2 and any("IQ2_BLOCKED" in m for m in v_iq2), "IQ2_XS must be blocked")
+
     saved_env = os.environ.get(FORBIDDEN_ENV_VAR)
     try:
         os.environ[FORBIDDEN_ENV_VAR] = "1"
@@ -1054,7 +1354,10 @@ def run_self_test() -> int:
         and summary_obj["best_verdict"] == TIER_GOLD
         and summary_obj["best_tok_per_s"] == 51.5
         and summary_obj["all_hardware_safe"] is True
-        and summary_obj["hip_graphs_off"] is True,
+        and summary_obj["gpu_max_hw_queues_unset"] is True
+        and summary_obj["hip_graphs_off"] is True
+        and summary_obj["vram_safe_cap_mib"] == 14848
+        and summary_obj["pr19_lanes_verified"] == {},
         f"Unexpected summary metrics: {summary_obj}",
     )
     _assert(
@@ -1087,13 +1390,63 @@ def run_self_test() -> int:
         "next_action and next_command must be non-empty 1-line strings",
     )
 
+    # PR #19 Audit CTest aggregation checks (passing & failing lanes)
+    pr19_ctest_pass = {
+        "exit_code": 0,
+        "ok": True,
+        "total": 10,
+        "passed": 10,
+        "failed": 0,
+        "lanes": {lane: True for lane in PR19_CANONICAL_LANES},
+        "build_dir": "engine/build/hip-win11-gfx1101-zen5",
+    }
+    pr19_summary = build_agy_summary(
+        lmno_base_ev,
+        [lmno_evals[0], lmno_evals[1]],
+        ctest_results=pr19_ctest_pass,
+        preset="PR19_Audit",
+    )
+    _assert(
+        pr19_summary["ok"] is True
+        and pr19_summary["ctest_ok"] is True
+        and pr19_summary["pr19_lanes_passed_count"] == 10
+        and pr19_summary["pr19_lanes_total_count"] == 10
+        and pr19_summary["pr19_lanes_verified"]["lane09"] is True
+        and pr19_summary["vram_safe_cap_mib"] == 14848
+        and pr19_summary["preset"] == "PR19_Audit",
+        f"Unexpected PR19_Audit passing summary: {pr19_summary}",
+    )
+
+    pr19_ctest_fail = {
+        "exit_code": 1,
+        "ok": False,
+        "total": 10,
+        "passed": 9,
+        "failed": 1,
+        "lanes": {lane: (lane != "lane04") for lane in PR19_CANONICAL_LANES},
+    }
+    pr19_fail_summary = build_agy_summary(
+        lmno_base_ev,
+        [lmno_evals[0], lmno_evals[1]],
+        ctest_results=pr19_ctest_fail,
+        preset="PR19_Audit",
+    )
+    _assert(
+        pr19_fail_summary["ok"] is False
+        and pr19_fail_summary["ctest_ok"] is False
+        and "PR19_LANE_FAILED:lane04" in pr19_fail_summary["failed_checks"],
+        f"Expected PR19_LANE_FAILED:lane04 in failed_checks: {pr19_fail_summary}",
+    )
+
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         b_path = tmp / "baseline.json"
         c_path = tmp / "candidates.json"
+        ct_path = tmp / "ctest.json"
         s_path = tmp / "agy_summary.json"
         b_path.write_text(json.dumps(asdict(fixed_base)), encoding="utf-8")
         c_path.write_text(json.dumps([asdict(wave_o_zero_cand), asdict(wave_o_gold_cand)]), encoding="utf-8")
+        ct_path.write_text(json.dumps(pr19_ctest_pass), encoding="utf-8")
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -1103,6 +1456,10 @@ def run_self_test() -> int:
                     str(b_path),
                     "--candidates",
                     str(c_path),
+                    "--ctest-json",
+                    str(ct_path),
+                    "--preset",
+                    "PR19_Audit",
                     "--out-agy-summary",
                     str(s_path),
                     "--json-only",
@@ -1126,6 +1483,10 @@ def run_self_test() -> int:
             and parsed_stdout["best_profile"] == "WaveO_GoldPack"
             and parsed_stdout["best_verdict"] == TIER_GOLD
             and parsed_stdout["failed_checks"] == []
+            and parsed_stdout["gpu_max_hw_queues_unset"] is True
+            and parsed_stdout["hip_graphs_off"] is True
+            and parsed_stdout["vram_safe_cap_mib"] == 14848
+            and parsed_stdout["pr19_lanes_passed_count"] == 10
             and parsed_stdout["wave_o_pack"]["best_pr18_pack"] == "gold",
             f"--json-only stdout values mismatch: {parsed_stdout}",
         )
@@ -1135,6 +1496,8 @@ def run_self_test() -> int:
             reloaded_summary["best_profile"] == "WaveO_GoldPack"
             and reloaded_summary["best_speedup_vs_fixed"] == 1.2875
             and reloaded_summary["best_delta_kld"] == 0.0008
+            and reloaded_summary["vram_safe_cap_mib"] == 14848
+            and reloaded_summary["pr19_lanes_verified"]["lane09"] is True
             and reloaded_summary["wave_o_pack"]["best_profile_coverage"]["o1_dflash2"] is True
             and reloaded_summary["wave_o_pack"]["best_profile_coverage"]["o2_remoe"] is True
             and reloaded_summary["wave_o_pack"]["best_profile_coverage"]["o3_fused_gdn"] is True,
@@ -1145,6 +1508,7 @@ def run_self_test() -> int:
     _assert(
         unsafe_summary["ok"] is False
         and unsafe_summary["all_hardware_safe"] is False
+        and unsafe_summary["gpu_max_hw_queues_unset"] is False
         and unsafe_summary["best_verdict"] == VERDICT_REJECT_HW_SAFETY
         and len(unsafe_summary["failed_checks"]) == 2
         and "GPU_MAX_HW_QUEUES" in unsafe_summary["next_command"],
@@ -1155,10 +1519,10 @@ def run_self_test() -> int:
         f"[SELF-TEST PASS] All {checks_passed} checks passed: "
         "5-wave fixed-baseline non-rebasing, exact Gold/Silver/Reject boundaries "
         "(0.001 / 0.001001 / 0.005 / 0.005001), GPU_MAX_HW_QUEUES guard, "
-        "14848 MiB VRAM cap guard, Wave L/M/N2/O switch catalog, "
-        "Wave O pack metadata (o1_dflash2/o2_remoe/o3_fused_gdn), "
-        "--out-agy-summary full schema contract, --json-only 1-line stdout emission, "
-        "and Markdown/JSON ledger emission."
+        "STRATA_HIP_GRAPH=0 guard, IQ2 quantization block, 14848 MiB VRAM cap guard, "
+        "Wave L/M/N2/O switch catalog, Wave O pack metadata, PR19_Audit CTest lane "
+        "aggregation (pr19_lanes_verified), --out-agy-summary full schema contract, "
+        "--json-only 1-line stdout emission, and Markdown/JSON ledger emission."
     )
     return 0
 
@@ -1169,12 +1533,12 @@ def run_self_test() -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Strata Wave P Package P2 (Wave O Sync): AGY (Neon) JSON-First Fixed-Baseline KLD Gate & Ledger"
+        description="Strata PR #19 Lane 09: AGY (Neon) JSON-First Fixed-Baseline KLD Gate & PR19 Audit Ledger"
     )
     ap.add_argument(
         "--self-test",
         action="store_true",
-        help="Run built-in policy, boundary, safety guard, Wave O pack, and AGY JSON-only self-tests.",
+        help="Run built-in policy, boundary, safety guard, Wave O pack, PR19 CTest, and AGY JSON-only self-tests.",
     )
     ap.add_argument(
         "--baseline",
@@ -1186,6 +1550,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=Path,
         nargs="+",
         help="One or more JSON files containing candidate run records (object or list).",
+    )
+    ap.add_argument(
+        "--ctest-json",
+        type=Path,
+        help="Optional path to structured CTest / PR #19 per-lane verification JSON.",
+    )
+    ap.add_argument(
+        "--preset",
+        type=str,
+        default="",
+        help="Optional benchmark preset name (e.g., Quick, Qwen4_27B_Dense, Full, PR19_Audit).",
     )
     ap.add_argument(
         "--out-json",
@@ -1210,12 +1585,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--check-live-env",
         action="store_true",
-        help="Also verify GPU_MAX_HW_QUEUES is unset in the current process environment.",
+        help="Also verify GPU_MAX_HW_QUEUES is unset and HIP Graphs are OFF in the current process environment.",
     )
     ap.add_argument(
         "--strict",
         action="store_true",
-        help="Exit with code 2 if any candidate is REJECT or REJECT_HW_SAFETY.",
+        help="Exit with code 2 if any candidate is REJECT / REJECT_HW_SAFETY or if PR #19 CTest fails.",
     )
     ap.add_argument(
         "--quiet",
@@ -1232,6 +1607,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     fixed_baseline = load_run_record(args.baseline)
     candidates = load_candidate_records(args.candidates)
+    ctest_results = load_ctest_results(args.ctest_json) if args.ctest_json else None
+
     baseline_eval, candidate_evals = evaluate_against_fixed_baseline(
         fixed_baseline,
         candidates,
@@ -1239,10 +1616,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ts = dt.datetime.now(dt.timezone.utc).isoformat()
     payload = build_ledger_payload(
-        fixed_baseline, baseline_eval, candidate_evals, generated_at=ts
+        fixed_baseline,
+        baseline_eval,
+        candidate_evals,
+        generated_at=ts,
+        ctest_results=ctest_results,
+        preset=args.preset,
     )
     agy_summary = build_agy_summary(
-        baseline_eval, candidate_evals, generated_at=ts
+        baseline_eval,
+        candidate_evals,
+        generated_at=ts,
+        ctest_results=ctest_results,
+        preset=args.preset,
     )
 
     if args.out_json:
@@ -1268,7 +1654,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ev.verdict in (TIER_REJECT, VERDICT_REJECT_HW_SAFETY)
             for ev in (baseline_eval, *candidate_evals)
         )
-        if any_reject:
+        if any_reject or (agy_summary.get("ctest_ok") is False):
             return 2
     return 0
 

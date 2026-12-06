@@ -1,51 +1,59 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Wave P Package P2 (Wave O Sync): AGY (Neon) JSON-First & Unified STRATA_PR18_PACK
-    Fixed-Baseline Benchmark Runner for pengin0503/Strata on Windows 11
-    (AMD Radeon RX 7800 XT gfx1101 + Ryzen 7 9700X).
+    PR #19 Lane 09 (Wave P + PR #19 Audit Sync): AGY (Neon) JSON-First & Unified
+    STRATA_PR18_PACK Fixed-Baseline Benchmark + CTest Audit Runner for
+    pengin0503/Strata on Windows 11 (AMD Radeon RX 7800 XT gfx1101 + Ryzen 7 9700X).
 
 .DESCRIPTION
     Optimized for autonomous execution by AGY (Neon) with zero string-parsing overhead,
     deterministic exit codes, unified STRATA_PR18_PACK (off|zero_kld|gold|silver) control,
-    Wave O coverage metadata (o1_dflash2, o2_remoe, o3_fused_gdn), and single-line compact
-    JSON output (-JsonOnly / -PreflightOnly), while remaining dead-simple for human runs.
+    Wave O coverage metadata (o1_dflash2, o2_remoe, o3_fused_gdn), PR #19 CTest + per-lane
+    audit aggregation (PR19_Audit / -RunCTest), and single-line compact JSON output
+    (-JsonOnly / -PreflightOnly), while remaining dead-simple for human runs.
 
     AGY (Neon) Recommended Commands:
       1) 1-second preflight check (returns 1-line JSON, exit 0=ready / 1=blocked):
          .\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -PreflightOnly
       2) Zero-decoration benchmark (returns 1-line JSON only, zero ANSI/banners):
          .\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Quick -JsonOnly
-      3) Day-0 Qwen4-27B Dense 3-mode bench:
+      3) PR #19 full audit (CTest + preflight + Quick bench -> flat agy_summary.json):
+         .\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset PR19_Audit -JsonOnly
+      4) Day-0 Qwen4-27B Dense 3-mode bench:
          .\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Qwen4_27B_Dense -ModelPath "K:\Models\Qwen4-27B-Dense\Qwen4-27B-Dense.strata" -JsonOnly
 
     Presets:
       - Quick (default): 4-profile unified STRATA_PR18_PACK run (off -> zero_kld -> gold -> silver)
       - Qwen4_27B_Dense: Day-0 Qwen4-27B Dense 3-mode bench driven by STRATA_PR18_PACK (zero_kld / gold / silver)
       - Full: Quick (4 unified pack profiles) + targeted Wave O (o1_dflash2, o2_remoe, o3_fused_gdn) ablations
+      - PR19_Audit: Runs CTest + Lane 09 Python checks + preflight + Quick 4-profile bench and aggregates per-lane pass/fail into flat agy_summary.json
 
     Hardware Safety Invariants (ALWAYS enforced):
       - GPU_MAX_HW_QUEUES is UNSET (=1 degrades 16K prefill by -38.1%).
       - STRATA_HIP_SAFE_CAP_MIB=14848 (14.50 GiB ceiling on 16 GiB RX 7800 XT).
       - HIP Graphs are strictly OFF (STRATA_HIP_GRAPH=0).
+      - 0-SSD wear (STRATA_SSD_KEEPALIVE=0, PLE RAM-only).
 
     Exit Codes:
-      0 = PASS (preflight OK or benchmark completed with passing verdict)
-      1 = PREFLIGHT / RUNTIME ERROR (missing strata.exe, model, python, or script error)
-      2 = KLD / HARDWARE SAFETY GATE REJECT (when -Strict is set or hardware safety violated)
+      0 = PASS (preflight OK or benchmark/audit completed with passing verdict)
+      1 = PREFLIGHT / RUNTIME ERROR (missing strata.exe, model, python, ctest, or script error)
+      2 = KLD / HARDWARE SAFETY / CTEST GATE REJECT (when -Strict is set or hardware safety violated)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Qwen4_27B_Dense', 'Full')]
+    [ValidateSet('Quick', 'Qwen4_27B_Dense', 'Full', 'PR19_Audit')]
     [string]$Preset             = 'Quick',
     [switch]$JsonOnly,
     [switch]$PreflightOnly,
+    [switch]$RunCTest,
     [switch]$Strict,
     [switch]$DryRun,
     [string]$ModelPath          = "K:\Models\Qwen4-35B-A3B-Balanced\Qwen4-35B-A3B-Balanced.strata",
     [string]$OutDir             = ".\bench-results\agy-pr12-pr18",
     [string]$FixedBaselineJson  = "",
     [string]$StrataExe          = ".\engine\build\hip-win11-gfx1101-zen5\strata.exe",
+    [string]$CTestBuildDir      = ".\engine\build\hip-win11-gfx1101-zen5",
+    [string]$CTestExe           = "ctest",
     [string]$PleGguf            = "K:\Models\Qwen4-35B-A3B-Balanced\Qwen4-35B-A3B-Balanced-PLE-Q4.gguf",
     [string]$JaHeadGguf         = "K:\Models\Qwen4-35B-A3B-Balanced\output-head-ja-q8_0.gguf",
     [string]$PythonExe          = "python",
@@ -63,11 +71,13 @@ $ErrorActionPreference = 'Stop'
 # 1. GPU_MAX_HW_QUEUES MUST be unset (=1 degrades 16K prefill by -38.1%).
 # 2. STRATA_HIP_SAFE_CAP_MIB MUST be 14848 (14.50 GiB).
 # 3. HIP Graphs MUST remain OFF (STRATA_HIP_GRAPH=0).
+# 4. 0-SSD wear MUST be enforced (STRATA_SSD_KEEPALIVE=0).
 # ===========================================================================
 $callerHadForbiddenHwQueues = (Test-Path Env:GPU_MAX_HW_QUEUES) -and ($env:GPU_MAX_HW_QUEUES.Trim() -ne '')
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 $env:STRATA_HIP_SAFE_CAP_MIB = '14848'
 $env:STRATA_HIP_GRAPH        = '0'
+$env:STRATA_SSD_KEEPALIVE    = '0'
 Remove-Item Env:STRATA_ENABLE_HIP_GRAPHS -ErrorAction SilentlyContinue
 
 $allManagedSwitches = @(
@@ -136,6 +146,24 @@ function Resolve-LedgerScriptPath {
     return $RequestedPath
 }
 
+function Resolve-CTestBuildDirPath {
+    param([string]$RequestedPath)
+    if ($RequestedPath -and (Test-Path $RequestedPath)) {
+        return (Resolve-Path $RequestedPath).Path
+    }
+    $candidates = @(
+        '.\engine\build\hip-win11-gfx1101-zen5',
+        '.\engine\build',
+        '.\build'
+    )
+    foreach ($cand in $candidates) {
+        if (Test-Path $cand) {
+            return (Resolve-Path $cand).Path
+        }
+    }
+    return $RequestedPath
+}
+
 function Reset-StrataBenchEnv {
     foreach ($k in $allManagedSwitches) {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
@@ -164,6 +192,121 @@ function Parse-MetricOrDefault {
         return [double]$Matches[1]
     }
     return $DefaultValue
+}
+
+function Invoke-PR19CTestAudit {
+    param(
+        [string]$BuildDir,
+        [string]$CTestBinary,
+        [string]$PythonBinary,
+        [string]$LedgerScriptPath,
+        [bool]$IsDryRun
+    )
+
+    $lanes = [ordered]@{}
+    $failedTests = New-Object System.Collections.Generic.List[string]
+
+    if ($IsDryRun) {
+        for ($i = 1; $i -le 10; $i++) {
+            $laneKey = ('lane{0:D2}' -f $i)
+            $lanes[$laneKey] = $true
+        }
+        return [ordered]@{
+            ran                 = $true
+            ok                  = $true
+            exit_code           = 0
+            total               = 10
+            passed              = 10
+            failed              = 0
+            lanes               = $lanes
+            pr19_lanes_verified = $lanes
+            failed_tests        = @()
+            build_dir           = $BuildDir
+            dry_run             = $true
+        }
+    }
+
+    $ctestArgs = @('--test-dir', $BuildDir, '--output-on-failure', '--no-tests=error')
+    if (Test-Path (Join-Path $BuildDir 'Release')) {
+        $ctestArgs += @('-C', 'Release')
+    }
+
+    $rawLines = & $CTestBinary @ctestArgs 2>&1
+    $ctestExit = $LASTEXITCODE
+    $rawText = ($rawLines | Out-String)
+
+    $total = 0
+    $passed = 0
+    $failed = 0
+
+    foreach ($line in ($rawText -split "`r?`n")) {
+        if ($line -match 'Test\s+#\d+:\s+(\S+)\s+.*?(Passed|\*\*\*Failed|\*\*\*Timeout|\*\*\*Not Run)') {
+            $tName = $Matches[1].Trim()
+            $tPassed = ($Matches[2] -eq 'Passed')
+            $total++
+            if ($tPassed) {
+                $passed++
+            } else {
+                $failed++
+                $failedTests.Add($tName) | Out-Null
+            }
+            if ($tName -match '(?:pr19[_-]?)?lane[_-]?0?(10|[1-9])(?:[^0-9]|$)') {
+                $laneNum = [int]$Matches[1]
+                $laneKey = ('lane{0:D2}' -f $laneNum)
+                if ($lanes.Contains($laneKey)) {
+                    $lanes[$laneKey] = ([bool]$lanes[$laneKey]) -and $tPassed
+                } else {
+                    $lanes[$laneKey] = $tPassed
+                }
+            }
+        }
+    }
+
+    # Verify Lane 09 Python suite directly as part of PR19 audit
+    $lane09Ok = $true
+    if ($PythonBinary -and $LedgerScriptPath -and (Test-Path $LedgerScriptPath)) {
+        $null = & $PythonBinary $LedgerScriptPath '--self-test' 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $lane09Ok = $false
+            $failedTests.Add('agy_kld_gate_ledger_self_test') | Out-Null
+        }
+        $lane09Suite = Join-Path (Split-Path $LedgerScriptPath -Parent) 'test_pr19_lane09_agy_suite.py'
+        if (Test-Path $lane09Suite) {
+            $null = & $PythonBinary $lane09Suite 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                $lane09Ok = $false
+                $failedTests.Add('test_pr19_lane09_agy_suite') | Out-Null
+            }
+        }
+        if ($lanes.Contains('lane09')) {
+            $lanes['lane09'] = ([bool]$lanes['lane09']) -and $lane09Ok
+        } else {
+            $lanes['lane09'] = $lane09Ok
+            $total++
+            if ($lane09Ok) { $passed++ } else { $failed++ }
+        }
+    }
+
+    $allLanesOk = $true
+    foreach ($k in $lanes.Keys) {
+        if (-not [bool]$lanes[$k]) { $allLanesOk = $false }
+    }
+    $overallOk = ($ctestExit -eq 0) -and ($failed -eq 0) -and $allLanesOk
+
+    return [ordered]@{
+        ran                 = $true
+        ok                  = $overallOk
+        exit_code           = $(if ($overallOk) { 0 } elseif ($ctestExit -ne 0) { $ctestExit } else { 1 })
+        total               = $total
+        passed              = $passed
+        failed              = $failed
+        lanes               = $lanes
+        pr19_lanes_verified = $lanes
+        failed_tests        = @($failedTests)
+        build_dir           = $BuildDir
+        dry_run             = $false
+        raw_output          = $rawText
+    }
 }
 
 function Get-WaveOCoverageMatrix {
@@ -251,7 +394,7 @@ function Get-PresetProfiles {
         }
     )
 
-    if ($SelectedPreset -eq 'Quick') {
+    if ($SelectedPreset -eq 'Quick' -or $SelectedPreset -eq 'PR19_Audit') {
         return $quickProfiles
     }
 
@@ -357,13 +500,18 @@ function Get-PresetProfiles {
 }
 
 # Resolve executables / scripts and preset matrix metadata
+$effectiveRunCTest    = [bool]($RunCTest -or ($Preset -eq 'PR19_Audit'))
 $resolvedStrataExe    = Resolve-StrataExePath -RequestedPath $StrataExe
 $resolvedLedgerScript = Resolve-LedgerScriptPath -RequestedPath $LedgerScript
+$resolvedCTestDir     = Resolve-CTestBuildDirPath -RequestedPath $CTestBuildDir
 $pythonCmd            = Get-Command $PythonExe -ErrorAction SilentlyContinue
+$ctestCmd             = Get-Command $CTestExe -ErrorAction SilentlyContinue
 $strataExeOk          = [bool]($resolvedStrataExe -and (Test-Path $resolvedStrataExe))
 $modelPathOk          = [bool]($ModelPath -and (Test-Path $ModelPath))
 $pythonOk             = [bool]($null -ne $pythonCmd)
 $ledgerScriptOk       = [bool]($resolvedLedgerScript -and (Test-Path $resolvedLedgerScript))
+$ctestExeOk           = [bool]($null -ne $ctestCmd)
+$ctestDirOk           = [bool]($resolvedCTestDir -and (Test-Path $resolvedCTestDir))
 $hwQueuesUnsetNow     = -not (Test-Path Env:GPU_MAX_HW_QUEUES)
 $hipGraphsOffNow      = ($env:STRATA_HIP_GRAPH -eq '0') -and (-not (Test-Path Env:STRATA_ENABLE_HIP_GRAPHS))
 $profiles             = Get-PresetProfiles -SelectedPreset $Preset
@@ -380,6 +528,10 @@ if ($PreflightOnly) {
     if (-not $ledgerScriptOk)   { $preflightFailures.Add("MISSING_LEDGER_SCRIPT:$resolvedLedgerScript") | Out-Null }
     if (-not $hwQueuesUnsetNow) { $preflightFailures.Add("FORBIDDEN_ENV:GPU_MAX_HW_QUEUES_STILL_SET") | Out-Null }
     if (-not $hipGraphsOffNow)  { $preflightFailures.Add("FORBIDDEN_ENV:HIP_GRAPHS_NOT_OFF") | Out-Null }
+    if ($effectiveRunCTest) {
+        if (-not $ctestExeOk) { $preflightFailures.Add("MISSING_CTEST:$CTestExe") | Out-Null }
+        if (-not $ctestDirOk) { $preflightFailures.Add("MISSING_CTEST_BUILD_DIR:$resolvedCTestDir") | Out-Null }
+    }
 
     $preflightOk = ($preflightFailures.Count -eq 0)
     $nextCmd = if ($preflightOk) {
@@ -395,22 +547,28 @@ if ($PreflightOnly) {
         mode                      = 'preflight'
         ok                        = $preflightOk
         preset                    = $Preset
+        run_ctest                 = $effectiveRunCTest
         profile_count             = $profiles.Count
         all_hardware_safe         = ($hwQueuesUnsetNow -and $hipGraphsOffNow)
         gpu_max_hw_queues_unset   = $hwQueuesUnsetNow
         hip_graphs_off            = $hipGraphsOffNow
         caller_had_hw_queues_set  = $callerHadForbiddenHwQueues
         strata_hip_safe_cap_mib   = 14848
+        vram_safe_cap_mib         = 14848
+        pr19_lanes_verified       = [ordered]@{}
         wave_o_coverage           = $waveOMatrix
         checks                    = [ordered]@{
-            strata_exe_ok    = $strataExeOk
-            strata_exe       = $resolvedStrataExe
-            model_path_ok    = $modelPathOk
-            model_path       = $ModelPath
-            python_ok        = $pythonOk
-            python_exe       = $(if ($pythonOk) { $pythonCmd.Source } else { $PythonExe })
-            ledger_script_ok = $ledgerScriptOk
-            ledger_script    = $resolvedLedgerScript
+            strata_exe_ok     = $strataExeOk
+            strata_exe        = $resolvedStrataExe
+            model_path_ok     = $modelPathOk
+            model_path        = $ModelPath
+            python_ok         = $pythonOk
+            python_exe        = $(if ($pythonOk) { $pythonCmd.Source } else { $PythonExe })
+            ledger_script_ok  = $ledgerScriptOk
+            ledger_script     = $resolvedLedgerScript
+            ctest_exe_ok      = $ctestExeOk
+            ctest_build_dir   = $resolvedCTestDir
+            ctest_build_ok    = $ctestDirOk
         }
         failed_checks             = @($preflightFailures)
         next_command              = $nextCmd
@@ -431,6 +589,7 @@ $baselinePath      = if ($FixedBaselineJson -and $FixedBaselineJson.Trim() -ne '
     Join-Path $resolvedOutDir "fixed_baseline_${Preset}_$timestamp.json"
 }
 $candidatesPath    = Join-Path $resolvedOutDir "candidates_${Preset}_$timestamp.json"
+$ctestJsonPath     = Join-Path $resolvedOutDir "ctest_${Preset}_$timestamp.json"
 $ledgerJsonPath    = Join-Path $resolvedOutDir "agy_kld_ledger_${Preset}_$timestamp.json"
 $ledgerMdPath      = Join-Path $resolvedOutDir "agy_kld_ledger_${Preset}_$timestamp.md"
 $agySummaryTsPath  = Join-Path $resolvedOutDir "agy_summary_${Preset}_$timestamp.json"
@@ -453,8 +612,8 @@ $baseArgs = @(
 if (Test-Path $PleGguf)    { $baseArgs += @('--ple-gguf', $PleGguf) }
 if (Test-Path $JaHeadGguf) { $baseArgs += @('--native-head-gguf', $JaHeadGguf) }
 
-Write-InfoLine "=== Strata Wave P (Wave O Sync) AGY + Human Runner (Win11 RX 7800 XT + 9700X) ===" 'Cyan'
-Write-InfoLine "Preset                 : $Preset ($($profiles.Count) profiles)"
+Write-InfoLine "=== Strata PR #19 Lane 09 AGY + Human Runner (Win11 RX 7800 XT + 9700X) ===" 'Cyan'
+Write-InfoLine "Preset                 : $Preset ($($profiles.Count) profiles | RunCTest=$effectiveRunCTest)"
 Write-InfoLine "Unified Switchboard    : STRATA_PR18_PACK ($($waveOMatrix.pack_modes -join ', '))"
 Write-InfoLine ("Wave O Coverage        : o1_dflash2={0} o2_remoe={1} o3_fused_gdn={2}" -f $waveOMatrix.o1_dflash2, $waveOMatrix.o2_remoe, $waveOMatrix.o3_fused_gdn) 'Green'
 Write-InfoLine "StrataExe              : $resolvedStrataExe"
@@ -471,6 +630,10 @@ $preRunErrors = New-Object System.Collections.Generic.List[string]
 if (-not $DryRun) {
     if (-not $strataExeOk) { $preRunErrors.Add("MISSING_STRATA_EXE:$resolvedStrataExe") | Out-Null }
     if (-not $modelPathOk) { $preRunErrors.Add("MISSING_MODEL_PATH:$ModelPath") | Out-Null }
+    if ($effectiveRunCTest) {
+        if (-not $ctestExeOk) { $preRunErrors.Add("MISSING_CTEST:$CTestExe") | Out-Null }
+        if (-not $ctestDirOk) { $preRunErrors.Add("MISSING_CTEST_BUILD_DIR:$resolvedCTestDir") | Out-Null }
+    }
 }
 if (-not $pythonOk)       { $preRunErrors.Add("MISSING_PYTHON:$PythonExe") | Out-Null }
 if (-not $ledgerScriptOk) { $preRunErrors.Add("MISSING_LEDGER_SCRIPT:$resolvedLedgerScript") | Out-Null }
@@ -478,26 +641,43 @@ if (-not $ledgerScriptOk) { $preRunErrors.Add("MISSING_LEDGER_SCRIPT:$resolvedLe
 if ($preRunErrors.Count -gt 0) {
     if ($JsonOnly) {
         Emit-CompactJson -Payload ([ordered]@{
-            schema_version        = 'strata.agy_summary.v1'
-            mode                  = 'bench'
-            ok                    = $false
-            preset                = $Preset
-            best_verdict          = 'REJECT_HW_SAFETY'
-            best_profile          = $null
-            best_tok_per_s        = 0.0
-            best_speedup_vs_fixed = 0.0
-            best_delta_kld        = 0.0
-            recommended_env       = [ordered]@{ STRATA_HIP_SAFE_CAP_MIB = '14848' }
-            all_hardware_safe     = ($hwQueuesUnsetNow -and $hipGraphsOffNow)
-            hip_graphs_off        = $hipGraphsOffNow
-            wave_o_coverage       = $waveOMatrix
-            failed_checks         = @($preRunErrors)
-            next_action           = "FIX PREFLIGHT ERRORS: $($preRunErrors -join '; ')"
-            next_command          = ".\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -PreflightOnly"
+            schema_version          = 'strata.agy_summary.v1'
+            mode                    = 'bench'
+            ok                      = $false
+            preset                  = $Preset
+            best_verdict            = 'REJECT_HW_SAFETY'
+            best_profile            = $null
+            best_tok_per_s          = 0.0
+            best_speedup_vs_fixed   = 0.0
+            best_delta_kld          = 0.0
+            recommended_env         = [ordered]@{ STRATA_HIP_SAFE_CAP_MIB = '14848'; STRATA_HIP_GRAPH = '0' }
+            all_hardware_safe       = ($hwQueuesUnsetNow -and $hipGraphsOffNow)
+            gpu_max_hw_queues_unset = $hwQueuesUnsetNow
+            hip_graphs_off          = $hipGraphsOffNow
+            vram_safe_cap_mib       = 14848
+            pr19_lanes_verified     = [ordered]@{}
+            wave_o_coverage         = $waveOMatrix
+            failed_checks           = @($preRunErrors)
+            next_action             = "FIX PREFLIGHT ERRORS: $($preRunErrors -join '; ')"
+            next_command            = ".\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -PreflightOnly"
         })
         exit 1
     }
     throw "Preflight failed: $($preRunErrors -join '; ')"
+}
+
+# Optional CTest & PR #19 Lane Audit stage
+$ctestResultObj = $null
+if ($effectiveRunCTest) {
+    Write-InfoLine "`n=== Running PR #19 CTest & Per-Lane Verification ===" 'Cyan'
+    $ctestResultObj = Invoke-PR19CTestAudit `
+        -BuildDir $resolvedCTestDir `
+        -CTestBinary $CTestExe `
+        -PythonBinary $PythonExe `
+        -LedgerScriptPath $resolvedLedgerScript `
+        -IsDryRun ([bool]$DryRun)
+    $ctestResultObj | ConvertTo-Json -Depth 6 | Set-Content -Path $ctestJsonPath -Encoding UTF8
+    Write-InfoLine ("  CTest: ok={0} | passed={1}/{2} | lanes={3}" -f $ctestResultObj.ok, $ctestResultObj.passed, $ctestResultObj.total, $ctestResultObj.lanes.Count) $(if ($ctestResultObj.ok) { 'Green' } else { 'Red' })
 }
 
 $useExistingBaseline = ($FixedBaselineJson -and (Test-Path $FixedBaselineJson))
@@ -519,6 +699,7 @@ foreach ($prof in $profiles) {
     Remove-Item Env:STRATA_ENABLE_HIP_GRAPHS -ErrorAction SilentlyContinue
     $env:STRATA_HIP_SAFE_CAP_MIB = '14848'
     $env:STRATA_HIP_GRAPH        = '0'
+    $env:STRATA_SSD_KEEPALIVE    = '0'
 
     Write-InfoLine "`n--- Profile [$($prof.Wave)] $($prof.Name) ($($prof.PrTag)) [pack=$($prof.Pr18Pack)] ---" 'Cyan'
     foreach ($kv in $prof.Switches.GetEnumerator()) {
@@ -543,7 +724,7 @@ foreach ($prof in $profiles) {
             kld             = $simKld
             peak_vram_mib   = $simVram
             switches        = $prof.Switches
-            env             = @{}
+            env             = [ordered]@{ STRATA_HIP_GRAPH = '0' }
             notes           = "$($prof.Notes) [DRY-RUN]"
         }
     } else {
@@ -565,7 +746,7 @@ foreach ($prof in $profiles) {
 
         Write-InfoLine ("  Wall={0:N2}s | Speed={1:N2} tok/s | KLD={2:N6} | PeakVRAM={3:N1} MiB" -f $sw.Elapsed.TotalSeconds, $toks, $kld, $vram) 'Green'
 
-        $capturedEnv = @{}
+        $capturedEnv = [ordered]@{ STRATA_HIP_GRAPH = $env:STRATA_HIP_GRAPH }
         if (Test-Path Env:GPU_MAX_HW_QUEUES) {
             $capturedEnv['GPU_MAX_HW_QUEUES'] = $env:GPU_MAX_HW_QUEUES
         }
@@ -603,11 +784,15 @@ $ledgerArgs = @(
     $resolvedLedgerScript,
     '--baseline', $baselinePath,
     '--candidates', $candidatesPath,
+    '--preset', $Preset,
     '--out-json', $ledgerJsonPath,
     '--out-md', $ledgerMdPath,
     '--out-agy-summary', $agySummaryTsPath,
     '--check-live-env'
 )
+if ($effectiveRunCTest -and (Test-Path $ctestJsonPath)) {
+    $ledgerArgs += @('--ctest-json', $ctestJsonPath)
+}
 if ($JsonOnly) { $ledgerArgs += '--json-only' }
 if ($Strict)   { $ledgerArgs += '--strict' }
 
@@ -624,6 +809,7 @@ if ($JsonOnly) {
             schema_version               = $summary.schema_version
             mode                         = 'bench'
             preset                       = $Preset
+            run_ctest                    = $effectiveRunCTest
             dry_run                      = [bool]$DryRun
             ok                           = [bool]$summary.ok
             best_verdict                 = $summary.best_verdict
@@ -635,7 +821,11 @@ if ($JsonOnly) {
             best_delta_kld               = $summary.best_delta_kld
             recommended_env              = $summary.recommended_env
             all_hardware_safe            = [bool]$summary.all_hardware_safe
-            hip_graphs_off               = $hipGraphsOffNow
+            gpu_max_hw_queues_unset      = [bool]$summary.gpu_max_hw_queues_unset
+            hip_graphs_off               = [bool]$summary.hip_graphs_off
+            vram_safe_cap_mib            = [int]$summary.vram_safe_cap_mib
+            pr19_lanes_verified          = $summary.pr19_lanes_verified
+            ctest_ok                     = $summary.ctest_ok
             wave_o_coverage              = $waveOMatrix
             wave_o_pack                  = $summary.wave_o_pack
             failed_checks                = @($summary.failed_checks)
@@ -649,22 +839,26 @@ if ($JsonOnly) {
         exit $ledgerExit
     } else {
         Emit-CompactJson -Payload ([ordered]@{
-            schema_version        = 'strata.agy_summary.v1'
-            mode                  = 'bench'
-            preset                = $Preset
-            ok                    = $false
-            best_verdict          = 'REJECT_HW_SAFETY'
-            best_profile          = $null
-            best_tok_per_s        = 0.0
-            best_speedup_vs_fixed = 0.0
-            best_delta_kld        = 0.0
-            recommended_env       = [ordered]@{ STRATA_HIP_SAFE_CAP_MIB = '14848' }
-            all_hardware_safe     = $false
-            hip_graphs_off        = $hipGraphsOffNow
-            wave_o_coverage       = $waveOMatrix
-            failed_checks         = @("LEDGER_FAILED:exit_code=$ledgerExit")
-            next_action           = "Inspect ledger error and re-run."
-            next_command          = ".\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -PreflightOnly"
+            schema_version          = 'strata.agy_summary.v1'
+            mode                    = 'bench'
+            preset                  = $Preset
+            run_ctest               = $effectiveRunCTest
+            ok                      = $false
+            best_verdict            = 'REJECT_HW_SAFETY'
+            best_profile            = $null
+            best_tok_per_s          = 0.0
+            best_speedup_vs_fixed   = 0.0
+            best_delta_kld          = 0.0
+            recommended_env         = [ordered]@{ STRATA_HIP_SAFE_CAP_MIB = '14848'; STRATA_HIP_GRAPH = '0' }
+            all_hardware_safe       = $false
+            gpu_max_hw_queues_unset = $hwQueuesUnsetNow
+            hip_graphs_off          = $hipGraphsOffNow
+            vram_safe_cap_mib       = 14848
+            pr19_lanes_verified     = [ordered]@{}
+            wave_o_coverage         = $waveOMatrix
+            failed_checks           = @("LEDGER_FAILED:exit_code=$ledgerExit")
+            next_action             = "Inspect ledger error and re-run."
+            next_command            = ".\tools\AGY-BENCH-PR12-PR18-WIN11.ps1 -PreflightOnly"
         })
         exit $(if ($ledgerExit -ne 0) { $ledgerExit } else { 1 })
     }
@@ -697,6 +891,9 @@ if (Test-Path $agySummaryTsPath) {
     Write-Host ("  Best Overall Passing : {0}" -f ($(if ($summary.best_profile) { $summary.best_profile } else { 'None' })))
     Write-Host ("  Best Speed / Delta   : {0:N2} tok/s ({1:N3}x vs Fixed) | delta_kld = {2:+0.000000;-0.000000;+0.000000}" -f [double]$summary.best_tok_per_s, [double]$summary.best_speedup_vs_fixed, [double]$summary.best_delta_kld) -ForegroundColor White
     Write-Host ("  Wave O Coverage      : o1_dflash2={0} o2_remoe={1} o3_fused_gdn={2}" -f $waveOMatrix.o1_dflash2, $waveOMatrix.o2_remoe, $waveOMatrix.o3_fused_gdn) -ForegroundColor Green
+    if ($effectiveRunCTest) {
+        Write-Host ("  PR19 CTest Audit     : ok={0} ({1}/{2} lanes verified)" -f $summary.ctest_ok, $summary.pr19_lanes_passed_count, $summary.pr19_lanes_total_count) -ForegroundColor $(if ($summary.ctest_ok) { 'Green' } else { 'Red' })
+    }
     Write-Host ("  Hardware Safety      : {0}" -f $hwLabel) -ForegroundColor $(if ($summary.all_hardware_safe) { 'Green' } else { 'Red' })
     Write-Host ("  Recommended ENV      : {0}" -f $envLine) -ForegroundColor Gray
     Write-Host ("  Next Action          : {0}" -f $summary.next_action) -ForegroundColor $verdictColor
