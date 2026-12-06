@@ -1,20 +1,16 @@
-// src/prefill/wmma_gemm.cu - RDNA3 WMMA FP16 & BF16 GEMM for Strata prefill (gfx1100).
+// src/prefill/wmma_gemm.cu - RDNA3 WMMA FP16 & BF16 GEMM for Strata prefill (gfx1100/gfx1101).
 //
 // Computes Y[t, n] = beta * Y[t, n] + sum_k W[n, k] * X[t, k] using RDNA3 WMMA intrinsics:
 //   * X is T x K row-major (leading dim K), fp16 or bf16
 //   * W is N x K row-major (leading dim K), fp16 or bf16
 //   * Y is T x N row-major with leading dimension ldy >= N, fp32
 //
-// Hardware: AMD RDNA3 (gfx1100, e.g. RX 7900 XTX)
-//   * v_wmma_f32_16x16x16_f16_w32 intrinsic (__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-//   * v_wmma_f32_16x16x16_bf16_w32 intrinsic (__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
-//   * Wave32 doubled input fragment: lane t (lane_lo = t & 15) holds row lane_lo of A (16 elements along K)
-//     and column lane_lo of B (16 elements along K). Lanes 16..31 duplicate lanes 0..15.
-//   * Wave32 C output mapping: lane t holds column lane_lo of 16x16 output tile,
-//     with 8 elements alternating rows: row m = 2*i + lane_hi (lane_hi = t >> 4).
+// Hardware: AMD RDNA3 (gfx1100/gfx1101, Wave32, 64 KiB LDS/CU, 64 MiB MALL)
+//   * v_wmma_f32_16x16x16_f16_w32 / v_wmma_f32_16x16x16_bf16_w32
 //   * Tile variants:
-//       1. gemm_wmma_64x64_4w: 4 waves (128 threads), 64T x 64N x 16K tile, double-buffered LDS for W.
-//       2. gemm_wmma_16x16_1w: 1 wave (32 threads), 16T x 16N x 16K tile, zero LDS/barriers, for small T/N.
+//       1. gemm_wmma_16x16_1w: 1 wave (32 threads), 16T x 16N x 16K tile, zero LDS/barriers, small T/N.
+//       2. gemm_wmma_64x64_4w: 4 waves (128 threads), 64T x 64N x 16K tile, bank-conflict-free LDS for W.
+//       3. gemm_wmma_v2_64x128x32: 8 waves (256 threads), 64T x 128N x 32K, 30 KiB LDS (2 WG/CU on gfx1101).
 
 #include "wmma_gemm.h"
 
@@ -22,29 +18,26 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 
+#include <atomic>
 #include <cstdlib>
+#include <cstring>
+
 #include "strata/kernels/gfx_arch.hpp"
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
 
-#include <atomic>
-#include <cstring>
-
 // STRATA_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
-// from compiler macros: measured on this toolchain the HOST pass of a HIP compile does not define
-// __gfx1100__ but does define __HIP_DEVICE_COMPILE__, so a compiler-macro guard here silently selected the
-// "return false" stub at the bottom of this file for the very symbol the engine links - the WMMA path then
-// never ran, while the same file compiled with hipcc (as the probes do) took the real branch.  One
-// build-defined macro is uniform across the host and device passes.
+// from compiler macros, so host and device passes agree uniformly.
 #if defined(STRATA_WMMA_GFX11)
 
 using v8fp32 = float __attribute__((ext_vector_type(8)));
 
-// Does the CURRENT device run the gfx11 WMMA kernels of this file?  Exactly the targets whose intrinsics are selected
-// below (gfx1100 / 1101 / 1102 / 1103 / 1150 / 1151): a gfx11 part outside the list (gfx1152) has no device code
-// here, so it takes the hipBLASLt / hipBLAS paths instead of running a kernel that is not there.  Cached per device
-// (hipGetDeviceProperties is not cheap, and a mixed-GPU box has more than one answer).
+// RDNA3 (gfx1101) Wave32 & LDS hardware invariants.
+constexpr int kGfx1101WaveSize = 32;
+constexpr size_t kGfx1101LdsMaxBytes = 65536;  // 64 KiB LDS per CU
+constexpr int kLdsPadHalf = 8;                 // +16 B padding: preserves uint4 alignment & avoids 32-bank conflicts
+
 static bool strata_wmma_gfx11_device() {
     static std::atomic<int> cache[64];   // 0 unknown, 1 yes, 2 no
     int dev = 0;
@@ -52,14 +45,14 @@ static bool strata_wmma_gfx11_device() {
     int c = cache[dev].load(std::memory_order_acquire);
     if (c == 0) {
         hipDeviceProp_t prop{};
-        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
+        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                        strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
         c = ok ? 1 : 2;
         cache[dev].store(c, std::memory_order_release);
     }
     return c == 1;
 }
 
-// The same answer for host code that decides whether to pad an activation's row stride (prefill.cpp, STRATA_PF_PAD).
 bool strata_pf_padded_gemm_available() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     return strata_wmma_gfx11_device() || strata::kernels::hip_unsloth::hip_wmma_device_available();
@@ -79,7 +72,7 @@ struct WmmaTraits<_Float16> {
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
         (void) a; (void) b; (void) c;
-        __builtin_trap();   // a device pass without the gfx11 intrinsic: the runtime gate never launches it, and a stray launch must not return zeros
+        __builtin_trap();
 #endif
     }
 };
@@ -92,79 +85,73 @@ struct WmmaTraits<__bf16> {
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
         (void) a; (void) b; (void) c;
-        __builtin_trap();   // see above
+        __builtin_trap();
 #endif
     }
 };
 
-// ===========================================================================
-// Variant 1: 16x16_1w - Single-wave kernel for small T / N.
-// Zero LDS, zero barrier synchronization, full register residency.
-// ===========================================================================
+// Shared device helpers (deduplicated across 16x16_1w, 64x64_4w, and v2_64x128x32).
 template <typename ElemT>
-__global__ void gemm_wmma_16x16_1w(
-    const uint16_t* __restrict__ X,
-    const uint16_t* __restrict__ W,
-    float* __restrict__ Y,
-    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
-
-    using vec_t = typename WmmaTraits<ElemT>::vec_t;
-    const int m_tile = blockIdx.y * 16;
-    const int n_tile = blockIdx.x * 16;
-    if (m_tile >= T || n_tile >= N) return;
-
-    const int lane = threadIdx.x;   // 0..31
-    const int lane_lo = lane & 15;  // 0..15
-    const int lane_hi = lane >> 4;  // 0 or 1
-
-    v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
-
-    const int m_row = m_tile + lane_lo;
-    const int n_row = n_tile + lane_lo;
-
-    for (int k_tile = 0; k_tile < K; k_tile += 16) {
-        vec_t a_frag, b_frag;
-
-        if (m_row < T) {
-            __builtin_memcpy(&a_frag, X + (int64_t)m_row * K + k_tile, sizeof(a_frag));
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) a_frag[i] = 0;
-        }
-
-        if (n_row < N) {
-            __builtin_memcpy(&b_frag, W + (int64_t)n_row * K + k_tile, sizeof(b_frag));
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) b_frag[i] = 0;
-        }
-
-        c_acc = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc);
-    }
-
-    const int out_n = n_tile + lane_lo;
-    if (out_n < N) {
+__device__ __forceinline__ typename WmmaTraits<ElemT>::vec_t load_frag_row(
+    const uint16_t* __restrict__ src, int row, int64_t limit, int64_t stride, int k_tile) {
+    typename WmmaTraits<ElemT>::vec_t frag;
+    if (row < limit) {
+        __builtin_memcpy(&frag, src + (int64_t) row * stride + k_tile, sizeof(frag));
+    } else {
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int out_m = m_tile + 2 * i + lane_hi;
-            if (out_m < T) {
-                float* dst = Y + (int64_t)out_m * ldy + out_n;
-                if (beta == 0.0f) {
-                    *dst = c_acc[i];
-                } else {
-                    *dst = beta * (*dst) + c_acc[i];
-                }
-            }
+        for (int i = 0; i < 16; ++i) frag[i] = 0;
+    }
+    return frag;
+}
+
+__device__ __forceinline__ void store_wmma_tile(
+    const v8fp32& acc, float* __restrict__ Y, int m_base, int n_base,
+    int64_t T, int64_t N, int64_t ldy, float beta, int lane_lo, int lane_hi) {
+    const int out_n = n_base + lane_lo;
+    if (out_n >= N) return;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int out_m = m_base + 2 * i + lane_hi;
+        if (out_m < T) {
+            float* dst = Y + (int64_t) out_m * ldy + out_n;
+            *dst = (beta == 0.0f) ? acc[i] : (beta * (*dst) + acc[i]);
         }
     }
 }
 
 // ===========================================================================
-// Variant 2: 64x64_4w - 4 waves per block (128 threads), 64T x 64N tile.
-// Double-buffered LDS tile for W (4 KB LDS total), cooperative 128-bit global loads.
+// Variant 1: 16x16_1w - Single-wave kernel for small T / N (zero LDS).
 // ===========================================================================
 template <typename ElemT>
-__global__ void gemm_wmma_64x64_4w(
+__global__ void __launch_bounds__(kGfx1101WaveSize, 8) gemm_wmma_16x16_1w(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+
+    const int m_tile = blockIdx.y * 16;
+    const int n_tile = blockIdx.x * 16;
+    if (m_tile >= T || n_tile >= N) return;
+
+    const int lane = threadIdx.x;   // 0..31
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+    v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int k_tile = 0; k_tile < K; k_tile += 16) {
+        const auto a_frag = load_frag_row<ElemT>(X, m_tile + lane_lo, T, K, k_tile);
+        const auto b_frag = load_frag_row<ElemT>(W, n_tile + lane_lo, N, K, k_tile);
+        c_acc = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc);
+    }
+    store_wmma_tile(c_acc, Y, m_tile, n_tile, T, N, ldy, beta, lane_lo, lane_hi);
+}
+
+// ===========================================================================
+// Variant 2: 64x64_4w - 4 waves per block (128 threads), 64T x 64N tile.
+// Double-buffered bank-conflict-free LDS tile for W (6 KiB total <= 64 KiB/CU).
+// ===========================================================================
+template <typename ElemT>
+__global__ void __launch_bounds__(128, 4) gemm_wmma_64x64_4w(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ W,
     float* __restrict__ Y,
@@ -178,20 +165,17 @@ __global__ void gemm_wmma_64x64_4w(
     const int tid = threadIdx.x;   // 0..127
     const int wave_id = tid >> 5;  // 0..3
     const int lane = tid & 31;     // 0..31
-    const int lane_lo = lane & 15; // 0..15
-    const int lane_hi = lane >> 4; // 0 or 1
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
 
-    // 4 accumulators per wave covering 4 x 16 N-subtiles
-    v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
-    v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
-    v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
-    v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc[4] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0},
+                       {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
 
-    // Double-buffered LDS tile: 64 rows of N x 16 elements of K (2 KB per buffer)
-    alignas(16) __shared__ ElemT b_lds[2][64][16];
+    // Bank-conflict-free padded LDS stride: 16 + 8 = 24 halfs (48 B, 16 B aligned for uint4).
+    constexpr int kLdsKStride = 16 + kLdsPadHalf;
+    alignas(16) __shared__ ElemT b_lds[2][64][kLdsKStride];
+    static_assert(sizeof(b_lds) <= kGfx1101LdsMaxBytes, "gemm_wmma_64x64_4w LDS exceeds gfx1101 64 KiB/CU");
 
-    // Thread mapping for cooperative loading of W into LDS (128 threads load 64x16 elements)
-    // Each thread loads 8 halfs (16 bytes = uint4)
     const int row_in_tile = tid >> 1;     // 0..63
     const int k_sub = (tid & 1) << 3;     // 0 or 8
     const int actual_n = n_tile + row_in_tile;
@@ -200,13 +184,11 @@ __global__ void gemm_wmma_64x64_4w(
         const int actual_k = k_tile + k_sub;
         uint4 val = {0, 0, 0, 0};
         if (actual_n < N && actual_k < K) {
-            const void* ptr = reinterpret_cast<const void*>(W + (int64_t)actual_n * K + actual_k);
-            val = *reinterpret_cast<const uint4*>(ptr);
+            val = *reinterpret_cast<const uint4*>(W + (int64_t) actual_n * K + actual_k);
         }
         *reinterpret_cast<uint4*>(&b_lds[buf][row_in_tile][k_sub]) = val;
     };
 
-    // Pre-fill buffer 0
     load_w_into_lds(0, 0);
     __syncthreads();
 
@@ -215,67 +197,30 @@ __global__ void gemm_wmma_64x64_4w(
 
     for (int k_tile = 0; k_tile < K; k_tile += 16) {
         const int next_buf = 1 - cur_buf;
-        const int k_next = k_tile + 16;
+        if (k_tile + 16 < K) load_w_into_lds(next_buf, k_tile + 16);
 
-        // Prefetch next K-tile of W into LDS
-        if (k_next < K) {
-            load_w_into_lds(next_buf, k_next);
+        const vec_t a_frag = load_frag_row<ElemT>(X, m_row, T, K, k_tile);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            vec_t b_frag;
+            __builtin_memcpy(&b_frag, &b_lds[cur_buf][j * 16 + lane_lo][0], sizeof(vec_t));
+            c_acc[j] = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc[j]);
         }
-
-        // Load A fragment from X for current wave's 16 M-rows
-        vec_t a_frag;
-        if (m_row < T) {
-            __builtin_memcpy(&a_frag, X + (int64_t)m_row * K + k_tile, sizeof(a_frag));
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) a_frag[i] = 0;
-        }
-
-        // Read B fragments from LDS and compute WMMA
-        vec_t b_frag0, b_frag1, b_frag2, b_frag3;
-        __builtin_memcpy(&b_frag0, &b_lds[cur_buf][0 + lane_lo][0], sizeof(vec_t));
-        __builtin_memcpy(&b_frag1, &b_lds[cur_buf][16 + lane_lo][0], sizeof(vec_t));
-        __builtin_memcpy(&b_frag2, &b_lds[cur_buf][32 + lane_lo][0], sizeof(vec_t));
-        __builtin_memcpy(&b_frag3, &b_lds[cur_buf][48 + lane_lo][0], sizeof(vec_t));
-
-        c_acc0 = WmmaTraits<ElemT>::mma(a_frag, b_frag0, c_acc0);
-        c_acc1 = WmmaTraits<ElemT>::mma(a_frag, b_frag1, c_acc1);
-        c_acc2 = WmmaTraits<ElemT>::mma(a_frag, b_frag2, c_acc2);
-        c_acc3 = WmmaTraits<ElemT>::mma(a_frag, b_frag3, c_acc3);
 
         __syncthreads();
         cur_buf = next_buf;
     }
 
-    // Store C to Y (coalesced 64-byte writes per wave half)
     const int m_tile_wave = m_tile + wave_id * 16;
-    auto store_acc = [&](const v8fp32& acc, int n_base) {
-        const int out_n = n_base + lane_lo;
-        if (out_n < N) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int out_m = m_tile_wave + 2 * i + lane_hi;
-                if (out_m < T) {
-                    float* dst = Y + (int64_t)out_m * ldy + out_n;
-                    if (beta == 0.0f) {
-                        *dst = acc[i];
-                    } else {
-                        *dst = beta * (*dst) + acc[i];
-                    }
-                }
-            }
-        }
-    };
-
-    store_acc(c_acc0, n_tile + 0);
-    store_acc(c_acc1, n_tile + 16);
-    store_acc(c_acc2, n_tile + 32);
-    store_acc(c_acc3, n_tile + 48);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        store_wmma_tile(c_acc[j], Y, m_tile_wave, n_tile + j * 16, T, N, ldy, beta, lane_lo, lane_hi);
+    }
 }
 
 // ===========================================================================
 // W2-2 (opt-in STRATA_WMMA_GEMM_V2=1|2): 64x128x32, 8 waves (256 threads),
-// A/B double-buffered LDS (30.0 KB total -> 2 WG/CU on gfx1101).
+// A/B double-buffered LDS (30.0 KiB total -> 2 WG/CU on gfx1101).
 // ===========================================================================
 template <typename ElemT>
 __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
@@ -291,49 +236,39 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
 
     const int tid = threadIdx.x;    // 0..255
     const int wave_id = tid >> 5;   // 0..7
-    const int wm = wave_id >> 1;    // 0..3 (M wave)
-    const int wn = wave_id & 1;     // 0..1 (N wave)
+    const int wm = wave_id >> 1;    // 0..3
+    const int wn = wave_id & 1;     // 0..1
     const int lane = tid & 31;      // 0..31
-    const int lane_lo = lane & 15;  // 0..15
-    const int lane_hi = lane >> 4;  // 0 or 1
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
 
-    v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
-    v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
-    v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
-    v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc[4] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0},
+                       {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
 
-    // Double-buffered LDS: A [2][64][40] (10 KB) + B [2][128][40] (20 KB) = 30.0 KB
-    alignas(16) __shared__ ElemT a_lds[2][64][40];
-    alignas(16) __shared__ ElemT b_lds[2][128][40];
+    // Double-buffered padded LDS: A [2][64][40] (10 KiB) + B [2][128][40] (20 KiB) = 30.0 KiB
+    constexpr int kLdsK32Stride = 32 + kLdsPadHalf;
+    alignas(16) __shared__ ElemT a_lds[2][64][kLdsK32Stride];
+    alignas(16) __shared__ ElemT b_lds[2][128][kLdsK32Stride];
+    static_assert(sizeof(a_lds) + sizeof(b_lds) <= kGfx1101LdsMaxBytes,
+                  "gemm_wmma_v2_64x128x32 LDS exceeds gfx1101 64 KiB/CU");
+    static_assert(2 * (sizeof(a_lds) + sizeof(b_lds)) <= kGfx1101LdsMaxBytes,
+                  "gemm_wmma_v2_64x128x32 must fit 2 WG/CU in gfx1101 64 KiB LDS");
 
-    // Cooperative load mapping: 256 threads x 8 halfs = 2048 halfs = 64 x 32
-    const int a_row = tid >> 2;          // 0..63
-    const int a_col = (tid & 3) << 3;    // 0, 8, 16, 24
-    const int actual_m = m_tile + a_row;
-
-    const int b_row0 = tid >> 2;         // 0..63
-    const int b_row1 = b_row0 + 64;      // 64..127
-    const int b_col = (tid & 3) << 3;    // 0, 8, 16, 24
-    const int actual_n0 = n_tile + b_row0;
-    const int actual_n1 = n_tile + b_row1;
+    const int row0 = tid >> 2;         // 0..63
+    const int col = (tid & 3) << 3;    // 0, 8, 16, 24
+    const int actual_m = m_tile + row0;
+    const int actual_n0 = n_tile + row0;
+    const int actual_n1 = n_tile + row0 + 64;
 
     auto load_ab = [&](int buf, int k_tile) {
-        const int ak = k_tile + a_col;
-        uint4 va = {0, 0, 0, 0};
-        if (actual_m < T && ak < K) {
-            va = *reinterpret_cast<const uint4*>(X + (int64_t)actual_m * K + ak);
-        }
-        *reinterpret_cast<uint4*>(&a_lds[buf][a_row][a_col]) = va;
-
-        uint4 vb0 = {0, 0, 0, 0}, vb1 = {0, 0, 0, 0};
-        if (actual_n0 < N && ak < K) {
-            vb0 = *reinterpret_cast<const uint4*>(W + (int64_t)actual_n0 * K + ak);
-        }
-        if (actual_n1 < N && ak < K) {
-            vb1 = *reinterpret_cast<const uint4*>(W + (int64_t)actual_n1 * K + ak);
-        }
-        *reinterpret_cast<uint4*>(&b_lds[buf][b_row0][b_col]) = vb0;
-        *reinterpret_cast<uint4*>(&b_lds[buf][b_row1][b_col]) = vb1;
+        const int ak = k_tile + col;
+        uint4 va = {0, 0, 0, 0}, vb0 = {0, 0, 0, 0}, vb1 = {0, 0, 0, 0};
+        if (actual_m < T && ak < K)  va  = *reinterpret_cast<const uint4*>(X + (int64_t) actual_m * K + ak);
+        if (actual_n0 < N && ak < K) vb0 = *reinterpret_cast<const uint4*>(W + (int64_t) actual_n0 * K + ak);
+        if (actual_n1 < N && ak < K) vb1 = *reinterpret_cast<const uint4*>(W + (int64_t) actual_n1 * K + ak);
+        *reinterpret_cast<uint4*>(&a_lds[buf][row0][col]) = va;
+        *reinterpret_cast<uint4*>(&b_lds[buf][row0][col]) = vb0;
+        *reinterpret_cast<uint4*>(&b_lds[buf][row0 + 64][col]) = vb1;
     };
 
     load_ab(0, 0);
@@ -345,21 +280,17 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
 
     for (int k_tile = 0; k_tile < K; k_tile += 32) {
         const int next_buf = 1 - cur_buf;
-        if (k_tile + 32 < K) {
-            load_ab(next_buf, k_tile + 32);
-        }
+        if (k_tile + 32 < K) load_ab(next_buf, k_tile + 32);
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
-            vec_t a_frag, b0, b1, b2, b3;
+            vec_t a_frag;
             __builtin_memcpy(&a_frag, &a_lds[cur_buf][m_lds][ks], sizeof(vec_t));
-            __builtin_memcpy(&b0, &b_lds[cur_buf][n_lds + 0][ks], sizeof(vec_t));
-            __builtin_memcpy(&b1, &b_lds[cur_buf][n_lds + 16][ks], sizeof(vec_t));
-            __builtin_memcpy(&b2, &b_lds[cur_buf][n_lds + 32][ks], sizeof(vec_t));
-            __builtin_memcpy(&b3, &b_lds[cur_buf][n_lds + 48][ks], sizeof(vec_t));
-            c_acc0 = WmmaTraits<ElemT>::mma(a_frag, b0, c_acc0);
-            c_acc1 = WmmaTraits<ElemT>::mma(a_frag, b1, c_acc1);
-            c_acc2 = WmmaTraits<ElemT>::mma(a_frag, b2, c_acc2);
-            c_acc3 = WmmaTraits<ElemT>::mma(a_frag, b3, c_acc3);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                vec_t b_frag;
+                __builtin_memcpy(&b_frag, &b_lds[cur_buf][n_lds + j * 16][ks], sizeof(vec_t));
+                c_acc[j] = WmmaTraits<ElemT>::mma(a_frag, b_frag, c_acc[j]);
+            }
         }
         __syncthreads();
         cur_buf = next_buf;
@@ -367,24 +298,10 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_v2_64x128x32(
 
     const int m_tile_wave = m_tile + wm * 16;
     const int n_tile_wave = n_tile + wn * 64;
-    auto store_acc = [&](const v8fp32& acc, int n_base) {
-        const int out_n = n_base + lane_lo;
-        if (out_n < N) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int out_m = m_tile_wave + 2 * i + lane_hi;
-                if (out_m < T) {
-                    float* dst = Y + (int64_t)out_m * ldy + out_n;
-                    if (beta == 0.0f) *dst = acc[i];
-                    else *dst = beta * (*dst) + acc[i];
-                }
-            }
-        }
-    };
-    store_acc(c_acc0, n_tile_wave + 0);
-    store_acc(c_acc1, n_tile_wave + 16);
-    store_acc(c_acc2, n_tile_wave + 32);
-    store_acc(c_acc3, n_tile_wave + 48);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        store_wmma_tile(c_acc[j], Y, m_tile_wave, n_tile_wave + j * 16, T, N, ldy, beta, lane_lo, lane_hi);
+    }
 }
 
 static inline int wmma_gemm_v2_mode() {
@@ -392,14 +309,30 @@ static inline int wmma_gemm_v2_mode() {
     return m;
 }
 
+// Opt-in (default OFF, ΔKLD=0) small-M / Split-K tile dispatch hints for 60-CU gfx1101.
+static inline bool wmma_splitk_hints_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_WMMA_SPLITK_HINTS");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    return on;
+}
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+static inline bool wmma_use_unsloth() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    return on;
+}
+#endif
+
 template <typename ElemT>
 static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* W, float* Y,
                                              int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                              void* stream) {
-    if (!X || !W || !Y) return false;
-    if (T <= 0 || N <= 0 || K <= 0) return false;
-    // Runtime gate (review): run only on gfx11 devices, whatever this build compiled for.  The build-time
-    // STRATA_WMMA_GFX11 macro controls whether the intrinsics compile; this check controls whether they run.
+    if (!X || !W || !Y || T <= 0 || N <= 0 || K <= 0) return false;
     if (!strata_wmma_gfx11_device()) return false;
     if (K % 16 != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
@@ -410,18 +343,20 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
     const int v2 = wmma_gemm_v2_mode();
     if (v2 >= 1 && T >= 32 && N >= 64 && (K % 32 == 0)) {
         dim3 block(256);
-        dim3 grid((uint32_t)((N + 127) / 128), (uint32_t)((T + 63) / 64), 1);
+        dim3 grid((uint32_t) ((N + 127) / 128), (uint32_t) ((T + 63) / 64), 1);
         gemm_wmma_v2_64x128x32<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
         return true;
     }
 
-    if (T >= 32 && N >= 32) {
+    // Opt-in small-M tile hint: for 16 <= T < 32 with wide N >= 64, 64x64_4w gives 4x better W reuse in LDS.
+    const bool small_m_prefer_64x64 = wmma_splitk_hints_enabled() && T >= 16 && N >= 64 && K >= 1024;
+    if ((T >= 32 && N >= 32) || small_m_prefer_64x64) {
         dim3 block(128);
-        dim3 grid((uint32_t)((N + 63) / 64), (uint32_t)((T + 63) / 64), 1);
+        dim3 grid((uint32_t) ((N + 63) / 64), (uint32_t) ((T + 63) / 64), 1);
         gemm_wmma_64x64_4w<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
     } else {
-        dim3 block(32);
-        dim3 grid((uint32_t)((N + 15) / 16), (uint32_t)((T + 15) / 16), 1);
+        dim3 block(kGfx1101WaveSize);
+        dim3 grid((uint32_t) ((N + 15) / 16), (uint32_t) ((T + 15) / 16), 1);
         gemm_wmma_16x16_1w<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
     }
     return true;
@@ -431,11 +366,7 @@ bool strata_wmma_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y,
                           int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                           void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    static const bool use_unsloth = [] {
-        const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
-        return v != nullptr && std::atoi(v) > 0;
-    }();
-    if (use_unsloth || !strata_wmma_gfx11_device()) {
+    if (wmma_use_unsloth() || !strata_wmma_gfx11_device()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, K, W, K, Y, T, N, K, ldy, beta, stream);
     }
 #endif
@@ -446,11 +377,7 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    static const bool use_unsloth = [] {
-        const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
-        return v != nullptr && std::atoi(v) > 0;
-    }();
-    if (use_unsloth || !strata_wmma_gfx11_device()) {
+    if (wmma_use_unsloth() || !strata_wmma_gfx11_device()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_bf16(X, K, W, K, Y, T, N, K, ldy, beta, stream);
     }
 #endif
@@ -458,77 +385,38 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 }
 
 // ===========================================================================
-// S23 (opt-in STRATA_PF_GEMM=1): the prompt projections' FP16 GEMM on gfx11 (gfx1151: 30-33 TFLOPS on the 16K-row
-// projection shapes where the tuned hipBLASLt reaches 25-27; s23/gemm_probe4.hip).  Block 128 x BN (BN 256 or 128),
-// BK 32, 8 waves of 64 x BN/4, LDS double buffer with the next stage prefetched into named registers (arrays there
-// went to scratch), grouped tile order (8 row tiles sweep all column tiles: the weights stream from DRAM once per
-// group).  FP32 accumulation, K in another order than hipBLASLt: rounding-level, quality-gated.
+// S23 (opt-in STRATA_PF_GEMM=1): grouped-order prompt projection WMMA kernels.
 // ===========================================================================
 namespace pfg {
 typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+typedef __bf16 hb16 __attribute__((ext_vector_type(16)));
 typedef float f8 __attribute__((ext_vector_type(8)));
-constexpr int BM = 128, BK = 32, LDK = BK + 8, GM = 8;
-__device__ __forceinline__ h16 frag(const _Float16* p) {
-    const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
+typedef uint32_t hx_u4 __attribute__((ext_vector_type(4)));
+constexpr int BM = 128, BK = 32, LDK = BK + kLdsPadHalf, GM = 8;
+
+template <typename VecT, typename SrcT>
+__device__ __forceinline__ VecT load_vec16(const SrcT* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    return __builtin_bit_cast(h16, w);
+    return __builtin_bit_cast(VecT, w);
 }
-template <int BN, int WN>
-__global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
-                                              float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
-                                              int ldx, int ldw) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    constexpr int TN = WN / 16, NB = BN / 64;
-    __shared__ __align__(16) _Float16 sA[2][BM][LDK];
-    __shared__ __align__(16) _Float16 sB[2][BN][LDK];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
-    const int wm = wave & 1, wn = wave >> 1;
-    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
-    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
-    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
-    const int sr = tid >> 2, sq = tid & 3;
-    auto ldA = [&](int k0, int r) -> uint4 {
-        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
-    };
-    auto ldB = [&](int k0, int r) -> uint4 {
-        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
-    };
-    f8 acc[4][TN];
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
-    uint4 ra0 = ldA(0, sr), ra1 = ldA(0, sr + 64), rb0 = ldB(0, sr), rb1 = ldB(0, sr + 64), rb2 = rb0, rb3 = rb0;
-    if constexpr (NB > 2) { rb2 = ldB(0, sr + 128); rb3 = ldB(0, sr + 192); }
-    int buf = 0;
-    *reinterpret_cast<uint4*>(&sA[0][sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[0][sr + 64][8 * sq]) = ra1;
-    *reinterpret_cast<uint4*>(&sB[0][sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[0][sr + 64][8 * sq]) = rb1;
-    if constexpr (NB > 2) { *reinterpret_cast<uint4*>(&sB[0][sr + 128][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[0][sr + 192][8 * sq]) = rb3; }
-    __syncthreads();
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        const bool more = k0 + BK < K;
-        if (more) {
-            ra0 = ldA(k0 + BK, sr); ra1 = ldA(k0 + BK, sr + 64); rb0 = ldB(k0 + BK, sr); rb1 = ldB(k0 + BK, sr + 64);
-            if constexpr (NB > 2) { rb2 = ldB(k0 + BK, sr + 128); rb3 = ldB(k0 + BK, sr + 192); }
-        }
-#pragma unroll
-        for (int ks = 0; ks < BK; ks += 16) {
-            h16 a[4], bb[TN];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) a[i] = frag(&sA[buf][64 * wm + 16 * i + l16][ks]);
-#pragma unroll
-            for (int j = 0; j < TN; ++j) bb[j] = frag(&sB[buf][WN * wn + 16 * j + l16][ks]);
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], bb[j], acc[i][j]);
-        }
-        if (more) {
-            const int nb = buf ^ 1;
-            *reinterpret_cast<uint4*>(&sA[nb][sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[nb][sr + 64][8 * sq]) = ra1;
-            *reinterpret_cast<uint4*>(&sB[nb][sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[nb][sr + 64][8 * sq]) = rb1;
-            if constexpr (NB > 2) { *reinterpret_cast<uint4*>(&sB[nb][sr + 128][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[nb][sr + 192][8 * sq]) = rb3; }
-            __syncthreads();
-            buf = nb;
-        }
-    }
+
+__device__ __forceinline__ void grouped_tile_origin(int b, int M, int N, int bm, int bn, int& m0, int& n0) {
+    const int num_m = (M + bm - 1) / bm;
+    const int num_n = (N + bn - 1) / bn;
+    const int group = b / (GM * num_n);
+    const int first_m = group * GM;
+    const int gsize = min(GM, num_m - first_m);
+    const int rem = b % (GM * num_n);
+    m0 = (first_m + rem % gsize) * bm;
+    n0 = (rem / gsize) * bn;
+}
+
+template <int TN>
+__device__ __forceinline__ void store_acc_grid(const f8 (&acc)[4][TN], float* __restrict__ Y,
+                                               int m0, int n0, int M, int N, int ldy,
+                                               int wm, int wn, int WN, int l16, int hi, int accumulate) {
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -544,26 +432,87 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
                 }
             }
         }
-#endif
 }
-// The 128 x 256 kernel with a 64-k LDS tile (single buffer, the next tile in 12 named staging registers, 2 barriers
-// per tile: half the loop trips and barriers per k of the BK 32 double buffer). Each accumulator takes the same
-// WMMAs in the same k order as `kernel`: the same bits (s23/gemm_probe11.hip, memcmp). gfx1151, M 16384, both
-// operands padded: 38.0 -> 41.3 TFLOPS (N 2560 K 6144), 38.9 -> 40.9 (N 12288 K 2560), 40.3 -> 40.4 (N 10240).
-// K a multiple of 64.
-__global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
-                                                   float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
-                                                   int ldx, int ldw) {
+
+template <int BN, int WN>
+__global__ void __launch_bounds__(256, 1) kernel(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
+                                                 float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                                 int ldx, int ldw) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
-    __shared__ __align__(16) _Float16 sA[BM][LDK64];
-    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    constexpr int TN = WN / 16, NB = BN / 64;
+    __shared__ __align__(16) _Float16 sA[2][BM][LDK];
+    __shared__ __align__(16) _Float16 sB[2][BN][LDK];
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel LDS exceeds gfx1101 64 KiB/CU");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wm = wave & 1, wn = wave >> 1;
-    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
-    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
-    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
-    const int sr = tid >> 3, sq = tid & 7;            // 32 rows per pass, 8 x 8 halves per row
+    int m0 = 0, n0 = 0;
+    grouped_tile_origin(blockIdx.x, M, N, BM, BN, m0, n0);
+    const int sr = tid >> 2, sq = tid & 3;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    f8 acc[4][TN];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    uint4 ra0 = ldA(0, sr), ra1 = ldA(0, sr + 64), rb0 = ldB(0, sr), rb1 = ldB(0, sr + 64), rb2 = rb0, rb3 = rb0;
+    if constexpr (NB > 2) { rb2 = ldB(0, sr + 128); rb3 = ldB(0, sr + 192); }
+    int buf = 0;
+    auto store_stage = [&](int b_idx) {
+        *reinterpret_cast<uint4*>(&sA[b_idx][sr][8 * sq]) = ra0;
+        *reinterpret_cast<uint4*>(&sA[b_idx][sr + 64][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sB[b_idx][sr][8 * sq]) = rb0;
+        *reinterpret_cast<uint4*>(&sB[b_idx][sr + 64][8 * sq]) = rb1;
+        if constexpr (NB > 2) {
+            *reinterpret_cast<uint4*>(&sB[b_idx][sr + 128][8 * sq]) = rb2;
+            *reinterpret_cast<uint4*>(&sB[b_idx][sr + 192][8 * sq]) = rb3;
+        }
+    };
+    store_stage(0);
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = k0 + BK < K;
+        if (more) {
+            ra0 = ldA(k0 + BK, sr); ra1 = ldA(k0 + BK, sr + 64); rb0 = ldB(k0 + BK, sr); rb1 = ldB(k0 + BK, sr + 64);
+            if constexpr (NB > 2) { rb2 = ldB(k0 + BK, sr + 128); rb3 = ldB(k0 + BK, sr + 192); }
+        }
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            h16 a[4], bb[TN];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = load_vec16<h16>(&sA[buf][64 * wm + 16 * i + l16][ks]);
+#pragma unroll
+            for (int j = 0; j < TN; ++j) bb[j] = load_vec16<h16>(&sB[buf][WN * wn + 16 * j + l16][ks]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], bb[j], acc[i][j]);
+        }
+        if (more) {
+            const int nb = buf ^ 1;
+            store_stage(nb);
+            __syncthreads();
+            buf = nb;
+        }
+    }
+    store_acc_grid<TN>(acc, Y, m0, n0, M, N, ldy, wm, wn, WN, l16, hi, accumulate);
+#endif
+}
+
+__global__ void __launch_bounds__(256, 1) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
+                                                      float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                                      int ldx, int ldw) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_bk64 LDS exceeds gfx1101 64 KiB/CU");
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    int m0 = 0, n0 = 0;
+    grouped_tile_origin(blockIdx.x, M, N, BM, BN, m0, n0);
+    const int sr = tid >> 3, sq = tid & 7;
     auto ldA = [&](int k0, int r) -> uint4 {
         return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
     };
@@ -598,10 +547,10 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
         if (more) load(k0 + BK64);
 #pragma unroll
         for (int ks = 0; ks < BK64; ks += 16) {
-            const h16 a0 = frag(&sA[ar][ks]), a1 = frag(&sA[ar + 16][ks]), a2 = frag(&sA[ar + 32][ks]),
-                      a3 = frag(&sA[ar + 48][ks]);
-            const h16 b0 = frag(&sB[br][ks]), b1 = frag(&sB[br + 16][ks]), b2 = frag(&sB[br + 32][ks]),
-                      b3 = frag(&sB[br + 48][ks]);
+            const h16 a0 = load_vec16<h16>(&sA[ar][ks]), a1 = load_vec16<h16>(&sA[ar + 16][ks]),
+                      a2 = load_vec16<h16>(&sA[ar + 32][ks]), a3 = load_vec16<h16>(&sA[ar + 48][ks]);
+            const h16 b0 = load_vec16<h16>(&sB[br][ks]), b1 = load_vec16<h16>(&sB[br + 16][ks]),
+                      b2 = load_vec16<h16>(&sB[br + 32][ks]), b3 = load_vec16<h16>(&sB[br + 48][ks]);
 #define PFG_ROW(i, a)                                                                                                 \
     acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]);                                         \
     acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]);                                         \
@@ -611,54 +560,29 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
 #undef PFG_ROW
         }
         if (more) {
-            __syncthreads();   // every wave is done reading the tile
+            __syncthreads();
             store();
             __syncthreads();
         }
     }
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n = n0 + WN * wn + 16 * j + l16;
-            if (n >= N) continue;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
-                if (m < M) {
-                    float* y = Y + (size_t) m * ldy + n;
-                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
-                }
-            }
-        }
+    store_acc_grid<4>(acc, Y, m0, n0, M, N, ldy, wm, wn, WN, l16, hi, accumulate);
 #endif
 }
-// S23 (STRATA_PF_HCDOWN=1): the hyper-connection read's down (N nd = 320) and inject (N ni = 4) projections of xn16
-// (BF16, T x 10240, token stride ldx: 10240 + 64 avoids the 4 KB-multiple stride) as ONE GEMM - weight rows
-// [w_down; w_inject] read from the two tensors, the epilogue splitting the columns into lo (T x nd) and inj (T x ni),
-// so xn16 is read once.  128 x 128 blocks, the BK 64 single-buffer scheme of kernel_bk64.  s23/hcdown_probe.hip,
-// 16K tokens: 3.60 / 3.77 ms (hipBLASLt in the engine: down 6.78 + inject 1.81).  FP32 accumulation in another k
-// order than hipBLASLt: rounding-level.
-typedef __bf16 hb16 __attribute__((ext_vector_type(16)));
-__device__ __forceinline__ hb16 bfrag(const uint16_t* p) {
-    const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
-    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    return __builtin_bit_cast(hb16, w);
-}
-__global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict__ X, int ldx,
-                                                     const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
-                                                     int nd, int ni, float* __restrict__ lo, float* __restrict__ inj,
-                                                     int M, int K) {
+
+__global__ void __launch_bounds__(256, 1) kernel_hcdown(const uint16_t* __restrict__ X, int ldx,
+                                                        const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
+                                                        int nd, int ni, float* __restrict__ lo, float* __restrict__ inj,
+                                                        int M, int K) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    constexpr int BN = 128, WN = 32, TN = 2, BK64 = 64, LDK64 = BK64 + 8;
+    constexpr int BN = 128, WN = 32, TN = 2, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
     __shared__ __align__(16) uint16_t sA[BM][LDK64];
     __shared__ __align__(16) uint16_t sB[BN][LDK64];
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_hcdown LDS exceeds gfx1101 64 KiB/CU");
     const int N = nd + ni;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wm = wave & 1, wn = wave >> 1;
-    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
-    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
-    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    int m0 = 0, n0 = 0;
+    grouped_tile_origin(blockIdx.x, M, N, BM, BN, m0, n0);
     const int sr = tid >> 3, sq = tid & 7;
     auto ldA = [&](int k0, int r) -> uint4 {
         return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
@@ -693,9 +617,9 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
         if (more) load(k0 + BK64);
 #pragma unroll
         for (int ks = 0; ks < BK64; ks += 16) {
-            const hb16 a0 = bfrag(&sA[ar][ks]), a1 = bfrag(&sA[ar + 16][ks]), a2 = bfrag(&sA[ar + 32][ks]),
-                       a3 = bfrag(&sA[ar + 48][ks]);
-            const hb16 b0 = bfrag(&sB[br][ks]), b1 = bfrag(&sB[br + 16][ks]);
+            const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]), a1 = load_vec16<hb16>(&sA[ar + 16][ks]),
+                       a2 = load_vec16<hb16>(&sA[ar + 32][ks]), a3 = load_vec16<hb16>(&sA[ar + 48][ks]);
+            const hb16 b0 = load_vec16<hb16>(&sB[br][ks]), b1 = load_vec16<hb16>(&sB[br + 16][ks]);
             acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0][0]);
             acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1][0]);
             acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a2, b0, acc[2][0]);
@@ -729,30 +653,22 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 #endif
 }
 
-// S23/S (STRATA_HCD_EXACT=1): the HC down projection (N 320, K 10240, BF16 in, FP32 out) bitwise equal to hipBLASLt
-// solution 1176 / 1177 (MT32x96 / MT96x96, StaggerU 32, stride 256 B): every output is the k tiles of 32 accumulated in
-// order, 16 per WMMA, starting at k tile 4 * (token tile of 96 % 32) and wrapping (hcd_bit / hcd_perm probes: 0 of
-// 5.2 M outputs differ at T 16384).  96 x 160 blocks (two per token tile), 6 waves of 32 x 80.
-typedef uint32_t hx_u4 __attribute__((ext_vector_type(4)));
-constexpr int HX_N = 320, HX_BN = 160, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192, HX_K = 10240;
-__device__ __forceinline__ hb16 hx_frag(const uint16_t* p) {
-    const hx_u4 a = *reinterpret_cast<const hx_u4*>(p), b = *reinterpret_cast<const hx_u4*>(p + 8);
-    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    return __builtin_bit_cast(hb16, w);
-}
-template<int HX_N_T, int HX_BN_T, int HX_K_T>
-__global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __restrict__ X, int ldx,
-                                                          const uint16_t* __restrict__ W, float* __restrict__ Y, int M) {
+constexpr int HX_N = 320, HX_BN = 160, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + kLdsPadHalf, HX_NT = 192, HX_K = 10240;
+
+template <int HX_N_T, int HX_BN_T, int HX_K_T>
+__global__ void __launch_bounds__(HX_NT, 1) kernel_hcd_exact(const uint16_t* __restrict__ X, int ldx,
+                                                             const uint16_t* __restrict__ W, float* __restrict__ Y, int M) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int K = HX_K_T, BN = HX_BN_T, BMT = HX_BM, BK = HX_BK, NT = HX_NT;
-    constexpr int NW = BN / 32;   // 5 for BN=160 (80 cols/wave), 4 for BN=128 (64 cols/wave)
+    constexpr int NW = BN / 32;
     __shared__ __align__(16) uint16_t sA[BMT][HX_LDK];
     __shared__ __align__(16) uint16_t sB[BN][HX_LDK];
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_hcd_exact LDS exceeds gfx1101 64 KiB/CU");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wm = wave % 3, wn = wave / 3, nbase = BN * (blockIdx.x & 1);
     const int tt = blockIdx.x >> 1, m0 = tt * BMT;
     constexpr int nslab = K / BK;
-    const int rot = (2 * (tt & 31)) % nslab;   // 4 k tiles of 32 = 2 slabs of 64
+    const int rot = (2 * (tt & 31)) % nslab;
     hx_u4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6;
 #define HX_LDA(v, i) { const int idx = tid + NT * (i), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * q); }
 #define HX_LDB(v, i) { const int idx = min(tid + NT * (i), BN * 8 - 1), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q); }
@@ -774,10 +690,10 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
         if (more) HX_LOAD(((s + 1 + rot) % nslab) * BK);
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const hb16 a0 = hx_frag(&sA[ar][ks]), a1 = hx_frag(&sA[ar + 16][ks]);
+            const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]), a1 = load_vec16<hb16>(&sA[ar + 16][ks]);
 #pragma unroll
             for (int j = 0; j < NW; ++j) {
-                const hb16 bj = hx_frag(&sB[br + 16 * j][ks]);
+                const hb16 bj = load_vec16<hb16>(&sB[br + 16 * j][ks]);
                 acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]);
                 acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
             }
@@ -860,7 +776,6 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int acc = beta == 1.0f ? 1 : 0;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    // STRATA_PF_BK64=0: the BK 32 kernel for the wide shapes too (the A/B; the same bits)
     static const bool bk64 = [] { const char* v = std::getenv("STRATA_PF_BK64"); return !v || v[0] != '0'; }();
     if (N >= 1024 && bk64 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
@@ -898,7 +813,6 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return false;
 #endif
 }
-// Padded activation row stride is supported whenever gfx11 or gfx12 Wave32 WMMA is available.
 bool strata_pf_padded_gemm_available() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     return strata::kernels::hip_unsloth::hip_wmma_device_available();
@@ -923,7 +837,6 @@ bool strata_wmma_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y,
     return false;
 #endif
 }
-
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream) {

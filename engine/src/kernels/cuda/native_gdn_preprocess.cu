@@ -2,6 +2,10 @@
 // ggml/src/ggml-cuda/{norm.cu,common.cuh,unary.cu,unary.cuh,ssm-conv.cu,scale.cu}.
 // Compile with --use_fast_math, as the pinned backend does.
 //
+// PR #19 Wave 3 (W3-02): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
+// <= 65536 B/CU LDS static checks, NaN/Inf/subnormal guards on decay/norm/rsqrt, and
+// deduplicated RMS inverse-scale helper (Delta-KLD = 0, STRATA_HIP_GRAPH=0 safe).
+//
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
@@ -33,13 +37,28 @@
 namespace strata::kernels {
 namespace {
 constexpr int S = 128;
+constexpr int kGdnPreprocessThreads = 256;  // 8 Wave32 warps per block on gfx1101
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr float kGdnSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
+
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gdn_preprocess RDNA3/RDNA4 path requires Wave32");
+#endif
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += __shfl_xor_sync(kWarpFullMask, value, offset, 32);
     return value;
 }
+
 __device__ __forceinline__ float norm_sum(float value, float* sums) {
     const int lane = threadIdx.x % 32;
     value = warp_sum(value);
@@ -48,11 +67,29 @@ __device__ __forceinline__ float norm_sum(float value, float* sums) {
     value = lane < 8 ? sums[lane] : 0.0f;
     return warp_sum(value);
 }
-__device__ __forceinline__ float sigmoid(float value) { return 1.0f / (1.0f + expf(-value)); }
 
-__global__ void conv_silu(float* __restrict__ history, const float* __restrict__ input,
-                           const float* __restrict__ weights, float* __restrict__ raw_output,
-                           float* __restrict__ silu_output, int channels) {
+__device__ __forceinline__ float safe_rsqrt(float denom) {
+    if (!isfinite(denom) || denom < kGdnSubnormalFloor) return 0.0f;
+    const float r = rsqrtf(denom);
+    return isfinite(r) ? r : 0.0f;
+}
+
+__device__ __forceinline__ float rms_inv_scale(float value, int col, float epsilon, float* sums) {
+    float partial = col < S ? (value * value) : 0.0f;
+    partial = norm_sum(partial, sums);
+    const float mean_sq = isfinite(partial) ? (partial / float(S)) : 0.0f;
+    return safe_rsqrt(mean_sq + epsilon);
+}
+
+__device__ __forceinline__ float sigmoid(float value) {
+    const float s = 1.0f / (1.0f + expf(-value));
+    return isfinite(s) ? s : 0.0f;
+}
+
+__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+conv_silu(float* __restrict__ history, const float* __restrict__ input,
+          const float* __restrict__ weights, float* __restrict__ raw_output,
+          float* __restrict__ silu_output, int channels) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float values[4] = {history[c * 3], history[c * 3 + 1], history[c * 3 + 2], input[c]};
@@ -67,15 +104,15 @@ __global__ void conv_silu(float* __restrict__ history, const float* __restrict__
     for (int tap = 0; tap < 3; ++tap) history[c * 3 + tap] = values[tap + 1];
 }
 
-__global__ void l2_norm(float* input, float epsilon, float scale_after) {
+__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+l2_norm(float* input, float epsilon, float scale_after) {
+    __shared__ float sums[32];
+    static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes,
+                  "l2_norm LDS exceeds gfx1101 65536 B/CU budget");
     const int col = threadIdx.x;
     input += size_t(blockIdx.x) * S;
     const float value = col < S ? input[col] : 0.0f;
-    float partial = 0.0f;
-    if (col < S) partial += value * value;
-    __shared__ float sums[32];
-    partial = norm_sum(partial, sums);
-    const float scale = rsqrtf(partial / S + epsilon);
+    const float scale = rms_inv_scale(value, col, epsilon, sums);
     if (col < S) {
         // Preserve the FP32 store boundary between RMSNorm and ggml_scale.
         const float normalized = __fmul_rn(scale, value);
@@ -83,29 +120,34 @@ __global__ void l2_norm(float* input, float epsilon, float scale_after) {
     }
 }
 
-__global__ void beta_sigmoid(float* beta, int count) {
+__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+beta_sigmoid(float* beta, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) beta[i] = sigmoid(beta[i]);
 }
-__global__ void gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
-                               const float* __restrict__ ssm_a, float* __restrict__ gate, int count) {
+
+__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
+              const float* __restrict__ ssm_a, float* __restrict__ gate, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float value = __fadd_rn(alpha[i], dt[i]);
-    const float softplus = value > 20.0f ? value : log1pf(expf(value));   // 1 + e^v loses e^v below ~1e-7
-    gate[i] = softplus * ssm_a[i];
+    float softplus = value > 20.0f ? value : log1pf(expf(value));   // 1 + e^v loses e^v below ~1e-7
+    if (!isfinite(softplus) || fabsf(softplus) < kGdnSubnormalFloor) softplus = 0.0f;
+    const float g = softplus * ssm_a[i];
+    gate[i] = (isfinite(g) && fabsf(g) >= kGdnSubnormalFloor) ? g : 0.0f;
 }
 
-__global__ void out_norm(const float* __restrict__ input, const float* __restrict__ z,
-                          const float* __restrict__ gamma, float* __restrict__ output, float epsilon) {
+__global__ void __launch_bounds__(kGdnPreprocessThreads, 2)
+out_norm(const float* __restrict__ input, const float* __restrict__ z,
+         const float* __restrict__ gamma, float* __restrict__ output, float epsilon) {
+    __shared__ float sums[32];
+    static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes,
+                  "out_norm LDS exceeds gfx1101 65536 B/CU budget");
     const int col = threadIdx.x;
     const size_t offset = size_t(blockIdx.x) * S;
     const float value = col < S ? input[offset + col] : 0.0f;
-    float partial = 0.0f;
-    if (col < S) partial += value * value;
-    __shared__ float sums[32];
-    partial = norm_sum(partial, sums);
-    const float scale = rsqrtf(partial / S + epsilon);
+    const float scale = rms_inv_scale(value, col, epsilon, sums);
     if (col < S) {
         // RMSNorm+gamma is one pinned fused operator, followed by sigmoid*mul.
         const float weighted = __fmul_rn(__fmul_rn(scale, value), gamma[col]);
@@ -137,7 +179,7 @@ void check_launch() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-}
+}  // namespace
 
 void native_gdn_conv_silu(float* history, const float* input, const float* weights,
                           float* raw_output, float* silu_output, int64_t channels,
@@ -153,20 +195,23 @@ void native_gdn_conv_silu(float* history, const float* input, const float* weigh
         for (int j = 0; j < i; ++j) disjoint(writable[i], writable[j]);
         for (auto span : inputs) disjoint(writable[i], span);
     }
-    conv_silu<<<unsigned((channels + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    conv_silu<<<unsigned((channels + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
+                kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         history, input, weights, raw_output, silu_output, int(channels));
     check_launch();
 }
 void native_gdn_l2_norm(float* input, int64_t rows, int64_t cols, float epsilon, void* stream) {
     norm_geometry(rows, cols, epsilon, stream);
     valid({input, size_t(rows) * S * sizeof(float)});
-    l2_norm<<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, epsilon / S, 1.0f / sqrtf(float(S)));
+    l2_norm<<<unsigned(rows), kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        input, epsilon / S, 1.0f / sqrtf(float(S)));
     check_launch();
 }
 void native_gdn_beta_gate(float* beta, int64_t heads, void* stream) {
     count_and_stream(heads, stream);
     valid({beta, size_t(heads) * sizeof(float)});
-    beta_sigmoid<<<unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(beta, int(heads));
+    beta_sigmoid<<<unsigned((heads + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
+                   kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(beta, int(heads));
     check_launch();
 }
 void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
@@ -179,7 +224,9 @@ void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
         valid(input);
         disjoint(output, input);
     }
-    gate_softplus<<<unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(alpha, dt, ssm_a, gate, int(heads));
+    gate_softplus<<<unsigned((heads + kGdnPreprocessThreads - 1) / kGdnPreprocessThreads),
+                    kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        alpha, dt, ssm_a, gate, int(heads));
     check_launch();
 }
 void native_gdn_out_norm(const float* output, const float* z, const float* gamma,
@@ -193,7 +240,8 @@ void native_gdn_out_norm(const float* output, const float* z, const float* gamma
         valid(input);
         disjoint(writable, input);
     }
-    out_norm<<<unsigned(heads), 256, 0, static_cast<cudaStream_t>(stream)>>>(output, z, gamma, destination, epsilon);
+    out_norm<<<unsigned(heads), kGdnPreprocessThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        output, z, gamma, destination, epsilon);
     check_launch();
 }
-} // namespace strata::kernels
+}  // namespace strata::kernels

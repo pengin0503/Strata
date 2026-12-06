@@ -2,35 +2,43 @@
 #include "strata/core/layout.hpp"
 
 #include <cstdio>
+#include <limits>
 
 namespace strata::core {
 namespace {
 
-/// A required 2-D shape.  `ne0` is the CONTIGUOUS axis, matching the manifest and `s_gemv`'s convention
-/// (`y[o] = sum_i x[i]*W[i][o]`, row o contiguous of length ne0).
+constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL << 20;  // 14.50 GiB Safe HIP Cap
+
+enum class Family : uint8_t { All = 0, Qsa = 1, Gdn = 2 };
+
+bool family_matches(Family f, bool qsa) {
+    return f == Family::All || (f == Family::Qsa ? qsa : !qsa);
+}
+
+bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) {
+    if (a <= 0 || b <= 0 || a > std::numeric_limits<int64_t>::max() / b) return false;
+    out = a * b;
+    return true;
+}
+
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
 struct Want2 {
     const char* suffix;
     int64_t ne0;
     int64_t ne1;
-    bool qsa_only;
-    bool gdn_only;
+    Family family;
 };
 
-/// A required element count and ENGINE FORM for a 1-D tensor.
-///
-/// `kind` is not decoration.  The engine form of a 1-D tensor is whatever `WeightKind` the loader applied -
-/// `F32` copies 4 B/elem, `Bf16InF32` re-rounds to 2 - and a consumer that casts either one to `const float*`
-/// reads 2x its length.  **THAT IS NOT HYPOTHETICAL: `ffn_gate_inp_shexp.weight` is BF16, so the arena holds
-/// 5120 B for 2560 elements, and `shared_expert` read it as f32.  Every one of the 2560 MoE outputs came out
-/// non-finite** - a wrong answer loud enough to notice, which is the lucky version.  Reading 5120 B past the
-/// end of a tensor inside a 4.5 GiB arena does not fault, so the same mistake on a tensor followed by
-/// plausible bytes would have produced plausible logits.
 struct Want1 {
     const char* suffix;
     int64_t elements;
     WeightKind kind;
-    bool qsa_only;
-    bool gdn_only;
+    Family family;
 };
 
 bool fail(std::string& err, const LayerView& v, const char* suffix, const char* what, int64_t got,
@@ -42,84 +50,93 @@ bool fail(std::string& err, const LayerView& v, const char* suffix, const char* 
     return false;
 }
 
+const WeightRef* require_tensor(const LayerView& v, const char* suffix, std::string& err) {
+    const WeightRef* r = v.get(suffix);
+    if (r == nullptr) {
+        err = "layer " + std::to_string(v.layer()) + ": missing " + v.name(suffix);
+    }
+    return r;
+}
+
 bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std::string& err) {
     const LayerView v(t, layer);
     const bool qsa = is_qsa_layer(g, layer);
 
-    // ---- the 2-D tensor set, per layer family
+    int64_t attn_in = 0, q_out = 0, kv_out = 0, idx_q_out = 0;
+    if (qsa && (!checked_mul_i64(g.n_head, g.head_dim, attn_in) ||
+                !checked_mul_i64(2, attn_in, q_out) ||
+                !checked_mul_i64(g.n_head_kv, g.head_dim, kv_out) ||
+                !checked_mul_i64(g.idx_q_heads, g.idx_key_dim, idx_q_out))) {
+        err = "layer " + std::to_string(layer) + ": QSA geometry dimension overflow or non-positive";
+        return false;
+    }
+
     const Want2 want2[] = {
-        // gated residual, EVERY layer - `gr_read` takes w_down (hc_lr, hc_dim) and w_up (hc_lr, hc_dim)
-        // after its own transpose, so the pack's orientation is [hc_dim, hc_lr] and [hc_lr, hc_dim].
-        {"hc_attn_down.weight", g.hc_dim(), g.hc_lr, false, false},
-        {"hc_attn_up.weight", g.hc_lr, g.hc_dim(), false, false},
-        {"hc_attn_inject.weight", g.hc_dim(), g.hc, false, false},
-        {"hc_ffn_down.weight", g.hc_dim(), g.hc_lr, false, false},
-        {"hc_ffn_up.weight", g.hc_lr, g.hc_dim(), false, false},
-        {"hc_ffn_inject.weight", g.hc_dim(), g.hc, false, false},
+        // gated residual, EVERY layer
+        {"hc_attn_down.weight", g.hc_dim(), g.hc_lr, Family::All},
+        {"hc_attn_up.weight", g.hc_lr, g.hc_dim(), Family::All},
+        {"hc_attn_inject.weight", g.hc_dim(), g.hc, Family::All},
+        {"hc_ffn_down.weight", g.hc_dim(), g.hc_lr, Family::All},
+        {"hc_ffn_up.weight", g.hc_lr, g.hc_dim(), Family::All},
+        {"hc_ffn_inject.weight", g.hc_dim(), g.hc, Family::All},
         // MoE, EVERY layer
-        {"ffn_gate_inp.weight", g.n_embd, g.n_expert, false, false},
-        {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_up_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_down_shexp.weight", g.n_ff, g.n_embd, false, false},
+        {"ffn_gate_inp.weight", g.n_embd, g.n_expert, Family::All},
+        {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, Family::All},
+        {"ffn_up_shexp.weight", g.n_embd, g.n_ff, Family::All},
+        {"ffn_down_shexp.weight", g.n_ff, g.n_embd, Family::All},
         // GDN only
-        {"attn_qkv.weight", g.n_embd, g.ssm_conv_channels, false, true},
-        {"attn_gate.weight", g.n_embd, g.ssm_value_dim, false, true},
-        {"ssm_out.weight", g.ssm_value_dim, g.n_embd, false, true},
-        {"ssm_conv1d.weight", g.ssm_d_conv, g.ssm_conv_channels, false, true},
-        {"ssm_alpha.weight", g.n_embd, g.ssm_v_heads, false, true},
-        {"ssm_beta.weight", g.n_embd, g.ssm_v_heads, false, true},
+        {"attn_qkv.weight", g.n_embd, g.ssm_conv_channels, Family::Gdn},
+        {"attn_gate.weight", g.n_embd, g.ssm_value_dim, Family::Gdn},
+        {"ssm_out.weight", g.ssm_value_dim, g.n_embd, Family::Gdn},
+        {"ssm_conv1d.weight", g.ssm_d_conv, g.ssm_conv_channels, Family::Gdn},
+        {"ssm_alpha.weight", g.n_embd, g.ssm_v_heads, Family::Gdn},
+        {"ssm_beta.weight", g.n_embd, g.ssm_v_heads, Family::Gdn},
         // QSA only
-        {"attn_q.weight", g.n_embd, 2 * g.n_head * g.head_dim, true, false},
-        {"attn_k.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false},
-        {"attn_v.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false},
-        {"attn_output.weight", g.n_head * g.head_dim, g.n_embd, true, false},
-        // THE INDEXER.  `q_proj` is the QUERY count and `k_proj` is the KEY width, and they are different
-        // numbers - conflating them is what made the planner's indexer term 4x too big in round 194.
-        {"indexer.q_proj.weight", g.n_embd, g.idx_q_heads * g.idx_key_dim, true, false},
-        {"indexer.k_proj.weight", g.n_embd, g.idx_key_dim, true, false},
+        {"attn_q.weight", g.n_embd, q_out, Family::Qsa},
+        {"attn_k.weight", g.n_embd, kv_out, Family::Qsa},
+        {"attn_v.weight", g.n_embd, kv_out, Family::Qsa},
+        {"attn_output.weight", attn_in, g.n_embd, Family::Qsa},
+        {"indexer.q_proj.weight", g.n_embd, idx_q_out, Family::Qsa},
+        {"indexer.k_proj.weight", g.n_embd, g.idx_key_dim, Family::Qsa},
     };
     for (const Want2& w : want2) {
-        if (w.qsa_only && !qsa) continue;
-        if (w.gdn_only && qsa) continue;
-        const WeightRef* r = v.get(w.suffix);
-        if (!r) {
-            err = "layer " + std::to_string(layer) + ": missing " + v.name(w.suffix);
-            return false;
-        }
+        if (!family_matches(w.family, qsa)) continue;
+        const WeightRef* r = require_tensor(v, w.suffix, err);
+        if (r == nullptr) return false;
         if (r->ne0 != w.ne0) return fail(err, v, w.suffix, "ne0", r->ne0, w.ne0);
         if (r->ne1 != w.ne1) return fail(err, v, w.suffix, "ne1", r->ne1, w.ne1);
     }
 
-    // ---- the 1-D set.  EVERY ONE OF THESE IS `F32` EXCEPT the shared expert's scalar gate, which is BF16 -
-    // and that single exception is the one a reader would not guess, so it is written down rather than
-    // inferred from the tensor count.
+    // 1-D set: F32 except ffn_gate_inp_shexp.weight (BF16).
     const Want1 want1[] = {
-        {"hc_attn_norm.weight", g.hc_dim(), WeightKind::F32, false, false},
-        {"hc_ffn_norm.weight", g.hc_dim(), WeightKind::F32, false, false},
-        {"ffn_gate_inp_shexp.weight", g.n_embd, WeightKind::Bf16InF32, false, false},
-        {"ssm_a", g.ssm_v_heads, WeightKind::F32, false, true},
-        {"ssm_dt.bias", g.ssm_v_heads, WeightKind::F32, false, true},
-        {"ssm_norm.weight", g.ssm_state_size, WeightKind::F32, false, true},
-        {"attn_q_norm.weight", g.head_dim, WeightKind::F32, true, false},
-        {"attn_k_norm.weight", g.head_dim, WeightKind::F32, true, false},
-        {"indexer.q_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
-        {"indexer.k_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
+        {"hc_attn_norm.weight", g.hc_dim(), WeightKind::F32, Family::All},
+        {"hc_ffn_norm.weight", g.hc_dim(), WeightKind::F32, Family::All},
+        {"ffn_gate_inp_shexp.weight", g.n_embd, WeightKind::Bf16InF32, Family::All},
+        {"ssm_a", g.ssm_v_heads, WeightKind::F32, Family::Gdn},
+        {"ssm_dt.bias", g.ssm_v_heads, WeightKind::F32, Family::Gdn},
+        {"ssm_norm.weight", g.ssm_state_size, WeightKind::F32, Family::Gdn},
+        {"attn_q_norm.weight", g.head_dim, WeightKind::F32, Family::Qsa},
+        {"attn_k_norm.weight", g.head_dim, WeightKind::F32, Family::Qsa},
+        {"indexer.q_norm.weight", g.idx_key_dim, WeightKind::F32, Family::Qsa},
+        {"indexer.k_norm.weight", g.idx_key_dim, WeightKind::F32, Family::Qsa},
     };
     for (const Want1& w : want1) {
-        if (w.qsa_only && !qsa) continue;
-        if (w.gdn_only && qsa) continue;
-        const WeightRef* r = v.get(w.suffix);
-        if (!r) {
-            err = "layer " + std::to_string(layer) + ": missing " + v.name(w.suffix);
+        if (!family_matches(w.family, qsa)) continue;
+        const WeightRef* r = require_tensor(v, w.suffix, err);
+        if (r == nullptr) return false;
+        if (w.elements <= 0) {
+            err = "layer " + std::to_string(layer) + ": invalid required elements for " + v.name(w.suffix);
             return false;
         }
         if (r->elements != w.elements) return fail(err, v, w.suffix, "elements", r->elements, w.elements);
+        const uint64_t elem_bytes = (w.kind == WeightKind::Bf16InF32) ? 2ULL : 4ULL;
+        uint64_t want_bytes = 0;
+        if (!checked_mul_u64((uint64_t) w.elements, elem_bytes, want_bytes) ||
+            want_bytes > kRx7800XtSafeHipCapBytes) {
+            err = "layer " + std::to_string(layer) + ": byte size overflow for " + v.name(w.suffix);
+            return false;
+        }
         if (r->kind != w.kind) {
-            // The byte count is what makes this a REAL check and not a label: a 4 B/elem tensor holds
-            // `elements * 4`, a 2 B/elem one holds `elements * 2`, and a consumer reading it as the wrong one
-            // walks off the end.
-            const uint64_t want_bytes = (uint64_t) w.elements *
-                                        (w.kind == WeightKind::Bf16InF32 ? 2u : 4u);
             char buf[512];
             std::snprintf(buf, sizeof buf,
                           "layer %lld: %s is engine form %d (%llu B), the kernels read it as form %d (%llu B)",
@@ -135,18 +152,24 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
 }  // namespace
 
 std::string LayerView::name(const char* suffix) const {
-    return "blk." + std::to_string(layer_) + "." + suffix;
+    return "blk." + std::to_string(layer_) + "." + (suffix ? suffix : "");
 }
 
 bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err) {
-    if (layer < 0 || layer >= g.n_layers) {
-        err = "layer " + std::to_string(layer) + " is outside 0.." + std::to_string(g.n_layers - 1);
+    if (g.n_layers <= 0 || layer < 0 || layer >= g.n_layers) {
+        err = g.n_layers <= 0
+                  ? "geometry has non-positive layer count"
+                  : "layer " + std::to_string(layer) + " is outside 0.." + std::to_string(g.n_layers - 1);
         return false;
     }
     return check_one(table, g, layer, err);
 }
 
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err) {
+    if (g.n_layers <= 0) {
+        err = "geometry has non-positive layer count";
+        return false;
+    }
     int64_t n_qsa = 0, n_gdn = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (!check_one(table, g, l, err)) return false;
@@ -156,9 +179,6 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
             ++n_gdn;
         }
     }
-    // The split is derived twice over in `docs/semantics.md` - the interval and an explicit ratio array -
-    // and both give 36 GDN and 12 QSA.  Counting them here is the check that the LAYER TYPE PREDICATE and
-    // the pack agree, which no per-tensor shape check can see.
     if (n_qsa != g.n_qsa_layers() || n_gdn != g.n_gdn_layers()) {
         char buf[256];
         std::snprintf(buf, sizeof buf, "layer split is %lld QSA / %lld GDN, the geometry says %lld / %lld",

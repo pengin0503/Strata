@@ -17,6 +17,13 @@
 #error "act_avx512.cpp needs AVX-512 F, BW, and VL"
 #endif
 
+// GCC <= 12 <avx512fintrin.h> implements _mm512_undefined_* as `__Y = __Y`, triggering -W(maybe-)uninitialized under -Werror.
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+
 namespace strata::quant {
 namespace avx512 {
 
@@ -30,9 +37,42 @@ static inline int q8k_ctz32_avx512(unsigned int m) {
 #endif
 }
 
+static inline float zmm_hmax_abs_pair(__m512 v0, __m512 v1, __m512 absm) {
+    const __m512 max_abs = _mm512_max_ps(_mm512_and_ps(v0, absm), _mm512_and_ps(v1, absm));
+    return _mm512_reduce_max_ps(max_abs);
+}
+
+static inline __m512i zmm_scale_round_i32(__m512 v, __m512 mul) {
+    return _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+}
+
+static inline __m512i zmm_concat_i128x4(__m128i b0, __m128i b1, __m128i b2, __m128i b3) {
+    const __m256i lo = _mm256_inserti128_si256(_mm256_castsi128_si256(b0), b1, 1);
+    const __m256i hi = _mm256_inserti128_si256(_mm256_castsi128_si256(b2), b3, 1);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+static inline void store_q8k_bsums4(int16_t* dst, __m512i p512, __m512i sign80, __m512i zero) {
+    // Compute all 4 16-byte signed sub-block sums in one ZMM VPSADBW
+    const __m512i sad = _mm512_sad_epu8(_mm512_xor_si512(p512, sign80), zero);
+    const __m256i slo = _mm512_castsi512_si256(sad);
+    const __m256i shi = _mm512_extracti64x4_epi64(sad, 1);
+    const __m128i s[4] = {
+        _mm256_castsi256_si128(slo),
+        _mm256_extracti128_si256(slo, 1),
+        _mm256_castsi256_si128(shi),
+        _mm256_extracti128_si256(shi, 1),
+    };
+    for (int lane = 0; lane < 4; ++lane) {
+        dst[lane] = (int16_t) (_mm_cvtsi128_si32(s[lane]) + _mm_extract_epi32(s[lane], 2) - 2048);
+    }
+}
+
 void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
+    if (k <= 0) return;
+
     const int64_t nb = k / QK8_0;
     block_q8_0* STRATA_RESTRICT y = (block_q8_0*) vy;
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
@@ -42,30 +82,24 @@ void quantize_q8_0_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const __m512 v0 = _mm512_loadu_ps(x);
         const __m512 v1 = _mm512_loadu_ps(x + 16);
 
-        const __m512 maxAbs = _mm512_max_ps(_mm512_and_ps(v0, absm), _mm512_and_ps(v1, absm));
-        const __m256 m8 = _mm256_max_ps(_mm512_castps512_ps256(maxAbs), _mm512_extractf32x8_ps(maxAbs, 1));
-        __m128 m4 = _mm_max_ps(_mm256_extractf128_ps(m8, 1), _mm256_castps256_ps128(m8));
-        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
-        const float maxScalar = _mm_cvtss_f32(m4);
-
-        const float d = maxScalar / 127.f;
+        const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
+        const float d = max_scalar / 127.f;
         y[i].d = f2h(d);
-        const float id = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+        const float id = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
         const __m512 mul = _mm512_set1_ps(id);
 
-        const __m512 r0 = _mm512_roundscale_ps(_mm512_mul_ps(v0, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        const __m512 r1 = _mm512_roundscale_ps(_mm512_mul_ps(v1, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        const __m128i b0 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(r0));
-        const __m128i b1 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(r1));
-        _mm_storeu_si128((__m128i*) (y[i].qs + 0), b0);
-        _mm_storeu_si128((__m128i*) (y[i].qs + 16), b1);
+        const __m512i i0 = zmm_scale_round_i32(v0, mul);
+        const __m512i i1 = zmm_scale_round_i32(v1, mul);
+        _mm_storeu_si128((__m128i*) (y[i].qs +  0), _mm512_cvtsepi32_epi8(i0));
+        _mm_storeu_si128((__m128i*) (y[i].qs + 16), _mm512_cvtsepi32_epi8(i1));
     }
 }
 
 void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(QK8_1 == 32);
     assert(k % QK8_1 == 0);
+    if (k <= 0) return;
+
     const int64_t nb = k / QK8_1;
     block_q8_1* STRATA_RESTRICT y = (block_q8_1*) vy;
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
@@ -75,29 +109,25 @@ void quantize_q8_1_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         const __m512 v0 = _mm512_loadu_ps(x);
         const __m512 v1 = _mm512_loadu_ps(x + 16);
 
-        const __m512 maxAbs = _mm512_max_ps(_mm512_and_ps(v0, absm), _mm512_and_ps(v1, absm));
-        const __m256 m8 = _mm256_max_ps(_mm512_castps512_ps256(maxAbs), _mm512_extractf32x8_ps(maxAbs, 1));
-        __m128 m4 = _mm_max_ps(_mm256_extractf128_ps(m8, 1), _mm256_castps256_ps128(m8));
-        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
-        const float maxScalar = _mm_cvtss_f32(m4);
-
-        const float d = maxScalar / 127.f;
+        const float max_scalar = zmm_hmax_abs_pair(v0, v1, absm);
+        const float d = max_scalar / 127.f;
         y[i].d = f2h(d);
-        const float id = (maxScalar != 0.0f) ? 127.f / maxScalar : 0.0f;
+        const float id = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
         const __m512 mul = _mm512_set1_ps(id);
 
-        const __m512i i0 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v0, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        const __m512i i1 = _mm512_cvtps_epi32(_mm512_roundscale_ps(_mm512_mul_ps(v1, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m512i i0 = zmm_scale_round_i32(v0, mul);
+        const __m512i i1 = zmm_scale_round_i32(v1, mul);
         const int sumi = _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
         y[i].s = f2h(d * (float) sumi);
-        _mm_storeu_si128((__m128i*) (y[i].qs + 0), _mm512_cvtsepi32_epi8(i0));
+        _mm_storeu_si128((__m128i*) (y[i].qs +  0), _mm512_cvtsepi32_epi8(i0));
         _mm_storeu_si128((__m128i*) (y[i].qs + 16), _mm512_cvtsepi32_epi8(i1));
     }
 }
 
 void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     assert(k % QK_K == 0);
+    if (k <= 0) return;
+
     block_q8_K* STRATA_RESTRICT y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
 
@@ -111,13 +141,13 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
         if (i + 1 < nb) {
-            _mm_prefetch((const char*) (x + QK_K), _MM_HINT_T0);
-            _mm_prefetch((const char*) (x + QK_K + 64), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x + QK_K +   0), _MM_HINT_T0);
+            _mm_prefetch((const char*) (x + QK_K +  64), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + QK_K + 128), _MM_HINT_T0);
             _mm_prefetch((const char*) (x + QK_K + 192), _MM_HINT_T0);
         }
 
-        // 4x ZMM max(abs(x)): 4 iterations cover all 256 floats
+        // 4x ZMM max(abs(x)): 4 iterations cover all 256 floats across Zen 5 dual 512-bit pipes
         __m512 m0 = _mm512_setzero_ps();
         __m512 m1 = _mm512_setzero_ps();
         __m512 m2 = _mm512_setzero_ps();
@@ -128,8 +158,7 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
             m2 = _mm512_max_ps(m2, _mm512_and_ps(_mm512_loadu_ps(x + j + 32), absm));
             m3 = _mm512_max_ps(m3, _mm512_and_ps(_mm512_loadu_ps(x + j + 48), absm));
         }
-        const __m512 m = _mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3));
-        const float amax = _mm512_reduce_max_ps(m);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3)));
         if (!amax) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
@@ -161,32 +190,21 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
 #endif
                 const __m512 t = _mm512_add_ps(p, magic);
                 const __m512i vi = _mm512_min_epi32(_mm512_sub_epi32(_mm512_and_si512(_mm512_castps_si512(t), mant), off), c127);
-                // VPMOVDB truncates each int32 to its low 8 bits in exact order (matches int8_t qs = MIN(127, v))
                 b[q] = _mm512_cvtepi32_epi8(vi);
             }
-            const __m256i p256_lo = _mm256_inserti128_si256(_mm256_castsi128_si256(b[0]), b[1], 1);
-            const __m256i p256_hi = _mm256_inserti128_si256(_mm256_castsi128_si256(b[2]), b[3], 1);
-            const __m512i p512 = _mm512_inserti64x4(_mm512_castsi256_si512(p256_lo), p256_hi, 1);
+            const __m512i p512 = zmm_concat_i128x4(b[0], b[1], b[2], b[3]);
             _mm512_storeu_si512((__m512i*) (y[i].qs + j), p512);
-
-            // Compute all 4 16-byte signed sub-block sums in one ZMM VPSADBW
-            const __m512i sad = _mm512_sad_epu8(_mm512_xor_si512(p512, sign80), zero);
-            const __m256i slo = _mm512_castsi512_si256(sad);
-            const __m256i shi = _mm512_extracti64x4_epi64(sad, 1);
-            const __m128i s0 = _mm256_castsi256_si128(slo);
-            const __m128i s1 = _mm256_extracti128_si256(slo, 1);
-            const __m128i s2 = _mm256_castsi256_si128(shi);
-            const __m128i s3 = _mm256_extracti128_si256(shi, 1);
-            y[i].bsums[j / 16 + 0] = (int16_t) (_mm_cvtsi128_si32(s0) + _mm_extract_epi32(s0, 2) - 2048);
-            y[i].bsums[j / 16 + 1] = (int16_t) (_mm_cvtsi128_si32(s1) + _mm_extract_epi32(s1, 2) - 2048);
-            y[i].bsums[j / 16 + 2] = (int16_t) (_mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 2) - 2048);
-            y[i].bsums[j / 16 + 3] = (int16_t) (_mm_cvtsi128_si32(s3) + _mm_extract_epi32(s3, 2) - 2048);
+            store_q8k_bsums4(y[i].bsums + j / 16, p512, sign80, zero);
         }
         y[i].d = 1 / iscale;
     }
 }
 
 }  // namespace avx512
+
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic pop
+#endif
 
 namespace {
 const ActKernel kTable[] = {

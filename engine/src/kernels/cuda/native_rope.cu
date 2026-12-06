@@ -1,32 +1,16 @@
 // Numerical contract: pinned ggml/src/ggml-cuda/rope.cu, rope_multi/rope_yarn.
-// Text positions are equal across the four IMRoPE sections, so section routing
-// reduces to the one position associated with each contiguous row.
-// MIT License
-//
-// Copyright (c) 2023-2026 The ggml authors
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// PR #19 Wave 3 (W3-03): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
+// 64-bit 1M-context row/pair indexing, deduplicated warp_sum, rope_cs & dispatch helpers (Delta-KLD = 0).
+// MIT License - Copyright (c) 2023-2026 The ggml authors
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software.
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -35,69 +19,103 @@
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
-bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
-    auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_rope RDNA3/RDNA4 path requires Wave32");
+#endif
+#if defined(__gfx1101__)
+#define STRATA_ROPE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_ROPE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
+#endif
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        v += __shfl_xor_sync(kWarpFullMask, v, offset, 32);
+    return v;
+}
+
+template <bool TAB>
+__device__ __forceinline__ void rope_cs(int pos, int pair, float theta_scale, float freq_scale,
+                                        float corr_low, float corr_high, float ext_factor, float mscale,
+                                        const int32_t* mtab, const RopeTab& rt, float& c, float& s) {
+    const int eff_pos = mrope_pos(mtab, pos, pair);
+    if (!(TAB && rope_tab_cs(rt, eff_pos, pair, c, s))) {
+        const float theta_extrap = eff_pos * powf(theta_scale, float(pair));
+        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+    }
+}
+
+bool overlaps(const void* a, std::size_t an, const void* b, std::size_t bn) {
+    const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
     return x <= y ? y - x < an : x - y < bn;
 }
-// TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
-// no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
-// with it merely skipped at run time, the compiled default path changed its results).
+void check_cuda_launch() {
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#define STRATA_DISPATCH_TAB(HAS_TAB, KERNEL, GRID, BLOCK, ST, ...) \
+    do { if (HAS_TAB) KERNEL<true><<<GRID, BLOCK, 0, ST>>>(__VA_ARGS__); \
+         else KERNEL<false><<<GRID, BLOCK, 0, ST>>>(__VA_ARGS__); } while (0)
+
 template <bool TAB>
+STRATA_ROPE_LAUNCH_BOUNDS(128, 2)
 __global__ void apply(const float* x, float* out, int rows, int width,
                       int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
                       float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
-    const int row = blockIdx.y;
-    const int pair = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = int64_t(blockIdx.y);
+    const int64_t pair = int64_t(blockIdx.x) * blockDim.x + int64_t(threadIdx.x);
     if (row >= rows || pair >= width / 2) return;
-    const size_t start = size_t(row) * width;
+    const std::size_t start = std::size_t(row) * std::size_t(width);
     if (pair >= n_rot / 2) {
         if (x != out) {
-            out[start + 2 * pair] = x[start + 2 * pair];
-            out[start + 2 * pair + 1] = x[start + 2 * pair + 1];
+            out[start + std::size_t(2 * pair)] = x[start + std::size_t(2 * pair)];
+            out[start + std::size_t(2 * pair + 1)] = x[start + std::size_t(2 * pair + 1)];
         }
         return;
     }
     float c, s;
-    if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
-    }
-    const float a = x[start + pair], b = x[start + pair + n_rot / 2];
-    out[start + pair] = a * c - b * s;
-    out[start + pair + n_rot / 2] = a * s + b * c;
+    rope_cs<TAB>(positions[row], int(pair), theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c, s);
+    const std::size_t p = std::size_t(pair), half = std::size_t(n_rot / 2);
+    const float a = x[start + p], b = x[start + p + half];
+    out[start + p] = a * c - b * s;
+    out[start + p + half] = a * s + b * c;
 }
 
 template <bool TAB>
+STRATA_ROPE_LAUNCH_BOUNDS(256, 2)
 __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
                                  float ext_factor, float mscale, const int* positions,
                                  const int32_t* mtab, RopeTab rt) {
     const int tid = threadIdx.x;
-    const int row = blockIdx.x;
-    const float* in_row = x + size_t(row) * in_stride;
-    float* out_row = out + size_t(row) * n_cols;
+    const int64_t row = int64_t(blockIdx.x);
+    const float* in_row = x + std::size_t(row) * std::size_t(in_stride);
+    float* out_row = out + std::size_t(row) * std::size_t(n_cols);
     float partial = 0.0f;
-    for (size_t col = tid; col < size_t(n_cols); col += 256) {
+    for (std::size_t col = std::size_t(tid); col < std::size_t(n_cols); col += 256) {
         const float xv = in_row[col];
         partial += xv * xv;
     }
     const int half_rot = n_rot / 2;
     const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
-    const float x_hi  = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
+    const float x_hi = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
     __shared__ float sums[32];
-#pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
+    static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes, "norm_rope_kernel LDS exceeds gfx1101 64 KB/CU");
+    partial = warp_sum(partial);
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
     __syncthreads();
-    partial = lane < 256 / 32 ? sums[lane] : 0.0f;
-#pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
+    partial = warp_sum(lane < (256 / 32) ? sums[lane] : 0.0f);
+    const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
+    const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
     if (tid >= n_rot && tid < n_cols) {
         out_row[tid] = (scale * x_tid) * gamma[tid];
     } else if (tid < half_rot) {
@@ -109,28 +127,21 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
 #endif
         float c, s;
-        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-            const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
-        }
-        float bs = b * s;
-        float bc = b * c;
+        rope_cs<TAB>(positions[row], pair, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, c, s);
+        float bs = b * s, bc = b * c;
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
         asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
         asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
 #endif
         out_row[pair] = fmaf(a, c, -bs);
 #if defined(__HIP_DEVICE_COMPILE__)
-        // HIP contracts apply's `a * s + b * c` as fma(b, c, a * s); match it (rope_parity check 6)
         out_row[pair + half_rot] = fmaf(b, c, a * s);
 #else
         out_row[pair + half_rot] = fmaf(a, s, bc);
 #endif
     }
 }
-}
-// one table per device (a layer split runs the rope kernels on several): set and read for the current device
-namespace {
+
 constexpr int kMropeDevices = 64;
 std::atomic<const int32_t*> mrope_tab[kMropeDevices] = {};
 int mrope_dev() {
@@ -138,22 +149,13 @@ int mrope_dev() {
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kMropeDevices) d = 0;
     return d;
 }
-}  // namespace
-void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
-const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
-namespace {
-// #280: the float64 angle table of each device, set at session init (before any graph is captured)
-struct RopeReg {
-    RopeTab tab;
-    RopeScaling scaling;
-};
+struct RopeReg { RopeTab tab; RopeScaling scaling; };
 RopeReg rope_tab[kMropeDevices] = {};
 bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
     return a.type == b.type && a.freq_base == b.freq_base && a.factor == b.factor && a.freq_scale_in == b.freq_scale_in &&
            a.orig_ctx == b.orig_ctx && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
            a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
 }
-// opt-in: STRATA_ROPE_TABLE=1 (the table's angles differ from the fast-math ones in the last bits, so outputs move)
 bool rope_table_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_ROPE_TABLE");
@@ -161,12 +163,19 @@ bool rope_table_enabled() {
     }();
     return on;
 }
-}  // namespace
+struct RopeLaunchCtx { float theta_scale; RopeKernelArgs k; RopeTab rt; const int32_t* mtab; cudaStream_t st; };
+RopeLaunchCtx make_rope_ctx(const RopeScaling& scaling, int n_rot, void* stream) {
+    return {powf((float) scaling.freq_base, -2.0f / n_rot), scaling.kernel_args(n_rot),
+            rope_table_for(scaling), mrope_table(), static_cast<cudaStream_t>(stream)};
+}
+} // namespace
+
+void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
+const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }
 void rope_table_release(const float* cos_tab) {
-    // every device's entry that points at it (the caller may free it from another current device)
     for (RopeReg& r : rope_tab)
         if (cos_tab != nullptr && r.tab.cos == cos_tab) r = RopeReg{};
 }
@@ -182,7 +191,7 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
 #if defined(__HIPCC__)
-        const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
+        const char* v = std::getenv("STRATA_NORM_ROPE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
 #else
         return true;
@@ -194,32 +203,22 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,
                        int n_rot, const RopeScaling& scaling, const int* positions, void* stream) {
     if (!x || !out || !positions || !stream || rows < 1 || rows > 65535 ||
-        (head_dim != 128 && head_dim != 256) || n_rot != 64 ||
-        rope_scaling_invalid(scaling) != nullptr ||
-        reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(out) % 4 ||
-        reinterpret_cast<uintptr_t>(positions) % 4) {
+        (head_dim != 128 && head_dim != 256) || n_rot != 64 || rope_scaling_invalid(scaling) != nullptr ||
+        reinterpret_cast<std::uintptr_t>(x) % 4 || reinterpret_cast<std::uintptr_t>(out) % 4 ||
+        reinterpret_cast<std::uintptr_t>(positions) % 4)
         throw std::invalid_argument("native RoPE requires aligned F32 rows, width 128/256, rotation 64, valid base/scaling and explicit stream");
-    }
-    const size_t bytes = size_t(rows) * head_dim * sizeof(float);
+    const std::size_t bytes = std::size_t(rows) * std::size_t(head_dim) * sizeof(float);
+    const std::size_t pos_bytes = std::size_t(rows) * sizeof(int);
     if ((x != out && overlaps(x, bytes, out, bytes)) ||
-        overlaps(positions, size_t(rows) * sizeof(int), out, bytes) ||
-        overlaps(positions, size_t(rows) * sizeof(int), x, bytes)) {
+        overlaps(positions, pos_bytes, out, bytes) || overlaps(positions, pos_bytes, x, bytes))
         throw std::invalid_argument("native RoPE buffers partially overlap");
-    }
-    // Match pinned host-side float powf before device fast powf/trigonometry.
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
-    const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
-    const RopeTab rt = rope_table_for(scaling);
+    const auto ctx = make_rope_ctx(scaling, n_rot, stream);
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
-    const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), rows);
-    if (rt.cos != nullptr)
-        apply<true><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
-    else
-        apply<false><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), unsigned(rows));
+    STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, apply, grid, threads, ctx.st, x, out, rows, head_dim, n_rot, ctx.theta_scale,
+        ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+        positions, ctx.mtab, ctx.rt);
+    check_cuda_launch();
 }
 
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
@@ -227,24 +226,15 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
                               const RopeScaling& scaling, const int* positions, void* stream) {
     if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
         (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
-        !std::isfinite(epsilon) || epsilon < 0.0f ||
-        rope_scaling_invalid(scaling) != nullptr ||
-        reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(gamma) % 4 ||
-        reinterpret_cast<uintptr_t>(out) % 4 || reinterpret_cast<uintptr_t>(positions) % 4) {
+        !std::isfinite(epsilon) || epsilon < 0.0f || rope_scaling_invalid(scaling) != nullptr ||
+        reinterpret_cast<std::uintptr_t>(x) % 4 || reinterpret_cast<std::uintptr_t>(gamma) % 4 ||
+        reinterpret_cast<std::uintptr_t>(out) % 4 || reinterpret_cast<std::uintptr_t>(positions) % 4)
         throw std::invalid_argument("native_qsa_rms_norm_rope: invalid arguments");
-    }
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
-    const RopeKernelArgs k = scaling.kernel_args(n_rot);
-    const RopeTab rt = rope_table_for(scaling);
-    if (rt.cos != nullptr)
-        norm_rope_kernel<true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
-    else
-        norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    const auto ctx = make_rope_ctx(scaling, n_rot, stream);
+    STRATA_DISPATCH_TAB(ctx.rt.cos != nullptr, norm_rope_kernel, unsigned(rows), 256, ctx.st,
+        x, in_stride, gamma, out, head_dim, n_rot, epsilon, ctx.theta_scale,
+        ctx.k.freq_scale, ctx.k.corr_low, ctx.k.corr_high, ctx.k.ext_factor, ctx.k.attn_factor,
+        positions, ctx.mtab, ctx.rt);
+    check_cuda_launch();
 }
-}
+} // namespace strata::kernels

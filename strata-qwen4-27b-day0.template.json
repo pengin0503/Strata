@@ -1,0 +1,28 @@
+{
+  "name": "Qwen4-27B-Day0-RX7800XT",
+  "family": "qwen4",
+  "arch": "qwen4_27b_dense",
+  "exe": "K:\\Strata\\build-q4-27b\\Release\\strata.exe",
+  "env": {
+    "HIP_VISIBLE_DEVICES": "0",
+    "STRATA_V8_MULTIMODEL": "1",
+    "STRATA_Q4_27B_DAY0": "1",
+    "STRATA_QWEN4_JA_PROXY": "0",
+    "STRATA_WDDM_VRAM_SUPERVISOR": "0",
+    "STRATA_GFX1101_DECODE_BUNDLE": "0",
+    "STRATA_MMVF_WAVE": "0",
+    "STRATA_Q8_WAVE": "0"
+  },
+  "args": [
+    "--serve",
+    "--pack", "K:\\Qwen4-27B\\pack-q4-27b",
+    "--native", "K:\\Qwen4-27B\\qwen4-27b-trunk.gguf",
+    "--native-dense-gguf", "K:\\Qwen4-27B\\qwen4-27b-trunk.gguf",
+    "--prefill", "8192",
+    "--max-context", "131072",
+    "--kv", "int8",
+    "--vram-reserve-mib", "512",
+    "--spec", "2"
+  ],
+  "notes": "Day-0 Ready preset for Qwen4-27B on stock RX 7800 XT (16 GB VRAM / 32 GB DDR5). GPU_MAX_HW_QUEUES intentionally omitted per Wave 16-24 findings; Wave 21 auto-pin cap applies at 128K+."
+}

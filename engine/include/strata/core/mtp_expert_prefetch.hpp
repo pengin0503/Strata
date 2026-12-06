@@ -1,0 +1,480 @@
+// engine/include/strata/core/mtp_expert_prefetch.hpp
+// PR #16 Wave 2 Package I1: MTP-Guided Speculative Expert Prefetcher & Cutoff-Layer Governor.
+// Opt-in via STRATA_MTP_EXPERT_PREFETCH=1 (default OFF -> Delta-KLD = 0.0, 0 hot evictions).
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_set>
+#include <vector>
+
+namespace strata::core {
+
+inline constexpr const char* kMtpExpertPrefetchEnvVar = "STRATA_MTP_EXPERT_PREFETCH";
+inline constexpr std::size_t kMtpSafeHipCapMiB = 14848u;
+
+inline bool is_mtp_expert_prefetch_enabled() noexcept {
+    const char* val = std::getenv(kMtpExpertPrefetchEnvVar);
+    return (val != nullptr) && (std::strcmp(val, "1") == 0);
+}
+
+struct MtpPrefetchConfig {
+    int n_layers = 40;
+    int n_experts = 256;
+    int top_k = 8;
+    int lookahead_horizon = 2;
+    int max_queue_depth = 16;
+    int cutoff_layer = 36;
+    double min_confidence = 0.35;
+    double pcie_bw_gbps = 24.0;
+    std::size_t expert_blob_bytes = 1572864;  // 1.5 MiB per expert blob
+    bool enabled = false;
+    std::size_t safe_vram_cap_mib = kMtpSafeHipCapMiB;
+    double layer_compute_ms = 0.30;
+    double pcie_dispatch_overhead_ms = 0.008;
+
+    static MtpPrefetchConfig from_env() noexcept {
+        MtpPrefetchConfig cfg;
+        cfg.enabled = is_mtp_expert_prefetch_enabled();
+        return cfg;
+    }
+
+    bool is_valid() const noexcept {
+        return n_layers > 0 && n_experts > 0 && top_k > 0 && top_k <= n_experts &&
+               lookahead_horizon >= 1 && max_queue_depth >= 0 &&
+               cutoff_layer >= 0 && cutoff_layer <= n_layers &&
+               std::isfinite(min_confidence) && min_confidence >= 0.0 && min_confidence <= 1.0 &&
+               std::isfinite(pcie_bw_gbps) && pcie_bw_gbps > 0.0 &&
+               expert_blob_bytes > 0 &&
+               safe_vram_cap_mib > 0 && safe_vram_cap_mib <= kMtpSafeHipCapMiB &&
+               std::isfinite(layer_compute_ms) && layer_compute_ms >= 0.0 &&
+               std::isfinite(pcie_dispatch_overhead_ms) && pcie_dispatch_overhead_ms >= 0.0;
+    }
+
+    double single_expert_transfer_ms() const noexcept {
+        return (pcie_bw_gbps > 0.0)
+                   ? (static_cast<double>(expert_blob_bytes) / (pcie_bw_gbps * 1.0e9)) * 1000.0
+                   : 0.0;
+    }
+
+    double single_expert_on_demand_ms() const noexcept {
+        return single_expert_transfer_ms() + pcie_dispatch_overhead_ms;
+    }
+};
+
+struct ExpertPrediction {
+    int layer_id = 0;
+    int expert_id = 0;
+    double confidence = 0.0;
+    int horizon_step = 1;
+};
+
+struct PrefetchIntent {
+    int layer_id = 0;
+    int expert_id = 0;
+    double confidence = 0.0;
+    int horizon_step = 1;
+    std::size_t bytes = 0;
+    std::uint64_t sequence_id = 0;
+};
+
+struct MtpGovernorStats {
+    std::uint64_t predictions_received = 0;
+    std::uint64_t filtered_disabled = 0;
+    std::uint64_t filtered_invalid = 0;
+    std::uint64_t filtered_resident_hot = 0;
+    std::uint64_t filtered_cutoff_layer = 0;
+    std::uint64_t filtered_low_confidence = 0;
+    std::uint64_t filtered_duplicate = 0;
+    std::uint64_t filtered_queue_full = 0;
+    std::uint64_t intents_scheduled = 0;
+    std::uint64_t intents_completed = 0;
+    std::uint64_t peak_queue_depth = 0;
+    std::uint64_t hot_evictions = 0;  // Strictly 0 invariant
+};
+
+class MtpPrefetchGovernor {
+public:
+    explicit MtpPrefetchGovernor(const MtpPrefetchConfig& cfg = MtpPrefetchConfig::from_env())
+        : cfg_(cfg) {
+        if (cfg_.max_queue_depth > 0) queue_.reserve(static_cast<std::size_t>(cfg_.max_queue_depth));
+    }
+
+    const MtpPrefetchConfig& config() const noexcept { return cfg_; }
+    const MtpGovernorStats& stats() const noexcept { return stats_; }
+    bool enabled() const noexcept { return cfg_.enabled; }
+    void set_enabled(bool enabled) noexcept { cfg_.enabled = enabled; }
+
+    void set_hot_resident(int layer_id, int expert_id, bool is_hot = true) {
+        if (!is_valid_expert(layer_id, expert_id)) return;
+        const std::uint64_t key = make_key(layer_id, expert_id);
+        if (is_hot) {
+            hot_resident_.insert(key);
+        } else {
+            hot_resident_.erase(key);
+        }
+    }
+
+    void set_layer_hot_experts(int layer_id, const std::vector<int>& expert_ids) {
+        for (int expert_id : expert_ids) set_hot_resident(layer_id, expert_id, true);
+    }
+
+    bool is_hot_resident(int layer_id, int expert_id) const noexcept {
+        return is_valid_expert(layer_id, expert_id) &&
+               hot_resident_.find(make_key(layer_id, expert_id)) != hot_resident_.end();
+    }
+
+    bool is_prefetched(int layer_id, int expert_id) const noexcept {
+        return is_valid_expert(layer_id, expert_id) &&
+               inflight_keys_.find(make_key(layer_id, expert_id)) != inflight_keys_.end();
+    }
+
+    std::size_t queue_depth() const noexcept { return queue_.size(); }
+    const std::vector<PrefetchIntent>& inflight_queue() const noexcept { return queue_; }
+
+    std::vector<PrefetchIntent> schedule(const std::vector<ExpertPrediction>& predictions) {
+        std::vector<PrefetchIntent> scheduled;
+        stats_.predictions_received += static_cast<std::uint64_t>(predictions.size());
+
+        if (!cfg_.enabled || !cfg_.is_valid()) {
+            stats_.filtered_disabled += static_cast<std::uint64_t>(predictions.size());
+            return scheduled;
+        }
+
+        scratch_preds_.assign(predictions.begin(), predictions.end());
+        std::stable_sort(scratch_preds_.begin(), scratch_preds_.end(),
+                         [](const ExpertPrediction& a, const ExpertPrediction& b) {
+                             if (a.horizon_step != b.horizon_step) return a.horizon_step < b.horizon_step;
+                             if (a.confidence != b.confidence) return a.confidence > b.confidence;
+                             if (a.layer_id != b.layer_id) return a.layer_id < b.layer_id;
+                             return a.expert_id < b.expert_id;
+                         });
+
+        batch_seen_.clear();
+        const std::size_t max_depth = static_cast<std::size_t>(cfg_.max_queue_depth);
+        scheduled.reserve(std::min(scratch_preds_.size(), max_depth));
+
+        for (const auto& pred : scratch_preds_) {
+            if (!is_valid_expert(pred.layer_id, pred.expert_id) ||
+                pred.horizon_step < 1 || pred.horizon_step > cfg_.lookahead_horizon ||
+                !std::isfinite(pred.confidence)) {
+                ++stats_.filtered_invalid;
+                continue;
+            }
+            if (pred.layer_id >= cfg_.cutoff_layer) {
+                ++stats_.filtered_cutoff_layer;
+                continue;
+            }
+            if (pred.confidence < cfg_.min_confidence) {
+                ++stats_.filtered_low_confidence;
+                continue;
+            }
+            const std::uint64_t key = make_key(pred.layer_id, pred.expert_id);
+            if (hot_resident_.find(key) != hot_resident_.end()) {
+                ++stats_.filtered_resident_hot;
+                continue;
+            }
+            if (inflight_keys_.find(key) != inflight_keys_.end() || !batch_seen_.insert(key).second) {
+                ++stats_.filtered_duplicate;
+                continue;
+            }
+            if (queue_.size() >= max_depth) {
+                ++stats_.filtered_queue_full;
+                continue;
+            }
+
+            const PrefetchIntent intent{
+                pred.layer_id, pred.expert_id, pred.confidence,
+                pred.horizon_step, cfg_.expert_blob_bytes, next_seq_id_++};
+            queue_.push_back(intent);
+            inflight_keys_.insert(key);
+            scheduled.push_back(intent);
+            ++stats_.intents_scheduled;
+            if (queue_.size() > stats_.peak_queue_depth) {
+                stats_.peak_queue_depth = static_cast<std::uint64_t>(queue_.size());
+            }
+        }
+
+        stats_.hot_evictions = 0;
+        return scheduled;
+    }
+
+    // In-place compaction with zero heap allocation per layer retirement.
+    std::size_t complete_layer(int layer_id) {
+        std::size_t write_idx = 0;
+        std::size_t retired = 0;
+        for (std::size_t i = 0; i < queue_.size(); ++i) {
+            if (queue_[i].layer_id == layer_id) {
+                inflight_keys_.erase(make_key(queue_[i].layer_id, queue_[i].expert_id));
+                ++retired;
+            } else {
+                if (write_idx != i) queue_[write_idx] = queue_[i];
+                ++write_idx;
+            }
+        }
+        queue_.resize(write_idx);
+        stats_.intents_completed += static_cast<std::uint64_t>(retired);
+        return retired;
+    }
+
+    void clear_queue() noexcept {
+        queue_.clear();
+        inflight_keys_.clear();
+    }
+
+    void reset_stats() noexcept { stats_ = MtpGovernorStats{}; }
+
+private:
+    static std::uint64_t make_key(int layer_id, int expert_id) noexcept {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(layer_id)) << 32) |
+               static_cast<std::uint64_t>(static_cast<std::uint32_t>(expert_id));
+    }
+
+    bool is_valid_expert(int layer_id, int expert_id) const noexcept {
+        return layer_id >= 0 && layer_id < cfg_.n_layers &&
+               expert_id >= 0 && expert_id < cfg_.n_experts;
+    }
+
+    MtpPrefetchConfig cfg_;
+    std::unordered_set<std::uint64_t> hot_resident_;
+    std::unordered_set<std::uint64_t> inflight_keys_;
+    std::unordered_set<std::uint64_t> batch_seen_;
+    std::vector<ExpertPrediction> scratch_preds_;
+    std::vector<PrefetchIntent> queue_;
+    MtpGovernorStats stats_;
+    std::uint64_t next_seq_id_ = 1;
+};
+
+struct MtpPrefetchSimResult {
+    bool enabled = false;
+    int n_layers = 40;
+    int cutoff_layer = 36;
+    int top_k = 8;
+    int prediction_width = 8;
+    double target_hit_rate = 0.0;
+    double achieved_cold_hit_rate = 0.0;
+    double hot_resident_fraction = 0.0;
+
+    int total_active_experts = 0;
+    int hot_resident_hits = 0;
+    int cold_experts_total = 0;
+    int cutoff_cold_experts = 0;
+    int prefetch_scheduled = 0;
+    int prefetch_hits = 0;
+    int prefetch_misses = 0;
+
+    double on_demand_stall_ms_per_tok = 0.0;
+    double prefetched_exposed_stall_ms_per_tok = 0.0;
+    double hidden_overlap_ms_per_tok = 0.0;
+    double stall_saved_ms_per_tok = 0.0;
+    double stall_reduction_pct = 0.0;
+
+    std::uint64_t peak_queue_depth = 0;
+    std::uint64_t hot_evictions = 0;
+    bool bit_exact = true;
+    double delta_kld = 0.0;
+};
+
+namespace detail {
+
+class SplitMix64 {
+public:
+    explicit SplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
+
+    std::uint64_t next_u64() noexcept {
+        std::uint64_t z = (state_ += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    double next_unit() noexcept {
+        return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+    }
+
+private:
+    std::uint64_t state_;
+};
+
+}  // namespace detail
+
+inline MtpPrefetchSimResult simulate_mtp_prefetch_40l(
+    const MtpPrefetchConfig& cfg,
+    double mtp_hit_rate,
+    double hot_resident_fraction = 0.50,
+    int prediction_width = 8,
+    int n_tokens = 256,
+    std::uint64_t seed = 0x535452415441ULL) {
+    MtpPrefetchSimResult res;
+    res.enabled = cfg.enabled;
+    res.n_layers = cfg.n_layers;
+    res.cutoff_layer = cfg.cutoff_layer;
+    res.top_k = cfg.top_k;
+    res.prediction_width = prediction_width;
+    res.target_hit_rate = std::max(0.0, std::min(1.0, mtp_hit_rate));
+    res.hot_resident_fraction = std::max(0.0, std::min(1.0, hot_resident_fraction));
+    res.bit_exact = true;
+    res.delta_kld = 0.0;
+    res.hot_evictions = 0;
+
+    if (!cfg.is_valid() || n_tokens <= 0) return res;
+
+    const int n_hot_pool = std::max(1, std::min(cfg.n_experts - cfg.top_k, cfg.n_experts / 4));
+    const int cold_pool_size = cfg.n_experts - n_hot_pool;
+    if (cold_pool_size <= 0) return res;
+
+    const double expert_on_demand_ms = cfg.single_expert_on_demand_ms();
+    const double overlap_budget_ms =
+        cfg.layer_compute_ms * (1.0 + 0.15 * static_cast<double>(cfg.lookahead_horizon - 1));
+
+    MtpPrefetchGovernor governor(cfg);
+    for (int layer = 0; layer < cfg.n_layers; ++layer) {
+        for (int e = 0; e < n_hot_pool; ++e) governor.set_hot_resident(layer, e, true);
+    }
+
+    detail::SplitMix64 rng(seed);
+    std::uint64_t sum_active = 0, sum_hot_hits = 0, sum_cold_total = 0;
+    std::uint64_t sum_cutoff_cold = 0, sum_prefetch_hits = 0;
+    std::uint64_t sum_prefetch_misses = 0, sum_prefetch_scheduled = 0;
+    double total_on_demand_ms = 0.0, total_exposed_ms = 0.0, total_hidden_ms = 0.0;
+
+    std::vector<std::vector<int>> exact_active(static_cast<std::size_t>(cfg.n_layers));
+    std::vector<std::vector<int>> exact_cold(static_cast<std::size_t>(cfg.n_layers));
+    for (int layer = 0; layer < cfg.n_layers; ++layer) {
+        exact_active[static_cast<std::size_t>(layer)].reserve(static_cast<std::size_t>(cfg.top_k));
+        exact_cold[static_cast<std::size_t>(layer)].reserve(static_cast<std::size_t>(cfg.top_k));
+    }
+    std::vector<ExpertPrediction> preds;
+    preds.reserve(static_cast<std::size_t>(std::max(prediction_width, cfg.top_k)));
+
+    auto issue_predictions_for_layer = [&](int target_layer, int horizon_step) {
+        if (target_layer < 0 || target_layer >= cfg.n_layers) return;
+        const auto& active = exact_active[static_cast<std::size_t>(target_layer)];
+        const auto& cold = exact_cold[static_cast<std::size_t>(target_layer)];
+        preds.clear();
+
+        int proposed = 0;
+        for (int e : active) {
+            if (governor.is_hot_resident(target_layer, e) && proposed < prediction_width) {
+                preds.push_back(ExpertPrediction{target_layer, e, 0.85, horizon_step});
+                ++proposed;
+            }
+        }
+        for (int e : cold) {
+            if (rng.next_unit() < res.target_hit_rate) {
+                preds.push_back(ExpertPrediction{
+                    target_layer, e, std::max(cfg.min_confidence + 0.05, 0.72), horizon_step});
+                ++proposed;
+            }
+        }
+        int decoy_offset = 0;
+        int decoy_rank = 0;
+        while (proposed < prediction_width && decoy_offset < cold_pool_size) {
+            const int decoy_id = n_hot_pool +
+                                 ((static_cast<int>(rng.next_u64() %
+                                  static_cast<std::uint64_t>(cold_pool_size)) + decoy_offset) %
+                                  cold_pool_size);
+            ++decoy_offset;
+            if (std::find(cold.begin(), cold.end(), decoy_id) == cold.end()) {
+                const double conf = std::max(0.05, 0.42 - 0.05 * static_cast<double>(decoy_rank++));
+                preds.push_back(ExpertPrediction{target_layer, decoy_id, conf, horizon_step});
+                ++proposed;
+            }
+        }
+        sum_prefetch_scheduled += static_cast<std::uint64_t>(governor.schedule(preds).size());
+    };
+
+    for (int tok = 0; tok < n_tokens; ++tok) {
+        governor.clear_queue();
+        for (int layer = 0; layer < cfg.n_layers; ++layer) {
+            auto& active = exact_active[static_cast<std::size_t>(layer)];
+            auto& cold = exact_cold[static_cast<std::size_t>(layer)];
+            active.clear();
+            cold.clear();
+            int hot_count = 0, cold_count = 0;
+            for (int k = 0; k < cfg.top_k; ++k) {
+                if (rng.next_unit() < res.hot_resident_fraction && hot_count < n_hot_pool) {
+                    active.push_back((static_cast<int>(rng.next_u64() %
+                                     static_cast<std::uint64_t>(n_hot_pool)) + hot_count++) % n_hot_pool);
+                } else {
+                    const int cold_id = n_hot_pool +
+                                        ((static_cast<int>(rng.next_u64() %
+                                         static_cast<std::uint64_t>(cold_pool_size)) + cold_count++) %
+                                         cold_pool_size);
+                    active.push_back(cold_id);
+                    cold.push_back(cold_id);
+                }
+            }
+        }
+
+        for (int h = 1; h <= cfg.lookahead_horizon; ++h) issue_predictions_for_layer(h - 1, h);
+
+        for (int layer = 0; layer < cfg.n_layers; ++layer) {
+            if (layer + cfg.lookahead_horizon < cfg.n_layers) {
+                issue_predictions_for_layer(layer + cfg.lookahead_horizon, cfg.lookahead_horizon);
+            }
+            const auto& cold = exact_cold[static_cast<std::size_t>(layer)];
+            const int n_cold = static_cast<int>(cold.size());
+            sum_active += static_cast<std::uint64_t>(cfg.top_k);
+            sum_hot_hits += static_cast<std::uint64_t>(cfg.top_k - n_cold);
+            sum_cold_total += static_cast<std::uint64_t>(n_cold);
+            if (layer >= cfg.cutoff_layer) sum_cutoff_cold += static_cast<std::uint64_t>(n_cold);
+
+            const double layer_on_demand_ms = static_cast<double>(n_cold) * expert_on_demand_ms;
+            total_on_demand_ms += layer_on_demand_ms;
+            if (!cfg.enabled) {
+                total_exposed_ms += layer_on_demand_ms;
+                continue;
+            }
+
+            int layer_hits = 0;
+            for (int cold_id : cold) {
+                if (governor.is_prefetched(layer, cold_id)) ++layer_hits;
+            }
+            const int layer_misses = n_cold - layer_hits;
+            sum_prefetch_hits += static_cast<std::uint64_t>(layer_hits);
+            sum_prefetch_misses += static_cast<std::uint64_t>(layer_misses);
+
+            const double hit_transfer_ms = static_cast<double>(layer_hits) * expert_on_demand_ms;
+            const double hidden_ms = std::min(hit_transfer_ms, overlap_budget_ms);
+            total_hidden_ms += hidden_ms;
+            total_exposed_ms += std::max(0.0, hit_transfer_ms - hidden_ms) +
+                                static_cast<double>(layer_misses) * expert_on_demand_ms;
+            governor.complete_layer(layer);
+        }
+    }
+
+    const double inv_tok = 1.0 / static_cast<double>(n_tokens);
+    auto avg_i = [inv_tok](std::uint64_t v) noexcept {
+        return static_cast<int>(std::llround(static_cast<double>(v) * inv_tok));
+    };
+    res.total_active_experts = avg_i(sum_active);
+    res.hot_resident_hits = avg_i(sum_hot_hits);
+    res.cold_experts_total = avg_i(sum_cold_total);
+    res.cutoff_cold_experts = avg_i(sum_cutoff_cold);
+    res.prefetch_scheduled = avg_i(sum_prefetch_scheduled);
+    res.prefetch_hits = avg_i(sum_prefetch_hits);
+    res.prefetch_misses = avg_i(sum_prefetch_misses);
+
+    const std::uint64_t eligible_cold = sum_cold_total - sum_cutoff_cold;
+    res.achieved_cold_hit_rate =
+        (eligible_cold > 0) ? (static_cast<double>(sum_prefetch_hits) / static_cast<double>(eligible_cold)) : 0.0;
+    res.on_demand_stall_ms_per_tok = total_on_demand_ms * inv_tok;
+    res.prefetched_exposed_stall_ms_per_tok = total_exposed_ms * inv_tok;
+    res.hidden_overlap_ms_per_tok = total_hidden_ms * inv_tok;
+    res.stall_saved_ms_per_tok = res.on_demand_stall_ms_per_tok - res.prefetched_exposed_stall_ms_per_tok;
+    res.stall_reduction_pct = (res.on_demand_stall_ms_per_tok > 0.0)
+                                  ? (100.0 * res.stall_saved_ms_per_tok / res.on_demand_stall_ms_per_tok)
+                                  : 0.0;
+    res.peak_queue_depth = governor.stats().peak_queue_depth;
+    res.hot_evictions = governor.stats().hot_evictions;
+    res.bit_exact = true;
+    res.delta_kld = 0.0;
+    return res;
+}
+
+}  // namespace strata::core

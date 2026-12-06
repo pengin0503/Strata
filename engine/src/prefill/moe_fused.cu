@@ -41,6 +41,66 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+#if defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+constexpr size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr int kQuantThreads = 256;       // 8 x Wave32
+constexpr int kGroupMaxThreads = 1024;   // 32 x Wave32
+static_assert(kQuantThreads % 32 == 0 && kGroupMaxThreads % 32 == 0, "gfx1101 Wave32 threadblock multiple");
+static_assert((size_t) kGroupMaxThreads * sizeof(int32_t) <= kGfx1101MaxLdsBytes, "count_kernel LDS <= 64 KB/CU");
+
+__device__ __forceinline__ float finite_or_zero(float v) { return isfinite(v) ? v : 0.0f; }
+template <int A, int B, int C> __device__ __forceinline__ void zero_acc3(float (&acc)[A][B][C]) {
+#pragma unroll
+    for (int i = 0; i < A; ++i)
+#pragma unroll
+        for (int j = 0; j < B; ++j)
+#pragma unroll
+            for (int k = 0; k < C; ++k) acc[i][j][k] = 0.0f;
+}
+
+__device__ __forceinline__ float safe_swiglu(float gt, float up) {
+    const float g = finite_or_zero(gt), u = finite_or_zero(up);
+    const float y = g / (1.0f + __expf(-g)) * u;
+    return isfinite(y) ? y : 0.0f;
+}
+
+__device__ __forceinline__ float warp_reduce_max(float v, int start_off = 16) {
+#pragma unroll
+    for (int o = start_off; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
+    return v;
+}
+
+__device__ __forceinline__ int warp_reduce_sum(int v, int start_off = 16) {
+#pragma unroll
+    for (int o = start_off; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_max_sub4(float v) {
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
+    return v;
+}
+
+__device__ __forceinline__ int warp_reduce_sum_sub4(int v) {
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
+    return v;
+}
+
+__device__ __forceinline__ int warp_incl_scan(int x, int lane) {
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(kWarpFullMask, x, o);
+        if (lane >= o) x += y;
+    }
+    return x;
+}
+
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, then {d0, c0, d1, c1}
 constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
@@ -87,34 +147,27 @@ Tables tables(void* scratch, int n_expert) {
 }
 
 // ---- activations: one warp per 64 values
-__global__ void quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
+__global__ void __launch_bounds__(kQuantThreads)
+quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
     const int64_t w = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
     if (w >= nblk) return;
-    const float v0 = x[w * 64 + lane], v1 = x[w * 64 + 32 + lane];
-    float a0 = fabsf(v0), a1 = fabsf(v1);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
-    }
-    const int q0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
-    const int q1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
-    int s0 = q0, s1 = q1;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
-    }
+    const float v0 = finite_or_zero(x[w * 64 + lane]), v1 = finite_or_zero(x[w * 64 + 32 + lane]);
+    const float a0 = warp_reduce_max(fabsf(v0)), a1 = warp_reduce_max(fabsf(v1));
+    const int q0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
+    const int q1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+    const int s0 = warp_reduce_sum(q0), s1 = warp_reduce_sum(q1);
     uint8_t* out = xa + w * AB;
     out[act_pos(lane)] = (uint8_t) (int8_t) q0;
     out[32 + act_pos(lane)] = (uint8_t) (int8_t) q1;
     if (lane == 0)
-        *(float4*) (out + 64) = make_float4(a0 / 127.0f, -(MAGICF + (float) s0), a1 / 127.0f, -(MAGICF + (float) s1));
+        *(float4*) (out + 64) = make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f, -(MAGICF + (float) s0),
+                                            isfinite(a1) ? a1 / 127.0f : 0.0f, -(MAGICF + (float) s1));
 }
 
 // ---- grouping: counts, offsets and tiles, placement
-__global__ void count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
+__global__ void __launch_bounds__(kGroupMaxThreads)
+count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
     extern __shared__ int32_t hist[];
     for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
     __syncthreads();
@@ -130,23 +183,10 @@ __global__ void count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, 
 // exclusive prefix sum over the block (blockDim a multiple of 32); *total = the block's sum
 __device__ int block_excl_sum(int v, int* total, int* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    int x = v;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
-        if (lane >= o) x += y;
-    }
+    const int x = warp_incl_scan(v, lane);
     if (lane == 31) sh[w] = x;
     __syncthreads();
-    if (w == 0) {
-        int s = lane < nw ? sh[lane] : 0;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, s, o);
-            if (lane >= o) s += y;
-        }
-        sh[lane] = s;
-    }
+    if (w == 0) sh[lane] = warp_incl_scan(lane < nw ? sh[lane] : 0, lane);
     __syncthreads();
     const int r = x - v + (w > 0 ? sh[w - 1] : 0);
     *total = sh[nw - 1];
@@ -154,19 +194,23 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
     return r;
 }
 
+__device__ __forceinline__ void write_expert_tiles(Tables tb, int e, int o, int fill_val, int to, int nt) {
+    tb.off[e] = o;
+    tb.fill[e] = fill_val;
+    tb.ts[e] = to;
+    for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * kTileRows);
+}
+
 // one block, a thread per expert (E <= 1024)
-__global__ void scan_kernel(Tables tb, int E) {
+__global__ void __launch_bounds__(kGroupMaxThreads)
+scan_kernel(Tables tb, int E) {
     __shared__ int sh[32];
+    static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int e = threadIdx.x;
-    const int c = e < E ? tb.cnt[e] : 0, nt = (c + kTileRows - 1) / kTileRows;
+    const int c = e < E ? max(0, tb.cnt[e]) : 0, nt = (c + kTileRows - 1) / kTileRows;
     int rows = 0, tiles = 0;
     const int o = block_excl_sum(c, &rows, sh), to = block_excl_sum(nt, &tiles, sh);
-    if (e < E) {
-        tb.off[e] = o;
-        tb.fill[e] = o;
-        tb.ts[e] = to;
-        for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * kTileRows);
-    }
+    if (e < E) write_expert_tiles(tb, e, o, o, to, nt);
     if (e == 0) {
         tb.off[E] = rows;
         tb.ts[E] = tiles;
@@ -175,19 +219,18 @@ __global__ void scan_kernel(Tables tb, int E) {
 
 // group_bounds: one gathered group's tables, expert e of the group (a local index) with the rows [bounds[e], bounds[e + 1]);
 // one block, a thread per expert (E <= 1024), the same tables scan_kernel writes
-__global__ void bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
+__global__ void __launch_bounds__(kGroupMaxThreads)
+bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
     __shared__ int sh[32];
+    static_assert(sizeof(sh) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int e = threadIdx.x;
     const int o = e < E ? bounds[e] : 0;
-    const int c = e < E ? bounds[e + 1] - o : 0, nt = (c + kTileRows - 1) / kTileRows;
+    const int c = e < E ? max(0, bounds[e + 1] - o) : 0, nt = (c + kTileRows - 1) / kTileRows;
     int tiles = 0;
     const int to = block_excl_sum(nt, &tiles, sh);
     if (e < E) {
         tb.cnt[e] = c;
-        tb.off[e] = o;
-        tb.fill[e] = o + c;
-        tb.ts[e] = to;
-        for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * kTileRows);
+        write_expert_tiles(tb, e, o, o + c, to, nt);
     }
     if (e == 0) {
         tb.off[E] = bounds[E];
@@ -195,8 +238,9 @@ __global__ void bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int
     }
 }
 
-__global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb,
-                             int32_t* __restrict__ slot, int32_t* __restrict__ src) {
+__global__ void __launch_bounds__(kQuantThreads)
+place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int E, Tables tb,
+             int32_t* __restrict__ slot, int32_t* __restrict__ src) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int e = ids[i];
@@ -313,12 +357,7 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
         // a warp whose rows are all past the tile's end only takes part in the loads
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
         float acc[4][2][4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-#pragma unroll
-            for (int n = 0; n < 2; ++n)
-#pragma unroll
-                for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+        zero_acc3(acc);
         for (int kb = 0; kb < NKB; ++kb) {
             cp_wait<STAGES - 2>();
             __syncthreads();
@@ -373,18 +412,15 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
                     float h[4], am = 0.0f;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        const float gt = acc[i][n][c], up = acc[i][n][2 + c];
-                        h[i] = gt / (1.0f + __expf(-gt)) * up;
+                        h[i] = safe_swiglu(acc[i][n][c], acc[i][n][2 + c]);
                         am = fmaxf(am, fabsf(h[i]));
                     }
-#pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    am = warp_reduce_max_sub4(am);
+                    const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
                     int qv[4], sum = 0;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) { qv[i] = __float2int_rn(h[i] * inv); sum += qv[i]; }
-#pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    for (int i = 0; i < 4; ++i) { qv[i] = max(-127, min(127, __float2int_rn(h[i] * inv))); sum += qv[i]; }
+                    sum = warp_reduce_sum_sub4(sum);
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
                         uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
@@ -458,6 +494,8 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
     __shared__ __align__(16) uint16_t wsc[W_ROWS * NKB];        // the item's weight scales (fp16), [row][kb]
     __shared__ int srow[kTileRows];
     __shared__ float hs[GU ? kTileRows : 1][GU ? 65 : 1];      // GU: H of the item's 64 features, [tile row][feature]
+    static_assert(W_THREADS % 32 == 0, "gfx1101 Wave32 threadblock multiple");
+    static_assert(sizeof(wsc) + sizeof(srow) + sizeof(hs) <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
@@ -478,12 +516,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
         __syncthreads();
         const bool on = 32 * wn < nrows;                          // a wave past the tile's rows only stages
         float acc[2][2][8];
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) acc[mt][nt][i] = 0.0f;
+        zero_acc3(acc);
         if (on) {
             const uint8_t* arow[2];
             const uint8_t* brow[2];
@@ -573,9 +606,9 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                     for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const float up = __shfl_xor_sync(0xffffffffu, acc[mt][nt][i], 16);
+                            const float up = __shfl_xor_sync(kWarpFullMask, acc[mt][nt][i], 16);
                             const float gt = acc[mt][nt][i];
-                            if (hi == 0) hs[32 * wn + 16 * nt + l16][16 * wm + 8 * mt + i] = gt / (1.0f + __expf(-gt)) * up;
+                            if (hi == 0) hs[32 * wn + 16 * nt + l16][16 * wm + 8 * mt + i] = safe_swiglu(gt, up);
                         }
             }
             __syncthreads();

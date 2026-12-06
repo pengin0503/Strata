@@ -27,6 +27,18 @@ namespace strata::kernels::hip_unsloth {
 
 namespace {
 
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+
+#if STRATA_HIP_UNSLOTH_HAS_WMMA && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_wmma requires Wave32 on RDNA3/RDNA4");
+#endif
+
+#if defined(__gfx1101__)
+#define STRATA_WMMA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_WMMA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
 bool hip_device_is_wmma(int dev) {
     static std::atomic<int> cache[64];  // 0 unknown, 1 yes, 2 no
     if (dev < 0 || dev >= 64) return false;
@@ -46,7 +58,7 @@ bool hip_device_is_wmma(int dev) {
 // ===========================================================================
 
 template <typename ElemT>
-__global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
+__global__ void STRATA_WMMA_LAUNCH_BOUNDS(32, 8) hip_wmma_gemm_16x16_1w(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
     float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
@@ -93,7 +105,7 @@ __global__ void __launch_bounds__(32) hip_wmma_gemm_16x16_1w(
 }
 
 template <typename ElemT>
-__global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
+__global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 4) hip_wmma_gemm_64x64_4w(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
     float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
@@ -119,6 +131,8 @@ __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
 
     // Double-buffered LDS tile for W: 64 rows x 16 K (padded to 24 for zero bank conflicts)
     __shared__ ElemT b_lds[2][64][24] __attribute__((aligned(16)));
+    static_assert(sizeof(b_lds) <= kGfx1101MaxLdsBytes,
+                  "hip_wmma_gemm_64x64_4w LDS exceeds gfx1101 64 KB/CU");
 
     const int r_ld = tid >> 1;
     const int k_ld = (tid & 1) << 3;
@@ -186,7 +200,7 @@ __global__ void __launch_bounds__(128) hip_wmma_gemm_64x64_4w(
 // High-throughput 128 x 128, BK = 64, 8-wave (256 threads), grouped-tile order, register-prefetched
 // prefill GEMM supporting BOTH gfx11* and gfx12* for FP16 and BF16.
 template <typename ElemT>
-__global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
+__global__ void STRATA_WMMA_LAUNCH_BOUNDS(256, 1) hip_wmma_gemm_128x128_bk64(
     const ElemT* __restrict__ X, int64_t ldx,
     const ElemT* __restrict__ W, int64_t ldw,
     float* __restrict__ Y, int M, int N, int K, int64_t ldy, int accumulate) {
@@ -197,6 +211,8 @@ __global__ void __launch_bounds__(256) hip_wmma_gemm_128x128_bk64(
     constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
     __shared__ ElemT sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ ElemT sB[BN][LDK] __attribute__((aligned(16)));
+    static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101MaxLdsBytes,
+                  "hip_wmma_gemm_128x128_bk64 LDS exceeds gfx1101 64 KB/CU");
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -349,7 +365,7 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
 // 2. Wave32 INT8 WMMA Q8_0 x Q8_1 verify GEMM (T = 1..16, BOTH gfx11* and gfx12*)
 //    Y[c * n_out + row] = sum_k W_q8_0[row, k] * X_q8_1[c, k]
 // ===========================================================================
-__global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
+__global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 4) hip_wmma_q80_mmvq_kernel(
     const block_q8_0* __restrict__ W, const block_q8_1* __restrict__ X,
     float* __restrict__ Y, int n_in, int n_out, int ncols) {
 #if STRATA_HIP_UNSLOTH_HAS_WMMA
@@ -364,8 +380,12 @@ __global__ void __launch_bounds__(128) hip_wmma_q80_mmvq_kernel(
     const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 16;
     const int nb = n_in / 32;
 
-    __shared__ int s_x[16][8] __attribute__((aligned(16)));
+    // +1 int32 stride padding (9 dwords, gcd(9, 32) == 1) eliminates 4-way LDS bank conflicts on Wave32 reads
+    constexpr int kSxStride = 9;
+    __shared__ int s_x[16][kSxStride] __attribute__((aligned(16)));
     __shared__ float s_xd[16];
+    static_assert(sizeof(s_x) + sizeof(s_xd) <= kGfx1101MaxLdsBytes,
+                  "hip_wmma_q80_mmvq_kernel LDS exceeds gfx1101 64 KB/CU");
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
@@ -597,7 +617,7 @@ __device__ __forceinline__ void dequant32_to_f16(
 }
 
 template <int TY>
-__global__ void __launch_bounds__(128) hip_wmma_dequant_prefill_kernel(
+__global__ void STRATA_WMMA_LAUNCH_BOUNDS(128, 2) hip_wmma_dequant_prefill_kernel(
     const uint8_t* __restrict__ W, std::size_t row_bytes,
     const _Float16* __restrict__ X, int64_t ldx,
     float* __restrict__ Y, int T, int N, int K, int64_t ldy, float global_scale) {
@@ -609,6 +629,8 @@ __global__ void __launch_bounds__(128) hip_wmma_dequant_prefill_kernel(
     __shared__ _Float16 sW[BN][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sX[BM][LDK] __attribute__((aligned(16)));
     __shared__ uint32_t s_grid[TY == 18 ? 256 : 1];
+    static_assert(sizeof(sW) + sizeof(sX) + sizeof(s_grid) <= kGfx1101MaxLdsBytes,
+                  "hip_wmma_dequant_prefill_kernel LDS exceeds gfx1101 64 KB/CU");
 
     const int tid = threadIdx.x;
     if constexpr (TY == 18) {
@@ -648,8 +670,11 @@ __global__ void __launch_bounds__(128) hip_wmma_dequant_prefill_kernel(
         if (w_row_ptr != nullptr) {
             dequant32_to_f16<TY>(w_row_ptr, st, w_h, wdst, s_grid);
         } else {
+            // 128-bit dwordx4 zero-fill (LDK=72 halves = 144 B, w_h*32 halves = 64 B -> 16-byte aligned)
+            uint4* wdst4 = reinterpret_cast<uint4*>(wdst);
+            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-            for (int i = 0; i < 32; ++i) wdst[i] = static_cast<_Float16>(0);
+            for (int i = 0; i < 4; ++i) wdst4[i] = z4;
         }
 
         // 2. Cooperative load 64 x 64 FP16 activation tile into sX
@@ -780,7 +805,8 @@ bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const 
     if (!hip_wmma_device_available()) return false;
     if (ldx <= 0) ldx = K;
     if (ldy <= 0) ldy = N;
-    if (ldx < K || ldy < N || (ldx % 8) != 0 || (K % 64) != 0) return false;
+    const int k_align = (ggml_type == 8 || ggml_type == 40) ? 64 : 256;
+    if (ldx < K || ldy < N || (ldx % 8) != 0 || (K % k_align) != 0) return false;
     const std::size_t rb = hip_quant_row_bytes(ggml_type, K);
     if (rb == 0u) return false;
 

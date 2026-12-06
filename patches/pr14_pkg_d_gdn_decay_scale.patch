@@ -1,0 +1,503 @@
+diff --git a/engine/include/strata/kernels/gdn_decay_scale.hpp b/engine/include/strata/kernels/gdn_decay_scale.hpp
+new file mode 100644
+index 0000000..06bc01e
+--- /dev/null
++++ b/engine/include/strata/kernels/gdn_decay_scale.hpp
+@@ -0,0 +1,84 @@
++#pragma once
++// include/strata/kernels/gdn_decay_scale.hpp
++// Opt-in GDN decay-rate scaling (arXiv:2611.40077v1 "Forget Faster, Think Shorter").
++//
++// In Gated DeltaNet (GDN), the per-head log-decay gate is:
++//   g = -exp(A_log) * softplus(alpha + dt_bias) = ssm_a * softplus(alpha + dt_bias)
++// where ssm_a = -exp(A_log) < 0 and state retention is exp(g) in (0, 1).
++//
++// Setting STRATA_GDN_DECAY_SCALE=kappa (default 1.0 = OFF, valid range [0.25, 4.0])
++// scales the log-decay rate by kappa (equivalently multiplying exp(A_log) by kappa),
++// yielding retention exp(kappa * g) = exp(g)^kappa with 0 VRAM and ~0 latency overhead:
++//   - kappa > 1.0 (e.g. 2.0): faster forgetting -> shorter reasoning traces
++//   - kappa < 1.0 (e.g. 0.5): slower forgetting -> longer reasoning traces
++//   - kappa == 1.0 or unset:  multiplication is skipped completely -> bit-exact (dKLD = 0).
++
++#include <cctype>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++
++namespace strata::kernels {
++
++constexpr float kGdnDecayScaleDefault = 1.0f;
++constexpr float kGdnDecayScaleMin = 0.25f;
++constexpr float kGdnDecayScaleMax = 4.0f;
++
++/// Parse and validate STRATA_GDN_DECAY_SCALE. Returns 1.0f (OFF) if unset, empty,
++/// unparseable, non-finite, or outside [0.25, 4.0].
++inline float parse_gdn_decay_scale(const char* raw, std::FILE* log = stderr) noexcept {
++    if (raw == nullptr) return kGdnDecayScaleDefault;
++    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
++    if (*raw == '\0') return kGdnDecayScaleDefault;
++
++    char* end = nullptr;
++    const double v = std::strtod(raw, &end);
++    if (end == raw) {
++        if (log != nullptr) {
++            std::fprintf(log,
++                         "strata: STRATA_GDN_DECAY_SCALE='%s' is not a valid float; using 1.0 (OFF)\n",
++                         raw);
++        }
++        return kGdnDecayScaleDefault;
++    }
++    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
++    if (*end != '\0' || !std::isfinite(v) || v < static_cast<double>(kGdnDecayScaleMin) ||
++        v > static_cast<double>(kGdnDecayScaleMax)) {
++        if (log != nullptr) {
++            std::fprintf(log,
++                         "strata: STRATA_GDN_DECAY_SCALE='%s' is outside [%.2f, %.2f]; using 1.0 (OFF)\n",
++                         raw, static_cast<double>(kGdnDecayScaleMin), static_cast<double>(kGdnDecayScaleMax));
++        }
++        return kGdnDecayScaleDefault;
++    }
++    return static_cast<float>(v);
++}
++
++/// Process-cached STRATA_GDN_DECAY_SCALE reader (opt-in, default 1.0f = OFF).
++inline float gdn_decay_scale_from_env() noexcept {
++    static const float scale = []() noexcept {
++        const float s = parse_gdn_decay_scale(std::getenv("STRATA_GDN_DECAY_SCALE"), stderr);
++        if (s != kGdnDecayScaleDefault) {
++            std::fprintf(stderr,
++                         "strata: STRATA_GDN_DECAY_SCALE=%.4f active (GDN decay rate scaled by %.4fx; "
++                         "arXiv:2611.40077v1)\n",
++                         static_cast<double>(s), static_cast<double>(s));
++        }
++        return s;
++    }();
++    return scale;
++}
++
++/// Apply decay-rate scaling to a computed GDN log-decay gate.
++/// When decay_scale == 1.0f (default OFF), returns base_gate untouched with zero extra
++/// floating-point ops so the output is bit-for-bit identical (dKLD = 0).
++#if defined(__CUDACC__) || defined(__HIPCC__)
++__host__ __device__ __forceinline__
++#else
++inline
++#endif
++float gdn_apply_decay_scale(float base_gate, float decay_scale) noexcept {
++    return (decay_scale == kGdnDecayScaleDefault) ? base_gate : (base_gate * decay_scale);
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/src/kernels/cuda/elementwise.cu b/engine/src/kernels/cuda/elementwise.cu
+index 4e94613..f14a11b 100644
+--- a/engine/src/kernels/cuda/elementwise.cu
++++ b/engine/src/kernels/cuda/elementwise.cu
+@@ -1,5 +1,6 @@
+ // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
+ #include "strata/kernels/elementwise.hpp"
++#include "strata/kernels/gdn_decay_scale.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ 
+ #include "strata/kernels/bf16_bits.hpp"
+@@ -38,12 +39,13 @@ __global__ void embedding_gather_kernel(const uint8_t* __restrict__ codes,
+ __device__ __forceinline__ float softplus_dev(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+ 
+ __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
+-                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v) {
++                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v,
++                                float decay_scale) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= h_v) return;
+     const int64_t t = i / h_v;      // `n_tokens` is the leading dim; the real call has one token
+     const int64_t h = i % h_v;
+-    gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
++    gate[i] = gdn_apply_decay_scale(softplus_dev(alpha[i] + dt[h]) * ssm_a[h], decay_scale);
+     (void) t;
+ }
+ 
+@@ -143,7 +145,8 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
+               int64_t h_v, void* stream) {
+     if (n_tokens <= 0 || h_v <= 0) return;
+     const int64_t n = n_tokens * h_v;
+-    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v);
++    const float decay_scale = gdn_decay_scale_from_env();
++    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v, decay_scale);
+     check_launch("gdn_gate");
+     sync_if_needed(stream, "gdn_gate");
+ }
+diff --git a/engine/src/kernels/cuda/fused_gdn.cu b/engine/src/kernels/cuda/fused_gdn.cu
+index 7de1a3e..19d7790 100644
+--- a/engine/src/kernels/cuda/fused_gdn.cu
++++ b/engine/src/kernels/cuda/fused_gdn.cu
+@@ -1,5 +1,6 @@
+ // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
+ #include "strata/kernels/fused_gdn.hpp"
++#include "strata/kernels/gdn_decay_scale.hpp"
+ #include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -101,7 +102,8 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
+ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                      const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                      const float* __restrict__ ssm_a, float* __restrict__ gate,
+-                                                     float* __restrict__ beta, int n, int h_v) {
++                                                     float* __restrict__ beta, int n, int h_v,
++                                                     float decay_scale) {
+     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+     if (row >= 2 * h_v) return;
+     const bool is_beta = row >= h_v;
+@@ -124,7 +126,7 @@ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x
+     } else {
+         const float v = acc + dt[r];
+         const float sp = v > 20.0f ? v : log1pf(__expf(v));
+-        gate[r] = sp * ssm_a[r];
++        gate[r] = gdn_apply_decay_scale(sp * ssm_a[r], decay_scale);
+     }
+ }
+ 
+@@ -147,8 +149,9 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
+         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
+         std::exit(1);
+     }
++    const float decay_scale = gdn_decay_scale_from_env();
+     gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
+-                                                                                     beta, n_embd, h_v);
++                                                                                     beta, n_embd, h_v, decay_scale);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e)); std::exit(1); }
+ }
+diff --git a/engine/src/kernels/cuda/megakernel_gdn.cu b/engine/src/kernels/cuda/megakernel_gdn.cu
+index e4bd50f..505724e 100644
+--- a/engine/src/kernels/cuda/megakernel_gdn.cu
++++ b/engine/src/kernels/cuda/megakernel_gdn.cu
+@@ -5,6 +5,7 @@
+ // Ported from MIT Strata-rdna3 (nicejunjie/Strata-rdna3) with CU-count-safe persistent grid sizing (12..96 CUs)
+ // and WDDM-safe 150 ms wall_clock64() spin guards (rdna3_wddm_guard.hpp).
+ #include "strata/kernels/megakernel.hpp"
++#include "strata/kernels/gdn_decay_scale.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+ #include "strata/kernels/rdna3_wddm_guard.hpp"
+@@ -198,7 +199,7 @@ template <int MAX_T>
+ __device__ __forceinline__ void ab_body(int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                         const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                         const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
+-                                        int n, int h_v, int vtid) {
++                                        int n, int h_v, int vtid, float decay_scale) {
+     const int row = bx * 2 + (vtid >> 5), lane = vtid & 31;
+     if (row >= 2 * h_v) return;
+     const bool is_beta = row >= h_v;
+@@ -237,7 +238,7 @@ __device__ __forceinline__ void ab_body(int bx, const float* __restrict__ x, con
+         } else {
+             const float v = a + dt[r];
+             const float sp = v > 20.0f ? v : log1pf(__expf(v));
+-            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
++            gate[(size_t) t * h_v + r] = gdn_apply_decay_scale(sp * ssm_a[r], decay_scale);
+         }
+     }
+ }
+@@ -429,7 +430,7 @@ __device__ __forceinline__ void mk_exit(const MkGdnArgs& a) {
+ }
+ 
+ template <int NCOLS, bool MAP>
+-__global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
++__global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a, float decay_scale) {
+     __shared__ int slot;
+     __shared__ float conv_part[TH / S][S / 32];
+     __shared__ StepShared step_sh;
+@@ -468,7 +469,7 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
+                                       tid % 256, 0, &a.m_z);
+         } else {
+             ab_body<NCOLS>((it - (int) (n_qkv + n_z)) * (TH / 64) + tid / 64, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a,
+-                           a.gate, a.beta, N, HV, tid % 64);
++                           a.gate, a.beta, N, HV, tid % 64, decay_scale);
+         }
+     });
+     if (blockIdx.x == 0 && wave0()) atomicMax(a.counters + 5, 2u);
+@@ -526,7 +527,7 @@ void launch_m(const MkGdnArgs& a, cudaStream_t s) {
+         const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, 0, kWin);
+         g_grid_n = plan.safe_blocks > 0 ? plan.safe_blocks : 8;
+     }
+-    mk_gdn_kernel<NCOLS, MAP><<<a.grid > 0 ? a.grid : g_grid_n, TH, 0, s>>>(a);
++    mk_gdn_kernel<NCOLS, MAP><<<a.grid > 0 ? a.grid : g_grid_n, TH, 0, s>>>(a, gdn_decay_scale_from_env());
+ }
+ 
+ template <int NCOLS>
+diff --git a/engine/src/kernels/cuda/native_gdn_preprocess.cu b/engine/src/kernels/cuda/native_gdn_preprocess.cu
+index 86b1045..7dd0195 100644
+--- a/engine/src/kernels/cuda/native_gdn_preprocess.cu
++++ b/engine/src/kernels/cuda/native_gdn_preprocess.cu
+@@ -23,6 +23,7 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ // SOFTWARE.
+ #include "strata/kernels/native_gdn_preprocess.hpp"
++#include "strata/kernels/gdn_decay_scale.hpp"
+ #include <cuda_runtime.h>
+ #include <cmath>
+ #include <cstddef>
+@@ -88,12 +89,13 @@ __global__ void beta_sigmoid(float* beta, int count) {
+     if (i < count) beta[i] = sigmoid(beta[i]);
+ }
+ __global__ void gate_softplus(const float* __restrict__ alpha, const float* __restrict__ dt,
+-                               const float* __restrict__ ssm_a, float* __restrict__ gate, int count) {
++                               const float* __restrict__ ssm_a, float* __restrict__ gate, int count,
++                               float decay_scale) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= count) return;
+     const float value = __fadd_rn(alpha[i], dt[i]);
+     const float softplus = value > 20.0f ? value : log1pf(expf(value));   // 1 + e^v loses e^v below ~1e-7
+-    gate[i] = softplus * ssm_a[i];
++    gate[i] = gdn_apply_decay_scale(softplus * ssm_a[i], decay_scale);
+ }
+ 
+ __global__ void out_norm(const float* __restrict__ input, const float* __restrict__ z,
+@@ -179,7 +181,8 @@ void native_gdn_gate(const float* alpha, const float* dt, const float* ssm_a,
+         valid(input);
+         disjoint(output, input);
+     }
+-    gate_softplus<<<unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(alpha, dt, ssm_a, gate, int(heads));
++    const float decay_scale = gdn_decay_scale_from_env();
++    gate_softplus<<<unsigned((heads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(alpha, dt, ssm_a, gate, int(heads), decay_scale);
+     check_launch();
+ }
+ void native_gdn_out_norm(const float* output, const float* z, const float* gamma,
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 9255482..cc38a44 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -3,6 +3,7 @@
+ // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
+ // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+ #include "strata/kernels/verify_kernels.hpp"
++#include "strata/kernels/gdn_decay_scale.hpp"
+ #include "strata/core/bw_dense_defaults.hpp"
+ #include "strata/core/geometry.hpp"
+ #include "strata/core/emulate.hpp"
+@@ -100,7 +101,8 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
+                                                           const uint16_t* __restrict__ wb,
+                                                           const float* __restrict__ dt,
+                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
+-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
++                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0,
++                                                          float decay_scale = 1.0f) {
+     const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+     if (row >= 2 * h_v) return;
+     const bool is_beta = row >= h_v;
+@@ -192,7 +194,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
+         } else {
+             const float v = a + dt[r];
+             const float sp = v > 20.0f ? v : log1pf(__expf(v));
+-            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
++            gate[(size_t) t * h_v + r] = gdn_apply_decay_scale(sp * ssm_a[r], decay_scale);
+         }
+     }
+ }
+@@ -202,8 +204,9 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
+                                                           const uint16_t* __restrict__ wb,
+                                                           const float* __restrict__ dt,
+                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
+-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast) {
+-    gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
++                                                          float* __restrict__ beta, int n, int h_v, int T, int fast,
++                                                          float decay_scale) {
++    gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast, decay_scale);
+ }
+ 
+ // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
+@@ -215,12 +218,13 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float*
+                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
+                                                         const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+                                                         const float* __restrict__ dt, const float* __restrict__ ssm_a,
+-                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T) {
++                                                        float* __restrict__ gate, float* __restrict__ beta, int n, int h_v, int T,
++                                                        float decay_scale) {
+     const int ab_blocks = (2 * h_v + 1) / 2;   // the a/b blocks first: their dot chain is the longer one, so it starts with the first wave
+     if ((int) blockIdx.x >= ab_blocks) {
+         gdn_conv_l2_body((int) blockIdx.x - ab_blocks, (int) blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+     } else if (blockIdx.y == 0 && threadIdx.x < 64) {
+-        gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
++        gdn_ab_body<MAX_T, EXACT_T>((int) blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, 0, decay_scale);
+     }
+ }
+ 
+@@ -1233,15 +1237,16 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
+     const dim3 grid((unsigned) (conv_blocks + ab_blocks), (unsigned) n_tok);
+     cudaStream_t st = (cudaStream_t) stream;
+     float* hist = const_cast<float*>(history);
++    const float ds = gdn_decay_scale_from_env();
+     switch (n_tok) {
+-        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+-        default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
++        case 1: gdn_conv_ab_kernel<1, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        case 2: gdn_conv_ab_kernel<2, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        case 3: gdn_conv_ab_kernel<3, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        case 4: gdn_conv_ab_kernel<4, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        case 5: gdn_conv_ab_kernel<5, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        case 6: gdn_conv_ab_kernel<6, true><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        case 7: case 8: gdn_conv_ab_kernel<kVerifyNarrowT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
++        default: gdn_conv_ab_kernel<kVerifyMaxT, false><<<grid, S, 0, st>>>(conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, ds); break;
+     }
+     check("gdn_conv_ab_multi");
+ }
+@@ -1304,15 +1309,16 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
+     }
+     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+     cudaStream_t st = (cudaStream_t) stream;
++    const float ds = gdn_decay_scale_from_env();
+     switch (n_tok) {
+-        case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        case 3: gdn_ab_multi_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        case 4: gdn_ab_multi_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        case 5: gdn_ab_multi_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        case 6: gdn_ab_multi_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        case 7: case 8: gdn_ab_multi_kernel<kVerifyNarrowT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+-        default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
++        case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        case 3: gdn_ab_multi_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        case 4: gdn_ab_multi_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        case 5: gdn_ab_multi_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        case 6: gdn_ab_multi_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        case 7: case 8: gdn_ab_multi_kernel<kVerifyNarrowT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
++        default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast(), ds); break;
+     }
+     check("gdn_ab_multi");
+ }
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index 39e95cf..ccbd395 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -1,6 +1,7 @@
+ // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
+ #include "strata/prefill/kernels.hpp"
+ #include "strata/prefill/gdn_chunk.hpp"
++#include "strata/kernels/gdn_decay_scale.hpp"
+ #include "strata/prefill/gdn_probe.hpp"
+ #include "strata/kernels/mrope.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+@@ -379,12 +380,12 @@ __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restri
+ // ---------------------------------------------------------------- GDN
+ __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,
+                                  const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
+-                                 int64_t T) {
++                                 int64_t T, float decay_scale) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= T * HV) return;
+     const int64_t t = i / HV, h = i % HV;
+     const float v = ab[t * 2 * HV + h] + dt[h];
+-    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
++    gate[i] = strata::kernels::gdn_apply_decay_scale((v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h], decay_scale);
+     beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+ }
+ // one thread per channel, walks the chunk; then a second kernel normalises
+@@ -3263,7 +3264,8 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
+     check("gr_broadcast");
+ }
+ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
+-    gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
++    const float decay_scale = strata::kernels::gdn_decay_scale_from_env();
++    gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T, decay_scale);
+     check("gdn_gates");
+ }
+ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
+diff --git a/engine/tests/core/gdn_decay_scale_test.cpp b/engine/tests/core/gdn_decay_scale_test.cpp
+new file mode 100644
+index 0000000..b756108
+--- /dev/null
++++ b/engine/tests/core/gdn_decay_scale_test.cpp
+@@ -0,0 +1,88 @@
++// engine/tests/core/gdn_decay_scale_test.cpp
++// CPU unit test for opt-in STRATA_GDN_DECAY_SCALE (arXiv:2611.40077v1).
++#include "strata/kernels/gdn_decay_scale.hpp"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace {
++
++int checks = 0;
++
++void check(bool cond, const char* msg) {
++    ++checks;
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", msg);
++        std::exit(1);
++    }
++}
++
++uint32_t f32_bits(float v) {
++    uint32_t u = 0;
++    std::memcpy(&u, &v, sizeof(u));
++    return u;
++}
++
++}  // namespace
++
++int main() {
++    using namespace strata::kernels;
++
++    // 1. Default / unset / empty / whitespace -> 1.0f (OFF)
++    check(parse_gdn_decay_scale(nullptr, nullptr) == 1.0f, "nullptr -> 1.0");
++    check(parse_gdn_decay_scale("", nullptr) == 1.0f, "empty -> 1.0");
++    check(parse_gdn_decay_scale("   \t\n ", nullptr) == 1.0f, "whitespace -> 1.0");
++    check(parse_gdn_decay_scale("1", nullptr) == 1.0f, "1 -> 1.0");
++    check(parse_gdn_decay_scale("1.0", nullptr) == 1.0f, "1.0 -> 1.0");
++
++    // 2. Valid range [0.25, 4.0]
++    check(parse_gdn_decay_scale("0.25", nullptr) == 0.25f, "0.25 lower bound accepted");
++    check(parse_gdn_decay_scale("0.5", nullptr) == 0.5f, "0.5 accepted");
++    check(parse_gdn_decay_scale("1.5", nullptr) == 1.5f, "1.5 accepted");
++    check(parse_gdn_decay_scale("2.0", nullptr) == 2.0f, "2.0 accepted");
++    check(parse_gdn_decay_scale("  2.5  ", nullptr) == 2.5f, "trimmed 2.5 accepted");
++    check(parse_gdn_decay_scale("4.0", nullptr) == 4.0f, "4.0 upper bound accepted");
++
++    // 3. Out-of-range or malformed -> fallback to 1.0f (OFF)
++    const char* bad[] = {"0", "0.0", "-1.0", "0.2499", "4.0001", "10.0", "NaN", "inf", "-inf", "abc", "2.0x"};
++    for (const char* s : bad) {
++        check(parse_gdn_decay_scale(s, nullptr) == 1.0f, "invalid/out-of-range falls back to 1.0");
++    }
++
++    // 4. Bit-exact identity when scale == 1.0f (dKLD = 0 guarantee)
++    const float special_gates[] = {
++        -0.0f, 0.0f, -1e-38f, -1e-7f, -0.001f, -0.5f, -1.234567f, -20.0f, -88.0f
++    };
++    for (float g : special_gates) {
++        const float out = gdn_apply_decay_scale(g, 1.0f);
++        check(f32_bits(out) == f32_bits(g), "scale=1.0 preserves exact IEEE-754 bit pattern");
++    }
++    for (int i = 1; i <= 10000; ++i) {
++        const float sp = std::log1p(std::exp(-5.0f + 0.002f * static_cast<float>(i)));
++        const float ssm_a = -(0.05f + 0.0003f * static_cast<float>(i % 1000));
++        const float base_gate = sp * ssm_a;
++        const float out = gdn_apply_decay_scale(base_gate, 1.0f);
++        check(f32_bits(out) == f32_bits(base_gate), "sweep scale=1.0 is bit-identical");
++    }
++
++    // 5. Scaling physics (arXiv:2611.40077v1):
++    //    kappa > 1 -> faster forgetting (smaller retention exp(g'))
++    //    kappa < 1 -> slower forgetting (larger retention exp(g'))
++    const float base = -0.35f;
++    const float g_fast = gdn_apply_decay_scale(base, 2.0f);
++    const float g_slow = gdn_apply_decay_scale(base, 0.5f);
++    check(std::fabs(g_fast - (-0.70f)) < 1e-6f, "kappa=2.0 doubles negative log-decay");
++    check(std::fabs(g_slow - (-0.175f)) < 1e-6f, "kappa=0.5 halves negative log-decay");
++    const float ret_base = std::exp(base);
++    const float ret_fast = std::exp(g_fast);
++    const float ret_slow = std::exp(g_slow);
++    check(ret_fast < ret_base && ret_base < ret_slow, "retention ordering: fast < base < slow");
++    check(std::fabs(ret_fast - ret_base * ret_base) < 1e-6f, "exp(2*g) == exp(g)^2");
++    check(std::fabs(ret_slow - std::sqrt(ret_base)) < 1e-6f, "exp(0.5*g) == sqrt(exp(g))");
++
++    std::printf("gdn_decay_scale_test: %d checks passed\n", checks);
++    return 0;
++}

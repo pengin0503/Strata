@@ -1,0 +1,76 @@
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index 3652596..ba71797 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -585,12 +585,19 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope)
+             stamp("df2_conv_rms_quant");
+         }
+         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
+-        df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
++        static const bool df2_fast_path = [] {
++            const char* e = std::getenv("STRATA_DF2_FAST_PATH");
++            return e != nullptr && e[0] == '1';
++        }();
++        // Wave D #36 fix: df2_conv_rms_quant already quantized all B rows of fn_ into xqp_/xdp_; reuse rows 1..ndraft_.
++        const uint8_t* xqp_sel = df2_fast_path ? (xqp_ + (size_t) N_) : xqp_;
++        const float*   xdp_sel = df2_fast_path ? (xdp_ + (size_t) (N_ / 32)) : xdp_;
++        if (!df2_fast_path) df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
+         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
+         if (hs_fork) {
+             cudaEventRecord(ev_hs_[0], cs);
+             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
+-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_, xdp_);
++            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_sel, xdp_sel);
+             cudaEventRecord(ev_hs_[1], cs2_);
+         }
+         if (!skip_part("head")) {
+@@ -606,7 +613,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope)
+         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+         stamp("df2_topk");
+         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
+-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
++        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_sel, xdp_sel);
+         stamp("gemm:candidate_selector.hidden_projection");
+         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
+                    reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index ce9d2f7..a4f4a8c 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -417,9 +417,16 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
+ project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
+ // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
+ // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
++static const bool router_256_native = [] {
++    const char* e = std::getenv("STRATA_ROUTER_256_NATIVE");
++    return e != nullptr && e[0] == '1';
++}();
+ if (native_router_enabled() && g.n_expert == 512 && k == 10) {
+     try { native_router_top10(b.logits, b.ids, b.weights, stream); }
+     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
++} else if (router_256_native && native_router_enabled() && g.n_expert == 256 && k == 8) {
++    try { native_router_topk(b.logits, b.ids, b.weights, 256, 8, 1, stream); }
++    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+ } else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+ // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
+ //      miss list (`ids`, `weights`) are published to the host HERE, before anything that depends on them,
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index 81e2c6a..1de6bc0 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -544,7 +544,14 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
+         return false;
+     }
+     std::memset(y_miss, 0, parts_bytes);
+-    if (cudaEventCreate(&probe) != cudaSuccess) {
++    static const bool hip_fast_events = [] {
++        const char* e = std::getenv("STRATA_HIP_FAST_EVENTS");
++        return e != nullptr && e[0] == '1';
++    }();
++    const cudaError_t pe = hip_fast_events
++        ? cudaEventCreateWithFlags(&probe, cudaEventDisableTiming)
++        : cudaEventCreate(&probe);
++    if (pe != cudaSuccess) {
+         err = "SessionLoopScratch: cudaEventCreate failed";
+         free();
+         return false;

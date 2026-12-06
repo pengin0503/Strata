@@ -66,9 +66,10 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    const auto block = strata::kernels::qsa_real_shapes().idx_block;
+    if (owned_qsa(ss) && block <= 0) return fail(error, "invalid indexer block size");
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
-        const auto block = strata::kernels::qsa_real_shapes().idx_block;
         size_t pooled_bytes = 0;
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
@@ -110,6 +111,27 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
         if (!add(total, n)) return false;
     return true;
 }
+
+void set_ple_prev_from_ids(SessionState& ss, const std::vector<int32_t>& ids) {
+    const size_t tokens = ids.size();
+    ss.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+    ss.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+}
+
+bool park_trace_on() {
+    static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
+    return on;
+}
+
+double elapsed_ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+void join_snapshot_transfers(const SavedConversation& image) {
+    conversation_checkpoint_join(image.live.gdn.data());
+    for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
+    conversation_park_join_for(image);
+}
 } // namespace
 
 bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z, std::string& error) {
@@ -117,14 +139,15 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     const auto key = geometry_key(g);
     for (size_t i = 0; i < key.size(); ++i)
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
+    const auto idx_block = strata::kernels::qsa_real_shapes().idx_block;
+    if (idx_block < 1) return fail(error, "invalid indexer block size");
     size_t recurrence = 0, convolution = 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
         !add(recurrence, convolution) ||
         !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
         !product(z.ple, {strata::kernels::NG_HIST, strata::kernels::NG_HC_DIM, sizeof(float)}) ||
-        !product(z.tail, {(uint64_t) (strata::kernels::qsa_real_shapes().idx_block - 1),
-                          (uint64_t) g.idx_key_dim, sizeof(float)}) ||
+        !product(z.tail, {(uint64_t) (idx_block - 1), (uint64_t) g.idx_key_dim, sizeof(float)}) ||
         !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(float)}))
         return fail(error, "running-state byte count overflow");
     z.block_pos = sizeof(int32_t);
@@ -239,7 +262,9 @@ bool ckpt_gather_on() {
 int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const ConversationStateSizes& z,
                       size_t layers, std::string& error) {
     const size_t ple = c.ple.size(), tails = c.tails.size(), dead = c.dead.size(), block_pos = c.block_pos.size();
-    const size_t total = ple + tails + dead + block_pos;
+    size_t total = 0;
+    for (size_t part : {ple, tails, dead, block_pos})
+        if (!add(total, part)) { fail(error, "checkpoint gather byte count overflow"); return -1; }
     if (total == 0) return 1;
     CkptGather& a = ckpt_gather();
     std::lock_guard<std::mutex> lk(a.mu);
@@ -296,10 +321,10 @@ namespace {
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
                      bool& staged) {
     staged = false;
+    const bool atr = park_trace_on();
     const auto j0 = std::chrono::steady_clock::now();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
-    if (std::getenv("STRATA_PARK_TRACE")) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n",
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j0).count());
+    if (atr) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n", elapsed_ms(j0, std::chrono::steady_clock::now()));
 #if defined(STRATA_GPU_METAL)
     (void) g;
     return strata::metal_engine::window_checkpoint_save(c, &ss, error);
@@ -307,7 +332,6 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
-    static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
     const auto r0 = std::chrono::steady_clock::now();
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
@@ -420,8 +444,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     conversation_checkpoint_join(c.gdn.data());
     (void) g;
     if (!strata::metal_engine::window_checkpoint_restore(c, &ss, error)) return false;
-    ss.ple_prev[0] = c.ids.size() >= 2 ? c.ids[c.ids.size() - 2] : -1;
-    ss.ple_prev[1] = c.ids.size() >= 1 ? c.ids[c.ids.size() - 1] : -1;
+    set_ple_prev_from_ids(ss, c.ids);
     return true;
 #endif
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
@@ -458,9 +481,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
         }
     }
-    const size_t tokens = c.ids.size();
-    ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
-    ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
+    set_ple_prev_from_ids(ss, c.ids);
     return sync(error);
 }
 
@@ -489,9 +510,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }
     }
-    const size_t tokens = ids.size();
-    to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
-    to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    set_ple_prev_from_ids(to, ids);
     return true;
 }
 
@@ -547,6 +566,7 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
         const size_t fresh = conversation_kv_bytes(st, g, int64_t(view.ids.size()), index);
         size_t retained = 0;
         if (!conversation_kv_capture_bytes(reuse.kv[i], st, g, int64_t(view.ids.size()), index, retained, error)) return false;
+        if (fresh > bytes) return fail(error, "invalid retained K/V byte estimate");
         bytes -= fresh;
         if (!add(bytes, retained)) return fail(error, "retained K/V allocation overflow");
     }
@@ -566,10 +586,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 ConversationKvReuse reuse, size_t* reused_bytes,
                                 std::vector<ConversationCheckpoint>* storage,
                                 std::vector<ConversationCheckpoint>* moved) {
-    static const bool ptr = std::getenv("STRATA_PARK_TRACE") != nullptr;
+    const bool ptr = park_trace_on();
     auto now = [] { return std::chrono::steady_clock::now(); };
-    auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
-        return std::chrono::duration<double, std::milli>(b - a).count(); };
+    auto ms = elapsed_ms;
     const auto pj = now();
     conversation_checkpoint_join(nullptr);   // the last turn checkpoint's DMA (STRATA_CKPT_ASYNC)
     conversation_park_join();                // the previous park's K/V DMA
@@ -594,11 +613,13 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         for (const auto& c : captured.checkpoints)
             std::fprintf(stderr, "strata parktrace: ckpt copy gdn %zu MB at %p (%s)\n", c.gdn.size() >> 20,
                          (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
-    if (moved != nullptr)
+    if (moved != nullptr && !moved->empty()) {
+        captured.checkpoints.reserve(captured.checkpoints.size() + moved->size());
         for (auto& c : *moved) {
             conversation_checkpoint_join(c.gdn.data());
             captured.checkpoints.push_back(std::move(c));
         }
+    }
     const auto p2 = now();
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
@@ -631,8 +652,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
         return conversation_kv_bytes(q, g, upto, idx);
     };
-    for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);
-    if (draft) kv_need += stage_bytes(*draft, false);
+    for (size_t j = 0; j < layers; ++j)
+        if (!add(kv_need, stage_bytes(owned(ss, j), true))) return fail(error, "staging K/V byte count overflow");
+    if (draft && !add(kv_need, stage_bytes(*draft, false))) return fail(error, "staging K/V byte count overflow");
     const bool staged = conversation_park_async_begin(kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
@@ -848,59 +870,46 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
             return ConversationSwap::transfer_failed;
         }
         std::unique_ptr<uint8_t[]> scratch(new uint8_t[block_bytes]);
+        struct RollbackGuard {
+            ConversationSwapPlan& plan;
+            bool& written;
+            bool armed = true;
+            ~RollbackGuard() { if (armed && !written) conversation_kv_swap_rollback(plan); }
+        } rollback{plan, written};
         bool transfer_failed = false;
-        if (!conversation_kv_swap_reserve(plan, scratch.get(), block_bytes, transfer_failed, error)) {
-            conversation_kv_swap_rollback(plan);
+        if (!conversation_kv_swap_reserve(plan, scratch.get(), block_bytes, transfer_failed, error))
             return transfer_failed ? ConversationSwap::transfer_failed : ConversationSwap::unavailable;
-        }
         size_t shared = 0, actual = captured.bytes();
-        if (!product(shared, {incoming.kv.capacity(), sizeof(ConversationKv)})) {
-            conversation_kv_swap_rollback(plan);
+        if (!product(shared, {incoming.kv.capacity(), sizeof(ConversationKv)}))
             return ConversationSwap::unavailable;
-        }
         for (const auto& layer : plan.layers) {
             for (const ConversationBuffer* b : {&layer.image->k, &layer.image->v,
                                                  &layer.image->k_scale, &layer.image->v_scale})
-                if (!add(shared, b->bytes())) {
-                    conversation_kv_swap_rollback(plan);
-                    return ConversationSwap::unavailable;
-                }
-            if (!add(actual, layer.pooled.bytes())) {
-                conversation_kv_swap_rollback(plan);
-                return ConversationSwap::unavailable;
-            }
+                if (!add(shared, b->bytes())) return ConversationSwap::unavailable;
+            if (!add(actual, layer.pooled.bytes())) return ConversationSwap::unavailable;
         }
         // Captured state and the used pooled indices have already been copied;
         // reserve counted scratch, growth and unused pooled capacity separately.
         const size_t held = incoming.bytes();
-        if (shared > held || !add(actual, shared) || !ready || !ready(actual, held - shared)) {
-            conversation_kv_swap_rollback(plan);
+        if (shared > held || !add(actual, shared) || !ready || !ready(actual, held - shared))
             return ConversationSwap::unavailable;
-        }
-        if (!sync(error)) {
-            conversation_kv_swap_rollback(plan);
-            return ConversationSwap::transfer_failed;
-        }
+        if (!sync(error)) return ConversationSwap::transfer_failed;
         if (!conversation_kv_swap_exchange(plan, g, (int64_t) incoming.live.ids.size(),
-                                           scratch.get(), block_bytes, written, error)) {
-            if (!written) conversation_kv_swap_rollback(plan);
+                                           scratch.get(), block_bytes, written, error))
             return written ? ConversationSwap::transfer_failed : ConversationSwap::unavailable;
-        }
+        rollback.armed = false;
         if (!conversation_checkpoint_restore(incoming.live, ss, g, error)) return ConversationSwap::transfer_failed;
         conversation_kv_swap_publish(plan, incoming, captured, g);
         outgoing = std::move(captured);
         return ConversationSwap::swapped;
     } catch (const std::bad_alloc&) {
-        if (!written) conversation_kv_swap_rollback(plan);
         return written ? ConversationSwap::transfer_failed : ConversationSwap::unavailable;
     }
 }
 
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
-    conversation_checkpoint_join(image.live.gdn.data());
-    for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
-    conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
+    join_snapshot_transfers(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
@@ -946,25 +955,17 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 }
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState& draft, std::string& error) {
-    conversation_checkpoint_join(image.live.gdn.data());
-    for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
-    conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     return conversation_snapshot_restore(image, ss, g, &draft, error);
 }
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& ss, const ModelGeometry& g,
                                                           const QsaState& draft, std::string& error) {
-    conversation_checkpoint_join(image.live.gdn.data());
-    for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
-    conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     return conversation_snapshot_restore_prefix(image, upto, ss, g, &draft, error);
 }
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& ss, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error) {
-    conversation_checkpoint_join(image.live.gdn.data());
-    for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
-    conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
+    join_snapshot_transfers(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     // a layer split's image (stage images) is restored stage by stage, never in part
     if (!image.stage_images.empty()) {
         fail(error, "a layer split's image restored as a single session");

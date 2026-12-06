@@ -1,3 +1,27 @@
+# RX 7800 XT (`gfx1101`) Personal Fork — Agent Entry Point (`pengin0503/Strata`)
+
+> **STOP AND READ FIRST (for `agy` and all coding/benchmark agents):**
+> Before touching code, writing patches, or running benchmarks on this fork, read these two authoritative files in order:
+> 1. **[`docs/RX7800XT_MEASURED_LEDGER.md`](docs/RX7800XT_MEASURED_LEDGER.md)** — Every measured win, **every confirmed failure / do-not-retry trap**, Windows HIP build pitfalls, and the active optimization backlog.
+> 2. **[`docs/NEXT_ACTION.md`](docs/NEXT_ACTION.md)** — The **single active runbook** for what to build and measure next on the Windows 11 PC.
+
+## Hard Target & Non-Negotiable Invariants
+- **Only Target Hardware (stock-clocked, NO GPU/CPU/RAM overclocking):**
+  - GPU: **AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, 64 MiB Infinity Cache, 16 GB VRAM / Safe HIP Cap `14848 MiB` = `14.50 GiB`)**
+  - CPU: **AMD Ryzen 7 9700X (8C/16T Zen 5, AVX-512; iGPU handles display output)**
+  - RAM: **32 GB DDR5-5600** | OS: **Windows 11** | ROCm: **TheRock / ROCm 10.2 (`K:\Strata\.rocm-win`)**
+- **Absolute Engineering Rules:**
+  1. **`GPU_MAX_HW_QUEUES` MUST BE UNSET** for Qwen4-35B-A3B (`=1` degrades 16K prefill by **-38.1%**; NEVER `=6` per TheRock #9306).
+  2. **All new optimization switches MUST default OFF (opt-in)** until proven faster with acceptable KLD on real hardware.
+  3. **Accuracy gates:** Exact paths `ΔKLD = 0` (bit-identical greedy tokens); non-exact paths `ΔKLD ≤ 0.004` (hard cap `0.006`).
+  4. **Zero-Spill & Zero extra SSD wear:** No AMDGPU flat-scratch register spills; `0 B` additional SSD write/read burden on Qwen4-35B-A3B.
+  5. **`ink_*` / `inkling2` files untouched** unless explicitly requested.
+  6. **Consolidated PR workflow, NO GitHub Releases or git tags.**
+  7. **Never re-test confirmed dead ends** (`STRATA_QSA_SEL_BATCH=64`, `STRATA_L2_PF=2`, post-hoc `alesha-v3` looping on Qwen4-35B-A3B, 7-worker CPU pool) without a new architectural reason — see `docs/RX7800XT_MEASURED_LEDGER.md`.
+  8. **Always log new measured results (both wins AND failures)** back into `docs/RX7800XT_MEASURED_LEDGER.md`.
+
+---
+
 # AGENTS.md
 
 Version 0.2.24, engine 0.1.70. The public model families are
@@ -13,7 +37,7 @@ Strata has three parts:
 
 - **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
   not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.24-windows-x64-setup.exe`, `Strata-0.2.24-linux-x86_64.AppImage`, `Strata-0.2.24-macos-arm64.dmg`.
+  `Strata-0.2.24-windows-x64-setup.exe`, `Strata-0.2.24-linux-x64.AppImage`, `Strata-0.2.24-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
 - **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves

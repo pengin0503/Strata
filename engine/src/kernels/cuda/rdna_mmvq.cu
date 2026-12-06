@@ -48,6 +48,17 @@ static_assert(sizeof(Q81) == 36 && sizeof(Q80) == 34);
 
 constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_mmvq requires Wave32 on RDNA3/RDNA4");
+#endif
+
+#if defined(__gfx1101__)
+#define STRATA_MMVQ_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_MMVQ_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
 
 __device__ __forceinline__ float wsum32(float v) {
 #define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
@@ -79,7 +90,7 @@ __device__ __forceinline__ int dot2(int w0, int w1, const int* q, int acc) {
 }
 
 template <int NC, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
-__global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                        float* __restrict__ y, int n_in, int n_out,
                                                        const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
     const int lane = threadIdx.x & 31;
@@ -158,13 +169,14 @@ template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };
 
 template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
-__global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                       float* __restrict__ y, int n_in, int n_out,
                                                       const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
     constexpr int BB_ = KFmt<FMT>::B;
     const int lane = threadIdx.x & 31;
     int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
+    static_assert(sizeof(s_grid) <= kGfx1101MaxLdsBytes, "rdna_kq_kernel LDS exceeds gfx1101 64 KB/CU");
     if constexpr (FMT == 21) {
         for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
         __syncthreads();
@@ -277,7 +289,7 @@ using v8i = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
 // 1 block = 4 waves (128 threads), 64 output rows (16 per wave) x up to 16 token columns.
 // Each K step processes one 32-element Q8_0/Q8_1 block via two 16x16x16 INT8 WMMA ops, scaling per-block in FP32.
-__global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
                                                                float* __restrict__ y, int n_in, int n_out, int ncols) {
 #if STRATA_RDNA_WMMA_I8
     const int tid = threadIdx.x;
@@ -288,8 +300,12 @@ __global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __rest
     const int row0 = (blockIdx.x * 4 + wv) * 16;
     const int nb = n_in / 32;
 
-    __shared__ int s_x[16][8];      // [col 0..15][8 int32 = 32 int8]
-    __shared__ float s_xd[16];      // [col 0..15] q8_1 scale
+    // +1 int32 stride padding (9 dwords, gcd(9, 32) == 1) eliminates 4-way LDS bank conflicts on Wave32 reads
+    constexpr int kSxStride = 9;
+    __shared__ int s_x[16][kSxStride];  // [col 0..15][8 int32 + 1 pad]
+    __shared__ float s_xd[16];          // [col 0..15] q8_1 scale
+    static_assert(sizeof(s_x) + sizeof(s_xd) <= kGfx1101MaxLdsBytes,
+                  "rdna_q80_wmma_t8_kernel LDS exceeds gfx1101 64 KB/CU");
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 

@@ -1,16 +1,33 @@
 // src/kernels/cuda/kv_q4.cu - see include/strata/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
 // (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
+// PR #19 Lane 02: hardened scale clamping against zero/subnormal/NaN/Inf, Wave32 coalesced loads &
+// ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::kernels {
 namespace {
+
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+// FP16 representable finite bounds for Q4_0 block scale `d`:
+// - kQ4Fp16MinSubnormal = 2^-24 (smallest positive fp16 subnormal); anything below flushes to 0
+//   so `1.0f / d` never overflows fp32 and `f16_from_f32(d)` never silently truncates a non-zero scale to 0.
+// - kQ4Fp16MaxFinite = 8188.0f so 8 * |d| <= 65504.0f (max finite fp16 on dequantization).
+constexpr float kQ4Fp16MinSubnormal = 5.960464477539063e-8f;
+constexpr float kQ4Fp16MaxFinite    = 8188.0f;   // 8 * 8188 == 65504 (max finite fp16 on dequant)
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -20,9 +37,22 @@ void check(const char* what) {
     }
 }
 
-// Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers.
+__device__ __forceinline__ float sanitize_finite(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
+__device__ __forceinline__ float clamp_q4_scale(float d) {
+    if (!isfinite(d)) return 0.0f;
+    const float ad = fabsf(d);
+    if (ad < kQ4Fp16MinSubnormal) return 0.0f;
+    if (ad > kQ4Fp16MaxFinite) return d > 0.0f ? kQ4Fp16MaxFinite : -kQ4Fp16MaxFinite;
+    return d;
+}
+
+// Fast Walsh-Hadamard Transform for N = 256: one Wave32 per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
-__global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
+__global__ void __launch_bounds__(128)
+fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
     constexpr int el_w = N / warp_size;   // 8
@@ -36,8 +66,9 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     float reg[el_w];
     const int lane = threadIdx.x;
 
+    // Coalesced 128-byte Wave32 loads across lanes 0..31.
 #pragma unroll
-    for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * warp_size + lane] * scale;
+    for (int i = 0; i < el_w; ++i) reg[i] = __ldg(row_src + i * warp_size + lane) * scale;
 
     // the low 5 index bits live across lanes
 #pragma unroll
@@ -45,7 +76,7 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
 #pragma unroll
         for (int j = 0; j < el_w; ++j) {
             const float val = reg[j];
-            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
+            const float val2 = __shfl_xor_sync(kWarpFullMask, val, h, warp_size);
             reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
         }
     }
@@ -68,23 +99,25 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }
 
-// One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
+// One 32-value group in one Wave32 (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
 // q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
 // (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
 // so all lanes agree on d (a plain `a > amax` could leave lanes with opposite signs and one block two scales).
+// Hardened: non-finite inputs sanitize to 0, and `d` is clamped to finite representable fp16 range.
 __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
-    float amax = fabsf(x), mval = x;
+    const float xf = sanitize_finite(x);
+    float amax = fabsf(xf), mval = xf;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        const float a = __shfl_xor_sync(kWarpFullMask, amax, o);
+        const float v = __shfl_xor_sync(kWarpFullMask, mval, o);
         if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
     }
-    const float d = mval / -8.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-    int q = __float2int_rz(x * id + 8.5f);
+    const float d = clamp_q4_scale(mval / -8.0f);
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const int q = __float2int_rz(xf * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint8_t qhi = (uint8_t) __shfl_down_sync(kWarpFullMask, (unsigned int) qc, 16);
     byte = (uint8_t) (qc | (qhi << 4));
     (void) lane;
     return f16_from_f32(d);
@@ -97,20 +130,23 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
-__global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
-                                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                    int step_stride, int planes,
-                                    const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
+__global__ void __launch_bounds__(32)
+kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                    int step_stride, int planes,
+                    const float* __restrict__ kcur, const float* __restrict__ vcur,
+                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    if (pos < 0) return;
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
-    const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
+    const float* src = is_v ? vcur : kcur;
+    const float x = __ldg(src + step_off + h * head_dim + b * QK4_0 + t);
     uint8_t byte;
     const uint16_t d = q4_group(x, t, byte);
-    const long long page = (long long) table[pos / page_size];
+    const long long page = (long long) __ldg(table + (pos / page_size));
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
@@ -118,33 +154,38 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-__global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
-                                          const int32_t* __restrict__ table, int64_t pos0,
-                                          const float* __restrict__ K, const float* __restrict__ V,
-                                          int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
-                                          KvHostPools stage) {
+__global__ void __launch_bounds__(32)
+kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                          const int32_t* __restrict__ table, int64_t pos0,
+                          const float* __restrict__ K, const float* __restrict__ V,
+                          int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
+                          KvHostPools stage) {
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
+    if (pos < 0) return;
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const bool is_v = is_v_grid != 0;
-    const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th];
+    const float* src = is_v ? V : K;
+    const float x = __ldg(src + t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th);
     uint8_t byte;
     const uint16_t d = q4_group(x, th, byte);
-    const long long page = (long long) table[pos / page_size];
+    const long long page = (long long) __ldg(table + (pos / page_size));
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
     if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
-// Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
-__global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
-                                    const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+// Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths).
+// Wave32-coalesced: 1 warp per 32-value block, broadcast block scales via shuffle, guard invalid pages/scales.
+__global__ void __launch_bounds__(128)
+kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
+                    const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / QK4_0;                        // 8
-    const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
+    const int bytes_per_head = blocks_per_head * (int) sizeof(block_q4_0);    // 144
     const long long total_blocks = n_ids * kv_heads * blocks_per_head;
 
     const long long blk_idx = (long long) blockIdx.x * blockDim.y + threadIdx.y;
@@ -155,28 +196,41 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int rem = (int) (blk_idx % (kv_heads * blocks_per_head));
     const int h = rem / blocks_per_head;
     const int b = rem % blocks_per_head;
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
 
-    const int cell = ids[id];
-    const long long page = (long long) table[cell / page_size];
+    const int cell = __ldg(ids + id);
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    if (page < 0) {
+        k_scratch[dst_offset] = 0u;
+        v_scratch[dst_offset] = 0u;
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
     const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
     const block_q4_0* v_blk = reinterpret_cast<const block_q4_0*>(v_q4 + row * bytes_per_head) + b;
-    const float kd = f32_from_f16(k_blk->d);
-    const float vd = f32_from_f16(v_blk->d);
-    const int j = t < 16 ? t : (t - 16);
-    const uint8_t k_byte = k_blk->qs[j];
-    const uint8_t v_byte = v_blk->qs[j];
+    // Load scale once on lane 0 and broadcast across Wave32.
+    float kd = 0.0f, vd = 0.0f;
+    if (t == 0) {
+        kd = sanitize_finite(f32_from_f16(__ldg(&k_blk->d)));
+        vd = sanitize_finite(f32_from_f16(__ldg(&v_blk->d)));
+    }
+    kd = __shfl_sync(kWarpFullMask, kd, 0);
+    vd = __shfl_sync(kWarpFullMask, vd, 0);
+
+    const int j = t & 15;
+    const uint8_t k_byte = __ldg(&k_blk->qs[j]);
+    const uint8_t v_byte = __ldg(&v_blk->qs[j]);
     const int kq = (t < 16) ? ((k_byte & 0x0F) - 8) : ((k_byte >> 4) - 8);
     const int vq = (t < 16) ? ((v_byte & 0x0F) - 8) : ((v_byte >> 4) - 8);
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
     k_scratch[dst_offset] = f16_from_f32((float) kq * kd);
     v_scratch[dst_offset] = f16_from_f32((float) vq * vd);
 }
 
 void need_256(const QsaShapes& s, const char* what) {
-    if (s.head_dim != 256) {
-        std::fprintf(stderr, "%s: head_dim must be 256 (the Hadamard transform's size)\n", what);
+    if (s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "%s: head_dim must be 256 (the Hadamard transform's size), n_head_kv/page_size > 0\n",
+                     what);
         std::exit(1);
     }
 }

@@ -1,0 +1,410 @@
+diff --git a/bench-results/run_wave24_dflash2.py b/bench-results/run_wave24_dflash2.py
+index a9e67c4..a1e2385 100644
+--- a/bench-results/run_wave24_dflash2.py
++++ b/bench-results/run_wave24_dflash2.py
+@@ -40,6 +40,7 @@ def run_one(spec: int, case_name: str, tokens_arg, max_new: int):
+         "--mtp-draft-vocab", r"K:\Qwen4-35B-A3B\draft_vocab_qwen4_full.bin",
+         "--draft", "dflash2",
+         "--draft-model", str(DF2_PACK),
++        "--draft-tap", "block-input",
+         "--spec", str(spec),
+     ] + tokens_arg
+ 
+diff --git a/engine/include/strata/artifact/model_family.hpp b/engine/include/strata/artifact/model_family.hpp
+index 26a9256..cbb8d8b 100644
+--- a/engine/include/strata/artifact/model_family.hpp
++++ b/engine/include/strata/artifact/model_family.hpp
+@@ -18,6 +18,7 @@ enum class ModelFamily {
+     Qwen35Moe,   ///< Qwen3.6-35B-A3B (Unsloth's MTP GGUFs): plain pre-norm residual, dense attention, nextn MTP block
+     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
+     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
++    Qwen4Dense,   ///< Qwen4-27B Dense / Hybrid GDN+QSA or Qwen3.8-27B proxy (Day-0 opt-in)
+ };
+ 
+ inline ModelFamily model_family_from_arch(const std::string& arch) {
+@@ -25,6 +26,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
+     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
+     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
+     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
++    if (arch == "qwen4" || arch == "qwen4_text" || arch == "qwen4dense" || arch == "qwen35" || arch == "qwen3_5") return ModelFamily::Qwen4Dense;
+     return ModelFamily::Unknown;
+ }
+ 
+@@ -39,6 +41,8 @@ inline const char* model_family_arch(ModelFamily f) {
+         return "hy_v4_flash";
+     case ModelFamily::Inkling2Loop:
+         return "inkling2_loop";
++    case ModelFamily::Qwen4Dense:
++        return "qwen4";
+     default:
+         return "";
+     }
+@@ -55,6 +59,8 @@ inline const char* model_family_title(ModelFamily f) {
+         return "Tencent Hy4-Flash";
+     case ModelFamily::Inkling2Loop:
+         return "Thinking Machines Inkling 2 Mini";
++    case ModelFamily::Qwen4Dense:
++        return "Qwen4-27B Dense";
+     default:
+         return "an unknown model";
+     }
+diff --git a/engine/include/strata/core/geometry_checks.hpp b/engine/include/strata/core/geometry_checks.hpp
+index 239bef6..9cd5877 100644
+--- a/engine/include/strata/core/geometry_checks.hpp
++++ b/engine/include/strata/core/geometry_checks.hpp
+@@ -20,16 +20,20 @@ static_assert(g.ssm_d_conv == 4, "geometry: ssm.conv_kernel must be 4 (3 history
+ static_assert(g.head_dim == 256, "geometry: attention.key_length must be 256 (attention kernels: thread per dim, 4 warps x 64)");
+ static_assert(g.n_rot == 64, "geometry: rope.dimension_count must be 64");
+ static_assert(g.qsa_interval == 4, "geometry: full_attention_interval must be 4");
+-static_assert(g.hc == 4, "geometry: hyper_connection.count must be 4 (register and shared arrays hold 4 streams)");
+-static_assert(g.idx_q_heads == 4 && g.idx_key_dim == 128,
+-              "geometry: the indexer must be 4 heads x 128 (one float4 per lane, one warp per head)");
++inline constexpr bool kIsDenseGeometry = (g.n_expert == 0);
++
++static_assert(g.hc == 4 || (kIsDenseGeometry && g.hc == 0),
++              "geometry: hyper_connection.count must be 4 (or 0 for Dense fallback)");
++static_assert((g.idx_q_heads == 4 && g.idx_key_dim == 128) || (kIsDenseGeometry && g.idx_q_heads == 0),
++              "geometry: the indexer must be 4 heads x 128 (or 0 for Dense fallback)");
+ static_assert(g.idx_block == 4, "geometry: the indexer pooling block must be 4 cells");
+ 
+ // ---- ranges and divisibility the tiles were written for
+-static_assert(g.n_embd % 256 == 0 && g.n_embd >= 1024 && g.n_embd <= 4096,
+-              "geometry: embedding_length must be a multiple of 256 within 1024..4096 (K-quant rows, 8x512 partial sums, 4096-half shared staging)");
+-static_assert(g.n_ff % 64 == 0 && g.n_ff >= 256 && g.n_ff <= 1100,
+-              "geometry: expert_feed_forward_length must be a multiple of 64 within 256..1100 (Q2 blobs, 64-wide act groups, 1024-byte act buffer)");
++static_assert(g.n_embd % 256 == 0 && g.n_embd >= 1024 && g.n_embd <= (kIsDenseGeometry ? 8192 : 4096),
++              "geometry: embedding_length must be a multiple of 256 within 1024..4096 (up to 8192 for Dense)");
++static_assert(kIsDenseGeometry ? (g.n_ff % 256 == 0 && g.n_ff >= 256 && g.n_ff <= 32768)
++                               : (g.n_ff % 64 == 0 && g.n_ff >= 256 && g.n_ff <= 1100),
++              "geometry: feed_forward_length out of supported range");
+ static_assert(g.n_ff_shexp == g.n_ff, "geometry: the shared expert must be as wide as the routed experts");
+ static_assert(g.hc_lr % 64 == 0 && g.hc_lr / 8 >= 32 && g.hc_lr / 8 <= 64 && g.hc_lr % 8 == 0,
+               "geometry: hyper_connection.low_rank must be a multiple of 64 with 32 <= low_rank/8 <= 64 (fused_gr lane rule)");
+@@ -37,10 +41,10 @@ static_assert(g.n_head_kv >= 1 && g.n_head % g.n_head_kv == 0 && g.n_head / g.n_
+               "geometry: attention.head_count / head_count_kv must be a whole number <= 16 (one M16 tile of query heads)");
+ static_assert(g.ssm_v_heads % g.ssm_k_heads == 0 && g.ssm_v_heads / g.ssm_k_heads >= 1 && g.ssm_v_heads / g.ssm_k_heads <= 4,
+               "geometry: ssm.time_step_rank must be 1..4 times ssm.group_count");
+-static_assert(g.n_expert % 32 == 0 && g.n_expert >= 32 && g.n_expert <= 512,
+-              "geometry: expert_count must be a multiple of 32 up to 512 (router: one lane per 32 experts)");
+-static_assert(g.n_expert_used >= 1 && g.n_expert_used <= 16 && g.n_expert_used <= g.n_expert,
+-              "geometry: expert_used_count must be 1..16");
++static_assert(kIsDenseGeometry || (g.n_expert % 32 == 0 && g.n_expert >= 32 && g.n_expert <= 512),
++              "geometry: expert_count must be 0 (Dense) or a multiple of 32 up to 512");
++static_assert(kIsDenseGeometry ? (g.n_expert_used == 0) : (g.n_expert_used >= 1 && g.n_expert_used <= 16 && g.n_expert_used <= g.n_expert),
++              "geometry: expert_used_count must be 0 (Dense) or 1..16");
+ static_assert(g.n_layers % g.qsa_interval == 0 && g.n_layers >= g.qsa_interval,
+               "geometry: block_count must be a multiple of full_attention_interval");
+ 
+diff --git a/engine/include/strata/core/gfx11_extra.hpp b/engine/include/strata/core/gfx11_extra.hpp
+index 4ac7ac5..5051fe4 100644
+--- a/engine/include/strata/core/gfx11_extra.hpp
++++ b/engine/include/strata/core/gfx11_extra.hpp
+@@ -71,6 +71,16 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
+         {"STRATA_GR_Q32_G", "2"},
+         {"STRATA_GR_Q8_PFS", "1"},
+     };
++    // STRATA_GFX1101_DECODE_BUNDLE=1 (opt-in, default OFF): exact decode pair ported from upstream PR #8139
++    // for RX 7800 XT (gfx1101). Excludes STRATA_ADAPT_OVERLAP (refused on Windows HIP by win_hip_risky.hpp)
++    // and STRATA_GR_FUSED (never fuses on Windows WDDM and exceeds 60-CU safe_blocks < 168 CTAs).
++    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
++        const char* dec_bundle = std::getenv("STRATA_GFX1101_DECODE_BUNDLE");
++        if (dec_bundle != nullptr && dec_bundle[0] == '1' && dec_bundle[1] == '\0') {
++            t.push_back({"STRATA_QSA_ROWS", "1"});       // decode block scores with queries in registers (bitwise-exact)
++            t.push_back({"STRATA_VERIFY_QDEDUP", "1"});  // shared expert reuses routed experts' q8_1 activation (bitwise-exact)
++        }
++    }
+     if (windows) {
+         // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
+         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.
+diff --git a/engine/include/strata/core/v8_multimodel_geometry.hpp b/engine/include/strata/core/v8_multimodel_geometry.hpp
+index a7ec734..2603584 100644
+--- a/engine/include/strata/core/v8_multimodel_geometry.hpp
++++ b/engine/include/strata/core/v8_multimodel_geometry.hpp
+@@ -389,6 +389,73 @@ inline MultiModelProfile get_model_profile(ModelProfileId id) {
+     return p;
+ }
+ 
++
++enum class Qwen427BArchMode : int {
++    HYBRID_GDN_QSA = 0,   // 48 GDN + 16 QSA (target Qwen4-27B, hc=4, indexer>0)
++    HYBRID_GDN_FULL = 1,  // 48 GDN + 16 Gated Full (Qwen3.8/3.6/3.5-27B proxy, hc=0, indexer=0)
++    PURE_DENSE_FULL = 2,  // 64 Full Attention fallback (full_attention_interval <= 1 or ssm_state_size == 0)
++};
++
++struct GgufMetaProbe {
++    std::string arch;
++    int block_count = 64;
++    int embedding_length = 5120;
++    int feed_forward_length = 14336;
++    int expert_count = 0;
++    int full_attention_interval = 4;
++    int head_count = 24;
++    int head_count_kv = 4;
++    int key_length = 256;
++    int ssm_state_size = 128;
++    int indexer_head_count = 4;
++    int hc_count = 4;
++    int nextn_predict_layers = 0;
++    int q_proj_out_dim = 6144;  // 12288 indicates fused attn_output_gate (must stay >= Q8_0)
++};
++
++struct Qwen427BDetectedConfig {
++    Qwen427BArchMode mode = Qwen427BArchMode::HYBRID_GDN_QSA;
++    MultiModelProfile profile{};
++    bool has_attn_output_gate = false;
++    bool has_mtp = false;
++    bool requires_q8_gate_guard = false;
++};
++
++inline Qwen427BDetectedConfig detect_qwen4_27b_profile(const GgufMetaProbe& m) {
++    Qwen427BDetectedConfig out;
++    out.profile = get_model_profile(ModelProfileId::QWEN4_27B_DENSE);
++    out.profile.n_layers = m.block_count > 0 ? m.block_count : 64;
++    out.profile.ffn.hidden_dim = m.embedding_length > 0 ? m.embedding_length : 5120;
++    const int ffn_dim = m.feed_forward_length > 0 ? m.feed_forward_length : 14336;
++    out.profile.ffn.intermediate_size = ffn_dim;
++    out.profile.ffn.shared_intermediate_size = ffn_dim;
++    out.profile.ffn.n_expert = m.expert_count;
++    out.profile.global_kv.n_kv_heads = m.head_count_kv > 0 ? m.head_count_kv : 4;
++    out.profile.global_kv.head_dim = m.key_length > 0 ? m.key_length : 256;
++    out.has_attn_output_gate = (m.head_count > 0 && m.key_length > 0 && m.q_proj_out_dim >= 2 * m.head_count * m.key_length);
++    out.requires_q8_gate_guard = out.has_attn_output_gate || (m.hc_count > 0);
++    out.has_mtp = (m.nextn_predict_layers > 0);
++
++    if (m.full_attention_interval <= 1 || m.ssm_state_size == 0) {
++        out.mode = Qwen427BArchMode::PURE_DENSE_FULL;
++        out.profile.n_gdn_layers = 0;
++        out.profile.n_global_or_qsa_layers = out.profile.n_layers;
++        out.profile.gdn_state_gib = 0.0;
++        out.profile.global_kv.kind = LayerAttnKind::FULL_GLOBAL;
++    } else if (m.indexer_head_count > 0) {
++        out.mode = Qwen427BArchMode::HYBRID_GDN_QSA;
++        out.profile.n_global_or_qsa_layers = out.profile.n_layers / m.full_attention_interval;
++        out.profile.n_gdn_layers = out.profile.n_layers - out.profile.n_global_or_qsa_layers;
++        out.profile.global_kv.kind = LayerAttnKind::QSA_SPARSE;
++    } else {
++        out.mode = Qwen427BArchMode::HYBRID_GDN_FULL;
++        out.profile.n_global_or_qsa_layers = out.profile.n_layers / m.full_attention_interval;
++        out.profile.n_gdn_layers = out.profile.n_layers - out.profile.n_global_or_qsa_layers;
++        out.profile.global_kv.kind = LayerAttnKind::FULL_GLOBAL;
++    }
++    return out;
++}
++
+ }  // namespace v8
+ }  // namespace core
+ }  // namespace strata
+diff --git a/engine/include/strata/kernels/bf16_gemv.hpp b/engine/include/strata/kernels/bf16_gemv.hpp
+index 19c4207..9cdb0a3 100644
+--- a/engine/include/strata/kernels/bf16_gemv.hpp
++++ b/engine/include/strata/kernels/bf16_gemv.hpp
+@@ -60,6 +60,10 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
+ /// the weight read once, every output bit-identical to its own single-row call.
+ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
++/// STRATA_MMVF_WAVE's kernel without the switch (mmvf_wave_parity): one wave32 per row, each output bitwise what
++/// bf16_gemv_fp32_mmvf_multi / bf16_gemv_fp32_mmvf give; n_in 2048, 2560 or 4096, 1..8 rows.  False (nothing launched) otherwise.
++bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
++                              int n_tok, void* stream);
+ /// S26 STRATA_LFUSE: bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) plus the 1-row
+ /// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok) in ONE launch, every output bitwise the
+ /// two calls'. Returns false (nothing launched) unless the rows path applies (STRATA_MMVF_ROWS=1, n_out >= 64, 2-8 rows).
+diff --git a/engine/include/strata/kernels/native_mmvq.hpp b/engine/include/strata/kernels/native_mmvq.hpp
+index a5a47c9..7b5480a 100644
+--- a/engine/include/strata/kernels/native_mmvq.hpp
++++ b/engine/include/strata/kernels/native_mmvq.hpp
+@@ -97,6 +97,9 @@ void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
+ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
+                       float* y, int n_in, int n_out, int ncols, void* stream);
+ 
++/// STRATA_Q8_WAVE's kernel without the switch (q8_wave_parity): one wave32 per row, bitwise native_q8_0_mmvq's default
++/// kernels; 1..4 columns, n_in / 32 in {16, 64, 80, 128, 192}.  False (nothing launched) for any other shape.
++bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
+                        int n_in, int n_out, int ncols, void* stream);
+ 
+diff --git a/engine/src/core/gfx11_extra_test.cpp b/engine/src/core/gfx11_extra_test.cpp
+index 111e8a0..4600df0 100644
+--- a/engine/src/core/gfx11_extra_test.cpp
++++ b/engine/src/core/gfx11_extra_test.cpp
+@@ -45,6 +45,11 @@ static void clear_all_gfx11_vars() {
+     unset_var("STRATA_GFX11_DEFAULTS");
+     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
+     unset_var("STRATA_GFX1101_V7");
++    unset_var("STRATA_GFX1101_DECODE_BUNDLE");
++    unset_var("STRATA_QSA_ROWS");
++    unset_var("STRATA_VERIFY_QDEDUP");
++    unset_var("STRATA_ADAPT_OVERLAP");
++    unset_var("STRATA_GR_FUSED");
+     unset_var("STRATA_MOE_DECOUPLED_K1");
+     unset_var("STRATA_LOOP_LAYER_K2");
+     unset_var("STRATA_THINK_HARD_CAP");
+@@ -204,6 +209,59 @@ int main() {
+         CHECK(std::fabs(h[0] - 3.0f) < 1e-6f && std::fabs(h[1] - 5.0f) < 1e-6f);
+     }
+ 
++    // 7. Wave 25 STRATA_GFX1101_DECODE_BUNDLE=1 (ported from upstream PR #8139, opt-in default OFF)
++    {
++        clear_all_gfx11_vars();
++        // 60-CU RX 7800 XT cannot fuse fixed 168-CTA GR kernel on Windows or Linux
++        const auto p7800_win = strata::kernels::compute_safe_persistent_grid(60, 2, 168, true);
++        CHECK(p7800_win.safe_blocks == 112 && !p7800_win.can_fuse_fixed);
++        const auto p7800_lin = strata::kernels::compute_safe_persistent_grid(60, 2, 168, false, true);
++        CHECK(p7800_lin.safe_blocks == 116 && !p7800_lin.can_fuse_fixed);
++
++        // Default OFF
++        const auto def_lin = gfx11_discrete_exact_env("gfx1101", false, false);
++        const auto def_win = gfx11_discrete_exact_env("gfx1101", false, true);
++        CHECK(def_lin.size() == 24 && def_win.size() == 26);
++        CHECK(!has_kv(def_win, "STRATA_QSA_ROWS", "1"));
++        CHECK(!has_kv(def_win, "STRATA_VERIFY_QDEDUP", "1"));
++
++        // Explicit =0 stays OFF
++        put_var("STRATA_GFX1101_DECODE_BUNDLE", "0");
++        CHECK(gfx11_discrete_exact_env("gfx1101", false, true).size() == 26);
++
++        // Explicit =1 enables exact 2-switch pair on gfx1101 only, excluding risky/non-60CU switches
++        put_var("STRATA_GFX1101_DECODE_BUNDLE", "1");
++        const auto on_lin = gfx11_discrete_exact_env("gfx1101", false, false);
++        const auto on_win = gfx11_discrete_exact_env("gfx1101", false, true);
++        CHECK(on_lin.size() == 26 && on_win.size() == 28);
++        CHECK(has_kv(on_win, "STRATA_QSA_ROWS", "1"));
++        CHECK(has_kv(on_win, "STRATA_VERIFY_QDEDUP", "1"));
++        CHECK(!has_kv(on_win, "STRATA_ADAPT_OVERLAP", "1"));
++        CHECK(!has_kv(on_win, "STRATA_GR_FUSED", "1"));
++        // Does not leak to gfx1100 or gfx1102
++        CHECK(gfx11_discrete_exact_env("gfx1100", false, true).size() == 26);
++        CHECK(gfx11_discrete_exact_env("gfx1102", false, true).size() == 26);
++
++        // Composes cleanly with STRATA_GFX1101_V7=1 (26 + 8 + 2 = 36)
++        put_var("STRATA_GFX1101_V7", "1");
++        const auto combo = gfx11_discrete_exact_env("gfx1101", false, true);
++        CHECK(combo.size() == 36);
++        CHECK(has_kv(combo, "STRATA_QSA_ROWS", "1"));
++        CHECK(has_kv(combo, "STRATA_VERIFY_QDEDUP", "1"));
++        unset_var("STRATA_GFX1101_V7");
++
++        // User override STRATA_QSA_ROWS=0 wins via apply_arch_defaults
++        put_var("STRATA_QSA_ROWS", "0");
++        (void) apply_arch_defaults("gfx1101", false, 1);
++        const char* qsa_v = std::getenv("STRATA_QSA_ROWS");
++        const char* qd_v = std::getenv("STRATA_VERIFY_QDEDUP");
++        CHECK(qsa_v != nullptr && std::string(qsa_v) == "0");
++        CHECK(qd_v != nullptr && std::string(qd_v) == "1");
++        unset_var("STRATA_QSA_ROWS");
++        unset_var("STRATA_VERIFY_QDEDUP");
++        unset_var("STRATA_GFX1101_DECODE_BUNDLE");
++    }
++
+     clear_all_gfx11_vars();
+     if (fails == 0) std::printf("gfx11_extra_test: OK\n");
+     return fails == 0 ? 0 : 1;
+diff --git a/engine/src/kernels/cpu/kq_avx512.cpp b/engine/src/kernels/cpu/kq_avx512.cpp
+index 6487ef5..822b114 100644
+--- a/engine/src/kernels/cpu/kq_avx512.cpp
++++ b/engine/src/kernels/cpu/kq_avx512.cpp
+@@ -149,7 +149,7 @@ inline void q4k_tile_n(int k, const Q4KExp* e, int nb, const void* const* act, c
+ }
+ 
+ // ---- Q5_1 x Q8_1: ggml's AVX2 dot per token with the integer lanes from vpdpbusd (256-bit: a block's 32 values are one vector)
+-struct Q51Exp {
++struct alignas(64) Q51Exp {
+     __m256i qx;
+     float dx, xm;
+ };
+@@ -200,7 +200,7 @@ inline void q51_tile_n(int k, const Q51Exp* e, int nb, const void* const* act, c
+ }
+ 
+ // ---- Q8_0 x Q8_0
+-struct Q80Exp {
++struct alignas(64) Q80Exp {
+     __m256i qx, ax;
+     float xd;
+ };
+diff --git a/engine/src/kernels/cuda/kv_q8.cu b/engine/src/kernels/cuda/kv_q8.cu
+index a03e171..0f18d1f 100644
+--- a/engine/src/kernels/cuda/kv_q8.cu
++++ b/engine/src/kernels/cuda/kv_q8.cu
+@@ -107,7 +107,7 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
+     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
+ }
+ 
+-#if defined(STRATA_EXPERIMENTAL_SM60)
++#if defined(STRATA_EXPERIMENTAL_SM60) || defined(__HIPCC__)
+ // One thread = 8 consecutive values of one cell and head: an 8-byte `uint2` load of codes and a 16-byte `uint4`
+ // store of the dequantized fp16.  The 8 values share one 64-value group, so one scale is loaded per thread and
+ // the arithmetic stays `(float) code * scale -> f16_from_f32`, i.e. bitwise the same as the previous 4-wide
+@@ -155,7 +155,24 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
+ // The current device is below sm_75 (per device: a layer split can mix cards); STRATA_Q8_GATHER_WIDE=0 turns the
+ // 8-wide gather off (A/B).  The wide kernel is bitwise identical, so this only decides speed.  Mirrors
+ // qsa_decode_attn.cu's pre75_attn.
++bool rdna3_q8_gather_wide() {
++#if defined(__HIPCC__)
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_KV_Q8_RDNA3_WIDE");
++        const bool yes = e != nullptr && e[0] == '1';
++        if (yes) std::fprintf(stderr, "strata kv_q8: 8-wide gather enabled on HIP (STRATA_KV_Q8_RDNA3_WIDE=1, bitwise)\n");
++        return yes;
++    }();
++    return on;
++#else
++    return false;
++#endif
++}
++
+ bool pre75_q8_gather() {
++#if defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
++    return rdna3_q8_gather_wide();
++#else
+     static const bool off = [] {
+         const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
+         return e != nullptr && e[0] == '0';
+@@ -173,9 +190,10 @@ bool pre75_q8_gather() {
+         }
+         cc[dev] = 10 * major + minor;
+     }
+-    return cc[dev] < 75;
++    return cc[dev] < 75 || rdna3_q8_gather_wide();
++#endif
+ }
+-#endif  // STRATA_EXPERIMENTAL_SM60
++#endif  // STRATA_EXPERIMENTAL_SM60 || __HIPCC__
+ 
+ }  // namespace
+ 
+@@ -207,7 +225,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
+                        const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream) {
+     validate(s, "kv_gather_q8");
+     if (max_ids <= 0) return;
+-#if defined(STRATA_EXPERIMENTAL_SM60)
++#if defined(STRATA_EXPERIMENTAL_SM60) || defined(__HIPCC__)
+     if (pre75_q8_gather()) {
+         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
+         const unsigned blocks = (unsigned) ((total + 255) / 256);
+diff --git a/tools/q4_dflash2_convert.py b/tools/q4_dflash2_convert.py
+index 9cf2182..5421471 100644
+--- a/tools/q4_dflash2_convert.py
++++ b/tools/q4_dflash2_convert.py
+@@ -107,7 +107,7 @@ def classify_tensor_dtype(name: str, shape: Tuple[int, ...], codebook_dtype: str
+     if (
+         len(shape) == 1
+         or "norm" in name
+-        or "conv" in name
++        or "base_kernel" in name
+         or "bias" in name
+         or (len(shape) >= 2 and shape[-1] % 32 != 0)
+     ):
+diff --git a/tools/vram_planner_rx7800xt.py b/tools/vram_planner_rx7800xt.py
+index 1fc1e37..b199e2f 100644
+--- a/tools/vram_planner_rx7800xt.py
++++ b/tools/vram_planner_rx7800xt.py
+@@ -88,7 +88,8 @@ MODELS: Dict[str, ModelSpec] = {
+         quant_weights_gib={
+             "NariQ-2.5bpw": 7.86, "UD-Q2_K_XL": 9.15, "NariQ-3.0bpw": 9.43,
+             "IQ3_XXS": 10.15, "IQ3_S-GSQ": 10.96, "IQ3_S": 11.27,
+-            "IQ4_XS": 13.41, "Q4_K_M": 15.46,
++            "EXL3-3.5bpw": 11.35, "UD-Q3_K_XL": 12.20, "EXL3-4.0bpw": 12.95,
++            "IQ4_XS": 13.41, "Q4_0": 14.99, "Q4_K_M": 15.46, "Balanced-QAT-4.85bpw": 15.70,
+         },
+     ),
+     "qwen4-35b-a3b": ModelSpec(

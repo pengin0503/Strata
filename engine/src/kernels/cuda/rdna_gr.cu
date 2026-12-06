@@ -39,6 +39,18 @@ constexpr int TH = 256, WV = TH / 32;
 constexpr int HQ = H / 8 / 32;
 constexpr int UC = 16;
 constexpr int UB = N / UC;
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr float kGrSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_gr requires Wave32 on RDNA3/RDNA4");
+#endif
+
+#if defined(__gfx1101__)
+#define STRATA_GR_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_GR_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -83,8 +95,10 @@ __device__ __forceinline__ float max8(float v) {
 
 __device__ __forceinline__ void quant4(float4 x, uint32_t* q, float* d, bool first) {
     const float amax = max8(fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
-    const float dd = amax / 127.0f;
-    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    // Guard NaN/Inf/subnormal amax to prevent 127.0f/amax overflow -> Inf*0=NaN (bit-exact for normal finite inputs)
+    const float amax_safe = (isfinite(amax) && amax >= kGrSubnormalFloor) ? amax : 0.0f;
+    const float dd = amax_safe / 127.0f;
+    const float id = amax_safe > 0.0f ? 127.0f / amax_safe : 0.0f;
     const int a = __float2int_rn(x.x * id), b = __float2int_rn(x.y * id);
     const int c = __float2int_rn(x.z * id), e = __float2int_rn(x.w * id);
     *q = (uint32_t) (a & 0xff) | ((uint32_t) (b & 0xff) << 8) | ((uint32_t) (c & 0xff) << 16) | ((uint32_t) (e & 0xff) << 24);
@@ -119,9 +133,11 @@ __device__ __forceinline__ float dot8q(const uint2 w, float d, const float4 x0, 
 }
 
 template <int T, int RW>
-__global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
     __shared__ __align__(16) float xs[T][H];
     __shared__ float sq[WV][T];
+    static_assert(sizeof(xs) + sizeof(sq) <= kGfx1101MaxLdsBytes,
+                  "rdna_gr_down LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = blockIdx.x, slice = blockIdx.y, c = slice >> 1, h = slice & 1;
     uint4 wv4[RW][HQ];
@@ -246,6 +262,8 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     __shared__ __align__(16) uint32_t xq[T][H / 4];
     __shared__ float xd[T][H / 32];
     __shared__ float sq[WV][T];
+    static_assert(sizeof(xq) + sizeof(xd) + sizeof(sq) <= kGfx1101MaxLdsBytes,
+                  "rdna_gr_down_a8 LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
     const int rg = bx, slice = by, c = slice >> 1, h = slice & 1;
     if (rg == LR / (RW * WV)) {
@@ -334,7 +352,7 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
 }
 
 template <int T, int RW>
-__global__ void __launch_bounds__(TH) rdna_gr_down_a8(RdnaGr m) {
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_down_a8(RdnaGr m) {
     down_a8_body<T, RW>(m, blockIdx.x, blockIdx.y);
 }
 
@@ -378,7 +396,11 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ float lod[A8 ? T : 1][LR / 32];
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rs[T][HC];
-    __shared__ float g[T][HC][UC];
+    // +1 float stride padding (17 dwords, gcd(17, 32) == 1) prevents LDS bank conflicts in HC reduction
+    constexpr int kUcStride = UC + 1;
+    __shared__ float g[T][HC][kUcStride];
+    static_assert(sizeof(loq) + sizeof(lod) + sizeof(lo) + sizeof(rs) + sizeof(g) <= kGfx1101MaxLdsBytes,
+                  "rdna_gr_up LDS exceeds gfx1101 64 KB/CU");
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
@@ -405,7 +427,8 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     if (t < T * HC) {
         const int k = t / HC, cs = t - k * HC;
         const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
-        rs[k][cs] = rsqrtf(s / (float) N + m.a[k].eps);
+        const float denom = fmaxf(s / (float) N + m.a[k].eps, kGrSubnormalFloor);
+        rs[k][cs] = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
     }
     __syncthreads();
@@ -471,7 +494,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
 }
 
 template <int T, bool Q8 = false, bool A8 = false>
-__global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up(RdnaGr m) {
     up_body<T, Q8, A8>(m, blockIdx.x);
 }
 
@@ -505,7 +528,7 @@ __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nbl
 }
 
 template <int T>
-__global__ void __launch_bounds__(TH) rdna_gr_fused(RdnaGr m) {
+__global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 1) rdna_gr_fused(RdnaGr m) {
     constexpr int NBX = LR / (2 * WV) + 1;
     const uint64_t t0 = (uint64_t) wall_clock64();
     const int b = (int) blockIdx.x;

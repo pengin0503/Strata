@@ -1,6 +1,9 @@
 // src/platform/memory.cpp - see include/strata/platform/memory.hpp.
 #include "strata/platform/memory.hpp"
 
+#include <cstdlib>
+#include <limits>
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -9,8 +12,8 @@
 #include <cstring>
 #else
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -19,10 +22,53 @@
 
 namespace strata::platform {
 
+namespace {
+
+constexpr uint64_t kMinOsHeadroomBytes = 4ull << 30;  // 4 GiB OS / WDDM headroom (0-SSD-wear on 32 GB DDR5)
+
+/// Safe pinned host memory budget: <= 75% of physical RAM and always leaving >= 4 GiB headroom
+/// (24 GiB cap on 32 GiB DDR5-5600) so OS/WDDM never thrash the SSD pagefile.
+uint64_t compute_safe_pin_cap_bytes(uint64_t phys_bytes) {
+    if (phys_bytes == 0) return 0;
+    if (phys_bytes <= kMinOsHeadroomBytes) return phys_bytes / 2;
+    const uint64_t by_headroom = phys_bytes - kMinOsHeadroomBytes;
+    const uint64_t by_fraction = (phys_bytes / 4) * 3;
+    return by_fraction < by_headroom ? by_fraction : by_headroom;
+}
+
+/// Returns true when locking `requested_bytes` would breach physical RAM or the safe DDR5 pin cap.
+/// Hard guard: unconditionally refuses requests >= physical RAM (impossible to lock without thrashing).
+/// Opt-in guard: STRATA_HOST_PIN_CAP_ENFORCE=1 (default OFF) also refuses requests above 75% / (RAM - 4 GiB).
+bool exceeds_host_pin_safety_cap(uint64_t requested_bytes, std::string& reason) {
+    const uint64_t phys = total_physical_memory();
+    if (phys == 0) return false;
+    if (requested_bytes >= phys) {
+        reason = "requested host pin (" + std::to_string((unsigned long long) (requested_bytes >> 20)) +
+                 " MiB) exceeds physical RAM (" + std::to_string((unsigned long long) (phys >> 20)) +
+                 " MiB); refused to prevent SSD swap thrash";
+        return true;
+    }
+    const char* enforce = std::getenv("STRATA_HOST_PIN_CAP_ENFORCE");
+    if (enforce != nullptr && enforce[0] == '1') {
+        const uint64_t safe_cap = compute_safe_pin_cap_bytes(phys);
+        if (safe_cap > 0 && requested_bytes > safe_cap) {
+            reason = "requested host pin (" + std::to_string((unsigned long long) (requested_bytes >> 20)) +
+                     " MiB) exceeds safe DDR5 pin cap (" + std::to_string((unsigned long long) (safe_cap >> 20)) +
+                     " MiB of " + std::to_string((unsigned long long) (phys >> 20)) +
+                     " MiB RAM; 4 GiB OS/WDDM headroom reserved)";
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 #if defined(_WIN32)
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
+    if (exceeds_host_pin_safety_cap(bytes, r.note)) return r;
     HANDLE self = GetCurrentProcess();
     SIZE_T min_ws = 0, max_ws = 0;
     DWORD flags = 0;
@@ -33,8 +79,15 @@ LockResult lock_resident(void* p, uint64_t bytes) {
     // Locked pages count against the minimum working set, so it must grow by the region plus headroom for the
     // rest of the process. Soft limits: the maximum is not enforced, only the minimum is raised.
     const SIZE_T margin = (SIZE_T) 512 << 20;
+    if (bytes > (uint64_t) ((std::numeric_limits<SIZE_T>::max)() - margin) ||
+        (SIZE_T) bytes + margin > (std::numeric_limits<SIZE_T>::max)() - min_ws) {
+        r.note = "working-set size overflow for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB";
+        return r;
+    }
     const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+    const SIZE_T new_max = (new_min <= (std::numeric_limits<SIZE_T>::max)() - margin && max_ws <= new_min + margin)
+                               ? (new_min + margin)
+                               : (max_ws > new_min ? max_ws : new_min);
     if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
                                     QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
         r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
@@ -62,8 +115,16 @@ LockResult lock_resident(void* p, uint64_t bytes) {
 LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& regions) {
     LockResult r;
     uint64_t total = 0;
-    for (const auto& g : regions) total += g.second;
+    for (const auto& g : regions) {
+        if (g.first == nullptr || g.second == 0) continue;
+        if (g.second > (std::numeric_limits<uint64_t>::max)() - total) {
+            r.note = "region size sum overflow";
+            return r;
+        }
+        total += g.second;
+    }
     if (total == 0) { r.note = "nothing to lock"; return r; }
+    if (exceeds_host_pin_safety_cap(total, r.note)) return r;
     HANDLE self = GetCurrentProcess();
     SIZE_T min_ws = 0, max_ws = 0;
     DWORD flags = 0;
@@ -73,8 +134,15 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
     }
     // same growth as lock_resident, but for the sum of the regions and with ONE margin
     const SIZE_T margin = (SIZE_T) 512 << 20;
+    if (total > (uint64_t) ((std::numeric_limits<SIZE_T>::max)() - margin) ||
+        (SIZE_T) total + margin > (std::numeric_limits<SIZE_T>::max)() - min_ws) {
+        r.note = "working-set size overflow for " + std::to_string((unsigned long long) (total >> 20)) + " MiB";
+        return r;
+    }
     const SIZE_T new_min = min_ws + (SIZE_T) total + margin;
-    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+    const SIZE_T new_max = (new_min <= (std::numeric_limits<SIZE_T>::max)() - margin && max_ws <= new_min + margin)
+                               ? (new_min + margin)
+                               : (max_ws > new_min ? max_ws : new_min);
     if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
                                     QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
         r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
@@ -83,6 +151,7 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
     }
     const uint64_t chunk = 1ull << 30;
     for (const auto& g : regions) {
+        if (g.first == nullptr || g.second == 0) continue;
         uint8_t* base = (uint8_t*) g.first;
         for (uint64_t off = 0; off < g.second; off += chunk) {
             const uint64_t n = g.second - off < chunk ? g.second - off : chunk;
@@ -111,6 +180,7 @@ void unlock_resident(void* p, uint64_t bytes) {
 
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why) {
     budget = usage = 0;
+    if (luid == nullptr) { why = "null LUID"; return false; }
     // dxgi.dll is loaded when asked, not linked: a start that never needs this keeps the imports it had
     HMODULE dxgi = LoadLibraryA("dxgi.dll");
     if (dxgi == nullptr) { why = "dxgi.dll not found"; return false; }
@@ -164,7 +234,12 @@ void advise_willneed(int, uint64_t, uint64_t) {}
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    if (exceeds_host_pin_safety_cap(bytes, r.note)) return r;
+    if (mlock(p, (size_t) bytes) != 0) {
+        const int err = errno;
+        r.note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err) + "; raise ulimit -l)";
+        return r;
+    }
     r.ok = true;
     r.locked_bytes = bytes;
     r.note = "mlock";
@@ -173,9 +248,25 @@ LockResult lock_resident(void* p, uint64_t bytes) {
 
 LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& regions) {
     LockResult r;
+    uint64_t total = 0;
     for (const auto& g : regions) {
         if (g.first == nullptr || g.second == 0) continue;
-        if (mlock(g.first, g.second) != 0) { r.note = "mlock failed (raise ulimit -l)"; r.ok = r.locked_bytes > 0; return r; }
+        if (g.second > (std::numeric_limits<uint64_t>::max)() - total) {
+            r.note = "region size sum overflow";
+            return r;
+        }
+        total += g.second;
+    }
+    if (total == 0) { r.note = "nothing to lock"; return r; }
+    if (exceeds_host_pin_safety_cap(total, r.note)) return r;
+    for (const auto& g : regions) {
+        if (g.first == nullptr || g.second == 0) continue;
+        if (mlock(g.first, (size_t) g.second) != 0) {
+            const int err = errno;
+            r.note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err) + "; raise ulimit -l)";
+            r.ok = r.locked_bytes > 0;
+            return r;
+        }
         r.locked_bytes += g.second;
     }
     r.ok = r.locked_bytes > 0;
@@ -184,7 +275,7 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 }
 
 void unlock_resident(void* p, uint64_t bytes) {
-    if (p != nullptr && bytes != 0) munlock(p, bytes);
+    if (p != nullptr && bytes != 0) (void) munlock(p, (size_t) bytes);
 }
 
 bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, std::string& why) {
@@ -212,14 +303,16 @@ bool read_ahead_enabled() {
 
 void advise_willneed(const void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0 || !read_ahead_enabled()) return;
+    const uintptr_t start = (uintptr_t) p;
+    if (bytes > (std::numeric_limits<uintptr_t>::max)() - start) return;
     const long ps = sysconf(_SC_PAGE_SIZE);
-    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = (uintptr_t) p + bytes;
-    for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kAdviseStep)
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = start + (uintptr_t) bytes;
+    for (uintptr_t a = start & ~(pg - 1); a < end; a += kAdviseStep)
         (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
-    if (fd < 0 || !read_ahead_enabled()) return;
+    if (fd < 0 || bytes == 0 || !read_ahead_enabled()) return;
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
 #if defined(__APPLE__)   // macOS: F_RDADVISE is the read-ahead hint
     {

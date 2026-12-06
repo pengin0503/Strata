@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
 """
-RX 7800 XT (gfx1101, 16 GB VRAM / 15,408 MiB WDDM / 14.50 GiB safe HIP cap)
+RX 7800 XT (gfx1101, 16 GB VRAM / 15,408 MiB WDDM / 14,848 MiB safe HIP cap)
 + Ryzen 7 9700X + 32 GB DDR5 Zero-SSD-I/O Multi-Model VRAM/RAM Planner.
 
-Supports:
-  - Qwen4-4B, Qwen4-9B (3.5-9B / Surgery), Qwen4-27B Dense,
-    Qwen4-35B-A3B MoE, Qwen4-Flash (3.8-Flash-Next 125B MoE)
-  - Gemma 4 E4B, 12B Unified, 26B-A4B MoE, 31B Dense (future-proof for Gemma 5)
-
-Enforces strict hardware guardrails:
+Enforces strict hardware & quality guardrails:
   - Zero SSD I/O (combined resident VRAM + RAM <= 40.0 GiB)
-  - Windows HIP safe cap <= 14.50 GiB (pinned <= 13.42 GiB)
+  - Windows HIP safe cap <= 14848 MiB (14.50 GiB; pinned <= 13.42 GiB)
   - Rejects FP8 on gfx1101 (no native FP8 WMMA -> Q8_0 strictly faster)
-  - Never emits GPU_MAX_HW_QUEUES=6 (TheRock #9306) or GGML_HIP_ROCWMMA_FATTN=ON (#24437)
+  - Blocks IQ2 quants under Fixed-Baseline KLD policy (>0.005 Reject)
+  - Leaves GPU_MAX_HW_QUEUES strictly UNSET and enforces STRATA_HIP_GRAPH=0
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 import json
-from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-WDDM_BUDGET_GIB = 15.046875     # 15,408 MiB
-SAFE_HIP_CAP_GIB = 14.50        # Prevents WDDM shared-memory eviction
-PARTIAL_PIN_CAP_GIB = 13.42     # STRATA_PARTIAL_PIN_GIB
-USABLE_RAM_GIB = 25.50          # 31.19 GiB usable minus Windows 11
-EFFECTIVE_BW_GBS = 510.0        # ~82% of 624 GB/s GDDR6
+WDDM_BUDGET_MIB = 15408
+SAFE_HIP_CAP_MIB = 14848
+WDDM_BUDGET_GIB = WDDM_BUDGET_MIB / 1024.0
+SAFE_HIP_CAP_GIB = SAFE_HIP_CAP_MIB / 1024.0  # 14.50 GiB
+PARTIAL_PIN_CAP_GIB = 13.42                  # STRATA_PARTIAL_PIN_GIB
+USABLE_RAM_GIB = 25.50                       # 31.19 GiB usable minus Windows 11
+EFFECTIVE_BW_GBS = 510.0                     # ~82% of 624 GB/s GDDR6
 
 KV_BYTES_PER_TOK_HEAD_D256: Dict[str, float] = {
     "fp16": 1024.0,
@@ -48,103 +46,73 @@ class ModelSpec:
     n_layers: int
     global_kv_layers: int
     global_kv_heads: int
-    global_head_dim: int
-    global_k_eq_v: bool
-    swa_kv_layers: int
-    swa_window: int
-    swa_kv_heads: int
-    swa_head_dim: int
-    gdn_state_gib: float
     runtime_scratch_gib: float
-    ple_params_b: float
-    ple_min_bits: float
-    non_expert_core_gib: float
-    quant_weights_gib: Dict[str, float]
+    quant_weights_gib: Dict[str, float] = field(default_factory=dict)
+    global_head_dim: int = 256
+    global_k_eq_v: bool = False
+    swa_kv_layers: int = 0
+    swa_window: int = 0
+    swa_kv_heads: int = 0
+    swa_head_dim: int = 256
+    gdn_state_gib: float = 0.0
+    ple_params_b: float = 0.0
+    ple_min_bits: float = 2.0
+    non_expert_core_gib: float = 0.0
 
 
 MODELS: Dict[str, ModelSpec] = {
     "qwen4-4b": ModelSpec(
-        key="qwen4-4b", name="Qwen4-4B (3.5-4B proxy)", family="qwen4exp",
-        is_moe=False, n_layers=32, global_kv_layers=8, global_kv_heads=4,
-        global_head_dim=256, global_k_eq_v=False, swa_kv_layers=0, swa_window=0,
-        swa_kv_heads=0, swa_head_dim=256, gdn_state_gib=0.051, runtime_scratch_gib=0.70,
-        ple_params_b=0.0, ple_min_bits=2.0, non_expert_core_gib=0.0,
-        quant_weights_gib={"Q4_K_M": 2.51, "Q6_K": 3.26, "Q8_0": 4.19, "FP8": 4.25},
+        "qwen4-4b", "Qwen4-4B (3.5-4B proxy)", "qwen4exp", False, 32, 8, 4, 0.70,
+        {"Q4_K_M": 2.51, "Q6_K": 3.26, "Q8_0": 4.19, "FP8": 4.25}, gdn_state_gib=0.051,
     ),
     "qwen4-9b": ModelSpec(
-        key="qwen4-9b", name="Qwen4-9B (3.5-9B / Surgery proxy)", family="qwen4exp",
-        is_moe=False, n_layers=32, global_kv_layers=8, global_kv_heads=4,
-        global_head_dim=256, global_k_eq_v=False, swa_kv_layers=0, swa_window=0,
-        swa_kv_heads=0, swa_head_dim=256, gdn_state_gib=0.051, runtime_scratch_gib=0.70,
-        ple_params_b=0.0, ple_min_bits=2.0, non_expert_core_gib=0.0,
-        quant_weights_gib={"Surgery-GGUF": 3.05, "Q4_K_M": 5.29, "Q6_K": 6.95, "Q8_0": 8.88, "FP8": 8.94},
+        "qwen4-9b", "Qwen4-9B (3.5-9B / Surgery proxy)", "qwen4exp", False, 32, 8, 4, 0.70,
+        {"Surgery-GGUF": 3.05, "Q4_K_M": 5.29, "Q6_K": 6.95, "Q8_0": 8.88, "FP8": 8.94}, gdn_state_gib=0.051,
     ),
     "qwen4-27b": ModelSpec(
-        key="qwen4-27b", name="Qwen4-27B Dense", family="qwen4exp",
-        is_moe=False, n_layers=64, global_kv_layers=16, global_kv_heads=4,
-        global_head_dim=256, global_k_eq_v=False, swa_kv_layers=0, swa_window=0,
-        swa_kv_heads=0, swa_head_dim=256, gdn_state_gib=0.146, runtime_scratch_gib=0.70,
-        ple_params_b=0.0, ple_min_bits=2.0, non_expert_core_gib=0.0,
-        quant_weights_gib={
+        "qwen4-27b", "Qwen4-27B Dense", "qwen4exp", False, 64, 16, 4, 0.70,
+        {
             "NariQ-2.5bpw": 7.86, "UD-Q2_K_XL": 9.15, "NariQ-3.0bpw": 9.43,
             "IQ3_XXS": 10.15, "IQ3_S-GSQ": 10.96, "IQ3_S": 11.27,
             "IQ4_XS": 13.41, "Q4_K_M": 15.46,
         },
+        gdn_state_gib=0.146,
     ),
     "qwen4-35b-a3b": ModelSpec(
-        key="qwen4-35b-a3b", name="Qwen4-35B-A3B MoE", family="qwen4exp",
-        is_moe=True, n_layers=40, global_kv_layers=10, global_kv_heads=2,
-        global_head_dim=256, global_k_eq_v=False, swa_kv_layers=0, swa_window=0,
-        swa_kv_heads=0, swa_head_dim=256, gdn_state_gib=0.065, runtime_scratch_gib=1.00,
-        ple_params_b=20.5, ple_min_bits=2.10, non_expert_core_gib=2.85,
-        quant_weights_gib={"UD-IQ2_XXS": 12.80, "UD-IQ3_XXS": 16.20, "UD-IQ4_XS": 19.07, "UD-Q4_K_M": 22.05},
+        "qwen4-35b-a3b", "Qwen4-35B-A3B MoE", "qwen4exp", True, 40, 10, 2, 1.00,
+        {"UD-IQ2_XXS": 12.80, "UD-IQ3_XXS": 16.20, "UD-IQ4_XS": 19.07, "UD-Q4_K_M": 22.05},
+        gdn_state_gib=0.065, ple_params_b=20.5, ple_min_bits=2.10, non_expert_core_gib=2.85,
     ),
     "qwen4-flash-125b": ModelSpec(
-        key="qwen4-flash-125b", name="Qwen4-Flash / 3.8-Flash-Next 125B MoE", family="qwen4exp",
-        is_moe=True, n_layers=48, global_kv_layers=12, global_kv_heads=2,
-        global_head_dim=256, global_k_eq_v=False, swa_kv_layers=0, swa_window=0,
-        swa_kv_heads=0, swa_head_dim=256, gdn_state_gib=0.120, runtime_scratch_gib=1.20,
-        ple_params_b=51.2, ple_min_bits=2.10, non_expert_core_gib=3.40,
-        quant_weights_gib={"REAP256-IQ3_S": 24.50, "Gyro-S-TQ1_0": 27.64, "Gyro-M-TQ2_0": 34.98},
+        "qwen4-flash-125b", "Qwen4-Flash / 3.8-Flash-Next 125B MoE", "qwen4exp", True, 48, 12, 2, 1.20,
+        {"REAP256-IQ3_S": 24.50, "Gyro-S-TQ1_0": 27.64, "Gyro-M-TQ2_0": 34.98},
+        gdn_state_gib=0.120, ple_params_b=51.2, ple_min_bits=2.10, non_expert_core_gib=3.40,
     ),
     "gemma4-12b": ModelSpec(
-        key="gemma4-12b", name="Gemma 4 12B Unified", family="gemma4",
-        is_moe=False, n_layers=48, global_kv_layers=8, global_kv_heads=1,
-        global_head_dim=512, global_k_eq_v=True, swa_kv_layers=40, swa_window=1024,
-        swa_kv_heads=8, swa_head_dim=256, gdn_state_gib=0.0, runtime_scratch_gib=0.70,
-        ple_params_b=0.0, ple_min_bits=5.0, non_expert_core_gib=0.0,
-        quant_weights_gib={"Q4_0": 7.12, "Q6_K": 9.80, "Q8_0": 12.60},
+        "gemma4-12b", "Gemma 4 12B Unified", "gemma4", False, 48, 8, 1, 0.70,
+        {"Q4_0": 7.12, "Q6_K": 9.80, "Q8_0": 12.60},
+        global_head_dim=512, global_k_eq_v=True, swa_kv_layers=40, swa_window=1024, swa_kv_heads=8, ple_min_bits=5.0,
     ),
     "gemma4-26b-a4b": ModelSpec(
-        key="gemma4-26b-a4b", name="Gemma 4 26B-A4B MoE", family="gemma4",
-        is_moe=True, n_layers=30, global_kv_layers=5, global_kv_heads=2,
-        global_head_dim=512, global_k_eq_v=True, swa_kv_layers=25, swa_window=1024,
-        swa_kv_heads=8, swa_head_dim=256, gdn_state_gib=0.0, runtime_scratch_gib=0.90,
-        ple_params_b=0.0, ple_min_bits=5.0, non_expert_core_gib=2.60,
-        quant_weights_gib={"Q4_0": 15.09, "IQ4_XS": 13.80},
+        "gemma4-26b-a4b", "Gemma 4 26B-A4B MoE", "gemma4", True, 30, 5, 2, 0.90,
+        {"Q4_0": 15.09, "IQ4_XS": 13.80},
+        global_head_dim=512, global_k_eq_v=True, swa_kv_layers=25, swa_window=1024, swa_kv_heads=8,
+        ple_min_bits=5.0, non_expert_core_gib=2.60,
     ),
     "gemma4-31b": ModelSpec(
-        key="gemma4-31b", name="Gemma 4 31B Dense", family="gemma4",
-        is_moe=False, n_layers=60, global_kv_layers=10, global_kv_heads=4,
-        global_head_dim=512, global_k_eq_v=True, swa_kv_layers=50, swa_window=1024,
-        swa_kv_heads=16, swa_head_dim=256, gdn_state_gib=0.0, runtime_scratch_gib=0.80,
-        ple_params_b=0.0, ple_min_bits=5.0, non_expert_core_gib=0.0,
-        quant_weights_gib={"IQ3_S": 13.10, "Q4_0": 17.88},
+        "gemma4-31b", "Gemma 4 31B Dense", "gemma4", False, 60, 10, 4, 0.80,
+        {"IQ3_S": 13.10, "Q4_0": 17.88},
+        global_head_dim=512, global_k_eq_v=True, swa_kv_layers=50, swa_window=1024, swa_kv_heads=16, ple_min_bits=5.0,
     ),
 }
 
 
 def compute_kv_gib(spec: ModelSpec, ctx_tokens: int, kv_fmt: str) -> float:
     b_d256 = KV_BYTES_PER_TOK_HEAD_D256[kv_fmt]
-    g_bytes_per_tok = b_d256 * (spec.global_head_dim / 256.0) * spec.global_kv_heads
-    if spec.global_k_eq_v:
-        g_bytes_per_tok *= 0.5
+    g_bytes_per_tok = b_d256 * (spec.global_head_dim / 256.0) * spec.global_kv_heads * (0.5 if spec.global_k_eq_v else 1.0)
     global_bytes = spec.global_kv_layers * ctx_tokens * g_bytes_per_tok
-
     swa_eff_ctx = min(ctx_tokens, spec.swa_window) if spec.swa_window > 0 else 0
-    s_bytes_per_tok = b_d256 * (spec.swa_head_dim / 256.0) * spec.swa_kv_heads
-    swa_bytes = spec.swa_kv_layers * swa_eff_ctx * s_bytes_per_tok
-
+    swa_bytes = spec.swa_kv_layers * swa_eff_ctx * b_d256 * (spec.swa_head_dim / 256.0) * spec.swa_kv_heads
     return (global_bytes + swa_bytes) / (1024.0 ** 3)
 
 
@@ -170,44 +138,34 @@ def plan_deployment(
     weights_gib = spec.quant_weights_gib[quant]
     kv_gib = compute_kv_gib(spec, ctx_tokens, kv_fmt)
     ple_gib = compute_ple_gib(spec, ple_bits)
-    sidecar_vram_gib = 3.04 if co_resident_4b else 0.0
-    fixed_vram = spec.gdn_state_gib + spec.runtime_scratch_gib + sidecar_vram_gib
+    fixed_vram = spec.gdn_state_gib + spec.runtime_scratch_gib + (3.04 if co_resident_4b else 0.0)
 
     warnings: List[str] = []
+    iq2_blocked = "IQ2" in quant.upper()
     if "FP8" in quant.upper():
         warnings.append("REJECTED_ON_GFX1101: RDNA 3 lacks native FP8 WMMA; use Q8_0 instead.")
+    if iq2_blocked:
+        warnings.append("BLOCKED_IQ2_QUANT: IQ2 quants are blocked by Fixed-Baseline KLD policy (>0.005 Reject); use IQ3_S+.")
 
-    vram_used = 0.0
-    ram_used = 0.0
-    mode = ""
-
+    total_gib = weights_gib + kv_gib + fixed_vram + ple_gib
     if not spec.is_moe:
         if weights_gib + kv_gib + fixed_vram <= SAFE_HIP_CAP_GIB:
-            vram_used = weights_gib + kv_gib + fixed_vram
-            ram_used = ple_gib
-            mode = "100%_VRAM_ALL_RESIDENT"
+            vram_used, ram_used, mode = weights_gib + kv_gib + fixed_vram, ple_gib, "100%_VRAM_ALL_RESIDENT"
         elif weights_gib + fixed_vram <= SAFE_HIP_CAP_GIB and (kv_gib + ple_gib) <= USABLE_RAM_GIB:
-            vram_used = weights_gib + fixed_vram
-            ram_used = kv_gib + ple_gib
-            mode = "WEIGHTS_IN_VRAM_PINNED_DDR5_KV"
-        elif (weights_gib + kv_gib + fixed_vram + ple_gib) <= (SAFE_HIP_CAP_GIB + USABLE_RAM_GIB):
-            vram_used = PARTIAL_PIN_CAP_GIB
-            ram_used = (weights_gib + kv_gib + fixed_vram + ple_gib) - vram_used
-            mode = "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"
+            vram_used, ram_used, mode = weights_gib + fixed_vram, kv_gib + ple_gib, "WEIGHTS_IN_VRAM_PINNED_DDR5_KV"
+        elif total_gib <= (SAFE_HIP_CAP_GIB + USABLE_RAM_GIB):
+            vram_used, ram_used, mode = PARTIAL_PIN_CAP_GIB, total_gib - PARTIAL_PIN_CAP_GIB, "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"
             warnings.append("Dense layer spill to DDR5 reduces decode speed; prefer IQ3_S/NariQ-3.0bpw.")
         else:
-            vram_used = SAFE_HIP_CAP_GIB
-            ram_used = (weights_gib + kv_gib + fixed_vram + ple_gib) - vram_used
-            mode = "EXCEEDS_ZERO_SSD_BUDGET"
+            vram_used, ram_used, mode = SAFE_HIP_CAP_GIB, total_gib - SAFE_HIP_CAP_GIB, "EXCEEDS_ZERO_SSD_BUDGET"
             warnings.append("Exceeds 16 GB VRAM + 32 GB RAM zero-SSD envelope!")
     else:
         min_vram = spec.non_expert_core_gib + kv_gib + fixed_vram
         routed_experts_gib = max(0.0, weights_gib - spec.non_expert_core_gib)
         if min_vram <= SAFE_HIP_CAP_GIB:
             hot_expert_vram = min(routed_experts_gib, max(0.0, SAFE_HIP_CAP_GIB - min_vram))
-            cold_expert_ram = max(0.0, routed_experts_gib - hot_expert_vram)
             vram_used = min_vram + hot_expert_vram
-            ram_used = cold_expert_ram + ple_gib
+            ram_used = max(0.0, routed_experts_gib - hot_expert_vram) + ple_gib
             if ram_used <= USABLE_RAM_GIB:
                 mode = "MOE_HYBRID_VRAM_HOT_EXPERTS_ZERO_SSD"
             else:
@@ -217,7 +175,7 @@ def plan_deployment(
             vram_used = SAFE_HIP_CAP_GIB
             ram_used = (min_vram - SAFE_HIP_CAP_GIB) + routed_experts_gib + ple_gib
             mode = "VRAM_EXCEEDED_REDUCE_KV_OR_SIDECAR"
-            warnings.append("Non-expert core + KV exceeds 14.50 GiB cap; shrink KV quant or disable sidecar.")
+            warnings.append("Non-expert core + KV exceeds 14848 MiB (14.50 GiB) cap; shrink KV quant or disable sidecar.")
 
     zero_ssd_ok = (vram_used <= SAFE_HIP_CAP_GIB + 1e-6) and (ram_used <= USABLE_RAM_GIB + 1e-6)
     est_decode_tps: Optional[float] = None
@@ -232,6 +190,7 @@ def plan_deployment(
         "kv_format": kv_fmt,
         "ple_bits": ple_bits if spec.ple_params_b > 0 else None,
         "co_resident_4b_sidecar": co_resident_4b,
+        "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
         "weights_gib": round(weights_gib, 3),
         "kv_gib": round(kv_gib, 3),
         "ple_ram_gib": round(ple_gib, 3),
@@ -239,16 +198,55 @@ def plan_deployment(
         "ram_used_gib": round(ram_used, 3),
         "mode": mode,
         "zero_ssd_io_verified": zero_ssd_ok,
+        "iq2_blocked": iq2_blocked,
         "est_base_decode_tps": est_decode_tps,
         "warnings": warnings,
         "recommended_env": {
             "HIP_VISIBLE_DEVICES": "0",
-            "GPU_MAX_HW_QUEUES": "1",
+            "STRATA_HIP_GRAPH": "0",
             "STRATA_PARTIAL_PIN_GIB": str(PARTIAL_PIN_CAP_GIB),
             "STRATA_PLE_RAM_NOPIN": "1" if spec.ple_params_b > 0 else "0",
             "STRATA_V8_MULTIMODEL": "1",
         },
     }
+
+
+def _emit(payload: Dict[str, object], json_only: bool) -> None:
+    if json_only:
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    else:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def run_self_test(json_only: bool = False) -> None:
+    assert SAFE_HIP_CAP_MIB == 14848 and abs(SAFE_HIP_CAP_GIB - 14.50) < 1e-9
+    r1 = plan_deployment("qwen4-27b", "IQ3_S-GSQ", 131072, "octave_k3v3_compact")
+    assert r1["mode"] == "100%_VRAM_ALL_RESIDENT" and r1["zero_ssd_io_verified"] and not r1["iq2_blocked"]
+    assert "GPU_MAX_HW_QUEUES" not in r1["recommended_env"]
+    assert r1["recommended_env"]["STRATA_HIP_GRAPH"] == "0"
+    r2 = plan_deployment("qwen4-27b", "IQ3_S-GSQ", 524288, "octave_k3v3_compact")
+    assert r2["mode"] == "WEIGHTS_IN_VRAM_PINNED_DDR5_KV" and r2["zero_ssd_io_verified"]
+    r3 = plan_deployment("qwen4-35b-a3b", "UD-Q4_K_M", 131072, "q8_0", ple_bits=2.10, co_resident_4b=True)
+    assert r3["mode"] == "MOE_HYBRID_VRAM_HOT_EXPERTS_ZERO_SSD" and r3["zero_ssd_io_verified"]
+    r4 = plan_deployment("qwen4-4b", "FP8", 131072, "q8_0")
+    assert any("REJECTED_ON_GFX1101" in w for w in r4["warnings"])
+    r5 = plan_deployment("qwen4-35b-a3b", "UD-IQ2_XXS", 131072, "q8_0")
+    assert r5["iq2_blocked"] and any("BLOCKED_IQ2_QUANT" in w for w in r5["warnings"])
+    r6 = plan_deployment("gemma4-12b", "Q4_0", 262144, "q8_0")
+    assert r6["mode"] == "100%_VRAM_ALL_RESIDENT" and r6["zero_ssd_io_verified"]
+
+    if json_only:
+        _emit({
+            "tool": "vram_planner_rx7800xt",
+            "status": "PASS",
+            "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
+            "iq2_blocked_enforced": True,
+            "gpu_max_hw_queues_unset": True,
+            "strata_hip_graph": "0",
+            "checks_passed": 6,
+        }, json_only=True)
+    else:
+        print("vram_planner_rx7800xt: SELF-TEST PASSED")
 
 
 def main() -> None:
@@ -260,26 +258,15 @@ def main() -> None:
     parser.add_argument("--ple-bits", type=float, default=4.0)
     parser.add_argument("--co-resident-4b", action="store_true")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--json-only", action="store_true", help="Emit single-line compact JSON only")
     args = parser.parse_args()
 
     if args.self_test:
-        r1 = plan_deployment("qwen4-27b", "IQ3_S-GSQ", 131072, "octave_k3v3_compact")
-        assert r1["mode"] == "100%_VRAM_ALL_RESIDENT" and r1["zero_ssd_io_verified"]
-        r2 = plan_deployment("qwen4-27b", "IQ3_S-GSQ", 524288, "octave_k3v3_compact")
-        assert r2["mode"] == "WEIGHTS_IN_VRAM_PINNED_DDR5_KV" and r2["zero_ssd_io_verified"]
-        r3 = plan_deployment("qwen4-35b-a3b", "UD-Q4_K_M", 131072, "q8_0", ple_bits=2.10, co_resident_4b=True)
-        assert r3["mode"] == "MOE_HYBRID_VRAM_HOT_EXPERTS_ZERO_SSD" and r3["zero_ssd_io_verified"]
-        r4 = plan_deployment("qwen4-4b", "FP8", 131072, "q8_0")
-        assert any("REJECTED_ON_GFX1101" in w for w in r4["warnings"])
-        r5 = plan_deployment("gemma4-12b", "Q4_0", 262144, "q8_0")
-        assert r5["mode"] == "100%_VRAM_ALL_RESIDENT" and r5["zero_ssd_io_verified"]
-        print("vram_planner_rx7800xt: SELF-TEST PASSED")
+        run_self_test(json_only=args.json_only)
         return
 
-    result = plan_deployment(
-        args.model, args.quant, args.ctx, args.kv, args.ple_bits, args.co_resident_4b
-    )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    result = plan_deployment(args.model, args.quant, args.ctx, args.kv, args.ple_bits, args.co_resident_4b)
+    _emit(result, json_only=args.json_only)
 
 
 if __name__ == "__main__":

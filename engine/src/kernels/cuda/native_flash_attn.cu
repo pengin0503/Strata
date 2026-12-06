@@ -30,23 +30,49 @@
 
 namespace strata::kernels {
 namespace {
+
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_flash_attn RDNA3/RDNA4 path requires Wave32");
+#endif
+
+#if defined(__gfx1101__)
+#define STRATA_FA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_FA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
+#endif
+
 template<int Width> __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = Width / 2; offset; offset >>= 1)
-        x += __shfl_xor_sync(0xffffffffu, x, offset, Width);
+        x += __shfl_xor_sync(kWarpFullMask, x, offset, Width);
     return x;
 }
-__device__ __forceinline__ float warp_max(float x) {
+
+template<int StartOffset = 16, int EndOffset = 1>
+__device__ __forceinline__ float warp_max_down(float x) {
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-        x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, offset, 32));
+    for (int offset = StartOffset; offset >= EndOffset; offset >>= 1)
+        x = fmaxf(x, __shfl_xor_sync(kWarpFullMask, x, offset, 32));
     return x;
+}
+
+__device__ __forceinline__ float safe_expf(float diff) {
+    return isfinite(diff) ? expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
 }
 
 // D=256,ncols=1,F16/F16; 128 threads, nthreads_KQ=nthreads_V=8,
 // four values (float2) per load, four V columns per iteration. Padded length256
 // gives ntiles_KV=ceil(256/D)=1, so the pinned launcher selects grid.y=1.
-__launch_bounds__(128, 1)
+STRATA_FA_LAUNCH_BOUNDS(128, 2)
 __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        const half* __restrict__ v, const int32_t* __restrict__ step,
                        int max_context, int padded_length, float scale, float* __restrict__ out, int32_t* __restrict__ status,
@@ -67,6 +93,8 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     float2 vkq[16] = {};
     __shared__ float tile[4 * 4 * 256];
     __shared__ float max_shared[32], sum_shared[32];
+    static_assert(sizeof(tile) + sizeof(max_shared) + sizeof(sum_shared) <= kGfx1101MaxLdsBytes,
+                  "native_flash_attn attend LDS exceeds gfx1101 64 KB/CU");
     float maximum = -FLT_MAX / 2.0f, sum = 0.0f;
 #pragma unroll
     for (int i0 = 0; i0 < 128; i0 += 32) {
@@ -101,12 +129,10 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
             next_max = fmaxf(next_max, dot + (3.0f * 0.6931f));
             if (lane % 8 == row) score = dot;
         }
-#pragma unroll
-        for (int offset = 8; offset < 32; offset <<= 1)
-            next_max = fmaxf(next_max, __shfl_xor_sync(0xffffffffu, next_max, offset, 32));
-        const float rescale = expf(maximum - next_max);
+        next_max = warp_max_down<16, 8>(next_max);
+        const float rescale = safe_expf(maximum - next_max);
         maximum = next_max;
-        score = expf(score - maximum);
+        score = safe_expf(score - maximum);
         sum = sum * rescale + score;
         tile[tid] = score;
         __syncwarp();
@@ -137,12 +163,12 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
             }
         }
     }
-    if (warp == 0) { max_shared[lane] = -FLT_MAX / 2.0f; sum_shared[lane] = 0.0f; }
-    __syncthreads();
+    // Disjoint initialization of lanes 4..31 and warp outputs 0..3 eliminates one __syncthreads().
+    if (warp == 0 && lane >= 4) { max_shared[lane] = -FLT_MAX / 2.0f; sum_shared[lane] = 0.0f; }
     if (lane == 0) max_shared[warp] = maximum;
     __syncthreads();
-    const float global_max = warp_max(max_shared[lane]);
-    const float rescale = expf(maximum - global_max);
+    const float global_max = warp_max_down<16, 1>(max_shared[lane]);
+    const float rescale = safe_expf(maximum - global_max);
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         vkq[i].x = __fmul_rn(vkq[i].x, rescale);
@@ -162,6 +188,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     if (lane == 0) sum_shared[warp] = sum;
     __syncthreads();
     sum = warp_sum<32>(sum_shared[lane]);
+    const bool valid_sum = (sum > 0.0f && isfinite(sum));
 #pragma unroll
     for (int i0 = 0; i0 < 256; i0 += 128) {
         float result = 0.0f;
@@ -171,7 +198,7 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
             for (int group = 0; group < 4; ++group)
                 result += tile[w * 4 * 256 + group * 256 + i0 + tid];
         }
-        out[head * 256 + i0 + tid] = result / sum;
+        out[head * 256 + i0 + tid] = valid_sum ? (result / sum) : 0.0f;
     }
 }
 struct Span { const void* p; std::size_t n, alignment; };
