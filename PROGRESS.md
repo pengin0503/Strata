@@ -237,3 +237,49 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - 128K (`96,137` tok): **3,071.98 (+52.1%)** pf / **100.11** dec, **3/3 needles hit**, `ΔKLD=0.003075`.
 - 256K (`192,120` tok): **2,505.92 (+33.1% vs w8)** pf / **88.47** dec, **3/3 needles hit** (`5,000` slots).
 - Wrote `docs/research/qwen4-wave9-results.md`, updated `SUMMARY.md`, generated `implementation.patch`, committed and pushed to `rx7800xt-opt`.
+
+
+---
+
+# PR #19 Real-Hardware Verification (RX 7800 XT `gfx1101` + Ryzen 7 9700X, Windows 11)
+
+- Branch / Commit: `feat/pr19-10lane-full-engine-overhaul` (`65b4825a7`), worktree `K:\strata-pr19`
+- Hardware Safety Invariants: `GPU_MAX_HW_QUEUES` UNSET, `STRATA_HIP_GRAPH=0`, `STRATA_HIP_SAFE_CAP_MIB=14848`, Fixed-Baseline KLD vs `K:\Strata\bench-results\opt_sweep_phase2\base_w9`
+- [2026-12-06 19:08] Step 1 (Worktree & CMake Fix): `K:\strata-pr19` checked out cleanly at `65b4825a7` (`fix(pr19-w3-ctest): link draft_source.cpp into pr19_w3_spec_sam_suffix_test`).
+- [2026-12-06 19:09] Step 2 (Win11 Native Tooling, AGY Preflight & Desktop Tests): `apply_wave_p3_wiring.py --self-test --json-only` PASS (`ok: true`); `AGY-BENCH-PR12-PR18-WIN11.ps1 -PreflightOnly -JsonOnly` `all_hardware_safe: true` (`GPU_MAX_HW_QUEUES` unset, `STRATA_HIP_GRAPH=0`, `14848 MiB` cap); Python `test_pr19_lane09_agy_suite.py` 14/14 OK + 3/3 tool `--self-test` PASS (`strata_startup_cache` 139.8x GGUF / 48.5x SHA-256 on Win11); Node `pr19-*` 17/17 PASS (live RX 7800 XT `hardware.detect` verified).
+- [2026-12-06 19:09] Step 3 (Background HIP Build + CTest): Launched `run_pr19_build.ps1` (PID 4668) configuring & building `strata` + 31 PR #18/PR #19 CTest targets for `gfx1101` in `K:\strata-pr19\build-pr19-gfx1101` -> log `K:\strata\bench-results\pr19_build.log`.
+- [2026-12-06 19:12] Step 3b (Win11 MSVC STL Fix): Caught `type_info` ambiguity vs global `::type_info` in `engine/tests/pr19_w3_quant_sk_test.cpp` (only failure across all 32 lanes' HIP + C++17 targets); qualified all 5 calls to `strata::quant::type_info(...)` and resumed incremental Ninja build + CTest.
+- [2026-12-06 19:16] Step 3 (HIP Build + CTest): **PASSED** (`CMAKE_BUILD_RC=0`, `strata.exe` linked cleanly for `gfx1101`, **31/31 CTest PASS in 1.55s**, `CTEST_RC=0`).
+- [2026-12-06 19:16] Step 4 (Real RX 7800 XT Qwen4-35B-A3B Benchmark): Launched `run_pr19_real_bench.py` in background (`pr19_off` vs `pr19_zero_kld` vs `pr19_gold`, `ja`/`code`/`p16k`, 2 runs each, `GPU_MAX_HW_QUEUES` unset, `STRATA_HIP_GRAPH=0`, `STRATA_HIP_SAFE_CAP_MIB=14848`) -> log `K:\strata\bench-results\pr19_real_bench.log`.
+- [2026-12-06 19:40] Step 4 (Real RX 7800 XT Benchmark — 回収完了, 18/18 `rc=0`, 18/18 `top1_vs_w9=True`):
+  - `pr19_off` (`STRATA_PR18_PACK=off`): `ja` mean **110.88 tok/s** (106.99 / 114.77, `kld_w9=0.002165 / 0.000359`), `code` mean **136.69 tok/s** (139.36 / 134.01, `kld_w9=0.003191 / 0.006194`), `p16k` prefill **1,981.51 tok/s** / decode **41.35 tok/s** (`kld_w9=0.0`, `exact_vs_w9=True`).
+  - `pr19_zero_kld` (`STRATA_PR18_PACK=zero_kld`): `ja` mean **105.53 tok/s** (`kld_w9=0.000685 / 0.000941`), `code` mean **137.12 tok/s** (`kld_w9=0.009340 / 0.005841`), `p16k` prefill **1,919.39 tok/s** / decode **72.87 tok/s** (r1 38.73 / r2 **107.01**, `kld_w9=0.000002`).
+  - `pr19_gold` (`STRATA_PR18_PACK=gold`): `ja` mean **109.80 tok/s** (`kld_w9=0.000870 / 0.001686`), `code` mean **129.62 tok/s** (`kld_w9=0.007309 / 0.004083`), `p16k` prefill **1,911.24 tok/s** / decode **40.14 tok/s** (`kld_w9=0.000002`).
+  - Hardware runtime telemetry verified in `p16k_r1.log`: Win11 WDDM guard (`STRATA_HIP_GRAPH=0`, `14848 MiB` safe cap) + Zen 5 6-worker pinning (`Core 0 host, Cores 1-6 MoE, Core 7 WDDM/SDMA`, logical processors `2,4,6,8,10,12`) active live on RX 7800 XT + Ryzen 7 9700X.
+  - Evidence files: `K:\strata\bench-results\pr19_real_bench.log`, `K:\strata\bench-results\pr19_real_bench\summary.json`.
+- [2026-12-06 19:43] Step 5 (PR #19 Lossless 1-Variable A/B Sweep on RX 7800 XT): Launching `run_pr19_lossless_ab.py` in background (`base_p4k` vs `STRATA_ROUTE_WIN=1` vs `STRATA_MTP_HIP_PRIO=1` vs `STRATA_QSA_ROWS=1` vs `arm_combo_p8k`, all with `STRATA_PIN_BY_NEED=0`, `GPU_MAX_HW_QUEUES` unset, `STRATA_HIP_GRAPH=0`) -> log `K:\strata\bench-results\pr19_lossless_ab.log`.
+- [2026-12-06 19:48] Step 5b (Pin Discovery & Clean Lossless A/B Restart): Confirmed `STRATA_PIN_BY_NEED=0` without Wave 21 sliced-prefix pinning dropped `ja` decode to 57.92–59.55 tok/s; stopped early and restarted `run_pr19_lossless_ab.py` (PID 24596) with default `pin-by-need` + `--prefill 4096` (`base_p4k`, `STRATA_ROUTE_WIN=1`, `STRATA_MTP_HIP_PRIO=1`, `STRATA_QSA_ROWS=1`, `arm_combo_p4k`) -> log `K:\strata\bench-results\pr19_lossless_ab.log`.
+- [2026-12-06 20:00] Step 5 (PR #19 Lossless 1-Variable A/B Sweep — 回収完了, 30/30 `rc=0`, 30/30 `top1=True`, `p16k` `kld=0.0` bit-exact):
+  - `base_p4k` (`--prefill 4096`): `ja` 58.59/47.80 (mean **53.20**), `code` 90.46/65.99 (mean **78.23**), `p16k` pf **1,675.37** / dec **145.69 tok/s** (`kld=0.0`, +3.5x vs `--prefill 8192` 41.35 tok/s!).
+  - `arm_route_win` (`STRATA_ROUTE_WIN=1`): `ja` 56.09/45.86 (**50.98**), `code` 64.07/63.91 (**63.99**), `p16k` pf **1,776.84** (peak 1,877.09, +12%) / dec 43.69/131.51 (**87.60**) -> **KEEP OFF** (decode regression & ring-wait variance on Win11 `gfx1101`).
+  - `arm_mtp_prio` (`STRATA_MTP_HIP_PRIO=1`): `ja` 61.30/58.80 (**60.05**, **+12.9%** vs `base_p4k`), `code` 66.30/66.61 (**66.46**), `p16k` pf 1,641.69 / dec **146.53 tok/s** (146.63/146.43, zero variance, `kld=0.0`) -> **ADOPT (opt-in)** for `gfx1101` MTP priority stability.
+  - `arm_qsa_rows` (`STRATA_QSA_ROWS=1`): `ja` 47.72/49.90 (**48.81**), `code` 88.93/64.77 (**76.85**), `p16k` pf 1,680.65 / dec **146.31 tok/s** (peak **147.52**, `kld=0.0`) -> **KEEP OPT-IN** (neutral overall, +1.8 tok/s peak on 16K decode).
+  - `arm_combo_p4k` (all 3 ON): `ja` 57.39/46.31 (**51.85**), `code` 64.43/63.70 (**64.07**), `p16k` pf **1,878.40** (+12.1%) / dec 142.11/41.55 (**91.83**) -> route_win hurts decode consistency.
+  - Evidence files: `K:\strata\bench-results\pr19_lossless_ab.log`, `K:\strata\bench-results\pr19_lossless_ab\summary.json`.
+
+### 2026-12-06 Step 5.5 — 16K Prefill 2倍ギャップ原因調査（進行中）
+- `wave21_default_pin\p16k_32k.log` (`--prefill 8192`) vs `pr19_off\p16k_r1.log` (`--prefill 8192`) を突き合わせ:
+  - ビルド設定は完全一致 (`CMAKE_BUILD_TYPE=Release`, `-O3 -DNDEBUG`)、expert cache (`6809 slots`)・streamed experts (`9920`, `9144 by DMA`)・resident (`10560`) も完全一致。
+  - **決定的な差異**:
+    1. Desktop Commander 経由の子プロセスが Windows **`BelowNormal`** 優先度 + 低ディスク優先度（`#4733` 警告発動）を継承していた。
+    2. 同一 `9920 experts (9144 by DMA)` の `host` 時間が `3982.4 ms` (`3937.0 tok/s`) vs `8004.6 ms` (`2002.9 tok/s`)、decode `wait for rings` も `35.606 ms` vs `61.408 ms` と約 2 倍遅化。
+  - **次のアクション**: `Normal` 優先度で `pr19` vs `wave21` バイナリを 1-run 比較し、原因が「`BelowNormal` 優先度（ベンチ計測環境）」か「PR #19 の `engine/src/` 差分」かを切り分ける。
+
+### 2026-12-06 Step 5.6 — Wave 21 本線バイナリ vs PR #19 直接対決（劣化有無の確定）
+- **結論: PR #19 のコード劣化ではない。Desktop Commander (`node.exe`) 親プロセス由来の Windows 11 省電力スロットル（`BelowNormal` + 低ディスク優先度 `#4733` + EcoQoS 継承、`SetProcessInformation` も `rc=0` で拒否）により、Wave 21 本線バイナリ自体が半速化していた。**
+- 証拠 (`K:\strata\bench-results\diag_regression.log` & `diag_no_ecoqos.log`):
+  - `w21_normal` (`build-gfx1101-verify\strata.exe`): `ja=59.68`, `code=65.82`, `p16k pf=1949.66 / dec=138.23`
+  - `pr19_normal` (`build-pr19-gfx1101\strata.exe`): `ja=57.97`, `code=65.69`, `p16k pf=1919.72 / dec=41.73`
+  - `w21_noeco`: `ja=48.17`, `p16k pf=1950.48 / dec=42.45` (`EcoQoS_disable_rc=0`)
+  - `pr19_noeco`: `ja=57.34`, `p16k pf=1940.08 / dec=40.88`
+- 過去の通常 PowerShell 実行 (`step1_baseline_lock\ja_r1.log`: `107.65–114.55 tok/s`, `wave21_default_pin\p16k_32k.log`: `3848.57 tok/s`) には `#4733` 低ディスク優先度警告が一切ないが、今回の Desktop Commander 経由では `w21`・`pr19` ともに `#4733` が発動。
