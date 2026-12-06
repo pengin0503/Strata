@@ -25,7 +25,8 @@ try {
         'patches/cmake_gfx1101_zen5_opt.patch',
         'patches/wave_d_critical_fixes.patch',
         'patches/pr10_batch1_wave1_gfx1101_zen5.patch',
-        'patches/pr10_batch1_wave2_bugfixes_and_kernels.patch'
+        'patches/pr10_batch1_wave2_bugfixes_and_kernels.patch',
+        'patches/pr10_batch1_wave3_ew_doorbell_moe.patch'
     )
     foreach ($p in $patches) {
         if (-not (Test-Path $p)) {
@@ -157,7 +158,7 @@ try {
         Pop-Location
     }
 
-    Write-Host "=== ALL DONE: PR #9 + PR #10 patches applied, hip-win11-gfx1101-zen5 built & verified ===" -ForegroundColor Green
+    Write-Host "=== ALL DONE: PR #9 + PR #10 (Waves 1-3) applied, built & verified ===" -ForegroundColor Green
 } finally {
     Pop-Location
 }
