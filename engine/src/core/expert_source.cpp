@@ -3496,7 +3496,16 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
 }
 
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
-    if ((role_ptr_.empty() && !io_pf_) || n <= 0 || layer < 0 || layer >= n_layers_) return;
+#if defined(_WIN32)
+    // PR #11 Wave 4 (opt-in, default OFF): STRATA_WIN32_PVM_BLOB=1 enables coalesced PrefetchVirtualMemory
+    // for packed experts.bin on Windows 11 (where Linux io_pf_ threads are disabled).
+    static const bool win32_pvm_blob = []() { const char* v = std::getenv("STRATA_WIN32_PVM_BLOB"); return v && v[0] == '1'; }();
+    const bool allow_win32_blob = win32_pvm_blob && role_ptr_.empty() && !unmapped_ && base_ != nullptr &&
+                                  (size_t) layer < layer_offsets_.size() && (size_t) layer < layer_blob_bytes_.size();
+#else
+    const bool allow_win32_blob = false;
+#endif
+    if ((role_ptr_.empty() && !io_pf_ && !allow_win32_blob) || n <= 0 || layer < 0 || layer >= n_layers_) return;
     uint32_t stamp;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
@@ -3519,6 +3528,14 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
             if (io_ahead_) io_enqueue(layer, e, true);
             continue;
         }
+#if defined(_WIN32)
+        if (allow_win32_blob) {
+            const uint64_t per = layer_blob_bytes_[(size_t) layer];
+            const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) e * per;
+            if (per > 0) ranges.push_back({(PVOID) (base_ + off), (SIZE_T) per});
+            continue;
+        }
+#endif
         if (role_ptr_.empty() || unmapped_) continue;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);

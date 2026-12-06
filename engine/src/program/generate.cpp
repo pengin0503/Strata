@@ -108,6 +108,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -1186,6 +1187,7 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
+    std::string draft_tap = "output";   ///< --draft-tap output|block-input (block-input required for Qwen4-35B-A3B DFlash2)
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -4148,6 +4150,14 @@ int main(int argc, char** argv) {
             if (o.draft != "dflash2" && o.draft != "mtp") {
                 std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2 or auto\n");
                 std::exit(2);
+            }
+        }
+        else if (a == "--draft-tap") {
+            o.draft_tap = next("--draft-tap");
+            strata::core::tap_plan::Style st_chk{};
+            if (!strata::core::tap_plan::parse_style(o.draft_tap, st_chk)) {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                return 2;
             }
         }
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
@@ -11587,7 +11597,9 @@ int main(int argc, char** argv) {
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
+        struct KvMove { int32_t oi; int32_t src; int32_t dst; };
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+        std::vector<KvMove> moves;                   // experts moved out of [lo, top) into tail slots >= top during kvg_ensure
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
@@ -11676,6 +11688,7 @@ int main(int argc, char** argv) {
                             cold.pop_back();
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
+                            kvg.moves.push_back({oi, (int32_t) kvg.lo, vs});
                             ++moved;
                         }
                     }
@@ -11765,23 +11778,82 @@ int main(int argc, char** argv) {
             if (!all) break;
             ++kvg.lo;
         }
-        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
+        // Undo recorded kvg_ensure moves whose original slots just remapped in [lo0, kvg.lo) (upstream #8212).
         const auto& lay = strata::kernels::cpu::expert_layout();
+        std::vector<int32_t> slot_owner((size_t) xcache.slots(), -1);
+        for (size_t i = 0; i < host_res.size(); ++i)
+            if (host_res[i] >= 0 && (size_t) host_res[i] < slot_owner.size()) slot_owner[(size_t) host_res[i]] = (int32_t) i;
+        std::vector<uint8_t> src_taken((size_t) (kvg.lo - lo0), 0);
+        std::vector<uint8_t> dst_freed((size_t) xcache.slots(), 0);
+        std::vector<KvGrow::KvMove> undone;
+        std::vector<KvGrow::KvMove> kept_moves;
+        kept_moves.reserve(kvg.moves.size());
+        for (size_t k = kvg.moves.size(); k-- > 0;) {
+            const KvGrow::KvMove& m = kvg.moves[k];
+            if (m.src >= lo0 && m.src < kvg.lo) {
+                if (!src_taken[(size_t) (m.src - lo0)] && m.dst >= kvg.top && m.dst < xcache.slots() &&
+                    !dst_freed[(size_t) m.dst]) {
+                    const int32_t cur = slot_owner[(size_t) m.dst];
+                    const uint64_t src_room = xcache.slot_offset(m.src + 1) - xcache.slot_offset(m.src);
+                    const uint64_t dst_room = xcache.slot_offset(m.dst + 1) - xcache.slot_offset(m.dst);
+                    if (cur >= 0) {
+                        const int64_t cur_layer = (int64_t) cur / g.n_expert;
+                        const uint64_t cur_bytes = lay.blob_bytes(cur_layer);
+                        if (strata::core::kv_trim_should_undo_move(src_room, dst_room, cur_bytes)) {
+                            nib::guard_raw(cur_layer, "the elastic K/V's move undo (kvg_trim)");
+                            const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
+                                                                     (size_t) cur_bytes, cudaMemcpyDeviceToDevice, nullptr);
+                            if (cerr != cudaSuccess) {
+                                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cerr));
+                                return false;
+                            }
+                            src_taken[(size_t) (m.src - lo0)] = 1;
+                            dst_freed[(size_t) m.dst] = 1;
+                            undone.push_back({cur, m.src, m.dst});
+                        }
+                    }
+                }
+            } else {
+                kept_moves.push_back(m);
+            }
+        }
+        std::reverse(kept_moves.begin(), kept_moves.end());
+        kvg.moves = std::move(kept_moves);
+        if (!undone.empty()) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+            for (const KvGrow::KvMove& m : undone) host_res[(size_t) m.oi] = m.src;
+        }
+        std::vector<int32_t> refill_slots;
+        refill_slots.reserve((size_t) (kvg.lo - lo0) + undone.size());
+        for (int64_t s = lo0; s < kvg.lo; ++s)
+            if (!src_taken[(size_t) (s - lo0)]) refill_slots.push_back((int32_t) s);
+        for (const KvGrow::KvMove& m : undone) refill_slots.push_back(m.dst);
+        std::stable_sort(refill_slots.begin(), refill_slots.end(), [&](int32_t a, int32_t b) {
+            return (xcache.slot_offset(a + 1) - xcache.slot_offset(a)) <
+                   (xcache.slot_offset(b + 1) - xcache.slot_offset(b));
+        });
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
-        size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
+        std::vector<uint8_t> queued(host_res.size(), 0);
+        for (const int32_t s : refill_slots) {
             const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
+            for (size_t pi = 0; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                if (host_res[i] >= 0 || queued[i] || lay.blob_bytes(l) > room) continue;
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
+                const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) lay.blob_bytes(l),
+                                                         cudaMemcpyHostToDevice, nullptr);
+                if (cerr != cudaSuccess) {
+                    std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
+                    return false;
+                }
+                queued[i] = 1;
+                filled.emplace_back(i, s);
                 break;
             }
         }
@@ -13433,7 +13505,7 @@ int main(int argc, char** argv) {
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers());   // (stage 0 gets its taps below, as on one card)
+                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap == "block-input");   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
                 if (overlap)
@@ -13546,7 +13618,7 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap == "block-input");
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
@@ -13634,7 +13706,7 @@ int main(int argc, char** argv) {
             dland.first = first;
             dland.flushed = -1;
             for (auto& r : dland.reached) r = -1;
-            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
+            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048, o.draft_tap == "block-input");
         };
 #endif
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
@@ -20237,7 +20309,7 @@ int main(int argc, char** argv) {
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap == "block-input");
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -24207,7 +24279,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap == "block-input");
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -24554,7 +24626,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap == "block-input");
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

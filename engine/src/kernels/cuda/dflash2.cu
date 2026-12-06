@@ -1,5 +1,6 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/dflash2_mask.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -189,7 +190,7 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
-                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
+                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
@@ -231,7 +232,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
             reg[u] = v;
         }
     };
@@ -280,6 +281,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
                     bool ok = k < nkeys;
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];   // s + row - j < window, and the slot holds that row
+                    else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
                 }
         }
@@ -373,7 +375,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
-    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv) {
+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
 #if STRATA_DF2_WMMA_GFX11
     __shared__ __align__(16) _Float16 Qs[32 * AS_H];
     __shared__ __align__(16) union {
@@ -423,7 +425,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * nkv + kvh) * HD + d4 * 4);
             reg[u] = v;
         }
     };
@@ -461,6 +463,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             const int row = qi >> 2;
             bool ok = k < nkeys;
             if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
+            else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
             Sc[qi * 33 + t] = ok ? sc_acc[i] : -INFINITY;
         }
         __syncthreads();
@@ -1694,11 +1697,11 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   int nh, int nkv) {
+                   int nh, int nkv, bool causal) {
     const int n_qgrp = nh >> 2;
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-        attn_part_wmma_gfx11_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv);
+        attn_part_wmma_gfx11_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
@@ -1718,7 +1721,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     } else
 #endif
     {
-        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv);
+        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, nh, nkv, causal);
         check("attn_part");
     }
     attn_merge_kernel<<<n_qgrp * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);

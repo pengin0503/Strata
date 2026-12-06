@@ -384,3 +384,12 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - **128K `needle_96k`**: pf 3,693.89 vs 3,598.76 / dec 101.18 vs 98.87 (`3/3`)
   - **256K `needle_192k`**: pf 3,180.90 vs 3,152.66 / dec **89.61 → 92.75 tok/s (+3.5%, `3/3`)**
 - 判定: `strata.exe` の固定スロットサイズ実装では 32K/128K で `freq` が優位なため、**推奨プロファイルは `expert-profile-q4lite-freq.bin` を維持**（256K decode +3.5% 用 opt-in として `knapsack` を記録）。`make_profile.py` ツール拡張は `rx7800xt-opt` に統合・push 済み。
+
+### 2026-12-06 Step 15 — 未適用 4 パッチ一括統合（Wave25 DFlash2 + #7927 + #8212 `kvg_trim` + PR #11 `WIN32_PVM_BLOB`）
+- 証拠: `K:\Strata\bench-results\step15_4patch_verify.log`, `K:\Strata\bench-results\step15_4patch_verify\summary.json`（6/6 `rc=0`、`p16k kld=0.0` bit-exact）
+- 4 パッチすべてコンフリクト 0 適用・`BUILD_RC=0` で `strata.exe` ビルド成功:
+  - `patches/wave25_dflash2_qwen4_parity.patch`
+  - `patches/pr12_upstream_7927_dflash2_causal_and_sync.patch`
+  - `patches/pr12_upstream_8212_kvg_trim_refill.patch`
+  - `patches/pr11_wave4_win32_pvm_blob.patch`
+- **`STRATA_WIN32_PVM_BLOB=1` (opt-in)**: 全 3 ケースで wall time 短縮（`ja` 18.81→18.14s, `code` 18.12→17.11s [dec **149.29**], `p16k` 21.52→**18.77s** [-2.75s], pf **3,898.12** / dec **143.76**, `kld=0.0` Gold）→ **ADOPT (opt-in 統合)**。
