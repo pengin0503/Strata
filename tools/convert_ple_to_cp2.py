@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""
+convert_ple_to_cp2.py — Strata PR #14 Package B
+Converts a PLE GGUF tensor (Q4_0 / IQ4_NL / Q4_1 / Q4_K / Q5_0 / Q8_0 / F16 / BF16 / F32)
+into a 2-bit Centroid/Lloyd-Max (.ple2) table binary-compatible with
+engine/include/strata/ngram/ple_cp2.hpp and engine/src/ngram/ple_reader.cpp.
+
+Binary format (.ple2, little-endian):
+  Header (24 bytes):
+    char     magic[4]   = "PLCP"
+    uint32_t version    = 1
+    uint64_t n_vocab    = number of rows
+    uint32_t dim        = elements per row
+    uint32_t row_bytes  = 16 + (dim + 3) // 4
+  Payload (n_vocab * row_bytes bytes):
+    Per row:
+      float32  centroids[4]          (16 bytes, sorted 4-level Lloyd-Max codebook)
+      uint8_t  codes[(dim + 3) // 4] (packed 2-bit indices, LSB-first: elem i at (i&3)*2)
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import struct
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from typing import BinaryIO, Dict, List, Optional, Tuple
+
+import numpy as np
+
+PLCP_MAGIC = b"PLCP"
+PLCP_VERSION = 1
+PLCP_HEADER_FMT = "<4sIQII"
+PLCP_HEADER_SIZE = struct.calcsize(PLCP_HEADER_FMT)
+assert PLCP_HEADER_SIZE == 24
+
+# GGML tensor type IDs (subset relevant to PLE GGUF tables)
+GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q4_1 = 3
+GGML_TYPE_Q5_0 = 6
+GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q4_K = 12
+GGML_TYPE_IQ4_NL = 20
+GGML_TYPE_BF16 = 30
+
+GGML_TYPE_NAMES: Dict[int, str] = {
+    GGML_TYPE_F32: "F32",
+    GGML_TYPE_F16: "F16",
+    GGML_TYPE_Q4_0: "Q4_0",
+    GGML_TYPE_Q4_1: "Q4_1",
+    GGML_TYPE_Q5_0: "Q5_0",
+    GGML_TYPE_Q8_0: "Q8_0",
+    GGML_TYPE_Q4_K: "Q4_K",
+    GGML_TYPE_IQ4_NL: "IQ4_NL",
+    GGML_TYPE_BF16: "BF16",
+}
+
+# (block_elements, block_bytes)
+GGML_BLOCK_INFO: Dict[int, Tuple[int, int]] = {
+    GGML_TYPE_F32: (1, 4),
+    GGML_TYPE_F16: (1, 2),
+    GGML_TYPE_Q4_0: (32, 18),
+    GGML_TYPE_Q4_1: (32, 20),
+    GGML_TYPE_Q5_0: (32, 22),
+    GGML_TYPE_Q8_0: (32, 34),
+    GGML_TYPE_Q4_K: (256, 144),
+    GGML_TYPE_IQ4_NL: (32, 18),
+    GGML_TYPE_BF16: (1, 2),
+}
+
+# Exact IQ4_NL lookup table from engine/src/kernels/ngram.cpp
+IQ4_NL_LUT = np.array(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
+    dtype=np.float32,
+)
+
+
+def ple_cp2_row_bytes(dim: int) -> int:
+    return 16 + (dim + 3) // 4
+
+
+def quantize_rows_cp2(rows_f32: np.ndarray) -> np.ndarray:
+    """
+    Quantize a batch of FP32 rows [N, dim] into packed CP2 bytes [N, row_bytes].
+    Exact vectorized match of strata::ngram::ple_cp2_quantize_row in ple_cp2.hpp.
+    """
+    rows = np.ascontiguousarray(rows_f32, dtype=np.float32)
+    if rows.ndim != 2:
+        raise ValueError(f"Expected 2D array [N, dim], got shape {rows.shape}")
+    n_rows, dim = rows.shape
+    rb = ple_cp2_row_bytes(dim)
+    if dim == 0:
+        return np.zeros((n_rows, rb), dtype=np.uint8)
+
+    mn = rows.min(axis=1, keepdims=True)
+    mx = rows.max(axis=1, keepdims=True)
+    span = mx - mn
+    init_frac = (np.arange(4, dtype=np.float32) + np.float32(0.5)) * np.float32(0.25)
+    centroids = mn + span * init_frac[None, :]  # [N, 4] float32
+
+    # 4 fast Lloyd-Max refinement iterations (exact match to ple_cp2.hpp)
+    half = np.float32(0.5)
+    for _ in range(4):
+        t0 = half * (centroids[:, 0:1] + centroids[:, 1:2])
+        t1 = half * (centroids[:, 1:2] + centroids[:, 2:3])
+        t2 = half * (centroids[:, 2:3] + centroids[:, 3:4])
+        b = np.where(rows >= t1, np.where(rows >= t2, 3, 2), np.where(rows >= t0, 1, 0))
+        for c in range(4):
+            mask = b == c
+            cnt = mask.sum(axis=1)
+            s = np.where(mask, rows, np.float32(0.0)).sum(axis=1, dtype=np.float32)
+            upd = cnt > 0
+            centroids[upd, c] = s[upd] / cnt[upd].astype(np.float32)
+
+    t0 = half * (centroids[:, 0:1] + centroids[:, 1:2])
+    t1 = half * (centroids[:, 1:2] + centroids[:, 2:3])
+    t2 = half * (centroids[:, 2:3] + centroids[:, 3:4])
+    codes_idx = np.where(
+        rows >= t1, np.where(rows >= t2, 3, 2), np.where(rows >= t0, 1, 0)
+    ).astype(np.uint8)
+
+    n_code_bytes = (dim + 3) // 4
+    pad = n_code_bytes * 4 - dim
+    if pad > 0:
+        codes_idx = np.pad(codes_idx, ((0, 0), (0, pad)), mode="constant", constant_values=0)
+    codes_4 = codes_idx.reshape(n_rows, n_code_bytes, 4)
+    packed = (
+        codes_4[:, :, 0]
+        | (codes_4[:, :, 1] << np.uint8(2))
+        | (codes_4[:, :, 2] << np.uint8(4))
+        | (codes_4[:, :, 3] << np.uint8(6))
+    ).astype(np.uint8)
+
+    out = np.empty((n_rows, rb), dtype=np.uint8)
+    out[:, :16] = np.ascontiguousarray(centroids, dtype="<f4").view(np.uint8).reshape(n_rows, 16)
+    out[:, 16:] = packed
+    return out
+
+
+def dequantize_rows_cp2(packed_rows: np.ndarray, dim: int) -> np.ndarray:
+    """
+    Dequantize packed CP2 rows [N, row_bytes] back to FP32 [N, dim].
+    Exact match of strata::ngram::ple_cp2_dequantize_row in ple_cp2.hpp.
+    """
+    rb = ple_cp2_row_bytes(dim)
+    if packed_rows.ndim != 2 or packed_rows.shape[1] != rb:
+        raise ValueError(f"Expected shape [N, {rb}], got {packed_rows.shape}")
+    n_rows = packed_rows.shape[0]
+    centroids = np.ascontiguousarray(packed_rows[:, :16]).view("<f4").reshape(n_rows, 4)
+    codes = packed_rows[:, 16:]  # [N, n_code_bytes]
+    n_code_bytes = codes.shape[1]
+
+    idx = np.empty((n_rows, n_code_bytes * 4), dtype=np.intp)
+    idx[:, 0::4] = codes & 0x03
+    idx[:, 1::4] = (codes >> 2) & 0x03
+    idx[:, 2::4] = (codes >> 4) & 0x03
+    idx[:, 3::4] = (codes >> 6) & 0x03
+    idx = idx[:, :dim]
+    return np.take_along_axis(centroids, idx, axis=1).astype(np.float32, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# Minimal standalone GGUF v2/v3 reader + dequantizers
+# ---------------------------------------------------------------------------
+
+GGUF_VAL_SCALAR_FMTS: Dict[int, Tuple[str, int]] = {
+    0: ("<B", 1),   # UINT8
+    1: ("<b", 1),   # INT8
+    2: ("<H", 2),   # UINT16
+    3: ("<h", 2),   # INT16
+    4: ("<I", 4),   # UINT32
+    5: ("<i", 4),   # INT32
+    6: ("<f", 4),   # FLOAT32
+    7: ("<?", 1),   # BOOL
+    10: ("<Q", 8),  # UINT64
+    11: ("<q", 8),  # INT64
+    12: ("<d", 8),  # FLOAT64
+}
+
+
+@dataclass
+class GgufTensorInfo:
+    name: str
+    dims: Tuple[int, ...]
+    ggml_type: int
+    offset: int
+
+
+@dataclass
+class GgufHeader:
+    version: int
+    alignment: int
+    data_start: int
+    metadata: Dict[str, object]
+    tensors: List[GgufTensorInfo]
+
+
+def _read_exact(fp: BinaryIO, n: int) -> bytes:
+    buf = fp.read(n)
+    if len(buf) != n:
+        raise EOFError(f"Unexpected EOF: wanted {n} bytes, got {len(buf)}")
+    return buf
+
+
+def _read_gguf_string(fp: BinaryIO) -> str:
+    (length,) = struct.unpack("<Q", _read_exact(fp, 8))
+    return _read_exact(fp, length).decode("utf-8", errors="replace")
+
+
+def _read_gguf_value(fp: BinaryIO, vtype: int, keep: bool) -> object:
+    if vtype in GGUF_VAL_SCALAR_FMTS:
+        fmt, sz = GGUF_VAL_SCALAR_FMTS[vtype]
+        raw = _read_exact(fp, sz)
+        return struct.unpack(fmt, raw)[0] if keep else None
+    if vtype == 8:  # STRING
+        (length,) = struct.unpack("<Q", _read_exact(fp, 8))
+        if keep:
+            return _read_exact(fp, length).decode("utf-8", errors="replace")
+        fp.seek(length, os.SEEK_CUR)
+        return None
+    if vtype == 9:  # ARRAY
+        elem_type, count = struct.unpack("<IQ", _read_exact(fp, 12))
+        if elem_type in GGUF_VAL_SCALAR_FMTS and not keep:
+            _, sz = GGUF_VAL_SCALAR_FMTS[elem_type]
+            fp.seek(sz * count, os.SEEK_CUR)
+            return None
+        vals = [_read_gguf_value(fp, elem_type, keep) for _ in range(count)]
+        return vals if keep else None
+    raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
+
+
+def parse_gguf_header(fp: BinaryIO) -> GgufHeader:
+    magic = _read_exact(fp, 4)
+    if magic != b"GGUF":
+        raise ValueError(f"Not a GGUF file (magic={magic!r})")
+    version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(fp, 20))
+    if version not in (2, 3):
+        raise ValueError(f"Unsupported GGUF version {version} (expected 2 or 3)")
+
+    keep_keys = {"general.alignment", "general.architecture", "strata.ple.format", "strata.ple.scale"}
+    metadata: Dict[str, object] = {}
+    for _ in range(kv_count):
+        key = _read_gguf_string(fp)
+        (vtype,) = struct.unpack("<I", _read_exact(fp, 4))
+        keep = key in keep_keys
+        val = _read_gguf_value(fp, vtype, keep)
+        if keep:
+            metadata[key] = val
+
+    tensors: List[GgufTensorInfo] = []
+    for _ in range(tensor_count):
+        name = _read_gguf_string(fp)
+        (n_dims,) = struct.unpack("<I", _read_exact(fp, 4))
+        dims = struct.unpack(f"<{n_dims}Q", _read_exact(fp, 8 * n_dims))
+        ggml_type, offset = struct.unpack("<IQ", _read_exact(fp, 12))
+        tensors.append(GgufTensorInfo(name=name, dims=dims, ggml_type=ggml_type, offset=offset))
+
+    alignment = int(metadata.get("general.alignment", 32))
+    pos = fp.tell()
+    data_start = ((pos + alignment - 1) // alignment) * alignment
+    return GgufHeader(
+        version=version,
+        alignment=alignment,
+        data_start=data_start,
+        metadata=metadata,
+        tensors=tensors,
+    )
+
+
+def dequantize_chunk_to_f32(raw_bytes: bytes, n_rows: int, dim: int, ggml_type: int) -> np.ndarray:
+    """Dequantize a chunk of `n_rows` rows (each `dim` elements) into FP32 [n_rows, dim]."""
+    if ggml_type == GGML_TYPE_F32:
+        return np.frombuffer(raw_bytes, dtype="<f4").reshape(n_rows, dim).copy()
+
+    if ggml_type == GGML_TYPE_F16:
+        return np.frombuffer(raw_bytes, dtype="<f2").reshape(n_rows, dim).astype(np.float32)
+
+    if ggml_type == GGML_TYPE_BF16:
+        u16 = np.frombuffer(raw_bytes, dtype="<u2").reshape(n_rows, dim)
+        u32 = u16.astype(np.uint32) << np.uint32(16)
+        return u32.view(np.float32)
+
+    if ggml_type == GGML_TYPE_Q4_0:
+        if dim % 32 != 0:
+            raise ValueError(f"Q4_0 requires dim % 32 == 0, got {dim}")
+        n_blocks = n_rows * (dim // 32)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_blocks, 18)
+        d = arr[:, :2].copy().view("<f2").astype(np.float32)  # [n_blocks, 1]
+        qs = arr[:, 2:]  # [n_blocks, 16]
+        lo = (qs & 0x0F).astype(np.float32) - np.float32(8.0)
+        hi = (qs >> 4).astype(np.float32) - np.float32(8.0)
+        vals = np.concatenate([lo, hi], axis=1) * d
+        return vals.reshape(n_rows, dim)
+
+    if ggml_type == GGML_TYPE_IQ4_NL:
+        if dim % 32 != 0:
+            raise ValueError(f"IQ4_NL requires dim % 32 == 0, got {dim}")
+        n_blocks = n_rows * (dim // 32)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_blocks, 18)
+        d = arr[:, :2].copy().view("<f2").astype(np.float32)
+        qs = arr[:, 2:]
+        lo = IQ4_NL_LUT[qs & 0x0F]
+        hi = IQ4_NL_LUT[qs >> 4]
+        vals = np.concatenate([lo, hi], axis=1) * d
+        return vals.reshape(n_rows, dim)
+
+    if ggml_type == GGML_TYPE_Q4_1:
+        if dim % 32 != 0:
+            raise ValueError(f"Q4_1 requires dim % 32 == 0, got {dim}")
+        n_blocks = n_rows * (dim // 32)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_blocks, 20)
+        d = arr[:, :2].copy().view("<f2").astype(np.float32)
+        m = arr[:, 2:4].copy().view("<f2").astype(np.float32)
+        qs = arr[:, 4:]
+        lo = (qs & 0x0F).astype(np.float32)
+        hi = (qs >> 4).astype(np.float32)
+        vals = np.concatenate([lo, hi], axis=1) * d + m
+        return vals.reshape(n_rows, dim)
+
+    if ggml_type == GGML_TYPE_Q5_0:
+        if dim % 32 != 0:
+            raise ValueError(f"Q5_0 requires dim % 32 == 0, got {dim}")
+        n_blocks = n_rows * (dim // 32)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_blocks, 22)
+        d = arr[:, :2].copy().view("<f2").astype(np.float32)
+        qh = arr[:, 2:6].copy().view("<u4")  # [n_blocks, 1]
+        qs = arr[:, 6:]  # [n_blocks, 16]
+        shifts_lo = np.arange(16, dtype=np.uint32)[None, :]
+        shifts_hi = (np.arange(16, dtype=np.uint32) + 16)[None, :]
+        hb_lo = ((qh >> shifts_lo) & 1).astype(np.int32) << 4
+        hb_hi = ((qh >> shifts_hi) & 1).astype(np.int32) << 4
+        lo = ((qs & 0x0F).astype(np.int32) | hb_lo) - 16
+        hi = ((qs >> 4).astype(np.int32) | hb_hi) - 16
+        vals = np.concatenate([lo, hi], axis=1).astype(np.float32) * d
+        return vals.reshape(n_rows, dim)
+
+    if ggml_type == GGML_TYPE_Q8_0:
+        if dim % 32 != 0:
+            raise ValueError(f"Q8_0 requires dim % 32 == 0, got {dim}")
+        n_blocks = n_rows * (dim // 32)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_blocks, 34)
+        d = arr[:, :2].copy().view("<f2").astype(np.float32)
+        qs = arr[:, 2:].view(np.int8).astype(np.float32)
+        return (qs * d).reshape(n_rows, dim)
+
+    if ggml_type == GGML_TYPE_Q4_K:
+        if dim % 256 != 0:
+            raise ValueError(f"Q4_K requires dim % 256 == 0, got {dim}")
+        n_sb = n_rows * (dim // 256)
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_sb, 144)
+        d = arr[:, 0:2].copy().view("<f2").astype(np.float32)      # [n_sb, 1]
+        dmin = arr[:, 2:4].copy().view("<f2").astype(np.float32)   # [n_sb, 1]
+        sc = arr[:, 4:16]                                          # [n_sb, 12]
+        qs = arr[:, 16:144]                                        # [n_sb, 128]
+        out = np.empty((n_sb, 256), dtype=np.float32)
+        for j in range(4):
+            # 6-bit scale/min unpacking per ggml get_scale_min_k4
+            is0 = 2 * j
+            is1 = 2 * j + 1
+            if is0 < 4:
+                sc0 = (sc[:, is0] & 63).astype(np.float32)[:, None]
+                m0 = (sc[:, is0 + 4] & 63).astype(np.float32)[:, None]
+                sc1 = (sc[:, is1] & 63).astype(np.float32)[:, None]
+                m1 = (sc[:, is1 + 4] & 63).astype(np.float32)[:, None]
+            else:
+                sc0 = ((sc[:, is0 + 4] & 0x0F) | ((sc[:, is0 - 4] >> 6) << 4)).astype(np.float32)[:, None]
+                m0 = ((sc[:, is0 + 4] >> 4) | ((sc[:, is0] >> 6) << 4)).astype(np.float32)[:, None]
+                sc1 = ((sc[:, is1 + 4] & 0x0F) | ((sc[:, is1 - 4] >> 6) << 4)).astype(np.float32)[:, None]
+                m1 = ((sc[:, is1 + 4] >> 4) | ((sc[:, is1] >> 6) << 4)).astype(np.float32)[:, None]
+            qchunk = qs[:, j * 32 : (j + 1) * 32]
+            out[:, j * 64 : j * 64 + 32] = (d * sc0) * (qchunk & 0x0F).astype(np.float32) - (dmin * m0)
+            out[:, j * 64 + 32 : j * 64 + 64] = (d * sc1) * (qchunk >> 4).astype(np.float32) - (dmin * m1)
+        return out.reshape(n_rows, dim)
+
+    raise ValueError(f"Unsupported GGML tensor type id={ggml_type}")
+
+
+def select_ple_tensor(header: GgufHeader, tensor_name: Optional[str]) -> GgufTensorInfo:
+    if tensor_name:
+        for t in header.tensors:
+            if t.name == tensor_name:
+                return t
+        avail = ", ".join(t.name for t in header.tensors[:10])
+        raise KeyError(f"Tensor '{tensor_name}' not found in GGUF (available: {avail})")
+
+    for preferred in ("per_layer_token_embd.weight", "token_embd.weight"):
+        for t in header.tensors:
+            if t.name == preferred:
+                return t
+
+    if len(header.tensors) == 1:
+        return header.tensors[0]
+
+    for t in header.tensors:
+        if len(t.dims) == 2 and "ple" in t.name.lower():
+            return t
+
+    avail = ", ".join(t.name for t in header.tensors[:10])
+    raise KeyError(f"Could not auto-detect PLE tensor; specify --tensor (available: {avail})")
+
+
+def convert_gguf_to_ple2(
+    input_gguf: str,
+    output_ple2: str,
+    tensor_name: Optional[str] = None,
+    chunk_rows: int = 4096,
+    quiet: bool = False,
+) -> Dict[str, object]:
+    t0 = time.perf_counter()
+    with open(input_gguf, "rb") as fin:
+        header = parse_gguf_header(fin)
+        tensor = select_ple_tensor(header, tensor_name)
+        if len(tensor.dims) != 2:
+            raise ValueError(f"Expected 2D tensor, got {tensor.name} dims={tensor.dims}")
+        if tensor.ggml_type not in GGML_BLOCK_INFO:
+            raise ValueError(f"Unsupported tensor type {tensor.ggml_type} for {tensor.name}")
+
+        dim = int(tensor.dims[0])       # ne0 = fast contiguous axis
+        n_vocab = int(tensor.dims[1])   # ne1 = row count
+        blk_elems, blk_bytes = GGML_BLOCK_INFO[tensor.ggml_type]
+        if dim % blk_elems != 0:
+            raise ValueError(f"dim={dim} not divisible by block size {blk_elems}")
+        src_row_bytes = (dim // blk_elems) * blk_bytes
+        dst_row_bytes = ple_cp2_row_bytes(dim)
+
+        fin.seek(header.data_start + tensor.offset, os.SEEK_SET)
+        out_dir = os.path.dirname(os.path.abspath(output_ple2))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        with open(output_ple2, "wb") as fout:
+            fout.write(
+                struct.pack(
+                    PLCP_HEADER_FMT,
+                    PLCP_MAGIC,
+                    PLCP_VERSION,
+                    n_vocab,
+                    dim,
+                    dst_row_bytes,
+                )
+            )
+            done = 0
+            while done < n_vocab:
+                batch = min(chunk_rows, n_vocab - done)
+                raw = _read_exact(fin, batch * src_row_bytes)
+                f32_rows = dequantize_chunk_to_f32(raw, batch, dim, tensor.ggml_type)
+                cp2_rows = quantize_rows_cp2(f32_rows)
+                fout.write(cp2_rows.tobytes())
+                done += batch
+
+    elapsed = time.perf_counter() - t0
+    src_bytes = n_vocab * src_row_bytes
+    dst_bytes = PLCP_HEADER_SIZE + n_vocab * dst_row_bytes
+    reduction = 1.0 - (dst_bytes / src_bytes) if src_bytes > 0 else 0.0
+    info = {
+        "tensor": tensor.name,
+        "src_type": GGML_TYPE_NAMES.get(tensor.ggml_type, str(tensor.ggml_type)),
+        "n_vocab": n_vocab,
+        "dim": dim,
+        "src_row_bytes": src_row_bytes,
+        "dst_row_bytes": dst_row_bytes,
+        "src_bytes": src_bytes,
+        "dst_bytes": dst_bytes,
+        "reduction_pct": reduction * 100.0,
+        "elapsed_s": elapsed,
+    }
+    if not quiet:
+        print(
+            f"[convert_ple_to_cp2] {tensor.name} ({info['src_type']}) "
+            f"[{n_vocab} x {dim}] -> {output_ple2}: "
+            f"{src_row_bytes} B/row -> {dst_row_bytes} B/row "
+            f"(size reduction {info['reduction_pct']:.2f}%, {elapsed:.2f}s)"
+        )
+    return info
+
+
+def write_ple2_file(path: str, rows_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Encode FP32 rows [n_vocab, dim] into a .ple2 file and return (packed_bytes, decoded_f32)."""
+    rows = np.ascontiguousarray(rows_f32, dtype=np.float32)
+    n_vocab, dim = rows.shape
+    rb = ple_cp2_row_bytes(dim)
+    packed = quantize_rows_cp2(rows)
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(path, "wb") as fout:
+        fout.write(struct.pack(PLCP_HEADER_FMT, PLCP_MAGIC, PLCP_VERSION, n_vocab, dim, rb))
+        fout.write(packed.tobytes())
+    decoded = dequantize_rows_cp2(packed, dim)
+    return packed, decoded
+
+
+def read_ple2_file(path: str) -> Tuple[int, int, int, np.ndarray]:
+    """Read a .ple2 file and return (n_vocab, dim, row_bytes, packed_uint8_2d)."""
+    with open(path, "rb") as fin:
+        hdr = _read_exact(fin, PLCP_HEADER_SIZE)
+        magic, version, n_vocab, dim, row_bytes = struct.unpack(PLCP_HEADER_FMT, hdr)
+        if magic != PLCP_MAGIC:
+            raise ValueError(f"Bad magic: {magic!r}")
+        if version != PLCP_VERSION:
+            raise ValueError(f"Bad version: {version}")
+        expected_rb = ple_cp2_row_bytes(dim)
+        if row_bytes != expected_rb:
+            raise ValueError(f"Bad row_bytes: {row_bytes} != {expected_rb}")
+        payload = _read_exact(fin, n_vocab * row_bytes)
+        packed = np.frombuffer(payload, dtype=np.uint8).reshape(n_vocab, row_bytes).copy()
+        return n_vocab, dim, row_bytes, packed
+
+
+def _write_minimal_gguf_f32(path: str, tensor_name: str, rows_f32: np.ndarray) -> None:
+    """Write a minimal valid GGUF v3 file with one F32 2D tensor for self-testing."""
+    n_vocab, dim = rows_f32.shape
+    alignment = 32
+    buf = io.BytesIO()
+    buf.write(b"GGUF")
+    buf.write(struct.pack("<IQQ", 3, 1, 0))  # version=3, n_tensors=1, n_kv=0
+    name_b = tensor_name.encode("utf-8")
+    buf.write(struct.pack("<Q", len(name_b)))
+    buf.write(name_b)
+    buf.write(struct.pack("<IQQIQ", 2, dim, n_vocab, GGML_TYPE_F32, 0))
+    pos = buf.tell()
+    pad = ((pos + alignment - 1) // alignment) * alignment - pos
+    buf.write(b"\x00" * pad)
+    buf.write(np.ascontiguousarray(rows_f32, dtype="<f4").tobytes())
+    with open(path, "wb") as fout:
+        fout.write(buf.getvalue())
+
+
+def _cosine_similarity_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    num = np.sum(a * b, axis=1, dtype=np.float64)
+    den = np.linalg.norm(a, axis=1).astype(np.float64) * np.linalg.norm(b, axis=1).astype(np.float64)
+    return num / np.maximum(den, 1e-12)
+
+
+def run_self_test(dump_dir: Optional[str] = None) -> int:
+    rng = np.random.default_rng(20261206)
+
+    # 1. Primary Gaussian roundtrip test: dim=1024 (Q4_0=576 B/row -> CP2=272 B/row, ~52.8% reduction)
+    n_vocab_main, dim_main = 1024, 1024
+    x_main = rng.standard_normal((n_vocab_main, dim_main)).astype(np.float32)
+
+    with tempfile.TemporaryDirectory(prefix="ple_cp2_selftest_") as tmpdir:
+        ple2_path = os.path.join(tmpdir, "gauss_1024.ple2")
+        write_ple2_file(ple2_path, x_main)
+        n_v, d, rb, packed = read_ple2_file(ple2_path)
+        assert (n_v, d, rb) == (n_vocab_main, dim_main, ple_cp2_row_bytes(dim_main))
+        y_main = dequantize_rows_cp2(packed, d)
+
+        cos_rows = _cosine_similarity_rows(x_main, y_main)
+        mean_cos = float(cos_rows.mean())
+        min_cos = float(cos_rows.min())
+
+        q4_row_bytes = (dim_main // 32) * 18  # 576 B
+        cp2_row_bytes = rb                    # 272 B
+        reduction_vs_q4 = 1.0 - (cp2_row_bytes / q4_row_bytes)
+
+        print(
+            f"[self-test 1] Gaussian [{n_vocab_main} x {dim_main}]: "
+            f"mean_cos={mean_cos:.5f} (min={min_cos:.5f}), "
+            f"Q4_0={q4_row_bytes} B/row -> CP2={cp2_row_bytes} B/row "
+            f"(size reduction={reduction_vs_q4 * 100.0:.2f}%)"
+        )
+        assert mean_cos > 0.93, f"Cosine similarity {mean_cos:.5f} <= 0.93"
+        assert 0.50 <= reduction_vs_q4 <= 0.56, f"Size reduction {reduction_vs_q4:.4f} outside ~53% band"
+
+        # 2. Strata PLE_HEAD_DIM=160 + non-multiple-of-4 edge case (dim=162) + mini GGUF CLI path
+        for dim_case in (160, 162):
+            x_case = rng.standard_normal((128, dim_case)).astype(np.float32)
+            p_case = os.path.join(tmpdir, f"case_{dim_case}.ple2")
+            write_ple2_file(p_case, x_case)
+            nv_c, d_c, rb_c, pk_c = read_ple2_file(p_case)
+            assert (nv_c, d_c, rb_c) == (128, dim_case, ple_cp2_row_bytes(dim_case))
+            y_case = dequantize_rows_cp2(pk_c, d_c)
+            cos_c = float(_cosine_similarity_rows(x_case, y_case).mean())
+            print(f"[self-test 2] Edge dim={dim_case}: row_bytes={rb_c}, mean_cos={cos_c:.5f}")
+            assert cos_c > 0.93, f"dim={dim_case} mean_cos={cos_c:.5f} <= 0.93"
+
+        # 3. End-to-end mini GGUF v3 -> .ple2 streaming conversion
+        gguf_path = os.path.join(tmpdir, "mini_ple.gguf")
+        out_ple2 = os.path.join(tmpdir, "mini_ple.ple2")
+        x_gguf = rng.standard_normal((256, 160)).astype(np.float32)
+        _write_minimal_gguf_f32(gguf_path, "per_layer_token_embd.weight", x_gguf)
+        convert_gguf_to_ple2(gguf_path, out_ple2, chunk_rows=64, quiet=True)
+        nv_g, d_g, rb_g, pk_g = read_ple2_file(out_ple2)
+        assert (nv_g, d_g, rb_g) == (256, 160, 56)
+        y_gguf = dequantize_rows_cp2(pk_g, d_g)
+        cos_g = float(_cosine_similarity_rows(x_gguf, y_gguf).mean())
+        print(f"[self-test 3] GGUF v3 streaming [256 x 160]: mean_cos={cos_g:.5f}, row_bytes={rb_g}")
+        assert cos_g > 0.93
+
+    # Optional: dump deterministic fixture bundle for C++ cross-language roundtrip test
+    if dump_dir:
+        os.makedirs(dump_dir, exist_ok=True)
+        rng_fix = np.random.default_rng(42)
+        x_fix = rng_fix.standard_normal((64, 160)).astype(np.float32)
+        ple2_fix = os.path.join(dump_dir, "fixture_64x160.ple2")
+        src_fix = os.path.join(dump_dir, "fixture_64x160_src.f32")
+        dec_fix = os.path.join(dump_dir, "fixture_64x160_dec.f32")
+        _, dec = write_ple2_file(ple2_fix, x_fix)
+        np.ascontiguousarray(x_fix, dtype="<f4").tofile(src_fix)
+        np.ascontiguousarray(dec, dtype="<f4").tofile(dec_fix)
+        print(f"[self-test] Dumped C++ cross-test fixtures to {dump_dir}")
+
+    print("[self-test] ALL PASS")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Convert a PLE GGUF tensor into a 2-bit CP2 (.ple2) binary table."
+    )
+    parser.add_argument("input_gguf", nargs="?", help="Path to input PLE GGUF file")
+    parser.add_argument("-o", "--output", help="Path to output .ple2 file")
+    parser.add_argument("--tensor", default=None, help="Explicit GGUF tensor name (auto-detected if omitted)")
+    parser.add_argument("--chunk-rows", type=int, default=4096, help="Rows per streaming chunk (default: 4096)")
+    parser.add_argument("--self-test", action="store_true", help="Run synthetic Gaussian roundtrip self-test")
+    parser.add_argument("--dump-test-dir", default=None, help="With --self-test, emit fixture files for C++ test")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test(dump_dir=args.dump_test_dir)
+
+    if not args.input_gguf or not args.output:
+        parser.error("Provide both input_gguf and -o/--output, or pass --self-test")
+
+    convert_gguf_to_ple2(
+        input_gguf=args.input_gguf,
+        output_ple2=args.output,
+        tensor_name=args.tensor,
+        chunk_rows=args.chunk_rows,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
