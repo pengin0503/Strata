@@ -1,109 +1,50 @@
-# PR #19: 10-Lane Full-Engine Overhaul (`feat/pr19-10lane-full-engine-overhaul`)
+# PR #19 — 22-Lane Full-Engine Overhaul (Wave 1 + Wave 2)
 
-## Target Hardware & Strict Invariants
+Target Host: Stock-clocked **AMD Radeon RX 7800 XT (`gfx1101`, 16 GB VRAM / Safe HIP Cap `14848 MiB`, 64 MiB MALL)** + **Ryzen 7 9700X (8C/16T Zen 5 AVX-512)** + **32 GB DDR5-5600** on Windows 11 + ROCm 10.2.
 
-- **Reference System**: Stock-clocked **AMD Radeon RX 7800 XT** (`gfx1101`, Safe HIP VRAM Cap **`14848 MiB`**) + **AMD Ryzen 7 9700X** (Zen 5, AVX-512) + **32 GB DDR5-5600** on **Windows 11** (MSVC / Clang-CL + ROCm 10.2) and **Linux** (GCC / Clang).
-- **Hard Runtime Rules**:
-  - `GPU_MAX_HW_QUEUES` **must remain UNSET**.
-  - `STRATA_HIP_GRAPH=0` (HIP Graph capture stays disabled).
-  - All new switches are **opt-in, default OFF** (`ΔKLD = 0.0`, zero-overhead fast path when OFF).
-  - **Fixed-Baseline KLD Policy**:
-    - `ΔKLD ≤ 0.001` — **Gold** (`GoldAutoAccept`)
-    - `ΔKLD ≤ 0.005` — **Silver** (`SilverAcceptable`)
-    - `ΔKLD > 0.005` — **Reject**
-  - `ink_*` files are strictly untouched; no GitHub Releases or tags are created.
+## Non-Negotiable Hardware & Quality Invariants
+- `GPU_MAX_HW_QUEUES` strictly UNSET
+- Windows ROCm 10 HIP Graphs strictly OFF (`STRATA_HIP_GRAPH=0`)
+- All new switches strictly opt-in default OFF (`ΔKLD = 0` when OFF)
+- Fixed-Baseline KLD Policy (`≤ 0.001` Gold / `≤ 0.005` Silver / `> 0.005` Reject; IQ2 strictly blocked)
+- `ink_*` untouched; 0-SSD wear; full Windows 11 MSVC/Clang-CL + Linux GCC C++17 portability
 
----
+## Wave 1 (Lanes 01–10)
+- **Lane 01**: RDNA3 `gfx1101` Wave32 MMVQ, GR, Fused GDN, and WMMA kernels (`pr19_lane01_hip_gfx1101_test`)
+- **Lane 02**: KV Q4/Q8/stream hardening & 4K–1M budget planner (`pr19_lane02_kv_1m_test`)
+- **Lane 03**: Quantization dispatch, safe dequant, and Fixed-Baseline KLD/IQ2 gate (`pr19_lane03_quant_kld_test`)
+- **Lane 04**: Direct `Pr18RuntimeHooks` live wiring in `layer.cpp`, MoE expert cache & 27B Dense (`pr19_lane04_moe_dense_test`)
+- **Lane 05**: Zen 5 AVX-512 CPU expert kernels & `alignas(64)` thread pool (`pr19_lane05_zen5_cpu_test`)
+- **Lane 06**: Speculative controller, DFlash-2 VRAM fallback cascade & MTP cum-window (`pr19_lane06_spec_dflash2_test`)
+- **Lane 07**: Win11 `gfx1101` WDDM guard, VMM OOM/overflow safety, RAII weights & host pin cap (`pr19_lane07_vram_startup_test`)
+- **Lane 08**: Strata Desktop Local RLHF/BoN/RSD wiring, UI polish & WDDM VRAM supervisor (`pr19-lane08-desktop-e2e.test.mjs`)
+- **Lane 09**: AGY (Neon) `PR19_Audit` preset, `-RunCTest` ledger & Japanese RLHF quality suite (`test_pr19_lane09_agy_suite.py`)
+- **Lane 10**: CMake/CTest registration & atomic runtime hooks telemetry (`pr19_lane10_full_engine_integration_test`)
 
-## 10-Lane Architecture Overview
+## Wave 2 (Lanes W2-01–W2-12: Full Bundle + Extreme Efficiency + Zero-Breakage Code Reduction)
+- **W2-01**: Bundled `patches/pr19_w2_lane06_spec_dflash2_mtp.patch` + `patches/pr19_w2_desktop_index_live_wiring.patch` into idempotent `tools/apply_wave_p3_wiring.py` (`--apply --json-only`, `--self-test`)
+- **W2-02**: Split-K LDS-pipelined `wmma_gemm.cu` / `gdn_chunk.cu` & streamlined BLAS tuning (`pr19_w2_prefill_splitk_test`)
+- **W2-03**: `gfx1101` QSA/FlashAttention decode & hardened INT8 two-pass indexer (`pr19_w2_qsa_flash_test`)
+- **W2-04**: Wave32 `sampler.cu` / `rope.cu` / `elementwise.cu` deduplication & `frontier_sampler.hpp` (`pr19_w2_sampler_rope_test`)
+- **W2-05**: MoE `router_top10.cu` / `shared_expert.cu` / `s2_expert_grouped.cu` / `route_prior.cu` (`pr19_w2_moe_kernels_test`)
+- **W2-06**: Shared `strata_opt_common.hpp` factoring & K1/M1/M2 zero-breakage deduplication (`pr19_w2_common_dedup_test`)
+- **W2-07**: PR #16 Zero-KLD 5-header code reduction & `alignas(64)` hardening (`pr19_w2_zero_kld_pack_test`)
+- **W2-08**: GGUF/Strata fast metadata reader & 4x-unrolled PLE-CP2 non-pinned RAM loader (`pr19_w2_reader_ple_test`)
+- **W2-09**: 1M-context `session.cpp` / `conversation_memory.cpp` / `conversation_state.cpp` & lossless verify (`pr19_w2_session_verify_test`)
+- **W2-10**: Zen 5 AVX-512 `dot_avx512.cpp` / `act_avx512.cpp` / `sk_codecs_avx512.cpp` / `tq_avx512.cpp` deduplication (`pr19_w2_zen5_quant_test`)
+- **W2-11**: Desktop BoN/RSD & WDDM headroom performance suite (`pr19-w2-desktop-perf.test.mjs`)
+- **W2-12**: Full 24-test CTest registration in `engine/tests/CMakeLists.txt` & master runbook
 
-| Lane | Focus Area | CTest Target (when present) |
-| :--- | :--- | :--- |
-| **Lane 01** | HIP `gfx1101` kernels, Wave32 scheduling, fused GDN & RDNA3 Infinity Cache (MALL) | `pr19_lane01_hip_gfx1101_test` |
-| **Lane 02** | 1M-context KV cache budgeting, host DMA & elastic residency | `pr19_lane02_kv_1m_test` |
-| **Lane 03** | Mixed cold quantization & Fixed-Baseline KLD gate enforcement | `pr19_lane03_quant_kld_test` |
-| **Lane 04** | MoE routing (K1/M2/ReMoE Trust-KL) & Qwen4-27B Dense Day-0 planning | `pr19_lane04_moe_dense_test` |
-| **Lane 05** | Zen 5 (Ryzen 7 9700X) CPU expert pool & AVX-512 fast paths | `pr19_lane05_zen5_cpu_test` |
-| **Lane 06** | DFlash-2 parallel block-diffusion speculative decoding & MTP | `pr19_lane06_spec_dflash2_test` |
-| **Lane 07** | VRAM startup budgeting, Safe HIP Cap (`14848 MiB`) & cold-start latency | `pr19_lane07_vram_startup_test` |
-| **Lane 08** | AGY (Neon) benchmark harness, KLD ledger & telemetry ingestion | *(tooling / runner scripts)* |
-| **Lane 09** | Desktop / host app wiring & local RLHF integration | *(app / server integration)* |
-| **Lane 10** | Build system (`engine/CMakeLists.txt`), Win11 portability, hardened `pr18_runtime_hooks.hpp`, CTest harness & integration tests | `pr19_lane10_full_engine_integration_test` + 7 PR #18 C++17 tests |
-
-### Lane 10 Highlights
-
-1. **Unified CTest Wiring (`engine/CMakeLists.txt`)**:
-   - Registers all 7 existing PR #18 C++17 tests (`pr18_pkg_k1_k2_kld_speed_test`, `wave_l_pkg_l1_l2_test`, `wave_m_pkg_m1_m2_test`, `wave_n_pkg_n2_runtime_hooks_test`, `wave_o_pkg_o1_o3_test`, `wave_o_pkg_o2_remoe_test`, `wave_p_pr18_umbrella_test`) and all 8 PR #19 C++17 tests under `STRATA_BUILD_TESTS`.
-   - Every target is guarded with `if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/<file>")` so CMake configures cleanly regardless of parallel lane commit order.
-   - Applies clean cross-platform C++17 flags (`MSVC` `/W4 /utf-8 /permissive-`, `Clang-CL` `/W4 /utf-8`, `GCC/Clang` `-Wall -Wextra`, optional `STRATA_WERROR`, `_CRT_SECURE_NO_WARNINGS` on Win32, and `Threads::Threads`).
-2. **Hardened Unified Runtime Hooks (`engine/include/strata/core/pr18_runtime_hooks.hpp`)**:
-   - Thread-safe atomic telemetry counters (`std::atomic<uint64_t>`): `route_hook_calls`, `route_logits_calls`, `mall_pin_hits`, `fallback_triggers`, `context_resize_calls`, `model_load_calls`.
-   - Zero-overhead fast path (`is_fast_path_off()`) when `STRATA_PR18_PACK` is unset/`off` and no individual override is enabled (zero mutex locks, zero atomic RMWs, `ΔKLD = 0.0`).
-   - Single-line `format_json_telemetry()` helper for direct AGY (Neon) JSONL ingestion.
-   - Full API backward compatibility with all PR #18 callers and tests.
-
----
-
-## Copy-Paste Windows 11 AGY (Neon) Verification Commands
-
-### 1. Enforce Runtime Invariants (PowerShell)
-
+## Windows 11 / AGY (Neon) 1-Pass Verification Runbook
 ```powershell
-# Hard invariants for stock-clocked RX 7800 XT (gfx1101, 14848 MiB Safe HIP Cap)
-Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
-$env:STRATA_HIP_GRAPH = "0"
-$env:STRATA_PR18_PACK = "off"   # Switch to "zero_kld", "gold", or "silver" as needed
-```
+# 1. Apply all bundled large-file patches (draft_policy/dflash2/mtp + index.mjs) idempotently
+python tools/apply_wave_p3_wiring.py --apply --json-only
 
-### 2. Configure, Build & Run Full PR #18 + PR #19 CTest Suite (Windows 11 MSVC / Clang-CL)
+# 2. Build & run all 24 C++17 CTest targets
+cmake -B build -DSTRATA_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 
-```powershell
-# Configure (CPU/unit test build with strict warnings-as-errors)
-cmake -S engine -B build-pr19 -G Ninja `
-  -DCMAKE_BUILD_TYPE=Release `
-  -DSTRATA_BUILD_TESTS=ON `
-  -DSTRATA_WERROR=ON
-
-# Build PR #18 umbrella + PR #19 Lane 10 integration tests
-cmake --build build-pr19 --target `
-  wave_n_pkg_n2_runtime_hooks_test `
-  wave_p_pr18_umbrella_test `
-  pr19_lane10_full_engine_integration_test
-
-# Run all registered PR #18 & PR #19 CTest targets
-ctest --test-dir build-pr19 -R "^(pr18_|wave_[lmno]|wave_p_|pr19_lane)" --output-on-failure
-```
-
-### 3. Standalone Fast Compile & Run (Clang-CL on Windows 11 or `g++` on Linux/WSL)
-
-```powershell
-# Windows 11 (clang-cl)
-clang-cl /std:c++17 /O2 /W4 /WX /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS `
-  /I engine/include /I engine/include/strata/core `
-  engine/tests/pr19_lane10_full_engine_integration_test.cpp `
-  /Fe:build-pr19-lane10.exe
-.\build-pr19-lane10.exe
-```
-
-```bash
-# Linux / WSL (g++)
-g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
-  -Iengine/include -Iengine/include/strata/core \
-  engine/tests/wave_p_pr18_umbrella_test.cpp -o /tmp/wave_p_umbrella && /tmp/wave_p_umbrella
-
-g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
-  -Iengine/include -Iengine/include/strata/core \
-  engine/tests/pr19_lane10_full_engine_integration_test.cpp -o /tmp/pr19_lane10 && /tmp/pr19_lane10
-```
-
-### 4. AGY (Neon) Pack Mode Sweep (`off` → `zero_kld` → `gold` → `silver`)
-
-```powershell
-foreach ($mode in @("off", "zero_kld", "gold", "silver")) {
-    Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
-    $env:STRATA_HIP_GRAPH = "0"
-    $env:STRATA_PR18_PACK = $mode
-    Write-Host "=== Verifying STRATA_PR18_PACK=$mode ==="
-    ctest --test-dir build-pr19 -R "^(wave_p_pr18_umbrella_test|pr19_lane10_full_engine_integration_test)$" --output-on-failure
-}
+# 3. Run AGY (Neon) PR19_Audit (CTest + Preflight + Quick unified STRATA_PR18_PACK bench)
+pwsh -File tools/AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset PR19_Audit -RunCTest -JsonOnly
 ```
