@@ -26,9 +26,14 @@ namespace strata::kernels {
 // AMD RDNA 3 gfx1101 (RX 7800 XT) hardware constants
 inline constexpr uint32_t kGfx1101WaveSize = 32U;
 inline constexpr uint32_t kGfx1101MaxLdsBytesPerCu = 65536U; // 64 KB LDS/CU
+inline constexpr uint32_t kGfx1101LdsBanks = 32U;            // 32-bank LDS (4 B/bank)
 inline constexpr uint32_t kGfx1101NumCus = 60U;
+inline constexpr uint32_t kGfx1101MaxWavesPerCu = 32U;       // 2 SIMDs/CU x 16 Wave32s
+inline constexpr uint32_t kGfx1101SafeHipCapMiB = 14848U;    // Safe HIP VRAM cap on 16 GB RX 7800 XT
 inline constexpr double kGfx1101MallMiB = 64.0;
 inline constexpr double kGfx1101BandwidthGBs = 624.0;
+inline constexpr const char* kHipGraphEnvVar = "STRATA_HIP_GRAPH";
+inline constexpr float kGdnHostSubnormalFloor = 1.17549435e-38f; // FLT_MIN
 
 // Qwen4-35B-A3B Gated DeltaNet architecture constants
 inline constexpr uint32_t kQwen4_35B_GdnLayers = 30U;
@@ -382,7 +387,7 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
             for (uint32_t i = 0; i < d_k; ++i) {
                 kk += static_cast<double>(K_chunk[t][i]) * static_cast<double>(K_chunk[r][i]);
             }
-            const double decay_tr = G[t] / G[r];
+            const double decay_tr = (std::fabs(G[r]) >= 1e-300) ? (G[t] / G[r]) : 0.0;
             const double weight = decay_tr * kk;
             for (uint32_t j = 0; j < d_v; ++j) {
                 old_v_t[j] += weight * U[r][j];
@@ -410,7 +415,7 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
                 for (uint32_t i = 0; i < d_k; ++i) {
                     qk += static_cast<double>(Q_chunk[t][i]) * static_cast<double>(K_chunk[r][i]);
                 }
-                const double decay_tr = G[t] / G[r];
+                const double decay_tr = (std::fabs(G[r]) >= 1e-300) ? (G[t] / G[r]) : 0.0;
                 total += (decay_tr * qk) * U[r][j];
             }
             O_chunk[t][j] = static_cast<float>(total);
@@ -425,7 +430,7 @@ inline void gdn_prefill_wy_chunk_reference(const std::vector<float>& S_init,
             const std::size_t idx = static_cast<std::size_t>(i) * d_v + j;
             double val = G_last * static_cast<double>(S_init[idx]);
             for (std::size_t t = 0; t < C; ++t) {
-                const double decay_end = G_last / G[t];
+                const double decay_end = (std::fabs(G[t]) >= 1e-300) ? (G_last / G[t]) : 0.0;
                 val += decay_end * static_cast<double>(K_chunk[t][i]) * U[t][j];
             }
             S_end[idx] = static_cast<float>(val);
@@ -459,6 +464,129 @@ inline GdnNumericalAudit audit_vec_diff(const std::vector<float>& a_state,
     res.passed = (res.max_state_abs_err < tol) && (res.max_out_abs_err < tol);
     res.delta_kld = res.passed ? 0.0 : 1.0;
     return res;
+}
+
+// =============================================================================
+// PR #19 Lane 01: Zero-HIP-Graph Wave32 Dispatch Metadata & Occupancy Helpers
+// =============================================================================
+
+inline constexpr uint32_t compute_gcd_u32(uint32_t a, uint32_t b) noexcept {
+    while (b != 0U) {
+        const uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+inline constexpr bool is_lds_stride_bank_conflict_free(uint32_t stride_dwords) noexcept {
+    return stride_dwords > 0U && compute_gcd_u32(stride_dwords, kGfx1101LdsBanks) == 1U;
+}
+
+// Windows 11 ROCm 10.2 policy: STRATA_HIP_GRAPH must be unset or "0".
+inline bool is_hip_graph_policy_compliant(const char* hip_graph_env_override = nullptr) noexcept {
+    const char* val = hip_graph_env_override ? hip_graph_env_override : std::getenv(kHipGraphEnvVar);
+    if (val == nullptr || val[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(val, "0") == 0;
+}
+
+// Host-side mirror of device NaN/Inf/subnormal reduction guard (Delta-KLD == 0 on normal finite inputs).
+inline float gdn_sanitize_finite_f32(float v) noexcept {
+    if (!std::isfinite(v)) {
+        return 0.0f;
+    }
+    if (v != 0.0f && std::fabs(v) < kGdnHostSubnormalFloor) {
+        return 0.0f;
+    }
+    return v;
+}
+
+struct GdnWave32DispatchPlan {
+    bool active = false;
+    bool uses_hip_graphs = false;     // Strictly false on Windows 11 ROCm 10.2
+    bool hip_graph_policy_ok = true;
+    bool lds_fit_decode = false;
+    bool lds_fit_prefill = false;
+    bool decode_bank_conflict_free = false;
+    bool prefill_bank_conflict_free = false;
+    bool aligned_128b_loads = false;  // dwordx4 (16-byte / 4-float) alignment
+
+    uint32_t wave_size = kGfx1101WaveSize;
+    uint32_t decode_block_x = 0U;
+    uint32_t decode_block_y = 0U;
+    uint32_t decode_grid_x = 0U;
+    uint32_t decode_grid_y = 0U;
+    uint32_t decode_lds_bytes = 0U;
+    uint32_t decode_lds_padded_stride = 0U;
+    uint32_t decode_waves_per_wg = 0U;
+    uint32_t decode_max_wgs_per_cu_lds = 0U;
+    uint32_t decode_recommended_min_blocks = 1U;
+
+    uint32_t prefill_block_x = 0U;
+    uint32_t prefill_grid_x = 0U;
+    uint32_t prefill_grid_y = 0U;
+    uint32_t prefill_lds_bytes = 0U;
+    uint32_t prefill_lds_padded_stride = 0U;
+    uint32_t prefill_max_wgs_per_cu_lds = 0U;
+
+    uint32_t safe_hip_cap_mib = kGfx1101SafeHipCapMiB;
+    double delta_kld = 0.0;
+};
+
+inline GdnWave32DispatchPlan build_gdn_wave32_dispatch_plan(
+    const GdnKernelConfig& cfg,
+    uint32_t seq_len = 1U,
+    const char* env_value_override = nullptr,
+    const char* hip_graph_env_override = nullptr) noexcept {
+    GdnWave32DispatchPlan dp{};
+    dp.wave_size = cfg.wave_size;
+    dp.uses_hip_graphs = false;  // Unconditionally OFF on gfx1101 Windows 11 ROCm 10.2
+    dp.hip_graph_policy_ok = is_hip_graph_policy_compliant(hip_graph_env_override);
+    dp.decode_lds_bytes = compute_decode_lds_bytes(cfg);
+    dp.prefill_lds_bytes = compute_prefill_wy_lds_bytes(cfg);
+    dp.lds_fit_decode = (dp.decode_lds_bytes <= kGfx1101MaxLdsBytesPerCu);
+    dp.lds_fit_prefill = (dp.prefill_lds_bytes <= kGfx1101MaxLdsBytesPerCu);
+    dp.decode_lds_padded_stride = cfg.decode_tile_v + 1U;
+    dp.prefill_lds_padded_stride = cfg.prefill_chunk_size + 1U;
+    dp.decode_bank_conflict_free = is_lds_stride_bank_conflict_free(dp.decode_lds_padded_stride);
+    dp.prefill_bank_conflict_free = is_lds_stride_bank_conflict_free(dp.prefill_lds_padded_stride);
+    dp.aligned_128b_loads = (cfg.d_k % 4U == 0U) && (cfg.d_v % 4U == 0U) &&
+                            (cfg.decode_tile_k % 4U == 0U) && (cfg.decode_tile_v % 4U == 0U);
+    dp.delta_kld = 0.0;
+
+    if (cfg.wave_size != kGfx1101WaveSize || cfg.num_heads == 0U ||
+        cfg.decode_tile_v == 0U || cfg.prefill_chunk_size == 0U) {
+        dp.active = false;
+        return dp;
+    }
+
+    // Decode Wave32 geometry: 4 row groups x decode_tile_v (e.g. 64 x 4 = 256 threads = 8 Wave32s)
+    dp.decode_block_x = cfg.decode_tile_v;
+    dp.decode_block_y = 4U;
+    const uint32_t decode_threads = dp.decode_block_x * dp.decode_block_y;
+    dp.decode_waves_per_wg = (decode_threads + kGfx1101WaveSize - 1U) / kGfx1101WaveSize;
+    dp.decode_grid_x = cfg.num_heads;
+    dp.decode_grid_y = (cfg.d_v + cfg.decode_tile_v - 1U) / cfg.decode_tile_v;
+    dp.decode_max_wgs_per_cu_lds =
+        (dp.decode_lds_bytes > 0U) ? (kGfx1101MaxLdsBytesPerCu / dp.decode_lds_bytes) : 0U;
+    const uint32_t max_wgs_by_waves =
+        (dp.decode_waves_per_wg > 0U) ? (kGfx1101MaxWavesPerCu / dp.decode_waves_per_wg) : 0U;
+    const uint32_t occ_cap = std::min(dp.decode_max_wgs_per_cu_lds, max_wgs_by_waves);
+    dp.decode_recommended_min_blocks = std::max<uint32_t>(1U, std::min<uint32_t>(occ_cap, 2U));
+
+    // Prefill WY-form chunked Wave32 geometry
+    dp.prefill_block_x = std::max<uint32_t>(kGfx1101WaveSize, cfg.prefill_tile_d * 2U);
+    dp.prefill_grid_x = cfg.num_heads;
+    const uint32_t eff_seq = std::max<uint32_t>(1U, seq_len);
+    dp.prefill_grid_y = (eff_seq + cfg.prefill_chunk_size - 1U) / cfg.prefill_chunk_size;
+    dp.prefill_max_wgs_per_cu_lds =
+        (dp.prefill_lds_bytes > 0U) ? (kGfx1101MaxLdsBytesPerCu / dp.prefill_lds_bytes) : 0U;
+
+    const bool env_on = is_fused_gdn_env_enabled(env_value_override);
+    dp.active = env_on && dp.lds_fit_decode && dp.lds_fit_prefill && dp.hip_graph_policy_ok;
+    return dp;
 }
 
 } // namespace strata::kernels
