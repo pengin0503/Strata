@@ -28,7 +28,11 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <cstdlib>
 #include <map>
+#include <mutex>
+#include <unordered_map>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <algorithm>
@@ -476,6 +480,51 @@ private:
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
+        static const bool cache_on = [] {
+            const char* v = std::getenv("STRATA_GGUF_HEADER_CACHE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (cache_on) {
+            struct CachedHeader {
+                uint64_t size = 0;
+                int64_t mtime_ns = 0;
+                uint32_t version = 0;
+                uint64_t data_start = 0;
+                uint64_t alignment = 32;
+                std::vector<TensorInfo> tensors;
+                std::map<std::string, MetaValue> meta;
+            };
+            static std::mutex cache_mu;
+            static std::unordered_map<std::string, CachedHeader> header_cache;
+            {
+                std::lock_guard<std::mutex> lk(cache_mu);
+                int64_t cur_mtime_ns = 0;
+                {
+                    std::error_code ec;
+                    const auto ft = std::filesystem::last_write_time(path_, ec);
+                    if (!ec) cur_mtime_ns = static_cast<int64_t>(ft.time_since_epoch().count());
+                }
+                auto it = header_cache.find(path_);
+                if (it != header_cache.end() && it->second.size == size_ && it->second.mtime_ns == cur_mtime_ns) {
+                    version_ = it->second.version;
+                    data_start_ = it->second.data_start;
+                    alignment_ = it->second.alignment;
+                    tensors_ = it->second.tensors;
+                    meta_ = it->second.meta;
+                    return;
+                }
+            }
+            parse();
+            std::lock_guard<std::mutex> lk(cache_mu);
+            int64_t save_mtime_ns = 0;
+            {
+                std::error_code ec;
+                const auto ft = std::filesystem::last_write_time(path_, ec);
+                if (!ec) save_mtime_ns = static_cast<int64_t>(ft.time_since_epoch().count());
+            }
+            header_cache[path_] = CachedHeader{size_, save_mtime_ns, version_, data_start_, alignment_, tensors_, meta_};
+            return;
+        }
         parse();
     }
     void close() {
@@ -522,9 +571,11 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
-            if (a->u) align = a->u;
+        if (const MetaValue* a = get("general.alignment")) {
+            if (a->u >= 1 && (a->u & (a->u - 1)) == 0 && a->u <= (1ull << 30)) align = a->u;
+        }
         alignment_ = align;
+        if (c.pos() > UINT64_MAX - (align - 1)) throw std::runtime_error("GGUF alignment overflow");
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) {
             // A file with tensors needs its data section.  One without (a split model's metadata-only first

@@ -633,6 +633,48 @@ bool AleshaV3LoopRuntime::set_passes(int total_passes, bool mtp_enabled, std::st
     return true;
 }
 
+void AleshaV3LoopRuntime::record_firing(int n_tokens) const noexcept {
+    if (!is_active() || n_tokens <= 0) return;
+    const uint64_t nt = static_cast<uint64_t>(n_tokens);
+    const uint64_t extra_passes = static_cast<uint64_t>(switches_.loop_passes - 1);
+    tokens_fired_.fetch_add(nt, std::memory_order_relaxed);
+    entry_calls_.fetch_add(nt * extra_passes, std::memory_order_relaxed);
+    mixer_calls_.fetch_add(nt * static_cast<uint64_t>(kNumMixers) * extra_passes, std::memory_order_relaxed);
+    extra_core_layers_.fetch_add(nt * static_cast<uint64_t>(kCoreNumLayers) * extra_passes, std::memory_order_relaxed);
+}
+
+FiringCounters AleshaV3LoopRuntime::firing_counters() const noexcept {
+    FiringCounters c;
+    c.tokens_fired      = tokens_fired_.load(std::memory_order_relaxed);
+    c.entry_calls       = entry_calls_.load(std::memory_order_relaxed);
+    c.mixer_calls       = mixer_calls_.load(std::memory_order_relaxed);
+    c.extra_core_layers = extra_core_layers_.load(std::memory_order_relaxed);
+    return c;
+}
+
+void AleshaV3LoopRuntime::reset_firing_counters() const noexcept {
+    tokens_fired_.store(0, std::memory_order_relaxed);
+    entry_calls_.store(0, std::memory_order_relaxed);
+    mixer_calls_.store(0, std::memory_order_relaxed);
+    extra_core_layers_.store(0, std::memory_order_relaxed);
+}
+
+std::string AleshaV3LoopRuntime::format_firing_log() const {
+    const FiringCounters c = firing_counters();
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "[alesha-v3] T=%d active=%d layers=L%d..%d tokens_fired=%llu entry=%llu mixer=%llu extra_layers=%llu",
+                  switches_.loop_passes,
+                  is_active() ? 1 : 0,
+                  kCoreStartLayer,
+                  kCoreEndLayer - 1,
+                  static_cast<unsigned long long>(c.tokens_fired),
+                  static_cast<unsigned long long>(c.entry_calls),
+                  static_cast<unsigned long long>(c.mixer_calls),
+                  static_cast<unsigned long long>(c.extra_core_layers));
+    return std::string(buf);
+}
+
 bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& step_fn, std::string& err) const {
     if (R_8192 == nullptr) { err = "alesha-v3 execute_40_layers: null residual buffer R"; return false; }
     if (!is_active()) {
@@ -673,6 +715,7 @@ bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& st
     for (int l = kCoreEndLayer; l < kNumLayers; ++l) {
         if (!step_fn(l, 0, l, R_8192, err)) return false;
     }
+    record_firing(1);
     return true;
 }
 
@@ -718,7 +761,7 @@ bool parse_cli_args(int argc, const char* const* argv, RuntimeSwitches& sw, bool
         if (a == "--mtp") {
             mtp_requested = true;
             if (i + 1 < argc && argv[i + 1] != nullptr && std::strncmp(argv[i + 1], "--", 2) != 0) ++i;
-        } else if (a == "--alesha-v3-adapter") {
+        } else if (a == "--alesha-v3-adapter" || a == "--loop-adapter") {
             const char* v = need_val("--alesha-v3-adapter");
             if (!v) return false;
             sw.adapter_path = v;
@@ -727,7 +770,7 @@ bool parse_cli_args(int argc, const char* const* argv, RuntimeSwitches& sw, bool
             const char* v = need_val("--alesha-v3-config");
             if (!v) return false;
             sw.config_path = v;
-        } else if (a == "--alesha-v3-passes") {
+        } else if (a == "--alesha-v3-passes" || a == "--loop-passes") {
             const char* v = need_val("--alesha-v3-passes");
             if (!v) return false;
             sw.loop_passes = std::atoi(v);
@@ -802,6 +845,7 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
     for (int l = kCoreEndLayer; l < kNumLayers; ++l) {
         if (!step_fn(l, 0, l, n_tokens, R_batch_Tx8192, err)) return false;
     }
+    record_firing(n_tokens);
     return true;
 }
 

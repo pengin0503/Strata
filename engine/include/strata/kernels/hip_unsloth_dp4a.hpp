@@ -12,7 +12,7 @@
 //      __byte_perm in IQ4_XS, IQ4_NL, and NVFP4).
 //   2. Direct 3-instruction `hip_iq_sign_negate` (replaces emulated __vcmpne4 + __vsub4 in IQ3_XXS).
 //   3. Branchless 2-instruction `hip_sub32_bytes` (replaces emulated __vsubss4 in Q6_K).
-//   4. Align-2 safe `__builtin_memcpy` 32-bit loads on RDNA4 (gfx1200/1201).
+//   4. Align-2 safe `__builtin_memcpy` 32-bit loads on RDNA3/RDNA4 (gfx11*/gfx12*).
 //   5. Unified hoisted-decode `HipSplit<TY>` across all 7 formats (including Q6_K which lacked Split<>).
 //   6. Fused EXP_MODE=8 gate+up+SwiGLU+q8_1 & LDS down kernels with:
 //        - strict `had_block == 0` guard (prevents corrupting Hadamard-folded down weights)
@@ -110,10 +110,11 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 #endif
 }
 
-// Align-2 safe 32-bit load: on RDNA4 (gfx1200/1201) LLVM lowers __builtin_memcpy to a single
+// Align-2 safe 32-bit load: on RDNA3/RDNA4 (gfx11*/gfx12*) LLVM lowers __builtin_memcpy to a single
 // unaligned 32-bit flat/global load; on older targets two 16-bit loads avoid UB/misalignment traps.
 __device__ __forceinline__ int hip_ld_b2(const void* ptr, int i32) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     int v;
     __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
     return v;

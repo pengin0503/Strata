@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -168,6 +169,10 @@ def plan_deployment(
         raise ValueError(f"Unknown quant '{quant}' for {model_key}. Available: {list(spec.quant_weights_gib)}")
 
     weights_gib = spec.quant_weights_gib[quant]
+    if ctx_tokens < 0:
+        raise ValueError(f"ctx_tokens must be >= 0 (got {ctx_tokens})")
+    if not math.isfinite(ple_bits) or ple_bits <= 0.0:
+        ple_bits = spec.ple_min_bits
     kv_gib = compute_kv_gib(spec, ctx_tokens, kv_fmt)
     ple_gib = compute_ple_gib(spec, ple_bits)
     sidecar_vram_gib = 3.04 if co_resident_4b else 0.0
@@ -190,7 +195,7 @@ def plan_deployment(
             vram_used = weights_gib + fixed_vram
             ram_used = kv_gib + ple_gib
             mode = "WEIGHTS_IN_VRAM_PINNED_DDR5_KV"
-        elif (weights_gib + kv_gib + fixed_vram + ple_gib) <= (SAFE_HIP_CAP_GIB + USABLE_RAM_GIB):
+        elif (weights_gib + kv_gib + fixed_vram + ple_gib) <= (PARTIAL_PIN_CAP_GIB + USABLE_RAM_GIB):
             vram_used = PARTIAL_PIN_CAP_GIB
             ram_used = (weights_gib + kv_gib + fixed_vram + ple_gib) - vram_used
             mode = "PARTIAL_LAYER_SPLIT_DDR5_ZERO_SSD"

@@ -18,6 +18,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -96,7 +98,12 @@ inline PoolPlan plan_pool_workers(const PoolPlanInput& in) {
     if (!p.topology_known) p.limit = "half the logical processors (the OS gave no core layout)";
     else if (span) p.limit = "every CPU socket (STRATA_NUMA_SPLIT)";
     else if (p.packages > 1) p.limit = "the host's CPU socket";
-    if (n >= kPoolReserveFrom) {                          // a big CPU keeps a core for the engine's other threads
+    // STRATA_ZEN5_6WORKERS=1 (opt-in, default OFF): on 8-core single-CCD Zen 5 (9700X), keep Core 7 free for WDDM/SDMA.
+    const char* zen5_env = std::getenv("STRATA_ZEN5_6WORKERS");
+    if (p.topology_known && p.packages == 1 && local == 8 && zen5_env != nullptr && std::strcmp(zen5_env, "1") == 0) {
+        n = 6;
+        p.limit = "Zen 5 6-worker (Core 0 host, Cores 1-6 MoE, Core 7 WDDM/SDMA)";
+    } else if (n >= kPoolReserveFrom) {                   // a big CPU keeps a core for the engine's other threads
         n -= kPoolReserve;
         if (p.topology_known && p.packages == 1) p.limit = "physical cores, one kept free";
     }
