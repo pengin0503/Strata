@@ -1,12 +1,12 @@
 #pragma once
 // engine/include/strata/core/pr18_runtime_hooks.hpp
 //
-// Wave N Package N2 + Wave P Package P1 (Wave O1/O2/O3 Unification):
-// Super-Simple Unified Runtime Switchboard & Minimal Engine Hook for PR #18
+// Wave N Package N2 + Wave P Package P1 (Wave O1/O2/O3 Unification) + PR #19 Lane 10 Hardening:
+// Super-Simple Unified Runtime Switchboard & Minimal Engine Hook for PR #18 / PR #19
 // Target: AMD Radeon RX 7800 XT (gfx1101, Safe HIP Cap 14848 MiB) + Ryzen 7 9700X
 //
 // Unified Opt-In Switch: STRATA_PR18_PACK
-//   - unset / "" / "off" (DEFAULT): ALL features OFF, Delta-KLD = 0.0, zero overhead.
+//   - unset / "" / "off" (DEFAULT): ALL features OFF, Delta-KLD = 0.0, zero overhead fast path.
 //   - "zero_kld" : Lossless M1 (RDNA3 MALL pin) + M2 (Online EWMA Hotset Tracker)
 //                  + L1 (Elastic VRAM Rebalancer)
 //                  + O1 (DFlash-2 Parallel Block-Diffusion Speculative Decoding)
@@ -41,12 +41,15 @@
 #include "strata/kernels/fused_gdn_gfx1101_planner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -323,10 +326,20 @@ struct LayerRouteOutcome {
     double routing_kld_estimate = 0.0;
 };
 
+struct Pr18TelemetrySnapshot {
+    std::uint64_t route_hook_calls = 0;
+    std::uint64_t route_logits_calls = 0;
+    std::uint64_t mall_pin_hits = 0;
+    std::uint64_t fallback_triggers = 0;
+    std::uint64_t context_resize_calls = 0;
+    std::uint64_t model_load_calls = 0;
+};
+
 class Pr18RuntimeHooks {
 public:
     explicit Pr18RuntimeHooks(Pr18SwitchboardFlags flags = Pr18SwitchboardFlags::from_env())
         : flags_(flags),
+          fast_path_off_(flags.pack_mode == Pr18PackMode::Off && !flags.any_feature_enabled()),
           rebalancer_(make_elastic_config(kRx7800XtSafeHipCapMiB, flags.elastic_vram_rebalance)),
           mall_planner_(make_mall_config(kRx7800XtSafeHipCapMiB)),
           hotset_tracker_(make_hotset_config(kRx7800XtSafeHipCapMiB), flags.online_hotset_tracker),
@@ -334,19 +347,72 @@ public:
         cold_topk_cfg_.enabled = flags_.cold_dynamic_topk;
     }
 
+    Pr18RuntimeHooks(const Pr18RuntimeHooks&) = delete;
+    Pr18RuntimeHooks& operator=(const Pr18RuntimeHooks&) = delete;
+    Pr18RuntimeHooks(Pr18RuntimeHooks&&) = delete;
+    Pr18RuntimeHooks& operator=(Pr18RuntimeHooks&&) = delete;
+
     const Pr18SwitchboardFlags& flags() const noexcept { return flags_; }
-    bool model_loaded() const noexcept { return model_loaded_; }
+    bool is_fast_path_off() const noexcept { return fast_path_off_; }
+    bool model_loaded() const noexcept { return model_loaded_.load(std::memory_order_acquire); }
     const ModelLoadSummary& last_load_summary() const noexcept { return last_load_summary_; }
     const OnlineRouterHotsetTracker& hotset_tracker() const noexcept { return hotset_tracker_; }
     const RemoeTrustKlRouter& remoe_router() const noexcept { return remoe_router_; }
 
+    // Thread-safe atomic telemetry accessors (relaxed ordering; zero-cost on Off fast path).
+    std::uint64_t route_hook_calls() const noexcept {
+        return route_hook_calls_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t route_logits_calls() const noexcept {
+        return route_logits_calls_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t mall_pin_hits() const noexcept {
+        return mall_pin_hits_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t fallback_triggers() const noexcept {
+        return fallback_triggers_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t context_resize_calls() const noexcept {
+        return context_resize_calls_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t model_load_calls() const noexcept {
+        return model_load_calls_.load(std::memory_order_relaxed);
+    }
+
+    Pr18TelemetrySnapshot telemetry_snapshot() const noexcept {
+        Pr18TelemetrySnapshot snap{};
+        snap.route_hook_calls = route_hook_calls_.load(std::memory_order_relaxed);
+        snap.route_logits_calls = route_logits_calls_.load(std::memory_order_relaxed);
+        snap.mall_pin_hits = mall_pin_hits_.load(std::memory_order_relaxed);
+        snap.fallback_triggers = fallback_triggers_.load(std::memory_order_relaxed);
+        snap.context_resize_calls = context_resize_calls_.load(std::memory_order_relaxed);
+        snap.model_load_calls = model_load_calls_.load(std::memory_order_relaxed);
+        return snap;
+    }
+
+    void reset_telemetry() noexcept {
+        route_hook_calls_.store(0, std::memory_order_relaxed);
+        route_logits_calls_.store(0, std::memory_order_relaxed);
+        mall_pin_hits_.store(0, std::memory_order_relaxed);
+        fallback_triggers_.store(0, std::memory_order_relaxed);
+        context_resize_calls_.store(0, std::memory_order_relaxed);
+        model_load_calls_.store(0, std::memory_order_relaxed);
+    }
+
+    void record_fallback_trigger(std::uint64_t count = 1) noexcept {
+        if (count > 0) {
+            fallback_triggers_.fetch_add(count, std::memory_order_relaxed);
+        }
+    }
+
     ModelLoadSummary on_model_load(double safe_vram_cap_mib,
                                    bool is_qwen4_27b_dense,
                                    std::uint32_t initial_ctx_tokens) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+
         safe_vram_cap_mib_ = (safe_vram_cap_mib > 0.0) ? safe_vram_cap_mib : kRx7800XtSafeHipCapMiB;
         is_qwen4_27b_dense_ = is_qwen4_27b_dense;
         current_ctx_tokens_ = initial_ctx_tokens;
-        model_loaded_ = true;
 
         cold_topk_cfg_ = ColdDynamicTopKConfig{};
         cold_topk_cfg_.enabled = flags_.cold_dynamic_topk;
@@ -364,9 +430,34 @@ public:
         summary.is_qwen4_27b_dense = is_qwen4_27b_dense_;
         summary.initial_ctx_tokens = initial_ctx_tokens;
 
+        // Zero-overhead fast path when pack == Off and no individual override is enabled.
+        if (fast_path_off_) {
+            summary.mall_plan = mall_planner_.plan_with_gate(
+                build_default_mall_descriptors(is_qwen4_27b_dense_), false);
+            summary.elastic_plan = rebalancer_.plan_for_context(initial_ctx_tokens);
+            summary.dflash2_plan.active = false;
+            summary.dflash2_plan.delta_kld = 0.0;
+            summary.fused_gdn_plan.active = false;
+            summary.fused_gdn_plan.uses_hip_graphs = false;
+            summary.fused_gdn_plan.delta_kld = 0.0;
+            summary.peak_vram_mib = std::min(safe_vram_cap_mib_, summary.elastic_plan.peak_vram_mib);
+            summary.estimated_delta_kld = 0.0;
+            summary.kld_tier = FixedBaselineKldTier::GoldAutoAccept;
+            last_load_summary_ = summary;
+            model_loaded_.store(true, std::memory_order_release);
+            return summary;
+        }
+
+        model_load_calls_.fetch_add(1, std::memory_order_relaxed);
+
         // M1: Plan RDNA3 64 MiB Infinity Cache (MALL) pinning (lossless, Delta-KLD = 0.0).
         summary.mall_plan = mall_planner_.plan_with_gate(
             build_default_mall_descriptors(is_qwen4_27b_dense_), flags_.rdna3_mall_pin);
+        if (summary.mall_plan.enabled && summary.mall_plan.pinned_tensor_count > 0) {
+            mall_pin_hits_.fetch_add(
+                static_cast<std::uint64_t>(summary.mall_plan.pinned_tensor_count),
+                std::memory_order_relaxed);
+        }
 
         // L1: Elastic VRAM Rebalancer initial context plan (lossless, Delta-KLD = 0.0).
         summary.elastic_plan = rebalancer_.plan_for_context(initial_ctx_tokens);
@@ -436,12 +527,23 @@ public:
         }
 
         summary.kld_tier = classify_fixed_baseline_kld(summary.estimated_delta_kld);
+        if (summary.kld_tier == FixedBaselineKldTier::Reject ||
+            summary.peak_vram_mib > safe_vram_cap_mib_ + 1e-6) {
+            fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
+        }
+
         last_load_summary_ = summary;
+        model_loaded_.store(true, std::memory_order_release);
         return summary;
     }
 
     ElasticVramPlan on_context_resize(std::uint32_t new_ctx_tokens) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         current_ctx_tokens_ = new_ctx_tokens;
+
+        if (!fast_path_off_) {
+            context_resize_calls_.fetch_add(1, std::memory_order_relaxed);
+        }
 
         if (is_qwen4_27b_dense_) {
             Qwen427BDenseConfig dense_cfg{};
@@ -472,18 +574,26 @@ public:
             plan.delta_kld = 0.0;
             plan.kld_tier = FixedBaselineKldTier::GoldAutoAccept;
             plan.valid = (plan.peak_vram_mib <= safe_vram_cap_mib_ + 1e-6);
+            if (!fast_path_off_ && (!plan.valid || plan.host_kv_spill_mib > 0.0)) {
+                fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
+            }
             return plan;
         }
 
-        return rebalancer_.plan_for_context(new_ctx_tokens);
+        ElasticVramPlan plan = rebalancer_.plan_for_context(new_ctx_tokens);
+        if (!fast_path_off_ && (!plan.valid || plan.host_kv_spill_mib > 0.0)) {
+            fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return plan;
     }
 
-    // O2: ReMoE Trust-KL in-place router logit temporal locality booster (no-op when disabled).
+    // O2: ReMoE Trust-KL in-place router logit temporal locality booster (zero-overhead no-op when disabled).
     RouterStepResult on_layer_route_logits(float* logits,
                                            std::size_t num_experts,
                                            const uint8_t* is_recent_or_vram_hot,
                                            std::size_t top_k = 8) {
-        if (!flags_.remoe_trustkl_router) {
+        // Zero-overhead fast path when pack == Off or O2 router is disabled (no lock, no atomic RMW).
+        if (fast_path_off_ || !flags_.remoe_trustkl_router) {
             RouterStepResult res{};
             res.delta_kld_vs_fixed_baseline = 0.0;
             res.applied_alpha = 0.0f;
@@ -491,7 +601,27 @@ public:
             res.observed_tier = TrustKlTier::Disabled;
             return res;
         }
-        return remoe_router_.apply_in_place(logits, num_experts, is_recent_or_vram_hot, top_k);
+
+        route_logits_calls_.fetch_add(1, std::memory_order_relaxed);
+
+        // Defensive fallback on invalid input buffers.
+        if (logits == nullptr || num_experts == 0 || is_recent_or_vram_hot == nullptr) {
+            fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
+            RouterStepResult res{};
+            res.delta_kld_vs_fixed_baseline = 0.0;
+            res.applied_alpha = 0.0f;
+            res.current_lambda_kl = remoe_router_.current_lambda_kl();
+            res.observed_tier = TrustKlTier::Disabled;
+            return res;
+        }
+
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const RouterStepResult res =
+            remoe_router_.apply_in_place(logits, num_experts, is_recent_or_vram_hot, top_k);
+        if (res.observed_tier == TrustKlTier::Reject) {
+            fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return res;
     }
 
     LayerRouteOutcome on_layer_route(std::uint32_t layer_id,
@@ -499,8 +629,8 @@ public:
         LayerRouteOutcome outcome{};
         outcome.layer_id = layer_id;
 
-        // Zero-overhead fast path when both K1 and M2 are OFF.
-        if (!flags_.cold_dynamic_topk && !flags_.online_hotset_tracker) {
+        // Zero-overhead fast path when pack == Off and no individual override is enabled.
+        if (fast_path_off_) {
             outcome.kept_experts = topk_candidates;
             for (const auto& c : topk_candidates) {
                 if (c.is_vram_hot) {
@@ -519,8 +649,36 @@ public:
             return outcome;
         }
 
-        // M2: Lossless O(1) EWMA hotset tracking (Delta-KLD = 0.0).
+        route_hook_calls_.fetch_add(1, std::memory_order_relaxed);
+
+        // Fast path when both K1 and M2 are OFF (e.g. only MALL pin or O1/O3 enabled via env override).
+        if (!flags_.cold_dynamic_topk && !flags_.online_hotset_tracker) {
+            outcome.kept_experts = topk_candidates;
+            for (const auto& c : topk_candidates) {
+                if (c.is_vram_hot) {
+                    ++outcome.input_hot_count;
+                    ++outcome.kept_hot_count;
+                } else {
+                    ++outcome.input_cold_count;
+                    ++outcome.kept_cold_count;
+                }
+            }
+            if (flags_.rdna3_mall_pin && outcome.kept_hot_count > 0) {
+                mall_pin_hits_.fetch_add(
+                    static_cast<std::uint64_t>(outcome.kept_hot_count),
+                    std::memory_order_relaxed);
+            }
+            outcome.dropped_cold_count = 0;
+            outcome.pruning_applied = false;
+            outcome.hotset_recorded = false;
+            outcome.hotset_activations_recorded = 0;
+            outcome.routing_kld_estimate = 0.0;
+            return outcome;
+        }
+
+        // M2: Lossless O(1) EWMA hotset tracking (Delta-KLD = 0.0), synchronized for thread safety.
         if (flags_.online_hotset_tracker) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
             const auto& tcfg = hotset_tracker_.config();
             if (layer_id < tcfg.num_layers) {
                 for (const auto& c : topk_candidates) {
@@ -532,6 +690,8 @@ public:
                     }
                 }
                 outcome.hotset_recorded = (outcome.hotset_activations_recorded > 0);
+            } else {
+                fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
             }
         }
 
@@ -547,6 +707,9 @@ public:
             outcome.dropped_cold_count = res.dropped_cold_count;
             outcome.pruning_applied = res.pruning_applied;
             outcome.routing_kld_estimate = res.routing_kld_estimate;
+            if (flags_.kld_budget > 0.0 && outcome.routing_kld_estimate > flags_.kld_budget) {
+                fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
+            }
         } else {
             outcome.kept_experts = topk_candidates;
             for (const auto& c : topk_candidates) {
@@ -563,13 +726,27 @@ public:
             outcome.routing_kld_estimate = 0.0;
         }
 
+        if (flags_.rdna3_mall_pin && outcome.kept_hot_count > 0) {
+            mall_pin_hits_.fetch_add(
+                static_cast<std::uint64_t>(outcome.kept_hot_count),
+                std::memory_order_relaxed);
+        }
+
         return outcome;
     }
 
     std::string format_startup_banner() const {
-        const double est_kld = model_loaded_ ? last_load_summary_.estimated_delta_kld : 0.0;
-        const FixedBaselineKldTier tier =
-            model_loaded_ ? last_load_summary_.kld_tier : classify_fixed_baseline_kld(est_kld);
+        double est_kld = 0.0;
+        FixedBaselineKldTier tier = FixedBaselineKldTier::GoldAutoAccept;
+        double cap_mib = kRx7800XtSafeHipCapMiB;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            const bool loaded = model_loaded_.load(std::memory_order_acquire);
+            est_kld = loaded ? last_load_summary_.estimated_delta_kld : 0.0;
+            tier = loaded ? last_load_summary_.kld_tier : classify_fixed_baseline_kld(est_kld);
+            cap_mib = safe_vram_cap_mib_;
+        }
+
         const char* quant_label = flags_.mixed_cold_quant
                                       ? expert_quant_format_name(flags_.cold_quant_format)
                                       : "off";
@@ -594,7 +771,74 @@ public:
             flags_.fused_gdn_gfx1101 ? 1 : 0,
             fixed_baseline_kld_tier_name(tier),
             est_kld,
-            safe_vram_cap_mib_);
+            cap_mib);
+        return std::string(buf);
+    }
+
+    // Single-line JSON telemetry serializer for AGY (Neon) consumption.
+    std::string format_json_telemetry() const {
+        bool loaded = false;
+        bool is_dense = false;
+        double cap_mib = kRx7800XtSafeHipCapMiB;
+        double peak_mib = 0.0;
+        std::uint32_t ctx_tokens = 0;
+        double est_kld = 0.0;
+        FixedBaselineKldTier tier = FixedBaselineKldTier::GoldAutoAccept;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            loaded = model_loaded_.load(std::memory_order_acquire);
+            is_dense = is_qwen4_27b_dense_;
+            cap_mib = safe_vram_cap_mib_;
+            peak_mib = loaded ? last_load_summary_.peak_vram_mib : 0.0;
+            ctx_tokens = current_ctx_tokens_;
+            est_kld = loaded ? last_load_summary_.estimated_delta_kld : 0.0;
+            tier = loaded ? last_load_summary_.kld_tier : classify_fixed_baseline_kld(est_kld);
+        }
+
+        const Pr18TelemetrySnapshot snap = telemetry_snapshot();
+        const char* quant_label = flags_.mixed_cold_quant
+                                      ? expert_quant_format_name(flags_.cold_quant_format)
+                                      : "off";
+        const char* remoe_label = flags_.remoe_trustkl_router
+                                      ? trust_kl_tier_name(flags_.remoe_tier)
+                                      : "off";
+
+        char buf[1024];
+        std::snprintf(
+            buf, sizeof(buf),
+            "{\"pack\":\"%s\",\"fast_path_off\":%s,\"model_loaded\":%s,\"is_dense\":%s,"
+            "\"safe_vram_cap_mib\":%.1f,\"peak_vram_mib\":%.1f,\"ctx_tokens\":%" PRIu32 ","
+            "\"estimated_delta_kld\":%.6f,\"kld_tier\":\"%s\","
+            "\"flags\":{\"mall\":%d,\"hotset\":%d,\"elastic\":%d,\"k1_topk\":%d,"
+            "\"k2_quant\":\"%s\",\"l2_dense\":%d,\"o1_dflash2\":%d,"
+            "\"o2_remoe\":\"%s\",\"o3_gdn\":%d},"
+            "\"telemetry\":{\"model_load_calls\":%" PRIu64 ",\"context_resize_calls\":%" PRIu64 ","
+            "\"route_hook_calls\":%" PRIu64 ",\"route_logits_calls\":%" PRIu64 ","
+            "\"mall_pin_hits\":%" PRIu64 ",\"fallback_triggers\":%" PRIu64 "}}",
+            pr18_pack_mode_name(flags_.pack_mode),
+            fast_path_off_ ? "true" : "false",
+            loaded ? "true" : "false",
+            is_dense ? "true" : "false",
+            cap_mib,
+            peak_mib,
+            ctx_tokens,
+            est_kld,
+            fixed_baseline_kld_tier_name(tier),
+            flags_.rdna3_mall_pin ? 1 : 0,
+            flags_.online_hotset_tracker ? 1 : 0,
+            flags_.elastic_vram_rebalance ? 1 : 0,
+            flags_.cold_dynamic_topk ? 1 : 0,
+            quant_label,
+            flags_.qwen4_27b_dense_planner ? 1 : 0,
+            flags_.dflash2_block_draft ? 1 : 0,
+            remoe_label,
+            flags_.fused_gdn_gfx1101 ? 1 : 0,
+            snap.model_load_calls,
+            snap.context_resize_calls,
+            snap.route_hook_calls,
+            snap.route_logits_calls,
+            snap.mall_pin_hits,
+            snap.fallback_triggers);
         return std::string(buf);
     }
 
@@ -645,17 +889,27 @@ private:
     }
 
     Pr18SwitchboardFlags flags_{};
+    bool fast_path_off_ = true;
     double safe_vram_cap_mib_ = kRx7800XtSafeHipCapMiB;
     bool is_qwen4_27b_dense_ = false;
     std::uint32_t current_ctx_tokens_ = 0;
-    bool model_loaded_ = false;
+    std::atomic<bool> model_loaded_{false};
 
+    mutable std::mutex state_mutex_;
     ColdDynamicTopKConfig cold_topk_cfg_{};
     ElasticVramRebalancer rebalancer_;
     Rdna3InfinityCacheExpertPinPlanner mall_planner_;
     OnlineRouterHotsetTracker hotset_tracker_;
     RemoeTrustKlRouter remoe_router_;
     ModelLoadSummary last_load_summary_{};
+
+    // Thread-safe atomic telemetry counters (PR #19 Lane 10)
+    std::atomic<std::uint64_t> route_hook_calls_{0};
+    std::atomic<std::uint64_t> route_logits_calls_{0};
+    std::atomic<std::uint64_t> mall_pin_hits_{0};
+    std::atomic<std::uint64_t> fallback_triggers_{0};
+    std::atomic<std::uint64_t> context_resize_calls_{0};
+    std::atomic<std::uint64_t> model_load_calls_{0};
 };
 
 }  // namespace strata::core
