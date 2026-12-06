@@ -340,3 +340,18 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - `STRATA_IQ3S_MT1=1`: `ja 109.04 (+2.8%) / code 142.11 (+0.3%) / p16k pf 3,987.66 (+0.3%) / dec 145.24` (`kld ≤ 0.00287` Silver) → opt-in 維持（無害・微増）
   - `STRATA_ZERO_SSD_SPILL=1`: `ja 108.51 / code 141.41 / p16k pf 3,962.22 / dec 147.47` (`kld ≤ 0.00386`) → opt-in 維持（中立）
   - `STRATA_ELASTIC_VRAM_REBALANCE=1`: `ja 104.31 / code 133.44 / p16k pf 3,800.80 / dec 121.17` → **OFF 維持（劣化）**
+
+### 2026-12-06 Step 9 — PR #19 + `STRATA_WMMA_SPLITK_HINTS=1` 長文 & 16K 最大チャンク実測（全項目で過去最高記録更新！）
+- 証拠: `K:\Strata\bench-results\pr19_step9_longctx.log`, `K:\Strata\bench-results\pr19_step9_longctx\summary.json`
+- **Prefill 16K (`--prefill 16384`)**: **4,152.44 tok/s**（r1 `4,141.51` / r2 **`4,163.37`**、過去最高 `4,086` 比 **+1.6% 新記録**、`kld=0.000002` Gold）
+- **Prefill 96K (`128K ctx`, `--prefill 8192`)**: **3,731.60 tok/s**（過去最高 `3,639` 比 **+2.5% 新記録**）、decode **111.35 tok/s**（記録 `111.30` 更新）、**needle 3/3**
+- **Prefill 192K (`256K ctx`, `--prefill 8192`)**: **3,270.79 tok/s**（過去最高 `3,119` 比 **+4.9% 新記録**）、decode **96.39 tok/s**、**needle 3/3**
+- **次のアクション**: Step 10（`STRATA_WMMA_SPLITK_HINTS=1` vs `STRATA_WMMA_SPLITK_HINTS=1 + STRATA_IQ3S_MT1=1` の 3-run コンボ A/B）を実行中。
+
+### 2026-12-06 Step 10 — コンボ 3-run A/B (`STRATA_WMMA_SPLITK_HINTS=1 + STRATA_IQ3S_MT1=1`) 完了
+- 証拠: `K:\Strata\bench-results\pr19_step10_combo.log`, `K:\Strata\bench-results\pr19_step10_combo\summary.json`（全 18/18 `rc=0`、`top1_vs_w9=True`、`#4733=False`、`p16k kld=0.0` bit-exact）
+- **`splitk_only`** (`STRATA_WMMA_SPLITK_HINTS=1`, 3-run 平均): `ja` **112.89** (`max_kld=0.002549`), `code` **138.18** (`max_kld=0.003468`), `p16k` pf **3,961.25** / dec **146.15** (`kld=0.0`)
+- **🏆 `splitk_iq3s`** (`STRATA_WMMA_SPLITK_HINTS=1 + STRATA_IQ3S_MT1=1`, 3-run 平均) — **ADOPT (opt-in 推奨コンボ)**:
+  - `ja`: **114.18 (+1.1%)** (`max_kld=0.001484` Silver, r3 `0.000171` Gold)
+  - `code`: **140.64 (+1.8%)** (peak `143.36`)
+  - `p16k`: pf **3,965.77 (+0.1%, peak 3,991.16)** / dec **146.47 (+0.2%)** (`kld=0.0` bit-exact Gold)
