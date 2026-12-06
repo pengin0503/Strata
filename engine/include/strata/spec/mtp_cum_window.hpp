@@ -13,31 +13,34 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace strata::spec {
 
+/// Sanitize a probability or threshold into [0.0, 1.0] (non-finite or <= 0 maps to 0.0).
+inline double sanitize_prob(double d) noexcept {
+    return (std::isfinite(d) && d > 0.0) ? std::min(d, 1.0) : 0.0;
+}
+
+/// Sanitize a single draft probability into [0.0, 1.0].
+inline double sanitize_draft_prob(float p) noexcept {
+    return sanitize_prob(static_cast<double>(p));
+}
+
 /// Reads STRATA_MTP_CUM_P from the environment (default OFF = 0.0).
 /// Values <= 0 or non-finite disable the rule (returns 0.0); values > 1.0 are clamped to 1.0.
-inline double mtp_cum_p() {
+inline double mtp_cum_p() noexcept {
     const char* env = std::getenv("STRATA_MTP_CUM_P");
     if (env == nullptr || env[0] == '\0') return 0.0;
     char* end = nullptr;
     const double val = std::strtod(env, &end);
-    if (end == env || !std::isfinite(val) || val <= 0.0) return 0.0;
-    return std::min(val, 1.0);
+    return (end != env) ? sanitize_prob(val) : 0.0;
 }
 
 /// True when STRATA_MTP_CUM_P is enabled (> 0.0).
-inline bool mtp_cum_enabled() {
+inline bool mtp_cum_enabled() noexcept {
     return mtp_cum_p() > 0.0;
-}
-
-/// Sanitize a single draft probability into [0.0, 1.0].
-inline double sanitize_draft_prob(float p) {
-    const double d = static_cast<double>(p);
-    if (!std::isfinite(d) || d <= 0.0) return 0.0;
-    return std::min(d, 1.0);
 }
 
 /// Stateful helper for the MTP drafting chain loop.
@@ -49,15 +52,14 @@ struct MtpCumChain {
     int kept_drafts = 0;
     bool stopped = false;
 
-    explicit MtpCumChain(double threshold = mtp_cum_p())
-        : min_cum_p(std::isfinite(threshold) && threshold > 0.0 ? std::min(threshold, 1.0) : 0.0) {}
+    explicit MtpCumChain(double threshold = mtp_cum_p()) noexcept
+        : min_cum_p(sanitize_prob(threshold)) {}
 
     /// Advance the chain with the newly sampled draft's probability `draft_prob`.
     /// Returns true if this draft is kept (and drafting may continue); false if the cutoff tripped.
-    bool step(float draft_prob) {
+    bool step(float draft_prob) noexcept {
         if (stopped) return false;
-        const double p = sanitize_draft_prob(draft_prob);
-        cum_p *= p;
+        cum_p *= sanitize_draft_prob(draft_prob);
         if (min_cum_p > 0.0 && cum_p < min_cum_p) {
             stopped = true;
             return false;
@@ -67,19 +69,20 @@ struct MtpCumChain {
     }
 
     /// Total verify window width (1 base row + accepted draft rows).
-    int verify_window() const {
+    int verify_window() const noexcept {
         return 1 + kept_drafts;
     }
 };
 
 /// Expected accepted tokens for a verify window of `window` rows (1 base token + `window - 1` drafts).
 /// E[accepted] = 1 + sum_{k=0}^{window-2} prod_{j=0}^{k} dprob[j].
-inline double expected_accepted_tokens(const float* dprob, int window) {
+inline double expected_accepted_tokens(const float* dprob, int window) noexcept {
     if (window <= 1 || dprob == nullptr) return 1.0;
     double expected = 1.0;
     double surv = 1.0;
     for (int j = 0; j < window - 1; ++j) {
         surv *= sanitize_draft_prob(dprob[j]);
+        if (surv <= 0.0) break;
         expected += surv;
     }
     return expected;
@@ -98,44 +101,32 @@ inline int choose_cum_mtp_window(const float* dprob,
                                  int cap,
                                  double min_cum_p,
                                  double row_cost_ms = 0.0,
-                                 double base_step_ms = 18.0) {
+                                 double base_step_ms = 18.0) noexcept {
     if (cap <= 1) return 1;
     if (dprob == nullptr) return cap;
 
-    const bool use_cum = std::isfinite(min_cum_p) && min_cum_p > 0.0;
+    const double thresh = sanitize_prob(min_cum_p);
+    const bool use_cum = thresh > 0.0;
     const bool use_cost = std::isfinite(row_cost_ms) && row_cost_ms > 0.0 &&
                           std::isfinite(base_step_ms) && base_step_ms > 0.0;
-
     if (!use_cum && !use_cost) return cap;
 
-    const double thresh = use_cum ? std::min(min_cum_p, 1.0) : 0.0;
     int window = 1;
     double surv = 1.0;
     double exp_tokens = 1.0;
     double total_ms = use_cost ? base_step_ms : 0.0;
 
     for (int j = 0; j < cap - 1; ++j) {
-        const double p = sanitize_draft_prob(dprob[j]);
-        surv *= p;
-
-        if (use_cum && surv < thresh) {
-            break;
-        }
-
+        surv *= sanitize_draft_prob(dprob[j]);
+        if (use_cum && surv < thresh) break;
         if (use_cost) {
-            // Marginal gain (tokens/ms) of adding row (j + 1) vs current average throughput.
-            const double marginal_tps = surv / row_cost_ms;
-            const double current_tps = exp_tokens / total_ms;
-            if (marginal_tps < current_tps) {
-                break;
-            }
+            // Marginal gain (surv / row_cost_ms) < current throughput (exp_tokens / total_ms)
+            if (surv * total_ms < exp_tokens * row_cost_ms) break;
             exp_tokens += surv;
             total_ms += row_cost_ms;
         }
-
         ++window;
     }
-
     return window;
 }
 
@@ -145,8 +136,10 @@ inline int choose_cum_mtp_window(const std::vector<float>& dprob,
                                  int cap = 0,
                                  double min_cum_p = mtp_cum_p(),
                                  double row_cost_ms = 0.0,
-                                 double base_step_ms = 18.0) {
-    const int max_cap = static_cast<int>(dprob.size()) + 1;
+                                 double base_step_ms = 18.0) noexcept {
+    constexpr size_t kMaxInt = static_cast<size_t>(std::numeric_limits<int>::max());
+    const int max_cap = (dprob.size() >= kMaxInt) ? std::numeric_limits<int>::max()
+                                                  : static_cast<int>(dprob.size()) + 1;
     const int eff_cap = (cap > 0) ? std::min(cap, max_cap) : max_cap;
     return choose_cum_mtp_window(dprob.empty() ? nullptr : dprob.data(),
                                  eff_cap,

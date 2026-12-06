@@ -6,10 +6,12 @@
 #include "strata/spec/draft_source.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace strata::spec {
@@ -27,16 +29,18 @@ public:
 
     explicit SamDrafter(size_t reserve_tokens = 4096, size_t max_tokens = 65536)
         : max_tokens_(max_tokens >= 1024 ? max_tokens : 65536) {
-        states_.reserve(std::min(reserve_tokens, max_tokens_) * 2 + 1);
-        tokens_.reserve(std::min(reserve_tokens, max_tokens_));
+        const size_t res = std::min(reserve_tokens, max_tokens_);
+        states_.reserve(res * 2 + 1);
+        tokens_.reserve(res);
         states_.push_back(State{});
     }
 
     static size_t env_max_tokens() noexcept {
         const char* e = std::getenv("STRATA_SAM_MAX_TOKENS");
         if (e != nullptr && e[0] != '\0') {
-            const long long v = std::atoll(e);
-            if (v >= 1024 && v <= 524288) return static_cast<size_t>(v);
+            char* end = nullptr;
+            const long long v = std::strtoll(e, &end, 10);
+            if (end != e && v >= 1024 && v <= 524288) return static_cast<size_t>(v);
         }
         return 65536;
     }
@@ -59,39 +63,41 @@ public:
     /// Per SAM-Decoding (arXiv:2411.10666): advance_match runs BEFORE extending the automaton so
     /// match_state_ strictly references prior history (states_[match_state_].last_pos < pos).
     void extend(int32_t tok) {
-        if (tokens_.size() >= max_tokens_) {
-            rebuild_sliding_half();
-        }
-        advance_match(tok);
+        if (tokens_.size() >= max_tokens_) rebuild_sliding_half();
+        step_match(tok, match_state_, match_len_);
 
         const int pos = static_cast<int>(tokens_.size());
         tokens_.push_back(tok);
         const int cur = static_cast<int>(states_.size());
         states_.push_back(State{-1, states_[last_state_].len + 1, pos, -1, {}});
+
         int p = last_state_;
-        while (p != -1 && states_[p].next.find(tok) == states_[p].next.end()) {
-            states_[p].next[tok] = cur;
+        int q = -1;
+        while (p != -1) {
+            auto [it, inserted] = states_[p].next.emplace(tok, cur);
+            if (!inserted) {
+                q = it->second;
+                break;
+            }
             p = states_[p].link;
         }
         if (p == -1) {
             states_[cur].link = 0;
+        } else if (states_[p].len + 1 == states_[q].len) {
+            states_[cur].link = q;
         } else {
-            const int q = states_[p].next[tok];
-            if (states_[p].len + 1 == states_[q].len) {
-                states_[cur].link = q;
-            } else {
-                const int clone = static_cast<int>(states_.size());
-                states_.push_back(states_[q]);
-                states_[clone].len = states_[p].len + 1;
-                while (p != -1) {
-                    auto it = states_[p].next.find(tok);
-                    if (it == states_[p].next.end() || it->second != q) break;
-                    it->second = clone;
-                    p = states_[p].link;
-                }
-                states_[q].link = clone;
-                states_[cur].link = clone;
+            const int clone = static_cast<int>(states_.size());
+            State cloned = states_[q];
+            cloned.len = states_[p].len + 1;
+            states_.push_back(std::move(cloned));
+            while (p != -1) {
+                auto it = states_[p].next.find(tok);
+                if (it == states_[p].next.end() || it->second != q) break;
+                it->second = clone;
+                p = states_[p].link;
             }
+            states_[q].link = clone;
+            states_[cur].link = clone;
         }
         int up = states_[cur].link;
         for (int hop = 0; hop < 4 && up > 0; ++hop) {
@@ -106,17 +112,13 @@ public:
 
     /// Propose up to `k` draft tokens from the longest matching suffix occurrence in O(k).
     std::vector<int32_t> draft(size_t k) const {
-        std::vector<int32_t> out;
-        if (k == 0 || match_len_ <= 0 || match_state_ <= 0) return out;
-        const int raw_end = states_[match_state_].last_pos;
-        const int end_pos = (raw_end >= 0 && static_cast<size_t>(raw_end + 1) >= tokens_.size())
-            ? states_[match_state_].prev_pos : raw_end;
-        if (end_pos < 0 || static_cast<size_t>(end_pos + 1) >= tokens_.size()) return out;
-        out.reserve(k);
-        for (size_t i = 1; i <= k && static_cast<size_t>(end_pos + i) < tokens_.size(); ++i) {
-            out.push_back(tokens_[static_cast<size_t>(end_pos + i)]);
-        }
-        return out;
+        if (k == 0 || match_len_ <= 0 || match_state_ <= 0) return {};
+        const int end_pos = resolve_end_pos(match_state_, /*allow_tail=*/false);
+        if (end_pos < 0 || static_cast<size_t>(end_pos + 1) >= tokens_.size()) return {};
+        const size_t start = static_cast<size_t>(end_pos + 1);
+        const size_t take = std::min(k, tokens_.size() - start);
+        return std::vector<int32_t>(tokens_.begin() + static_cast<std::ptrdiff_t>(start),
+                                    tokens_.begin() + static_cast<std::ptrdiff_t>(start + take));
     }
 
     /// Non-destructive virtual continuation after `extra[0..n_extra-1]` (DraftSource / --lookup-chain compatible).
@@ -125,32 +127,11 @@ public:
         if (max_k <= 0 || !out || tokens_.empty()) return 0;
         int s = match_state_;
         int l = match_len_;
-        if (extra && n_extra > 0) {
-            for (int i = 0; i < n_extra; ++i) {
-                const int32_t tok = extra[i];
-                while (s > 0 && states_[s].next.find(tok) == states_[s].next.end()) {
-                    s = states_[s].link;
-                    l = (s >= 0) ? states_[s].len : 0;
-                }
-                if (s >= 0) {
-                    auto it = states_[s].next.find(tok);
-                    if (it != states_[s].next.end()) {
-                        s = it->second;
-                        ++l;
-                    } else {
-                        s = 0;
-                        l = 0;
-                    }
-                } else {
-                    s = 0;
-                    l = 0;
-                }
-            }
-        }
+        const int safe_extra = (extra && n_extra > 0) ? n_extra : 0;
+        for (int i = 0; i < safe_extra; ++i) step_match(extra[i], s, l);
         if (l <= 0 || s <= 0) return 0;
-        const int raw_end = states_[s].last_pos;
-        const int end_pos = (raw_end >= 0 && static_cast<size_t>(raw_end + 1) >= tokens_.size() && n_extra == 0)
-            ? states_[s].prev_pos : raw_end;
+
+        const int end_pos = resolve_end_pos(s, /*allow_tail=*/safe_extra > 0);
         if (end_pos < 0) return 0;
         int produced = 0;
         const size_t n_tok = tokens_.size();
@@ -158,7 +139,7 @@ public:
             const size_t idx = static_cast<size_t>(end_pos + i);
             if (idx < n_tok) {
                 out[produced++] = tokens_[idx];
-            } else if (extra && n_extra > 0 && (idx - n_tok) < static_cast<size_t>(n_extra)) {
+            } else if (safe_extra > 0 && (idx - n_tok) < static_cast<size_t>(safe_extra)) {
                 out[produced++] = extra[idx - n_tok];
             } else {
                 break;
@@ -173,27 +154,32 @@ public:
     const std::vector<int32_t>& history() const noexcept { return tokens_; }
 
 private:
-    void advance_match(int32_t tok) {
-        int s = match_state_;
-        int l = match_len_;
-        while (s > 0 && states_[s].next.find(tok) == states_[s].next.end()) {
+    void step_match(int32_t tok, int& s, int& l) const noexcept {
+        while (s >= 0) {
+            const auto it = states_[s].next.find(tok);
+            if (it != states_[s].next.end()) {
+                s = it->second;
+                ++l;
+                return;
+            }
+            if (s == 0) break;
             s = states_[s].link;
             l = (s >= 0) ? states_[s].len : 0;
         }
-        if (s >= 0) {
-            auto it = states_[s].next.find(tok);
-            if (it != states_[s].next.end()) {
-                match_state_ = it->second;
-                match_len_ = l + 1;
-                return;
-            }
+        s = 0;
+        l = 0;
+    }
+
+    int resolve_end_pos(int s, bool allow_tail) const noexcept {
+        const int raw_end = states_[s].last_pos;
+        if (raw_end >= 0 && !allow_tail && static_cast<size_t>(raw_end + 1) >= tokens_.size()) {
+            return states_[s].prev_pos;
         }
-        match_state_ = 0;
-        match_len_ = 0;
+        return raw_end;
     }
 
     void rebuild_sliding_half() {
-        const size_t keep = max_tokens_ / 2;
+        const size_t keep = std::min(tokens_.size(), max_tokens_ / 2);
         std::vector<int32_t> tail(tokens_.end() - static_cast<std::ptrdiff_t>(keep), tokens_.end());
         reset();
         for (int32_t t : tail) extend(t);
@@ -215,8 +201,9 @@ public:
     void reset() override { sam_.reset(); }
     void append(const int32_t* tokens, size_t n) override { sam_.append(tokens, n); }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
-        const int pending = (n_pending < n_tail) ? n_pending : n_tail;
-        const int32_t* extra = (tail && pending > 0) ? (tail + (n_tail - pending)) : nullptr;
+        const int safe_tail = (tail && n_tail > 0) ? n_tail : 0;
+        const int pending = std::clamp(n_pending, 0, safe_tail);
+        const int32_t* extra = (pending > 0) ? (tail + (safe_tail - pending)) : nullptr;
         return sam_.propose_after(extra, pending, max_k, out, match);
     }
 
@@ -226,8 +213,7 @@ private:
 
 /// CascadeRouter: skips neural drafter (DFlash 2 / MTP) forward pass on strong SAM matches (L_skip: MTP=4, DFlash2=6).
 inline bool cascade_should_skip_neural_draft(int sam_match_len, bool is_dflash2) noexcept {
-    const int l_skip = is_dflash2 ? 6 : 4;
-    return sam_match_len >= l_skip;
+    return sam_match_len >= (is_dflash2 ? 6 : 4);
 }
 
 /// Legacy Wave 11B AdaptiveSpecController (kept intact for backwards compatibility with v7_all_optimizations_test).
@@ -242,7 +228,9 @@ struct AdaptiveSpecController {
     float ema_decay = 0.85f;
 
     int update(float step_accept_rate, bool sam_strong_match) noexcept {
-        ema_accept = ema_decay * ema_accept + (1.0f - ema_decay) * step_accept_rate;
+        if (!std::isfinite(step_accept_rate)) return current_k;
+        const float rate = std::clamp(step_accept_rate, 0.0f, 1.0f);
+        ema_accept = ema_decay * ema_accept + (1.0f - ema_decay) * rate;
         ++steps_since_switch;
         if (steps_since_switch < min_dwell) return current_k;
 
@@ -306,8 +294,7 @@ struct UnbiasedAdaptiveSpecController {
         if (steps_since_switch < min_dwell) return current_k;
 
         const float p = estimated_p();
-        const float sam_boost = sam_strong_match ? 0.04f : 0.0f;
-        const float up = up_threshold(current_k) - sam_boost;
+        const float up = up_threshold(current_k) - (sam_strong_match ? 0.04f : 0.0f);
         const float dn = down_threshold(current_k);
 
         int target_k = current_k;
