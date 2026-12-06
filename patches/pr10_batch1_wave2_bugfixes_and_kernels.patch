@@ -1,0 +1,428 @@
+diff --git a/engine/include/strata/artifact/model_family.hpp b/engine/include/strata/artifact/model_family.hpp
+index 26a9256..10a7a04 100644
+--- a/engine/include/strata/artifact/model_family.hpp
++++ b/engine/include/strata/artifact/model_family.hpp
+@@ -18,6 +18,7 @@ enum class ModelFamily {
+     Qwen35Moe,   ///< Qwen3.6-35B-A3B (Unsloth's MTP GGUFs): plain pre-norm residual, dense attention, nextn MTP block
+     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
+     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
++    Gemma4,       ///< Google Gemma 4 (26B-A4B MoE / 31B Dense / 12B / E4B; K==V, head_dim=512 global + SWA ring)
+ };
+ 
+ inline ModelFamily model_family_from_arch(const std::string& arch) {
+@@ -25,6 +26,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
+     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
+     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
+     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
++    if (arch == "gemma4") return ModelFamily::Gemma4;
+     return ModelFamily::Unknown;
+ }
+ 
+@@ -39,6 +41,8 @@ inline const char* model_family_arch(ModelFamily f) {
+         return "hy_v4_flash";
+     case ModelFamily::Inkling2Loop:
+         return "inkling2_loop";
++    case ModelFamily::Gemma4:
++        return "gemma4";
+     default:
+         return "";
+     }
+@@ -55,6 +59,8 @@ inline const char* model_family_title(ModelFamily f) {
+         return "Tencent Hy4-Flash";
+     case ModelFamily::Inkling2Loop:
+         return "Thinking Machines Inkling 2 Mini";
++    case ModelFamily::Gemma4:
++        return "Google Gemma 4";
+     default:
+         return "an unknown model";
+     }
+diff --git a/engine/include/strata/core/v8_multimodel_geometry.hpp b/engine/include/strata/core/v8_multimodel_geometry.hpp
+index a7ec734..6eb9c51 100644
+--- a/engine/include/strata/core/v8_multimodel_geometry.hpp
++++ b/engine/include/strata/core/v8_multimodel_geometry.hpp
+@@ -217,7 +217,16 @@ struct MultiModelProfile {
+ 
+     double total_kv_gib(int64_t ctx_tokens, KvQuantFormat fmt) const {
+         int32_t active_global = std::max(0, n_global_or_qsa_layers);
+-        int32_t active_swa = std::max(0, n_swa_layers - n_kv_shared_layers);
++        int32_t active_swa = std::max(0, n_swa_layers);
++        if (n_kv_shared_layers > 0 && (active_global + active_swa) > 0) {
++            // Distribute KV-shared layers proportionally when both global and SWA layers exist
++            const int32_t total_attn = active_global + active_swa;
++            const int32_t shared = std::min(n_kv_shared_layers, total_attn);
++            const int32_t shared_global = (shared * active_global) / total_attn;
++            const int32_t shared_swa = shared - shared_global;
++            active_global = std::max(0, active_global - shared_global);
++            active_swa = std::max(0, active_swa - shared_swa);
++        }
+         double bytes = static_cast<double>(active_global) * global_kv.kv_bytes_for_context(ctx_tokens, fmt)
+                      + static_cast<double>(active_swa) * local_swa_kv.kv_bytes_for_context(ctx_tokens, fmt);
+         return bytes / (1024.0 * 1024.0 * 1024.0);
+@@ -364,7 +373,7 @@ inline MultiModelProfile get_model_profile(ModelProfileId id) {
+             p.gdn_state_gib = 0.0;
+             p.global_kv = {LayerAttnKind::FULL_GLOBAL, 0, 512, 2, true, -1, 1000000.0f, 0.25f, 0};
+             p.local_swa_kv = {LayerAttnKind::SLIDING_WINDOW, 1024, 256, 8, false, -1, 10000.0f, 1.0f, 0};
+-            p.ffn = {3072, 1024, 1024, 128, 8, 0, false};
++            p.ffn = {2816, 2112, 704, 128, 8, 0, false};
+             p.ple = {false, true, 0, 0.0, 5};
+             p.logit_op = {30.0f, true};
+             break;
+diff --git a/engine/include/strata/kernels/gemma4_kv_ring.hpp b/engine/include/strata/kernels/gemma4_kv_ring.hpp
+index a865f00..c0e07ee 100644
+--- a/engine/include/strata/kernels/gemma4_kv_ring.hpp
++++ b/engine/include/strata/kernels/gemma4_kv_ring.hpp
+@@ -73,8 +73,21 @@ constexpr uint32_t swa_ring_capacity(uint32_t n_swa, uint32_t n_ubatch) noexcept
+     return ((raw + 255u) / 256u) * 256u;
+ }
+ 
++constexpr uint32_t swa_ring_capacity_pow2(uint32_t n_swa, uint32_t n_ubatch) noexcept {
++    uint32_t v = swa_ring_capacity(n_swa, n_ubatch);
++    if (v <= 1u) return 1u;
++    --v;
++    v |= v >> 1;
++    v |= v >> 2;
++    v |= v >> 4;
++    v |= v >> 8;
++    v |= v >> 16;
++    return v + 1u;
++}
++
+ constexpr uint32_t swa_ring_slot(uint32_t pos, uint32_t ring_cap) noexcept {
+-    return pos % ring_cap;
++    // Fast single-cycle bitmask when ring_cap is power-of-2 (e.g. 2048 on gfx1101); exact modulo otherwise.
++    return (ring_cap > 0u && (ring_cap & (ring_cap - 1u)) == 0u) ? (pos & (ring_cap - 1u)) : (pos % ring_cap);
+ }
+ 
+ // Gemma 4 NeoX partial RoPE frequency table for head_dim=512 (256 freq pairs):
+diff --git a/engine/src/kernels/cuda/quantize_act.cu b/engine/src/kernels/cuda/quantize_act.cu
+index 8def92a..5477b2e 100644
+--- a/engine/src/kernels/cuda/quantize_act.cu
++++ b/engine/src/kernels/cuda/quantize_act.cu
+@@ -135,6 +135,73 @@ constexpr int Q8K_BYTES = 292;
+ // `nearest_int_dev` and the per-block quantizers live in `quantize_act_dev.cuh` (shared with the fused
+ // kernels); the comment that used to justify this copy is there.
+ 
++// PR #10 opt-in (STRATA_HIP_WARP_Q8K=1, default OFF, ΔKLD=0):
++// One Wave32 per 256-element Q8_K block (8 elements/lane) instead of 1 thread/block.
++// Preserves exact lowest-index amax tie-break, __fmul_rn + nearest_int_dev rounding, and bsums[16].
++__launch_bounds__(128, 4)
++__global__ void quantize_q8_K_warp_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
++                                          long long n_blocks) {
++    const int warps_per_blk = (int) (blockDim.x >> 5);
++    const long long b = (long long) blockIdx.x * warps_per_blk + (threadIdx.x >> 5);
++    if (b >= n_blocks) return;
++    const int lane = (int) (threadIdx.x & 31);
++    const float* xb = x + b * QK_K;
++    uint8_t* out = blocks + b * Q8K_BYTES;
++    float* d_out = (float*) out;
++    int8_t* qs = (int8_t*) (out + 4);
++    int16_t* bsums = (int16_t*) (out + 4 + QK_K);
++
++    // Each lane owns 8 contiguous elements in a 16-element sub-block:
++    // lane (2*sg + 0) owns [sg*16 + 0..7], lane (2*sg + 1) owns [sg*16 + 8..15].
++    const int j0 = lane * 8;
++    float vals[8];
++    float amax = 0.0f;
++    float maxv = 0.0f;
++    int best_j = QK_K;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const float v = xb[j0 + k];
++        vals[k] = v;
++        const float av = fabsf(v);
++        if (av > amax) {
++            amax = av;
++            maxv = v;
++            best_j = j0 + k;
++        }
++    }
++    for (int off = 16; off > 0; off >>= 1) {
++        const float oa = __shfl_xor_sync(0xFFFFFFFFu, amax, off);
++        const float om = __shfl_xor_sync(0xFFFFFFFFu, maxv, off);
++        const int oj = __shfl_xor_sync(0xFFFFFFFFu, best_j, off);
++        if (oa > amax || (oa == amax && oj < best_j)) {
++            amax = oa;
++            maxv = om;
++            best_j = oj;
++        }
++    }
++    if (amax == 0.0f) {
++        if (lane == 0) *d_out = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) qs[j0 + k] = 0;
++        if (lane < 16) bsums[lane] = 0;
++        return;
++    }
++    const float iscale = -127.0f / maxv;
++    int sum8 = 0;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const int q = min(127, nearest_int_dev(__fmul_rn(iscale, vals[k])));
++        qs[j0 + k] = (int8_t) q;
++        sum8 += q;
++    }
++    // Pair adjacent lanes (2*sg, 2*sg+1) to produce exact 16-element bsums[sg].
++    const int partner_sum = __shfl_xor_sync(0xFFFFFFFFu, sum8, 1);
++    if ((lane & 1) == 0) {
++        bsums[lane >> 1] = (int16_t) (sum8 + partner_sum);
++    }
++    if (lane == 0) *d_out = 1.0f / iscale;
++}
++
+ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+                                      long long n_blocks) {
+     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+@@ -390,9 +457,19 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
+         std::exit(1);
+     }
+     const long long nb = n / QK_K;
+-    const int threads = 64;                       // one block per thread, and a block is 256 elements
+-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
+-    quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
++    static const bool warp_q8k = [] {
++        const char* e = std::getenv("STRATA_HIP_WARP_Q8K");
++        return e && e[0] == '1';
++    }();
++    if (warp_q8k) {
++        const int warps_per_blk = 4;              // 128 threads = 4 Wave32s = 4 Q8_K blocks/CTA
++        const unsigned grid = (unsigned) ((nb + warps_per_blk - 1) / warps_per_blk);
++        quantize_q8_K_warp_kernel<<<grid, warps_per_blk * 32, 0, (cudaStream_t) stream>>>(x, blocks, nb);
++    } else {
++        const int threads = 64;                   // one block per thread, and a block is 256 elements
++        const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
++        quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
++    }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+         std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
+diff --git a/engine/src/kernels/cuda/sampler.cu b/engine/src/kernels/cuda/sampler.cu
+index 6661a62..e6d10d6 100644
+--- a/engine/src/kernels/cuda/sampler.cu
++++ b/engine/src/kernels/cuda/sampler.cu
+@@ -186,6 +186,125 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
+     }
+ }
+ 
++#if defined(__HIPCC__)
++// PR #10 opt-in (STRATA_HIP_SPLIT_GREEDY=1, default OFF, ΔKLD=0):
++// 60-CU Wave32 vectorized float4 2-stage split-argmax for RX 7800 XT (gfx1101) when penalties &
++// logit_bias are inactive. Preserves exact tie-breaking (lowest index wins; 0 if all -inf/NaN).
++constexpr int kHipGreedyParts = 60;
++constexpr int kHipGreedyMaxRows = 16;
++
++__launch_bounds__(256, 4)
++__global__ void sampler_hip_split_greedy_part_kernel(const float* __restrict__ logits, int n_vocab,
++                                                     float* __restrict__ part_val, int* __restrict__ part_idx) {
++    const int p = (int) blockIdx.x;
++    const int t = (int) blockIdx.y;
++    const float* l = logits + (size_t) t * n_vocab;
++    const int chunk = (((n_vocab + kHipGreedyParts - 1) / kHipGreedyParts) + 3) & ~3;
++    const int v0 = p * chunk;
++    const int v1 = v0 + chunk < n_vocab ? v0 + chunk : n_vocab;
++
++    float bv = __int_as_float(0xff800000);
++    int bi = n_vocab;
++
++    // Vectorized float4 scan when aligned and inside bounds, scalar for head/tail.
++    int v = v0 + (int) threadIdx.x * 4;
++    const bool aligned = ((reinterpret_cast<uintptr_t>(l) & 15u) == 0u) && ((v0 & 3) == 0);
++    if (aligned) {
++        for (; v + 3 < v1; v += (int) blockDim.x * 4) {
++            const float4 f = *reinterpret_cast<const float4*>(l + v);
++            if (f.x > bv) { bv = f.x; bi = v; }
++            if (f.y > bv) { bv = f.y; bi = v + 1; }
++            if (f.z > bv) { bv = f.z; bi = v + 2; }
++            if (f.w > bv) { bv = f.w; bi = v + 3; }
++        }
++        for (int r = v0 + ((v1 - v0) & ~3) + (int) threadIdx.x; r < v1; r += (int) blockDim.x) {
++            const float s = l[r];
++            if (s > bv) { bv = s; bi = r; }
++        }
++    } else {
++        for (int r = v0 + (int) threadIdx.x; r < v1; r += (int) blockDim.x) {
++            const float s = l[r];
++            if (s > bv) { bv = s; bi = r; }
++        }
++    }
++
++    for (int off = 16; off > 0; off >>= 1) {
++        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
++        const int oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
++        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++    }
++    __shared__ float sv[8];
++    __shared__ int si[8];
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
++    __syncthreads();
++    if (warp == 0) {
++        float wv = lane < 8 ? sv[lane] : __int_as_float(0xff800000);
++        int wi = lane < 8 ? si[lane] : n_vocab;
++        for (int off = 4; off > 0; off >>= 1) {
++            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
++            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
++            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
++        }
++        if (lane == 0) {
++            part_val[t * kHipGreedyParts + p] = wv;
++            part_idx[t * kHipGreedyParts + p] = wi;
++        }
++    }
++}
++
++__launch_bounds__(64, 4)
++__global__ void sampler_hip_split_greedy_merge_kernel(const float* __restrict__ part_val,
++                                                      const int* __restrict__ part_idx,
++                                                      int n_vocab, int* __restrict__ out) {
++    const int t = (int) blockIdx.x;
++    const int tid = (int) threadIdx.x;
++    float bv = (tid < kHipGreedyParts) ? part_val[t * kHipGreedyParts + tid] : __int_as_float(0xff800000);
++    int bi = (tid < kHipGreedyParts) ? part_idx[t * kHipGreedyParts + tid] : n_vocab;
++    for (int off = 16; off > 0; off >>= 1) {
++        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
++        const int oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
++        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++    }
++    __shared__ float sv[2];
++    __shared__ int si[2];
++    const int warp = tid >> 5, lane = tid & 31;
++    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
++    __syncthreads();
++    if (tid == 0) {
++        float wv = sv[0];
++        int wi = si[0];
++        if (sv[1] > wv || (sv[1] == wv && si[1] < wi)) { wv = sv[1]; wi = si[1]; }
++        out[t] = (wi < n_vocab) ? wi : 0;
++    }
++}
++
++static bool sample_greedy_hip_split(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
++    static const bool enabled = [] {
++        const char* v = std::getenv("STRATA_HIP_SPLIT_GREEDY");
++        return v && v[0] == '1';
++    }();
++    if (!enabled || n_tokens <= 0 || n_tokens > kHipGreedyMaxRows || n_vocab < 16384) return false;
++    static float* d_val = nullptr;
++    static int* d_idx = nullptr;
++    if (!d_val) {
++        if (stream_capturing(stream)) return false;
++        const size_t n = (size_t) kHipGreedyMaxRows * kHipGreedyParts;
++        if (cudaMalloc(&d_val, n * sizeof(float)) != cudaSuccess ||
++            cudaMalloc(&d_idx, n * sizeof(int)) != cudaSuccess) {
++            if (d_val) { cudaFree(d_val); d_val = nullptr; }
++            if (d_idx) { cudaFree(d_idx); d_idx = nullptr; }
++            return false;
++        }
++    }
++    sampler_hip_split_greedy_part_kernel<<<dim3(kHipGreedyParts, (unsigned) n_tokens), 256, 0,
++                                           (cudaStream_t) stream>>>(logits, n_vocab, d_val, d_idx);
++    sampler_hip_split_greedy_merge_kernel<<<(unsigned) n_tokens, 64, 0,
++                                            (cudaStream_t) stream>>>(d_val, d_idx, n_vocab, out);
++    return true;
++}
++#endif
++
+ #if !defined(__HIPCC__)
+ /// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER (sm_90+, S19), FOR THE CALLS WITHOUT PENALTIES.**  One block per
+ /// token reads its 1 MB row (248,320 logits) on one SM with one load in flight per thread: latency-bound, 40 us per
+@@ -1279,7 +1398,15 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
+         }();
+         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
+         const int gthreads = 1024;
+-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
++        bool greedy_done = false;
++#if defined(__HIPCC__)
++        if (multi && shmem == 0 && !p.logit_bias)
++            greedy_done = sample_greedy_hip_split(logits, n_tokens, n_vocab, out, stream);
++#else
++        if (multi && shmem == 0 && !p.logit_bias)
++            greedy_done = sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream);
++#endif
++        if (!greedy_done)
+             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+     } else if (sampled_path() == SampledPath::Old) {
+diff --git a/engine/src/prefill/gdn_chunk.cu b/engine/src/prefill/gdn_chunk.cu
+index cff7cb0..a2a97a4 100644
+--- a/engine/src/prefill/gdn_chunk.cu
++++ b/engine/src/prefill/gdn_chunk.cu
+@@ -77,7 +77,16 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__
+                                                             const float* __restrict__ gcum, int nchunks) {
+     // 2 * CH * SP f32: the k and q tiles (opt-in, > 48 KB).  SP pads the row so the dot loop's row-strided
+     // reads do not all land in one shared bank (S = 128 floats is a whole number of bank rows).
++#if defined(__HIPCC__)
++    // PR #10 bugfix: RDNA3 (gfx1101) has a hard 65,536 B (64 KiB) per-workgroup LDS ceiling.
++    // SP = S + 1 = 129 allocates 2 * 64 * 129 * 4 = 66,048 B -> hipErrorInvalidValue launch failure.
++    // Use exact SP = S = 128 (65,536 B) with bank-conflict-free XOR swizzle on the 32-bank LDS.
++    constexpr int SP = S;
++    auto swz = [](int row, int col) -> int { return row * SP + (col ^ ((row & 7) << 2)); };
++#else
+     constexpr int SP = S + 1;
++    auto swz = [](int row, int col) -> int { return row * SP + col; };
++#endif
+     extern __shared__ float sh[];
+     float* ks = sh;
+     float* qs = sh + CH * SP;
+@@ -87,8 +96,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__
+     const float* qh_ = h + base * C + (size_t) qh * S;
+     for (int i = threadIdx.x; i < CH * S; i += blockDim.x) {
+         const int t = i / S, j = i % S;
+-        ks[t * SP + j] = kh[(size_t) t * C + j];
+-        qs[t * SP + j] = qh_[(size_t) t * C + j];
++        const int idx = swz(t, j);
++        ks[idx] = kh[(size_t) t * C + j];
++        qs[idx] = qh_[(size_t) t * C + j];
+     }
+     __syncthreads();
+     float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
+@@ -100,16 +110,16 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__
+         float pq = 0.0f, pq1 = 0.0f;
+ #pragma unroll 4
+         for (int i = 0; i < S; i += 2) {
+-            pq = fmaf(qs[t * SP + i], ks[s * SP + i], pq);
+-            pq1 = fmaf(qs[t * SP + i + 1], ks[s * SP + i + 1], pq1);
++            pq = fmaf(qs[swz(t, i)], ks[swz(s, i)], pq);
++            pq1 = fmaf(qs[swz(t, i + 1)], ks[swz(s, i + 1)], pq1);
+         }
+         Pp[t * CH + s] = (pq + pq1) * dec;
+         if (s < t) {
+             float pk = 0.0f, pk1 = 0.0f;
+ #pragma unroll 4
+             for (int i = 0; i < S; i += 2) {
+-                pk = fmaf(ks[t * SP + i], ks[s * SP + i], pk);
+-                pk1 = fmaf(ks[t * SP + i + 1], ks[s * SP + i + 1], pk1);
++                pk = fmaf(ks[swz(t, i)], ks[swz(s, i)], pk);
++                pk1 = fmaf(ks[swz(t, i + 1)], ks[swz(s, i + 1)], pk1);
+             }
+             Ap[t * CH + s] = (pk + pk1) * dec * beta[(base + t) * HV + hh];
+         }
+@@ -567,9 +577,14 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
+     {
+         std::lock_guard<std::mutex> lk(attr_mu);
+         if (dev >= 0 && dev < 64 && !attr_done[dev]) {
++#if defined(__HIPCC__)
++            constexpr int kKktSmem = 2 * CH * S * (int) sizeof(float);
++#else
++            constexpr int kKktSmem = 2 * CH * (S + 1) * (int) sizeof(float);
++#endif
+             const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                                        2 * CH * (S + 1) * (int) sizeof(float));
++                                                        kKktSmem);
+             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
+             cudaGetLastError();
+@@ -605,7 +620,12 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
+                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+             check("wmma");
+         } else {
+-            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, 2 * CH * (S + 1) * sizeof(float), cs>>>(
++#if defined(__HIPCC__)
++            constexpr size_t kKktLaunchSmem = (size_t) 2 * CH * S * sizeof(float);
++#else
++            constexpr size_t kKktLaunchSmem = (size_t) 2 * CH * (S + 1) * sizeof(float);
++#endif
++            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, kKktLaunchSmem, cs>>>(
+                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+             check("kkt");
+         }
