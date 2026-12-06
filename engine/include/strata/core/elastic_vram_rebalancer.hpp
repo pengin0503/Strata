@@ -1,19 +1,20 @@
 #pragma once
 // engine/include/strata/core/elastic_vram_rebalancer.hpp
 //
-// Wave L Package L1:
+// Wave L Package L1 + PR #19 Lane 07 VRAM Safety Hardening:
 // Pure Lossless Elastic VRAM Rebalancer (MoE Expert Cache Pool <-> INT8 KV Cache Pool)
 // + Joint KLD-Speed Optimizer (PR #16 Zero-KLD Pack + PR #18 K1 + PR #18 K2)
 //
-// Target: AMD Radeon RX 7800 XT (gfx1101, Safe HIP Cap 14848 MiB, 624 GB/s GDDR6, no OC)
-//         + AMD Ryzen 7 9700X (Windows 11)
+// Target: AMD Radeon RX 7800 XT (gfx1101, Safe HIP Cap 14848 MiB = 14.50 GiB, 624 GB/s GDDR6, no OC)
+//         + AMD Ryzen 7 9700X + 32 GB DDR5-5600 (Windows 11 + ROCm 10.2)
 //
 // Safety & Quality Contract:
 //   - Strictly opt-in, default OFF via env var STRATA_ELASTIC_VRAM_REBALANCE.
 //     Only "1" enables; unset, "", "0", or any other value -> disabled (Delta-KLD = 0.0).
 //   - Elastic VRAM rebalancing between MoE Expert Cache Pool and INT8 KV Cache Pool is
 //     100% lossless (Delta-KLD = 0.0), requires ZERO host weight reloads, and strictly
-//     maintains peak VRAM <= 14848 MiB across context lengths 4K, 32K, 128K, 256K, and 1M.
+//     clamps peak VRAM <= 14848 MiB across context lengths 4K, 32K, 128K, 256K, and 1M
+//     (and safely spills KV to host RAM above 1M without ever exceeding 14848 MiB).
 //   - JointKldSpeedOptimizer evaluates against the SINGLE IMMUTABLE FIXED BASELINE:
 //       * Gold Auto-Accept : delta_kld <= 0.001
 //       * Silver Acceptable: 0.001 < delta_kld <= 0.005
@@ -71,9 +72,17 @@ inline FixedBaselineKldTier classify_fixed_baseline_kld(double delta_kld) noexce
 #endif  // STRATA_CORE_FIXED_BASELINE_KLD_TIER_DEFINED
 
 constexpr double kWaveLRx7800XtSafeHipCapMiB = 14848.0;
+constexpr double kRx7800XtHardVramCeilingMiB = kWaveLRx7800XtSafeHipCapMiB;  // 14.50 GiB of 16 GiB GDDR6
+constexpr double kRx7800XtWddmReserveMiB = 1536.0;                          // 1.50 GiB Win11 WDDM headroom
 constexpr double kWaveLRx7800XtGddr6PeakGBps = 624.0;
 constexpr double kWaveLRx7800XtGddr6EffGBps = 486.72;  // 624 GB/s * 0.78 efficiency
 constexpr double kWaveLRyzen9700XDdr5EffGBps = 53.75;  // Host DDR5 effective GEMV bandwidth
+
+constexpr std::uint32_t kElasticMinContextTokens = 4096u;     // 4K lower boundary
+constexpr std::uint32_t kElasticMaxContextTokens = 1048576u;  // 1M upper boundary
+
+constexpr double kHostDdr5SafePinFraction = 0.75;                     // <= 24 GiB pinned on 32 GiB DDR5
+constexpr std::uint64_t kHostDdr5MinOsHeadroomBytes = 4ull << 30;     // >= 4 GiB OS/WDDM headroom (0-SSD-wear)
 
 constexpr double kWaveLK1MeasuredDeltaKld = 0.000013;  // PR #18 K1 Cold-Miss Dynamic Top-K
 
@@ -84,6 +93,37 @@ constexpr std::array<std::uint32_t, 5> kSupportedElasticContextLengths = {
     262144u,    // 256K
     1048576u,   // 1M
 };
+
+constexpr std::uint32_t clamp_elastic_context_tokens(std::uint32_t context_tokens) noexcept {
+    if (context_tokens < kElasticMinContextTokens) {
+        return kElasticMinContextTokens;
+    }
+    if (context_tokens > kElasticMaxContextTokens) {
+        return kElasticMaxContextTokens;
+    }
+    return context_tokens;
+}
+
+inline double clamp_safe_hip_cap_mib(double requested_cap_mib) noexcept {
+    if (!std::isfinite(requested_cap_mib) || requested_cap_mib <= 0.0) {
+        return 0.0;
+    }
+    return (requested_cap_mib > kRx7800XtHardVramCeilingMiB) ? kRx7800XtHardVramCeilingMiB : requested_cap_mib;
+}
+
+/// Safe pinned host memory budget (0-SSD-wear): never exceeds 75% of physical RAM and always leaves >= 4 GiB
+/// for Windows 11 / WDDM / page cache (e.g. 24 GiB cap on 32 GiB DDR5-5600).
+inline std::uint64_t compute_safe_host_pin_cap_bytes(std::uint64_t total_phys_bytes) noexcept {
+    if (total_phys_bytes == 0) {
+        return 0;
+    }
+    if (total_phys_bytes <= kHostDdr5MinOsHeadroomBytes) {
+        return total_phys_bytes / 2;
+    }
+    const std::uint64_t by_headroom = total_phys_bytes - kHostDdr5MinOsHeadroomBytes;
+    const std::uint64_t by_fraction = (total_phys_bytes / 4) * 3;
+    return (by_fraction < by_headroom) ? by_fraction : by_headroom;
+}
 
 enum class JointColdQuantFormat : std::uint8_t {
     Q4_K_Full = 0,      // 4.85 bpw (lossless baseline)
@@ -134,6 +174,39 @@ inline bool elastic_vram_rebalance_enabled() noexcept {
     return std::strcmp(raw, "1") == 0;
 }
 
+/// Pure diagnostic audit of the RX 7800 XT (gfx1101) Windows 11 + ROCm 10.2 hard safety invariants:
+///   1. GPU_MAX_HW_QUEUES must remain UNSET on Win11 WDDM.
+///   2. STRATA_HIP_GRAPH must remain OFF ("0" or unset) on Win11 ROCm 10 to prevent 0xC0000374 heap corruption.
+///   3. Effective HIP VRAM cap must be clamped <= 14848 MiB (14.50 GiB).
+struct Win11Gfx1101SafetyAudit {
+    bool gpu_max_hw_queues_set = false;
+    bool hip_graph_enabled = false;
+    bool elastic_rebalance_enabled = false;
+    double requested_vram_cap_mib = kRx7800XtHardVramCeilingMiB;
+    double effective_vram_cap_mib = kRx7800XtHardVramCeilingMiB;
+    bool vram_cap_clamped = false;
+
+    constexpr bool is_safe() const noexcept {
+        return !gpu_max_hw_queues_set &&
+               !hip_graph_enabled &&
+               effective_vram_cap_mib > 0.0 &&
+               effective_vram_cap_mib <= kRx7800XtHardVramCeilingMiB;
+    }
+
+    static Win11Gfx1101SafetyAudit from_env(double requested_cap_mib = kRx7800XtHardVramCeilingMiB) noexcept {
+        Win11Gfx1101SafetyAudit a;
+        const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
+        a.gpu_max_hw_queues_set = (hwq != nullptr && hwq[0] != '\0');
+        const char* hg = std::getenv("STRATA_HIP_GRAPH");
+        a.hip_graph_enabled = (hg != nullptr && std::strcmp(hg, "1") == 0);
+        a.elastic_rebalance_enabled = elastic_vram_rebalance_enabled();
+        a.requested_vram_cap_mib = requested_cap_mib;
+        a.effective_vram_cap_mib = clamp_safe_hip_cap_mib(requested_cap_mib);
+        a.vram_cap_clamped = std::isfinite(requested_cap_mib) && (requested_cap_mib > kRx7800XtHardVramCeilingMiB);
+        return a;
+    }
+};
+
 struct ElasticVramConfig {
     bool enabled = false;
     double safe_hip_cap_mib = kWaveLRx7800XtSafeHipCapMiB;
@@ -153,17 +226,38 @@ struct ElasticVramConfig {
         return cfg;
     }
 
+    double effective_safe_hip_cap_mib() const noexcept {
+        return clamp_safe_hip_cap_mib(safe_hip_cap_mib);
+    }
+
     constexpr double fixed_vram_mib() const noexcept {
         return attention_and_gdn_mib + shared_expert_and_embed_mib + hip_scratch_and_state_mib;
     }
 
-    constexpr double elastic_pool_total_mib() const noexcept {
-        const double avail = safe_hip_cap_mib - fixed_vram_mib();
+    double elastic_pool_total_mib() const noexcept {
+        const double cap = effective_safe_hip_cap_mib();
+        const double fixed = fixed_vram_mib();
+        if (!std::isfinite(fixed) || fixed < 0.0) {
+            return 0.0;
+        }
+        const double avail = cap - fixed;
         return (avail > 0.0) ? avail : 0.0;
     }
 
     constexpr int total_routed_experts() const noexcept {
-        return num_layers * experts_per_layer;
+        return (num_layers > 0 && experts_per_layer > 0) ? (num_layers * experts_per_layer) : 0;
+    }
+
+    bool fields_valid() const noexcept {
+        return std::isfinite(safe_hip_cap_mib) && safe_hip_cap_mib > 0.0 &&
+               std::isfinite(attention_and_gdn_mib) && attention_and_gdn_mib >= 0.0 &&
+               std::isfinite(shared_expert_and_embed_mib) && shared_expert_and_embed_mib >= 0.0 &&
+               std::isfinite(hip_scratch_and_state_mib) && hip_scratch_and_state_mib >= 0.0 &&
+               std::isfinite(min_expert_cache_mib) && min_expert_cache_mib >= 0.0 &&
+               std::isfinite(static_kv_reservation_mib) && static_kv_reservation_mib >= 0.0 &&
+               std::isfinite(int8_kv_mib_per_1k_tokens) && int8_kv_mib_per_1k_tokens >= 0.0 &&
+               std::isfinite(full_precision_expert_mib) && full_precision_expert_mib > 0.0 &&
+               num_layers >= 0 && experts_per_layer >= 0;
     }
 };
 
@@ -208,6 +302,9 @@ public:
     const ElasticVramConfig& config() const noexcept { return cfg_; }
 
     double required_int8_kv_mib(std::uint32_t context_tokens) const noexcept {
+        if (!std::isfinite(cfg_.int8_kv_mib_per_1k_tokens) || cfg_.int8_kv_mib_per_1k_tokens <= 0.0) {
+            return 0.0;
+        }
         const double k_tokens = static_cast<double>(context_tokens) / 1024.0;
         return k_tokens * cfg_.int8_kv_mib_per_1k_tokens;
     }
@@ -222,48 +319,57 @@ public:
         plan.delta_kld = 0.0;
         plan.kld_tier = FixedBaselineKldTier::GoldAutoAccept;
 
+        const double cap_mib = cfg_.effective_safe_hip_cap_mib();
         const double elastic_total = cfg_.elastic_pool_total_mib();
-        if (elastic_total <= 0.0 || cfg_.full_precision_expert_mib <= 0.0) {
+        if (!cfg_.fields_valid() || cap_mib <= 0.0 || elastic_total <= 0.0) {
             plan.valid = false;
-            plan.peak_vram_mib = plan.fixed_vram_mib;
-            plan.headroom_mib = cfg_.safe_hip_cap_mib - plan.peak_vram_mib;
+            plan.peak_vram_mib = std::isfinite(plan.fixed_vram_mib) ? plan.fixed_vram_mib : 0.0;
+            plan.headroom_mib = (cap_mib > plan.peak_vram_mib) ? (cap_mib - plan.peak_vram_mib) : 0.0;
             return plan;
         }
 
         const double req_kv = required_int8_kv_mib(context_tokens);
 
         if (!cfg_.enabled) {
-            const double static_kv = std::min(cfg_.static_kv_reservation_mib, elastic_total);
+            const double static_kv = std::clamp(cfg_.static_kv_reservation_mib, 0.0, elastic_total);
             plan.kv_cache_pool_mib = static_kv;
             plan.host_kv_spill_mib = (req_kv > static_kv) ? (req_kv - static_kv) : 0.0;
             const double avail_for_experts = std::max(0.0, elastic_total - static_kv);
             const int max_by_vram = static_cast<int>(std::floor(avail_for_experts / cfg_.full_precision_expert_mib));
             plan.resident_experts = std::clamp(max_by_vram, 0, plan.total_experts);
-            plan.expert_cache_pool_mib = static_cast<double>(plan.resident_experts) * cfg_.full_precision_expert_mib;
-            plan.peak_vram_mib = plan.fixed_vram_mib + plan.kv_cache_pool_mib + plan.expert_cache_pool_mib;
-            plan.headroom_mib = cfg_.safe_hip_cap_mib - plan.peak_vram_mib;
-            plan.vram_expert_coverage = (plan.total_experts > 0)
-                                            ? static_cast<double>(plan.resident_experts) / static_cast<double>(plan.total_experts)
-                                            : 0.0;
-            plan.valid = (plan.peak_vram_mib <= cfg_.safe_hip_cap_mib + 1e-6);
-            return plan;
+        } else {
+            const double min_exp = std::clamp(cfg_.min_expert_cache_mib, 0.0, elastic_total);
+            const double max_kv_vram = std::max(0.0, elastic_total - min_exp);
+            plan.kv_cache_pool_mib = std::clamp(req_kv, 0.0, max_kv_vram);
+            plan.host_kv_spill_mib = (req_kv > max_kv_vram) ? (req_kv - max_kv_vram) : 0.0;
+
+            const double avail_for_experts = std::max(0.0, elastic_total - plan.kv_cache_pool_mib);
+            const int max_by_vram = static_cast<int>(std::floor(avail_for_experts / cfg_.full_precision_expert_mib));
+            plan.resident_experts = std::clamp(max_by_vram, 0, plan.total_experts);
         }
 
-        const double max_kv_vram = std::max(0.0, elastic_total - cfg_.min_expert_cache_mib);
-        plan.kv_cache_pool_mib = std::min(req_kv, max_kv_vram);
-        plan.host_kv_spill_mib = (req_kv > max_kv_vram) ? (req_kv - max_kv_vram) : 0.0;
-
-        const double avail_for_experts = std::max(0.0, elastic_total - plan.kv_cache_pool_mib);
-        const int max_by_vram = static_cast<int>(std::floor(avail_for_experts / cfg_.full_precision_expert_mib));
-        plan.resident_experts = std::clamp(max_by_vram, 0, plan.total_experts);
+        // Strict post-rounding ceiling enforcement: peak VRAM can never exceed effective cap or 14848 MiB.
+        while (plan.resident_experts > 0 &&
+               (plan.fixed_vram_mib + plan.kv_cache_pool_mib +
+                static_cast<double>(plan.resident_experts) * cfg_.full_precision_expert_mib) > cap_mib) {
+            --plan.resident_experts;
+        }
         plan.expert_cache_pool_mib = static_cast<double>(plan.resident_experts) * cfg_.full_precision_expert_mib;
 
+        if (plan.fixed_vram_mib + plan.kv_cache_pool_mib + plan.expert_cache_pool_mib > cap_mib) {
+            const double allowed_kv = std::max(0.0, cap_mib - plan.fixed_vram_mib - plan.expert_cache_pool_mib);
+            if (plan.kv_cache_pool_mib > allowed_kv) {
+                plan.host_kv_spill_mib += (plan.kv_cache_pool_mib - allowed_kv);
+                plan.kv_cache_pool_mib = allowed_kv;
+            }
+        }
+
         plan.peak_vram_mib = plan.fixed_vram_mib + plan.kv_cache_pool_mib + plan.expert_cache_pool_mib;
-        plan.headroom_mib = cfg_.safe_hip_cap_mib - plan.peak_vram_mib;
+        plan.headroom_mib = std::max(0.0, cap_mib - plan.peak_vram_mib);
         plan.vram_expert_coverage = (plan.total_experts > 0)
                                         ? static_cast<double>(plan.resident_experts) / static_cast<double>(plan.total_experts)
                                         : 0.0;
-        plan.valid = (plan.peak_vram_mib <= cfg_.safe_hip_cap_mib + 1e-6);
+        plan.valid = (plan.peak_vram_mib <= cap_mib) && (plan.peak_vram_mib <= kRx7800XtHardVramCeilingMiB);
         return plan;
     }
 
@@ -377,6 +483,9 @@ public:
                                 double dense_frac,
                                 double gddr6_gbps,
                                 double ddr5_gbps) noexcept {
+        if (!(gddr6_gbps > 0.0) || !(ddr5_gbps > 0.0) || !(active_gb > 0.0)) {
+            return 0.0;
+        }
         const double routed_frac = 1.0 - dense_frac;
         const double gpu_gb = active_gb * (dense_frac + routed_frac * vram_hit_rate);
         const double raw_cpu_miss_frac = routed_frac * (1.0 - vram_hit_rate);
@@ -409,9 +518,23 @@ public:
             return res;
         }
 
+        if (!std::isfinite(req.kld_budget) || req.kld_budget < 0.0) {
+            res.valid = false;
+            res.kld_tier = FixedBaselineKldTier::Reject;
+            return res;
+        }
+
         const double effective_budget = std::clamp(req.kld_budget, 0.0, kFixedBaselineKldSilverCap);
         const ElasticVramPlan vram_plan = rebalancer_.plan_for_context(req.context_tokens);
         const ElasticVramConfig& cfg = rebalancer_.config();
+        const double cap_mib = cfg.effective_safe_hip_cap_mib();
+
+        if (!vram_plan.valid || cap_mib <= 0.0) {
+            res.valid = false;
+            res.vram_cap_satisfied = false;
+            res.kld_tier = FixedBaselineKldTier::Reject;
+            return res;
+        }
 
         res.kv_cache_pool_mib = vram_plan.kv_cache_pool_mib;
         res.total_experts = vram_plan.total_experts;
@@ -454,13 +577,18 @@ public:
             int best_total_resident = base_vram_experts;
             for (int hot = min_hot; hot <= base_vram_experts; ++hot) {
                 const double hot_vram = static_cast<double>(hot) * full_mib;
-                if (hot_vram > avail_expert_vram_mib + 1e-6) {
+                if (hot_vram > avail_expert_vram_mib) {
                     continue;
                 }
                 const double rem_vram = avail_expert_vram_mib - hot_vram;
-                const int max_cold = std::min(
+                int max_cold = std::min(
                     res.total_experts - hot,
                     static_cast<int>(std::floor(rem_vram / cold_mib)));
+                while (max_cold > 0 &&
+                       (vram_plan.fixed_vram_mib + res.kv_cache_pool_mib +
+                        hot_vram + static_cast<double>(max_cold) * cold_mib) > cap_mib) {
+                    --max_cold;
+                }
                 if (max_cold <= 0) {
                     continue;
                 }
@@ -481,6 +609,19 @@ public:
         }
 
         const double cold_mib_final = full_mib * (joint_cold_quant_bpw(best_fmt) / 4.85);
+        while (best_cold > 0 &&
+               (vram_plan.fixed_vram_mib + res.kv_cache_pool_mib +
+                static_cast<double>(best_hot) * full_mib +
+                static_cast<double>(best_cold) * cold_mib_final) > cap_mib) {
+            --best_cold;
+        }
+        while (best_hot > 0 &&
+               (vram_plan.fixed_vram_mib + res.kv_cache_pool_mib +
+                static_cast<double>(best_hot) * full_mib +
+                static_cast<double>(best_cold) * cold_mib_final) > cap_mib) {
+            --best_hot;
+        }
+
         res.hot_full_precision_experts = best_hot;
         res.cold_quant_vram_experts = best_cold;
         res.total_vram_resident_experts = best_hot + best_cold;
@@ -502,7 +643,7 @@ public:
             req.gddr6_effective_gbps, req.cpu_ddr5_effective_gbps);
         res.speedup_vs_baseline = (res.baseline_tok_s > 1e-9) ? (res.joint_tok_s / res.baseline_tok_s) : 1.0;
 
-        res.vram_cap_satisfied = (res.peak_vram_mib <= cfg.safe_hip_cap_mib + 1e-6);
+        res.vram_cap_satisfied = (res.peak_vram_mib <= cap_mib) && (res.peak_vram_mib <= kRx7800XtHardVramCeilingMiB);
         res.kld_budget_satisfied = (res.total_delta_kld <= req.kld_budget + 1e-12) &&
                                    (res.kld_tier != FixedBaselineKldTier::Reject);
         res.valid = res.vram_cap_satisfied && res.kld_budget_satisfied && !res.iq2_rejected;
