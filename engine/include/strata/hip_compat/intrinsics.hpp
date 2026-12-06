@@ -19,22 +19,11 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
      defined(__gfx1151__) || defined(__gfx1200__) || \
      defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_sudot4)
-    // RDNA3 and RDNA4 expose the signed/unsigned dot4 form (v_dot4_i32_iu8). Mark
-    // both packed operands signed to preserve CUDA __dp4a semantics; keep the
-    // portable path for other HIP compilers/targets.
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
-    // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
-    // signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #elif (defined(__gfx1012__) || (defined(__gfx1010__) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF))) && \
     !defined(STRATA_GFX1012_PORTABLE_DOT)
-    // RDNA1 has no native signed dot4 (gfx1010 has no dot instructions at all). SDWA selects and sign-extends byte
-    // operands directly, avoiding separate shift/mask/sign-extension work.  gfx1010 takes this since #4855 (Keoian; no card here
-    // runs it): the community switch, cmake -DSTRATA_AMD_COMMUNITY_TUNING=OFF, defines STRATA_AMD_COMMUNITY_DOT_OFF and
-    // gfx1010 gets the portable loop again (strata/core/amd_community.hpp).
-    // Adapted from pinned llama.cpp ggml-cuda/common.cuh (MIT; see
-    // third_party/ggml/LICENSE), same modulo-2^32 accumulation contract.
     int lo, hi;
     asm("v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0 src1_sel:BYTE_0\n"
         "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1\n"
@@ -42,7 +31,6 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
         "v_mul_i32_i24 %1, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2\n"
         "v_mul_i32_i24 %2, sext(%3), sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3 src1_sel:BYTE_3\n"
         "v_add3_u32 %0, %1, %2, %0\n"
-        // c changes before the high-byte reads; it must not alias a or b.
         : "+&v"(c), "=&v"(lo), "=&v"(hi) : "v"(a), "v"(b));
     return c;
 #else
@@ -56,30 +44,19 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
 #endif
 }
 
-// CUDA's __byte_perm (default mode): result byte i is byte s.nibble[i] & 7 of the pair {y:x}, x the low word.
-// HIP's own version indexes a byte array in private memory, which becomes scratch traffic in the i-quant table
-// lookups; v_perm_b32 is the same selection in one instruction (selector bytes 0-3 pick from its second
-// operand, 4-7 from its first), so the nibble selector is spread to bytes and masked to 0-7.
 __device__ __forceinline__ uint32_t byte_perm(uint32_t x, uint32_t y, uint32_t s) {
     const uint32_t sel = (s & 0x7u) | ((s & 0x70u) << 4) | ((s & 0x700u) << 8) | ((s & 0x7000u) << 12);
     return __builtin_amdgcn_perm(y, x, sel);
 }
 
-// The packed byte operations below work on all four lanes at once (SWAR, Hacker's Delight 2-18): gfx11/gfx12 have
-// no packed 8-bit subtract, and a per-lane loop costs the Q3_K/Q6_K dots and the i-quant sign expansion several
-// times the instructions.  kHigh is each lane's top bit.
 constexpr uint32_t kHigh = 0x80808080u;
 
-// CUDA's packed byte subtract wraps independently in each unsigned byte lane: subtract the low seven bits with the
-// minuend's top bit forced on (so no borrow crosses a lane), then fix each top bit by XOR.
 __device__ __forceinline__ int vsub4(int a, int b) {
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
     return static_cast<int>(((ua | kHigh) - (ub & ~kHigh)) ^ ((ua ^ ~ub) & kHigh));
 }
 
-// CUDA's packed signed-byte saturating subtract: the wrapping difference, and in each lane that overflowed (operand
-// signs differ and the result's sign differs from the minuend's) the bound on the minuend's side, 0x7f or 0x80.
 __device__ __forceinline__ int vsubss4(int a, int b) {
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
@@ -90,22 +67,16 @@ __device__ __forceinline__ int vsubss4(int a, int b) {
     return static_cast<int>((d & ~mask) | (bound & mask));
 }
 
-// CUDA's four-lane byte compare, returning 0xff for each unequal lane and 0 otherwise: a lane of a ^ b is nonzero
-// when its low seven bits carry into the top bit on adding 0x7f, or its top bit is already set.
 __device__ __forceinline__ int vcmpne4(int a, int b) {
     const uint32_t t = static_cast<uint32_t>(a) ^ static_cast<uint32_t>(b);
     const uint32_t nonzero = (((t & ~kHigh) + ~kHigh) | t) & kHigh;
     return static_cast<int>((nonzero >> 7) * 0xffu);
 }
 
-// CUDA's mask argument describes participating lanes. The current kernel set uses full
-// wave32 masks; reject future partial-mask use instead of silently dropping its semantics.
 __device__ __forceinline__ void require_full_wave_mask(uint32_t mask) {
     if (mask != 0xffffffffu) __builtin_trap();
 }
 
-// Older HIP has no __syncwarp. A wave barrier alone does not order memory.
-// Release/acquire fences cover the shared-memory exchange used by attention.
 #if HIP_VERSION_MAJOR < 7
 __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
     require_full_wave_mask(mask);
@@ -144,6 +115,34 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     return static_cast<unsigned>(__ballot(predicate));
 }
 
+__device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
+    require_full_wave_mask(mask);
+    return __any(predicate);
+}
+
+// Exact wave32 emulation of CUDA's __match_any_sync(0xffffffffu, value) (ported from Strata #8346).
+// Fast 9-bit ballot path covers [-256, 255] (0..255 expert IDs and sentinels) with zero LDS and zero barriers.
+__device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
+    require_full_wave_mask(mask);
+    const unsigned u = static_cast<unsigned>(value);
+    unsigned m = 0xffffffffu;
+    if (__all((value >= -256) & (value < 256))) {
+#pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const unsigned bit = (u >> b) & 1u;
+            const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+            m &= bit ? bal : ~bal;
+        }
+        return m;
+    }
+    for (int b = 0; b < 32; ++b) {
+        const unsigned bit = (u >> b) & 1u;
+        const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+        m &= bit ? bal : ~bal;
+    }
+    return m;
+}
+
 }  // namespace strata::hip_compat
 
 #define __dp4a(a, b, c) (::strata::hip_compat::dp4a((a), (b), (c)))
@@ -156,11 +155,11 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+#define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
+#define __match_any_sync(mask, value) (::strata::hip_compat::match_any_sync((mask), (value)))
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif
-// AMD's sleep instruction accepts only 0..15; the synchronization loops use it as a
-// backoff hint, so use its smallest portable delay independently of CUDA cycle counts.
 #define __nanosleep(cycles) __builtin_amdgcn_s_sleep(1)
 
 #endif  // defined(__HIPCC__)

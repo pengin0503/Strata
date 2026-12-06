@@ -12,7 +12,6 @@ __global__ void accept_kernel(const int* __restrict__ am, const int* __restrict_
 }
 __device__ __forceinline__ float siluf2(float x) { return x / (1.0f + expf(-x)); }
 
-// grid (ceil(ch/256), N): element (t, ch); identical to ple_conv_kernel of q4_glue.cu
 __global__ void ple_conv_only_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
                                      int N, int ch, int K, int dil) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -54,7 +53,6 @@ __global__ void pack_report_kernel(const int* keep, const int* am, const int* dr
     if (i < 8) report[17 + i] = dr[i];
     if (i < 8) report[25 + i] = __float_as_int(conf[i]);
 }
-// out = the largest softmax probability of one logits row of n values (the draft head's confidence in its argmax); one block of 1024 threads
 __global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
     __shared__ float sh[32];
     float mx = -3.0e38f;
@@ -81,8 +79,6 @@ __global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __r
         *out = 1.0f / t;
     }
 }
-// the drafter's tail refresh: of the `*keep` kept rows of an N-row window only the last T are fed to the drafter (--mtp-tail).  grid (ceil(HD / 256), T).
-// s = max(0, keep - T); row i of the tail is window row s + i (clamped for the padding rows past keep); ids as build_refresh_ids; aux[0] = p0 + s, aux[1] = keep - s
 __global__ void tail_prep_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int HD,
                                  const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
     const int k = *keep;
@@ -94,6 +90,73 @@ __global__ void tail_prep_kernel(const int* __restrict__ win, const int* __restr
         const int rr = s + i;
         ids_out[i] = rr < k - 1 ? win[rr + 1] : (rr == k - 1 ? am[k - 1] : 0);
         if (i == 0) { aux[0] = *p0 + s; aux[1] = k - s; }
+    }
+}
+__global__ void logits_filter_rows_kernel(const float* __restrict__ lg, int V, float margin, FilteredLogitsRow* __restrict__ out) {
+    __shared__ float sh_max[32];
+    __shared__ int sh_cnt;
+    __shared__ int sh_nan;
+
+    const float* row_lg = lg + static_cast<size_t>(blockIdx.x) * V;
+    FilteredLogitsRow* out_row = out + blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    if (tid == 0) { sh_cnt = 0; sh_nan = 0; }
+    __syncthreads();
+
+    float mx = -3.402823466e38f;
+    for (int base_i = 0; base_i < V; base_i += blockDim.x) {
+        const int i = base_i + tid;
+        if (i < V) {
+            const float x = row_lg[i];
+            if (x != x) atomicOr(&sh_nan, 1);
+            mx = fmaxf(mx, x);
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) sh_max[warp] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float v = tid < nwarps ? sh_max[tid] : -3.402823466e38f;
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (tid == 0) sh_max[0] = v;
+    }
+    __syncthreads();
+
+    if (sh_nan != 0) {
+        if (tid == 0) { out_row->count = kLogitsFilterCap + 1; out_row->max_val = 0.0f; }
+        return;
+    }
+
+    const float row_max = sh_max[0];
+    const float thresh = row_max - (margin > 0.0f ? margin : 0.0f);
+    const unsigned lower_mask = (1u << lane) - 1u;
+    for (int base_i = 0; base_i < V; base_i += blockDim.x) {
+        const int i = base_i + tid;
+        const float x = (i < V) ? row_lg[i] : 0.0f;
+        const int pass = (i < V && x >= thresh) ? 1 : 0;
+        const unsigned mask = __ballot_sync(0xffffffffu, pass);
+        if (mask != 0u) {
+            const int wcnt = __popc(mask);
+            int base = 0;
+            if (lane == 0) base = atomicAdd(&sh_cnt, wcnt);
+            base = __shfl_sync(0xffffffffu, base, 0);
+            if (pass) {
+                const int pos = base + __popc(mask & lower_mask);
+                if (pos < kLogitsFilterCap) {
+                    out_row->ids[pos] = i;
+                    out_row->vals[pos] = x;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        out_row->count = sh_cnt;
+        out_row->max_val = row_max;
     }
 }
 }  // namespace
@@ -116,5 +179,9 @@ void select_row(const float* R, const int* keep, int n, int HD, float* out, cuda
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
 void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, conf, report); }
 void top1_prob(const float* lg, int n, float* out, cudaStream_t s) { top1_prob_kernel<<<1, 1024, 0, s>>>(lg, n, out); }
+void logits_filter_rows(const float* lg, int N, int V, float margin, FilteredLogitsRow* out, cudaStream_t s) {
+    if (N <= 0 || V <= 0) return;
+    logits_filter_rows_kernel<<<N, 1024, 0, s>>>(lg, V, margin, out);
+}
 
 }  // namespace strata::q4lite::gpu
