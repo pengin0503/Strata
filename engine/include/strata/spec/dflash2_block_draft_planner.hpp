@@ -1,15 +1,17 @@
 #pragma once
 
 // =============================================================================
-// Strata Engine - Wave O Package O1
+// Strata Engine - Wave O Package O1 + PR19 Lane 06 Hardening
 // DFlash-2 Parallel Block-Diffusion Speculative Decoding Planner
-// with Automatic EAGLE-3 Fallback & Exact Rejection Sampling Verifier
+// with Automatic EAGLE-3 / Vanilla Fallback, EWMA Adaptive Depth Throttling,
+// MTP Cum-Window Edge-Case Scheduler, & Exact Rejection Sampling Verifier
 //
 // Target Repo Path: engine/include/strata/spec/dflash2_block_draft_planner.hpp
 // Target Hardware : Single stock-clocked AMD Radeon RX 7800 XT (gfx1101)
 //                   16 GB VRAM / Safe HIP Cap 14848 MiB, 64 MiB MALL,
 //                   624 GB/s GDDR6 (no OC) + Ryzen 7 9700X (Windows 11)
-// Opt-in Gate     : STRATA_DFLASH2_BLOCK_DRAFT="1" (default OFF, Delta-KLD = 0)
+// Opt-in Gates    : STRATA_DFLASH2_BLOCK_DRAFT="1" (default OFF, Delta-KLD = 0)
+//                   STRATA_SPEC_EWMA_THROTTLE="1"  (default OFF, Delta-KLD = 0)
 // =============================================================================
 
 #include <algorithm>
@@ -36,6 +38,7 @@ inline constexpr double kEagle3FallbackQ4KMMiB = 780.0;
 inline constexpr double kEagle3ScratchMiB = 40.0;
 
 inline constexpr const char* kDFlash2EnvVar = "STRATA_DFLASH2_BLOCK_DRAFT";
+inline constexpr const char* kSpecEwmaThrottleEnvVar = "STRATA_SPEC_EWMA_THROTTLE";
 
 enum class TargetModelFamily {
     Qwen4_27B_Dense_Gold_IQ3M,
@@ -66,7 +69,9 @@ struct TargetModelProfile {
     int eagle3_n_max = 5;                   // Sequential autoregressive draft depth
 
     double base_vram_mib() const noexcept {
-        return base_weights_mib + kv_and_runtime_mib;
+        const double w = (std::isfinite(base_weights_mib) && base_weights_mib > 0.0) ? base_weights_mib : 0.0;
+        const double kv = (std::isfinite(kv_and_runtime_mib) && kv_and_runtime_mib > 0.0) ? kv_and_runtime_mib : 0.0;
+        return w + kv;
     }
 };
 
@@ -143,6 +148,7 @@ struct DFlash2PlannerRequest {
     double eagle3_scratch_mib = kEagle3ScratchMiB;
     bool dflash2_checkpoint_available = true;
     bool allow_eagle3_fallback = true;
+    double vram_headroom_margin_mib = 0.0;  // Optional extra safety reserve inside safe_hip_cap_mib
 };
 
 struct DFlash2Plan {
@@ -179,10 +185,21 @@ inline bool is_dflash2_env_enabled(const char* env_value_override = nullptr) noe
     return std::strcmp(val, "1") == 0;
 }
 
+inline bool is_spec_ewma_throttle_enabled(const char* env_value_override = nullptr) noexcept {
+    const char* val = env_value_override ? env_value_override : std::getenv(kSpecEwmaThrottleEnvVar);
+    if (val == nullptr) {
+        return false;
+    }
+    return std::strcmp(val, "1") == 0;
+}
+
 inline double compute_spec_speedup(double expected_accepted,
                                    double draft_cost_ratio,
                                    double verify_overhead) noexcept {
-    const double step_cost = draft_cost_ratio + verify_overhead;
+    if (!std::isfinite(expected_accepted) || !std::isfinite(draft_cost_ratio) || !std::isfinite(verify_overhead)) {
+        return 1.0;
+    }
+    const double step_cost = std::max(0.0, draft_cost_ratio) + std::max(0.0, verify_overhead);
     if (step_cost <= 0.0) {
         return 1.0;
     }
@@ -192,42 +209,58 @@ inline double compute_spec_speedup(double expected_accepted,
 inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
                                             const char* env_value_override = nullptr) {
     DFlash2Plan plan{};
-    plan.safe_hip_cap_mib = req.safe_hip_cap_mib;
+    const double safe_cap = (std::isfinite(req.safe_hip_cap_mib) && req.safe_hip_cap_mib > 0.0)
+                                ? req.safe_hip_cap_mib
+                                : kRx7800XtSafeHipCapMiB;
+    const double margin = (std::isfinite(req.vram_headroom_margin_mib) && req.vram_headroom_margin_mib > 0.0)
+                              ? req.vram_headroom_margin_mib
+                              : 0.0;
+    const double effective_cap = std::max(0.0, safe_cap - margin);
+
+    plan.safe_hip_cap_mib = safe_cap;
     plan.base_vram_mib = req.target.base_vram_mib();
     plan.peak_vram_mib = plan.base_vram_mib;
-    plan.remaining_headroom_mib = req.safe_hip_cap_mib - plan.peak_vram_mib;
-    plan.baseline_tok_per_sec = req.target.baseline_tok_per_sec;
-    plan.projected_tok_per_sec = req.target.baseline_tok_per_sec;
+    plan.remaining_headroom_mib = safe_cap - plan.peak_vram_mib;
+    plan.baseline_tok_per_sec = (std::isfinite(req.target.baseline_tok_per_sec) && req.target.baseline_tok_per_sec > 0.0)
+                                    ? req.target.baseline_tok_per_sec
+                                    : 0.0;
+    plan.projected_tok_per_sec = plan.baseline_tok_per_sec;
     plan.delta_kld = 0.0;
 
     // Reference sequential EAGLE-3 speedup for comparison
+    const int eagle3_n = std::max(0, req.target.eagle3_n_max);
+    const int dflash2_n = std::max(0, req.target.dflash2_n_max);
     const double eagle3_seq_cost =
-        static_cast<double>(req.target.eagle3_n_max) * req.target.eagle3_step_ratio;
+        static_cast<double>(eagle3_n) * std::max(0.0, req.target.eagle3_step_ratio);
     plan.sequential_eagle3_speedup = compute_spec_speedup(
         req.target.eagle3_expected_accepted, eagle3_seq_cost, req.target.target_verify_overhead);
 
     plan.env_enabled = is_dflash2_env_enabled(env_value_override);
     if (!plan.env_enabled) {
         plan.active = false;
-        plan.vram_fit = (plan.base_vram_mib <= req.safe_hip_cap_mib);
+        plan.vram_fit = (plan.base_vram_mib <= effective_cap);
         plan.mode = SpecDraftMode::Disabled;
         plan.reason = "Disabled by default (set STRATA_DFLASH2_BLOCK_DRAFT=1 to opt in)";
         return plan;
     }
 
-    const double dflash2_total_add = req.dflash2_drafter_mib + req.dflash2_scratch_mib;
-    const double eagle3_total_add = req.eagle3_drafter_mib + req.eagle3_scratch_mib;
+    const double dflash2_total_add =
+        std::max(0.0, std::isfinite(req.dflash2_drafter_mib) ? req.dflash2_drafter_mib : 0.0) +
+        std::max(0.0, std::isfinite(req.dflash2_scratch_mib) ? req.dflash2_scratch_mib : 0.0);
+    const double eagle3_total_add =
+        std::max(0.0, std::isfinite(req.eagle3_drafter_mib) ? req.eagle3_drafter_mib : 0.0) +
+        std::max(0.0, std::isfinite(req.eagle3_scratch_mib) ? req.eagle3_scratch_mib : 0.0);
 
     // 1. Primary path: DFlash-2 single-pass parallel block-diffusion drafter
-    if (req.dflash2_checkpoint_available &&
-        (plan.base_vram_mib + dflash2_total_add) <= req.safe_hip_cap_mib) {
+    if (req.dflash2_checkpoint_available && dflash2_n > 0 &&
+        (plan.base_vram_mib + dflash2_total_add) <= effective_cap) {
         plan.active = true;
         plan.vram_fit = true;
         plan.mode = SpecDraftMode::DFlash2ParallelBlock;
         plan.drafter_vram_mib = dflash2_total_add;
         plan.peak_vram_mib = plan.base_vram_mib + dflash2_total_add;
-        plan.remaining_headroom_mib = req.safe_hip_cap_mib - plan.peak_vram_mib;
-        plan.draft_n_max = req.target.dflash2_n_max;
+        plan.remaining_headroom_mib = safe_cap - plan.peak_vram_mib;
+        plan.draft_n_max = dflash2_n;
         plan.draft_forward_passes_per_step = 1; // Single parallel block-diffusion pass
         plan.expected_accepted_tokens = req.target.dflash2_expected_accepted;
         plan.projected_speedup = compute_spec_speedup(
@@ -241,16 +274,16 @@ inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
     }
 
     // 2. Automatic fallback: EAGLE-3 sequential drafter (~0.75 GiB Q4_K_M / Q8_0)
-    if (req.allow_eagle3_fallback &&
-        (plan.base_vram_mib + eagle3_total_add) <= req.safe_hip_cap_mib) {
+    if (req.allow_eagle3_fallback && eagle3_n > 0 &&
+        (plan.base_vram_mib + eagle3_total_add) <= effective_cap) {
         plan.active = true;
         plan.vram_fit = true;
         plan.mode = SpecDraftMode::Eagle3SequentialFallback;
         plan.drafter_vram_mib = eagle3_total_add;
         plan.peak_vram_mib = plan.base_vram_mib + eagle3_total_add;
-        plan.remaining_headroom_mib = req.safe_hip_cap_mib - plan.peak_vram_mib;
-        plan.draft_n_max = req.target.eagle3_n_max;
-        plan.draft_forward_passes_per_step = req.target.eagle3_n_max;
+        plan.remaining_headroom_mib = safe_cap - plan.peak_vram_mib;
+        plan.draft_n_max = eagle3_n;
+        plan.draft_forward_passes_per_step = eagle3_n;
         plan.expected_accepted_tokens = req.target.eagle3_expected_accepted;
         plan.projected_speedup = plan.sequential_eagle3_speedup;
         plan.projected_tok_per_sec = plan.baseline_tok_per_sec * plan.projected_speedup;
@@ -261,16 +294,195 @@ inline DFlash2Plan plan_dflash2_spec_decode(const DFlash2PlannerRequest& req,
         return plan;
     }
 
-    // 3. Safe cap protection: never exceed 14848 MiB
+    // 3. Safe cap protection: never exceed 14848 MiB (vanilla lossless fallback)
     plan.active = false;
     plan.vram_fit = false;
     plan.mode = SpecDraftMode::Disabled;
     plan.drafter_vram_mib = 0.0;
     plan.peak_vram_mib = plan.base_vram_mib;
-    plan.remaining_headroom_mib = req.safe_hip_cap_mib - plan.peak_vram_mib;
+    plan.remaining_headroom_mib = safe_cap - plan.peak_vram_mib;
+    plan.draft_n_max = 0;
+    plan.draft_forward_passes_per_step = 0;
+    plan.expected_accepted_tokens = 1.0;
+    plan.projected_speedup = 1.0;
+    plan.projected_tok_per_sec = plan.baseline_tok_per_sec;
     plan.delta_kld = 0.0;
-    plan.reason = "Insufficient VRAM headroom inside RX 7800 XT 14848 MiB Safe HIP Cap; disabled";
+    plan.reason = "Insufficient VRAM headroom inside RX 7800 XT 14848 MiB Safe HIP Cap; vanilla fallback";
     return plan;
+}
+
+// =============================================================================
+// Opt-in EWMA Adaptive Draft Depth Controller (STRATA_SPEC_EWMA_THROTTLE=1)
+// Prevents negative-speedup thrashing on hard prompts via asymmetric EWMA
+// decay + hysteresis cooldown while maintaining lossless Delta-KLD == 0.0.
+// =============================================================================
+
+struct AdaptiveDepthConfig {
+    int n_max = 7;
+    double initial_alpha = 0.78;
+    double ema_up = 0.12;              // Smooth recovery on easy spans
+    double ema_down = 0.30;            // Fast throttle on hard prompts to stop thrashing
+    double min_speedup_gain = 1.04;    // Require >= +4% projected speedup over vanilla
+    double draft_pass_ratio = 0.16;    // Fixed pass overhead for parallel DFlash-2 (or per-tok for seq)
+    double verify_base_overhead = 1.03;// Base verify overhead at k=1
+    double verify_per_tok_slope = 0.015;
+    int widen_cooldown_steps = 3;      // Hysteresis: steps of sustained gain before widening
+    bool parallel_block_draft = true;  // true = DFlash-2 1-pass; false = sequential EAGLE-3/MTP
+};
+
+class AdaptiveDraftDepthController {
+public:
+    explicit AdaptiveDraftDepthController(AdaptiveDepthConfig cfg = {},
+                                          const char* env_override = nullptr) noexcept
+        : cfg_(cfg),
+          enabled_(is_spec_ewma_throttle_enabled(env_override)),
+          ewma_alpha_(std::clamp(std::isfinite(cfg.initial_alpha) ? cfg.initial_alpha : 0.78, 0.0, 1.0)),
+          current_depth_(std::max(0, cfg.n_max)) {
+        cfg_.n_max = std::max(0, cfg_.n_max);
+        cfg_.ema_up = std::clamp(std::isfinite(cfg_.ema_up) ? cfg_.ema_up : 0.12, 0.01, 1.0);
+        cfg_.ema_down = std::clamp(std::isfinite(cfg_.ema_down) ? cfg_.ema_down : 0.30, 0.01, 1.0);
+        cfg_.widen_cooldown_steps = std::max(0, cfg_.widen_cooldown_steps);
+        if (enabled_) {
+            current_depth_ = select_optimal_depth(ewma_alpha_);
+        }
+    }
+
+    bool enabled() const noexcept { return enabled_; }
+    double ewma_alpha() const noexcept { return ewma_alpha_; }
+    int recommended_depth() const noexcept { return enabled_ ? current_depth_ : cfg_.n_max; }
+    double delta_kld() const noexcept { return 0.0; }  // Depth choice never alters exact rejection sampling
+
+    // Observe one verify step. If EOS was hit mid-block at 0-based `eos_pos` (< proposed),
+    // only the prefix up to `eos_pos + 1` is scored so EOS never artificially depresses EWMA.
+    void observe_step(int proposed, int accepted, bool eos_hit = false, int eos_pos = -1) noexcept {
+        if (!enabled_ || cfg_.n_max <= 0) {
+            return;
+        }
+        int eff_proposed = std::clamp(proposed, 0, cfg_.n_max);
+        if (eos_hit && eos_pos >= 0 && eos_pos < eff_proposed) {
+            eff_proposed = eos_pos + 1;
+        }
+        if (eff_proposed <= 0) {
+            // Vanilla step (k == 0): slowly probe back toward k=1 after cooldown so we don't lock out forever
+            ++vanilla_probe_steps_;
+            if (vanilla_probe_steps_ >= std::max(4, cfg_.widen_cooldown_steps * 2)) {
+                vanilla_probe_steps_ = 0;
+                ewma_alpha_ = std::min(0.55, ewma_alpha_ + 0.10);
+                current_depth_ = std::min(1, cfg_.n_max);
+            }
+            return;
+        }
+        vanilla_probe_steps_ = 0;
+        const int eff_accepted = std::clamp(accepted, 0, eff_proposed);
+        const double step_rate = static_cast<double>(eff_accepted) / static_cast<double>(eff_proposed);
+        const double eta = (step_rate < ewma_alpha_) ? cfg_.ema_down : cfg_.ema_up;
+        ewma_alpha_ = std::clamp(ewma_alpha_ + eta * (step_rate - ewma_alpha_), 0.0, 1.0);
+
+        const int target_k = select_optimal_depth(ewma_alpha_);
+        if (target_k < current_depth_) {
+            // Immediate downward throttle to stop negative-speedup thrashing
+            current_depth_ = target_k;
+            widen_streak_ = 0;
+        } else if (target_k > current_depth_) {
+            // Hysteresis before widening to avoid oscillation on spiky prompts
+            ++widen_streak_;
+            if (widen_streak_ >= cfg_.widen_cooldown_steps) {
+                current_depth_ = std::min(current_depth_ + 1, target_k);
+                widen_streak_ = 0;
+            }
+        } else {
+            widen_streak_ = 0;
+        }
+    }
+
+    double expected_tokens_for_depth(int k, double alpha) const noexcept {
+        const int ke = std::clamp(k, 0, cfg_.n_max);
+        const double a = std::clamp(alpha, 0.0, 1.0);
+        double e = 1.0;
+        double run = 1.0;
+        for (int i = 0; i < ke; ++i) {
+            run *= a;
+            e += run;
+        }
+        return e;
+    }
+
+    double projected_speedup_for_depth(int k, double alpha) const noexcept {
+        if (k <= 0) {
+            return 1.0;
+        }
+        const double e = expected_tokens_for_depth(k, alpha);
+        const double draft_cost = cfg_.parallel_block_draft
+                                      ? std::max(0.0, cfg_.draft_pass_ratio)
+                                      : static_cast<double>(k) * std::max(0.0, cfg_.draft_pass_ratio);
+        const double verify_cost = std::max(1.0, cfg_.verify_base_overhead +
+                                                     static_cast<double>(k - 1) * std::max(0.0, cfg_.verify_per_tok_slope));
+        return e / std::max(1e-6, draft_cost + verify_cost);
+    }
+
+private:
+    int select_optimal_depth(double alpha) const noexcept {
+        int best_k = 0;
+        double best_speedup = 1.0;
+        for (int k = 1; k <= cfg_.n_max; ++k) {
+            const double sp = projected_speedup_for_depth(k, alpha);
+            if (sp > best_speedup) {
+                best_speedup = sp;
+                best_k = k;
+            }
+        }
+        return (best_speedup >= cfg_.min_speedup_gain) ? best_k : 0;
+    }
+
+    AdaptiveDepthConfig cfg_{};
+    bool enabled_ = false;
+    double ewma_alpha_ = 0.78;
+    int current_depth_ = 0;
+    int widen_streak_ = 0;
+    int vanilla_probe_steps_ = 0;
+};
+
+// =============================================================================
+// MTP Cumulative-Window Edge-Case Scheduler (Pure C++17, Win11 Portable)
+// Hardens zero/max draft tokens, context limit clamping, and EOS mid-block.
+// =============================================================================
+
+struct MtpCumWindowPlan {
+    int max_steps = 0;          // Clamped to [0, min(max_t - 1, max_drafts, max_cells - (pos + accepted))]
+    int emitted_drafts = 0;     // Drafts kept before EOS (inclusive of EOS if hit mid-block)
+    bool eos_truncated = false; // True when EOS occurred before max_steps
+    int eos_index = -1;         // 0-based index of EOS inside emitted drafts, or -1
+};
+
+inline MtpCumWindowPlan plan_mtp_cum_window(int max_t,
+                                            int max_drafts,
+                                            int64_t pos,
+                                            int accepted_row,
+                                            int64_t max_cells,
+                                            const std::vector<int32_t>& draft_tokens,
+                                            int32_t eos_token = -1) noexcept {
+    MtpCumWindowPlan out{};
+    if (max_t < 1 || max_drafts <= 0 || pos < 0 || accepted_row < 0 || max_cells <= 0) {
+        return out;
+    }
+    const int64_t room = max_cells - (pos + static_cast<int64_t>(accepted_row));
+    const int64_t lim = std::min<int64_t>(
+        static_cast<int64_t>(std::min(max_t - 1, max_drafts)),
+        room);
+    out.max_steps = static_cast<int>(std::max<int64_t>(0, lim));
+    if (out.max_steps == 0 || draft_tokens.empty()) {
+        return out;
+    }
+    const int avail = std::min<int>(out.max_steps, static_cast<int>(draft_tokens.size()));
+    for (int i = 0; i < avail; ++i) {
+        out.emitted_drafts = i + 1;
+        if (eos_token >= 0 && draft_tokens[static_cast<std::size_t>(i)] == eos_token) {
+            out.eos_truncated = true;
+            out.eos_index = i;
+            break;
+        }
+    }
+    return out;
 }
 
 // =============================================================================
@@ -298,28 +510,51 @@ inline void verify_exact_rejection_marginal(const std::vector<double>& p,
                                             const std::vector<double>& q,
                                             double& out_delta_kld,
                                             double& out_max_abs_diff) {
+    out_delta_kld = 0.0;
+    out_max_abs_diff = 0.0;
+    if (p.empty() || p.size() != q.size()) {
+        return;
+    }
     const std::size_t vocab = p.size();
+    std::vector<double> pn(vocab, 0.0);
+    std::vector<double> qn(vocab, 0.0);
+    double p_sum = 0.0;
+    double q_sum = 0.0;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        pn[i] = (std::isfinite(p[i]) && p[i] > 0.0) ? p[i] : 0.0;
+        qn[i] = (std::isfinite(q[i]) && q[i] > 0.0) ? q[i] : 0.0;
+        p_sum += pn[i];
+        q_sum += qn[i];
+    }
+    if (p_sum <= 0.0 || q_sum <= 0.0) {
+        return;
+    }
+    for (std::size_t i = 0; i < vocab; ++i) {
+        pn[i] /= p_sum;
+        qn[i] /= q_sum;
+    }
+
     double alpha = 0.0;
     double z_residual = 0.0;
     std::vector<double> residual(vocab, 0.0);
 
     for (std::size_t i = 0; i < vocab; ++i) {
-        alpha += std::min(p[i], q[i]);
-        residual[i] = std::max(0.0, p[i] - q[i]);
+        alpha += std::min(pn[i], qn[i]);
+        residual[i] = std::max(0.0, pn[i] - qn[i]);
         z_residual += residual[i];
     }
 
     double kld = 0.0;
     double max_diff = 0.0;
     for (std::size_t i = 0; i < vocab; ++i) {
-        const double accept_prob = (q[i] > 0.0) ? std::min(1.0, p[i] / q[i]) : 0.0;
-        const double p_accept = q[i] * accept_prob;
+        const double accept_prob = (qn[i] > 0.0) ? std::min(1.0, pn[i] / qn[i]) : 0.0;
+        const double p_accept = qn[i] * accept_prob;
         const double p_resample = (z_residual > 0.0) ? (1.0 - alpha) * (residual[i] / z_residual) : 0.0;
         const double p_out = p_accept + p_resample;
 
-        max_diff = std::max(max_diff, std::abs(p_out - p[i]));
-        if (p[i] > 0.0 && p_out > 0.0) {
-            kld += p[i] * std::log(p[i] / p_out);
+        max_diff = std::max(max_diff, std::abs(p_out - pn[i]));
+        if (pn[i] > 0.0 && p_out > 0.0) {
+            kld += pn[i] * std::log(pn[i] / p_out);
         }
     }
 
@@ -337,6 +572,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     uint64_t seed = 20261206ULL) {
     RejectionSamplingResult res{};
     res.total_steps = num_steps;
+    const int n_eff = std::max(0, n_max);
 
     // Construct a realistic peaked target distribution p over vocab size V=16
     constexpr std::size_t kVocab = 16;
@@ -356,7 +592,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     for (std::size_t i = 0; i < kVocab; ++i) {
         shifted[i] = p[(i + 5) % kVocab];
     }
-    const double mix = std::clamp(target_draft_overlap, 0.1, 0.99);
+    const double mix = std::clamp(std::isfinite(target_draft_overlap) ? target_draft_overlap : 0.80, 0.1, 0.99);
     std::vector<double> q(kVocab, 0.0);
     double q_sum = 0.0;
     for (std::size_t i = 0; i < kVocab; ++i) {
@@ -369,6 +605,12 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
 
     // 1. Exact analytical proof: p_out == p => Delta-KLD == 0.0
     verify_exact_rejection_marginal(p, q, res.exact_analytical_delta_kld, res.max_marginal_abs_diff);
+
+    if (num_steps == 0) {
+        res.mean_accepted_tokens_per_step = 1.0;
+        res.simulated_speedup = 1.0;
+        return res;
+    }
 
     // Precompute residual distribution norm(max(0, p - q))
     std::vector<double> residual(kVocab, 0.0);
@@ -401,7 +643,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
         int accepted_in_block = 0;
         bool rejected = false;
 
-        for (int pos = 0; pos < n_max; ++pos) {
+        for (int pos = 0; pos < n_eff; ++pos) {
             const std::size_t draft_tok = dist_q(rng);
             ++total_draft_proposed;
 
@@ -421,7 +663,7 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
         }
 
         if (!rejected) {
-            // All n_max draft tokens accepted => draw 1 bonus token from p
+            // All n_eff draft tokens accepted (or n_eff == 0 vanilla) => draw 1 bonus token from p
             const std::size_t bonus_tok = dist_p(rng);
             ++emp_counts[bonus_tok];
         }
@@ -447,8 +689,10 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
     }
     res.empirical_tv_distance = 0.5 * tv;
 
-    res.simulated_speedup = compute_spec_speedup(
-        res.mean_accepted_tokens_per_step, draft_pass_ratio, verify_overhead);
+    res.simulated_speedup = (n_eff > 0)
+                                ? compute_spec_speedup(
+                                      res.mean_accepted_tokens_per_step, draft_pass_ratio, verify_overhead)
+                                : 1.0;
 
     return res;
 }
