@@ -1,5 +1,6 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/core/gfx11_extra.hpp"
+#include "strata/core/qwen4_27b_dense_planner.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
@@ -11,6 +12,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +39,37 @@ constexpr uint64_t kAllocGranule = 2ull << 20;
 constexpr uint64_t kSmallAlloc = 1ull << 20;
 uint64_t alloc_bytes(uint64_t bytes) {
     return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
+}
+
+// Opt-in Qwen4-27B Dense 100%-VRAM fast-path guard (strictly default OFF => zero behavior change).
+bool qwen4_27b_dense_vram_guard_enabled() noexcept {
+    if (qwen4_27b_dense_planner_enabled()) return true;
+    const char* raw = std::getenv("STRATA_PR18_PACK");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) return false;
+            ++a; ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(raw, "gold") || eq_ci(raw, "silver");
+}
+
+double qwen4_27b_safe_hip_cap_mib() noexcept {
+    if (const char* cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB"); cap_env != nullptr && cap_env[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(cap_env, &end, 10);
+        if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
+            return static_cast<double>(mib);
+        }
+    }
+    return kQwen427BDenseSafeHipCapMiB;
+}
+
+constexpr bool is_forbidden_iq2_gguf_type(uint32_t gguf_type) noexcept {
+    // GGML IQ2_XXS (16), IQ2_XS (17), IQ2_S (22) are forbidden under Fixed-Baseline KLD policy.
+    return gguf_type == 16u || gguf_type == 17u || gguf_type == 22u;
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 bool in_range(const std::string& name) {
@@ -148,7 +181,11 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
         uint8_t* o = out.data() + b * 34;
         const uint16_t hb = half_bits(d);
         std::memcpy(o, &hb, 2);
-        for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(x[b * 32 + j] * id);
+        for (int j = 0; j < 32; ++j) {
+            const float scaled = x[b * 32 + j] * id;
+            const float clamped = std::isfinite(scaled) ? (std::max)(-127.0f, (std::min)(127.0f, scaled)) : 0.0f;
+            o[2 + j] = (uint8_t) (int8_t) std::lround(clamped);
+        }
     }
     return out;
 }
@@ -168,7 +205,11 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
             uint8_t* o = out.data() + b * 34;
             const uint16_t hb = half_bits(d);
             std::memcpy(o, &hb, 2);
-            for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+            for (int j = 0; j < 32; ++j) {
+                const float scaled = v[j] * id;
+                const float clamped = std::isfinite(scaled) ? (std::max)(-127.0f, (std::min)(127.0f, scaled)) : 0.0f;
+                o[2 + j] = (uint8_t) (int8_t) std::lround(clamped);
+            }
         }
     };
     const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
@@ -334,6 +375,7 @@ void NativeDense::release() {
     packed_keys_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
+    allocated_ = 0;
 }
 
 uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
@@ -360,6 +402,26 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+        const bool dense_27b_guard = qwen4_27b_dense_vram_guard_enabled();
+        Qwen427BDenseConfig dense_guard_cfg{};
+        dense_guard_cfg.enabled = dense_27b_guard;
+        dense_guard_cfg.safe_hip_cap_mib = qwen4_27b_safe_hip_cap_mib();
+        const Qwen427BDensePlanner dense_guard_planner(dense_guard_cfg);
+        auto check_dense_vram_guard = [&](uint64_t next_alloc_bytes, const std::string& tname) -> bool {
+            if (!dense_27b_guard) return true;
+            const double projected_mib = static_cast<double>(allocated + next_alloc_bytes) / 1048576.0;
+            if (!dense_guard_planner.can_fit_100pct_vram(projected_mib, 0.0)) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf,
+                              "native dense (Qwen4-27B 100%%-VRAM guard): %s would reach %.1f MiB (+ %.0f MiB HIP scratch), "
+                              "exceeding Safe HIP Cap %.0f MiB",
+                              tname.c_str(), projected_mib, dense_guard_cfg.hip_runtime_scratch_mib,
+                              dense_guard_cfg.safe_hip_cap_mib);
+                err = buf;
+                return false;
+            }
+            return true;
+        };
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -464,8 +526,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
+                if (dense_27b_guard && is_forbidden_iq2_gguf_type(tensor.type)) {
+                    err = "native dense (Qwen4-27B Fixed-Baseline KLD guard): IQ2 quantization is forbidden for " +
+                          tensor.name;
+                    return false;
+                }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
+                if (!check_dense_vram_guard(alloc_bytes(bytes), tensor.name)) return false;
                 const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
