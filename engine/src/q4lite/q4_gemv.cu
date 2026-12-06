@@ -250,6 +250,19 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
         return;
     }
     if constexpr (NT <= 4) {
+#if defined(STRATA_USE_HIP)
+        if constexpr (NT >= 2) {
+            const int nsb_hip = K / 256;
+            if (nsb_hip >= 16 && rows >= 1024) {
+                k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+                return;
+            }
+            if (rows >= 4096 && nsb_hip >= 4 && nsb_hip < 16) {
+                k_s8_nt<2, NT, 2, true><<<(rows + 3) / 4, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+                return;
+            }
+        }
+#endif
     if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
@@ -267,6 +280,19 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
         return;
     }
     if constexpr (NT <= 4) {
+#if defined(STRATA_USE_HIP)
+        if constexpr (NT >= 2) {
+            const int nsb_hip = K / 256;
+            if (nsb_hip >= 16 && rows >= 1024) {
+                k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+                return;
+            }
+            if (rows >= 4096 && nsb_hip >= 4 && nsb_hip < 16) {
+                k_s8_nt<2, NT, 2, false><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+                return;
+            }
+        }
+#endif
     if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);

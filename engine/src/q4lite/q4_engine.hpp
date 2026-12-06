@@ -7,6 +7,7 @@
 #pragma once
 
 #include "q4_model.hpp"
+#include "q4_spec.hpp"
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <cuda_runtime.h>
@@ -111,6 +112,7 @@ public:
     // count and calls spec_commit_keep: lossless speculative SAMPLING with the greedy drafts as point-mass proposals, penalties and filters applied on the host)
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
+    bool spec_logits_filtered(gpu::FilteredLogitsRow* host, int N, float margin, std::string& err);   // blocking: GPU-filtered candidate rows (N <= 16) via pinned D2H
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };

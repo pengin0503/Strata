@@ -72,6 +72,7 @@ public:
     // ExpertStager: the experts of layer il selected by d_ridx that live on the drive are read into the pinned ring and the slab table points at them (synchronises s)
     bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override;
     bool has_ssd() const;
+    bool has_rescue_ring() const;
     bool tick(int n_tokens, cudaStream_t s, std::string& err) override;   // ExpertTracker
     uint64_t pinned_bytes() const;            // pinned RAM the tier holds: the host copy of the experts plus the ring of the SSD tier
 
