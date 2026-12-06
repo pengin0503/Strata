@@ -1,0 +1,246 @@
+#pragma once
+
+// Target repo path: engine/include/strata/core/rdna3_infinity_cache_expert_pin.hpp
+// Wave M Package M1: AMD Radeon RX 7800 XT (gfx1101) 64 MiB Infinity Cache (MALL)
+// Lossless (Delta-KLD = 0.0) Cache-Policy Pinning & Non-Temporal Streaming Bypass.
+//
+// Strictly opt-in, default OFF via environment variable STRATA_RDNA3_MALL_PIN=1.
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace strata {
+namespace core {
+
+inline constexpr const char* kEnvRdna3MallPin = "STRATA_RDNA3_MALL_PIN";
+
+inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+inline constexpr uint64_t kRx7800XtMallTotalBytes = 64ULL * kMiB;
+inline constexpr uint64_t kRx7800XtDefaultMallPinBudgetBytes = 48ULL * kMiB;
+inline constexpr uint64_t kRx7800XtSafeHipVramCapMiB = 14848ULL;
+inline constexpr double kRx7800XtGddr6BandwidthGBs = 624.0;
+inline constexpr double kRx7800XtMallEffectiveBandwidthGBs = 2100.0;
+
+enum class MallCachePolicy : uint8_t {
+    DefaultUnhinted = 0,
+    TemporalMallPin = 1,
+    NonTemporalBypass = 2
+};
+
+struct Rdna3CacheFlags {
+    uint8_t glc = 0;
+    uint8_t slc = 0;
+    bool bypass_mall = false;
+};
+
+inline constexpr Rdna3CacheFlags cache_flags_for(MallCachePolicy policy) noexcept {
+    switch (policy) {
+        case MallCachePolicy::TemporalMallPin:
+            return Rdna3CacheFlags{0, 0, false};
+        case MallCachePolicy::NonTemporalBypass:
+            return Rdna3CacheFlags{0, 1, true};
+        case MallCachePolicy::DefaultUnhinted:
+        default:
+            return Rdna3CacheFlags{0, 0, false};
+    }
+}
+
+enum class TensorRole : uint8_t {
+    SharedExpert = 0,
+    RouterWeights = 1,
+    AttentionQkvO = 2,
+    RoutedExpert = 3,
+    ColdInfrequentWeight = 4
+};
+
+inline constexpr uint8_t role_priority(TensorRole role) noexcept {
+    switch (role) {
+        case TensorRole::SharedExpert: return 0;
+        case TensorRole::RouterWeights: return 1;
+        case TensorRole::AttentionQkvO: return 2;
+        case TensorRole::RoutedExpert: return 3;
+        case TensorRole::ColdInfrequentWeight:
+        default: return 4;
+    }
+}
+
+struct MallTensorDescriptor {
+    uint32_t tensor_id = 0;
+    uint32_t layer_id = 0;
+    TensorRole role = TensorRole::RoutedExpert;
+    uint64_t size_bytes = 0;
+    double access_probability = 0.0;
+};
+
+struct MallPolicyAssignment {
+    uint32_t tensor_id = 0;
+    uint32_t layer_id = 0;
+    TensorRole role = TensorRole::RoutedExpert;
+    uint64_t size_bytes = 0;
+    MallCachePolicy policy = MallCachePolicy::DefaultUnhinted;
+    Rdna3CacheFlags flags{};
+    bool pinned_in_mall = false;
+};
+
+struct Rdna3MallConfig {
+    uint64_t total_mall_bytes = kRx7800XtMallTotalBytes;
+    uint64_t safe_pin_budget_bytes = kRx7800XtDefaultMallPinBudgetBytes;
+    uint64_t safe_hip_vram_cap_mib = kRx7800XtSafeHipVramCapMiB;
+    double gddr6_bandwidth_gbs = kRx7800XtGddr6BandwidthGBs;
+    double mall_bandwidth_gbs = kRx7800XtMallEffectiveBandwidthGBs;
+    double decode_memory_bound_fraction = 0.85;
+};
+
+struct MallPlanSummary {
+    bool enabled = false;
+    double delta_kld = 0.0;
+    uint64_t total_mall_bytes = kRx7800XtMallTotalBytes;
+    uint64_t mall_pin_budget_bytes = kRx7800XtDefaultMallPinBudgetBytes;
+    uint64_t reserved_activation_kv_bytes = 0;
+    uint64_t pinned_working_set_bytes = 0;
+    uint64_t bypassed_bytes = 0;
+    std::size_t pinned_tensor_count = 0;
+    std::size_t bypassed_tensor_count = 0;
+    double expected_bytes_read_per_token = 0.0;
+    double mall_hit_bytes_per_token = 0.0;
+    double mall_traffic_fraction = 0.0;
+    double baseline_gddr6_bw_gbs = kRx7800XtGddr6BandwidthGBs;
+    double effective_aggregate_bw_gbs = kRx7800XtGddr6BandwidthGBs;
+    double bandwidth_uplift_ratio = 1.0;
+    double mtp_off_decode_speedup = 1.0;
+    std::vector<MallPolicyAssignment> assignments;
+};
+
+inline bool is_rdna3_mall_pin_enabled() noexcept {
+    const char* env_val = std::getenv(kEnvRdna3MallPin);
+    return (env_val != nullptr) && (std::strcmp(env_val, "1") == 0);
+}
+
+class Rdna3InfinityCacheExpertPinPlanner {
+public:
+    explicit Rdna3InfinityCacheExpertPinPlanner(Rdna3MallConfig config = Rdna3MallConfig{}) noexcept
+        : config_(config) {
+        if (config_.safe_pin_budget_bytes > config_.total_mall_bytes) {
+            config_.safe_pin_budget_bytes = config_.total_mall_bytes;
+        }
+    }
+
+    const Rdna3MallConfig& config() const noexcept { return config_; }
+
+    MallPlanSummary plan(const std::vector<MallTensorDescriptor>& tensors) const {
+        return plan_with_gate(tensors, is_rdna3_mall_pin_enabled());
+    }
+
+    MallPlanSummary plan_with_gate(const std::vector<MallTensorDescriptor>& tensors,
+                                   bool enabled) const {
+        MallPlanSummary summary{};
+        summary.enabled = enabled;
+        summary.delta_kld = 0.0;
+        summary.total_mall_bytes = config_.total_mall_bytes;
+        summary.mall_pin_budget_bytes = config_.safe_pin_budget_bytes;
+        summary.reserved_activation_kv_bytes =
+            (config_.total_mall_bytes >= config_.safe_pin_budget_bytes)
+                ? (config_.total_mall_bytes - config_.safe_pin_budget_bytes)
+                : 0ULL;
+        summary.baseline_gddr6_bw_gbs = config_.gddr6_bandwidth_gbs;
+        summary.effective_aggregate_bw_gbs = config_.gddr6_bandwidth_gbs;
+        summary.bandwidth_uplift_ratio = 1.0;
+        summary.mtp_off_decode_speedup = 1.0;
+        summary.assignments.resize(tensors.size());
+
+        if (!enabled) {
+            for (std::size_t i = 0; i < tensors.size(); ++i) {
+                const auto& t = tensors[i];
+                const double prob = std::clamp(t.access_probability, 0.0, 1.0);
+                summary.expected_bytes_read_per_token += static_cast<double>(t.size_bytes) * prob;
+                summary.assignments[i] = MallPolicyAssignment{
+                    t.tensor_id, t.layer_id, t.role, t.size_bytes,
+                    MallCachePolicy::DefaultUnhinted,
+                    cache_flags_for(MallCachePolicy::DefaultUnhinted), false
+                };
+            }
+            return summary;
+        }
+
+        std::vector<std::size_t> order(tensors.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            const auto& ta = tensors[a];
+            const auto& tb = tensors[b];
+            const uint8_t pa = role_priority(ta.role);
+            const uint8_t pb = role_priority(tb.role);
+            if (pa != pb) return pa < pb;
+            if (ta.access_probability != tb.access_probability) return ta.access_probability > tb.access_probability;
+            if (ta.size_bytes != tb.size_bytes) return ta.size_bytes < tb.size_bytes;
+            return ta.tensor_id < tb.tensor_id;
+        });
+
+        uint64_t used_mall_bytes = 0;
+        double total_read_bytes = 0.0;
+        double mall_hit_bytes = 0.0;
+
+        for (std::size_t idx : order) {
+            const auto& t = tensors[idx];
+            const double prob = std::clamp(t.access_probability, 0.0, 1.0);
+            const double expected_read = static_cast<double>(t.size_bytes) * prob;
+            total_read_bytes += expected_read;
+
+            const bool eligible_for_pin =
+                (t.role != TensorRole::ColdInfrequentWeight) &&
+                (t.size_bytes > 0) &&
+                (used_mall_bytes + t.size_bytes <= config_.safe_pin_budget_bytes);
+
+            if (eligible_for_pin) {
+                used_mall_bytes += t.size_bytes;
+                mall_hit_bytes += expected_read;
+                summary.pinned_tensor_count += 1;
+                summary.assignments[idx] = MallPolicyAssignment{
+                    t.tensor_id, t.layer_id, t.role, t.size_bytes,
+                    MallCachePolicy::TemporalMallPin,
+                    cache_flags_for(MallCachePolicy::TemporalMallPin), true
+                };
+            } else {
+                summary.bypassed_bytes += t.size_bytes;
+                summary.bypassed_tensor_count += 1;
+                summary.assignments[idx] = MallPolicyAssignment{
+                    t.tensor_id, t.layer_id, t.role, t.size_bytes,
+                    MallCachePolicy::NonTemporalBypass,
+                    cache_flags_for(MallCachePolicy::NonTemporalBypass), false
+                };
+            }
+        }
+
+        summary.pinned_working_set_bytes = used_mall_bytes;
+        summary.expected_bytes_read_per_token = total_read_bytes;
+        summary.mall_hit_bytes_per_token = mall_hit_bytes;
+
+        if (total_read_bytes > 0.0) {
+            summary.mall_traffic_fraction = std::clamp(mall_hit_bytes / total_read_bytes, 0.0, 1.0);
+            const double gddr6_fraction = 1.0 - summary.mall_traffic_fraction;
+            const double inv_eff_bw =
+                (summary.mall_traffic_fraction / config_.mall_bandwidth_gbs) +
+                (gddr6_fraction / config_.gddr6_bandwidth_gbs);
+            if (inv_eff_bw > 0.0) {
+                summary.effective_aggregate_bw_gbs = 1.0 / inv_eff_bw;
+                summary.bandwidth_uplift_ratio =
+                    summary.effective_aggregate_bw_gbs / config_.gddr6_bandwidth_gbs;
+                const double mem_frac = std::clamp(config_.decode_memory_bound_fraction, 0.0, 1.0);
+                summary.mtp_off_decode_speedup =
+                    1.0 / ((1.0 - mem_frac) + (mem_frac / summary.bandwidth_uplift_ratio));
+            }
+        }
+
+        return summary;
+    }
+
+private:
+    Rdna3MallConfig config_;
+};
+
+}  // namespace core
+}  // namespace strata
