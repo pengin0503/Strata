@@ -234,6 +234,7 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    if (tokens == nullptr || n == 0) return;
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
@@ -249,7 +250,7 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
 int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
-    if (n < 4 || max_k <= 0) return 0;
+    if (out == nullptr || n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
     const Slot* s = find_slot(key_at(cur), false);
     if (s == nullptr) return 0;
@@ -348,7 +349,8 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 }
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
-    if (n_extra <= 0) return propose(max_k, out);
+    if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
+    if (extra == nullptr || n_extra <= 0) return propose(max_k, out);
     // the index holds the history's trigrams only: appended without indexing, the extra tokens just form the suffix
     const size_t n0 = hist_.size();
     hist_.insert(hist_.end(), extra, extra + n_extra);

@@ -121,7 +121,8 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restr
     static_assert(sizeof(part) <= kGfx1101MaxLdsBytes, "gdn_conv_l2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int c = blockIdx.x * S + threadIdx.x;
     const float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    const float4 wv = reinterpret_cast<const float4*>(w)[c];
+    float sum = v0 * wv.x + v1 * wv.y + v2 * wv.z + x * wv.w;
     hist[c * 3] = v1;
     hist[c * 3 + 1] = v2;
     hist[c * 3 + 2] = x;
@@ -167,6 +168,37 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(256, 2) gdn_ab_kernel(const float* __re
     }
 }
 
+// Opt-in STRATA_GDN_AB_SMALLBLK=1 (Delta-KLD=0): 1 Wave32 per block (64 blocks for Qwen4 hv=32) saturating all 60 CUs on gfx1101.
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(32, 4) gdn_ab_smallblk_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                                       const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                                       const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                                       float* __restrict__ beta, int n, int h_v) {
+    const int row = blockIdx.x, lane = threadIdx.x & 31;
+    if (row >= 2 * h_v) return;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? row - h_v : row;
+    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
+    float acc = 0.0f;
+    for (int j = lane; j < n / 8; j += 32) {
+        const uint4 wv = __ldg(w4 + j);
+        const float4 xa = *reinterpret_cast<const float4*>(x + j * 8);
+        const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
+        acc = fmaf(__uint_as_float(wv.x << 16), xa.x, acc); acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, acc);
+        acc = fmaf(__uint_as_float(wv.y << 16), xa.z, acc); acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, acc);
+        acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc); acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
+        acc = fmaf(__uint_as_float(wv.w << 16), xb.z, acc); acc = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, acc);
+    }
+    acc = gdn_wave32_sum(acc);
+    if (lane != 0) return;
+    if (is_beta) {
+        beta[r] = 1.0f / (1.0f + __expf(-acc));
+    } else {
+        const float v = acc + dt[r];
+        const float sp = v > 20.0f ? v : (v < -88.0f ? 0.0f : log1pf(__expf(v)));
+        gate[r] = sp * ssm_a[r];
+    }
+}
+
 }  // namespace
 
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
@@ -186,8 +218,14 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
-                                                                                     beta, n_embd, h_v);
+    static const bool ab_smallblk = [] { const char* e = std::getenv("STRATA_GDN_AB_SMALLBLK"); return e && e[0] == '1'; }();
+    if (ab_smallblk) {
+        gdn_ab_smallblk_kernel<<<(unsigned) (2 * h_v), 32, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
+                                                                                        beta, n_embd, h_v);
+    } else {
+        gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, gate,
+                                                                                         beta, n_embd, h_v);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

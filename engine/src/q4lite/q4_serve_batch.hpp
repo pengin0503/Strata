@@ -140,7 +140,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                                   [&](int t) {
                                       proto("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
-                                      if (in.stop.load()) { finish = "cancel"; return false; }
+                                      // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
+                                      if (in.stop.load()) finish = "cancel";
                                       return true;
                                   },
                                   [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {

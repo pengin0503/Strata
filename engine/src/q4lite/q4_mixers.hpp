@@ -75,6 +75,8 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
+    // Stream-ordered rollback (opt-in STRATA_Q4_EAGER_VERIFY_OPT=1): enqueues commit/rollback on caller stream s without cudaDeviceSynchronize().
+    virtual bool rollback_async(int pos0, int n_keep, cudaStream_t s, std::string& err) { (void)s; return rollback(pos0, n_keep, err); }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers
