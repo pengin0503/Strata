@@ -376,3 +376,11 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - **`128k_needle` (`--prefill 8192`)**: OFF `3,670.46` → ON **`3,677.86 tok/s` (+0.2%, needle `3/3`)**
 - **`p16k` (`--prefill 8192`)**: OFF `3,880.84` → ON `3,834.60` (-1.2%)
 - 判定: **KEEP OPT-IN（デフォルト OFF）** — `--prefill 16384` の長大チャンクで +1.4% かつ `kld=0.0` のため `engine/src/prefill/moe_fused_iq.cu` に opt-in で統合・push 済み。
+
+### 2026-12-06 Step 14 — Track 4 upstream #8213 (`make_profile.py` Knapsack `hits/byte` プロファイル) 実測完了
+- 証拠: `K:\Strata\bench-results\step14_knapsack.log`, `K:\Strata\bench-results\step14_knapsack\summary.json`（16/16 `rc=0`、`top1=True`、128K/256K `needle 3/3`）
+- `terminal/tools/make_profile.py` + `test_make_profile.py` に upstream #8213 (`--gguf` / `--layer-bytes` / `--audit`) をクリーン適用（10/10 PASS）、46 トレースから `expert-profile-q4lite-knapsack.bin` を生成して `freq` vs `knapsack` を直接比較:
+  - **32K**: `ja` 112.28 vs 105.12 (-6.4%), `code` 139.31 vs 132.56 (-4.8%), `p16k` pf 3,930.57 vs 3,817.36 / dec 144.42 vs 126.32
+  - **128K `needle_96k`**: pf 3,693.89 vs 3,598.76 / dec 101.18 vs 98.87 (`3/3`)
+  - **256K `needle_192k`**: pf 3,180.90 vs 3,152.66 / dec **89.61 → 92.75 tok/s (+3.5%, `3/3`)**
+- 判定: `strata.exe` の固定スロットサイズ実装では 32K/128K で `freq` が優位なため、**推奨プロファイルは `expert-profile-q4lite-freq.bin` を維持**（256K decode +3.5% 用 opt-in として `knapsack` を記録）。`make_profile.py` ツール拡張は `rx7800xt-opt` に統合・push 済み。
