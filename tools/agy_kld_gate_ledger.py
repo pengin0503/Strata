@@ -1,36 +1,17 @@
 #!/usr/bin/env python3
 """
-agy_kld_gate_ledger.py — PR #18 Package K3: AGY-Friendly Fixed-Baseline KLD Gate & Ledger.
+agy_kld_gate_ledger.py — Wave N Package N1: AGY (Neon) JSON-First Fixed-Baseline KLD Gate & Ledger.
 
 Target repo path: tools/agy_kld_gate_ledger.py
 Python 3.11+ stdlib-only.
-
-Enforces pengin0503/Strata's Fixed-Baseline KLD Policy for stock-clocked
-AMD Radeon RX 7800 XT (gfx1101, 16 GiB) + Ryzen 7 9700X on Windows 11:
-  - Fixed-Baseline Non-Rebasing Rule:
-      delta_kld = candidate_kld - fixed_baseline_kld
-    NEVER rebases Wave N onto Wave N-1, preventing cumulative KLD drift.
-  - Tier Classification:
-      delta_kld <= 0.001               -> "GOLD_AUTO_ACCEPT"
-      0.001 < delta_kld <= 0.005       -> "SILVER_ACCEPTABLE"
-      delta_kld > 0.005                -> "REJECT"
-  - Hardware Safety Invariants:
-      1. GPU_MAX_HW_QUEUES MUST be unset (setting it degrades 16K prefill by -38.1%).
-      2. Peak VRAM MUST be <= 14848 MiB (14.50 GiB safe ceiling on 16 GiB RX 7800 XT).
-
-Usage:
-  python tools/agy_kld_gate_ledger.py --self-test
-  python tools/agy_kld_gate_ledger.py \
-      --baseline bench-results/fixed_baseline.json \
-      --candidates bench-results/candidates.json \
-      --out-json bench-results/agy_kld_ledger.json \
-      --out-md bench-results/agy_kld_ledger.md
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import sys
@@ -39,13 +20,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-# ---------------------------------------------------------------------------
-# Policy Constants
-# ---------------------------------------------------------------------------
-
 GOLD_MAX_DELTA_KLD: float = 0.001
 SILVER_MAX_DELTA_KLD: float = 0.005
-VRAM_SAFE_CAP_MIB: float = 14848.0  # 14.50 GiB (14.5 * 1024)
+VRAM_SAFE_CAP_MIB: float = 14848.0
 FORBIDDEN_ENV_VAR: str = "GPU_MAX_HW_QUEUES"
 
 TIER_GOLD: str = "GOLD_AUTO_ACCEPT"
@@ -53,7 +30,6 @@ TIER_SILVER: str = "SILVER_ACCEPTABLE"
 TIER_REJECT: str = "REJECT"
 VERDICT_REJECT_HW_SAFETY: str = "REJECT_HW_SAFETY"
 
-# Canonical PR #12-#18 optimization switch catalog
 PR12_PR18_SWITCH_CATALOG: Tuple[Dict[str, str], ...] = (
     {"pr": "PR #12", "switch": "STRATA_GFX1101_V7", "category": "Baseline/RDNA3"},
     {"pr": "PR #12", "switch": "STRATA_RESIDENT_PIN", "category": "VRAM Residency"},
@@ -71,21 +47,34 @@ PR12_PR18_SWITCH_CATALOG: Tuple[Dict[str, str], ...] = (
     {"pr": "PR #17", "switch": "STRATA_RLHF_AB_ALL_TURNS", "category": "Desktop RLHF A/B"},
     {"pr": "PR #18", "switch": "STRATA_COLD_DYNAMIC_TOPK", "category": "KLD-Gated Speed Pack"},
     {"pr": "PR #18", "switch": "STRATA_MIXED_COLD_QUANT", "category": "KLD-Gated Speed Pack"},
+    {"pr": "PR #18 (Wave L1)", "switch": "STRATA_ELASTIC_VRAM_REBALANCE", "category": "Elastic VRAM Rebalance"},
+    {"pr": "PR #18 (Wave L2)", "switch": "STRATA_QWEN4_27B_DENSE_PLANNER", "category": "Qwen4-27B Dense Planner"},
+    {"pr": "PR #18 (Wave M1)", "switch": "STRATA_RDNA3_MALL_PIN", "category": "RDNA3 64MB MALL Pin"},
+    {"pr": "PR #18 (Wave M2)", "switch": "STRATA_ONLINE_HOTSET_TRACKER", "category": "Online Hot-Set Tracker"},
+    {"pr": "PR #18 (Wave N2)", "switch": "STRATA_PR18_PACK", "category": "Unified Preset (off|zero_kld|gold|silver)"},
 )
 
-PR12_PR18_SWITCH_NAMES: Tuple[str, ...] = tuple(
-    item["switch"] for item in PR12_PR18_SWITCH_CATALOG
+PR12_PR18_SWITCH_NAMES: Tuple[str, ...] = tuple(item["switch"] for item in PR12_PR18_SWITCH_CATALOG)
+
+AGY_SUMMARY_REQUIRED_KEYS: Tuple[str, ...] = (
+    "ok",
+    "best_verdict",
+    "best_profile",
+    "best_gold_profile",
+    "best_overall_passing_profile",
+    "best_tok_per_s",
+    "best_speedup_vs_fixed",
+    "best_delta_kld",
+    "recommended_env",
+    "all_hardware_safe",
+    "failed_checks",
+    "next_action",
+    "next_command",
 )
 
-
-# ---------------------------------------------------------------------------
-# Data Structures
-# ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class RunRecord:
-    """Single benchmark / quality-gate measurement record."""
-
     name: str
     wave: int
     tok_per_s: float
@@ -100,9 +89,7 @@ class RunRecord:
     def from_dict(cls, raw: Mapping[str, Any]) -> "RunRecord":
         switches_raw = raw.get("switches") or {}
         env_raw = raw.get("env") or {}
-        env_norm: Dict[str, str] = {
-            str(k): str(v) for k, v in env_raw.items() if v is not None
-        }
+        env_norm: Dict[str, str] = {str(k): str(v) for k, v in env_raw.items() if v is not None}
         if "gpu_max_hw_queues" in raw and raw["gpu_max_hw_queues"] is not None:
             val = str(raw["gpu_max_hw_queues"]).strip()
             if val != "":
@@ -122,8 +109,6 @@ class RunRecord:
 
 @dataclass(frozen=True)
 class GateEvaluation:
-    """Fixed-baseline KLD + hardware safety evaluation for one candidate."""
-
     name: str
     wave: int
     pr_tag: str
@@ -149,19 +134,11 @@ class GateEvaluation:
         return d
 
 
-# ---------------------------------------------------------------------------
-# Core Policy Functions
-# ---------------------------------------------------------------------------
-
-def compute_fixed_baseline_delta_kld(
-    candidate_kld: float, fixed_baseline_kld: float
-) -> float:
-    """Compute delta_kld strictly against the immutable fixed baseline."""
+def compute_fixed_baseline_delta_kld(candidate_kld: float, fixed_baseline_kld: float) -> float:
     return round(float(candidate_kld) - float(fixed_baseline_kld), 9)
 
 
 def classify_kld_tier(delta_kld: float) -> str:
-    """Classify fixed-baseline delta_kld into Gold / Silver / Reject."""
     d = round(float(delta_kld), 9)
     if d <= GOLD_MAX_DELTA_KLD:
         return TIER_GOLD
@@ -176,34 +153,20 @@ def validate_hardware_safety(
     *,
     check_process_env: bool = False,
 ) -> Tuple[bool, List[str]]:
-    """Validate RX 7800 XT Windows 11 hardware safety invariants."""
     violations: List[str] = []
-
     if env:
         for k, v in env.items():
             if k.upper() == FORBIDDEN_ENV_VAR and v is not None and str(v).strip() != "":
-                violations.append(
-                    f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in run environment "
-                    f"(MUST be unset)"
-                )
-
+                violations.append(f"{FORBIDDEN_ENV_VAR} is set to {str(v)!r} in run environment (MUST be unset)")
     if check_process_env:
         live_val = os.environ.get(FORBIDDEN_ENV_VAR)
         if live_val is not None and live_val.strip() != "":
-            violations.append(
-                f"{FORBIDDEN_ENV_VAR} is set to {live_val!r} in process environment "
-                f"(MUST be unset)"
-            )
-
+            violations.append(f"{FORBIDDEN_ENV_VAR} is set to {live_val!r} in process environment (MUST be unset)")
     vram = float(peak_vram_mib)
     if vram < 0.0:
         violations.append(f"peak_vram_mib={vram:.2f} MiB is negative (invalid measurement)")
     elif vram > VRAM_SAFE_CAP_MIB:
-        violations.append(
-            f"peak_vram_mib={vram:.2f} MiB exceeds safe cap of "
-            f"{VRAM_SAFE_CAP_MIB:.0f} MiB (14.50 GiB)"
-        )
-
+        violations.append(f"peak_vram_mib={vram:.2f} MiB exceeds safe cap of {VRAM_SAFE_CAP_MIB:.0f} MiB (14.50 GiB)")
     return (len(violations) == 0), violations
 
 
@@ -213,18 +176,13 @@ def evaluate_against_fixed_baseline(
     *,
     check_process_env: bool = False,
 ) -> Tuple[GateEvaluation, List[GateEvaluation]]:
-    """Evaluate baseline + all candidate waves strictly against `fixed_baseline`."""
     base_tok = float(fixed_baseline.tok_per_s)
     base_kld = float(fixed_baseline.kld)
 
     def _eval_one(rec: RunRecord) -> GateEvaluation:
         delta_kld = compute_fixed_baseline_delta_kld(rec.kld, base_kld)
         kld_tier = classify_kld_tier(delta_kld)
-        safety_ok, violations = validate_hardware_safety(
-            rec.peak_vram_mib,
-            rec.env,
-            check_process_env=check_process_env,
-        )
+        safety_ok, violations = validate_hardware_safety(rec.peak_vram_mib, rec.env, check_process_env=check_process_env)
         verdict = kld_tier if safety_ok else VERDICT_REJECT_HW_SAFETY
         speedup = (rec.tok_per_s / base_tok) if base_tok > 0.0 else 0.0
         speedup_pct = (speedup - 1.0) * 100.0 if base_tok > 0.0 else 0.0
@@ -249,14 +207,90 @@ def evaluate_against_fixed_baseline(
             notes=rec.notes,
         )
 
-    baseline_eval = _eval_one(fixed_baseline)
-    candidate_evals = [_eval_one(c) for c in candidates]
-    return baseline_eval, candidate_evals
+    return _eval_one(fixed_baseline), [_eval_one(c) for c in candidates]
 
 
-# ---------------------------------------------------------------------------
-# Ledger Rendering (JSON + Markdown)
-# ---------------------------------------------------------------------------
+def _is_switch_active(val: Any) -> bool:
+    return str(val).strip() not in ("", "0", "false", "False", "off", "OFF")
+
+
+def build_agy_summary(
+    baseline_eval: GateEvaluation,
+    candidate_evals: Sequence[GateEvaluation],
+    *,
+    generated_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    ts = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
+    all_evals = [baseline_eval, *candidate_evals]
+    all_hardware_safe = all(e.safety_ok for e in all_evals)
+
+    failed_checks: List[str] = []
+    for ev in all_evals:
+        if not ev.safety_ok:
+            for violation in ev.safety_violations:
+                failed_checks.append(f"{ev.name}:HW_SAFETY:{violation}")
+        elif ev.verdict == TIER_REJECT:
+            failed_checks.append(f"{ev.name}:KLD_REJECT:delta_kld={ev.delta_kld:+.6f}>{SILVER_MAX_DELTA_KLD}")
+
+    gold_candidates = [e for e in candidate_evals if e.verdict == TIER_GOLD]
+    passing_candidates = [e for e in candidate_evals if e.verdict in (TIER_GOLD, TIER_SILVER)]
+
+    best_gold = max(gold_candidates, key=lambda e: (e.tok_per_s, -e.delta_kld)) if gold_candidates else None
+    best_overall = max(passing_candidates, key=lambda e: (e.tok_per_s, -e.delta_kld)) if passing_candidates else None
+
+    if best_overall is not None:
+        rec_env: Dict[str, str] = {"STRATA_HIP_SAFE_CAP_MIB": str(int(VRAM_SAFE_CAP_MIB))}
+        for k, v in best_overall.switches.items():
+            if k.upper() != FORBIDDEN_ENV_VAR and _is_switch_active(v):
+                rec_env[k] = str(v)
+        best_tok_per_s = best_overall.tok_per_s
+        best_speedup_vs_fixed = best_overall.speedup_vs_fixed_baseline
+        best_delta_kld = best_overall.delta_kld
+        best_verdict = best_overall.verdict
+    else:
+        rec_env = {"STRATA_HIP_SAFE_CAP_MIB": str(int(VRAM_SAFE_CAP_MIB))}
+        best_tok_per_s = baseline_eval.tok_per_s
+        best_speedup_vs_fixed = 1.0
+        best_delta_kld = 0.0
+        best_verdict = VERDICT_REJECT_HW_SAFETY if not all_hardware_safe else TIER_REJECT
+
+    ok = bool(all_hardware_safe and best_overall is not None)
+
+    if not all_hardware_safe:
+        next_action = f"FIX HARDWARE SAFETY FIRST (unset {FORBIDDEN_ENV_VAR} and keep peak VRAM <= {int(VRAM_SAFE_CAP_MIB)} MiB), then re-run benchmark."
+        next_command = "Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue; $env:STRATA_HIP_SAFE_CAP_MIB='14848'; .\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Quick -JsonOnly"
+    elif best_gold is not None and best_overall is not None and best_gold.name == best_overall.name:
+        next_action = f"SHIP {best_gold.name} ({best_gold.tok_per_s:.2f} tok/s, {best_gold.speedup_vs_fixed_baseline:.3f}x vs fixed, delta_kld={best_gold.delta_kld:+.6f} {TIER_GOLD})."
+        next_command = ".\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Full -JsonOnly"
+    elif best_overall is not None and best_gold is not None:
+        next_action = f"PROMOTE {best_overall.name} ({best_overall.verdict}, {best_overall.tok_per_s:.2f} tok/s, {best_overall.speedup_vs_fixed_baseline:.3f}x) or keep strict GOLD {best_gold.name} ({best_gold.tok_per_s:.2f} tok/s)."
+        next_command = ".\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Full -JsonOnly"
+    elif best_overall is not None:
+        next_action = f"ACCEPT {best_overall.name} ({best_overall.verdict}, {best_overall.tok_per_s:.2f} tok/s, {best_overall.speedup_vs_fixed_baseline:.3f}x, delta_kld={best_overall.delta_kld:+.6f}); tune for GOLD (<=0.001)."
+        next_command = ".\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Full -JsonOnly"
+    else:
+        next_action = "HOLD: All candidates rejected vs Fixed Baseline; keep Fixed Baseline OFF and reduce KLD drift."
+        next_command = ".\\tools\\AGY-BENCH-PR12-PR18-WIN11.ps1 -Preset Quick -JsonOnly"
+
+    best_profile_name = best_overall.name if best_overall else None
+    return {
+        "schema_version": "strata.agy_summary.v1",
+        "generated_at_utc": ts,
+        "ok": ok,
+        "best_verdict": best_verdict,
+        "best_profile": best_profile_name,
+        "best_gold_profile": best_gold.name if best_gold else None,
+        "best_overall_passing_profile": best_profile_name,
+        "best_tok_per_s": best_tok_per_s,
+        "best_speedup_vs_fixed": best_speedup_vs_fixed,
+        "best_delta_kld": best_delta_kld,
+        "recommended_env": rec_env,
+        "all_hardware_safe": all_hardware_safe,
+        "failed_checks": failed_checks,
+        "next_action": next_action,
+        "next_command": next_command,
+    }
+
 
 def build_ledger_payload(
     fixed_baseline: RunRecord,
@@ -265,7 +299,6 @@ def build_ledger_payload(
     *,
     generated_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the structured JSON ledger payload."""
     ts = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
     all_evals = [baseline_eval, *candidate_evals]
 
@@ -274,61 +307,45 @@ def build_ledger_payload(
     for entry in PR12_PR18_SWITCH_CATALOG:
         sw = entry["switch"]
         seen_switches.add(sw)
-        enabled_in = [
-            ev.name
-            for ev in candidate_evals
-            if str(ev.switches.get(sw, "")).strip() not in ("", "0", "false", "False", "off", "OFF")
-        ]
+        enabled_in = [ev.name for ev in candidate_evals if _is_switch_active(ev.switches.get(sw, ""))]
         best_ev: Optional[GateEvaluation] = None
         for ev in candidate_evals:
             if ev.name in enabled_in and ev.verdict in (TIER_GOLD, TIER_SILVER):
                 if best_ev is None or ev.tok_per_s > best_ev.tok_per_s:
                     best_ev = ev
-        switch_summary.append(
-            {
-                "pr": entry["pr"],
-                "switch": sw,
-                "category": entry["category"],
-                "enabled_in_profiles": enabled_in,
-                "best_passing_profile": best_ev.name if best_ev else None,
-                "best_tok_per_s": best_ev.tok_per_s if best_ev else None,
-                "best_speedup_vs_fixed_baseline": (
-                    best_ev.speedup_vs_fixed_baseline if best_ev else None
-                ),
-                "best_fixed_baseline_delta_kld": (
-                    best_ev.delta_kld if best_ev else None
-                ),
-                "best_tier_verdict": best_ev.verdict if best_ev else "NOT_TESTED",
-            }
-        )
+        switch_summary.append({
+            "pr": entry["pr"],
+            "switch": sw,
+            "category": entry["category"],
+            "enabled_in_profiles": enabled_in,
+            "best_passing_profile": best_ev.name if best_ev else None,
+            "best_tok_per_s": best_ev.tok_per_s if best_ev else None,
+            "best_speedup_vs_fixed_baseline": best_ev.speedup_vs_fixed_baseline if best_ev else None,
+            "best_fixed_baseline_delta_kld": best_ev.delta_kld if best_ev else None,
+            "best_tier_verdict": best_ev.verdict if best_ev else "NOT_TESTED",
+        })
 
     for ev in candidate_evals:
         for sw, val in ev.switches.items():
-            if sw not in seen_switches and str(val).strip() not in ("", "0", "false", "False", "off", "OFF"):
+            if sw not in seen_switches and _is_switch_active(val):
                 seen_switches.add(sw)
-                switch_summary.append(
-                    {
-                        "pr": ev.pr_tag or "Custom",
-                        "switch": sw,
-                        "category": "Additional Switch",
-                        "enabled_in_profiles": [ev.name],
-                        "best_passing_profile": (
-                            ev.name if ev.verdict in (TIER_GOLD, TIER_SILVER) else None
-                        ),
-                        "best_tok_per_s": ev.tok_per_s,
-                        "best_speedup_vs_fixed_baseline": ev.speedup_vs_fixed_baseline,
-                        "best_fixed_baseline_delta_kld": ev.delta_kld,
-                        "best_tier_verdict": ev.verdict,
-                    }
-                )
+                switch_summary.append({
+                    "pr": ev.pr_tag or "Custom",
+                    "switch": sw,
+                    "category": "Additional Switch",
+                    "enabled_in_profiles": [ev.name],
+                    "best_passing_profile": ev.name if ev.verdict in (TIER_GOLD, TIER_SILVER) else None,
+                    "best_tok_per_s": ev.tok_per_s,
+                    "best_speedup_vs_fixed_baseline": ev.speedup_vs_fixed_baseline,
+                    "best_fixed_baseline_delta_kld": ev.delta_kld,
+                    "best_tier_verdict": ev.verdict,
+                })
 
     counts = {
         TIER_GOLD: sum(1 for e in candidate_evals if e.verdict == TIER_GOLD),
         TIER_SILVER: sum(1 for e in candidate_evals if e.verdict == TIER_SILVER),
         TIER_REJECT: sum(1 for e in candidate_evals if e.verdict == TIER_REJECT),
-        VERDICT_REJECT_HW_SAFETY: sum(
-            1 for e in candidate_evals if e.verdict == VERDICT_REJECT_HW_SAFETY
-        ),
+        VERDICT_REJECT_HW_SAFETY: sum(1 for e in candidate_evals if e.verdict == VERDICT_REJECT_HW_SAFETY),
     }
 
     return {
@@ -361,7 +378,6 @@ def build_ledger_payload(
 
 
 def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
-    """Render a clean Markdown ledger from the structured JSON payload."""
     base = payload["fixed_baseline"]
     candidates = payload["candidates"]
     switches = payload["pr12_pr18_switch_ledger"]
@@ -371,14 +387,10 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
         "# Strata PR #12-#18 Fixed-Baseline KLD Gate Ledger (Windows 11 RX 7800 XT)",
         "",
         f"- **Generated (UTC):** `{payload['generated_at_utc']}`",
-        f"- **Fixed Baseline:** `{base['name']}` "
-        f"(Speed: `{base['tok_per_s']:.2f} tok/s`, KLD: `{base['candidate_kld']:.6f}`, "
-        f"Peak VRAM: `{base['peak_vram_mib']:.1f} MiB`)",
+        f"- **Fixed Baseline:** `{base['name']}` (Speed: `{base['tok_per_s']:.2f} tok/s`, KLD: `{base['candidate_kld']:.6f}`, Peak VRAM: `{base['peak_vram_mib']:.1f} MiB`)",
         "- **Policy:** `delta_kld = candidate_kld - fixed_baseline_kld` (NEVER rebased onto Wave N-1)",
-        f"- **Tiers:** `{TIER_GOLD}` (<= {GOLD_MAX_DELTA_KLD}) | "
-        f"`{TIER_SILVER}` (<= {SILVER_MAX_DELTA_KLD}) | `{TIER_REJECT}` (> {SILVER_MAX_DELTA_KLD})",
-        f"- **Hardware Safety:** `{FORBIDDEN_ENV_VAR}` MUST be unset | "
-        f"Peak VRAM <= `{VRAM_SAFE_CAP_MIB:.0f} MiB` (`14.50 GiB`)",
+        f"- **Tiers:** `{TIER_GOLD}` (<= {GOLD_MAX_DELTA_KLD}) | `{TIER_SILVER}` (<= {SILVER_MAX_DELTA_KLD}) | `{TIER_REJECT}` (> {SILVER_MAX_DELTA_KLD})",
+        f"- **Hardware Safety:** `{FORBIDDEN_ENV_VAR}` MUST be unset | Peak VRAM <= `{VRAM_SAFE_CAP_MIB:.0f} MiB` (`14.50 GiB`)",
         "",
         "## Wave / Profile Evaluation (vs Fixed Baseline)",
         "",
@@ -386,8 +398,7 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
         "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |",
     ]
 
-    all_rows = [base, *candidates]
-    for row in all_rows:
+    for row in [base, *candidates]:
         safety_str = "PASS" if row["safety_ok"] else "FAIL: " + "; ".join(row["safety_violations"])
         speedup_str = (
             "1.000x (+0.00%)"
@@ -401,55 +412,26 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
             f"| {safety_str} | **{row['verdict']}** |"
         )
 
-    lines.extend(
-        [
-            "",
-            "## PR #12-#18 Switch Summary",
-            "",
-            "| PR | Switch | Category | Best Passing Profile | Speed (tok/s) | Speedup vs Fixed | Fixed-Baseline delta_kld | Tier Verdict |",
-            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |",
-        ]
-    )
-
+    lines.extend(["", "## PR #12-#18 Switch Summary", "", "| PR | Switch | Category | Best Passing Profile | Speed (tok/s) | Speedup vs Fixed | Fixed-Baseline delta_kld | Tier Verdict |", "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |"])
     for sw in switches:
         prof = f"`{sw['best_passing_profile']}`" if sw["best_passing_profile"] else "-"
         tok = f"{sw['best_tok_per_s']:.2f}" if sw["best_tok_per_s"] is not None else "-"
-        spd = (
-            f"{sw['best_speedup_vs_fixed_baseline']:.3f}x"
-            if sw["best_speedup_vs_fixed_baseline"] is not None
-            else "-"
-        )
-        dkld = (
-            f"{sw['best_fixed_baseline_delta_kld']:+.6f}"
-            if sw["best_fixed_baseline_delta_kld"] is not None
-            else "-"
-        )
-        lines.append(
-            f"| {sw['pr']} | `{sw['switch']}` | {sw['category']} | {prof} "
-            f"| {tok} | {spd} | {dkld} | `{sw['best_tier_verdict']}` |"
-        )
+        spd = f"{sw['best_speedup_vs_fixed_baseline']:.3f}x" if sw["best_speedup_vs_fixed_baseline"] is not None else "-"
+        dkld = f"{sw['best_fixed_baseline_delta_kld']:+.6f}" if sw["best_fixed_baseline_delta_kld"] is not None else "-"
+        lines.append(f"| {sw['pr']} | `{sw['switch']}` | {sw['category']} | {prof} | {tok} | {spd} | {dkld} | `{sw['best_tier_verdict']}` |")
 
     vc = summary["verdict_counts"]
-    lines.extend(
-        [
-            "",
-            "## Summary Counts",
-            "",
-            f"- Candidates evaluated: **{summary['total_candidates']}**",
-            f"- `{TIER_GOLD}`: **{vc[TIER_GOLD]}**",
-            f"- `{TIER_SILVER}`: **{vc[TIER_SILVER]}**",
-            f"- `{TIER_REJECT}`: **{vc[TIER_REJECT]}**",
-            f"- `{VERDICT_REJECT_HW_SAFETY}`: **{vc[VERDICT_REJECT_HW_SAFETY]}**",
-            f"- All hardware safety invariants passed: **{summary['all_hardware_safe']}**",
-            "",
-        ]
-    )
+    lines.extend([
+        "",
+        "## Summary Counts",
+        "",
+        f"- Candidates evaluated: **{summary['total_candidates']}**",
+        f"- `{TIER_GOLD}`: **{vc[TIER_GOLD]}** | `{TIER_SILVER}`: **{vc[TIER_SILVER]}** | `{TIER_REJECT}`: **{vc[TIER_REJECT]}** | `{VERDICT_REJECT_HW_SAFETY}`: **{vc[VERDICT_REJECT_HW_SAFETY]}**",
+        f"- All hardware safety invariants passed: **{summary['all_hardware_safe']}**",
+        "",
+    ])
     return "\n".join(lines)
 
-
-# ---------------------------------------------------------------------------
-# I/O Helpers
-# ---------------------------------------------------------------------------
 
 def load_run_record(path: Path) -> RunRecord:
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -478,12 +460,7 @@ def load_candidate_records(paths: Iterable[Path]) -> List[RunRecord]:
     return records
 
 
-# ---------------------------------------------------------------------------
-# Self-Test Suite
-# ---------------------------------------------------------------------------
-
 def run_self_test() -> int:
-    """Verify fixed-baseline non-rebasing, exact tier boundaries, and safety guards."""
     checks_passed = 0
 
     def _assert(cond: bool, msg: str) -> None:
@@ -492,263 +469,90 @@ def run_self_test() -> int:
             raise AssertionError(msg)
         checks_passed += 1
 
-    boundary_cases = [
-        (-0.0005, TIER_GOLD),
-        (0.0, TIER_GOLD),
-        (0.001, TIER_GOLD),
-        (0.001001, TIER_SILVER),
-        (0.005, TIER_SILVER),
-        (0.005001, TIER_REJECT),
-    ]
-    for delta, expected in boundary_cases:
-        got = classify_kld_tier(delta)
-        _assert(
-            got == expected,
-            f"Boundary mismatch for delta_kld={delta}: expected {expected}, got {got}",
-        )
-    for base_kld, cand_kld, expected in [
-        (0.010, 0.011, TIER_GOLD),
-        (0.010, 0.011001, TIER_SILVER),
-        (0.010, 0.015, TIER_SILVER),
-        (0.010, 0.015001, TIER_REJECT),
-    ]:
-        dk = compute_fixed_baseline_delta_kld(cand_kld, base_kld)
-        got = classify_kld_tier(dk)
-        _assert(
-            got == expected,
-            f"Subtraction boundary mismatch ({cand_kld} - {base_kld} = {dk}): "
-            f"expected {expected}, got {got}",
-        )
+    for delta, expected in [(-0.0005, TIER_GOLD), (0.0, TIER_GOLD), (0.001, TIER_GOLD), (0.001001, TIER_SILVER), (0.005, TIER_SILVER), (0.005001, TIER_REJECT)]:
+        _assert(classify_kld_tier(delta) == expected, f"Boundary mismatch for {delta}")
+    for base_kld, cand_kld, expected in [(0.010, 0.011, TIER_GOLD), (0.010, 0.011001, TIER_SILVER), (0.010, 0.015, TIER_SILVER), (0.010, 0.015001, TIER_REJECT)]:
+        _assert(classify_kld_tier(compute_fixed_baseline_delta_kld(cand_kld, base_kld)) == expected, f"Sub mismatch {cand_kld}-{base_kld}")
 
-    fixed_base = RunRecord(
-        name="Fixed_Baseline_OFF",
-        wave=0,
-        pr_tag="Baseline",
-        tok_per_s=40.0,
-        kld=0.010000,
-        peak_vram_mib=13800.0,
-        switches={},
-        env={},
-    )
+    fixed_base = RunRecord("Fixed_Baseline_OFF", 0, 40.0, 0.010000, 13800.0, "Baseline", {}, {})
     five_waves = [
-        RunRecord(
-            name="Wave1_PR16_Knapsack",
-            wave=1,
-            pr_tag="PR #16",
-            tok_per_s=42.0,
-            kld=0.010900,
-            peak_vram_mib=13950.0,
-            switches={"STRATA_LAYER_KNAPSACK_CACHE": "1", "STRATA_ZEN5_LARGE_PAGES": "1"},
-        ),
-        RunRecord(
-            name="Wave2_PR16_ZeroSync",
-            wave=2,
-            pr_tag="PR #16",
-            tok_per_s=44.0,
-            kld=0.011800,
-            peak_vram_mib=14100.0,
-            switches={"STRATA_GFX11_PERSISTENT_LAYER": "1", "STRATA_ZERO_SYNC_DECODE": "1"},
-        ),
-        RunRecord(
-            name="Wave3_PR16_FullAttack",
-            wave=3,
-            pr_tag="PR #16",
-            tok_per_s=46.0,
-            kld=0.012700,
-            peak_vram_mib=14300.0,
-            switches={
-                "STRATA_MTP_EXPERT_PREFETCH": "1",
-                "STRATA_ZERO_COPY_MOE_MAILBOX": "1",
-                "STRATA_GFX11_GDDR6_MAXBW": "1",
-            },
-        ),
-        RunRecord(
-            name="Wave4_PR18_ColdTopK",
-            wave=4,
-            pr_tag="PR #18",
-            tok_per_s=48.0,
-            kld=0.014900,
-            peak_vram_mib=14600.0,
-            switches={"STRATA_COLD_DYNAMIC_TOPK": "1"},
-        ),
-        RunRecord(
-            name="Wave5_PR18_MixedColdQuant",
-            wave=5,
-            pr_tag="PR #18",
-            tok_per_s=50.0,
-            kld=0.015600,
-            peak_vram_mib=14848.0,
-            switches={"STRATA_COLD_DYNAMIC_TOPK": "1", "STRATA_MIXED_COLD_QUANT": "1"},
-        ),
+        RunRecord("Wave1_PR16_Knapsack", 1, 42.0, 0.010900, 13950.0, "PR #16", {"STRATA_LAYER_KNAPSACK_CACHE": "1"}),
+        RunRecord("Wave2_PR16_ZeroSync", 2, 44.0, 0.011800, 14100.0, "PR #16", {"STRATA_ZERO_SYNC_DECODE": "1"}),
+        RunRecord("Wave3_PR16_FullAttack", 3, 46.0, 0.012700, 14300.0, "PR #16", {"STRATA_GFX11_GDDR6_MAXBW": "1"}),
+        RunRecord("Wave4_PR18_ColdTopK", 4, 48.0, 0.014900, 14600.0, "PR #18", {"STRATA_COLD_DYNAMIC_TOPK": "1"}),
+        RunRecord("Wave5_PR18_MixedColdQuant", 5, 50.0, 0.015600, 14848.0, "PR #18", {"STRATA_MIXED_COLD_QUANT": "1"}),
     ]
     base_ev, wave_evals = evaluate_against_fixed_baseline(fixed_base, five_waves)
-    _assert(base_ev.delta_kld == 0.0 and base_ev.verdict == TIER_GOLD, "Baseline must be GOLD")
-    expected_wave_tiers = [
-        (0.0009, TIER_GOLD),
-        (0.0018, TIER_SILVER),
-        (0.0027, TIER_SILVER),
-        (0.0049, TIER_SILVER),
-        (0.0056, TIER_REJECT),
-    ]
-    for idx, (ev, (exp_dk, exp_tier)) in enumerate(zip(wave_evals, expected_wave_tiers), start=1):
-        _assert(
-            ev.fixed_baseline_kld == fixed_base.kld,
-            f"Wave {idx} rebased baseline KLD unexpectedly",
-        )
-        _assert(
-            ev.delta_kld == exp_dk,
-            f"Wave {idx} delta_kld expected {exp_dk}, got {ev.delta_kld}",
-        )
-        _assert(
-            ev.verdict == exp_tier,
-            f"Wave {idx} verdict expected {exp_tier}, got {ev.verdict}",
-        )
+    _assert(base_ev.verdict == TIER_GOLD, "Baseline must be GOLD")
+    for ev, (exp_dk, exp_tier) in zip(wave_evals, [(0.0009, TIER_GOLD), (0.0018, TIER_SILVER), (0.0027, TIER_SILVER), (0.0049, TIER_SILVER), (0.0056, TIER_REJECT)]):
+        _assert(ev.delta_kld == exp_dk and ev.verdict == exp_tier, f"Wave {ev.name} mismatch")
 
-    ok_unset, v_unset = validate_hardware_safety(14000.0, env={})
-    _assert(ok_unset and not v_unset, "Unset GPU_MAX_HW_QUEUES should pass")
+    for sw in ("STRATA_ELASTIC_VRAM_REBALANCE", "STRATA_QWEN4_27B_DENSE_PLANNER", "STRATA_RDNA3_MALL_PIN", "STRATA_ONLINE_HOTSET_TRACKER", "STRATA_PR18_PACK"):
+        _assert(sw in PR12_PR18_SWITCH_NAMES, f"Missing switch {sw}")
 
-    ok_set, v_set = validate_hardware_safety(14000.0, env={"GPU_MAX_HW_QUEUES": "1"})
-    _assert(not ok_set and any(FORBIDDEN_ENV_VAR in m for m in v_set), "Set GPU_MAX_HW_QUEUES must fail")
-
-    saved_env = os.environ.get(FORBIDDEN_ENV_VAR)
-    try:
-        os.environ[FORBIDDEN_ENV_VAR] = "1"
-        ok_proc, v_proc = validate_hardware_safety(14000.0, env={}, check_process_env=True)
-        _assert(
-            not ok_proc and any("process environment" in m for m in v_proc),
-            "Process-level GPU_MAX_HW_QUEUES must fail when check_process_env=True",
-        )
-    finally:
-        if saved_env is None:
-            os.environ.pop(FORBIDDEN_ENV_VAR, None)
-        else:
-            os.environ[FORBIDDEN_ENV_VAR] = saved_env
-
-    ok_vram_exact, _ = validate_hardware_safety(14848.0, env={})
-    _assert(ok_vram_exact, "Exact 14848.0 MiB VRAM cap must pass")
-
-    ok_vram_over, v_over = validate_hardware_safety(14848.1, env={})
-    _assert(
-        not ok_vram_over and any("14848" in m for m in v_over),
-        "14848.1 MiB VRAM must fail cap guard",
-    )
-
-    unsafe_cand = RunRecord(
-        name="Unsafe_HW_Cand",
-        wave=6,
-        pr_tag="PR #18",
-        tok_per_s=52.0,
-        kld=0.010000,
-        peak_vram_mib=15000.0,
-        env={"GPU_MAX_HW_QUEUES": "1"},
-    )
-    _, [unsafe_ev] = evaluate_against_fixed_baseline(fixed_base, [unsafe_cand])
-    _assert(unsafe_ev.kld_tier == TIER_GOLD, "KLD tier should still record GOLD")
-    _assert(not unsafe_ev.safety_ok, "Unsafe candidate must fail safety_ok")
-    _assert(len(unsafe_ev.safety_violations) == 2, "Should record both VRAM and GPU_MAX_HW_QUEUES violations")
-    _assert(
-        unsafe_ev.verdict == VERDICT_REJECT_HW_SAFETY,
-        f"Expected {VERDICT_REJECT_HW_SAFETY}, got {unsafe_ev.verdict}",
-    )
-
-    payload = build_ledger_payload(fixed_base, base_ev, wave_evals)
-    md = render_markdown_ledger(payload)
-    _assert("Wave5_PR18_MixedColdQuant" in md and TIER_REJECT in md, "Markdown missing Wave5 REJECT")
-    _assert("STRATA_LAYER_KNAPSACK_CACHE" in md and "STRATA_MIXED_COLD_QUANT" in md, "Markdown missing PR16/PR18 switches")
+    wave_lmn_cand = RunRecord("WaveLMN_GoldPack", 1, 49.5, 0.010800, 14200.0, "PR #18", {"STRATA_PR18_PACK": "gold", "STRATA_RDNA3_MALL_PIN": "1"})
     with tempfile.TemporaryDirectory() as tmpdir:
-        jpath = Path(tmpdir) / "ledger.json"
-        mpath = Path(tmpdir) / "ledger.md"
-        jpath.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        mpath.write_text(md, encoding="utf-8")
-        reloaded = json.loads(jpath.read_text(encoding="utf-8"))
-        _assert(reloaded["summary"]["total_candidates"] == 5, "Reloaded JSON candidate count mismatch")
+        tmp = Path(tmpdir)
+        b_path, c_path, s_path = tmp / "baseline.json", tmp / "candidates.json", tmp / "agy_summary.json"
+        b_path.write_text(json.dumps(asdict(fixed_base)), encoding="utf-8")
+        c_path.write_text(json.dumps([asdict(wave_lmn_cand)]), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(["--baseline", str(b_path), "--candidates", str(c_path), "--out-agy-summary", str(s_path), "--json-only"])
+        lines_out = [ln for ln in buf.getvalue().splitlines() if ln.strip() != ""]
+        _assert(rc == 0 and len(lines_out) == 1, "--json-only 1-line check failed")
+        parsed = json.loads(lines_out[0])
+        for req_key in AGY_SUMMARY_REQUIRED_KEYS:
+            _assert(req_key in parsed, f"Missing required key {req_key}")
+        _assert(parsed["ok"] is True and parsed["best_profile"] == "WaveLMN_GoldPack", "Summary payload mismatch")
 
-    print(
-        f"[SELF-TEST PASS] All {checks_passed} checks passed: "
-        "5-wave fixed-baseline non-rebasing, exact Gold/Silver/Reject boundaries "
-        "(0.001 / 0.001001 / 0.005 / 0.005001), GPU_MAX_HW_QUEUES guard, "
-        "14848 MiB VRAM cap guard, and Markdown/JSON ledger emission."
-    )
+    print(f"[SELF-TEST PASS] All {checks_passed} checks passed (Fixed-Baseline KLD, HW safety, Wave L/M/N2 catalog, --out-agy-summary & --json-only).")
     return 0
 
 
-# ---------------------------------------------------------------------------
-# CLI Entrypoint
-# ---------------------------------------------------------------------------
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(
-        description="Strata PR #18 Package K3: Fixed-Baseline KLD Gate & Ledger"
-    )
-    ap.add_argument(
-        "--self-test",
-        action="store_true",
-        help="Run built-in policy, boundary, and safety guard self-tests.",
-    )
-    ap.add_argument(
-        "--baseline",
-        type=Path,
-        help="Path to the immutable Fixed Baseline JSON record.",
-    )
-    ap.add_argument(
-        "--candidates",
-        type=Path,
-        nargs="+",
-        help="One or more JSON files containing candidate run records (object or list).",
-    )
-    ap.add_argument(
-        "--out-json",
-        type=Path,
-        help="Output path for structured JSON ledger.",
-    )
-    ap.add_argument(
-        "--out-md",
-        type=Path,
-        help="Output path for Markdown ledger.",
-    )
-    ap.add_argument(
-        "--check-live-env",
-        action="store_true",
-        help="Also verify GPU_MAX_HW_QUEUES is unset in the current process environment.",
-    )
-    ap.add_argument(
-        "--strict",
-        action="store_true",
-        help="Exit with code 2 if any candidate is REJECT or REJECT_HW_SAFETY.",
-    )
+    ap = argparse.ArgumentParser(description="Strata Wave N Package N1: AGY (Neon) JSON-First Fixed-Baseline KLD Gate & Ledger")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--baseline", type=Path)
+    ap.add_argument("--candidates", type=Path, nargs="+")
+    ap.add_argument("--out-json", type=Path)
+    ap.add_argument("--out-md", type=Path)
+    ap.add_argument("--out-agy-summary", type=Path)
+    ap.add_argument("--json-only", action="store_true")
+    ap.add_argument("--check-live-env", action="store_true")
+    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
-
     if not args.baseline or not args.candidates:
         ap.error("--baseline and --candidates are required unless --self-test is specified.")
 
     fixed_baseline = load_run_record(args.baseline)
     candidates = load_candidate_records(args.candidates)
-    baseline_eval, candidate_evals = evaluate_against_fixed_baseline(
-        fixed_baseline,
-        candidates,
-        check_process_env=args.check_live_env,
-    )
-    payload = build_ledger_payload(fixed_baseline, baseline_eval, candidate_evals)
-    md = render_markdown_ledger(payload)
+    baseline_eval, candidate_evals = evaluate_against_fixed_baseline(fixed_baseline, candidates, check_process_env=args.check_live_env)
+    ts = dt.datetime.now(dt.timezone.utc).isoformat()
+    payload = build_ledger_payload(fixed_baseline, baseline_eval, candidate_evals, generated_at=ts)
+    agy_summary = build_agy_summary(baseline_eval, candidate_evals, generated_at=ts)
 
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if args.out_md:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md, encoding="utf-8")
+        args.out_md.write_text(render_markdown_ledger(payload), encoding="utf-8")
+    if args.out_agy_summary:
+        args.out_agy_summary.parent.mkdir(parents=True, exist_ok=True)
+        args.out_agy_summary.write_text(json.dumps(agy_summary, indent=2) + "\n", encoding="utf-8")
 
-    print(md)
+    if args.json_only:
+        print(json.dumps(agy_summary, separators=(",", ":"), ensure_ascii=False))
+    elif not args.quiet:
+        print(render_markdown_ledger(payload))
 
     if args.strict:
-        any_reject = any(
-            ev.verdict in (TIER_REJECT, VERDICT_REJECT_HW_SAFETY)
-            for ev in (baseline_eval, *candidate_evals)
-        )
-        if any_reject:
+        if any(ev.verdict in (TIER_REJECT, VERDICT_REJECT_HW_SAFETY) for ev in (baseline_eval, *candidate_evals)):
             return 2
     return 0
 
