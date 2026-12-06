@@ -4,6 +4,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/pr18_runtime_hooks.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -46,9 +47,168 @@
 #include <sys/mman.h>
 #endif
 #include <memory>
+#include <mutex>
 #include <vector>
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
+Pr18RuntimeHooks& pr18_layer_hooks() {
+    static Pr18RuntimeHooks hooks;
+    return hooks;
+}
+namespace {
+std::mutex& pr18_layer_hooks_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+bool pr18_stream_capturing(void* stream) noexcept {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing((cudaStream_t) stream, &status) == cudaSuccess &&
+           status != cudaStreamCaptureStatusNone;
+}
+
+// Opt-in M1 RDNA3 64 MiB Infinity Cache (MALL) pin hint (Delta-KLD = 0.0, no-op when OFF).
+MallCachePolicy pr18_mall_pin_hint_for_role(Pr18RuntimeHooks& hooks, TensorRole role) {
+    if (!hooks.flags().rdna3_mall_pin) {
+        return MallCachePolicy::DefaultUnhinted;
+    }
+    std::lock_guard<std::mutex> lock(pr18_layer_hooks_mutex());
+    if (!hooks.model_loaded()) {
+        (void) hooks.on_model_load(kRx7800XtSafeHipCapMiB, false, 32768u);
+    }
+    const auto& assignments = hooks.last_load_summary().mall_plan.assignments;
+    for (const auto& a : assignments) {
+        if (a.role == role) {
+            return a.policy;
+        }
+    }
+    return MallCachePolicy::DefaultUnhinted;
+}
+
+struct Pr18LayerRouteScratch {
+    std::vector<float> host_logits;
+    std::vector<uint8_t> hot_mask;
+    std::vector<std::vector<uint8_t>> prev_active;
+    std::vector<RoutedExpertCandidate> candidates;
+};
+
+Pr18LayerRouteScratch& pr18_route_scratch() {
+    thread_local Pr18LayerRouteScratch scratch;
+    return scratch;
+}
+
+// Opt-in O2 ReMoE Trust-KL router logit temporal-locality booster (0 MiB extra VRAM, no-op when OFF).
+bool pr18_maybe_apply_remoe_logits(Pr18RuntimeHooks& hooks, int64_t layer, int64_t n_expert, int64_t k,
+                                   float* d_logits, void* stream) {
+    if (!hooks.flags().remoe_trustkl_router) {
+        return false;
+    }
+    if (d_logits == nullptr || layer < 0 || n_expert <= 0 || k <= 0 || pr18_stream_capturing(stream)) {
+        return false;
+    }
+    auto& sc = pr18_route_scratch();
+    const std::size_t ne = static_cast<std::size_t>(n_expert);
+    sc.host_logits.resize(ne);
+    sc.hot_mask.assign(ne, 0u);
+
+    if (cudaMemcpyAsync(sc.host_logits.data(), d_logits, ne * sizeof(float),
+                        cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
+        cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    RouterStepResult step{};
+    {
+        std::lock_guard<std::mutex> lock(pr18_layer_hooks_mutex());
+        const auto& tracker = hooks.hotset_tracker();
+        const auto& tcfg = tracker.config();
+        const bool tracker_covers_layer =
+            (static_cast<uint64_t>(layer) < static_cast<uint64_t>(tcfg.num_layers));
+        const bool has_prev = (static_cast<std::size_t>(layer) < sc.prev_active.size() &&
+                               sc.prev_active[static_cast<std::size_t>(layer)].size() == ne);
+        for (std::size_t e = 0; e < ne; ++e) {
+            const bool vram_hot = tracker_covers_layer &&
+                                  (e < static_cast<std::size_t>(tcfg.experts_per_layer)) &&
+                                  tracker.is_expert_in_vram(static_cast<uint32_t>(layer),
+                                                            static_cast<uint32_t>(e));
+            const bool recent = has_prev && (sc.prev_active[static_cast<std::size_t>(layer)][e] != 0u);
+            sc.hot_mask[e] = (vram_hot || recent) ? 1u : 0u;
+        }
+        step = hooks.on_layer_route_logits(sc.host_logits.data(), ne, sc.hot_mask.data(),
+                                           static_cast<std::size_t>(k));
+    }
+
+    if (step.applied_alpha > 0.0f && !step.rejected_and_backed_off) {
+        if (cudaMemcpyAsync(d_logits, sc.host_logits.data(), ne * sizeof(float),
+                            cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Opt-in M2 O(1) EWMA hotset tracking & lag-1 temporal locality update (Delta-KLD = 0.0, no-op when OFF).
+void pr18_maybe_track_hotset(Pr18RuntimeHooks& hooks, int64_t layer, int64_t n_expert, int64_t k,
+                             const int32_t* d_ids, const float* d_weights, void* stream) {
+    const auto& f = hooks.flags();
+    if (!f.online_hotset_tracker && !f.remoe_trustkl_router) {
+        return;
+    }
+    if (d_ids == nullptr || d_weights == nullptr || layer < 0 || n_expert <= 0 ||
+        k <= 0 || k > 64 || pr18_stream_capturing(stream)) {
+        return;
+    }
+    int32_t h_ids[64] = {};
+    float h_weights[64] = {};
+    const std::size_t kk = static_cast<std::size_t>(k);
+    if (cudaMemcpyAsync(h_ids, d_ids, kk * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_weights, d_weights, kk * sizeof(float),
+                        cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
+        cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+
+    auto& sc = pr18_route_scratch();
+    const std::size_t ulayer = static_cast<std::size_t>(layer);
+    const std::size_t ne = static_cast<std::size_t>(n_expert);
+    if (sc.prev_active.size() <= ulayer) {
+        sc.prev_active.resize(ulayer + 1);
+    }
+    sc.prev_active[ulayer].assign(ne, 0u);
+    for (std::size_t i = 0; i < kk; ++i) {
+        if (h_ids[i] >= 0 && static_cast<std::size_t>(h_ids[i]) < ne) {
+            sc.prev_active[ulayer][static_cast<std::size_t>(h_ids[i])] = 1u;
+        }
+    }
+
+    if (!f.online_hotset_tracker) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(pr18_layer_hooks_mutex());
+    const auto& tracker = hooks.hotset_tracker();
+    const auto& tcfg = tracker.config();
+    const bool tracker_covers_layer =
+        (static_cast<uint64_t>(layer) < static_cast<uint64_t>(tcfg.num_layers));
+    sc.candidates.clear();
+    sc.candidates.reserve(kk);
+    for (std::size_t i = 0; i < kk; ++i) {
+        const int32_t eid = h_ids[i];
+        const bool hot = tracker_covers_layer && eid >= 0 &&
+                         (static_cast<uint32_t>(eid) < tcfg.experts_per_layer) &&
+                         tracker.is_expert_in_vram(static_cast<uint32_t>(layer),
+                                                   static_cast<uint32_t>(eid));
+        const double w = std::isfinite(h_weights[i]) ? static_cast<double>(h_weights[i]) : 0.0;
+        sc.candidates.push_back(RoutedExpertCandidate{eid, w, hot});
+    }
+    (void) hooks.on_layer_route(static_cast<uint32_t>(layer), sc.candidates);
+}
+}  // namespace
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
 constexpr float RMS_EPS = 1e-6f;
@@ -414,7 +574,14 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      memory-bound floor and the largest single item left inside the MoE after the top-10 was fixed.
 //      `bf16_gemv_split` exists for precisely this case; its own header says so.  Measured here:
 //      LEDGER L41 -> L42.
+auto& pr18 = pr18_layer_hooks();
+if (pr18.flags().rdna3_mall_pin) {
+    (void) pr18_mall_pin_hint_for_role(pr18, TensorRole::RouterWeights);
+}
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
+if (pr18.flags().remoe_trustkl_router) {
+    (void) pr18_maybe_apply_remoe_logits(pr18, layer, g.n_expert, k, b.logits, stream);
+}
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
 if (native_router_enabled() && g.n_expert == 512 && k == 10) {
@@ -436,7 +603,11 @@ if (db != nullptr && g_publish_kernel) {
 // not exist.  The sequence value is read from the HOST copy and incremented, which is what makes the
 // write idempotent across replays of the same graph - a captured literal would ring the same number
 // forever and the host would never see a change.
-strata::kernels::doorbell_ring(db->d_seq, stream);    }    return true;}
+strata::kernels::doorbell_ring(db->d_seq, stream);    }
+if (pr18.flags().online_hotset_tracker || pr18.flags().remoe_trustkl_router) {
+    pr18_maybe_track_hotset(pr18, layer, g.n_expert, k, b.ids, b.weights, stream);
+}
+return true;}
 // The verify window's routing: n tokens' logits in one BF16 projection and their top-k in one launch, each token
 // bitwise what `moe_route` gives it (the projection is the same kernel per column, the top-k kernel is per token).
 // Anything else (a native router, the canonical BF16 GEMVs, a doorbell) takes the per-token `moe_route`.
@@ -500,6 +671,9 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
     // The NativeDense owner publishes one shared workspace for this ordered session stream.
     native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
                   w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;
+    if (auto& pr18 = pr18_layer_hooks(); pr18.flags().rdna3_mall_pin) {
+        (void) pr18_mall_pin_hint_for_role(pr18, TensorRole::SharedExpert);
+    }
     try {
         shared_expert(b.x_q8_0, b.x_q8k, b.x_bf16, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
                       f_up, p_up.codes, p_up.scales, p_up.offset, f_down, p_down.codes, p_down.scales,
@@ -1335,7 +1509,8 @@ namespace {}
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {    db.n_embd = g.n_embd;    db.k = k;    uint64_t bytes = 0;
 // ONE region per field, each MAPPED PINNED, so the device and the host have different pointers to the same
 // bytes and no copy is needed to publish them.
-auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
+auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }
+        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
 void doorbell_free(Doorbell& db) {    if (db.h_x_f) (void) cudaFreeHost(db.h_x_f);    if (db.h_ids) (void) cudaFreeHost(db.h_ids);    if (db.h_weights) (void) cudaFreeHost(db.h_weights);    if (db.h_seq) (void) cudaFreeHost(db.h_seq);    if (db.h_flag) (void) cudaFreeHost(db.h_flag);    db = Doorbell{};}
 void doorbell_reset(const Doorbell& db) {
     if (db.h_seq) *db.h_seq = 0;
