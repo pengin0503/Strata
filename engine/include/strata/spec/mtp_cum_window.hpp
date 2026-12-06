@@ -35,7 +35,11 @@ inline double mtp_cum_p() noexcept {
     if (env == nullptr || env[0] == '\0') return 0.0;
     char* end = nullptr;
     const double val = std::strtod(env, &end);
-    return (end != env) ? sanitize_prob(val) : 0.0;
+    if (end == env) return 0.0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return 0.0;
+    const double clamped = sanitize_prob(val);
+    return clamped >= 1.0 ? (1.0 - 1e-6) : clamped;
 }
 
 /// True when STRATA_MTP_CUM_P is enabled (> 0.0).

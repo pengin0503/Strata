@@ -54,10 +54,11 @@ struct FormatAgnosticOptConfig {
     bool decode_mega_fuse = false;       ///< STRATA_DECODE_MEGA_FUSE=1 (Norm+RoPE + Conv+AB + Q4 fused)
     bool zero_sync_decode = false;       ///< STRATA_ZERO_SYNC_DECODE=1 (adaptive WDDM spin / zero-sync)
     bool zero_copy_moe_mailbox = false;  ///< STRATA_ZERO_COPY_MOE_MAILBOX=1 (64B SPSC mailbox)
+    bool strict_zero_ssd = false;        ///< STRATA_STRICT_ZERO_SSD=1 (0-SSD RAM+VRAM enforcement)
 
     bool any_enabled() const noexcept {
         return pf_hc_fuse || rdna3_bf16_fa || cold_dynamic_topk || mtp_cum_p > 0.0 ||
-               decode_mega_fuse || zero_sync_decode || zero_copy_moe_mailbox;
+               decode_mega_fuse || zero_sync_decode || zero_copy_moe_mailbox || strict_zero_ssd;
     }
 
     static FormatAgnosticOptConfig from_env() noexcept {
@@ -69,6 +70,7 @@ struct FormatAgnosticOptConfig {
         cfg.decode_mega_fuse = format_agnostic_detail::env_is_one("STRATA_DECODE_MEGA_FUSE");
         cfg.zero_sync_decode = format_agnostic_detail::env_is_one("STRATA_ZERO_SYNC_DECODE");
         cfg.zero_copy_moe_mailbox = format_agnostic_detail::env_is_one("STRATA_ZERO_COPY_MOE_MAILBOX");
+        cfg.strict_zero_ssd = format_agnostic_detail::env_is_one("STRATA_STRICT_ZERO_SSD");
         return cfg;
     }
 };

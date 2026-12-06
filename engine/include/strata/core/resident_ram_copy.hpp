@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 // The resident RAM copy of the experts: how STRATA_RESIDENT_PIN is read, the mode the automatic RAM copy takes when the
 // expert arena does not fit, and the line printed when a RAM budget is cut to the available memory.  Header-only, no GPU.
 #include <cstdint>
@@ -18,8 +19,13 @@ inline bool resident_pin_from_env(const char* value) {
 /// with a budget (the hottest experts in RAM, the rest read from the files), page-locked unless STRATA_RESIDENT_PIN=0,
 /// read the same way as for the flags.  `pin_env`: the variable's value, nullptr when unset.
 struct AutoRamCopyMode { bool resident_cpu_experts; bool pin; bool soft; };
-inline AutoRamCopyMode auto_ram_copy_mode(const char* pin_env) {
-    return AutoRamCopyMode{true, resident_pin_from_env(pin_env), true};
+/// Opt-in STRATA_STRICT_ZERO_SSD=1 (default OFF): forbids silent fallback to SSD/DirectFile/partial-RAM.
+inline bool strict_zero_ssd_from_env(const char* value = std::getenv("STRATA_STRICT_ZERO_SSD")) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+inline AutoRamCopyMode auto_ram_copy_mode(const char* pin_env, bool strict_zero_ssd = false) {
+    return AutoRamCopyMode{true, resident_pin_from_env(pin_env), !strict_zero_ssd};
 }
 
 /// Where a RAM budget came from, for the line printed when it is cut to the available memory.
