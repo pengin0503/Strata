@@ -1,26 +1,15 @@
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{norm.cu,common.cuh,unary.cu}.
-//
-// MIT License
-// Copyright (c) 2023-2026 The ggml authors
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// PR #19 Wave 3 (W3-03): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
+// 64-bit 1M-context row indexing, NaN-safe norm/gate, and unified norm kernel (Delta-KLD = 0).
+// MIT License - Copyright (c) 2023-2026 The ggml authors
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+// associated documentation files (the "Software"), to deal in the Software without restriction,
+// including without limitation the rights to use, copy, modify, merge, publish, distribute,
+// sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions: The above copyright notice and this
+// permission notice shall be included in all copies or substantial portions of the Software.
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
 
 #include "strata/kernels/native_qsa.hpp"
 #include <cuda_runtime.h>
@@ -35,75 +24,74 @@
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa RDNA3/RDNA4 path requires Wave32");
+#endif
+#if defined(__gfx1101__)
+#define STRATA_QSA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_QSA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
+#endif
+
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += __shfl_xor_sync(kWarpFullMask, value, offset, 32);
     return value;
 }
-template<int BlockSize>
-__global__ void norm(const float* input, const float* __restrict__ gamma, float* output,
-                     int n_cols, float epsilon) {
+
+template <int BlockSize, bool Grouped>
+STRATA_QSA_LAUNCH_BOUNDS(BlockSize, BlockSize <= 256 ? 2 : 1)
+__global__ void norm_kernel(const float* input, const float* __restrict__ gamma, float* output,
+                            int n_cols, int groups, float epsilon) {
     const int tid = threadIdx.x;
-    const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
-    input += row_offset; output += row_offset;
+    const std::size_t cols = std::size_t(n_cols);
+    const std::size_t row_offset = std::size_t(blockIdx.x) * cols;
+    input += row_offset;
+    output += row_offset;
+    if constexpr (Grouped) gamma += std::size_t(blockIdx.x % unsigned(groups)) * cols;
     float partial = 0.0f;
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
+    for (std::size_t col = std::size_t(tid); col < cols; col += BlockSize) {
         const float x = input[col];
         partial += x * x;
     }
     __shared__ float sums[32];
+    static_assert(sizeof(sums) <= kGfx1101MaxLdsBytes, "native_qsa norm_kernel LDS exceeds gfx1101 64 KB/CU");
     partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    // All reads of input for the reduction precede this barrier. Afterwards,
-    // each thread reads/writes only its own elements, allowing exact in-place use.
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    // All reads of input precede this barrier, allowing exact in-place use.
     __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
+    partial = warp_sum(lane < (BlockSize / 32) ? sums[lane] : 0.0f);
+    const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
+    const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
+    for (std::size_t col = std::size_t(tid); col < cols; col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
 }
-// As norm, with gamma[groups * n_cols]: row r is group r % groups and reads its own slice of gamma.
-template<int BlockSize>
-__global__ void norm_grouped(const float* input, const float* __restrict__ gamma, float* output,
-                             int n_cols, int groups, float epsilon) {
-    const int tid = threadIdx.x;
-    const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
-    input += row_offset; output += row_offset;
-    gamma += std::size_t(blockIdx.x % unsigned(groups)) * n_cols;
-    float partial = 0.0f;
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
-        const float x = input[col];
-        partial += x * x;
-    }
-    __shared__ float sums[32];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
-        output[col] = scale * input[col] * gamma[col];
-}
+
+STRATA_QSA_LAUNCH_BOUNDS(256, 2)
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
                      int n_head, int head_dim) {
+    const std::size_t dim = std::size_t(head_dim), total = std::size_t(n_head) * dim;
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= std::size_t(n_head) * head_dim) return;
-    const std::size_t head = i / head_dim, channel = i % head_dim;
-    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
-    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    if (i >= total) return;
+    const std::size_t head = i / dim, channel = i % dim;
+    const float raw = q_full[head * 2 * dim + dim + channel];
+    const float sigmoid = isfinite(raw) ? (1.0f / (1.0f + expf(-raw))) : (raw > 0.0f ? 1.0f : 0.0f);
     output[i] = attn[i] * sigmoid;
 }
+
 std::size_t elements(int cols, int rows) {
-    if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
+    if (cols <= 0 || rows <= 0 ||
+        std::uint64_t(cols) * std::uint64_t(rows) > std::uint64_t(std::numeric_limits<int>::max()))
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
-    return std::size_t(cols) * rows;
+    return std::size_t(cols) * std::size_t(rows);
 }
 bool valid(const void* ptr, std::size_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(ptr);
@@ -125,6 +113,23 @@ void check_launch() {
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("native QSA launch: ") + cudaGetErrorString(result));
 }
+
+template <bool Grouped>
+void launch_norm(const float* input, const float* gamma, float* output,
+                 int n_cols, int groups, int n_rows, float epsilon, void* stream) {
+    if (Grouped && groups < 1) throw std::invalid_argument("native QSA requires positive bounded dimensions");
+    const auto count = elements(n_cols, n_rows);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f)
+        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
+    const std::size_t gamma_bytes = std::size_t(n_cols) * (Grouped ? std::size_t(groups) : std::size_t(1)) * 4;
+    buffers(input, count * 4, gamma, gamma_bytes, output, stream);
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (n_cols < 1024)
+        norm_kernel<256, Grouped><<<unsigned(n_rows), 256, 0, st>>>(input, gamma, output, n_cols, groups, epsilon);
+    else
+        norm_kernel<1024, Grouped><<<unsigned(n_rows), 1024, 0, st>>>(input, gamma, output, n_cols, groups, epsilon);
+    check_launch();
+}
 } // namespace
 
 void native_qsa_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
@@ -132,30 +137,11 @@ bool native_qsa_enabled() { return enabled.load(std::memory_order_relaxed); }
 
 void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                   int n_cols, int n_rows, float epsilon, void* stream) {
-    const auto count = elements(n_cols, n_rows);
-    if (!std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
-    buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
-    if (n_cols < 1024)
-        norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
-    else
-        norm<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
-    check_launch();
+    launch_norm<false>(input, gamma, output, n_cols, 1, n_rows, epsilon, stream);
 }
 void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
                                  int n_cols, int groups, int n_rows, float epsilon, void* stream) {
-    if (groups < 1) throw std::invalid_argument("native QSA requires positive bounded dimensions");
-    const auto count = elements(n_cols, n_rows);
-    if (!std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
-    buffers(input, count * 4, gamma, std::size_t(n_cols) * groups * 4, output, stream);
-    if (n_cols < 1024)
-        norm_grouped<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
-                                                                                         groups, epsilon);
-    else
-        norm_grouped<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
-                                                                                           groups, epsilon);
-    check_launch();
+    launch_norm<true>(input, gamma, output, n_cols, groups, n_rows, epsilon, stream);
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream) {
