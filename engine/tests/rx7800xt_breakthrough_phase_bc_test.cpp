@@ -1,13 +1,8 @@
 // engine/tests/rx7800xt_breakthrough_phase_bc_test.cpp
-// CPU unit tests for RX 7800 XT Breakthrough Optimization Phase B & C contracts:
-//   - Phase B2: STRATA_RDNA3_BF16_FA default OFF & gfx1101/gfx1201 eligibility
-//   - Phase C1: STRATA_COLD_DYNAMIC_TOPK standalone default OFF, env overrides,
-//               VRAM-resident hot 100% preservation, cold tail pruning -> ids=-1 / w=0,
-//               and exact router weight-sum renormalization
-//   - Phase C2: STRATA_MTP_CUM_P default OFF, lossless cumulative survival cutoff,
-//               and verify-window trimming parity
+// CPU unit tests for RX 7800 XT Breakthrough Optimization Phase B, C & D (Format-Agnostic) contracts.
 
 #include "strata/core/cold_dynamic_topk.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
 #include "strata/kernels/rdna3_bf16_wmma_fa.hpp"
 #include "strata/spec/mtp_cum_window.hpp"
 
@@ -134,12 +129,45 @@ void test_mtp_cum_p_wiring_contract() {
           "choose_cum_mtp_window must match MtpCumChain verify_window");
 }
 
+void test_phase_d_format_agnostic_opt() {
+    using namespace strata::core;
+    for (const char* k : {"STRATA_PF_HC_FUSE", "STRATA_RDNA3_BF16_FA", "STRATA_COLD_DYNAMIC_TOPK",
+                          "STRATA_MTP_CUM_P", "STRATA_DECODE_MEGA_FUSE", "STRATA_ZERO_SYNC_DECODE",
+                          "STRATA_ZERO_COPY_MOE_MAILBOX", "STRATA_NORM_ROPE", "STRATA_FUSE_CONVAB",
+                          "STRATA_Q4_FUSED", "GPU_MAX_HW_QUEUES", "STRATA_HIP_GRAPH", "STRATA_HIP_SAFE_CAP_MIB"}) {
+        set_env_var(k, nullptr);
+    }
+
+    const auto off = FormatAgnosticOptConfig::from_env();
+    check(!off.any_enabled(), "FormatAgnosticOptConfig must default all switches OFF (Delta-KLD = 0)");
+    check(!resolve_fusion_flag("STRATA_NORM_ROPE", true), "Specific fusion flag must be OFF when unset");
+
+    set_env_var("STRATA_DECODE_MEGA_FUSE", "1");
+    check(resolve_fusion_flag("STRATA_NORM_ROPE", true), "STRATA_DECODE_MEGA_FUSE=1 enables Norm+RoPE fusion");
+    check(resolve_fusion_flag("STRATA_FUSE_CONVAB", true), "STRATA_DECODE_MEGA_FUSE=1 enables Conv+AB fusion");
+    check(resolve_fusion_flag("STRATA_Q4_FUSED", true), "STRATA_DECODE_MEGA_FUSE=1 enables q4lite fused path");
+    set_env_var("STRATA_FUSE_CONVAB", "0");
+    check(!resolve_fusion_flag("STRATA_FUSE_CONVAB", true), "Explicit =0 kill-switch must override STRATA_DECODE_MEGA_FUSE=1");
+    set_env_var("STRATA_FUSE_CONVAB", nullptr);
+    set_env_var("STRATA_DECODE_MEGA_FUSE", nullptr);
+
+    set_env_var("STRATA_HIP_GRAPH", "0");
+    set_env_var("STRATA_HIP_SAFE_CAP_MIB", "14848");
+    check(audit_rx7800xt_win11_invariants().all_ok(), "Default safe Win11 RX 7800 XT invariants must pass");
+    set_env_var("GPU_MAX_HW_QUEUES", "1");
+    check(!audit_rx7800xt_win11_invariants().gpu_max_hw_queues_unset, "GPU_MAX_HW_QUEUES set must fail safety audit");
+    set_env_var("GPU_MAX_HW_QUEUES", nullptr);
+    set_env_var("STRATA_HIP_GRAPH", nullptr);
+    set_env_var("STRATA_HIP_SAFE_CAP_MIB", nullptr);
+}
+
 }  // namespace
 
 int main() {
     test_default_off_invariants();
     test_cold_dynamic_topk_window_host();
     test_mtp_cum_p_wiring_contract();
+    test_phase_d_format_agnostic_opt();
     if (g_failures == 0) {
         std::cout << "rx7800xt_breakthrough_phase_bc_test: ALL PASS\n";
         return 0;
