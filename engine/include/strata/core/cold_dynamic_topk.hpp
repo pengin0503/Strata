@@ -33,6 +33,19 @@ struct ColdDynamicTopKConfig {
     static ColdDynamicTopKConfig from_env() noexcept {
         ColdDynamicTopKConfig cfg;
         cfg.enabled = cold_dynamic_topk_enabled();
+        if (const char* v = std::getenv("STRATA_COLD_TOPK_MAX_DROPS"); v != nullptr && v[0] != '\0') {
+            const int parsed = std::atoi(v);
+            if (parsed >= 0 && parsed <= 8) cfg.max_cold_drops = parsed;
+        }
+        if (const char* v = std::getenv("STRATA_COLD_TOPK_MIN_ACTIVE"); v != nullptr && v[0] != '\0') {
+            const int parsed = std::atoi(v);
+            if (parsed >= 1 && parsed <= 32) cfg.min_active_experts = parsed;
+        }
+        if (const char* v = std::getenv("STRATA_COLD_TOPK_MIN_WEIGHT"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const double parsed = std::strtod(v, &end);
+            if (end != v && std::isfinite(parsed) && parsed > 0.0 && parsed < 1.0) cfg.weight_threshold = parsed;
+        }
         return cfg;
     }
 };
@@ -56,6 +69,79 @@ struct ColdDynamicTopKResult {
     double routing_kld_estimate = 0.0;
     bool pruning_applied = false;
 };
+
+/// Host reference matching `kernels::route_cold_dynamic_topk` on a verify window of `n_tok` rows (`k` routed experts/row).
+/// VRAM-resident hot experts (`res_layer[e] >= 0`) are NEVER pruned. Up to `cfg.max_cold_drops` CPU-offloaded cold
+/// experts (`res_layer[e] < 0`) with normalized weight `< cfg.weight_threshold` are pruned per token (keeping at least
+/// `cfg.min_active_experts` active), marked `ids[i] = -1` / `weights[i] = 0.0f`, and remaining weights are rescaled to
+/// preserve each token's original router weight sum. Returns total pruned entries across the window.
+inline int prune_cold_tail_window_host(int32_t* ids, float* weights, const int32_t* res_layer,
+                                       int n_tok, int k, int n_expert,
+                                       const ColdDynamicTopKConfig& cfg) noexcept {
+    if (!cfg.enabled || ids == nullptr || weights == nullptr || res_layer == nullptr ||
+        n_tok <= 0 || k <= 0 || k > 32 || n_expert <= 0 || cfg.max_cold_drops <= 0) {
+        return 0;
+    }
+    int total_dropped = 0;
+    for (int t = 0; t < n_tok; ++t) {
+        int32_t* row_ids = ids + t * k;
+        float* row_w = weights + t * k;
+        float orig_sum = 0.0f;
+        int active = 0;
+        for (int r = 0; r < k; ++r) {
+            if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+                orig_sum += row_w[r];
+                ++active;
+            }
+        }
+        if (orig_sum <= 0.0f || active <= cfg.min_active_experts) continue;
+        const int allowed = std::min(cfg.max_cold_drops, active - cfg.min_active_experts);
+        const float thresh_abs = static_cast<float>(cfg.weight_threshold) * orig_sum;
+        bool dropped[32] = {};
+        int drops = 0;
+        for (int step = 0; step < allowed; ++step) {
+            int best_r = -1;
+            float best_w = 0.0f;
+            int32_t best_id = 0;
+            for (int r = 0; r < k; ++r) {
+                if (dropped[r]) continue;
+                const int32_t eid = row_ids[r];
+                if (eid < 0 || eid >= n_expert) continue;
+                if (res_layer[eid] >= 0) continue;  // VRAM-resident hot expert: NEVER prune
+                const float wr = row_w[r];
+                if (wr <= 0.0f || wr >= thresh_abs) continue;
+                if (best_r < 0 || wr < best_w || (wr == best_w && eid < best_id)) {
+                    best_r = r;
+                    best_w = wr;
+                    best_id = eid;
+                }
+            }
+            if (best_r < 0) break;
+            dropped[best_r] = true;
+            ++drops;
+        }
+        if (drops == 0) continue;
+        float kept_sum = 0.0f;
+        for (int r = 0; r < k; ++r) {
+            if (dropped[r]) {
+                row_ids[r] = -1;
+                row_w[r] = 0.0f;
+            } else if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+                kept_sum += row_w[r];
+            }
+        }
+        if (kept_sum > 0.0f) {
+            const float scale = orig_sum / kept_sum;
+            for (int r = 0; r < k; ++r) {
+                if (!dropped[r] && row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+                    row_w[r] *= scale;
+                }
+            }
+        }
+        total_dropped += drops;
+    }
+    return total_dropped;
+}
 
 inline ColdDynamicTopKResult prune_cold_tail_experts(
     const std::vector<RoutedExpertCandidate>& candidates,
