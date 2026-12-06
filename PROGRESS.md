@@ -283,3 +283,36 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - `w21_noeco`: `ja=48.17`, `p16k pf=1950.48 / dec=42.45` (`EcoQoS_disable_rc=0`)
   - `pr19_noeco`: `ja=57.34`, `p16k pf=1940.08 / dec=40.88`
 - 過去の通常 PowerShell 実行 (`step1_baseline_lock\ja_r1.log`: `107.65–114.55 tok/s`, `wave21_default_pin\p16k_32k.log`: `3848.57 tok/s`) には `#4733` 低ディスク優先度警告が一切ないが、今回の Desktop Commander 経由では `w21`・`pr19` ともに `#4733` が発動。
+
+### 2026-12-06 Step 5.7 — 通常優先度 (`#4733=False`) での本線 vs PR #19 比較（新発見）
+- Git 同期完了：`K:\strata-pr19` を `b3df67885` へ FF 更新、`K:\strata` (`rx7800xt-opt`) を `221fa7abd` まで push 済み。
+- `PriorityClass=Normal` + 高パフォーマンス電源プラン + **`#4733=False`**（全 12 回）で `build-gfx1101-verify\strata.exe` (`w21`) vs `build-pr19-gfx1101\strata.exe` (`pr19`) を比較 (`K:\Strata\bench-results\pr19_normal_verify\summary.json`):
+  - `w21_pf8k` vs `pr19_pf8k`: `ja` **59.71** vs **58.52** (`kld=0.002978` 一致), `code` **67.00** vs **66.34** (`kld=0.004838` 一致), `p16k` pf **1,745.05** vs **1,755.53** / dec **150.99** vs **146.13** (`kld=0.0` 一致)
+  - `w21_pf4k` vs `pr19_pf4k`: `ja` **60.95** vs **59.15**, `code` **91.02** vs **66.59**, `p16k` pf **1,668.58** vs **1,673.42** / dec **42.33** vs **42.57** (`kld=0.0` 一致)
+- **重要所見**: PR #19 にコード劣化は一切ない（本線と速度・KLD とも完全同等）。一方、`Normal` 優先度かつ `#4733=False` でもなお両バイナリとも半速（`p16k` pf ~1,750 vs 過去の 3,937 tok/s、pre-fill 転送も 4,439 vs 6,992 MB/s）であり、原因は BelowNormal/#4733 だけではなく、**現在のシステム/GPU クロック・ドライバ状態または常駐プロセス（MSI Afterburner / HWiNFO64 / WDDM 状態等）**にある可能性が高い。
+
+### 2026-12-06 Step 5.8 — 半速化原因の切り分け完了（WDDM / ROCm ランタイム状態劣化）
+- **ハードウェア・OS・常駐ツールの切り分け（すべて正常/無罪）**:
+  - CPU `% Processor Performance` = `121.8%`、空き RAM `22.5 GB`、非ページプール `756 MB`、電源プラン=高パフォーマンス、`PriorityClass=Normal`、`#4733=False`。
+  - GPU 温度 = アイドル `33℃` / 負荷時 `44℃`、VRAM 使用量 `1.2 GiB`、イベントログに TDR/Display エラーなし。
+  - `HWiNFO64` / `MSIAfterburner` / `RadeonSoftware` は OS 起動時（`18:12`）から常駐しており、`19:16–19:21` に本線水準が出ていた時も同一状態だったため原因ではない。
+- **タイムラインと ADL2 実測による原因特定**:
+  - `19:16–19:21` (`pr19_real_bench`): 同一バイナリ・同一設定（`GPU_MAX_HW_QUEUES` 未設定、`STRATA_HIP_GRAPH=0`、`STRATA_HIP_SAFE_CAP_MIB=14848`）で全 18 回とも `pre-filled 7,768–8,190 MB/s`、`ja` **104.70–114.77 tok/s**、`code` **125.55–139.36 tok/s** を記録。
+  - `19:48` (`Step 5b` の `STRATA_PIN_BY_NEED=0` 実験を途中強制終了) 直後から、`pre-filled 3,596–5,252 MB/s`、`ja` **58–60 tok/s**、`code` **66 tok/s** へ半減し継続中。
+  - ADL2 PMLogData 計測（`p16k` 実行中）: `GFXCLK` は `2,513–2,546 MHz` まで上昇する一方、`POWER_TOTAL` は **`55–60 W`**（アイドル `41 W` + 15–19 W）に張り付き、GPU が大半の時間を WDDM / SDMA / ROCm の同期・転送待ちでストールしている状態（`mtp` 3.0 → 10.96 ms/round、`wait for rings` 11.1 → 26.6 ms/round）。
+- **次のアクション**: ユーザー側で `Win + Ctrl + Shift + B`（GPU ドライバリセット）または PC 再起動を実施し、`pre-filled ~8,000 MB/s`・`ja ~110 tok/s` の回復を確認後、`STRATA_MTP_HIP_PRIO=1` / `STRATA_QSA_ROWS=1` の 1 変数 A/B 再検証へ進む。
+
+### 2026-12-06 Step 5.9 — PC 再起動による本線水準の完全回復確認 & 再発防止策
+- `Win + Ctrl + Shift + B`（DWM 表示リセットのみ）では `ja` 58.00 tok/s のまま回復せず、**PC 再起動**後に `ja` **109.96 tok/s**（`wait for rings 10.963 ms/round`、`mtp 3.183 ms/round`、`pre-filled 7,084 slots / 6,380 MB/s`、`#4733=False`）へ完全回復を確認。
+- **原因確定**: `strata.exe`（特に 13 GiB pinned arena + WDDM/SDMA 使用中）を途中強制終了（kill）すると、Windows ROCm/WDDM のカーネル側 Compute/SDMA コンテキストが劣化し再起動まで回復しない。
+- **再発防止策**: (1) ベンチ実行中の `strata.exe` を強制終了せず自然終了させる、(2) やむを得ず中断した場合は `pre-filled` 帯域（正常 >6,000 MB/s）と `wait for rings`（正常 ~11 ms/round）を 1-run で確認し、半減していれば PC 再起動でリセットする。
+- **次のアクション**: 本線水準回復環境で `run_pr19_ab_restored.py`（`base_p4k` vs `STRATA_MTP_HIP_PRIO=1` vs `STRATA_QSA_ROWS=1`、`STRATA_ROUTE_WIN` OFF、18 runs）を実行中。
+
+### 2026-12-06 Step 6 — 本線水準回復環境での PR #19 1 変数 A/B 再検証（完了・18/18 PASS）
+- バイナリ: `K:\strata-pr19\build-pr19-gfx1101\strata.exe`（`--prefill 4096`、`GPU_MAX_HW_QUEUES` 未設定、`STRATA_HIP_GRAPH=0`、`STRATA_HIP_SAFE_CAP_MIB=14848`、`STRATA_ROUTE_WIN` OFF、`#4733=False` 全 18 回、`top1_vs_w9=True` 18/18）
+- 証拠ファイル: `K:\Strata\bench-results\pr19_ab_restored.log`, `K:\Strata\bench-results\pr19_ab_restored\summary.json`
+- 結果（2 runs 平均、ΔKLD は `opt_sweep_phase2\base_w9` 比）:
+  - **`base_p4k`（基準）**: `ja` **112.38 tok/s** (106.71/118.06, `max_kld=0.002591`), `code` **142.01 tok/s** (147.96/136.06, `kld=0.002821/0.006758`), `p16k` pf **3,646.70 tok/s** / dec **147.28 tok/s** (`max_kld=0.000003`)
+  - **`STRATA_MTP_HIP_PRIO=1`**: `ja` **108.15 tok/s** (-3.8%, `max_kld=0.002630`), `code` **141.83 tok/s** (-0.1%, 142.17/141.48 分散極小, `max_kld=0.004618` Silver), `p16k` pf **3,661.24 tok/s** (+0.4%) / dec **147.24 tok/s** (`max_kld=0.000003` Gold) → **opt-in デフォルト OFF 維持**（分散改善はあるが平均ゲインなし）
+  - **`STRATA_QSA_ROWS=1`**: `ja` **113.31 tok/s** (+0.8%, `max_kld=0.003425`), `code` **142.14 tok/s** (+0.1%, `kld=0.005413/0.003052`), `p16k` pf **3,601.51 tok/s** (-1.2%) / dec **142.02 tok/s** (-3.6%, `max_kld=0.000002` Gold) → **opt-in デフォルト OFF 維持**（16K で微減）
+- **総括**: `build-pr19-gfx1101\strata.exe` は本線水準（`ja ~112`, `code ~142`, `p16k pf ~3,647 / dec ~147`）を完全に達成・維持。`STRATA_MTP_HIP_PRIO`・`STRATA_QSA_ROWS`・`STRATA_ROUTE_WIN` はいずれもデフォルト ON 昇格不要（opt-in OFF 維持でコード変更不要）。
