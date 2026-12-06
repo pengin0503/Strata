@@ -1,0 +1,149 @@
+// engine/tests/rx7800xt_breakthrough_phase_bc_test.cpp
+// CPU unit tests for RX 7800 XT Breakthrough Optimization Phase B & C contracts:
+//   - Phase B2: STRATA_RDNA3_BF16_FA default OFF & gfx1101/gfx1201 eligibility
+//   - Phase C1: STRATA_COLD_DYNAMIC_TOPK standalone default OFF, env overrides,
+//               VRAM-resident hot 100% preservation, cold tail pruning -> ids=-1 / w=0,
+//               and exact router weight-sum renormalization
+//   - Phase C2: STRATA_MTP_CUM_P default OFF, lossless cumulative survival cutoff,
+//               and verify-window trimming parity
+
+#include "strata/core/cold_dynamic_topk.hpp"
+#include "strata/kernels/rdna3_bf16_wmma_fa.hpp"
+#include "strata/spec/mtp_cum_window.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failures;
+    }
+}
+
+void set_env_var(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, val, 1);
+    }
+#endif
+}
+
+void test_default_off_invariants() {
+    set_env_var("STRATA_RDNA3_BF16_FA", nullptr);
+    set_env_var("STRATA_COLD_DYNAMIC_TOPK", nullptr);
+    set_env_var("STRATA_MTP_CUM_P", nullptr);
+
+    check(!strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled(),
+          "STRATA_RDNA3_BF16_FA must default OFF");
+    check(!strata::kernels::rdna3_bf16_fa::bf16_fa_should_dispatch("gfx1101", 256, 2),
+          "BF16 FA must not dispatch when env unset");
+    check(!strata::core::cold_dynamic_topk_enabled(),
+          "STRATA_COLD_DYNAMIC_TOPK must default OFF");
+    check(strata::spec::mtp_cum_p() == 0.0 && !strata::spec::mtp_cum_enabled(),
+          "STRATA_MTP_CUM_P must default OFF (0.0)");
+
+    set_env_var("STRATA_RDNA3_BF16_FA", "1");
+    check(strata::kernels::rdna3_bf16_fa::bf16_fa_should_dispatch("gfx1101", 256, 2),
+          "BF16 FA must dispatch on gfx1101 head_dim=256 when STRATA_RDNA3_BF16_FA=1");
+    check(!strata::kernels::rdna3_bf16_fa::bf16_fa_should_dispatch("gfx906", 256, 2),
+          "BF16 FA must refuse non-RDNA3/4 gfx906");
+    set_env_var("STRATA_RDNA3_BF16_FA", nullptr);
+}
+
+void test_cold_dynamic_topk_window_host() {
+    using namespace strata::core;
+
+    constexpr int kExperts = 32;
+    constexpr int kTopK = 8;
+    std::vector<int32_t> res(kExperts, -1);
+    for (int e = 0; e < 5; ++e) res[e] = e;
+
+    std::vector<int32_t> ids = {
+        0, 1, 2, 3, 10, 11, 12, 13,
+        0, 1, 2, 3,  4, 14, 15, 16
+    };
+    std::vector<float> weights = {
+        0.400f, 0.300f, 0.150f, 0.005f, 0.010f, 0.015f, 0.020f, 0.100f,
+        0.250f, 0.200f, 0.150f, 0.100f, 0.100f, 0.080f, 0.070f, 0.050f
+    };
+
+    ColdDynamicTopKConfig off_cfg;
+    off_cfg.enabled = false;
+    auto ids_off = ids;
+    auto w_off = weights;
+    check(prune_cold_tail_window_host(ids_off.data(), w_off.data(), res.data(), 2, kTopK, kExperts, off_cfg) == 0,
+          "Disabled ColdDynamicTopK must prune 0 entries");
+    check(ids_off == ids && w_off == weights, "Disabled ColdDynamicTopK must be bitwise no-op");
+
+    ColdDynamicTopKConfig on_cfg;
+    on_cfg.enabled = true;
+    on_cfg.max_cold_drops = 2;
+    on_cfg.min_active_experts = 6;
+    on_cfg.weight_threshold = 0.025;
+
+    const int dropped = prune_cold_tail_window_host(ids.data(), weights.data(), res.data(), 2, kTopK, kExperts, on_cfg);
+    check(dropped == 2, "Must drop exactly 2 cold tail experts on token 0 and 0 on token 1");
+    check(ids[3] == 3 && weights[3] > 0.005f, "VRAM-resident hot expert must NEVER be pruned");
+    check(ids[4] == -1 && weights[4] == 0.0f, "Smallest cold tail expert 10 must be pruned to id=-1, w=0");
+    check(ids[5] == -1 && weights[5] == 0.0f, "Second smallest cold tail expert 11 must be pruned to id=-1, w=0");
+    check(ids[6] == 12 && weights[6] > 0.020f, "Third cold tail expert 12 must be kept by max_cold_drops cap");
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int r = 0; r < kTopK; ++r) {
+        sum0 += weights[r];
+        sum1 += weights[kTopK + r];
+    }
+    check(std::fabs(sum0 - 1.0f) < 1e-5f, "Token 0 renormalized weight sum must equal original sum 1.0");
+    check(std::fabs(sum1 - 1.0f) < 1e-5f, "Token 1 untouched weight sum must equal 1.0");
+
+    set_env_var("STRATA_COLD_DYNAMIC_TOPK", "1");
+    set_env_var("STRATA_COLD_TOPK_MAX_DROPS", "1");
+    set_env_var("STRATA_COLD_TOPK_MIN_ACTIVE", "7");
+    set_env_var("STRATA_COLD_TOPK_MIN_WEIGHT", "0.03");
+    const auto env_cfg = ColdDynamicTopKConfig::from_env();
+    check(env_cfg.enabled && env_cfg.max_cold_drops == 1 && env_cfg.min_active_experts == 7 &&
+              std::fabs(env_cfg.weight_threshold - 0.03) < 1e-9,
+          "ColdDynamicTopKConfig::from_env must parse optional tuning overrides");
+    set_env_var("STRATA_COLD_DYNAMIC_TOPK", nullptr);
+    set_env_var("STRATA_COLD_TOPK_MAX_DROPS", nullptr);
+    set_env_var("STRATA_COLD_TOPK_MIN_ACTIVE", nullptr);
+    set_env_var("STRATA_COLD_TOPK_MIN_WEIGHT", nullptr);
+}
+
+void test_mtp_cum_p_wiring_contract() {
+    using namespace strata::spec;
+    const std::vector<float> probs = {0.80f, 0.50f, 0.40f};
+    MtpCumChain chain(0.25);
+    check(chain.step(probs[0]), "Draft 0 (cum=0.80) kept");
+    check(chain.step(probs[1]), "Draft 1 (cum=0.40) kept");
+    check(!chain.step(probs[2]), "Draft 2 (cum=0.16 < 0.25) stopped");
+    check(chain.verify_window() == 3, "MtpCumChain verify_window must be 3");
+    check(choose_cum_mtp_window(probs.data(), 4, 0.25) == 3,
+          "choose_cum_mtp_window must match MtpCumChain verify_window");
+}
+
+}  // namespace
+
+int main() {
+    test_default_off_invariants();
+    test_cold_dynamic_topk_window_host();
+    test_mtp_cum_p_wiring_contract();
+    if (g_failures == 0) {
+        std::cout << "rx7800xt_breakthrough_phase_bc_test: ALL PASS\n";
+        return 0;
+    }
+    std::cerr << "rx7800xt_breakthrough_phase_bc_test: " << g_failures << " FAILURES\n";
+    return 1;
+}
