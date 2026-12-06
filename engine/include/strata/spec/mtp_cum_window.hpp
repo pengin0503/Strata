@@ -93,14 +93,6 @@ inline double expected_accepted_tokens(const float* dprob, int window) noexcept 
 }
 
 /// Lossless cumulative survival-probability + optional cost-aware MTP verify window selector.
-///
-/// - `dprob`: array of at least `cap - 1` draft probabilities (dprob[j] for verify row j + 1).
-/// - `cap`: maximum verify window width (>= 1; 1 base row + up to cap - 1 draft rows).
-/// - `min_cum_p`: cumulative survival probability threshold P (<= 0 disables pure threshold cutoff).
-/// - `row_cost_ms`: incremental verify cost per extra row in ms (<= 0 disables marginal-gain cutoff).
-/// - `base_step_ms`: baseline single-row verify latency in ms (used only when row_cost_ms > 0).
-///
-/// Returns verify window width T in [1, cap].
 inline int choose_cum_mtp_window(const float* dprob,
                                  int cap,
                                  double min_cum_p,
@@ -124,7 +116,6 @@ inline int choose_cum_mtp_window(const float* dprob,
         surv *= sanitize_draft_prob(dprob[j]);
         if (use_cum && surv < thresh) break;
         if (use_cost) {
-            // Marginal gain (surv / row_cost_ms) < current throughput (exp_tokens / total_ms)
             if (surv * total_ms < exp_tokens * row_cost_ms) break;
             exp_tokens += surv;
             total_ms += row_cost_ms;
@@ -135,7 +126,6 @@ inline int choose_cum_mtp_window(const float* dprob,
 }
 
 /// Convenience overload taking a std::vector<float> of draft probabilities.
-/// `cap` defaults to dprob.size() + 1 (1 base row + all drafts) when <= 0.
 inline int choose_cum_mtp_window(const std::vector<float>& dprob,
                                  int cap = 0,
                                  double min_cum_p = mtp_cum_p(),
@@ -151,5 +141,75 @@ inline int choose_cum_mtp_window(const std::vector<float>& dprob,
                                  row_cost_ms,
                                  base_step_ms);
 }
+
+/// Phase G (SmallTide-inspired, opt-in STRATA_ADAPTIVE_DRAFT_WIDTH=1, default OFF, Delta-KLD = 0):
+/// Tracks an EMA of accepted drafts (`al_ema = 0.85 * al_ema + 0.15 * accepted`) and returns a dynamic
+/// draft length in `[min_draft, max_draft]` (default `[3, 7]`), cutting wasted off-card MoE misses on
+/// low-acceptance prose while keeping full block width on high-acceptance code.
+struct AdaptiveDraftWidth {
+    bool enabled = false;
+    double al_ema = 3.0;
+    int min_draft = 3;
+    int max_draft = 7;
+
+    static AdaptiveDraftWidth from_env(int min_d = 3, int max_d = 7) noexcept {
+        AdaptiveDraftWidth w;
+        const char* v = std::getenv("STRATA_ADAPTIVE_DRAFT_WIDTH");
+        w.enabled = (v != nullptr && v[0] == '1' && v[1] == '\0');
+        w.min_draft = std::max(1, min_d);
+        w.max_draft = std::max(w.min_draft, max_d);
+        w.al_ema = static_cast<double>(w.min_draft);
+        return w;
+    }
+
+    int next_draft_len(int fallback_cap) const noexcept {
+        if (!enabled) return fallback_cap;
+        const int want = static_cast<int>(std::ceil(al_ema)) + 1;
+        return std::min(fallback_cap, std::max(min_draft, std::min(max_draft, want)));
+    }
+
+    void observe_accepted(int accepted_drafts) noexcept {
+        if (!enabled) return;
+        const double acc = static_cast<double>(std::max(0, accepted_drafts));
+        al_ema = 0.85 * al_ema + 0.15 * acc;
+    }
+};
+
+/// Phase G (eddoursul/Lamina-inspired, opt-in STRATA_ADAPTIVE_DRAFT_VOCAB=1, default OFF, Delta-KLD = 0):
+/// Enables fast subset draft-head scoring (first `subset_limit` IDs, e.g. 98,304, plus control tokens like
+/// `</think>` / `<|im_end|>`) and automatically switches back to full-vocab drafting whenever any token in
+/// the last `window_len` (32) tokens falls outside the subset — preventing Japanese/CJK acceptance drops.
+struct AdaptiveDraftVocabGuard {
+    bool enabled = false;
+    int32_t subset_limit = 98304;
+    int window_len = 32;
+    int out_of_subset_cooldown = 0;
+
+    static AdaptiveDraftVocabGuard from_env(int32_t limit = 98304, int window = 32) noexcept {
+        AdaptiveDraftVocabGuard g;
+        const char* v = std::getenv("STRATA_ADAPTIVE_DRAFT_VOCAB");
+        g.enabled = (v != nullptr && v[0] == '1' && v[1] == '\0');
+        g.subset_limit = limit;
+        g.window_len = std::max(1, window);
+        return g;
+    }
+
+    static bool is_control_token(int32_t tok) noexcept {
+        return tok == 248044 || tok == 248046 || tok == 248068 || tok == 248069;
+    }
+
+    void observe_token(int32_t tok) noexcept {
+        if (!enabled) return;
+        if (tok >= subset_limit && !is_control_token(tok)) {
+            out_of_subset_cooldown = window_len;
+        } else if (out_of_subset_cooldown > 0) {
+            --out_of_subset_cooldown;
+        }
+    }
+
+    bool use_subset_vocab() const noexcept {
+        return enabled && out_of_subset_cooldown == 0;
+    }
+};
 
 }  // namespace strata::spec
