@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -288,6 +289,13 @@ bool dequant_wide_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (g_dequant_wide >= 0) return g_dequant_wide != 0;
     if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    static const bool hip_wide = [] {
+        const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (hip_wide) return true;
+#endif
     // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40), sm_86 (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%,
     // bitwise) and sm_80 (CMP 170HX: a 3,259-token prompt 857 -> 792 ms of GPU time, prompts +4-7%, bitwise)
     static int per_dev[64];
@@ -308,12 +316,13 @@ bool dequant_wide_on() {
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
 template <typename T>
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
-                                    int64_t groups_per_row, T* __restrict__ out) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * groups_per_row * 4) return;
-    const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
+                                    int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t gpr = (uint32_t) groups_per_row;
+    const uint32_t g = i >> 2, r = g / gpr, gi = g - r * gpr;
+    if (r >= (uint32_t) rows) return;
     const int piece = (int) (i & 3);
-    const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * 34;
+    const uint8_t* b = blocks + (row0 + (int64_t) r) * row_bytes + (int64_t) gi * 34;
     const float d = h2f(b);
     const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);   // blocks are 2-byte aligned
     __align__(16) T v[8];
@@ -323,7 +332,7 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
         put(v, 2 * k, (float) (int8_t) (w & 0xFF) * d);
         put(v, 2 * k + 1, (float) (int8_t) (w >> 8) * d);
     }
-    uint4* o = (uint4*) (out + g * 32 + 8 * piece);
+    uint4* o = (uint4*) (out + (int64_t) r * ld + (int64_t) gi * 32 + 8 * piece);
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
@@ -415,9 +424,10 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             return;
         }
     }
-    if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
-        (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
-        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+    if (type == 8 && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(out) & 15) == 0 && (((size_t) ld * sizeof(T)) % 16) == 0 &&
+        4 * total < (1ll << 31)) {
+        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
@@ -440,13 +450,38 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     }
     // sm_75 (and only cc 7.5) takes the vectorised-store form when every group's 32 outputs start on 16 bytes (an
     // aligned `out` and a row stride of whole 16-byte units); every other SM model keeps the plain kernel
-    int dev = 0, cmaj = 0, cmin = 0;
-    const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0 &&
-                     cudaGetDevice(&dev) == cudaSuccess &&
-                     cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                     cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                     strata::core::tc_sm75_enabled(cmaj, cmin);
-    if (!vec) cudaGetLastError();
+    static std::atomic<int> vec_dev[64]{};
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0;
+    bool vec = false;
+    if (aligned16) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            int st_v = vec_dev[dev].load(std::memory_order_acquire);
+            if (st_v == 0) {
+                int cmaj = 0, cmin = 0;
+                bool ok = false;
+#if defined(__HIPCC__)
+                static const bool hip_wide_vec = [] {
+                    const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (hip_wide_vec) ok = true;
+#endif
+                if (!ok &&
+                    cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+                    ok = strata::core::tc_sm75_enabled(cmaj, cmin);
+                } else if (!ok) {
+                    (void) cudaGetLastError();
+                }
+                st_v = ok ? 2 : 1;
+                vec_dev[dev].store(st_v, std::memory_order_release);
+            }
+            vec = (st_v == 2);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
 #define STRATA_DQ(TY)                                                                                     \
     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);    \
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);       \

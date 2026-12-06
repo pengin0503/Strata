@@ -215,7 +215,7 @@ int main() {
                 CHECK(lo <= top_init);
                 CHECK(top >= top_init);
                 for (int64_t s = lo0; s < lo; ++s) ++refill_count[(size_t) s];
-                for (int64_t s = top; s < top0; ++s) ++refilled_dummy;
+                for (int64_t s = top; s < top0; ++s) ++refill_count[(size_t) s];
             };
             // Partial trim (half of unmapped chunks), then full trim (all remaining chunks)
             const int64_t half = std::max<int64_t>(1, (u1 - u0) / 2);
