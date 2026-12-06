@@ -93,6 +93,21 @@ struct HipSplit<12> {
         }
         return r.dm.x * sumf_d - r.dm.y * sumf_m;
     }
+    __device__ static __forceinline__ float apply_dsy(const W& r, const block_q8_1* bq8, int iqs) {
+        const int bq8_off = 2 * ((iqs / 2) / 4);
+        const int q8_sub = (iqs / 2) % 4;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const block_q8_1* bi = bq8 + bq8_off + i;
+            const float d8 = __low2float(bi->ds);
+            const int* q8 = reinterpret_cast<const int*>(bi->qs) + q8_sub;
+            const int dot1 = hip_dp4a(r.v1[i], q8[4], hip_dp4a(r.v0[i], q8[0], 0));
+            sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
+            if (q8_sub == 0) sumf_m += __high2float(bi->ds) * static_cast<float>(r.m[i]);
+        }
+        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+    }
 };
 
 // Q5_K (13): QK=256, 16 items per block (step=2)
@@ -142,6 +157,21 @@ struct HipSplit<13> {
             const int dot2 = hip_dp4a(0x01010101, u0, hip_dp4a(0x01010101, u1, 0));
             sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
             sumf_m += d8 * static_cast<float>(dot2 * static_cast<int>(r.m[i]));
+        }
+        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+    }
+    __device__ static __forceinline__ float apply_dsy(const W& r, const block_q8_1* bq8, int iqs) {
+        const int bq8_off = 2 * ((iqs / 2) / 4);
+        const int q8_sub = (iqs / 2) % 4;
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const block_q8_1* bi = bq8 + bq8_off + i;
+            const float d8 = __low2float(bi->ds);
+            const int* q8 = reinterpret_cast<const int*>(bi->qs) + q8_sub;
+            const int dot1 = hip_dp4a(r.v0[i], q8[0], hip_dp4a(r.v1[i], q8[4], 0));
+            sumf_d += d8 * static_cast<float>(dot1 * static_cast<int>(r.sc[i]));
+            if (q8_sub == 0) sumf_m += __high2float(bi->ds) * static_cast<float>(r.m[i]);
         }
         return r.dm.x * sumf_d - r.dm.y * sumf_m;
     }
@@ -372,15 +402,134 @@ __global__ void __launch_bounds__(256) hip_dp4a_mmvq_kernel(
     }
 }
 
+// Wave 25 opt-in (STRATA_DP4A_R2=1, default OFF): 2 rows per wave32 for NC=1 (shares X_q8_1 loads, bitwise-exact)
+template <int TY, bool USE_DSY>
+__global__ void __launch_bounds__(256) hip_dp4a_mmvq_r2_kernel(
+    const uint8_t* __restrict__ W, std::size_t row_bytes,
+    const block_q8_1* __restrict__ X, float* __restrict__ Y,
+    int n_in, int n_out, float global_scale) {
+    using S = HipSplit<TY>;
+    __shared__ uint32_t sgrid[S::has_grid ? 256 : 1];
+    if constexpr (S::has_grid) {
+        sgrid[threadIdx.x] = iq3xxs_grid[threadIdx.x];
+        hip_lds_barrier();
+    }
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 8 + wave) * 2;
+    if (row0 >= n_out) return;
+    const bool has_r1 = (row0 + 1) < n_out;
+    const int nb = n_in / S::qk;
+    const int n_items = nb * S::ipb;
+    const uint8_t* wr0 = W + static_cast<std::size_t>(row0) * row_bytes;
+    const uint8_t* wr1 = has_r1 ? (wr0 + row_bytes) : wr0;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int k = lane; k < n_items; k += 32) {
+        const int kbx = k / S::ipb;
+        const int iqs = S::step * (k % S::ipb);
+        const block_q8_1* bx = X + kbx * (S::qk / 32);
+        const typename S::W rw0 = S::load(wr0, kbx, iqs, S::has_grid ? sgrid : nullptr);
+        const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+        if constexpr (USE_DSY && (TY == 12 || TY == 13)) {
+            acc0 += S::apply_dsy(rw0, bx, iqs);
+            if (has_r1) acc1 += S::apply_dsy(rw1, bx, iqs);
+        } else {
+            acc0 += S::apply(rw0, bx, iqs);
+            if (has_r1) acc1 += S::apply(rw1, bx, iqs);
+        }
+    }
+    const float v0 = hip_wsum32(acc0) * global_scale;
+    const float v1 = hip_wsum32(acc1) * global_scale;
+    if (lane == 0) {
+        Y[row0] = v0;
+        if (has_r1) Y[row0 + 1] = v1;
+    }
+}
+
+template <int TY, int NC>
+__global__ void __launch_bounds__(256) hip_dp4a_mmvq_dsy_kernel(
+    const uint8_t* __restrict__ W, std::size_t row_bytes,
+    const block_q8_1* __restrict__ X, float* __restrict__ Y,
+    int n_in, int n_out, float global_scale) {
+    using S = HipSplit<TY>;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wave;
+    if (row >= n_out) return;
+    const int nb = n_in / S::qk;
+    const int n_items = nb * S::ipb;
+    const int xb = n_in / 32;
+    const uint8_t* wr = W + static_cast<std::size_t>(row) * row_bytes;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int k = lane; k < n_items; k += 32) {
+        const int kbx = k / S::ipb;
+        const int iqs = S::step * (k % S::ipb);
+        const typename S::W rw = S::load(wr, kbx, iqs, nullptr);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if constexpr (TY == 12 || TY == 13)
+                acc[c] += S::apply_dsy(rw, X + static_cast<std::size_t>(c) * xb + kbx * (S::qk / 32), iqs);
+            else
+                acc[c] += S::apply(rw, X + static_cast<std::size_t>(c) * xb + kbx * (S::qk / 32), iqs);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = hip_wsum32(acc[c]) * global_scale;
+        if (lane == 0) Y[static_cast<std::size_t>(c) * n_out + row] = v;
+    }
+}
+
+static inline bool dp4a_r2_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DP4A_R2");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+static inline bool dp4a_k_dsy_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DP4A_K_USE_DSY");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
 template <int TY>
 void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, float* Y,
                          int n_in, int n_out, int ncols, float gscale, hipStream_t s) {
     const unsigned blocks = static_cast<unsigned>((n_out + 7) / 8);
     const int xs = n_in / 32;
+    const bool use_dsy = (TY == 12 || TY == 13) && dp4a_k_dsy_on();
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const block_q8_1* xc = X + static_cast<std::size_t>(c0) * xs;
         float* yc = Y + static_cast<std::size_t>(c0) * n_out;
+        if (nc == 1 && dp4a_r2_on() && n_out <= 4096) {
+            const unsigned r2_blocks = static_cast<unsigned>((n_out + 15) / 16);
+            if (use_dsy) hip_dp4a_mmvq_r2_kernel<TY, true><<<r2_blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale);
+            else         hip_dp4a_mmvq_r2_kernel<TY, false><<<r2_blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale);
+            continue;
+        }
+        if (use_dsy) {
+            switch (nc) {
+                case 1: hip_dp4a_mmvq_dsy_kernel<TY, 1><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                case 2: hip_dp4a_mmvq_dsy_kernel<TY, 2><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                case 3: hip_dp4a_mmvq_dsy_kernel<TY, 3><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                case 4: hip_dp4a_mmvq_dsy_kernel<TY, 4><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                case 5: hip_dp4a_mmvq_dsy_kernel<TY, 5><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                case 6: hip_dp4a_mmvq_dsy_kernel<TY, 6><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                case 7: hip_dp4a_mmvq_dsy_kernel<TY, 7><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+                default: hip_dp4a_mmvq_dsy_kernel<TY, 8><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
+            }
+            continue;
+        }
         switch (nc) {
             case 1: hip_dp4a_mmvq_kernel<TY, 1><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;
             case 2: hip_dp4a_mmvq_kernel<TY, 2><<<blocks, 256, 0, s>>>(W, rb, xc, yc, n_in, n_out, gscale); break;

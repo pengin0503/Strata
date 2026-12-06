@@ -393,3 +393,13 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - `patches/pr12_upstream_8212_kvg_trim_refill.patch`
   - `patches/pr11_wave4_win32_pvm_blob.patch`
 - **`STRATA_WIN32_PVM_BLOB=1` (opt-in)**: 全 3 ケースで wall time 短縮（`ja` 18.81→18.14s, `code` 18.12→17.11s [dec **149.29**], `p16k` 21.52→**18.77s** [-2.75s], pf **3,898.12** / dec **143.76**, `kld=0.0` Gold）→ **ADOPT (opt-in 統合)**。
+
+### 2026-12-06 Step 16 — Wave 25 RDNA3 カーネル群 (`wave25_rdna3_wave32_and_kernels.patch`) 統合＆1 変数 A/B 完了
+- 証拠: `K:\Strata\bench-results\step16_wave25_rdna3.log`, `K:\Strata\bench-results\step16_wave25_rdna3\summary.json`（21/21 `rc=0`、`top1=True`、全 `p16k kld=0.0` bit-exact Gold）
+- 5 ファイル（`strata_gpu_engine.cmake`, `native_bf16.cu`, `native_mmvq.cu`, `qsa_decode_attn.cu`, `hip_unsloth_dp4a.cu`）をコンフリクト 0 適用・`BUILD_RC=0` で統合。
+- 結果（基準 `base`: `ja 106.18 / code 140.65 / p16k pf 3,954.56 / dec 142.96`）:
+  - **🏆 `STRATA_DP4A_K_USE_DSY=1`**: `ja` **114.12 (+7.5%, `kld=0.000222` Gold)** / `code` **141.00 (+0.2%, `kld=0.002734`)** / `p16k` pf 3,937.22 / dec 142.74 (`kld=0.0`) → **ADOPT (opt-in 推奨)**
+  - **🥈 `STRATA_Q8_WAVE=1`**: `ja` **113.23 (+6.6%)** / `code` **142.04 (+1.0%)** / `p16k` pf **3,964.22** / dec 142.00 (`kld=0.0`) → **KEEP OPT-IN**
+  - **🥉 `STRATA_ATTN_RDNA3_DPP=1`**: `ja` **111.82 (+5.3%, `kld=0.000171` Gold)** / `code` 136.34 / `p16k` pf **3,961.36** / dec **145.09 (+1.5%, `kld=0.0`)** → **KEEP OPT-IN**
+  - `STRATA_KV_Q8_RDNA3_WIDE=1` (`ja 111.29 / p16k 3,963.88`), `STRATA_MMVF_WAVE=1` (`ja 108.24`), `STRATA_DP4A_R2=1` (`ja 109.51`) → opt-in デフォルト OFF 維持。
+- **マイルストーン**: これで既存 PR 群（PR #10〜#19 / Wave 25 / Track 1〜4）の未適用・未実測アイテムの棚卸し・統合・実測がすべて完了！

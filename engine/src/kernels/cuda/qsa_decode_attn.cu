@@ -937,7 +937,16 @@ bool pre75_attn() {
 }
 // `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
 #if defined(__HIPCC__)
-#define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>)
+static inline bool rdna3_dpp_attn() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_ATTN_RDNA3_DPP");
+        const bool yes = e != nullptr && e[0] == '1';
+        if (yes) std::fprintf(stderr, "strata qsa attn: RDNA3 Wave32 DPP NC=4 kernel active (STRATA_ATTN_RDNA3_DPP=1, bitwise)\n");
+        return yes;
+    }();
+    return on;
+}
+#define STRATA_ATTN_CHUNK_SEL(M, PRE) (rdna3_dpp_attn() ? attn_chunk_kernel_pre75<M, 4, true> : ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>))
 #else
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
 #endif

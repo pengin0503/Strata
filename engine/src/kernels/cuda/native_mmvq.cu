@@ -3701,9 +3701,114 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
+// STRATA_Q8_WAVE=1 (opt-in, default OFF): dense Q8_0 GEMV of 1..4 columns as one wave32 per R rows (ported from upstream PR #8122 for gfx1101).
+namespace {
+template <int BPR, int NC, int R>
+__launch_bounds__(128)
+__global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
+    constexpr int NIT = (BPR + 31) / 32;
+    const int lane = int(threadIdx.x) & 31;
+    const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * R;
+    if (row0 >= n_out) return;
+    const int kqs = 2 * (lane % 4);
+    int v[R][4][NIT][2];
+    float d[R][4][NIT];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int vw = 0; vw < 4; ++vw)
+#pragma unroll
+            for (int it = 0; it < NIT; ++it) {
+                const int kbx = 8 * vw + lane / 4 + 32 * it;
+                if (kbx < BPR && row0 + i < n_out) {
+                    const Q80Block* b = w + std::size_t(row0 + i) * BPR + kbx;
+                    v[i][vw][it][0] = load_int_b2(b->qs, kqs);
+                    v[i][vw][it][1] = load_int_b2(b->qs, kqs + 1);
+                    d[i][vw][it] = b->d;
+                }
+            }
+    float out[NC][R];
+#pragma unroll
+    for (int j = 0; j < NC; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            float s = 0.0f;
+#pragma unroll
+            for (int vw = 0; vw < 4; ++vw) {
+                float t = 0.0f;
+#pragma unroll
+                for (int it = 0; it < NIT; ++it) {
+                    const int kbx = 8 * vw + lane / 4 + 32 * it;
+                    if (kbx < BPR) {
+                        const Q81Block* xb = x + std::size_t(j) * BPR + kbx;
+                        int sumi = 0;
+                        sumi = STRATA_DP4A(v[i][vw][it][0], reinterpret_cast<const int*>(xb->qs)[kqs], sumi);
+                        sumi = STRATA_DP4A(v[i][vw][it][1], reinterpret_cast<const int*>(xb->qs)[kqs + 1], sumi);
+                        const float d1 = __low2float(xb->ds);
+                        t += d[i][vw][it] * d1 * float(sumi);
+                    }
+                }
+                s = vw == 0 ? t : s + t;
+            }
+            out[j][i] = warp_sum(s);
+        }
+    if (lane == 0)
+#pragma unroll
+        for (int j = 0; j < NC; ++j)
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = out[j][i];
+}
+template <int BPR, int R>
+void q8_wave_launch(const Q80Block* w, const Q81Block* x, float* y, int n_out, int ncols, cudaStream_t s) {
+    constexpr int NW = 4;
+    const unsigned blocks = unsigned((n_out + NW * R - 1) / (NW * R));
+    switch (ncols) {
+        case 1: q8_wave32_kernel<BPR, 1, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+        case 2: q8_wave32_kernel<BPR, 2, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+        case 3: q8_wave32_kernel<BPR, 3, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+        default: q8_wave32_kernel<BPR, 4, R><<<blocks, 32 * NW, 0, s>>>(w, x, y, n_out); break;
+    }
+}
+}  // namespace
+bool q8_wave_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_WAVE");
+        const bool yes = v != nullptr && v[0] == '1';
+        if (yes) std::fprintf(stderr, "strata q8 wave: dense Q8_0 GEMVs of 1-4 columns as one wave32 per row (STRATA_Q8_WAVE=1, bitwise)\n");
+        return yes;
+    }();
+    return on;
+}
+bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    (void) weights; (void) x_q8_1; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    return false;  // Wave32-only kernel; decline on Wave64 builds
+#else
+    if (ncols < 1 || ncols > 4 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 || !weights || !x_q8_1 || !y) return false;
+    const auto* w = static_cast<const Q80Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (n_in / 32) {
+        case 16: q8_wave_launch<16, 2>(w, x, y, n_out, ncols, s); break;
+        case 64: q8_wave_launch<64, 1>(w, x, y, n_out, ncols, s); break;
+        case 80: q8_wave_launch<80, 1>(w, x, y, n_out, ncols, s); break;
+        case 128: if (ncols == 1) q8_wave_launch<128, 1>(w, x, y, n_out, ncols, s); else q8_wave_launch<128, 2>(w, x, y, n_out, ncols, s); break;
+        case 192: q8_wave_launch<192, 1>(w, x, y, n_out, ncols, s); break;
+        default: return false;
+    }
+    launch_check();
+    return true;
+#endif
+}
+bool q8_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return q8_wave_on() && n_out <= 65536 && native_q8_0_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    if (q8_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_WAVE=1
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
