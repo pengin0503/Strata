@@ -363,3 +363,9 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
 - **`STRATA_RDNA3_SCOPED_DOORBELL=1`**: `ja` 105.69 (-10.4%), `code` 133.08 (-3.6%), `p16k` pf 3,853.67 / dec 125.71 → **REJECT（劣化）**
 - **`both`**: `ja` 107.73, `code` 131.62, `p16k` pf 3,833.76 / dec 106.87 → **REJECT（劣化）**
 - 処置: `engine/src/kernels/cuda/elementwise.cu` をクリーンに revert 済み（再検証禁止リスト入り）。
+
+### 2026-12-06 Step 12 — PR #10 Wave 4 (`qsa_decode_attn.cu` -81 VGPR carry-stack / `STRATA_QSA_SEL_NT=1`) 実測（不採用・revert）
+- 証拠: `K:\Strata\bench-results\pr10_w4_ab.log`, `K:\Strata\bench-results\pr10_w4_ab\summary.json`（8/8 `rc=0`、`p16k kld=0.0`、`128k needle 3/3`）
+- **`qsa_decode_attn.cu` (-81 VGPR bit-exact carry-stack)**: `ja` 104.89 (-11.1% vs Step 11 `118.00`), `code` 138.83, `p16k` pf 3,897.06 (r1 4,001.94) / dec 123.97, `128k` dec 105.41 (-5.3% vs Step 9 `111.35`) → **REJECT**（bit-reversed ロードによるキャッシュ局所性低下が VGPR 削減効果を上回る）
+- **`STRATA_QSA_SEL_NT=1`**: `128k_needle` pf 3,718.72 → 3,715.10 / dec 105.41 → 99.46 (-5.6%) → **REJECT**
+- 処置: `qsa_decode_attn.cu`・`qsa_select.cu` をクリーンに revert 済み（再検証禁止リスト入り）。
