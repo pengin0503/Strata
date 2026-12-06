@@ -2,6 +2,12 @@
 
 対象ブランチ `feat/pr11-thinking-adaptive-loop-flash-prep`（PR #9 + #10 + #11 の全14パッチ統合済み）をチェックアウトし、未実測の全最適化を漏れなく実測して最終レポートを作成する。
 
+## 前提（2026-12-06 更新: Qwen4 の looped は無効が確定）
+
+- Qwen4-35B-A3B に対する後付けループ（alesha-v3 / Titus Looped）は、**実測で効果がないことが確定している**。根拠: (1) 2026-12-05 の実機切り分けで、ロード成功後もセッション側でループが実質発火せず T=1/2/3 が同速だった。(2) メカニズム解析でも、Loop 入口（Layer 12）で隠れ状態の約98.5%が残差接続を素通りし（新規信号 約1.5%）、後付けアダプタのゲートがほぼ閉じたまま（≒恒等写像）になることが示され、他の再現検証者2名も同結論。ループ前提で事前学習されたモデルでない限り、後付けループはほぼ空回しになる。
+- したがって本ブリーフでは **ループは全アーム OFF（T=1）が原則**。ステップ3(d) は確認アーム1本だけに縮小する。PR #11 の AdaptiveLoopController 自体は「将来、ネイティブにループ学習されたモデルが出たときの資産」として残すものであり、削除はしない（ステップ1の単体テストは実施する）。
+- alesha-v3 は MTP / DFlash2 と排他であり、ON にすると MTP の高速化まで捨てる二重の損になる。本ブリーフの主戦場は **Normal（T=1）+ MTP + PR #9〜#10 カーネル群 + Win11 PVM + Thinking 効率化** の組み合わせで「最速かつ最も賢い普段使い設定」を確定させること。
+
 ## 対象モデル・環境・厳守事項
 
 - モデル: 手元の Qwen4-35B-A3B (`UD-IQ3_S` `.strata`)
@@ -10,6 +16,7 @@
 - 計測作法: 各A/Bはウォームアップ1回＋交互実行（Baseline→Opt→Baseline→Opt）各3回、中央値を採用。
 - **全アーム共通の記録列**: PP tok/s / TG tok/s / TTFT / Peak VRAM / **Peak RAM（ワーキングセット最大値）** / 出力トークン列ハッシュ / 採否判定。
 - **MTP/spec の扱い（全ステップ共通ルール）**: 各ステップで使用した spec 設定（OFF / `--spec N` / `--draft...`）を必ずレポートに明記する。ステップ3(d) と 3.6 以外の CLI 計測は、特に指定のない限り **常用構成（MTP ON、`--spec 3`）** で行う。`STRATA_WIN11_RT_OPT` と `STRATA_WIN_GPU_PRIO` はステップ3(e) 以外の全アームで明示的に OFF（未設定）にする。
+- **ループの扱い（全ステップ共通ルール）**: alesha-v3 / AdaptiveLoop 系のスイッチ（`STRATA_ALESHA_V3_*` 一式）は、ステップ3(d) の確認アーム以外では **全て OFF（T=1）** にする。ステップ5 の Combo にも絶対に含めない。
 - 進捗は `PROGRESS.md` に随時記録すること。同じ箇所で2回失敗したら、その項目は「測定不能（理由）」として記録して先へ進み、全体を止めない。完了時は結果ファイルのパスと `TASK_DONE` を明記する。
 
 ## ステップ 0: プロンプトと条件の固定
@@ -41,16 +48,14 @@
 - (a) PR #9 Wave A–D 群: `STRATA_HIP_FAST_EVENTS=1`, `STRATA_KV_Q8_DEDUP=1`, `STRATA_GFX1101_KV_IC=1`, `STRATA_HIP_DEQUANT_WIDE=1`, `STRATA_GR_UP75=1`, `STRATA_PF_MOE_FUSED_DEQUANT=1`, `STRATA_PF_FUSED_Q6K=1`, `STRATA_PF_FUSED_Q8GU=1`, `STRATA_ROPE_FAST_BUILD=1`, `STRATA_QSA_SEL_BATCH=1`, `STRATA_PLE_SIMD_FIX=1`, `STRATA_ZEN5_6WORKERS=1`
 - (b) PR #10 Waves 1–5 群（`tools/BENCH-PR9-PR10-WIN11.ps1` を活用）: `STRATA_ROUTER_W32_NOSPILL=1`, `STRATA_L2_PF=3`, `STRATA_HIP_SPLIT_GREEDY=1`, `STRATA_HIP_WARP_Q8K=1`, `STRATA_GFX1101_EW_FUSE=1`, `STRATA_RDNA3_SCOPED_DOORBELL=1`, `STRATA_GFX1101_MOE_VEC4=1`, `STRATA_ROPE_WAVE32_FAST=1`, `STRATA_QSA_SEL_NT=1`, `STRATA_RDNA_MMVQ_NT=1`
 - (c) PR #11 Win11 `.strata` 先読み群: `STRATA_WIN32_PVM_BLOB=1`, `STRATA_IO_PF_SORT_CONF=1`（単独＆併用）。**各アームでコールドスタート計測も追加**: プロセス起動→ロード完了までの時間と、初回リクエストの TTFT を、ウォームアップ前の状態で1回測る（先読みの効果はウォームアップで消えるため）。
-- (d) PR #11 Looped 群（※MTP / DFlash2 は必ず OFF）:
-- 固定 T アーム: `alesha-v3` 固定 **T=2**
-- Think 連動アーム: `STRATA_ALESHA_V3_THINK_ONLY=1` + `STRATA_ALESHA_V3_HOLD_TOKENS=4` + `STRATA_ALESHA_V3_NT_LOADS=1`
-- **適応アーム**: `STRATA_ALESHA_V3_ADAPTIVE=1`（`STRATA_ALESHA_V3_ENTROPY_T2` / `ENTROPY_T3` / `MARGIN_T3` はデフォルト値のまま）
-- 全アームで `adaptive stats` ログの `avg_T` を記録する。
+- (d) PR #11 Looped 群 — **【縮小】確認アーム1本のみ**（前提節の確定所見により、フルアブレーションは実施しない。※MTP / DFlash2 は必ず OFF）:
+- 短文条件のみで `alesha-v3` 固定 **T=2** vs OFF（T=1）を1組だけ測り、TG と出力の差分メモを記録する。目的は「このビルドでもループが寄与しないこと」の確認のみ。
+- `STRATA_ALESHA_V3_THINK_ONLY` 連動アームと `STRATA_ALESHA_V3_ADAPTIVE` 適応アームは **実施しない**。ステップ6のレポートでは「測定不能」ではなく「**意図的に省略（looped 無効の確定所見による）**」として記録する。
 - (e) **Win11 リアルタイム優先度アーム**: `STRATA_WIN11_RT_OPT=1` 単独（`STRATA_WIN_GPU_PRIO` はこのアームでのみ併用の可否を記録し、他アームへ混入させない）。
 
 ## ステップ 3.5: spec 窓スイープ（MTP の最適窓の確定）
 
-- 長文条件で `--spec 2 / 3 / 4 / 5` × `STRATA_SPEC_COST=0 / 1` の8通りを測り、tokens/round・ms/round・TG tok/s を記録する。常用構成の `--spec` 値が本当に最適か、これで確定させる。
+- 長文条件で `--spec 0 / 1 / 2 / 3 / 4` × `STRATA_SPEC_COST=0 / 1` の10通りを測り、tokens/round・ms/round・TG tok/s を記録する（`--spec 0` = MTP OFF の参照点。`--spec 5` は過去の実測で `--spec 4` 時点から悪化が確認されているため対象外）。常用構成の `--spec` 値が本当に最適か、これで確定させる。主戦場は Normal（T=1）+ MTP であり、この結果がステップ5の常用構成を決める。
 
 ## ステップ 3.6: DFlash2 の導入と実測（PR #8 由来、PC でインストール）
 
@@ -72,7 +77,7 @@ DFlash2 はこのブランチに含まれていない（PR #8 / Wave 25 側）�
 
 ## ステップ 5: 最終決戦（Winning Combo vs Baseline）
 
-- ステップ3〜4で「ΔKLD=0 かつ明確に高速化（または思考効率向上）」した勝ちスイッチだけを全部組み合わせた Combo を作り、短文・長文の両方で Baseline と最終比較する。
+- ステップ3〜4で「ΔKLD=0 かつ明確に高速化（または思考効率向上）」した勝ちスイッチだけを全部組み合わせた Combo を作り、短文・長文の両方で Baseline と最終比較する。**ループ系スイッチは勝敗にかかわらず Combo に含めない**（前提節参照）。想定する最終形は「PR #9〜#10 の勝ちカーネル + Win11 PVM + Thinking 効率化の勝ち項目 + ステップ3.5で決めた `--spec`」である。
 - **Combo は2構成で測る**: (i) 測定時と同じ構成、(ii) **常用構成（MTP ON、`--spec` はステップ3.5の勝ち値）**。常用で効かないスイッチは採用リストから外す。
 - DFlash2 がステップ3.6で勝った場合は、env Combo とは混ぜず「ドラフタ構成の選択肢」として別行で最終比較に載せる。
 
@@ -81,3 +86,4 @@ DFlash2 はこのブランチに含まれていない（PR #8 / Wave 25 側）�
 - 全実測表（PP / TG / TTFT / Peak VRAM / Peak RAM / 出力一致 / 採否判定、Baseline 比・REF 比の両方）と推奨環境変数セットを `docs/benchmarks/win11-rx7800xt-pr9-pr11-results.md` に保存し、生ログのパスも添えて報告する。
 - **「測定不能・対象外」節を必ず含める**: ステップ1.5で実在しなかったスイッチ、3.6で導入できなかった場合の理由、その他測れなかった項目を全て列挙する。黙って落とした項目が1つもない状態が、このレポートの完成条件。
 - 対象外として明記するもの: IQ4_XS へのモデル載せ替え（別セッション）、PR #8 の DFlash2 以外の項目。
+- 意図的に省略したものとして明記するもの: alesha-v3 の THINK_ONLY 連動アームと ADAPTIVE 適応アーム（looped 無効の確定所見による。確認アームのみ実施）。AdaptiveLoopController は将来のループ学習済みモデル向け資産として保持し、削除しない。
