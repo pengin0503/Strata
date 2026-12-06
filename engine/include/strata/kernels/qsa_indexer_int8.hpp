@@ -1,4 +1,4 @@
-// engine/include/strata/kernels/qsa_indexer_int8.hpp (PR #14 Package C)
+// engine/include/strata/kernels/qsa_indexer_int8.hpp (PR #14 Package C, hardened in PR #19 Wave 2)
 // QSA Indexer INT8 Quantization (per-block FP16/FP32 scale) + Two-Pass Exact Top-K Rescore.
 //
 // Motivation (1M context on RX 7800 XT, Safe HIP Cap = 14848 MiB / 14.50 GiB):
@@ -11,6 +11,8 @@
 //   - Pass 1 scores all blocks in INT8 and computes a rigorous per-block error bound `eps[b]`
 //     using ceiling-rounded per-block scale (eliminating clipping error) and Cauchy-Schwarz / L1
 //     enclosure: |S_fp32(b) - S_int8(b)| <= eps[b].
+//   - Any block with non-finite values (NaN/Inf) or scale exceeding FP16 finite range receives
+//     +Inf scale/error bound, forcing inclusion in Pass 2 exact FP32 rescore.
 //   - Candidate set takes top-(K + margin) coarse blocks plus any block whose upper bound
 //     `S_int8(b) + eps[b]` reaches or exceeds the K-th largest lower bound `S_int8 - eps`.
 //   - Pass 2 rescores ONLY the candidate blocks in exact FP32 (matching `qsa_select.cu`
@@ -56,10 +58,10 @@ inline bool qsa_indexer_int8_enabled() noexcept {
 }
 
 struct QsaIndexerInt8Config {
-    bool enabled         = false;  // Opt-in default OFF
-    bool use_fp16_scale  = true;   // true: 130 B/block (-955 MiB @ 1M/10L); false: 132 B/block (-950 MiB)
-    bool exact_two_pass  = true;   // Enforce rigorous error-bound closure for 100% FP32 Top-K parity
-    int64_t coarse_margin = 128;   // Minimum extra candidates beyond top_k for Pass 2 FP32 rescore
+    bool enabled          = false;  // Opt-in default OFF
+    bool use_fp16_scale   = true;   // true: 130 B/block (-955 MiB @ 1M/10L); false: 132 B/block (-950 MiB)
+    bool exact_two_pass   = true;   // Enforce rigorous error-bound closure for 100% FP32 Top-K parity
+    int64_t coarse_margin = 128;    // Minimum extra candidates beyond top_k for Pass 2 FP32 rescore
 };
 
 inline QsaIndexerInt8Config qsa_indexer_int8_config_from_env() noexcept {
@@ -127,7 +129,6 @@ STRATA_IDX8_HD inline float fp16_to_fp32(uint16_t h) noexcept {
         if (mant == 0u) {
             bits = sign;
         } else {
-            // Subnormal fp16 -> normal fp32
             uint32_t m = mant;
             int32_t e = -14;
             while ((m & 0x0400u) == 0u) {
@@ -157,22 +158,20 @@ STRATA_IDX8_HD inline uint16_t fp32_to_fp16_rne(float f) noexcept {
     const uint32_t mant = bits & 0x007FFFFFu;
 
     if (exp == 0xFFu) {
-        // Inf / NaN
         const uint16_t h_mant = (mant != 0u) ? static_cast<uint16_t>(0x0200u | (mant >> 13)) : 0u;
         return static_cast<uint16_t>(sign | 0x7C00u | h_mant);
     }
 
     const int32_t unbiased = static_cast<int32_t>(exp) - 127;
     if (unbiased > 15) {
-        return static_cast<uint16_t>(sign | 0x7BFFu);  // Saturate to max finite fp16 (65504.0)
+        return static_cast<uint16_t>(sign | 0x7BFFu);
     }
     if (unbiased < -24) {
-        return static_cast<uint16_t>(sign);  // Underflow to zero
+        return static_cast<uint16_t>(sign);
     }
     if (unbiased < -14) {
-        // Subnormal fp16
         const uint32_t full_mant = 0x00800000u | mant;
-        const int32_t shift = -14 - unbiased + 13;  // in [14, 23]
+        const int32_t shift = -14 - unbiased + 13;
         const uint32_t half = 1u << (shift - 1);
         const uint32_t mask = (1u << shift) - 1u;
         uint32_t q = full_mant >> shift;
@@ -200,8 +199,9 @@ STRATA_IDX8_HD inline uint16_t fp32_to_fp16_rne(float f) noexcept {
 }
 
 // Ceiling-rounded non-negative FP32 -> FP16: guarantees fp16_to_fp32(result) >= x (for finite x >= 0).
-// Prevents INT8 clipping error so |k[i] - q[i] * scale| <= 0.5 * scale always holds strictly.
+// Returns +Inf (0x7C00u) when x is non-finite or exceeds max finite FP16 (65504.0f) so Pass 2 exact rescore runs.
 STRATA_IDX8_HD inline uint16_t fp32_to_fp16_ceil_nonneg(float x) noexcept {
+    if (!std::isfinite(x) || x > 65504.0f) return 0x7C00u;
     if (!(x > 0.0f)) return 0u;
     uint16_t h = fp32_to_fp16_rne(x);
     if (h < 0x7BFFu && fp16_to_fp32(h) < x) {
@@ -219,60 +219,94 @@ STRATA_IDX8_HD inline uint32_t order_key_f32(float s) noexcept {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+namespace detail {
+
+// Scan dim=128 block for max_abs and non-finite elements (auto-vectorizable).
+STRATA_IDX8_HD inline float scan_max_abs_128(const float* src_128, bool& has_nonfinite) noexcept {
+    float max_abs = 0.0f;
+    bool nonfin = false;
+    for (int d = 0; d < kIdxDim; ++d) {
+        const float v = src_128[d];
+        const bool fin = std::isfinite(v);
+        nonfin = nonfin || !fin;
+        const float a = fin ? std::fabs(v) : 0.0f;
+        max_abs = (a > max_abs) ? a : max_abs;
+    }
+    has_nonfinite = nonfin;
+    return max_abs;
+}
+
+// Branchless round-half-away-from-zero and clamp to [-127, 127] (auto-vectorizable, zero libc calls).
+STRATA_IDX8_HD inline void quantize_values_128(const float* src_128, float inv_scale, int8_t* dst_q) noexcept {
+    for (int d = 0; d < kIdxDim; ++d) {
+        const float x = src_128[d] * inv_scale;
+        const float clamped = (x > 127.0f) ? 127.0f : ((x < -127.0f) ? -127.0f : x);
+        const int qv = static_cast<int>(clamped + (clamped >= 0.0f ? 0.5f : -0.5f));
+        dst_q[d] = static_cast<int8_t>(qv);
+    }
+}
+
+STRATA_IDX8_HD inline void zero_q_128(int8_t* dst_q) noexcept {
+    for (int d = 0; d < kIdxDim; ++d) dst_q[d] = 0;
+}
+
+}  // namespace detail
+
 // Quantize a single dim=128 FP32 pooled indexer block into INT8 + FP16 scale (130 B/block)
 STRATA_IDX8_HD inline void quantize_idx_block_int8_fp16(const float* src_128,
                                                         QsaIdxBlockInt8Fp16& dst) noexcept {
-    float max_abs = 0.0f;
-    for (int d = 0; d < kIdxDim; ++d) {
-        const float a = std::fabs(src_128[d]);
-        if (a > max_abs) max_abs = a;
+    bool has_nonfinite = false;
+    const float max_abs = detail::scan_max_abs_128(src_128, has_nonfinite);
+    if (has_nonfinite) {
+        dst.scale_fp16 = 0x7C00u;  // +Inf sentinel -> forces Pass 2 exact FP32 rescore
+        detail::zero_q_128(dst.q);
+        return;
     }
     if (max_abs <= 0.0f) {
         dst.scale_fp16 = 0u;
-        for (int d = 0; d < kIdxDim; ++d) dst.q[d] = 0;
+        detail::zero_q_128(dst.q);
         return;
     }
     const float raw_scale = max_abs / 127.0f;
     dst.scale_fp16 = fp32_to_fp16_ceil_nonneg(raw_scale);
     const float scale = fp16_to_fp32(dst.scale_fp16);
-    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-    for (int d = 0; d < kIdxDim; ++d) {
-        int qv = static_cast<int>(std::lround(src_128[d] * inv_scale));
-        if (qv > 127) qv = 127;
-        if (qv < -127) qv = -127;
-        dst.q[d] = static_cast<int8_t>(qv);
+    if (!std::isfinite(scale) || !(scale > 0.0f)) {
+        detail::zero_q_128(dst.q);
+        return;
     }
+    detail::quantize_values_128(src_128, 1.0f / scale, dst.q);
 }
 
 // Quantize a single dim=128 FP32 pooled indexer block into INT8 + FP32 scale (132 B/block)
 STRATA_IDX8_HD inline void quantize_idx_block_int8_fp32(const float* src_128,
                                                         QsaIdxBlockInt8Fp32& dst) noexcept {
-    float max_abs = 0.0f;
-    for (int d = 0; d < kIdxDim; ++d) {
-        const float a = std::fabs(src_128[d]);
-        if (a > max_abs) max_abs = a;
+    bool has_nonfinite = false;
+    const float max_abs = detail::scan_max_abs_128(src_128, has_nonfinite);
+    if (has_nonfinite) {
+        dst.scale_fp32 = std::numeric_limits<float>::infinity();
+        detail::zero_q_128(dst.q);
+        return;
     }
     if (max_abs <= 0.0f) {
         dst.scale_fp32 = 0.0f;
-        for (int d = 0; d < kIdxDim; ++d) dst.q[d] = 0;
+        detail::zero_q_128(dst.q);
         return;
     }
     // Slight upward nudge (1 + 1e-6) guarantees |src_128[d] / scale| <= 127.0f without clipping
     const float scale = (max_abs / 127.0f) * (1.0f + 1e-6f);
     dst.scale_fp32 = scale;
-    const float inv_scale = 1.0f / scale;
-    for (int d = 0; d < kIdxDim; ++d) {
-        int qv = static_cast<int>(std::lround(src_128[d] * inv_scale));
-        if (qv > 127) qv = 127;
-        if (qv < -127) qv = -127;
-        dst.q[d] = static_cast<int8_t>(qv);
+    if (!std::isfinite(scale) || !(scale > 0.0f)) {
+        detail::zero_q_128(dst.q);
+        return;
     }
+    detail::quantize_values_128(src_128, 1.0f / scale, dst.q);
 }
 
 // Batch quantize [n_blocks, 128] FP32 pooled indexer keys
 inline void quantize_idx_pooled_int8_fp16(const float* pooled_fp32,
                                           int64_t n_blocks,
                                           QsaIdxBlockInt8Fp16* dst_blocks) noexcept {
+    if (n_blocks <= 0 || pooled_fp32 == nullptr || dst_blocks == nullptr) return;
     for (int64_t b = 0; b < n_blocks; ++b) {
         quantize_idx_block_int8_fp16(pooled_fp32 + b * kIdxDim, dst_blocks[b]);
     }
@@ -281,6 +315,7 @@ inline void quantize_idx_pooled_int8_fp16(const float* pooled_fp32,
 inline void quantize_idx_pooled_int8_fp32(const float* pooled_fp32,
                                           int64_t n_blocks,
                                           QsaIdxBlockInt8Fp32* dst_blocks) noexcept {
+    if (n_blocks <= 0 || pooled_fp32 == nullptr || dst_blocks == nullptr) return;
     for (int64_t b = 0; b < n_blocks; ++b) {
         quantize_idx_block_int8_fp32(pooled_fp32 + b * kIdxDim, dst_blocks[b]);
     }
@@ -304,35 +339,49 @@ STRATA_IDX8_HD inline void dequantize_idx_block_int8(const Int8BlockT& blk, floa
 
 // Exact FP32 block score matching `qsa_select.cu` (`block_scores_kernel`):
 //   score(q, k) = sum_{h=0..3} max(0, dot(q[h], k))
+// Single-pass over k_fp32[0..127] with 4 independent head accumulators (identical per-head MAC order).
 STRATA_IDX8_HD inline float score_idx_block_fp32(const float* q_idx, const float* k_fp32) noexcept {
-    float score = 0.0f;
-    for (int h = 0; h < kIdxHeads; ++h) {
-        const float* qh = q_idx + h * kIdxDim;
-        float dot = 0.0f;
-        for (int d = 0; d < kIdxDim; ++d) {
-            dot += qh[d] * k_fp32[d];
-        }
-        if (dot > 0.0f) score += dot;
+    static_assert(kIdxHeads == 4, "score_idx_block_fp32 expects 4 indexer heads");
+    const float* q0 = q_idx;
+    const float* q1 = q_idx + kIdxDim;
+    const float* q2 = q_idx + 2 * kIdxDim;
+    const float* q3 = q_idx + 3 * kIdxDim;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int d = 0; d < kIdxDim; ++d) {
+        const float kv = k_fp32[d];
+        d0 += q0[d] * kv;
+        d1 += q1[d] * kv;
+        d2 += q2[d] * kv;
+        d3 += q3[d] * kv;
     }
-    return score;
+    return (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f) +
+           (d2 > 0.0f ? d2 : 0.0f) + (d3 > 0.0f ? d3 : 0.0f);
 }
 
-// Coarse INT8 block score (per-block scale factored out of the 128-element dot product)
+// Coarse INT8 block score (per-block scale factored out of the 128-element single-pass dot product)
 template <typename Int8BlockT>
 STRATA_IDX8_HD inline float score_idx_block_int8(const float* q_idx, const Int8BlockT& blk) noexcept {
+    static_assert(kIdxHeads == 4, "score_idx_block_int8 expects 4 indexer heads");
     const float s = block_scale(blk);
-    if (s == 0.0f) return 0.0f;
-    float score = 0.0f;
-    for (int h = 0; h < kIdxHeads; ++h) {
-        const float* qh = q_idx + h * kIdxDim;
-        float dot_q = 0.0f;
-        for (int d = 0; d < kIdxDim; ++d) {
-            dot_q += qh[d] * static_cast<float>(blk.q[d]);
-        }
-        const float dot = dot_q * s;
-        if (dot > 0.0f) score += dot;
+    if (!(s > 0.0f) || !std::isfinite(s)) return 0.0f;
+    const float* q0 = q_idx;
+    const float* q1 = q_idx + kIdxDim;
+    const float* q2 = q_idx + 2 * kIdxDim;
+    const float* q3 = q_idx + 3 * kIdxDim;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int d = 0; d < kIdxDim; ++d) {
+        const float kv = static_cast<float>(blk.q[d]);
+        d0 += q0[d] * kv;
+        d1 += q1[d] * kv;
+        d2 += q2[d] * kv;
+        d3 += q3[d] * kv;
     }
-    return score;
+    d0 *= s;
+    d1 *= s;
+    d2 *= s;
+    d3 *= s;
+    return (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f) +
+           (d2 > 0.0f ? d2 : 0.0f) + (d3 > 0.0f ? d3 : 0.0f);
 }
 
 // Precomputed query norm factor for rigorous error-bound enclosure:
@@ -340,6 +389,7 @@ STRATA_IDX8_HD inline float score_idx_block_int8(const float* q_idx, const Int8B
 //   |dot(q_h, k) - dot(q_h, k_hat)| <= min(||q_h||_1 * 0.5 * scale, ||q_h||_2 * sqrt(128) * 0.5 * scale)
 // Since ReLU is 1-Lipschitz, summed over 4 heads:
 //   |S_fp32(b) - S_int8(b)| <= q_err_coeff * scale + fp_safety
+// Returns +Inf if q_idx contains any NaN/Inf so Pass 2 exact FP32 rescore is forced.
 inline float query_error_coeff(const float* q_idx) noexcept {
     double coeff = 0.0;
     const double sqrt_dim = std::sqrt(static_cast<double>(kIdxDim));
@@ -348,6 +398,7 @@ inline float query_error_coeff(const float* q_idx) noexcept {
         double l1 = 0.0;
         double l2_sq = 0.0;
         for (int d = 0; d < kIdxDim; ++d) {
+            if (!std::isfinite(qh[d])) return std::numeric_limits<float>::infinity();
             const double a = std::fabs(static_cast<double>(qh[d]));
             l1 += a;
             l2_sq += a * a;
@@ -369,7 +420,7 @@ inline void select_topk_blocks_fp32_ref(const float* pooled_fp32,
                                         std::vector<float>* out_scores = nullptr) {
     out_block_ids.clear();
     if (out_scores != nullptr) out_scores->clear();
-    if (n_blocks <= 0 || top_k <= 0) return;
+    if (n_blocks <= 0 || top_k <= 0 || pooled_fp32 == nullptr || q_idx == nullptr) return;
 
     const int64_t k = std::min(top_k, n_blocks);
     struct Entry {
@@ -428,33 +479,55 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
                                                             int64_t coarse_margin = 128,
                                                             bool exact_bound_closure = true) {
     TwoPassSelectResult res;
-    res.stats.n_blocks = n_blocks;
-    res.stats.top_k = std::min(top_k, n_blocks);
-    if (n_blocks <= 0 || top_k <= 0) return res;
+    res.stats.n_blocks = (n_blocks > 0) ? n_blocks : 0;
+    res.stats.top_k = (n_blocks > 0 && top_k > 0) ? std::min(top_k, n_blocks) : 0;
+    if (res.stats.top_k <= 0 || pooled_int8 == nullptr || pooled_fp32_exact == nullptr || q_idx == nullptr) {
+        return res;
+    }
 
     const int64_t k = res.stats.top_k;
+    const int64_t safe_margin = (coarse_margin > 0) ? coarse_margin : 0;
+    const int64_t base_cand = (safe_margin >= n_blocks - k) ? n_blocks : (k + safe_margin);
     const float q_coeff = query_error_coeff(q_idx);
 
+    // Fast path: when coarse window covers all blocks or query is non-finite, run exact FP32 directly.
+    if (base_cand >= n_blocks || !std::isfinite(q_coeff)) {
+        res.stats.coarse_candidates = n_blocks;
+        res.stats.bound_extra_added = 0;
+        res.stats.candidates_rescored = n_blocks;
+        res.stats.rescore_ratio = 1.0;
+        select_topk_blocks_fp32_ref(pooled_fp32_exact, q_idx, n_blocks, k, res.block_ids, &res.scores);
+        return res;
+    }
+
     struct CoarseEntry {
-        float   score;
-        float   eps;
-        int32_t id;
+        uint32_t key;
+        float    score;
+        float    eps;
     };
     std::vector<CoarseEntry> coarse(static_cast<size_t>(n_blocks));
     std::vector<float> lower_bounds(static_cast<size_t>(n_blocks));
 
+    const float kInf = std::numeric_limits<float>::infinity();
+
     // Pass 1: INT8 coarse scoring + rigorous per-block error bound
     for (int64_t b = 0; b < n_blocks; ++b) {
+        const float s = block_scale(pooled_int8[b]);
+        if (!std::isfinite(s)) {
+            coarse[static_cast<size_t>(b)] = {0u, 0.0f, kInf};
+            lower_bounds[static_cast<size_t>(b)] = -kInf;
+            continue;
+        }
         const float sc = score_idx_block_int8(q_idx, pooled_int8[b]);
-        const float s  = block_scale(pooled_int8[b]);
         const float eps = q_coeff * s + 1e-5f * (1.0f + std::fabs(sc));
-        coarse[static_cast<size_t>(b)] = {sc, eps, static_cast<int32_t>(b)};
-        lower_bounds[static_cast<size_t>(b)] = sc - eps;
+        const float lb = sc - eps;
+        coarse[static_cast<size_t>(b)] = {order_key_f32(sc), sc, eps};
+        lower_bounds[static_cast<size_t>(b)] = std::isnan(lb) ? -kInf : lb;
     }
 
     // K-th largest guaranteed lower bound T_lb:
     // Any block with true score >= T_true MUST satisfy (sc + eps) >= T_true >= T_lb.
-    float t_lb = -std::numeric_limits<float>::infinity();
+    float t_lb = -kInf;
     if (exact_bound_closure) {
         auto kth_it = lower_bounds.begin() + static_cast<std::ptrdiff_t>(k - 1);
         std::nth_element(lower_bounds.begin(), kth_it, lower_bounds.end(),
@@ -462,24 +535,21 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
         t_lb = *kth_it;
     }
 
-    // Select top-(K + margin) by coarse score
-    const int64_t base_cand = std::min(n_blocks, k + std::max<int64_t>(0, coarse_margin));
+    // Select top-(K + margin) by coarse order_key (strict weak ordering even with edge values)
     res.stats.coarse_candidates = base_cand;
 
     std::vector<int32_t> order(static_cast<size_t>(n_blocks));
     for (int64_t b = 0; b < n_blocks; ++b) order[static_cast<size_t>(b)] = static_cast<int32_t>(b);
     auto coarse_cmp = [&](int32_t a, int32_t b) {
-        const float sa = coarse[static_cast<size_t>(a)].score;
-        const float sb = coarse[static_cast<size_t>(b)].score;
-        if (sa != sb) return sa > sb;
+        const uint32_t ka = coarse[static_cast<size_t>(a)].key;
+        const uint32_t kb = coarse[static_cast<size_t>(b)].key;
+        if (ka != kb) return ka > kb;
         return a < b;
     };
-    if (base_cand < n_blocks) {
-        std::nth_element(order.begin(),
-                         order.begin() + static_cast<std::ptrdiff_t>(base_cand),
-                         order.end(),
-                         coarse_cmp);
-    }
+    std::nth_element(order.begin(),
+                     order.begin() + static_cast<std::ptrdiff_t>(base_cand),
+                     order.end(),
+                     coarse_cmp);
 
     std::vector<uint8_t> is_cand(static_cast<size_t>(n_blocks), 0u);
     std::vector<int32_t> candidates;
@@ -490,13 +560,14 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
         candidates.push_back(id);
     }
 
-    // Rigorous closure: add any remaining block whose upper bound reaches T_lb
+    // Rigorous closure: add any remaining block whose upper bound reaches T_lb (or is non-finite)
     int64_t extra = 0;
     if (exact_bound_closure) {
         for (int64_t b = 0; b < n_blocks; ++b) {
             if (is_cand[static_cast<size_t>(b)]) continue;
             const auto& ce = coarse[static_cast<size_t>(b)];
-            if (ce.score + ce.eps >= t_lb) {
+            const float ub = ce.score + ce.eps;
+            if (!std::isfinite(ub) || ub >= t_lb) {
                 is_cand[static_cast<size_t>(b)] = 1u;
                 candidates.push_back(static_cast<int32_t>(b));
                 ++extra;
