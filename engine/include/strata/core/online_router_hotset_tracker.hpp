@@ -1,35 +1,33 @@
 #pragma once
 
-// Target repo path: engine/include/strata/core/online_router_hotset_tracker.hpp
+// engine/include/strata/core/online_router_hotset_tracker.hpp
 // Wave M Package M2: Online Router Hotset Tracker & Rate-Limited Async PCIe DMA Swap Planner
 // Pure lossless (Delta-KLD = 0.0) O(1)-per-expert EWMA hotness tracking across
 // 40 layers x 128 routed experts for Qwen4-35B-A3B on AMD RX 7800 XT (Safe HIP Cap 14848 MiB).
-//
-// Strictly opt-in, default OFF via environment variable STRATA_ONLINE_HOTSET_TRACKER=1.
+// Strictly opt-in, default OFF via STRATA_ONLINE_HOTSET_TRACKER=1.
+
+#include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <random>
 #include <utility>
 #include <vector>
 
-namespace strata {
-namespace core {
+namespace strata::core {
 
 inline constexpr const char* kEnvOnlineHotsetTracker = "STRATA_ONLINE_HOTSET_TRACKER";
 
 inline constexpr uint32_t kQwen4NumLayers = 40;
 inline constexpr uint32_t kQwen4ExpertsPerLayer = 128;
 inline constexpr uint32_t kQwen4TopK = 8;
-inline constexpr double kDefaultSafeVramCapMiB = 14848.0;
+inline constexpr double kDefaultSafeVramCapMiB = opt::kRx7800XtSafeHipCapMiB;
 
 inline bool is_online_hotset_tracker_enabled() noexcept {
-    const char* env_val = std::getenv(kEnvOnlineHotsetTracker);
-    return (env_val != nullptr) && (std::strcmp(env_val, "1") == 0);
+    return env_flag_enabled(kEnvOnlineHotsetTracker);
 }
 
 struct OnlineHotsetConfig {
@@ -71,16 +69,7 @@ struct TokenSwapPlan {
 class OnlineRouterHotsetTracker {
 public:
     explicit OnlineRouterHotsetTracker(OnlineHotsetConfig config = OnlineHotsetConfig{})
-        : config_(config),
-          enabled_(is_online_hotset_tracker_enabled()),
-          total_experts_(static_cast<std::size_t>(config.num_layers) * config.experts_per_layer),
-          ewma_hotness_(total_experts_, 0.0),
-          last_update_token_(total_experts_, 0),
-          in_vram_(total_experts_, 0),
-          vram_experts_per_layer_(config.num_layers, 0) {
-        init_decay_lut();
-        init_default_placement();
-    }
+        : OnlineRouterHotsetTracker(config, is_online_hotset_tracker_enabled()) {}
 
     OnlineRouterHotsetTracker(OnlineHotsetConfig config, bool enabled_override)
         : config_(config),
@@ -108,14 +97,13 @@ public:
     }
 
     double current_hotness(uint32_t layer_id, uint32_t expert_id) const noexcept {
-        const std::size_t idx = flat_index(layer_id, expert_id);
-        return decayed_hotness_by_index(idx, current_token_);
+        return decayed_hotness_by_index(flat_index(layer_id, expert_id), current_token_);
     }
 
     void record_activation(uint32_t layer_id, uint32_t expert_id, double gate_weight = 1.0) noexcept {
         const std::size_t idx = flat_index(layer_id, expert_id);
-        const double decayed = decayed_hotness_by_index(idx, current_token_);
-        ewma_hotness_[idx] = decayed + config_.ewma_alpha * std::max(0.0, gate_weight);
+        ewma_hotness_[idx] = decayed_hotness_by_index(idx, current_token_) +
+                             config_.ewma_alpha * std::max(0.0, gate_weight);
         last_update_token_[idx] = current_token_;
     }
 
@@ -126,8 +114,6 @@ public:
         TokenSwapPlan plan{};
         plan.token_step = current_token_;
         plan.tracker_enabled = enabled_;
-        plan.delta_kld = 0.0;
-        plan.decode_stalled = false;
 
         std::vector<std::pair<uint32_t, uint32_t>> touched_cpu_candidates;
         touched_cpu_candidates.reserve(static_cast<std::size_t>(config_.num_layers) * kQwen4TopK);
@@ -138,8 +124,7 @@ public:
         for (uint32_t layer = 0; layer < layer_limit; ++layer) {
             for (uint32_t expert_id : activated_per_layer[layer]) {
                 if (expert_id >= config_.experts_per_layer) continue;
-                const bool hit = is_expert_in_vram(layer, expert_id);
-                if (hit) {
+                if (is_expert_in_vram(layer, expert_id)) {
                     ++plan.vram_hits;
                 } else {
                     ++plan.cpu_misses;
@@ -173,10 +158,11 @@ public:
 
         for (uint32_t layer = 0; layer < config_.num_layers; ++layer) {
             const int32_t promote_id = best_cpu_for_layer[layer];
-            if (promote_id < 0) continue;
+            if (promote_id < 0 || best_cpu_hotness[layer] < config_.min_promotion_hotness ||
+                vram_experts_per_layer_[layer] == 0) {
+                continue;
+            }
             const double promote_h = best_cpu_hotness[layer];
-            if (promote_h < config_.min_promotion_hotness) continue;
-            if (vram_experts_per_layer_[layer] == 0) continue;
 
             uint32_t coldest_vram_id = 0;
             double coldest_vram_h = std::numeric_limits<double>::max();
@@ -193,18 +179,10 @@ public:
             }
             if (!found_vram) continue;
 
-            const double denom = std::max(coldest_vram_h, config_.min_baseline_hotness);
-            const double ratio = promote_h / denom;
+            const double ratio = promote_h / std::max(coldest_vram_h, config_.min_baseline_hotness);
             if (ratio >= config_.hysteresis_ratio) {
-                AsyncDmaSwapOp op{};
-                op.layer_id = layer;
-                op.promote_expert_id = static_cast<uint32_t>(promote_id);
-                op.evict_expert_id = coldest_vram_id;
-                op.expert_size_mib = config_.expert_size_mib;
-                op.promote_hotness = promote_h;
-                op.evict_hotness = coldest_vram_h;
-                op.hotness_ratio = ratio;
-                op.async_non_blocking = true;
+                AsyncDmaSwapOp op{layer, static_cast<uint32_t>(promote_id), coldest_vram_id,
+                                  config_.expert_size_mib, promote_h, coldest_vram_h, ratio, true};
                 candidates.push_back(SwapCandidate{op, promote_h - coldest_vram_h});
             }
         }
@@ -225,11 +203,8 @@ public:
             inflight_swaps_.push_back(candidates[i].op);
         }
 
-        const uint32_t scheduled_count = static_cast<uint32_t>(plan.scheduled_swaps.size());
-        if (scheduled_count > max_swaps_observed_per_token_) {
-            max_swaps_observed_per_token_ = scheduled_count;
-        }
-
+        max_swaps_observed_per_token_ = std::max(
+            max_swaps_observed_per_token_, static_cast<uint32_t>(plan.scheduled_swaps.size()));
         plan.current_vram_mib = current_vram_mib_;
         return plan;
     }
@@ -257,8 +232,8 @@ private:
         if (now_token <= last) return raw;
         const uint64_t dt = now_token - last;
         if (dt < kDecayLutSize) return raw * decay_lut_[static_cast<std::size_t>(dt)];
-        const double decay = 1.0 - std::clamp(config_.ewma_alpha, 0.001, 0.999);
-        return raw * std::pow(decay, static_cast<double>(dt));
+        return raw * std::pow(1.0 - std::clamp(config_.ewma_alpha, 0.001, 0.999),
+                              static_cast<double>(dt));
     }
 
     void init_default_placement() {
@@ -271,20 +246,14 @@ private:
         const uint32_t max_per_layer =
             (config_.num_layers > 0) ? (max_total_vram_experts / config_.num_layers) : 0U;
         const uint32_t pinned_per_layer = std::min({
-            config_.initial_vram_experts_per_layer,
-            config_.experts_per_layer,
-            max_per_layer
-        });
+            config_.initial_vram_experts_per_layer, config_.experts_per_layer, max_per_layer});
 
-        uint64_t total_pinned = 0;
         for (uint32_t layer = 0; layer < config_.num_layers; ++layer) {
             const std::size_t base_idx = static_cast<std::size_t>(layer) * config_.experts_per_layer;
-            for (uint32_t e = 0; e < pinned_per_layer; ++e) {
-                in_vram_[base_idx + e] = 1;
-                ++total_pinned;
-            }
+            std::fill_n(in_vram_.begin() + static_cast<std::ptrdiff_t>(base_idx), pinned_per_layer, uint8_t{1});
             vram_experts_per_layer_[layer] = pinned_per_layer;
         }
+        const uint64_t total_pinned = static_cast<uint64_t>(config_.num_layers) * pinned_per_layer;
         current_vram_mib_ = config_.base_vram_overhead_mib +
                             static_cast<double>(total_pinned) * config_.expert_size_mib;
         peak_vram_mib_ = current_vram_mib_;
@@ -294,18 +263,11 @@ private:
         for (const auto& op : inflight_swaps_) {
             const std::size_t prom_idx = flat_index(op.layer_id, op.promote_expert_id);
             const std::size_t evict_idx = flat_index(op.layer_id, op.evict_expert_id);
-            if (in_vram_[prom_idx] == 0 && in_vram_[evict_idx] != 0) {
+            if (in_vram_[prom_idx] == 0 && in_vram_[evict_idx] != 0 &&
+                current_vram_mib_ <= config_.safe_vram_cap_mib + 1e-6) {
                 in_vram_[evict_idx] = 0;
-                current_vram_mib_ -= op.expert_size_mib;
-                if (current_vram_mib_ + op.expert_size_mib <= config_.safe_vram_cap_mib + 1e-6) {
-                    in_vram_[prom_idx] = 1;
-                    current_vram_mib_ += op.expert_size_mib;
-                    ++total_swaps_executed_;
-                } else {
-                    in_vram_[evict_idx] = 1;
-                    current_vram_mib_ += op.expert_size_mib;
-                }
-                if (current_vram_mib_ > peak_vram_mib_) peak_vram_mib_ = current_vram_mib_;
+                in_vram_[prom_idx] = 1;
+                ++total_swaps_executed_;
             }
         }
         inflight_swaps_.clear();
@@ -394,21 +356,24 @@ inline WorkloadShiftSimResult run_two_phase_workload_shift_simulation(
         return acts;
     };
 
-    uint64_t static_p1_hits = 0, static_p1_total = 0;
-    uint64_t static_p2_hits = 0, static_p2_total = 0;
-    uint64_t static_p2_tail_hits = 0, static_p2_tail_total = 0;
-    uint64_t online_p1_hits = 0, online_p1_total = 0;
-    uint64_t online_p2_hits = 0, online_p2_total = 0;
-    uint64_t online_p2_tail_hits = 0, online_p2_tail_total = 0;
+    struct HitCounter {
+        uint64_t hits = 0;
+        uint64_t total = 0;
+        void add(const TokenSwapPlan& p) noexcept {
+            hits += p.vram_hits;
+            total += static_cast<uint64_t>(p.vram_hits) + p.cpu_misses;
+        }
+        double rate() const noexcept {
+            return total ? (static_cast<double>(hits) / static_cast<double>(total)) : 0.0;
+        }
+    };
+
+    HitCounter static_p1, static_p2, static_p2_tail, online_p1, online_p2, online_p2_tail;
 
     for (uint32_t t = 0; t < sim_cfg.phase1_tokens; ++t) {
         const auto acts = generate_token_activations(false);
-        const auto s_plan = static_tracker.step_token(acts);
-        const auto o_plan = online_tracker.step_token(acts);
-        static_p1_hits += s_plan.vram_hits;
-        static_p1_total += static_cast<uint64_t>(s_plan.vram_hits) + s_plan.cpu_misses;
-        online_p1_hits += o_plan.vram_hits;
-        online_p1_total += static_cast<uint64_t>(o_plan.vram_hits) + o_plan.cpu_misses;
+        static_p1.add(static_tracker.step_token(acts));
+        online_p1.add(online_tracker.step_token(acts));
     }
 
     const uint32_t tail_start = (sim_cfg.phase2_tokens > sim_cfg.tail_window_tokens)
@@ -418,31 +383,23 @@ inline WorkloadShiftSimResult run_two_phase_workload_shift_simulation(
         const auto acts = generate_token_activations(true);
         const auto s_plan = static_tracker.step_token(acts);
         const auto o_plan = online_tracker.step_token(acts);
-        static_p2_hits += s_plan.vram_hits;
-        static_p2_total += static_cast<uint64_t>(s_plan.vram_hits) + s_plan.cpu_misses;
-        online_p2_hits += o_plan.vram_hits;
-        online_p2_total += static_cast<uint64_t>(o_plan.vram_hits) + o_plan.cpu_misses;
+        static_p2.add(s_plan);
+        online_p2.add(o_plan);
         if (t >= tail_start) {
-            static_p2_tail_hits += s_plan.vram_hits;
-            static_p2_tail_total += static_cast<uint64_t>(s_plan.vram_hits) + s_plan.cpu_misses;
-            online_p2_tail_hits += o_plan.vram_hits;
-            online_p2_tail_total += static_cast<uint64_t>(o_plan.vram_hits) + o_plan.cpu_misses;
+            static_p2_tail.add(s_plan);
+            online_p2_tail.add(o_plan);
         }
     }
-
-    auto ratio = [](uint64_t num, uint64_t den) -> double {
-        return (den > 0) ? (static_cast<double>(num) / static_cast<double>(den)) : 0.0;
-    };
 
     WorkloadShiftSimResult res{};
     res.tracker_enabled = online_tracker.enabled();
     res.delta_kld = online_tracker.delta_kld();
-    res.static_phase1_hit_rate = ratio(static_p1_hits, static_p1_total);
-    res.static_phase2_hit_rate = ratio(static_p2_hits, static_p2_total);
-    res.static_phase2_tail_hit_rate = ratio(static_p2_tail_hits, static_p2_tail_total);
-    res.online_phase1_hit_rate = ratio(online_p1_hits, online_p1_total);
-    res.online_phase2_hit_rate = ratio(online_p2_hits, online_p2_total);
-    res.online_phase2_tail_hit_rate = ratio(online_p2_tail_hits, online_p2_tail_total);
+    res.static_phase1_hit_rate = static_p1.rate();
+    res.static_phase2_hit_rate = static_p2.rate();
+    res.static_phase2_tail_hit_rate = static_p2_tail.rate();
+    res.online_phase1_hit_rate = online_p1.rate();
+    res.online_phase2_hit_rate = online_p2.rate();
+    res.online_phase2_tail_hit_rate = online_p2_tail.rate();
     res.phase2_hit_rate_gain_pct = (res.online_phase2_hit_rate - res.static_phase2_hit_rate) * 100.0;
     res.phase2_tail_recovery_gain_pct =
         (res.online_phase2_tail_hit_rate - res.static_phase2_tail_hit_rate) * 100.0;
@@ -454,5 +411,4 @@ inline WorkloadShiftSimResult run_two_phase_workload_shift_simulation(
     return res;
 }
 
-}  // namespace core
-}  // namespace strata
+}  // namespace strata::core

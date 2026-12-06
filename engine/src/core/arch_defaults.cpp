@@ -7,11 +7,81 @@
 
 #include "strata/kernels/gfx_arch.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
+
+namespace {
+
+constexpr std::uint64_t kGfx1101Win11SafeHipCapMiB = 14848;  // 14.50 GiB of 16 GiB GDDR6 (1536 MiB WDDM reserve)
+
+void set_default(const std::pair<std::string, std::string>& kv) {
+#if defined(_WIN32)
+    _putenv_s(kv.first.c_str(), kv.second.c_str());
+#else
+    setenv(kv.first.c_str(), kv.second.c_str(), 0);
+#endif
+}
+
+bool env_is_nonempty(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
+
+/// PR #19 Lane 07: RX 7800 XT (gfx1101) Windows 11 + ROCm 10.2 WDDM safety guardrails.
+///   - Keeps HIP Graphs strictly OFF by default (STRATA_HIP_GRAPH=0) to prevent 0xC0000374 heap corruption.
+///   - Warns loudly if GPU_MAX_HW_QUEUES is unexpectedly set on Windows 11 (must remain UNSET on WDDM).
+///   - Reports 14848 MiB (14.50 GiB) safe HIP cap awareness and warns if STRATA_VRAM_CAP_MIB exceeds it.
+void apply_gfx1101_win11_wddm_guard(const char* gcn_arch, bool integrated, bool windows) {
+    if (!windows || integrated || !strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) {
+        return;
+    }
+    const bool is_gfx1101 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1101");
+
+    // 1. Diagnostic guard if GPU_MAX_HW_QUEUES is unexpectedly set on Windows 11.
+    if (env_is_nonempty("GPU_MAX_HW_QUEUES")) {
+        const char* hwq = std::getenv("GPU_MAX_HW_QUEUES");
+        std::fprintf(stderr,
+                     "strata: WARNING: GPU_MAX_HW_QUEUES=%s is set on Windows 11 (%s); "
+                     "ROCm 10.2 WDDM requires GPU_MAX_HW_QUEUES UNSET to avoid queue starvation/hangs\n",
+                     hwq ? hwq : "", gcn_arch ? gcn_arch : "gfx11");
+    }
+
+    // 2. Windows ROCm 10 HIP Graphs strictly OFF by default (prevents 0xC0000374 heap corruption).
+    const char* hg = std::getenv("STRATA_HIP_GRAPH");
+    if (hg == nullptr || hg[0] == '\0') {
+        set_default({"STRATA_HIP_GRAPH", "0"});
+    } else if (std::strcmp(hg, "1") == 0) {
+        std::fprintf(stderr,
+                     "strata: WARNING: STRATA_HIP_GRAPH=1 is set on Windows 11 (%s); "
+                     "Windows ROCm 10 HIP Graphs can trigger 0xC0000374 heap corruption (recommended: STRATA_HIP_GRAPH=0)\n",
+                     gcn_arch ? gcn_arch : "gfx11");
+    }
+
+    // 3. gfx1101 (RX 7800 XT 16 GB) Safe HIP Cap (14848 MiB = 14.50 GiB) awareness.
+    if (is_gfx1101) {
+        const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
+        if (cap_env != nullptr && cap_env[0] != '\0') {
+            char* endp = nullptr;
+            const unsigned long long req_mib = std::strtoull(cap_env, &endp, 10);
+            if (endp != cap_env && req_mib > kGfx1101Win11SafeHipCapMiB) {
+                std::fprintf(stderr,
+                             "strata: WARNING: STRATA_VRAM_CAP_MIB=%llu exceeds RX 7800 XT (gfx1101) Win11 safe HIP cap "
+                             "(%llu MiB = 14.50 GiB); exceeding this cap risks WDDM eviction and SSD swap wear\n",
+                             req_mib, (unsigned long long) kGfx1101Win11SafeHipCapMiB);
+            }
+        }
+        std::fprintf(stderr,
+                     "strata: gfx1101 (RX 7800 XT, Win11 WDDM guard): STRATA_HIP_GRAPH=0 (ROCm 10 heap-corruption guard), "
+                     "safe HIP VRAM cap %llu MiB (14.50 GiB, 1536 MiB WDDM headroom)\n",
+                     (unsigned long long) kGfx1101Win11SafeHipCapMiB);
+    }
+}
+
+}  // namespace
 
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch) {
     return arch_default_env(gcn_arch, strata::qwen_defaults_026());
@@ -215,14 +285,6 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
     return t;
 }
 
-static void set_default(const std::pair<std::string, std::string>& kv) {
-#if defined(_WIN32)
-    _putenv_s(kv.first.c_str(), kv.second.c_str());
-#else
-    setenv(kv.first.c_str(), kv.second.c_str(), 0);
-#endif
-}
-
 static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
     return {
         {"STRATA_CKPT_POOL", "1"},
@@ -316,8 +378,15 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         const bool win11 = false;
 #endif
         if (!integrated) {
+            // Apply Windows 11 WDDM safety invariants before discrete RDNA3 defaults:
+            // enforces STRATA_HIP_GRAPH=0 (ROCm 10 heap-corruption guard), warns if GPU_MAX_HW_QUEUES is set,
+            // and logs 14848 MiB safe HIP VRAM cap awareness for gfx1101.
+            apply_gfx1101_win11_wddm_guard(gcn_arch, integrated, win11);
+
             std::vector<std::string> ex11;
             for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, win11)) {
+                // Hard Win11 WDDM rule: never auto-set GPU_MAX_HW_QUEUES on Windows 11.
+                if (win11 && kv.first == "GPU_MAX_HW_QUEUES") continue;
                 if (std::getenv(kv.first.c_str()) != nullptr) continue;
                 set_default(kv);
                 ex11.push_back(kv.first);

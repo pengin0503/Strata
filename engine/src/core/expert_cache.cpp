@@ -17,9 +17,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 #include <cstring>
 
@@ -91,6 +94,49 @@ namespace {
     std::fflush(stderr);
     std::abort();
 }
+
+constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL * 1024ULL * 1024ULL;
+
+bool pr18_pack_active_env() noexcept {
+    const char* raw = std::getenv("STRATA_PR18_PACK");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) return false;
+            ++a; ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return !eq_ci(raw, "off");
+}
+
+// Opt-in Safe HIP VRAM cap guard (default OFF => returns 0, zero behavior change).
+// Activates when STRATA_SAFE_HIP_CAP_MIB is set, or when PR18 / elastic VRAM rebalance is opted in.
+uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
+    if (const char* cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB"); cap_env != nullptr && cap_env[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(cap_env, &end, 10);
+        if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
+            return mib * 1024ULL * 1024ULL;
+        }
+    }
+    const char* elastic = std::getenv("STRATA_ELASTIC_VRAM_REBALANCE");
+    if ((elastic != nullptr && std::strcmp(elastic, "1") == 0) || pr18_pack_active_env()) {
+        return kRx7800XtSafeHipCapBytes;
+    }
+    return 0ULL;
+}
+
+// Low-overhead lock-free hotset hit/miss counters (strictly opt-in via STRATA_ONLINE_HOTSET_TRACKER=1).
+bool hotset_telemetry_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ONLINE_HOTSET_TRACKER");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+std::atomic<uint64_t> g_hotset_hits{0};
+std::atomic<uint64_t> g_hotset_misses{0};
 }  // namespace
 
 // See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
@@ -247,7 +293,9 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior) {
-    const size_t n = (size_t) (n_layers * n_expert);
+    if (n_layers <= 0 || n_expert <= 0) return {};
+    if ((uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) return {};
+    const size_t n = (size_t) ((uint64_t) n_layers * (uint64_t) n_expert);
     std::vector<int64_t> prior_rank(n, INT64_MAX);
     for (size_t r = 0; r < prior.size(); ++r) {
         const auto [l, e] = prior[r];
@@ -259,7 +307,11 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     std::vector<int64_t> order(n);
     for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
     auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
+    auto ht = [&](int64_t i) {
+        if ((size_t) i >= heat.size()) return 0.0;
+        const double v = heat[(size_t) i];
+        return std::isfinite(v) ? v : -std::numeric_limits<double>::infinity();
+    };
     std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
         if (res(a) != res(b)) return res(a);
         if (ht(a) != ht(b)) return ht(a) > ht(b);
@@ -510,8 +562,9 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     return false;
 #else
     const Vmm& v = vmm();
+    const int64_t clamped_keep = keep_bytes > 0 ? keep_bytes : 0;
     int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
+    while (keep < (int64_t) segs_.size() && at < clamped_keep) at += seg_size_[(size_t) keep++];
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
@@ -614,7 +667,23 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
 
+    if ((uint64_t) n_slots > (std::numeric_limits<uint64_t>::max)() / (uint64_t) blob_bytes ||
+        (uint64_t) n_layers > (std::numeric_limits<size_t>::max)() / (uint64_t) n_expert) {
+        err = "ExpertCache: requested slot arena or residency table size overflows";
+        return false;
+    }
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
+
+    // Opt-in RX 7800 XT Safe HIP Cap (14848 MiB) guard: prevents WDDM shared-VRAM spill.
+    const uint64_t safe_cap_b = safe_hip_cap_bytes_if_enabled();
+    if (safe_cap_b > 0 && want > safe_cap_b) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf,
+                      "ExpertCache: requested %.2f MiB exceeds Safe HIP VRAM cap (%.0f MiB). Lower --expert-cache.",
+                      (double) want / 1048576.0, (double) safe_cap_b / 1048576.0);
+        err = buf;
+        return false;
+    }
 
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
     //
@@ -625,6 +694,19 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+        if (safe_cap_b > 0) {
+            const uint64_t used_b = (total_b >= free_b) ? (uint64_t) (total_b - free_b) : 0ULL;
+            if (used_b > safe_cap_b || want > safe_cap_b - used_b) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf,
+                              "ExpertCache: %.2f MiB used + %.2f MiB requested exceeds Safe HIP VRAM cap (%.0f MiB). "
+                              "Lower --expert-cache.",
+                              (double) used_b / 1048576.0, (double) want / 1048576.0,
+                              (double) safe_cap_b / 1048576.0);
+                err = buf;
+                return false;
+            }
+        }
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -707,9 +789,18 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
+        if (slot_bytes[i] <= 0) {
+            err = "ExpertCache: slot_bytes entries must be positive";
+            return false;
+        }
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it (and the
         // STRATA_MMQ_DIRECT guard after each blob, 0 by default)
-        off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i], guard_req_);
+        const uint64_t stride = (uint64_t) slot_stride(slot_bytes[i], guard_req_);
+        if (stride > (std::numeric_limits<uint64_t>::max)() - off[i]) {
+            err = "ExpertCache: sized slot arena offset overflow";
+            return false;
+        }
+        off[i + 1] = off[i] + stride;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
     // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
@@ -779,44 +870,57 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    return residency_[(size_t) (layer * n_expert_ + expert)];
+    const int32_t slot = residency_[(size_t) (layer * n_expert_ + expert)];
+    // Deterministic eviction guard: a slot outside [0, live_slots_) is never treated as resident.
+    const int32_t effective = (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
+    if (hotset_telemetry_enabled()) {
+        if (effective != kNotResident) {
+            g_hotset_hits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_hotset_misses.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return effective;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
-    if (residency_[at] != kNotResident) return residency_[at];
+    if (residency_[at] != kNotResident) {
+        return (residency_[at] < live_slots_) ? residency_[at] : kNotResident;
+    }
     // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        const int64_t effective_hi = std::min(hi, live_slots_);
+        if ((int64_t) layer_next_[(size_t) layer] >= effective_hi) return kNotResident;   // this layer's quota is full
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= live_slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (base_ == nullptr || slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (base_ == nullptr || slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 size_t ExpertCache::slot_capacity(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return 0;
+    if (slot < 0 || slot >= live_slots_) return 0;
     return (size_t) slot_room(slot);
 }
 
@@ -970,6 +1074,10 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
+        return false;
+    }
+    if (host_blob == nullptr || nb <= 0) {
+        err = "ExpertCache::verify_slot: invalid host blob or byte count";
         return false;
     }
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it

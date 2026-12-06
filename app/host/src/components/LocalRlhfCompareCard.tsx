@@ -3,6 +3,7 @@ import { api } from '../lib/client';
 import { Btn } from './ui';
 
 export type RlvrTestStatus = 'PASS' | 'FAIL' | 'TIMEOUT';
+export type CompareKldTier = 'OFF' | 'GOLD_AUTO_ACCEPT' | 'SILVER_ACCEPTABLE' | 'REJECT';
 
 export interface RlvrAutoTestBadge {
   status: RlvrTestStatus;
@@ -18,12 +19,33 @@ export interface LocalRlhfCandidate {
   rewardScore?: number | null;
 }
 
+export interface LocalRlhfBonMeta {
+  n: number;
+  margin?: number;
+  baseWeightDeltaKld?: number;
+}
+
+export interface LocalRlhfRsdMeta {
+  acceptRate?: number;
+  estimatedFlopsSavingsRatio?: number;
+}
+
+export interface LocalRlhfKldTierBadge {
+  tier: CompareKldTier;
+  label?: string;
+  deltaKld?: number;
+}
+
 export type LocalRlhfVoteChoice = 'A' | 'tie' | 'B';
 
 export interface LocalRlhfCompareCardProps {
   enabled?: boolean;
   pairId: string;
   prompt?: string;
+  abMode?: string;
+  bonMeta?: LocalRlhfBonMeta | null;
+  rsdMeta?: LocalRlhfRsdMeta | null;
+  kldTier?: LocalRlhfKldTierBadge | null;
   candidateA: LocalRlhfCandidate;
   candidateB: LocalRlhfCandidate;
   onVoted?: (choice: LocalRlhfVoteChoice) => void;
@@ -39,6 +61,20 @@ function badgeTone(status: RlvrTestStatus): { label: string; color: string; back
       return { label: 'FAIL', color: '#7f1d1d', background: '#fee2e2' };
     case 'TIMEOUT':
       return { label: 'TIMEOUT', color: '#78350f', background: '#fef3c7' };
+  }
+}
+
+function kldBadgeTone(tier: CompareKldTier): { label: string; color: string; background: string } {
+  switch (tier) {
+    case 'GOLD_AUTO_ACCEPT':
+      return { label: 'GOLD (ΔKLD ≤ 0.001)', color: '#14532d', background: '#dcfce7' };
+    case 'SILVER_ACCEPTABLE':
+      return { label: 'SILVER (ΔKLD ≤ 0.005)', color: '#78350f', background: '#fef3c7' };
+    case 'REJECT':
+      return { label: 'REJECT (ΔKLD > 0.005)', color: '#7f1d1d', background: '#fee2e2' };
+    case 'OFF':
+    default:
+      return { label: 'OFF (ΔKLD = 0)', color: '#334155', background: '#e2e8f0' };
   }
 }
 
@@ -95,6 +131,10 @@ function CandidatePane({
 function LocalRlhfCompareCardBody({
   pairId,
   prompt,
+  abMode = 'all_turns',
+  bonMeta,
+  rsdMeta,
+  kldTier,
   candidateA,
   candidateB,
   onVoted,
@@ -111,6 +151,7 @@ function LocalRlhfCompareCardBody({
       await api.post(VOTE_ROUTE, {
         pairId,
         choice,
+        vote: choice,
         candidateAId: candidateA.id,
         candidateBId: candidateB.id,
       });
@@ -123,10 +164,40 @@ function LocalRlhfCompareCardBody({
     }
   };
 
+  const kldTone = kldTier ? kldBadgeTone(kldTier.tier) : null;
+
   return (
     <section className="st-card stack" aria-label="ローカル RLHF A/B 比較評価">
-      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong>A/B 応答比較（ローカル RLHF）</strong>
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <div className="row" style={{ gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <strong>A/B 応答比較（ローカル RLHF）</strong>
+          <span className="xs muted">A/B: {abMode}</span>
+          {bonMeta && (
+            <span className="xs muted">
+              Adaptive BoN N={bonMeta.n}
+              {typeof bonMeta.margin === 'number' ? ` (Δ=${bonMeta.margin.toFixed(3)})` : ''}
+            </span>
+          )}
+          {rsdMeta && typeof rsdMeta.acceptRate === 'number' && (
+            <span className="xs muted">
+              RSD 採択 {Math.round(rsdMeta.acceptRate * 100)}%
+            </span>
+          )}
+          {kldTone && (
+            <span
+              className="xs"
+              style={{
+                padding: '2px 6px',
+                borderRadius: '4px',
+                fontWeight: 600,
+                color: kldTone.color,
+                background: kldTone.background,
+              }}
+            >
+              {kldTier?.label ?? kldTone.label}
+            </span>
+          )}
+        </div>
         {prompt && <span className="xs muted">{prompt}</span>}
       </div>
 

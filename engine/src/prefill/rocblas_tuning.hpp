@@ -1,4 +1,4 @@
-// src/prefill/rocblas_tuning.hpp - the rocBLAS solution table of the prompt path's FP16-out GEMMs (HIP, gfx103x).
+// src/prefill/rocblas_tuning.hpp - the rocBLAS solution table of the prompt path's FP16-out GEMMs (HIP, gfx103x/gfx1101).
 //
 // rocBLAS picks a kernel per GEMM shape from its own table, and on gfx1030 that pick is up to 6x slower than the best
 // kernel the library holds for the same shape (N=10240 K=2560 below T=1152: tools/hip/tune_rocblas.cpp).  A table
@@ -7,6 +7,7 @@
 // string), and the table carries both; any other pair is refused and the default kernels run.
 #pragma once
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +20,11 @@
 
 namespace strata::prefill::rocblas_tuning {
 
+// RX 7800 XT (gfx1101) workspace & memory cap invariants (opt-in default OFF).
+inline constexpr uint64_t kGfx1101MallBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kGfx1101SafeHipCapMiB = 14848ULL;
+inline constexpr uint64_t kGfx1101SafeHipCapBytes = kGfx1101SafeHipCapMiB * 1024ULL * 1024ULL;
+
 struct Row {
     int n = 0;
     int k = 0;
@@ -27,6 +33,41 @@ struct Row {
     bool tuned = false;   // false: the default kernel measured best at this bucket (the row bounds its neighbours' reach)
     int solution = 0;     // rocBLAS solution indices can be negative
 };
+
+inline bool parse_opt_in_flag(const char* env_val) {
+    if (!env_val || !*env_val) return false;
+    return env_val[0] == '1' || env_val[0] == 'y' || env_val[0] == 'Y' ||
+           env_val[0] == 't' || env_val[0] == 'T';
+}
+
+/// Opt-in (default OFF) gfx1101 64 MiB MALL / 14848 MiB Safe HIP Cap workspace guard for rocBLAS.
+inline bool gfx1101_workspace_guard_enabled() {
+#if defined(_MSC_VER)
+    char* buf = nullptr;
+    size_t len = 0;
+    const bool ok = (_dupenv_s(&buf, &len, "STRATA_GFX1101_ROCBLAS_GUARD") == 0) && buf != nullptr;
+    const bool enabled = ok && parse_opt_in_flag(buf);
+    if (buf) std::free(buf);
+    return enabled;
+#else
+    return parse_opt_in_flag(std::getenv("STRATA_GFX1101_ROCBLAS_GUARD"));
+#endif
+}
+
+inline bool is_gfx1101_arch(const std::string& arch) {
+    const auto colon = arch.find(':');
+    return (colon == std::string::npos ? arch : arch.substr(0, colon)) == "gfx1101";
+}
+
+/// Clamp rocBLAS workspace bytes to gfx1101 64 MiB MALL & 14848 MiB Safe HIP Cap when `guard_enabled` is true.
+/// Default OFF (`guard_enabled == false`) leaves `requested_bytes` unchanged.
+inline uint64_t clamp_gfx1101_workspace_bytes(uint64_t requested_bytes, uint64_t live_vram_bytes,
+                                              const std::string& arch, bool guard_enabled) {
+    if (!guard_enabled || !is_gfx1101_arch(arch)) return requested_bytes;
+    if (live_vram_bytes >= kGfx1101SafeHipCapBytes) return 0ULL;
+    const uint64_t headroom = kGfx1101SafeHipCapBytes - live_vram_bytes;
+    return std::min({requested_bytes, kGfx1101MallBytes, headroom});
+}
 
 class Table {
 public:
@@ -81,7 +122,7 @@ public:
                     return false;
                 }
                 parsed.tuned = true;
-                parsed.solution = (int) value;
+                parsed.solution = static_cast<int>(value);
             }
             for (const auto& existing : rows_) {
                 if (existing.n == parsed.n && existing.k == parsed.k && existing.ldy == parsed.ldy &&
@@ -108,7 +149,7 @@ public:
         for (const auto& row : rows_) {
             if (row.n != n || row.k != k || row.ldy != ldy) continue;
             const int64_t distance = row.t_bucket >= t ? int64_t(row.t_bucket) - t : int64_t(t) - row.t_bucket;
-            if (distance < best_distance || (distance == best_distance && row.t_bucket < best->t_bucket)) {
+            if (distance < best_distance || (distance == best_distance && (!best || row.t_bucket < best->t_bucket))) {
                 best = &row;
                 best_distance = distance;
             }

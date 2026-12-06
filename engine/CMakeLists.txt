@@ -928,6 +928,54 @@ strata_cuda_spill_guard()
 
 if(STRATA_BUILD_TESTS)
   enable_testing()
+  # PR #18 (Waves K-P) & PR #19 (10-Lane Full-Engine Overhaul) C++17 CTest suite.
+  # Guarded per-file with EXISTS so CMake configures cleanly regardless of lane commit order.
+  find_package(Threads REQUIRED)
+  foreach(_strata_pr_test IN ITEMS
+    # PR #18 (Waves K-P)
+    pr18_pkg_k1_k2_kld_speed_test
+    wave_l_pkg_l1_l2_test
+    wave_m_pkg_m1_m2_test
+    wave_n_pkg_n2_runtime_hooks_test
+    wave_o_pkg_o1_o3_test
+    wave_o_pkg_o2_remoe_test
+    wave_p_pr18_umbrella_test
+    # PR #19 (10-Lane Full-Engine Overhaul)
+    pr19_lane01_hip_gfx1101_test
+    pr19_lane02_kv_1m_test
+    pr19_lane03_quant_kld_test
+    pr19_lane04_moe_dense_test
+    pr19_lane05_zen5_cpu_test
+    pr19_lane06_spec_dflash2_test
+    pr19_lane07_vram_startup_test
+    pr19_lane10_full_engine_integration_test
+  )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_strata_pr_test}.cpp")
+      add_executable(${_strata_pr_test} "tests/${_strata_pr_test}.cpp")
+      target_include_directories(${_strata_pr_test} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/core"
+      )
+      target_compile_features(${_strata_pr_test} PRIVATE cxx_std_17)
+      set_target_properties(${_strata_pr_test} PROPERTIES CXX_EXTENSIONS OFF)
+      target_compile_definitions(${_strata_pr_test} PRIVATE
+        $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+      )
+      target_compile_options(${_strata_pr_test} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+      )
+      if(STRATA_WERROR)
+        target_compile_options(${_strata_pr_test} PRIVATE
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+        )
+      endif()
+      target_link_libraries(${_strata_pr_test} PRIVATE Threads::Threads)
+      add_test(NAME ${_strata_pr_test} COMMAND ${_strata_pr_test})
+    endif()
+  endforeach()
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)

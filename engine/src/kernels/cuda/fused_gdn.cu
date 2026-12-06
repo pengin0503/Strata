@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 
@@ -14,11 +15,44 @@ constexpr int S = 128;          // state size (rows = cols = 128)
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
 constexpr int RG = 4;           // row groups
 constexpr int RPG = S / RG;     // 32 rows per thread
+constexpr int kGdnLdsStride = S + 1;  // +1 float padding (129 dwords, gcd(129, 32) == 1) for bank-conflict-free LDS
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr float kGdnSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn RDNA3/RDNA4 path requires Wave32");
+#endif
+
+#if defined(__gfx1101__)
+#define STRATA_GDN_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_GDN_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+// Bit-exact Wave32 butterfly reduction (XOR 16 -> 8 -> 4 -> 2 -> 1):
+// Uses native RDNA3/RDNA4 DPP + permlanex16 (zero LDS traffic) on gfx11*/gfx12*,
+// falling back to __shfl_xor_sync on CUDA and other HIP targets.
+__device__ __forceinline__ float gdn_wave32_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_GDN_DPP(val, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), ctrl, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += STRATA_GDN_DPP(v, 0x168);
+    v += STRATA_GDN_DPP(v, 0x164);
+    v += STRATA_GDN_DPP(v, 0x162);
+    v += STRATA_GDN_DPP(v, 0x161);
+#undef STRATA_GDN_DPP
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
 
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
 // the sigmoid instantiation is the kernel it was.
 template <bool SILU>
-__global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
                                                                const float* __restrict__ k, const float* __restrict__ v,
                                                                const float* __restrict__ gate,
                                                                const float* __restrict__ beta,
@@ -26,9 +60,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
                                                                const float* __restrict__ gamma, float eps,
                                                                float* __restrict__ y, int h_k, int h_v) {
     __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[RG][S];
-    __shared__ float red_o[RG][S];
+    __shared__ float red_kv[RG][kGdnLdsStride];
+    __shared__ float red_o[RG][kGdnLdsStride];
     __shared__ float wsum[S * RG / 32];
+    static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) + sizeof(wsum) <= kGfx1101MaxLdsBytes,
+                  "gdn_step_norm_kernel LDS exceeds gfx1101 64 KB/CU");
     const int head = blockIdx.x;
     const int col = threadIdx.x;          // 0..127
     const int rg = threadIdx.y;           // 0..3
@@ -41,7 +77,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     __syncthreads();
-    const float g = __expf(gate[head]);
+    const float g_raw = __expf(gate[head]);
+    const float g = isfinite(g_raw) ? g_raw : 0.0f;
     float kv = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -64,22 +101,24 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
         sq_part = oc * oc;
     }
     // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    sq_part = gdn_wave32_sum(sq_part);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
     __syncthreads();
     if (rg == 0) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-        const float scale = rsqrtf(ss / (float) S + eps);
+        const float denom = fmaxf(ss / (float) S + eps, kGdnSubnormalFloor);
+        const float scale = isfinite(denom) ? rsqrtf(denom) : 0.0f;
         const float zz = z[head * S + col];
         if constexpr (SILU) y[head * S + col] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
         else y[head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
     }
 }
 
-__global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(S, 4) gdn_conv_l2_kernel(float* __restrict__ hist, const float* __restrict__ qkv,
                                                         const float* __restrict__ w, float* __restrict__ h,
                                                         int qk_heads, float eps) {
     __shared__ float part[S / 32];
+    static_assert(sizeof(part) <= kGfx1101MaxLdsBytes, "gdn_conv_l2_kernel LDS exceeds gfx1101 64 KB/CU");
     const int c = blockIdx.x * S + threadIdx.x;
     const float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2], x = qkv[c];
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
@@ -88,17 +127,17 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     hist[c * 3 + 2] = x;
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
-        float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        const float sq = gdn_wave32_sum(y * y);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
-        y *= rsqrtf(ss + eps);
+        const float denom = fmaxf(ss + eps, kGdnSubnormalFloor);
+        y *= isfinite(denom) ? rsqrtf(denom) : 0.0f;
     }
     h[c] = y;
 }
 
-__global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+__global__ void STRATA_GDN_LAUNCH_BOUNDS(256, 2) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                      const uint16_t* __restrict__ wb, const float* __restrict__ dt,
                                                      const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                      float* __restrict__ beta, int n, int h_v) {
@@ -117,13 +156,13 @@ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x
         acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc); acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
         acc = fmaf(__uint_as_float(wv.w << 16), xb.z, acc); acc = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, acc);
     }
-    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    acc = gdn_wave32_sum(acc);
     if (lane != 0) return;
     if (is_beta) {
         beta[r] = 1.0f / (1.0f + __expf(-acc));
     } else {
         const float v = acc + dt[r];
-        const float sp = v > 20.0f ? v : log1pf(__expf(v));
+        const float sp = v > 20.0f ? v : (v < -88.0f ? 0.0f : log1pf(__expf(v)));
         gate[r] = sp * ssm_a[r];
     }
 }

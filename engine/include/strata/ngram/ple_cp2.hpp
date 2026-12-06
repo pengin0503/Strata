@@ -11,20 +11,32 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace strata::ngram {
+
+struct PleCp2FileHeader {
+    char     magic[4];    // "PLCP"
+    uint32_t version;     // 1
+    uint64_t n_vocab;     // number of rows
+    uint32_t dim;         // elements per row
+    uint32_t row_bytes;   // 16 + (dim + 3) / 4
+};
+static_assert(sizeof(PleCp2FileHeader) == 24, "PleCp2FileHeader must be 24 bytes");
 
 struct PleCp2RowHeader {
     float centroids[4];   // sorted 4-level Lloyd-Max codebook for this row
 };
 
 constexpr size_t ple_cp2_row_bytes(size_t dim) noexcept {
-    return sizeof(PleCp2RowHeader) + (dim + 3u) / 4u;
+    return (dim > (std::numeric_limits<size_t>::max)() - 3u)
+               ? 0u
+               : (sizeof(PleCp2RowHeader) + (dim + 3u) / 4u);
 }
 
 /// Quantize one FP32 PLE row into uniform 2-bit centroid format (4 iterations of 1-D Lloyd-Max k-means).
 inline void ple_cp2_quantize_row(const float* src, size_t dim, uint8_t* dst) noexcept {
-    if (dim == 0) return;
+    if (src == nullptr || dst == nullptr || dim == 0) return;
     float mn = src[0], mx = src[0];
     for (size_t i = 1; i < dim; ++i) {
         mn = std::min(mn, src[i]);
@@ -66,23 +78,112 @@ inline void ple_cp2_quantize_row(const float* src, size_t dim, uint8_t* dst) noe
     }
 }
 
-/// Dequantize one CP 2-bit PLE row into FP32 (branchless 4-element unrolled LUT decode).
+/// Dequantize one CP 2-bit PLE row into FP32 (4x-unrolled 16-element branchless LUT decode for Zen 5).
+/// Safe for null pointers, zero dim, and misaligned `src` or `dst`.
 inline void ple_cp2_dequantize_row(const uint8_t* src, size_t dim, float* dst) noexcept {
+    if (src == nullptr || dst == nullptr || dim == 0) return;
     PleCp2RowHeader hdr{};
     std::memcpy(&hdr, src, sizeof(hdr));
+    const float c[4] = {hdr.centroids[0], hdr.centroids[1], hdr.centroids[2], hdr.centroids[3]};
     const uint8_t* codes = src + sizeof(hdr);
+
+    // Fast path: 4-byte aligned FP32 destination (normal case).
+    if ((reinterpret_cast<uintptr_t>(dst) & (alignof(float) - 1u)) == 0u) {
+        size_t i = 0;
+        // 4x unrolled loop: 4 code bytes -> 16 FP32 outputs per iteration.
+        for (; i + 15u < dim; i += 16u) {
+            const size_t bi = i >> 2;
+            const uint8_t b0 = codes[bi + 0u];
+            const uint8_t b1 = codes[bi + 1u];
+            const uint8_t b2 = codes[bi + 2u];
+            const uint8_t b3 = codes[bi + 3u];
+            float* out = dst + i;
+            out[0]  = c[(b0 >> 0) & 3u];
+            out[1]  = c[(b0 >> 2) & 3u];
+            out[2]  = c[(b0 >> 4) & 3u];
+            out[3]  = c[(b0 >> 6) & 3u];
+            out[4]  = c[(b1 >> 0) & 3u];
+            out[5]  = c[(b1 >> 2) & 3u];
+            out[6]  = c[(b1 >> 4) & 3u];
+            out[7]  = c[(b1 >> 6) & 3u];
+            out[8]  = c[(b2 >> 0) & 3u];
+            out[9]  = c[(b2 >> 2) & 3u];
+            out[10] = c[(b2 >> 4) & 3u];
+            out[11] = c[(b2 >> 6) & 3u];
+            out[12] = c[(b3 >> 0) & 3u];
+            out[13] = c[(b3 >> 2) & 3u];
+            out[14] = c[(b3 >> 4) & 3u];
+            out[15] = c[(b3 >> 6) & 3u];
+        }
+        for (; i + 3u < dim; i += 4u) {
+            const uint8_t byte = codes[i >> 2];
+            dst[i + 0u] = c[(byte >> 0) & 3u];
+            dst[i + 1u] = c[(byte >> 2) & 3u];
+            dst[i + 2u] = c[(byte >> 4) & 3u];
+            dst[i + 3u] = c[(byte >> 6) & 3u];
+        }
+        for (; i < dim; ++i) {
+            const uint8_t byte = codes[i >> 2];
+            dst[i] = c[(byte >> ((i & 3u) * 2u)) & 3u];
+        }
+        return;
+    }
+
+    // Misaligned destination fallback: stage through an aligned stack buffer to avoid UB.
+    auto* dst_bytes = reinterpret_cast<uint8_t*>(dst);
+    alignas(64) float tmp[16];
     size_t i = 0;
-    for (; i + 3 < dim; i += 4) {
-        const uint8_t byte = codes[i >> 2];
-        dst[i + 0] = hdr.centroids[(byte >> 0) & 3u];
-        dst[i + 1] = hdr.centroids[(byte >> 2) & 3u];
-        dst[i + 2] = hdr.centroids[(byte >> 4) & 3u];
-        dst[i + 3] = hdr.centroids[(byte >> 6) & 3u];
+    for (; i + 15u < dim; i += 16u) {
+        const size_t bi = i >> 2;
+        const uint8_t b0 = codes[bi + 0u];
+        const uint8_t b1 = codes[bi + 1u];
+        const uint8_t b2 = codes[bi + 2u];
+        const uint8_t b3 = codes[bi + 3u];
+        tmp[0]  = c[(b0 >> 0) & 3u];
+        tmp[1]  = c[(b0 >> 2) & 3u];
+        tmp[2]  = c[(b0 >> 4) & 3u];
+        tmp[3]  = c[(b0 >> 6) & 3u];
+        tmp[4]  = c[(b1 >> 0) & 3u];
+        tmp[5]  = c[(b1 >> 2) & 3u];
+        tmp[6]  = c[(b1 >> 4) & 3u];
+        tmp[7]  = c[(b1 >> 6) & 3u];
+        tmp[8]  = c[(b2 >> 0) & 3u];
+        tmp[9]  = c[(b2 >> 2) & 3u];
+        tmp[10] = c[(b2 >> 4) & 3u];
+        tmp[11] = c[(b2 >> 6) & 3u];
+        tmp[12] = c[(b3 >> 0) & 3u];
+        tmp[13] = c[(b3 >> 2) & 3u];
+        tmp[14] = c[(b3 >> 4) & 3u];
+        tmp[15] = c[(b3 >> 6) & 3u];
+        std::memcpy(dst_bytes + i * sizeof(float), tmp, sizeof(tmp));
     }
     for (; i < dim; ++i) {
         const uint8_t byte = codes[i >> 2];
-        dst[i] = hdr.centroids[(byte >> ((i & 3u) * 2u)) & 3u];
+        const float val = c[(byte >> ((i & 3u) * 2u)) & 3u];
+        std::memcpy(dst_bytes + i * sizeof(float), &val, sizeof(float));
     }
+}
+
+/// Bounds-checked table lookup + dequantization. On null/OOB/truncated table, zeros `dst` (if non-null) and returns false.
+inline bool ple_cp2_dequantize_row_checked(const uint8_t* table, size_t table_bytes, uint64_t n_rows,
+                                           size_t dim, uint64_t row_idx, float* dst) noexcept {
+    if (dst == nullptr || dim == 0) return false;
+    const size_t rb = ple_cp2_row_bytes(dim);
+    if (table == nullptr || rb == 0 || row_idx >= n_rows) {
+        std::memset(dst, 0, dim * sizeof(float));
+        return false;
+    }
+    if (row_idx > static_cast<uint64_t>((std::numeric_limits<size_t>::max)() / rb)) {
+        std::memset(dst, 0, dim * sizeof(float));
+        return false;
+    }
+    const size_t off = static_cast<size_t>(row_idx) * rb;
+    if (off > table_bytes || rb > table_bytes - off) {
+        std::memset(dst, 0, dim * sizeof(float));
+        return false;
+    }
+    ple_cp2_dequantize_row(table + off, dim, dst);
+    return true;
 }
 
 }  // namespace strata::ngram

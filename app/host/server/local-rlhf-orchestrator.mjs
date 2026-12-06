@@ -1,5 +1,6 @@
 import { AB_MODE_ALL_TURNS, buildAbTurnPlan, shouldRunAbTurn } from './local-rlhf-wiring.mjs';
 import {
+  computeAdaptiveN,
   runAdaptiveBestOfN,
   runRewardGuidedSpeculativeStep,
 } from './local-rlhf-bon-rsd.mjs';
@@ -10,6 +11,37 @@ export const FIXED_BASELINE_KLD_GOLD_CAP = 0.001;
 export const FIXED_BASELINE_KLD_SILVER_CAP = 0.005;
 
 export const DEFAULT_ALPHA_RLVR = 0.6;
+
+export const KLD_TIER_BADGES = Object.freeze({
+  OFF: Object.freeze({
+    tier: 'OFF',
+    label: 'OFF (ΔKLD = 0)',
+    shortLabel: 'OFF',
+    allowed: true,
+    maxDeltaKld: 0.0,
+  }),
+  GOLD_AUTO_ACCEPT: Object.freeze({
+    tier: 'GOLD_AUTO_ACCEPT',
+    label: 'GOLD (ΔKLD ≤ 0.001)',
+    shortLabel: 'GOLD',
+    allowed: true,
+    maxDeltaKld: FIXED_BASELINE_KLD_GOLD_CAP,
+  }),
+  SILVER_ACCEPTABLE: Object.freeze({
+    tier: 'SILVER_ACCEPTABLE',
+    label: 'SILVER (ΔKLD ≤ 0.005)',
+    shortLabel: 'SILVER',
+    allowed: true,
+    maxDeltaKld: FIXED_BASELINE_KLD_SILVER_CAP,
+  }),
+  REJECT: Object.freeze({
+    tier: 'REJECT',
+    label: 'REJECT (ΔKLD > 0.005)',
+    shortLabel: 'REJECT',
+    allowed: false,
+    maxDeltaKld: null,
+  }),
+});
 
 function roundNumber(value, precision = 1e9) {
   return Math.round(value * precision) / precision;
@@ -164,6 +196,184 @@ export function classifyAdapterKldTier(candidateKld, fixedBaselineKld) {
   };
 }
 
+export function formatKldTierBadge(deltaKld, { enabled = true } = {}) {
+  if (enabled !== true) {
+    return {
+      ...KLD_TIER_BADGES.OFF,
+      deltaKld: 0.0,
+    };
+  }
+  const numericDelta =
+    typeof deltaKld === 'number' && Number.isFinite(deltaKld)
+      ? roundNumber(deltaKld, 1e9)
+      : 0.0;
+
+  if (numericDelta <= FIXED_BASELINE_KLD_GOLD_CAP) {
+    return {
+      ...KLD_TIER_BADGES.GOLD_AUTO_ACCEPT,
+      deltaKld: numericDelta,
+    };
+  }
+  if (numericDelta <= FIXED_BASELINE_KLD_SILVER_CAP) {
+    return {
+      ...KLD_TIER_BADGES.SILVER_ACCEPTABLE,
+      deltaKld: numericDelta,
+    };
+  }
+  return {
+    ...KLD_TIER_BADGES.REJECT,
+    deltaKld: numericDelta,
+  };
+}
+
+/**
+ * In-memory telemetry tracker for Adaptive BoN, RSD, and Fixed-Baseline KLD gate.
+ * Strictly zero-SSD-wear (never writes to disk).
+ */
+export function createRlhfTelemetryTracker() {
+  const bon = {
+    totalRuns: 0,
+    totalCandidatesScored: 0,
+    lastN: 1,
+    lastMargin: 0.0,
+    lastMode: 'single',
+    baseWeightDeltaKld: 0.0,
+  };
+  const rsd = {
+    totalSteps: 0,
+    totalSegments: 0,
+    acceptedSegments: 0,
+    refinedSegments: 0,
+    acceptRate: 0.0,
+    estimatedFlopsSavingsRatio: 0.0,
+    lastAcceptRate: 0.0,
+    lastFlopsSavingsRatio: 0.0,
+  };
+  const kld = {
+    fixedBaselineKld: null,
+    lastCandidateKld: null,
+    lastDeltaKld: 0.0,
+    lastTier: 'OFF',
+    promotions: {
+      gold: 0,
+      silver: 0,
+      rejected: 0,
+    },
+  };
+
+  function recordBonTurn(result) {
+    if (!result || typeof result !== 'object') return;
+    bon.totalRuns += 1;
+    bon.lastMode = typeof result.mode === 'string' ? result.mode : 'single';
+    if (result.mode === 'adaptive_bon' && result.bonMeta) {
+      bon.lastN = Number.isFinite(result.bonMeta.n) ? result.bonMeta.n : 1;
+      bon.totalCandidatesScored += Number.isFinite(result.bonMeta.rankedCount)
+        ? result.bonMeta.rankedCount
+        : bon.lastN;
+      bon.lastMargin = Number.isFinite(result.bonMeta.margin)
+        ? roundNumber(result.bonMeta.margin, 1e6)
+        : 0.0;
+    } else if (result.runAb === true) {
+      bon.lastN = 2;
+      bon.totalCandidatesScored += 2;
+      bon.lastMargin = Number.isFinite(result.autoHint?.margin)
+        ? roundNumber(result.autoHint.margin, 1e6)
+        : 0.0;
+    } else {
+      bon.lastN = 1;
+      bon.lastMargin = 0.0;
+    }
+  }
+
+  function recordRsdStep(result) {
+    if (!result || typeof result !== 'object' || result.enabled !== true) return;
+    rsd.totalSteps += 1;
+    const total = Number.isFinite(result.totalSegments) ? result.totalSegments : 0;
+    const accepted = Number.isFinite(result.acceptedCount) ? result.acceptedCount : 0;
+    const refined = Number.isFinite(result.refinedCount) ? result.refinedCount : 0;
+    rsd.totalSegments += total;
+    rsd.acceptedSegments += accepted;
+    rsd.refinedSegments += refined;
+    rsd.acceptRate =
+      rsd.totalSegments > 0
+        ? roundNumber(rsd.acceptedSegments / rsd.totalSegments, 1e6)
+        : 0.0;
+    rsd.lastAcceptRate = Number.isFinite(result.acceptRate)
+      ? roundNumber(result.acceptRate, 1e6)
+      : 0.0;
+    rsd.lastFlopsSavingsRatio = Number.isFinite(result.estimatedFlopsSavingsRatio)
+      ? roundNumber(result.estimatedFlopsSavingsRatio, 1e6)
+      : 0.0;
+    const draftRatio = Number.isFinite(result.draftFlopsRatio) ? result.draftFlopsRatio : 0.125;
+    rsd.estimatedFlopsSavingsRatio =
+      rsd.totalSegments > 0
+        ? roundNumber(Math.max(0, rsd.acceptRate - draftRatio), 1e6)
+        : 0.0;
+  }
+
+  function recordPromotion(promoResult, { fixedBaselineKld = null, candidateKld = null } = {}) {
+    if (!promoResult || typeof promoResult !== 'object') return;
+    if (typeof fixedBaselineKld === 'number' && Number.isFinite(fixedBaselineKld)) {
+      kld.fixedBaselineKld = fixedBaselineKld;
+    }
+    if (typeof candidateKld === 'number' && Number.isFinite(candidateKld)) {
+      kld.lastCandidateKld = candidateKld;
+    }
+    kld.lastTier = promoResult.tier ?? 'OFF';
+    if (promoResult.tier === 'GOLD_AUTO_ACCEPT') {
+      kld.promotions.gold += 1;
+      kld.lastDeltaKld = roundNumber(promoResult.deltaKld ?? 0, 1e9);
+    } else if (promoResult.tier === 'SILVER_ACCEPTABLE') {
+      kld.promotions.silver += 1;
+      kld.lastDeltaKld = roundNumber(promoResult.deltaKld ?? 0, 1e9);
+    } else if (promoResult.tier === 'REJECT') {
+      kld.promotions.rejected += 1;
+      kld.lastDeltaKld = 0.0;
+    }
+  }
+
+  function resetOnRollback() {
+    kld.lastDeltaKld = 0.0;
+    kld.lastTier = 'OFF';
+  }
+
+  function snapshot({ enabled = false, pairCount = 0, maxN } = {}) {
+    const isEnabled = enabled === true;
+    const scheduledN = computeAdaptiveN(pairCount, { enabled: isEnabled, maxN });
+    const effectiveDeltaKld = isEnabled ? kld.lastDeltaKld : 0.0;
+    const kldTierBadge = formatKldTierBadge(effectiveDeltaKld, { enabled: isEnabled });
+    return {
+      bon: {
+        ...bon,
+        enabled: isEnabled,
+        scheduledN,
+      },
+      rsd: {
+        ...rsd,
+        enabled: isEnabled,
+      },
+      kld: {
+        fixedBaselineKld: kld.fixedBaselineKld,
+        lastCandidateKld: kld.lastCandidateKld,
+        deltaKld: effectiveDeltaKld,
+        lastTier: isEnabled ? kld.lastTier : 'OFF',
+        goldCap: FIXED_BASELINE_KLD_GOLD_CAP,
+        silverCap: FIXED_BASELINE_KLD_SILVER_CAP,
+        promotions: { ...kld.promotions },
+      },
+      kldTierBadge,
+    };
+  }
+
+  return {
+    recordBonTurn,
+    recordRsdStep,
+    recordPromotion,
+    resetOnRollback,
+    snapshot,
+  };
+}
+
 export async function orchestrateRlhfTurn({
   status,
   prompt,
@@ -177,6 +387,7 @@ export async function orchestrateRlhfTurn({
   weights,
   turnIndex = 0,
   baseSeed = 0,
+  telemetry = null,
 } = {}) {
   const canUseAdaptiveBon =
     useAdaptiveBon === true &&
@@ -190,13 +401,15 @@ export async function orchestrateRlhfTurn({
         mode: 'single',
         turnIndex,
       });
-      return {
+      const out = {
         mode: 'single',
         runAb: false,
         deltaKld: 0.0,
         response,
         candidates: null,
       };
+      telemetry?.recordBonTurn?.(out);
+      return out;
     }
 
     if (typeof generateBatch === 'function') {
@@ -206,13 +419,15 @@ export async function orchestrateRlhfTurn({
         pairCount,
         generateBatch,
       });
-      return {
+      const out = {
         mode: 'single',
         runAb: false,
         deltaKld: 0.0,
         response: offBon.winner,
         candidates: null,
       };
+      telemetry?.recordBonTurn?.(out);
+      return out;
     }
 
     throw new TypeError('generateCandidate must be a function');
@@ -311,7 +526,7 @@ export async function orchestrateRlhfTurn({
       recommended = 'A';
     }
 
-    return {
+    const out = {
       mode: 'adaptive_bon',
       runAb: true,
       abMode: AB_MODE_ALL_TURNS,
@@ -335,6 +550,8 @@ export async function orchestrateRlhfTurn({
         margin: roundedMargin,
       },
     };
+    telemetry?.recordBonTurn?.(out);
+    return out;
   }
 
   if (typeof generateCandidate !== 'function') {
@@ -419,7 +636,7 @@ export async function orchestrateRlhfTurn({
     }
   }
 
-  return {
+  const out = {
     mode: 'ab_all_turns',
     runAb: true,
     abMode: AB_MODE_ALL_TURNS,
@@ -433,6 +650,8 @@ export async function orchestrateRlhfTurn({
       margin,
     },
   };
+  telemetry?.recordBonTurn?.(out);
+  return out;
 }
 
 export async function orchestrateRsdDraftStep({
@@ -442,9 +661,10 @@ export async function orchestrateRsdDraftStep({
   acceptThreshold,
   refineWithTarget,
   draftFlopsRatio,
+  telemetry = null,
 } = {}) {
   const enabled = status?.enabled === true;
-  return runRewardGuidedSpeculativeStep({
+  const result = await runRewardGuidedSpeculativeStep({
     enabled,
     draftSegments,
     rewardModel,
@@ -452,6 +672,8 @@ export async function orchestrateRsdDraftStep({
     refineWithTarget,
     draftFlopsRatio,
   });
+  telemetry?.recordRsdStep?.(result);
+  return result;
 }
 
 function getActiveAdapterFromStore(store) {
@@ -513,6 +735,7 @@ export function evaluateAdapterPromotion({
   fixedBaselineKld,
   adapterId,
   store,
+  telemetry = null,
 } = {}) {
   const classification = classifyAdapterKldTier(candidateKld, fixedBaselineKld);
   const { deltaKld, tier } = classification;
@@ -523,12 +746,14 @@ export function evaluateAdapterPromotion({
       deltaKld,
       silverNotice: false,
     });
-    return {
+    const out = {
       promoted: true,
       tier: 'GOLD_AUTO_ACCEPT',
       deltaKld,
       activeAdapter: adapterId,
     };
+    telemetry?.recordPromotion?.(out, { fixedBaselineKld, candidateKld });
+    return out;
   }
 
   if (tier === 'SILVER_ACCEPTABLE') {
@@ -537,13 +762,15 @@ export function evaluateAdapterPromotion({
       deltaKld,
       silverNotice: true,
     });
-    return {
+    const out = {
       promoted: true,
       tier: 'SILVER_ACCEPTABLE',
       silverNotice: true,
       deltaKld,
       activeAdapter: adapterId,
     };
+    telemetry?.recordPromotion?.(out, { fixedBaselineKld, candidateKld });
+    return out;
   }
 
   const hadActiveAdapter = Boolean(getActiveAdapterFromStore(store));
@@ -551,11 +778,13 @@ export function evaluateAdapterPromotion({
     rollbackAdapterInStore(store);
   }
 
-  return {
+  const out = {
     promoted: false,
     tier: 'REJECT',
     rolledBack: true,
     deltaKld,
     activeAdapter: null,
   };
+  telemetry?.recordPromotion?.(out, { fixedBaselineKld, candidateKld });
+  return out;
 }

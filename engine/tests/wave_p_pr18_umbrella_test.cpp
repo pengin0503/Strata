@@ -1,11 +1,13 @@
 // engine/tests/wave_p_pr18_umbrella_test.cpp
 //
-// Wave P Package P1 Umbrella Verification Test:
+// Wave P Package P1 + PR #19 Lane 10 Umbrella Verification Test:
 // Includes ALL PR #18 headers (Waves K, L, M, N, O) in a single translation unit
 // to verify:
 //   1. 0 ODR collisions and 0 macro/redefinition warnings under -std=c++17 -Wall -Wextra -Werror
 //   2. Full end-to-end STRATA_PR18_PACK lifecycle: off -> zero_kld -> gold -> silver
-//   3. Cross-platform Windows 11 / POSIX env var handling.
+//   3. Zero-overhead fast path when pack == Off
+//   4. Thread-safe atomic telemetry counters & AGY (Neon) format_json_telemetry() output
+//   5. Cross-platform Windows 11 / POSIX env var handling.
 
 #include "strata/core/cold_dynamic_topk.hpp"
 #include "strata/core/mixed_cold_quant_planner.hpp"
@@ -22,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -80,6 +83,7 @@ void verify_lifecycle_mode(const char* mode_str,
     const auto& f = hooks.flags();
     CHECK(f.pack_mode == expected_mode);
     CHECK(f.any_feature_enabled() == expect_any_enabled);
+    CHECK(hooks.is_fast_path_off() == (expected_mode == Pr18PackMode::Off));
     CHECK(f.dflash2_block_draft == expect_o1);
     CHECK(f.fused_gdn_gfx1101 == expect_o3);
     CHECK(f.remoe_trustkl_router == expect_o2);
@@ -145,18 +149,90 @@ void verify_lifecycle_mode(const char* mode_str,
     CHECK(route.hotset_recorded == f.online_hotset_tracker);
     CHECK(route.pruning_applied == f.cold_dynamic_topk);
 
+    // 5. Hardened telemetry counters & AGY (Neon) JSON output
+    const Pr18TelemetrySnapshot snap = hooks.telemetry_snapshot();
+    if (expected_mode == Pr18PackMode::Off) {
+        // Zero-overhead fast path: zero atomic updates on Off
+        CHECK(snap.model_load_calls == 0u);
+        CHECK(snap.context_resize_calls == 0u);
+        CHECK(snap.route_hook_calls == 0u);
+        CHECK(snap.route_logits_calls == 0u);
+        CHECK(snap.mall_pin_hits == 0u);
+        CHECK(snap.fallback_triggers == 0u);
+    } else {
+        CHECK(snap.model_load_calls == 1u);
+        CHECK(snap.context_resize_calls == 1u);
+        CHECK(snap.route_hook_calls == 1u);
+        CHECK(snap.route_logits_calls == (expect_o2 ? 1u : 0u));
+        CHECK(snap.mall_pin_hits >= 3u);
+    }
+
     const std::string banner = hooks.format_startup_banner();
     CHECK(banner.find('\n') == std::string::npos);
     CHECK(banner.find("o1_dflash2=") != std::string::npos);
     CHECK(banner.find("o2_remoe=") != std::string::npos);
     CHECK(banner.find("o3_gdn=") != std::string::npos);
+
+    const std::string json = hooks.format_json_telemetry();
+    CHECK(!json.empty());
+    CHECK(json.front() == '{' && json.back() == '}');
+    CHECK(json.find('\n') == std::string::npos);
+    CHECK(json.find("\"pack\":\"") != std::string::npos);
+    CHECK(json.find("\"route_hook_calls\":") != std::string::npos);
+    CHECK(json.find("\"mall_pin_hits\":") != std::string::npos);
+    CHECK(json.find("\"fallback_triggers\":") != std::string::npos);
+
+    hooks.reset_telemetry();
+    CHECK(hooks.route_hook_calls() == 0u);
+    CHECK(hooks.mall_pin_hits() == 0u);
+    CHECK(hooks.fallback_triggers() == 0u);
+
     std::printf("  [%s] %s\n", pr18_pack_mode_name(expected_mode), banner.c_str());
+}
+
+void verify_concurrent_umbrella_smoke() {
+    clear_all_env();
+    set_env_var(kEnvPr18Pack, "gold");
+
+    Pr18RuntimeHooks hooks;
+    const ModelLoadSummary load = hooks.on_model_load(14848.0, false, 32768u);
+    const std::uint64_t initial_mall_hits = hooks.mall_pin_hits();
+    CHECK(load.mall_plan.enabled);
+    CHECK(initial_mall_hits > 0u);
+
+    constexpr int kThreads = 4;
+    constexpr int kIters = 100;
+    const std::vector<RoutedExpertCandidate> top8 = {
+        {0, 0.35, true}, {1, 0.25, true}, {2, 0.16, false}, {3, 0.11, false},
+        {4, 0.07, false}, {5, 0.03, true}, {6, 0.018, false}, {7, 0.012, false}
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&hooks, &top8, t]() {
+            for (int i = 0; i < kIters; ++i) {
+                const auto out = hooks.on_layer_route(static_cast<std::uint32_t>(t), top8);
+                CHECK(out.kept_hot_count == 3);
+                if (i % 25 == 0) {
+                    const std::string j = hooks.format_json_telemetry();
+                    CHECK(!j.empty() && j.front() == '{' && j.back() == '}');
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    CHECK(hooks.route_hook_calls() == static_cast<std::uint64_t>(kThreads * kIters));
+    CHECK(hooks.mall_pin_hits() == initial_mall_hits + static_cast<std::uint64_t>(kThreads * kIters * 3));
 }
 
 }  // namespace
 
 int main() {
-    std::printf("=== Wave P Package P1: PR #18 10-Header Umbrella & Lifecycle Test ===\n");
+    std::printf("=== Wave P Package P1 + PR #19 Lane 10: 10-Header Umbrella & Telemetry Test ===\n");
 
     // Verify all 3 namespaces (strata::core, strata::spec, strata::kernels) coexist cleanly.
     CHECK(strata::spec::kRx7800XtSafeHipCapMiB == 14848.0);
@@ -169,6 +245,9 @@ int main() {
     verify_lifecycle_mode("zero_kld", Pr18PackMode::ZeroKld, true, true, true, false, TrustKlTier::Disabled);
     verify_lifecycle_mode("gold", Pr18PackMode::Gold, true, true, true, true, TrustKlTier::GoldAutoAccept);
     verify_lifecycle_mode("silver", Pr18PackMode::Silver, true, true, true, true, TrustKlTier::SilverAcceptable);
+
+    // Multi-threaded umbrella smoke check
+    verify_concurrent_umbrella_smoke();
 
     clear_all_env();
     if (g_failures == 0) {

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace strata::core {
 
@@ -113,6 +114,36 @@ constexpr double dense_quant_format_bpw(DenseQuantFormat fmt) noexcept {
 
 constexpr bool is_dense_quant_format_allowed(DenseQuantFormat fmt) noexcept {
     return fmt != DenseQuantFormat::IQ2_Forbidden;
+}
+
+constexpr double estimate_dense_middle_ffn_delta_kld(DenseQuantFormat fmt) noexcept {
+    switch (fmt) {
+        case DenseQuantFormat::Q4_K:
+        case DenseQuantFormat::Q6_K:
+        case DenseQuantFormat::Q8_0:
+            return 0.0;
+        case DenseQuantFormat::IQ3_M:
+            return 0.00078;
+        case DenseQuantFormat::IQ3_S:
+            return 0.00280;
+        case DenseQuantFormat::IQ2_Forbidden:
+        default:
+            return 0.030;
+    }
+}
+
+inline std::uint32_t compute_max_vram_context_tokens(double headroom_mib,
+                                                     double kv_mib_per_1k_tokens) noexcept {
+    if (!std::isfinite(headroom_mib) || headroom_mib <= 0.0 ||
+        !std::isfinite(kv_mib_per_1k_tokens) || kv_mib_per_1k_tokens <= 0.0) {
+        return 0u;
+    }
+    const double raw = std::floor((headroom_mib / kv_mib_per_1k_tokens) * 1024.0);
+    if (!std::isfinite(raw) || raw <= 0.0) {
+        return 0u;
+    }
+    const double max_u32 = static_cast<double>((std::numeric_limits<std::uint32_t>::max)());
+    return static_cast<std::uint32_t>(std::min(raw, max_u32));
 }
 
 enum class Qwen427BDenseMode : std::uint8_t {
@@ -229,6 +260,30 @@ public:
 
     const Qwen427BDenseConfig& config() const noexcept { return cfg_; }
 
+    // 100%-VRAM fast-path guard for RX 7800 XT Safe HIP Cap (14848 MiB).
+    bool can_fit_100pct_vram(double weights_mib,
+                             double kv_mib = 0.0,
+                             double scratch_mib = -1.0) const noexcept {
+        if (!std::isfinite(weights_mib) || weights_mib < 0.0 ||
+            !std::isfinite(kv_mib) || kv_mib < 0.0 ||
+            !std::isfinite(cfg_.safe_hip_cap_mib) || cfg_.safe_hip_cap_mib <= 0.0) {
+            return false;
+        }
+        const double sc = (scratch_mib >= 0.0) ? scratch_mib : cfg_.hip_runtime_scratch_mib;
+        if (!std::isfinite(sc) || sc < 0.0) {
+            return false;
+        }
+        return (weights_mib + kv_mib + sc) <= (cfg_.safe_hip_cap_mib + 1e-6);
+    }
+
+    double vram_headroom_mib(double allocated_mib) const noexcept {
+        if (!std::isfinite(allocated_mib) || allocated_mib < 0.0 ||
+            !std::isfinite(cfg_.safe_hip_cap_mib) || cfg_.safe_hip_cap_mib <= 0.0) {
+            return 0.0;
+        }
+        return std::max(0.0, cfg_.safe_hip_cap_mib - allocated_mib);
+    }
+
     Qwen427BDensePlan plan(Qwen427BDenseMode mode,
                            std::uint32_t target_context_tokens = 32768u,
                            DenseQuantFormat middle_ffn_override = DenseQuantFormat::Q4_K,
@@ -237,8 +292,18 @@ public:
         p.enabled = cfg_.enabled;
         p.mode = mode;
         p.target_context_tokens = target_context_tokens;
+        if (cfg_.num_layers <= 0 || !std::isfinite(cfg_.safe_hip_cap_mib) ||
+            cfg_.safe_hip_cap_mib <= 0.0 || !std::isfinite(cfg_.hip_runtime_scratch_mib) ||
+            cfg_.hip_runtime_scratch_mib < 0.0) {
+            p.valid = false;
+            p.fully_vram_resident = false;
+            p.delta_kld = 0.0;
+            p.kld_tier = FixedBaselineKldTier::Reject;
+            return p;
+        }
+        const int edge_each = std::max(0, cfg_.protected_edge_ffn_layers_each_side);
         p.total_layers = cfg_.num_layers;
-        p.protected_edge_ffn_layers = std::min(cfg_.num_layers, 2 * cfg_.protected_edge_ffn_layers_each_side);
+        p.protected_edge_ffn_layers = std::min(cfg_.num_layers, 2 * edge_each);
         p.middle_ffn_layers = std::max(0, cfg_.num_layers - p.protected_edge_ffn_layers);
         p.baseline_q4k_weights_gb = cfg_.fixed_baseline_q4k_gb();
         p.hip_scratch_mib = cfg_.hip_runtime_scratch_mib;
@@ -283,8 +348,9 @@ public:
             const double kv_mib = std::min(req_kv_mib, 1024.0);
             const double avail_for_layers =
                 std::max(0.0, cfg_.safe_hip_cap_mib - embed_head_mib - cfg_.hip_runtime_scratch_mib - kv_mib);
-            const int pinned = std::clamp(
-                static_cast<int>(std::floor(avail_for_layers / per_layer_mib)), 0, p.total_layers);
+            const int pinned = (per_layer_mib > 1e-9)
+                ? std::clamp(static_cast<int>(std::floor(avail_for_layers / per_layer_mib)), 0, p.total_layers)
+                : p.total_layers;
             const int streamed = p.total_layers - pinned;
 
             p.vram_pinned_layers = pinned;
@@ -297,16 +363,22 @@ public:
             p.kv_cache_allocated_mib = kv_mib;
             p.peak_vram_mib = p.weights_vram_mib + p.hip_scratch_mib + p.kv_cache_allocated_mib;
             p.max_kv_headroom_mib = std::max(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
-            p.max_vram_context_tokens = static_cast<std::uint32_t>(
-                std::floor((p.max_kv_headroom_mib / cfg_.int8_kv_mib_per_1k_tokens) * 1024.0));
+            p.max_vram_context_tokens =
+                compute_max_vram_context_tokens(p.max_kv_headroom_mib, cfg_.int8_kv_mib_per_1k_tokens);
 
             p.delta_kld = 0.0;
             p.kld_tier = classify_fixed_baseline_kld(p.delta_kld);
 
             const double vram_gb = p.weights_vram_mib * 1048576.0 / 1.0e9;
             const double pcie_gb = p.weights_pcie_stream_mib * 1048576.0 / 1.0e9;
-            const double t_gpu = vram_gb / cfg_.gddr6_effective_gbps;
-            const double t_pcie = pcie_gb / cfg_.pcie4_x16_effective_gbps;
+            const double gddr_gbps = (std::isfinite(cfg_.gddr6_effective_gbps) && cfg_.gddr6_effective_gbps > 1e-9)
+                                         ? cfg_.gddr6_effective_gbps
+                                         : kQwen427BDenseGddr6EffGBps;
+            const double pcie_gbps = (std::isfinite(cfg_.pcie4_x16_effective_gbps) && cfg_.pcie4_x16_effective_gbps > 1e-9)
+                                         ? cfg_.pcie4_x16_effective_gbps
+                                         : kQwen427BDensePcie4x16EffGBps;
+            const double t_gpu = vram_gb / gddr_gbps;
+            const double t_pcie = pcie_gb / pcie_gbps;
             const double t_step = std::max(t_gpu, t_pcie) + 0.12 * std::min(t_gpu, t_pcie);
             p.estimated_decode_tok_s = (t_step > 1e-9) ? (1.0 / t_step) : 0.0;
             p.pcie_bottlenecked = (t_pcie > t_gpu);
@@ -335,17 +407,20 @@ public:
             p.pcie_streamed_layers = 0;
 
             p.max_kv_headroom_mib = std::max(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
-            p.max_vram_context_tokens = static_cast<std::uint32_t>(
-                std::floor((p.max_kv_headroom_mib / cfg_.int8_kv_mib_per_1k_tokens) * 1024.0));
+            p.max_vram_context_tokens =
+                compute_max_vram_context_tokens(p.max_kv_headroom_mib, cfg_.int8_kv_mib_per_1k_tokens);
             p.kv_cache_allocated_mib = std::min(req_kv_mib, p.max_kv_headroom_mib);
             p.peak_vram_mib = p.weights_vram_mib + p.hip_scratch_mib + p.kv_cache_allocated_mib;
-            p.fully_vram_resident = (p.peak_vram_mib <= cfg_.safe_hip_cap_mib + 1e-6);
+            p.fully_vram_resident = can_fit_100pct_vram(p.weights_vram_mib, p.kv_cache_allocated_mib, p.hip_scratch_mib);
 
-            p.delta_kld = (p.middle_ffn_quant == DenseQuantFormat::IQ3_M) ? 0.00078 : 0.00280;
+            p.delta_kld = estimate_dense_middle_ffn_delta_kld(p.middle_ffn_quant);
             p.kld_tier = classify_fixed_baseline_kld(p.delta_kld);
 
             const double vram_gb = p.weights_vram_mib * 1048576.0 / 1.0e9;
-            const double t_gpu = vram_gb / cfg_.gddr6_effective_gbps;
+            const double gddr_gbps = (std::isfinite(cfg_.gddr6_effective_gbps) && cfg_.gddr6_effective_gbps > 1e-9)
+                                         ? cfg_.gddr6_effective_gbps
+                                         : kQwen427BDenseGddr6EffGBps;
+            const double t_gpu = vram_gb / gddr_gbps;
             p.estimated_decode_tok_s = (t_gpu > 1e-9) ? (1.0 / t_gpu) : 0.0;
             p.pcie_bottlenecked = false;
             p.valid = p.fully_vram_resident && (p.kld_tier == FixedBaselineKldTier::GoldAutoAccept);
@@ -372,20 +447,23 @@ public:
         p.pcie_streamed_layers = 0;
 
         p.max_kv_headroom_mib = std::max(0.0, cfg_.safe_hip_cap_mib - p.weights_vram_mib - p.hip_scratch_mib);
-        p.max_vram_context_tokens = static_cast<std::uint32_t>(
-            std::floor((p.max_kv_headroom_mib / cfg_.int8_kv_mib_per_1k_tokens) * 1024.0));
+        p.max_vram_context_tokens =
+            compute_max_vram_context_tokens(p.max_kv_headroom_mib, cfg_.int8_kv_mib_per_1k_tokens);
         p.kv_cache_allocated_mib = std::min(req_kv_mib, p.max_kv_headroom_mib);
         p.peak_vram_mib = p.weights_vram_mib + p.hip_scratch_mib + p.kv_cache_allocated_mib;
-        p.fully_vram_resident = (p.peak_vram_mib <= cfg_.safe_hip_cap_mib + 1e-6);
+        p.fully_vram_resident = can_fit_100pct_vram(p.weights_vram_mib, p.kv_cache_allocated_mib, p.hip_scratch_mib);
 
-        p.delta_kld = (p.middle_ffn_quant == DenseQuantFormat::IQ3_S) ? 0.00280 : 0.00078;
+        p.delta_kld = estimate_dense_middle_ffn_delta_kld(p.middle_ffn_quant);
         p.kld_tier = classify_fixed_baseline_kld(p.delta_kld);
 
         const double vram_gb = p.weights_vram_mib * 1048576.0 / 1.0e9;
-        const double t_gpu = vram_gb / cfg_.gddr6_effective_gbps;
+        const double gddr_gbps = (std::isfinite(cfg_.gddr6_effective_gbps) && cfg_.gddr6_effective_gbps > 1e-9)
+                                     ? cfg_.gddr6_effective_gbps
+                                     : kQwen427BDenseGddr6EffGBps;
+        const double t_gpu = vram_gb / gddr_gbps;
         p.estimated_decode_tok_s = (t_gpu > 1e-9) ? (1.0 / t_gpu) : 0.0;
         p.pcie_bottlenecked = false;
-        p.valid = p.fully_vram_resident && (p.kld_tier == FixedBaselineKldTier::SilverAcceptable);
+        p.valid = p.fully_vram_resident && (p.kld_tier != FixedBaselineKldTier::Reject);
         return p;
     }
 

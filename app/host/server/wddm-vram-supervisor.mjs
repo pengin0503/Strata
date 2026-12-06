@@ -1,5 +1,5 @@
 // Single-Flight WDDM VRAM Mutual-Exclusion Supervisor (Default OFF)
-// Hardware target: Windows 11 + RX 7800 XT (16 GB VRAM / 15,408 MiB WDDM budget) + 32 GB DDR5
+// Hardware target: Windows 11 + RX 7800 XT (16 GB VRAM / 15,408 MiB WDDM budget / 14,848 MiB Safe HIP Cap) + 32 GB DDR5
 // Invariants:
 //   - Gated behind STRATA_WDDM_VRAM_SUPERVISOR=1 (default OFF -> zero overhead, zero child helpers)
 //   - Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) prevents orphaned GPU workers on host crash
@@ -10,6 +10,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 
 const MIB = 1024 * 1024;
+
+export const RX7800XT_TOTAL_VRAM_MIB = 16384;
+export const RX7800XT_WDDM_BUDGET_MIB = 15408;
+export const RX7800XT_SAFE_HIP_CAP_MIB = 14848;
 
 export const JOB_BRIDGE_CS = `
 using System;
@@ -63,6 +67,39 @@ public static class StrataJobBridge {
   }
 }`;
 
+function sanitizeNonNegative(value, fallback = 0) {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function roundTwoDecimals(value) {
+  return Math.round(value * 100) / 100;
+}
+
+export function computeVramHeadroom({
+  dedicatedMiB = 0,
+  sharedMiB = 0,
+  safeCapMiB = RX7800XT_SAFE_HIP_CAP_MIB,
+  wddmBudgetMiB = RX7800XT_WDDM_BUDGET_MIB,
+} = {}) {
+  const cap = sanitizeNonNegative(safeCapMiB, RX7800XT_SAFE_HIP_CAP_MIB) || RX7800XT_SAFE_HIP_CAP_MIB;
+  const budget = sanitizeNonNegative(wddmBudgetMiB, RX7800XT_WDDM_BUDGET_MIB) || RX7800XT_WDDM_BUDGET_MIB;
+  const dedicated = roundTwoDecimals(sanitizeNonNegative(dedicatedMiB, 0));
+  const shared = roundTwoDecimals(sanitizeNonNegative(sharedMiB, 0));
+  const headroomMiB = roundTwoDecimals(Math.max(0, cap - dedicated));
+  const utilizationPct = roundTwoDecimals(Math.min(100, (dedicated / cap) * 100));
+
+  return {
+    safeCapMiB: cap,
+    wddmBudgetMiB: budget,
+    dedicatedMiB: dedicated,
+    sharedMiB: shared,
+    headroomMiB,
+    utilizationPct,
+    withinSafeCap: dedicated <= cap,
+  };
+}
+
 export function isQwen4Target({ model, config, arch } = {}) {
   const hay = [model, arch, config?.arch, config?.family, config?.model_name].filter(Boolean).join(' ');
   return /qwen4/i.test(hay);
@@ -84,11 +121,12 @@ export function createWddmVramSupervisor({
   nowFn = () => Date.now(),
 } = {}) {
   const enabled = env.STRATA_WDDM_VRAM_SUPERVISOR === '1';
-  const dedicatedMaxMiB = Number(env.STRATA_WDDM_DEDICATED_MAX_MIB ?? 512);
-  const sharedMaxMiB = Number(env.STRATA_WDDM_SHARED_MAX_MIB ?? 128);
-  const requiredSamples = Math.max(1, Number(env.STRATA_WDDM_QUIESCE_SAMPLES ?? 2));
-  const intervalMs = Math.max(10, Number(env.STRATA_WDDM_QUIESCE_INTERVAL_MS ?? 500));
-  const timeoutMs = Math.max(100, Number(env.STRATA_WDDM_QUIESCE_TIMEOUT_MS ?? 15000));
+  const safeCapMiB = sanitizeNonNegative(env.STRATA_WDDM_SAFE_HIP_CAP_MIB ?? RX7800XT_SAFE_HIP_CAP_MIB, RX7800XT_SAFE_HIP_CAP_MIB) || RX7800XT_SAFE_HIP_CAP_MIB;
+  const dedicatedMaxMiB = sanitizeNonNegative(env.STRATA_WDDM_DEDICATED_MAX_MIB ?? 512, 512);
+  const sharedMaxMiB = sanitizeNonNegative(env.STRATA_WDDM_SHARED_MAX_MIB ?? 128, 128);
+  const requiredSamples = Math.max(1, Math.floor(sanitizeNonNegative(env.STRATA_WDDM_QUIESCE_SAMPLES ?? 2, 2)));
+  const intervalMs = Math.max(10, Math.floor(sanitizeNonNegative(env.STRATA_WDDM_QUIESCE_INTERVAL_MS ?? 500, 500)));
+  const timeoutMs = Math.max(100, Math.floor(sanitizeNonNegative(env.STRATA_WDDM_QUIESCE_TIMEOUT_MS ?? 15000, 15000)));
   const adapterMatch = String(env.STRATA_WDDM_ADAPTER_MATCH ?? 'RX 7800 XT');
   const plamoStopUrl = env.STRATA_PLAMO3_STOP_URL ? String(env.STRATA_PLAMO3_STOP_URL) : '';
   const plamoPidFile = env.STRATA_PLAMO3_PID_FILE ? String(env.STRATA_PLAMO3_PID_FILE) : '';
@@ -96,13 +134,25 @@ export function createWddmVramSupervisor({
   if (!enabled) {
     return {
       enabled: false,
+      safeCapMiB,
       withSingleFlight: async (_owner, fn) => fn(),
       attachEnginePid: async () => false,
       attachPlamo3Pid: async () => false,
       terminateEngineSlot: async () => false,
       stopPlamo3: async () => ({ stopped: false, reason: 'disabled' }),
-      waitForVramQuiescence: async () => ({ quiescent: true, skipped: true }),
-      status: () => ({ enabled: false }),
+      waitForVramQuiescence: async () => ({
+        quiescent: true,
+        skipped: true,
+        headroom: computeVramHeadroom({ dedicatedMiB: 0, sharedMiB: 0, safeCapMiB }),
+      }),
+      getHeadroom: (sample = {}) => computeVramHeadroom({ ...sample, safeCapMiB }),
+      status: () => ({
+        enabled: false,
+        safeCapMiB,
+        wddmBudgetMiB: RX7800XT_WDDM_BUDGET_MIB,
+        adapterMatch,
+        headroom: computeVramHeadroom({ dedicatedMiB: 0, sharedMiB: 0, safeCapMiB }),
+      }),
       shutdown: async () => {},
     };
   }
@@ -110,6 +160,8 @@ export function createWddmVramSupervisor({
   let chain = Promise.resolve();
   let activeOwner = null;
   let lastQuiescence = null;
+  let lastSample = null;
+  let lastError = null;
   let lastPlamoStop = null;
   const attachedSlots = new Map();
   let jobBridge = null;
@@ -129,10 +181,15 @@ export function createWddmVramSupervisor({
       '}',
       '[StrataJobBridge]::TerminateAll()',
     ].join('\n');
-    jobBridge = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      stdio: ['pipe', 'ignore', 'ignore'],
-      windowsHide: true,
-    });
+    try {
+      jobBridge = spawnFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        stdio: ['pipe', 'ignore', 'ignore'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      jobBridge = null;
+    }
     return jobBridge;
   }
 
@@ -155,8 +212,12 @@ export function createWddmVramSupervisor({
     attachedSlots.set(slot, pid);
     const bridge = ensureJobBridge();
     if (bridge?.stdin?.writable) {
-      bridge.stdin.write(`ASSIGN ${slot} ${pid}\n`);
-      return true;
+      try {
+        bridge.stdin.write(`ASSIGN ${slot} ${pid}\n`);
+        return true;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
     }
     return false;
   }
@@ -165,7 +226,9 @@ export function createWddmVramSupervisor({
     const pid = attachedSlots.get(slot);
     attachedSlots.delete(slot);
     if (jobBridge?.stdin?.writable) {
-      jobBridge.stdin.write(`TERMINATE ${slot}\n`);
+      try {
+        jobBridge.stdin.write(`TERMINATE ${slot}\n`);
+      } catch {}
     }
     if (platform === 'win32' && Number.isInteger(pid) && pid > 0) {
       try { spawnSyncFn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
@@ -202,19 +265,39 @@ export function createWddmVramSupervisor({
 
   async function defaultSampleVram() {
     if (platform !== 'win32') return { luid: 'non-win32', dedicatedMiB: 0, sharedMiB: 0 };
-    const ps = `$m = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage,SharedUsage | ConvertTo-Json -Compress; Write-Output $m`;
-    const res = spawnSyncFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      encoding: 'utf8',
-      windowsHide: true,
+    try {
+      const ps = `$m = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage,SharedUsage | ConvertTo-Json -Compress; Write-Output $m`;
+      const res = spawnSyncFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      if (res?.error || (typeof res?.status === 'number' && res.status !== 0)) {
+        const msg = res?.error?.message ?? `powershell_exit_${res?.status ?? 'unknown'}`;
+        lastError = msg;
+        return { luid: 'unavailable', dedicatedMiB: 0, sharedMiB: 0, error: msg };
+      }
+      const raw = JSON.parse((res?.stdout || '[]').trim() || '[]');
+      const list = Array.isArray(raw) ? raw : [raw];
+      const picked = list.find(r => String(r?.Name ?? '').includes(adapterMatch)) ?? list[0] ?? {};
+      return {
+        luid: String(picked.Name ?? 'unknown'),
+        dedicatedMiB: sanitizeNonNegative(picked.DedicatedUsage ?? 0) / MIB,
+        sharedMiB: sanitizeNonNegative(picked.SharedUsage ?? 0) / MIB,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = msg;
+      return { luid: 'unavailable', dedicatedMiB: 0, sharedMiB: 0, error: msg };
+    }
+  }
+
+  function getHeadroom(sample) {
+    const src = sample ?? lastSample ?? lastQuiescence ?? {};
+    return computeVramHeadroom({
+      dedicatedMiB: src.dedicatedMiB ?? 0,
+      sharedMiB: src.sharedMiB ?? 0,
+      safeCapMiB,
     });
-    const raw = JSON.parse((res.stdout || '[]').trim() || '[]');
-    const list = Array.isArray(raw) ? raw : [raw];
-    const picked = list.find(r => String(r?.Name ?? '').includes(adapterMatch)) ?? list[0] ?? {};
-    return {
-      luid: String(picked.Name ?? 'unknown'),
-      dedicatedMiB: Number(picked.DedicatedUsage ?? 0) / MIB,
-      sharedMiB: Number(picked.SharedUsage ?? 0) / MIB,
-    };
   }
 
   async function waitForVramQuiescence({ reason = 'pre-load', targetModel = '' } = {}) {
@@ -224,20 +307,47 @@ export function createWddmVramSupervisor({
     let last = { luid: 'unknown', dedicatedMiB: Infinity, sharedMiB: Infinity };
 
     while (true) {
-      last = await sampler({ adapterMatch, reason, targetModel });
+      try {
+        const sampled = await sampler({ adapterMatch, reason, targetModel });
+        last = {
+          luid: String(sampled?.luid ?? 'unknown'),
+          dedicatedMiB: Number.isFinite(Number(sampled?.dedicatedMiB)) ? Number(sampled.dedicatedMiB) : Infinity,
+          sharedMiB: Number.isFinite(Number(sampled?.sharedMiB)) ? Number(sampled.sharedMiB) : Infinity,
+          ...(sampled?.error ? { error: sampled.error } : {}),
+        };
+        lastSample = last;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        last = { luid: 'sampler-error', dedicatedMiB: Infinity, sharedMiB: Infinity, error: lastError };
+        streak = 0;
+      }
+
       if (last.dedicatedMiB <= dedicatedMaxMiB && last.sharedMiB <= sharedMaxMiB) {
         streak += 1;
         if (streak >= requiredSamples) {
-          lastQuiescence = { ...last, samples: streak, quiescent: true, reason, targetModel };
+          lastQuiescence = {
+            ...last,
+            samples: streak,
+            quiescent: true,
+            reason,
+            targetModel,
+            headroom: computeVramHeadroom({
+              dedicatedMiB: last.dedicatedMiB,
+              sharedMiB: last.sharedMiB,
+              safeCapMiB,
+            }),
+          };
           return lastQuiescence;
         }
       } else {
         streak = 0;
       }
       if (nowFn() - start >= timeoutMs) {
+        const dedicatedStr = Number.isFinite(last.dedicatedMiB) ? last.dedicatedMiB.toFixed(1) : 'NaN';
+        const sharedStr = Number.isFinite(last.sharedMiB) ? last.sharedMiB.toFixed(1) : 'NaN';
         throw new Error(
-          `WDDM_VRAM_NOT_QUIESCENT: ${last.luid} dedicated=${last.dedicatedMiB.toFixed(1)} MiB (max ${dedicatedMaxMiB}), ` +
-          `shared=${last.sharedMiB.toFixed(1)} MiB (max ${sharedMaxMiB})`
+          `WDDM_VRAM_NOT_QUIESCENT: ${last.luid} dedicated=${dedicatedStr} MiB (max ${dedicatedMaxMiB}), ` +
+          `shared=${sharedStr} MiB (max ${sharedMaxMiB})`
         );
       }
       await sleepFn(intervalMs);
@@ -245,8 +355,10 @@ export function createWddmVramSupervisor({
   }
 
   async function shutdown() {
-    await stopPlamo3('host-shutdown');
-    for (const slot of [...attachedSlots.keys()]) await terminateSlot(slot);
+    try { await stopPlamo3('host-shutdown'); } catch {}
+    for (const slot of [...attachedSlots.keys()]) {
+      try { await terminateSlot(slot); } catch {}
+    }
     if (jobBridge?.stdin?.writable) {
       try { jobBridge.stdin.write('CLOSE\n'); jobBridge.stdin.end(); } catch {}
     }
@@ -255,19 +367,25 @@ export function createWddmVramSupervisor({
 
   return {
     enabled: true,
+    safeCapMiB,
     withSingleFlight,
     attachEnginePid: (slot, pid) => attachPid(slot, pid),
     attachPlamo3Pid: pid => attachPid('plamo3', pid),
     terminateEngineSlot: slot => terminateSlot(slot),
     stopPlamo3,
     waitForVramQuiescence,
+    getHeadroom,
     status: () => ({
       enabled: true,
+      safeCapMiB,
+      wddmBudgetMiB: RX7800XT_WDDM_BUDGET_MIB,
       activeOwner,
       thresholds: { dedicatedMaxMiB, sharedMaxMiB, requiredSamples, intervalMs, timeoutMs, adapterMatch },
       attachedSlots: [...attachedSlots.keys()],
+      headroom: getHeadroom(),
       lastQuiescence,
       lastPlamoStop,
+      lastError,
     }),
     shutdown,
   };

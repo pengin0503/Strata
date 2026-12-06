@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_cp2.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
@@ -12,6 +13,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -46,6 +48,44 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
+// Non-pinned RAM allocation (VirtualAlloc without VirtualLock on Windows to avoid
+// ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts; std::malloc on POSIX). Zero SSD wear.
+uint8_t* alloc_nopin_ram(size_t bytes) noexcept {
+    if (bytes == 0) return nullptr;
+#ifdef _WIN32
+    return static_cast<uint8_t*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes),
+                                              MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
+    return static_cast<uint8_t*>(std::malloc(bytes));
+#endif
+}
+
+void free_nopin_ram(uint8_t* ptr) noexcept {
+    if (ptr == nullptr) return;
+#ifdef _WIN32
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    std::free(ptr);
+#endif
+}
+
+bool stream_file_into_ram(std::ifstream& ifs, uint64_t offset, uint64_t total_bytes, uint8_t* dst) {
+    if (total_bytes == 0) return true;
+    if (dst == nullptr) return false;
+    if (offset > static_cast<uint64_t>((std::numeric_limits<std::streamoff>::max)())) return false;
+    ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!ifs) return false;
+    constexpr size_t kChunk = 4u * 1024u * 1024u;
+    uint64_t done = 0;
+    while (done < total_bytes) {
+        const size_t step = static_cast<size_t>(std::min<uint64_t>(kChunk, total_bytes - done));
+        ifs.read(reinterpret_cast<char*>(dst + done), static_cast<std::streamsize>(step));
+        if (!ifs) return false;
+        done += step;
+    }
+    return true;
+}
+
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
@@ -58,9 +98,19 @@ struct RowCache {
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
         sets = rows / WAYS;
         rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
-        next.assign(sets, 0);
+        if (sets == 0 || rb == 0 ||
+            sets > static_cast<uint64_t>((std::numeric_limits<size_t>::max)() / WAYS) ||
+            sets * WAYS > static_cast<uint64_t>((std::numeric_limits<size_t>::max)() / rb)) {
+            sets = 0;
+            keys.clear();
+            data.clear();
+            next.clear();
+            used = 0;
+            return;
+        }
+        keys.assign(static_cast<size_t>(sets * WAYS), EMPTY);
+        data.assign(static_cast<size_t>(sets * WAYS * rb), 0);
+        next.assign(static_cast<size_t>(sets), 0);
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
@@ -129,6 +179,11 @@ struct PleReader::Impl {
     // STRATA_PLE_RAM_NOPIN=1 (opt-in, default OFF): full table resident in non-pinned RAM (0 B SSD I/O during inference).
     uint8_t* ram_table = nullptr;
     size_t ram_table_bytes = 0;
+    // STRATA_PLE_CP2_PATH=<file.ple2> (opt-in, default OFF): 2-bit CP2 table resident in non-pinned RAM (0 B SSD I/O).
+    uint8_t* cp2_table = nullptr;
+    size_t cp2_table_bytes = 0;
+    uint32_t cp2_dim = 0;
+    uint32_t cp2_row_bytes = 0;
     std::vector<uint32_t> free_slots;
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
@@ -370,34 +425,100 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
 
+    // STRATA_PLE_CP2_PATH=<file.ple2> (opt-in, default OFF): stream the 2-bit CP2 PLE table once into
+    // non-pinned RAM (0 B SSD I/O during inference, zero VirtualLock) and decode on-the-fly in `issue`.
+    const char* cp2_env = std::getenv("STRATA_PLE_CP2_PATH");
+    if (cp2_env != nullptr && cp2_env[0] != '\0') {
+        std::ifstream ifs(cp2_env, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            err = std::string("PleReader: failed to open STRATA_PLE_CP2_PATH: ") + cp2_env;
+            return false;
+        }
+        const std::streamoff raw_sz = ifs.tellg();
+        if (raw_sz < static_cast<std::streamoff>(sizeof(PleCp2FileHeader))) {
+            err = "PleReader: STRATA_PLE_CP2_PATH file is shorter than 24-byte header";
+            return false;
+        }
+        const uint64_t file_sz = static_cast<uint64_t>(raw_sz);
+        ifs.seekg(0, std::ios::beg);
+        PleCp2FileHeader hdr{};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        if (!ifs || std::memcmp(hdr.magic, "PLCP", 4) != 0 || hdr.version != 1u) {
+            err = "PleReader: invalid .ple2 header (expected magic PLCP, version 1)";
+            return false;
+        }
+        const size_t expected_rb = ple_cp2_row_bytes(hdr.dim);
+        if (hdr.dim == 0 || expected_rb == 0 || hdr.row_bytes != expected_rb ||
+            hdr.dim > PAGE / sizeof(float)) {
+            err = "PleReader: invalid .ple2 dim or row_bytes";
+            return false;
+        }
+        const uint32_t f32_row_bytes = hdr.dim * static_cast<uint32_t>(sizeof(float));
+        if (row_bytes != f32_row_bytes) {
+            err = "PleReader: row_bytes (" + std::to_string(row_bytes) +
+                  ") does not match .ple2 FP32 output size (" + std::to_string(f32_row_bytes) + ")";
+            return false;
+        }
+        if (hdr.n_vocab == 0 ||
+            hdr.n_vocab > (std::numeric_limits<uint64_t>::max)() / hdr.row_bytes) {
+            err = "PleReader: invalid .ple2 n_vocab";
+            return false;
+        }
+        const uint64_t payload_bytes = hdr.n_vocab * static_cast<uint64_t>(hdr.row_bytes);
+        if (payload_bytes > file_sz - sizeof(PleCp2FileHeader) ||
+            payload_bytes > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+            err = "PleReader: .ple2 payload extends past EOF";
+            return false;
+        }
+        uint8_t* buf = alloc_nopin_ram(static_cast<size_t>(payload_bytes));
+        if (buf == nullptr) {
+            err = "PleReader: failed to allocate non-pinned RAM for .ple2 table";
+            return false;
+        }
+        if (!stream_file_into_ram(ifs, sizeof(PleCp2FileHeader), payload_bytes, buf)) {
+            free_nopin_ram(buf);
+            err = "PleReader: short read while loading .ple2 table into RAM";
+            return false;
+        }
+        impl_->cp2_table = buf;
+        impl_->cp2_table_bytes = static_cast<size_t>(payload_bytes);
+        impl_->cp2_dim = hdr.dim;
+        impl_->cp2_row_bytes = hdr.row_bytes;
+        impl_->n_rows = hdr.n_vocab;
+        impl_->row_bytes = f32_row_bytes;
+        impl_->error.clear();
+        impl_->keep_us = 0;
+        impl_->last_issue_us = impl_->last_read_us = 0;
+        impl_->stop = false;
+        impl_->threaded = false;
+        reset_stats();
+        std::fprintf(stderr, "PleReader: STRATA_PLE_CP2_PATH loaded %.2f GiB (%llu rows, dim=%u) into non-pinned RAM (SSD I/O = 0 B)\n",
+                     static_cast<double>(payload_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     static_cast<unsigned long long>(hdr.n_vocab), hdr.dim);
+        return true;
+    }
+
+    if (n_rows > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(row_bytes)) {
+        err = "PleReader: table byte size overflows uint64_t";
+        return false;
+    }
+    const uint64_t total_bytes = n_rows * static_cast<uint64_t>(row_bytes);
+
     // STRATA_PLE_RAM_NOPIN=1 (opt-in, default OFF): stream the full PLE table once into non-pinned RAM
     // (VirtualAlloc without VirtualLock on Windows to avoid ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts),
     // then close the file handle so inference performs zero SSD I/O and zero keepalive reads.
     const char* nopin_env = std::getenv("STRATA_PLE_RAM_NOPIN");
-    if (nopin_env != nullptr && nopin_env[0] == '1') {
-        const uint64_t total_bytes = n_rows * (uint64_t) row_bytes;
+    if (nopin_env != nullptr && nopin_env[0] == '1' && total_bytes > 0 &&
+        total_bytes <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-        if (ifs.is_open() && (uint64_t) ifs.tellg() >= table_offset + total_bytes) {
-            uint8_t* buf = nullptr;
-#ifdef _WIN32
-            buf = static_cast<uint8_t*>(VirtualAlloc(nullptr, (SIZE_T) total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-#else
-            buf = static_cast<uint8_t*>(std::malloc((size_t) total_bytes));
-#endif
+        const std::streamoff raw_sz = ifs.is_open() ? static_cast<std::streamoff>(ifs.tellg()) : static_cast<std::streamoff>(-1);
+        const uint64_t file_sz = (raw_sz >= 0) ? static_cast<uint64_t>(raw_sz) : 0u;
+        if (raw_sz >= 0 && table_offset <= file_sz && total_bytes <= file_sz - table_offset) {
+            uint8_t* buf = alloc_nopin_ram(static_cast<size_t>(total_bytes));
             if (buf != nullptr) {
-                ifs.seekg((std::streamoff) table_offset, std::ios::beg);
-                constexpr size_t kChunk = 4u * 1024u * 1024u;
-                uint64_t done = 0;
-                bool read_ok = true;
-                while (done < total_bytes) {
-                    const size_t step = (size_t) std::min<uint64_t>(kChunk, total_bytes - done);
-                    ifs.read(reinterpret_cast<char*>(buf + done), (std::streamsize) step);
-                    if (!ifs) { read_ok = false; break; }
-                    done += step;
-                }
-                if (read_ok) {
+                if (stream_file_into_ram(ifs, table_offset, total_bytes, buf)) {
                     impl_->ram_table = buf;
-                    impl_->ram_table_bytes = (size_t) total_bytes;
+                    impl_->ram_table_bytes = static_cast<size_t>(total_bytes);
                     impl_->error.clear();
                     impl_->keep_us = 0;
                     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -405,24 +526,21 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                     impl_->threaded = false;
                     reset_stats();
                     std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 loaded %.2f GiB into non-pinned RAM (SSD I/O = 0 B)\n",
-                                 (double) total_bytes / (1024.0 * 1024.0 * 1024.0));
+                                 static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
                     return true;
                 }
-#ifdef _WIN32
-                VirtualFree(buf, 0, MEM_RELEASE);
-#else
-                std::free(buf);
-#endif
+                free_nopin_ram(buf);
                 std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 read failed; falling back to DirectFile\n");
             } else {
                 std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 alloc failed for %.2f GiB; falling back to DirectFile\n",
-                             (double) total_bytes / (1024.0 * 1024.0 * 1024.0));
+                             static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
             }
         }
     }
 
     if (!impl_->file.open(path, err)) return false;
-    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+    const uint64_t fsz = impl_->file.size();
+    if (table_offset > fsz || total_bytes > fsz - table_offset) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
@@ -431,6 +549,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
+    impl_->free_slots.reserve(max_inflight);
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
     impl_->cache.init(cache_rows, row_bytes);
     impl_->error.clear();
@@ -483,15 +602,14 @@ void PleReader::close() {
     m.file.close();
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
-    if (m.ram_table != nullptr) {
-#ifdef _WIN32
-        VirtualFree(m.ram_table, 0, MEM_RELEASE);
-#else
-        std::free(m.ram_table);
-#endif
-        m.ram_table = nullptr;
-        m.ram_table_bytes = 0;
-    }
+    free_nopin_ram(m.ram_table);
+    m.ram_table = nullptr;
+    m.ram_table_bytes = 0;
+    free_nopin_ram(m.cp2_table);
+    m.cp2_table = nullptr;
+    m.cp2_table_bytes = 0;
+    m.cp2_dim = 0;
+    m.cp2_row_bytes = 0;
     m.queue.clear();
     m.tickets.clear();
     m.delayed.clear();
@@ -504,7 +622,9 @@ void PleReader::close() {
     m.last_issue_us = m.last_read_us = 0;
 }
 
-bool PleReader::is_open() const { return impl_->ram_table != nullptr || impl_->file.is_open(); }
+bool PleReader::is_open() const {
+    return impl_->cp2_table != nullptr || impl_->ram_table != nullptr || impl_->file.is_open();
+}
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
@@ -521,6 +641,27 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // parked (worker_loop). A ticket queued now would never be read and `collect` would wait for it for ever, so it
     // is not queued: it has no jobs, and `collect` returns the error at once.
     if (!m.error.empty()) {
+        ts.pending = 0;
+        return Ticket{id};
+    }
+    if (n > 0 && (rows == nullptr || out_raw == nullptr)) {
+        m.error = "PleReader: null rows or output buffer";
+        ts.pending = 0;
+        return Ticket{id};
+    }
+    if (m.cp2_table != nullptr) {
+        const uint32_t rb = m.row_bytes;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* dst = out_raw + i * rb;
+            ++m.stats.requests;
+            if (rows[i] >= m.n_rows) {
+                std::memset(dst, 0, rb);
+            } else {
+                const uint8_t* src_row = m.cp2_table + static_cast<uint64_t>(rows[i]) * m.cp2_row_bytes;
+                ple_cp2_dequantize_row(src_row, m.cp2_dim, reinterpret_cast<float*>(dst));
+                ++m.stats.cache_hits;
+            }
+        }
         ts.pending = 0;
         return Ticket{id};
     }
@@ -600,8 +741,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     } else {
         std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
         std::vector<Job> jobs;
+        const size_t est = std::min<size_t>(n, 4096u);
+        by_page.reserve(est);
+        jobs.reserve(est);
+        const uint32_t rb = m.row_bytes;
         for (size_t i = 0; i < n; ++i) {
-            const uint32_t rb = m.row_bytes;
             uint8_t* dst = out_raw + i * rb;
             ++m.stats.requests;
             if (rows[i] >= m.n_rows) {

@@ -1,3 +1,6 @@
+// engine/include/strata/core/zero_copy_moe_mailbox.hpp
+// PR #16 Wave 2 Package I2: Persistent Coherent Zero-Copy MoE SPSC Mailbox.
+// Opt-in via STRATA_ZERO_COPY_MOE_MAILBOX=1 (default OFF -> Delta-KLD = 0.0).
 #pragma once
 
 #include <algorithm>
@@ -14,23 +17,17 @@
 
 namespace strata::core {
 
-/// Opt-in environment variable gating the persistent coherent zero-copy MoE mailbox.
-/// Default OFF: only exact value "1" enables; unset or "0" keeps the feature disabled (Delta-KLD = 0.0).
 inline constexpr const char* kZeroCopyMoeMailboxEnvVar = "STRATA_ZERO_COPY_MOE_MAILBOX";
-
-/// Hardware and model constants for Qwen4-35B-A3B on RX 7800 XT (gfx1101) + Ryzen 7 9700X (Windows 11 WDDM/HIP).
 inline constexpr std::size_t kMailboxCacheLineBytes = 64;
 inline constexpr std::size_t kQwen4HiddenDim = 2048;
 inline constexpr std::size_t kQwen4TopK = 8;
 inline constexpr uint32_t kQwen4NumLayers = 40;
 
-/// Strictly opt-in environment gate. Returns true if and only if STRATA_ZERO_COPY_MOE_MAILBOX == "1".
 inline bool is_zero_copy_moe_mailbox_enabled() noexcept {
     const char* env_val = std::getenv(kZeroCopyMoeMailboxEnvVar);
     return (env_val != nullptr) && (env_val[0] == '1') && (env_val[1] == '\0');
 }
 
-/// Low-power CPU spin pause helper for persistent SPSC doorbell polling.
 inline void mailbox_cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     _mm_pause();
@@ -41,8 +38,6 @@ inline void mailbox_cpu_relax() noexcept {
 #endif
 }
 
-/// Recommended HIP host-memory allocation flags on Windows 11 WDDM / ROCm HIP
-/// for persistent coherent zero-copy mapped mailbox slots (hipHostMallocCoherent | hipHostMallocMapped).
 struct HipCoherentMailboxSpec {
     static constexpr bool kRequiresCoherentHostMemory = true;
     static constexpr bool kRequiresMappedDevicePointer = true;
@@ -51,7 +46,7 @@ struct HipCoherentMailboxSpec {
     static constexpr std::size_t kMaxColdExperts = kQwen4TopK;
 };
 
-/// Cacheline-aligned persistent coherent zero-copy SPSC mailbox slot for GPU <-> CPU MoE cold-expert offload.
+/// 64B cache-line-padded SPSC mailbox slot for GPU <-> CPU MoE cold-expert offload.
 struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
     alignas(kMailboxCacheLineBytes) std::atomic<uint64_t> gpu_req_seq{0};
     alignas(kMailboxCacheLineBytes) std::atomic<uint64_t> cpu_done_seq{0};
@@ -82,14 +77,11 @@ struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
         const float* expert_weights,
         const float* hidden,
         std::size_t hidden_dim = kQwen4HiddenDim) noexcept {
-        const uint32_t clamped_cold =
-            (n_cold > static_cast<uint32_t>(kQwen4TopK)) ? static_cast<uint32_t>(kQwen4TopK) : n_cold;
-        const std::size_t clamped_dim =
-            (hidden_dim > kQwen4HiddenDim) ? kQwen4HiddenDim : hidden_dim;
+        const uint32_t clamped_cold = std::min(n_cold, static_cast<uint32_t>(kQwen4TopK));
+        const std::size_t copy_dim = (hidden != nullptr) ? std::min(hidden_dim, kQwen4HiddenDim) : 0u;
 
         layer_id = layer;
         n_cold_experts = clamped_cold;
-
         for (uint32_t i = 0; i < clamped_cold; ++i) {
             cold_expert_ids[i] = (expert_ids != nullptr) ? expert_ids[i] : 0;
             cold_expert_weights[i] = (expert_weights != nullptr) ? expert_weights[i] : 0.0f;
@@ -98,12 +90,9 @@ struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
             cold_expert_ids[i] = -1;
             cold_expert_weights[i] = 0.0f;
         }
-
-        if (hidden != nullptr && clamped_dim > 0) {
-            std::memcpy(hidden_in, hidden, clamped_dim * sizeof(float));
-        }
-        if (clamped_dim < kQwen4HiddenDim) {
-            std::memset(hidden_in + clamped_dim, 0, (kQwen4HiddenDim - clamped_dim) * sizeof(float));
+        if (copy_dim > 0) std::memcpy(hidden_in, hidden, copy_dim * sizeof(float));
+        if (copy_dim < kQwen4HiddenDim) {
+            std::memset(hidden_in + copy_dim, 0, (kQwen4HiddenDim - copy_dim) * sizeof(float));
         }
 
         const uint64_t next_seq = gpu_req_seq.load(std::memory_order_relaxed) + 1ULL;
@@ -118,12 +107,7 @@ struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
     void wait_completion(uint64_t expected_seq, uint32_t spin_before_yield = 256) const noexcept {
         uint32_t spins = 0;
         while (cpu_done_seq.load(std::memory_order_acquire) < expected_seq) {
-            if (spins < spin_before_yield) {
-                mailbox_cpu_relax();
-                ++spins;
-            } else {
-                std::this_thread::yield();
-            }
+            spin_or_yield(spins, spin_before_yield);
         }
     }
 
@@ -140,20 +124,23 @@ struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
         uint32_t spins = 0;
         for (;;) {
             const uint64_t seq = gpu_req_seq.load(std::memory_order_acquire);
-            if (seq > last_seen_seq) {
-                return seq;
-            }
-            if (spins < spin_before_yield) {
-                mailbox_cpu_relax();
-                ++spins;
-            } else {
-                std::this_thread::yield();
-            }
+            if (seq > last_seen_seq) return seq;
+            spin_or_yield(spins, spin_before_yield);
         }
     }
 
     void publish_completion(uint64_t completed_seq) noexcept {
         cpu_done_seq.store(completed_seq, std::memory_order_release);
+    }
+
+private:
+    static void spin_or_yield(uint32_t& spins, uint32_t spin_before_yield) noexcept {
+        if (spins < spin_before_yield) {
+            mailbox_cpu_relax();
+            ++spins;
+        } else {
+            std::this_thread::yield();
+        }
     }
 };
 
@@ -170,28 +157,18 @@ inline void merge_shared_and_routed_deterministic(
     const float* cpu_cold_out,
     float* merged_out,
     std::size_t n_embd = kQwen4HiddenDim) noexcept {
-    if (merged_out == nullptr || n_embd == 0) {
-        return;
-    }
-
+    if (!merged_out || n_embd == 0) return;
     for (std::size_t d = 0; d < n_embd; ++d) {
-        float acc = (shared_out != nullptr) ? shared_out[d] : 0.0f;
-
-        if (gpu_hot_expert_outs != nullptr) {
+        float acc = shared_out ? shared_out[d] : 0.0f;
+        if (gpu_hot_expert_outs) {
             for (std::size_t h = 0; h < n_hot_experts; ++h) {
-                const float* hot_vec = gpu_hot_expert_outs[h];
-                if (hot_vec != nullptr) {
-                    const float w = (gpu_hot_weights != nullptr) ? gpu_hot_weights[h] : 1.0f;
-                    const float scaled = hot_vec[d] * w;
-                    acc = acc + scaled;
+                if (const float* hot_vec = gpu_hot_expert_outs[h]) {
+                    const float w = gpu_hot_weights ? gpu_hot_weights[h] : 1.0f;
+                    acc = acc + (hot_vec[d] * w);
                 }
             }
         }
-
-        if (cpu_cold_out != nullptr) {
-            acc = acc + cpu_cold_out[d];
-        }
-
+        if (cpu_cold_out) acc = acc + cpu_cold_out[d];
         merged_out[d] = acc;
     }
 }
@@ -202,18 +179,11 @@ inline void merge_shared_and_routed_deterministic(
     const float* cpu_cold_out,
     float* merged_out,
     std::size_t n_embd = kQwen4HiddenDim) noexcept {
-    if (merged_out == nullptr || n_embd == 0) {
-        return;
-    }
-
+    if (!merged_out || n_embd == 0) return;
     for (std::size_t d = 0; d < n_embd; ++d) {
-        float acc = (shared_out != nullptr) ? shared_out[d] : 0.0f;
-        if (gpu_hot_sum != nullptr) {
-            acc = acc + gpu_hot_sum[d];
-        }
-        if (cpu_cold_out != nullptr) {
-            acc = acc + cpu_cold_out[d];
-        }
+        float acc = shared_out ? shared_out[d] : 0.0f;
+        if (gpu_hot_sum) acc = acc + gpu_hot_sum[d];
+        if (cpu_cold_out) acc = acc + cpu_cold_out[d];
         merged_out[d] = acc;
     }
 }
@@ -247,27 +217,27 @@ inline OverlapLatencyEstimate estimate_dual_stream_overlap_latency(
     OverlapLatencyEstimate out{};
     out.num_layers = cfg.num_layers;
 
-    const double gpu_compute_us = cfg.gpu_shared_expert_us + cfg.gpu_hot_experts_us;
-    const double cpu_mailbox_path_us = cfg.cpu_cold_experts_us + (2.0 * cfg.mailbox_doorbell_overhead_us);
+    const double wddm_us = std::max(0.0, cfg.wddm_sync_overhead_us);
+    const double doorbell_us = std::max(0.0, cfg.mailbox_doorbell_overhead_us);
+    const double gpu_compute_us = std::max(0.0, cfg.gpu_shared_expert_us) + std::max(0.0, cfg.gpu_hot_experts_us);
+    const double cpu_cold_us = std::max(0.0, cfg.cpu_cold_experts_us);
+    const double merge_us = std::max(0.0, cfg.deterministic_merge_us);
+    const double cpu_mailbox_path_us = cpu_cold_us + 2.0 * doorbell_us;
 
-    out.wddm_per_layer_us = gpu_compute_us + cfg.wddm_sync_overhead_us + cfg.cpu_cold_experts_us + cfg.deterministic_merge_us;
-
-    const double overlapped_compute_us = std::max(gpu_compute_us, cpu_mailbox_path_us);
-    out.mailbox_overlap_per_layer_us = overlapped_compute_us + cfg.deterministic_merge_us;
-
-    out.overlap_hidden_cpu_us_per_layer = std::min(gpu_compute_us, cfg.cpu_cold_experts_us);
+    out.wddm_per_layer_us = gpu_compute_us + wddm_us + cpu_cold_us + merge_us;
+    out.mailbox_overlap_per_layer_us = std::max(gpu_compute_us, cpu_mailbox_path_us) + merge_us;
+    out.overlap_hidden_cpu_us_per_layer = std::min(gpu_compute_us, cpu_cold_us);
     out.residual_cpu_wait_us_per_layer = std::max(0.0, cpu_mailbox_path_us - gpu_compute_us);
-
     out.saved_per_layer_us = out.wddm_per_layer_us - out.mailbox_overlap_per_layer_us;
-    out.wddm_total_ms = (out.wddm_per_layer_us * static_cast<double>(cfg.num_layers)) / 1000.0;
-    out.mailbox_overlap_total_ms = (out.mailbox_overlap_per_layer_us * static_cast<double>(cfg.num_layers)) / 1000.0;
-    out.wddm_sync_only_saved_ms =
-        ((cfg.wddm_sync_overhead_us - 2.0 * cfg.mailbox_doorbell_overhead_us) * static_cast<double>(cfg.num_layers)) / 1000.0;
+
+    const double layers_d = static_cast<double>(cfg.num_layers);
+    out.wddm_total_ms = (out.wddm_per_layer_us * layers_d) / 1000.0;
+    out.mailbox_overlap_total_ms = (out.mailbox_overlap_per_layer_us * layers_d) / 1000.0;
+    out.wddm_sync_only_saved_ms = ((wddm_us - 2.0 * doorbell_us) * layers_d) / 1000.0;
     out.saved_total_ms = out.wddm_total_ms - out.mailbox_overlap_total_ms;
     out.speedup_ratio = (out.mailbox_overlap_per_layer_us > 0.0)
                             ? (out.wddm_per_layer_us / out.mailbox_overlap_per_layer_us)
                             : 1.0;
-
     return out;
 }
 

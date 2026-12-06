@@ -10,6 +10,7 @@
 // model has IQ1_M expert rows: the 'Coder IQ1_M' pack's gate/up are IQ2_S / IQ3_XXS / IQ3_S).
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/zen5_expert_fastpath.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -51,6 +52,19 @@ const int prefetch_ahead = [] {
     const char* v = std::getenv("STRATA_IQ_PREFETCH");
     return v ? std::atoi(v) : 2048;
 }();
+// Opt-in Zen 5 cold-expert streaming controls (default OFF -> exact original _MM_HINT_T0 behavior, Delta-KLD = 0).
+const bool zen5_nta_pf = strata::kernels::zen5_nta_prefetch_enabled();
+const bool zen5_l2_tile = strata::kernels::zen5_l2_tile_blocking_enabled();
+
+inline void iq_prefetch_2lines(const uint8_t* addr) noexcept {
+    if (zen5_nta_pf) {
+        strata::kernels::prefetch_nta(addr);
+        strata::kernels::prefetch_nta(addr + 64);
+    } else {
+        _mm_prefetch((const char*) addr, _MM_HINT_T0);
+        _mm_prefetch((const char*) addr + 64, _MM_HINT_T0);
+    }
+}
 
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
 inline __m512i scales4(int s0, int s1, int s2, int s3) {
@@ -218,9 +232,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         // E-2: the weight rows stream from DRAM (4 KB pages when large pages are refused): ask for the bytes a few
         // blocks ahead (the next row's start included) before the decode needs them
         if (prefetch_ahead > 0) {
-            const uint8_t* ahead = blk + (size_t) prefetch_ahead;
-            _mm_prefetch((const char*) ahead, _MM_HINT_T0);
-            _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
+            iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
         }
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
@@ -269,10 +281,21 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     float g[NT], u[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT, Singleton>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot<TY, NT, Singleton>(blob + up_off + (size_t) r * gu_row, nb, y, u);
-        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    const int step = zen5_l2_tile
+                         ? strata::kernels::plan_zen5_l2_tile(gu_row * 2u, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K)).tile_rows
+                         : (r1 - r0);
+    const int tile = step > 0 ? step : (r1 - r0);
+    for (int rt = r0; rt < r1; rt += tile) {
+        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        for (int r = rt; r < rt1; ++r) {
+            if (zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row);
+                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
+            }
+            row_dot<TY, NT, Singleton>(blob + (size_t) r * gu_row, nb, y, g);
+            row_dot<TY, NT, Singleton>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+            for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+        }
     }
 }
 
@@ -281,9 +304,20 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    const int nb = n / QK_K;
+    const int step = zen5_l2_tile
+                         ? strata::kernels::plan_zen5_l2_tile(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K)).tile_rows
+                         : (r1 - r0);
+    const int tile = step > 0 ? step : (r1 - r0);
+    for (int rt = r0; rt < r1; rt += tile) {
+        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        for (int r = rt; r < rt1; ++r) {
+            if (zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes);
+            }
+            row_dot<TY, NT>(w + (size_t) r * row_bytes, nb, y, res);
+            for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+        }
     }
 }
 
@@ -397,9 +431,7 @@ inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* 
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * FmtX<TY>::bytes;
         if (prefetch_ahead > 0) {
-            const uint8_t* ahead = blk + (size_t) prefetch_ahead;
-            _mm_prefetch((const char*) ahead, _MM_HINT_T0);
-            _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
+            iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
         }
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
@@ -425,9 +457,20 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot_x<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    const int nb = n / QK_K;
+    const int step = zen5_l2_tile
+                         ? strata::kernels::plan_zen5_l2_tile(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_K)).tile_rows
+                         : (r1 - r0);
+    const int tile = step > 0 ? step : (r1 - r0);
+    for (int rt = r0; rt < r1; rt += tile) {
+        const int rt1 = rt + tile < r1 ? rt + tile : r1;
+        for (int r = rt; r < rt1; ++r) {
+            if (zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes);
+            }
+            row_dot_x<TY, NT>(w + (size_t) r * row_bytes, nb, y, res);
+            for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+        }
     }
 }
 
@@ -461,8 +504,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                 for (int q = 0; q < rr; ++q) {
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + (size_t) i * FmtX<TY>::bytes;
                     if (prefetch_ahead > 0) {
-                        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
-                        _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_T0);
+                        iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
                     }
                     __m512i w8[4], sc[4];
                     __m512i corr = zero;
@@ -522,7 +564,7 @@ inline void iq1m_pre(const block_q8_K* y, int nb, int16_t* p) {
 template <int NT>
 void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, const int16_t* const* P, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
-    const __m256i mask = _mm256_set1_epi16(0x7), mone = _mm256_set1_epi16(1), mtwo8 = _mm256_set1_epi8(2);
+    const __m256i mask = _mm256_set1_epi16(0x7), mone = _mm256_set1_epi16(1);
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
     const __m512i zero = _mm512_setzero_si512();
     // the 32 scale words a 64-weight step (8 each of chunks 4 it .. 4 it + 3) out of the 16 decoded scales (their order: 4 e + j for
@@ -541,8 +583,7 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, cons
             const uint8_t* qh = blk + 32;
             const uint8_t* scb = blk + 48;
             if (prefetch_ahead > 0) {
-                _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
-                _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_T0);
+                iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
             }
             const uint16_t sc0 = u16(scb), sc1 = u16(scb + 2), sc2 = u16(scb + 4), sc3 = u16(scb + 6);
             const uint16_t d16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
@@ -707,10 +748,8 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
             const uint8_t* gb = gr + (size_t) i * FmtX<TY>::bytes;
             const uint8_t* ub = ur + (size_t) i * FmtX<TY>::bytes;
             if (prefetch_ahead > 0) {
-                _mm_prefetch((const char*) gb + prefetch_ahead, _MM_HINT_T0);
-                _mm_prefetch((const char*) gb + prefetch_ahead + 64, _MM_HINT_T0);
-                _mm_prefetch((const char*) ub + prefetch_ahead, _MM_HINT_T0);
-                _mm_prefetch((const char*) ub + prefetch_ahead + 64, _MM_HINT_T0);
+                iq_prefetch_2lines(gb + (size_t) prefetch_ahead);
+                iq_prefetch_2lines(ub + (size_t) prefetch_ahead);
             }
             __m512i ig[NT], iu[NT];
             for (int t = 0; t < NT; ++t) ig[t] = iu[t] = zero;
@@ -804,7 +843,7 @@ void qd_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const*
         int ib = 0;
         for (; ib + 1 < nb; ib += 2) {
             const uint8_t* b0 = row + (size_t) ib * kBlk;
-            if (pf > 0) { _mm_prefetch((const char*) b0 + pf, _MM_HINT_T0); _mm_prefetch((const char*) b0 + pf + 64, _MM_HINT_T0); }
+            if (pf > 0) { iq_prefetch_2lines(b0 + (size_t) pf); }
             const __m512i wq = _mm512_inserti64x4(_mm512_castsi256_si512(q50_weights((const block_q5_0*) b0)), q50_weights((const block_q5_0*) (b0 + kBlk)), 1);
             const float d0 = h2f(((const block_q5_0*) b0)->d);
             const float d1 = h2f(((const block_q5_0*) (b0 + kBlk))->d);

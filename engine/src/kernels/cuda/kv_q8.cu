@@ -1,14 +1,30 @@
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
+// PR #19 Lane 02: hardened scale clamping against zero/subnormal/NaN/Inf, Wave32 coalesced loads &
+// ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::kernels {
 namespace {
+
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+// FP16 representable finite bounds for Q8 group scale:
+// - kQ8Fp16MinSubnormal = 2^-24 (smallest positive fp16 subnormal)
+// - kQ8Fp16MaxFinite = 515.5f so 127 * scale <= 65468.5 <= 65504.0f (max finite fp16 on dequantization)
+constexpr float kQ8Fp16MinSubnormal = 5.960464477539063e-8f;
+constexpr float kQ8Fp16MaxFinite    = 515.5f;    // 127 * 515.5 == 65468.5 <= 65504 (max finite fp16 on dequant)
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -19,48 +35,62 @@ void check(const char* what) {
 }
 
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
-        std::fprintf(stderr, "kv_q8: %s: head_dim %lld must be a multiple of %d\n", what, (long long) s.head_dim,
-                     KV_Q8_GROUP);
+    if (s.head_dim <= 0 || s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
+        std::fprintf(stderr, "kv_q8: %s: head_dim %lld must be a positive multiple of %d\n", what,
+                     (long long) s.head_dim, KV_Q8_GROUP);
         std::exit(1);
     }
 }
 
-// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
+__device__ __forceinline__ float sanitize_finite(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
+__device__ __forceinline__ float clamp_q8_scale(float scale) {
+    if (!isfinite(scale) || scale < kQ8Fp16MinSubnormal) return 0.0f;
+    return scale > kQ8Fp16MaxFinite ? kQ8Fp16MaxFinite : scale;
+}
+
+// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads (2 Wave32s), one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
-// kcur / vcur + j * cur_stride - every token's code is the single launch's
+// kcur / vcur + j * cur_stride - every token's code is the single launch's.
 template <bool MULTI = false>
-__global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
-                                    uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
-                                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                    const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                    int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                                    int cur_stride = 0) {
+__global__ void __launch_bounds__(KV_Q8_GROUP)
+kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
+                    uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                    const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+                    int head_dim, int page_size, KvHostPools host, int step_stride = 0,
+                    int cur_stride = 0) {
     if constexpr (MULTI) {
         const int j = blockIdx.z >> 1;
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
     }
     const long long pos = (long long) __ldg(step + kStepPos);
+    if (pos < 0) return;
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
-    // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
-    float a = fabsf(x);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float* src = is_v ? vcur : kcur;
+    const float xf = sanitize_finite(__ldg(src + h * head_dim + g * KV_Q8_GROUP + t));
+    // max |x| over the 64 values: two Wave32 warps, then combine through shared memory in a fixed order.
+    float a = fabsf(xf);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(kWarpFullMask, a, o));
     __shared__ float warp_max[2];
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(warp_max[0], warp_max[1]);
-    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float clamped_scale = clamp_q8_scale(amax / 127.0f);
+    const uint16_t sbits = f16_from_f32(clamped_scale);
     const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
     int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(x / sf);
+    if (sf > 0.0f && isfinite(sf)) {
+        q = __float2int_rn(xf / sf);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
-    const long long page = (long long) table[pos / page_size];
+    const long long page = (long long) __ldg(table + (pos / page_size));
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
@@ -73,13 +103,14 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     }
 }
 
-// One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).  This is the gather
-// the ready-made engine runs; the experimental build's 8-wide kernel is below it.
-__global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
-                                    const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
-                                    const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+// One thread = 4 consecutive values of one cell and head (128B coalesced load / 256B store per Wave32).
+// This is the gather the ready-made engine runs; the experimental build's 8-wide kernel is below it.
+__global__ void __launch_bounds__(256)
+kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
+                    const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
+                    const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                    const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -88,13 +119,20 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     const long long id = i / (kv_heads * (long long) per);
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q4 = rem - h * per;
-    const int cell = ids[id];
-    const long long page = (long long) table[cell / page_size];
+    const long long dst = (id * kv_heads + h) * (long long) per + q4;
+    const int cell = __ldg(ids + id);
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    if (page < 0) {
+        const ushort4 zero4 = {0u, 0u, 0u, 0u};
+        reinterpret_cast<ushort4*>(k_scratch)[dst] = zero4;
+        reinterpret_cast<ushort4*>(v_scratch)[dst] = zero4;
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(k_scale[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(v_scale[row * groups + d / KV_Q8_GROUP]);
+    const float ks = sanitize_finite(f32_from_f16(__ldg(k_scale + row * groups + d / KV_Q8_GROUP)));
+    const float vs = sanitize_finite(f32_from_f16(__ldg(v_scale + row * groups + d / KV_Q8_GROUP)));
     const char4 kc = reinterpret_cast<const char4*>(k_q + row * head_dim)[q4];
     const char4 vc = reinterpret_cast<const char4*>(v_q + row * head_dim)[q4];
     ushort4 ko, vo;
@@ -102,7 +140,6 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     ko.z = f16_from_f32((float) kc.z * ks); ko.w = f16_from_f32((float) kc.w * ks);
     vo.x = f16_from_f32((float) vc.x * vs); vo.y = f16_from_f32((float) vc.y * vs);
     vo.z = f16_from_f32((float) vc.z * vs); vo.w = f16_from_f32((float) vc.w * vs);
-    const long long dst = (id * kv_heads + h) * (long long) per + q4;
     reinterpret_cast<ushort4*>(k_scratch)[dst] = ko;
     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
 }
@@ -118,11 +155,12 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
-__global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
-                                         const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
-                                         const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
-                                         const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+__global__ void __launch_bounds__(256)
+kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
+                         const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
+                         const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                         const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
@@ -131,13 +169,20 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     const long long id = i / (kv_heads * (long long) per);
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q8 = rem - h * per;
-    const int cell = ids[id];
-    const long long page = (long long) table[cell / page_size];
+    const long long dst = (id * kv_heads + h) * (long long) per + q8;
+    const int cell = __ldg(ids + id);
+    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    if (page < 0) {
+        const uint4 zero4 = {0u, 0u, 0u, 0u};
+        reinterpret_cast<uint4*>(k_scratch)[dst] = zero4;
+        reinterpret_cast<uint4*>(v_scratch)[dst] = zero4;
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q8 * 8;                    // 8 divides KV_Q8_GROUP, so all 8 values share the group's scale
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(k_scale[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(v_scale[row * groups + d / KV_Q8_GROUP]);
+    const float ks = sanitize_finite(f32_from_f16(__ldg(k_scale + row * groups + d / KV_Q8_GROUP)));
+    const float vs = sanitize_finite(f32_from_f16(__ldg(v_scale + row * groups + d / KV_Q8_GROUP)));
     const uint2 kraw = *reinterpret_cast<const uint2*>(k_q + row * head_dim + d);   // one 8-byte load
     const uint2 vraw = *reinterpret_cast<const uint2*>(v_q + row * head_dim + d);
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
@@ -147,7 +192,6 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     ko.z = q8_pair_to_f16x2(kc + 4, ks); ko.w = q8_pair_to_f16x2(kc + 6, ks);
     vo.x = q8_pair_to_f16x2(vc + 0, vs); vo.y = q8_pair_to_f16x2(vc + 2, vs);
     vo.z = q8_pair_to_f16x2(vc + 4, vs); vo.w = q8_pair_to_f16x2(vc + 6, vs);
-    const long long dst = (id * kv_heads + h) * (long long) per + q8;
     reinterpret_cast<uint4*>(k_scratch)[dst] = ko;
     reinterpret_cast<uint4*>(v_scratch)[dst] = vo;
 }

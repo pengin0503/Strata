@@ -5,90 +5,122 @@
 // the router's (softmax over the 512 unbiased logits), renormalised over the 10 picked like the native router.  Fewer
 // missed experts to copy over PCIe or compute on the CPU.  Unlike STRATA_ROUTE_RESIDENT (a missed tail expert swapped
 // for the best resident one within a logit margin), every rank can move, by an amount the logits decide.
+//
+// PR #19 Wave 2 (W2-05): ROCm 10.2 64-bit kWarpFullMask, Wave32 __launch_bounds__, <= 65536 B/CU LDS static check,
+// deterministic lowest-index tie-breaking, and NaN-safe softmax normalization (Delta-KLD = 0).
 #include "strata/kernels/route_prior.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 
 namespace strata::kernels {
 namespace {
 
-__device__ __forceinline__ float wmax(float v) {
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+constexpr int kRoutePriorThreads = 32;
+constexpr int kRoutePriorExperts = 512;
+constexpr int kRoutePriorTopK = 10;
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr std::size_t kRoutePriorLdsBytes = 0u;
+static_assert(kRoutePriorLdsBytes <= kGfx1101MaxLdsBytes,
+              "route_prior_k LDS exceeds gfx1101 65536 B/CU budget");
+
+__device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m, 32));
-    return v;
-}
-__device__ __forceinline__ float wsum(float v) {
-#pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m, 32);
+    for (int m = 16; m > 0; m >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, m, 32));
+    }
     return v;
 }
 
-// one warp per token; 512 experts = 16 values per lane (as the native router)
-__global__ void route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res, float lambda,
-                                  int32_t* __restrict__ ids, float* __restrict__ weights) {
-    const float* lg = logits + (size_t) blockIdx.x * 512;
-    int32_t* id = ids + (size_t) blockIdx.x * 10;
-    float* w = weights + (size_t) blockIdx.x * 10;
+__device__ __forceinline__ void warp_argmax_with_prob(float& best, int& be, float& bp) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ob = __shfl_xor_sync(kWarpFullMask, best, m, 32);
+        const int oe = __shfl_xor_sync(kWarpFullMask, be, m, 32);
+        const float op = __shfl_xor_sync(kWarpFullMask, bp, m, 32);
+        if (ob > best || (ob == best && oe < be)) {
+            best = ob;
+            be = oe;
+            bp = op;
+        }
+    }
+}
+
+// One Wave32 per token; 512 experts = 16 values per lane (as the native router).
+__global__ void __launch_bounds__(kRoutePriorThreads)
+route_prior_k(const float* __restrict__ logits, const int32_t* __restrict__ res, float lambda,
+              int32_t* __restrict__ ids, float* __restrict__ weights) {
+    const float* lg = logits + (size_t) blockIdx.x * kRoutePriorExperts;
+    int32_t* id = ids + (size_t) blockIdx.x * kRoutePriorTopK;
+    float* w = weights + (size_t) blockIdx.x * kRoutePriorTopK;
     const int lane = threadIdx.x;
     float p[16], s[16];
     float mx = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) { p[i] = lg[lane + 32 * i]; mx = fmaxf(mx, p[i]); }
-    mx = wmax(mx);
-    float sum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float raw = lg[lane + 32 * i];
+        p[i] = raw;
+        if (isfinite(raw)) mx = fmaxf(mx, raw);
+    }
+    mx = warp_max(mx);
+    const bool finite_mx = isfinite(mx);
+    const bool finite_lambda = isfinite(lambda);
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int e = lane + 32 * i;
-        s[i] = p[i] + (res[e] >= 0 ? lambda : 0.0f);      // the selection score
-        p[i] = expf(p[i] - mx);                            // the router's probability (unnormalised)
-        sum += p[i];
+        const float raw = p[i];
+        const float score = (isfinite(raw) && finite_lambda) ? (raw + (res[e] >= 0 ? lambda : 0.0f)) : -INFINITY;
+        s[i] = isfinite(score) ? score : -INFINITY;
+        p[i] = (isfinite(raw) && finite_mx) ? expf(raw - mx) : 0.0f;
     }
-    (void) wsum(sum);
     float sel_p = 0.0f, sel_sum = 0.0f;
     int sel_id = -1, sel_n = 0;
-    for (int rank = 0; rank < 10; ++rank) {
-        float best = -FLT_MAX, bp = 0.0f;
+    for (int rank = 0; rank < kRoutePriorTopK; ++rank) {
+        float best = -INFINITY, bp = 0.0f;
         int be = 1 << 30;
 #pragma unroll
-        for (int i = 0; i < 16; ++i)
-            if (s[i] > best) { best = s[i]; be = lane + 32 * i; bp = p[i]; }
-#pragma unroll
-        for (int m = 16; m; m >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, m, 32);
-            const int oe = __shfl_xor_sync(0xffffffffu, be, m, 32);
-            const float op = __shfl_xor_sync(0xffffffffu, bp, m, 32);
-            if (ob > best || (ob == best && oe < be)) { best = ob; be = oe; bp = op; }
+        for (int i = 0; i < 16; ++i) {
+            const int e = lane + 32 * i;
+            if (s[i] > -INFINITY && (s[i] > best || (s[i] == best && e < be))) {
+                best = s[i];
+                be = e;
+                bp = p[i];
+            }
         }
-        // a fully degenerate token row (every s NaN or -inf: garbage logits) leaves be at the sentinel on every
+        warp_argmax_with_prob(best, be, bp);
+        // A fully degenerate token row (every s NaN or -inf: garbage logits) leaves be at the sentinel on every
         // lane: be >> 5 would index far past s[16], and writing the sentinel into ids kills the request on the
         // host's range check.
-        if (be < 512 && (be & 31) == lane) s[be >> 5] = -FLT_MAX;
+        if (be < kRoutePriorExperts && (be & 31) == lane) s[be >> 5] = -INFINITY;
         if (lane == rank) { sel_id = be; sel_p = bp; }
-        sel_sum += bp;                                      // the same on every lane
-        sel_n += (be < 512);
+        sel_sum += bp;  // identical on every lane
+        sel_n += (be < kRoutePriorExperts);
     }
     // Commit ids and weights together, only when every rank found a real candidate and the picked mass is
     // finite-positive.  Otherwise - a fully degenerate row, or a partially degenerate one where the prior can
-    // rank only k < 10 entries - the whole row keeps the router's own top-10 and its weights: a token the prior
-    // cannot rank in full is unrouted by it, which is exactly what "prior not applied" means.  Committing a
-    // partial selection per rank instead would mix prior ids and router ids in one row (possibly duplicating an
-    // expert) while the weights were renormalised over the picked subset only - trailing native picks would keep
-    // their ids but lose their weight to 0, and a single surviving score would take weight 1.0.
-    if (lane < 10 && sel_n == 10 && isfinite(sel_sum) && sel_sum > 0.0f) {
+    // rank only k < 10 entries - the whole row keeps the router's own top-10 and its weights.
+    if (lane < kRoutePriorTopK && sel_n == kRoutePriorTopK && isfinite(sel_sum) && sel_sum > 0.0f) {
         id[lane] = sel_id;
-        w[lane] = sel_p / sel_sum;
+        w[lane] = isfinite(sel_p) ? (sel_p / sel_sum) : 0.0f;
     }
 }
 
 }  // namespace
 
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
-                             int n_tok, void* stream) {
+                       int n_tok, void* stream) {
     if (n_tok <= 0) return;
-    route_prior_k<<<n_tok, 32, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
+    route_prior_k<<<n_tok, kRoutePriorThreads, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
 }
 
 }  // namespace strata::kernels

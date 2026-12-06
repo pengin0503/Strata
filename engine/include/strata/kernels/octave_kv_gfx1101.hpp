@@ -1,5 +1,11 @@
+// engine/include/strata/kernels/octave_kv_gfx1101.hpp
+// PR #19 Lane 02: hardened Octave KV quantization/dequantization against zero/subnormal/NaN/Inf,
+// Wave32/RDNA 3 (gfx1101, 60 CUs, 64 MiB MALL) split planning, and 4K-1M context budget helpers
+// for both Qwen4-35B-A3B (10 QSA x 2 KV heads) and Qwen4-27B Dense (16 QSA x 4 KV heads).
+// Strictly opt-in default OFF (`STRATA_OCTAVE_KV_GFX1101=1`), zero `ink_*` changes.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -24,14 +30,24 @@ constexpr float kLutMult3      = 59.0f;
 constexpr float kLutMult4      = 46.0f;
 constexpr uint32_t kSignSeed   = 0x5E17u;
 
+// FP16 representable finite bounds for stored Octave scale
+constexpr float kScaleFp16MinSubnormal = 5.960464477539063e-8f;  // 2^-24
+constexpr float kScaleFp16MaxFinite    = 65504.0f;               // max finite fp16
+
 // RX 7800 XT (gfx1101) has 60 CUs (vs 96 CUs on gfx1100 -> 192 splits).
 // 120 splits = 2 splits/CU (exact load balance on gfx1101).
-constexpr int kGfx1101WmmaSplits = 120;
+constexpr int kGfx1101ComputeUnits = 60;
+constexpr int kGfx1101WaveSize     = 32;
+constexpr int kGfx1101WmmaSplits   = 120;
 
 // Slot sizes in bytes per (token * kv_head) at head_dim = 256
 constexpr int kSlotBytesK3V3Compact = 196;
 constexpr int kSlotBytesK3V3        = 216;
 constexpr int kSlotBytesK3V4        = 248;
+
+// Protected FP16 window constants (4 BOS sink + 64 recent local tokens)
+constexpr int64_t kProtectedSinkTokens  = 4;
+constexpr int64_t kProtectedLocalTokens = 64;
 
 // Exact 8-level Gaussian Lloyd-Max 3-bit codebook & packed v_perm_b32 words
 constexpr int8_t  kLut3[8]   = {-127, -79, -45, -14, 14, 45, 79, 127};
@@ -47,6 +63,67 @@ constexpr uint32_t kLut4_0   = 0xC6B6A182u;  // -126, -95, -74, -58
 constexpr uint32_t kLut4_1   = 0xFAEEE2D5u;  //  -43, -30, -18,  -6
 constexpr uint32_t kLut4_2   = 0x2B1E1206u;  //    6,  18,  30,  43
 constexpr uint32_t kLut4_3   = 0x7E5F4A3Au;  //   58,  74,  95, 126
+
+// Model geometry spec for Octave KV footprint calculation (Qwen4-35B-A3B & Qwen4-27B Dense)
+struct OctaveKvModelSpec {
+    int64_t n_qsa_layers;
+    int64_t n_head_kv;
+    int64_t head_dim;
+    int64_t rope_dim;
+    int64_t fp16_sink_tokens;
+    int64_t fp16_local_win;
+};
+
+constexpr OctaveKvModelSpec kQwen4_35BA3BSpec = {
+    10,  // 10 QSA layers (out of 40 total)
+    2,   // 2 KV heads
+    256, // head_dim
+    64,  // partial RoPE dim
+    kProtectedSinkTokens,
+    kProtectedLocalTokens
+};
+
+constexpr OctaveKvModelSpec kQwen4_27BDenseSpec = {
+    16,  // 16 QSA layers (out of 64 total)
+    4,   // 4 KV heads (GQA 24:4)
+    256, // head_dim
+    64,  // partial RoPE dim
+    kProtectedSinkTokens,
+    kProtectedLocalTokens
+};
+
+inline constexpr uint64_t octave_kv_slot_bytes_per_cell(int64_t n_head_kv,
+                                                        int slot_bytes_per_head = kSlotBytesK3V4) noexcept {
+    if (n_head_kv <= 0 || slot_bytes_per_head <= 0) return 0u;
+    return static_cast<uint64_t>(n_head_kv) * static_cast<uint64_t>(slot_bytes_per_head);
+}
+
+inline uint64_t octave_kv_total_bytes(int64_t ctx_tokens,
+                                      const OctaveKvModelSpec& spec,
+                                      int slot_bytes_per_head = kSlotBytesK3V4) noexcept {
+    if (ctx_tokens <= 0 || spec.n_qsa_layers <= 0 || spec.n_head_kv <= 0 || spec.head_dim <= 0) return 0u;
+    const uint64_t bpc = octave_kv_slot_bytes_per_cell(spec.n_head_kv, slot_bytes_per_head);
+    const uint64_t fp16_bpc = static_cast<uint64_t>(spec.n_head_kv * spec.head_dim * 2 * 2);
+    const int64_t protected_toks = std::min(ctx_tokens, spec.fp16_sink_tokens + spec.fp16_local_win);
+    const uint64_t quant_toks = static_cast<uint64_t>(ctx_tokens - protected_toks);
+    const uint64_t per_layer = quant_toks * bpc + static_cast<uint64_t>(protected_toks) * fp16_bpc;
+    return static_cast<uint64_t>(spec.n_qsa_layers) * per_layer;
+}
+
+inline bool octave_kv_fits_budget(int64_t ctx_tokens,
+                                  const OctaveKvModelSpec& spec,
+                                  uint64_t max_bytes,
+                                  int slot_bytes_per_head = kSlotBytesK3V4) noexcept {
+    return octave_kv_total_bytes(ctx_tokens, spec, slot_bytes_per_head) <= max_bytes;
+}
+
+// Adaptive RDNA 3 (gfx1101, 60 CUs, Wave32) split-KV count across 4K..1M contexts:
+// avoids oversplitting at short 4K contexts while saturating all 60 CUs (2 splits/CU = 120) at long contexts.
+inline constexpr int gfx1101_wmma_splits_for_ctx(int64_t ctx_tokens) noexcept {
+    if (ctx_tokens <= 4096)  return 30;                  // 0.5 split/CU (136+ tokens/split)
+    if (ctx_tokens <= 16384) return kGfx1101ComputeUnits; // 60 splits = 1 split/CU
+    return kGfx1101WmmaSplits;                           // 120 splits = 2 splits/CU (32K..1M)
+}
 
 // Target-guard helper: accepts both gfx1100 and gfx1101 (Navi 32 / RX 7800 XT)
 inline bool is_octave_rdna3_arch_supported(const char* gcn_arch_name) {
@@ -94,6 +171,7 @@ inline uint32_t unpack_lut4_4x(uint32_t codes_4bytes) {
 
 // Orthogonal Normalized Fast Walsh-Hadamard Transform in-place (N must be power of 2: 64 or 256)
 inline void fwht_inplace(float* x, int n) {
+    if (x == nullptr || n <= 0 || (n & (n - 1)) != 0) return;
     for (int h = 1; h < n; h <<= 1) {
         for (int i = 0; i < n; i += (h << 1)) {
             for (int j = i; j < i + h; ++j) {
@@ -112,36 +190,57 @@ inline void fwht_inplace(float* x, int n) {
 
 // Quantize a rotated block of length B (64 or 256) with norm-preserving scale:
 // Guarantees x . x_hat == ||x||_2^2 (prevents ~3% softmax shrinkage at 380K context).
+// Hardened: sanitizes NaN/Inf inputs to 0, handles zero/subnormal blocks cleanly, and clamps
+// stored scale to finite representable fp16 range [0, 65504].
 inline float quantize_block_norm_preserving(
     const float* x, int b_len, int bits, uint8_t* out_codes) {
+    if (x == nullptr || out_codes == nullptr || b_len <= 0) return 0.0f;
+
     double s2 = 0.0;
     for (int i = 0; i < b_len; ++i) {
-        s2 += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+        const float xi = std::isfinite(x[i]) ? x[i] : 0.0f;
+        s2 += static_cast<double>(xi) * static_cast<double>(xi);
     }
-    const float rms = std::fmax(static_cast<float>(std::sqrt(s2 / b_len)), 1e-12f);
+    if (s2 <= 0.0 || !std::isfinite(s2)) {
+        const uint8_t neutral = (bits == 4) ? 8u : 4u;
+        for (int i = 0; i < b_len; ++i) out_codes[i] = neutral;
+        return 0.0f;
+    }
+
+    const float rms = std::fmax(static_cast<float>(std::sqrt(s2 / static_cast<double>(b_len))), 1e-12f);
     const float mult = (bits == 4) ? kLutMult4 : kLutMult3;
 
     double dot_num = 0.0;
     for (int i = 0; i < b_len; ++i) {
-        const float y = x[i] * (mult / rms);
+        const float xi = std::isfinite(x[i]) ? x[i] : 0.0f;
+        const float y = xi * (mult / rms);
         uint8_t c = 0;
         if (bits == 4) {
             for (int k = 0; k < 15; ++k) c += (y > kThr4[k]) ? 1 : 0;
-            dot_num += static_cast<double>(x[i]) * static_cast<double>(kLut4[c]);
+            dot_num += static_cast<double>(xi) * static_cast<double>(kLut4[c]);
         } else {
             for (int k = 0; k < 7; ++k) c += (y > kThr3[k]) ? 1 : 0;
-            dot_num += static_cast<double>(x[i]) * static_cast<double>(kLut3[c]);
+            dot_num += static_cast<double>(xi) * static_cast<double>(kLut3[c]);
         }
         out_codes[i] = c;
     }
-    if (dot_num <= 0.0) return 0.0f;
-    return static_cast<float>((s2 / dot_num) * static_cast<double>(kLutOne));
+    if (dot_num <= 0.0 || !std::isfinite(dot_num)) return 0.0f;
+    const double raw_scale = (s2 / dot_num) * static_cast<double>(kLutOne);
+    if (!std::isfinite(raw_scale) || raw_scale < static_cast<double>(kScaleFp16MinSubnormal)) return 0.0f;
+    if (raw_scale > static_cast<double>(kScaleFp16MaxFinite)) return kScaleFp16MaxFinite;
+    return static_cast<float>(raw_scale);
 }
 
 inline void dequantize_block(
     const uint8_t* codes, int b_len, int bits, float stored_scale, float* out_x) {
+    if (codes == nullptr || out_x == nullptr || b_len <= 0) return;
+    if (!std::isfinite(stored_scale) || stored_scale <= 0.0f) {
+        for (int i = 0; i < b_len; ++i) out_x[i] = 0.0f;
+        return;
+    }
     const float eff_scale = stored_scale / kLutOne;
-    for (int i = 0; i < b_len; i += 4) {
+    int i = 0;
+    for (; i + 4 <= b_len; i += 4) {
         uint32_t packed = static_cast<uint32_t>(codes[i + 0])
                         | (static_cast<uint32_t>(codes[i + 1]) << 8)
                         | (static_cast<uint32_t>(codes[i + 2]) << 16)
@@ -151,6 +250,10 @@ inline void dequantize_block(
             int8_t q = static_cast<int8_t>((vals >> (8 * j)) & 0xFFu);
             out_x[i + j] = static_cast<float>(q) * eff_scale;
         }
+    }
+    for (; i < b_len; ++i) {
+        int8_t q = (bits == 4) ? kLut4[codes[i] & 0x0Fu] : kLut3[codes[i] & 0x07u];
+        out_x[i] = static_cast<float>(q) * eff_scale;
     }
 }
 
