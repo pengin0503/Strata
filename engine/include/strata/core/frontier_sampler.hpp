@@ -1,15 +1,11 @@
 // engine/include/strata/core/frontier_sampler.hpp
-// PR #15 Package G3: Frontier Zero-VRAM Sampler Pack (EES + EDT + CCD/EAACD)
-// Header-only C++17, zero external dependencies, zero VRAM, low-allocation CPU host-side.
+// PR #15 Package G3 + PR #19 W2-04: Frontier Zero-VRAM Sampler Pack (EES + EDT + CCD/EAACD)
+// Header-only C++17, zero external dependencies, zero VRAM, zero per-token heap allocations.
 //
-// Strictly opt-in (all default OFF -> bit-exact 0-op passthrough, delta-KLD = 0):
+// Strictly opt-in (all default OFF -> branchless 0-op bit-exact passthrough, delta-KLD = 0):
 //   1. EES (Entropy Equilibrium Sampling, EMNLP 2026):
 //        STRATA_SAMPLER_EES=1          (default: off)
 //        STRATA_SAMPLER_EES_TOP_M=256  (default: 256; O(V) L1-resident min-heap partial selection)
-//      Computes normalized prefix entropy H_bar_k = H_k / ln(k) vs cumulative probability mass P_k
-//      on the sorted top-M prefix and finds the first-crossing cutoff k* where P_k > H_bar_k,
-//      retaining the preceding prefix [0, k*) (minimum 1 token). Parameter-free across temperatures.
-//
 //   2. EDT (Entropy-Based Dynamic Temperature, arXiv:2403.14541):
 //        STRATA_SAMPLER_EDT=1          (default: off)
 //        STRATA_SAMPLER_EDT_T0=0.6     (default: 0.6)
@@ -17,22 +13,14 @@
 //        STRATA_SAMPLER_EDT_THETA=1.0  (default: 1.0)
 //        STRATA_SAMPLER_EDT_T_MIN=0.05 (default: 0.05)
 //        STRATA_SAMPLER_EDT_T_MAX=2.0  (default: 2.0)
-//      Dynamically scales temperature based on Shannon entropy H:
-//        T_eff = clamp(T0 * pow(N, theta / max(H, 1e-4)), t_min, t_max)
-//
 //   3. CCD / EAACD (Confidence-Driven / MoE Expert-Aware Contrastive Decoding,
 //                   arXiv:2602.18232 & arXiv:2607.20426):
 //        STRATA_SAMPLER_CCD=1             (default: off)
 //        STRATA_SAMPLER_CCD_ALPHA=0.3     (default: 0.3)
 //        STRATA_SAMPLER_CCD_CONF_THRESH=0.70 (default: 0.70)
 //        STRATA_SAMPLER_CCD_BETA=0.1      (default: 0.1, plausibility mask)
-//      Checks top-1 softmax probability p_top1; if p_top1 >= conf_thresh, returns immediately with
-//      zero contrastive work (bit-exact passthrough). Otherwise applies plausibility-masked
-//      contrastive adjustment:
-//        l'[i] = (1 + alpha) * l_upper[i] - alpha * l_lower[i]  if p_upper[i] >= beta * p_top1
-//        l'[i] = -inf                                           otherwise
 //
-// Strictly no `ink_*` modifications.
+// Strictly no `ink_*` modifications. Win11 MSVC/Clang-CL + GCC/Clang portable.
 #pragma once
 
 #include <algorithm>
@@ -86,12 +74,19 @@ struct FrontierSamplerConfig {
     float ccd_conf_thresh = kDefaultCcdConfThresh;
     float ccd_beta = kDefaultCcdBeta;
 
+    // Branchless bitwise flag check for zero-overhead OFF fast-path.
     bool any_enabled() const noexcept {
-        return ees_enabled || edt_enabled || ccd_enabled;
+        return (static_cast<unsigned>(ees_enabled) |
+                static_cast<unsigned>(edt_enabled) |
+                static_cast<unsigned>(ccd_enabled)) != 0u;
     }
 };
 
 namespace detail {
+
+inline bool env_trailing_ok(const char* end, const char* start) noexcept {
+    return end != start && (*end == '\0' || std::isspace(static_cast<unsigned char>(*end)) != 0);
+}
 
 inline bool parse_env_flag_1(const char* env_name, const char* override_val = nullptr) noexcept {
     const char* env = (override_val != nullptr) ? override_val : std::getenv(env_name);
@@ -104,16 +99,10 @@ inline float parse_env_float(const char* env_name,
                              float max_val,
                              const char* override_val = nullptr) noexcept {
     const char* env = (override_val != nullptr) ? override_val : std::getenv(env_name);
-    if (env == nullptr || *env == '\0') {
-        return default_val;
-    }
+    if (env == nullptr || *env == '\0') return default_val;
     char* end = nullptr;
     const float parsed = std::strtof(env, &end);
-    if (end == env || !std::isfinite(parsed) ||
-        (*end != '\0' && !std::isspace(static_cast<unsigned char>(*end)))) {
-        return default_val;
-    }
-    if (parsed < min_val || parsed > max_val) {
+    if (!env_trailing_ok(end, env) || !std::isfinite(parsed) || parsed < min_val || parsed > max_val) {
         return default_val;
     }
     return parsed;
@@ -125,15 +114,12 @@ inline size_t parse_env_size(const char* env_name,
                              size_t max_val,
                              const char* override_val = nullptr) noexcept {
     const char* env = (override_val != nullptr) ? override_val : std::getenv(env_name);
-    if (env == nullptr || *env == '\0') {
-        return default_val;
-    }
+    if (env == nullptr || *env == '\0') return default_val;
+    while (*env != '\0' && std::isspace(static_cast<unsigned char>(*env)) != 0) ++env;
+    if (*env == '-' || *env == '\0') return default_val;
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(env, &end, 10);
-    if (end == env || (*end != '\0' && !std::isspace(static_cast<unsigned char>(*end)))) {
-        return default_val;
-    }
-    if (parsed < min_val || parsed > max_val) {
+    if (!env_trailing_ok(end, env) || parsed < min_val || parsed > max_val) {
         return default_val;
     }
     return static_cast<size_t>(parsed);
@@ -145,33 +131,45 @@ struct CandidateLogit {
 };
 
 inline bool heap_better_candidate(const CandidateLogit& a, const CandidateLogit& b) noexcept {
-    // True if `a` is strictly higher priority (larger logit, or tie-break by smaller id).
     return (a.logit > b.logit) || (a.logit == b.logit && a.id < b.id);
 }
 
 inline void sift_down_min_heap(CandidateLogit* heap, size_t n, size_t pos) noexcept {
-    while (true) {
-        const size_t left = (pos << 1) + 1;
-        if (left >= n) break;
-        const size_t right = left + 1;
-        size_t worst = left;
-        if (right < n && heap_better_candidate(heap[left], heap[right])) {
+    const CandidateLogit item = heap[pos];
+    const size_t half = n >> 1;
+    while (pos < half) {
+        size_t worst = (pos << 1) + 1;
+        const size_t right = worst + 1;
+        if (right < n && heap_better_candidate(heap[worst], heap[right])) {
             worst = right;
         }
-        if (heap_better_candidate(heap[pos], heap[worst])) {
-            const CandidateLogit tmp = heap[pos];
-            heap[pos] = heap[worst];
-            heap[worst] = tmp;
-            pos = worst;
-        } else {
-            break;
-        }
+        if (!heap_better_candidate(item, heap[worst])) break;
+        heap[pos] = heap[worst];
+        pos = worst;
+    }
+    heap[pos] = item;
+}
+
+inline void heap_replace_min(CandidateLogit* heap, size_t m, float& min_val, float v, size_t idx) noexcept {
+    if (v > min_val && std::isfinite(v)) {
+        heap[0] = {v, static_cast<uint32_t>(idx)};
+        sift_down_min_heap(heap, m, 0);
+        min_val = heap[0].logit;
     }
 }
 
-// O(V) partial selection of top-M logits using an L1-resident min-heap,
-// followed by descending sort of the M selected entries.
-// Returns the number of finite selected candidates (0 <= active_m <= m).
+inline size_t finalize_top_m_descending(CandidateLogit* data, size_t count) noexcept {
+    std::sort(data, data + count, heap_better_candidate);
+    size_t active_m = 0;
+    while (active_m < count && std::isfinite(data[active_m].logit)) {
+        ++active_m;
+    }
+    return active_m;
+}
+
+// O(V) zero-allocation partial selection of top-M finite logits using an L1-resident min-heap
+// with 4-wide unrolled threshold scan, followed by descending sort of the M selected entries.
+// Non-finite inputs (NaN, +inf, -inf) are safely excluded without poisoning active_m.
 inline size_t select_top_m_descending(const float* logits,
                                       size_t vocab_size,
                                       size_t top_m,
@@ -187,36 +185,32 @@ inline size_t select_top_m_descending(const float* logits,
 
     for (size_t i = 0; i < m; ++i) {
         const float v = logits[i];
-        heap[i] = {std::isnan(v) ? neg_inf : v, static_cast<uint32_t>(i)};
+        heap[i] = {std::isfinite(v) ? v : neg_inf, static_cast<uint32_t>(i)};
     }
-
-    // Build min-heap in O(M)
-    for (size_t i = m / 2; i > 0; --i) {
+    for (size_t i = m >> 1; i > 0; --i) {
         sift_down_min_heap(heap, m, i - 1);
     }
 
-    // Single linear scan over [m, vocab_size) in O(V)
     float min_val = heap[0].logit;
-    for (size_t i = m; i < vocab_size; ++i) {
-        const float v = logits[i];
-        if (v > min_val) {
-            heap[0] = {v, static_cast<uint32_t>(i)};
-            sift_down_min_heap(heap, m, 0);
-            min_val = heap[0].logit;
+    size_t i = m;
+    for (; i + 4 <= vocab_size; i += 4) {
+        const float v0 = logits[i];
+        const float v1 = logits[i + 1];
+        const float v2 = logits[i + 2];
+        const float v3 = logits[i + 3];
+        if ((static_cast<unsigned>(v0 > min_val) | static_cast<unsigned>(v1 > min_val) |
+             static_cast<unsigned>(v2 > min_val) | static_cast<unsigned>(v3 > min_val)) != 0u) {
+            heap_replace_min(heap, m, min_val, v0, i);
+            heap_replace_min(heap, m, min_val, v1, i + 1);
+            heap_replace_min(heap, m, min_val, v2, i + 2);
+            heap_replace_min(heap, m, min_val, v3, i + 3);
         }
     }
-
-    // Sort top-M descending (deterministic tie-break by smaller id)
-    std::sort(out.begin(), out.end(), [](const CandidateLogit& a, const CandidateLogit& b) {
-        return heap_better_candidate(a, b);
-    });
-
-    // Count finite entries (discard -inf / NaN tail)
-    size_t active_m = 0;
-    while (active_m < m && std::isfinite(out[active_m].logit)) {
-        ++active_m;
+    for (; i < vocab_size; ++i) {
+        const float v = logits[i];
+        if (v > min_val) heap_replace_min(heap, m, min_val, v, i);
     }
-    return active_m;
+    return finalize_top_m_descending(heap, m);
 }
 
 // Compute softmax probabilities (in double precision) and Shannon entropy H (nats)
@@ -246,9 +240,7 @@ inline double compute_top_m_probs_and_entropy(const CandidateLogit* sorted_top_m
     for (size_t i = 0; i < active_m; ++i) {
         const double p = probs_out[i] * inv_sum;
         probs_out[i] = p;
-        if (p > 0.0) {
-            h -= p * std::log(p);
-        }
+        if (p > 0.0) h -= p * std::log(p);
     }
     entropy_out = (h > 0.0) ? h : 0.0;
     return probs_out[0];
@@ -258,9 +250,7 @@ inline double compute_top_m_probs_and_entropy(const CandidateLogit* sorted_top_m
 // Finds first k in [2, active_m] where P_k > H_bar_k = H_k / ln(k), and returns
 // preceding prefix size k* = k - 1 (minimum 1). If no crossing, returns active_m.
 inline size_t compute_ees_cutoff_from_probs(const double* probs, size_t active_m) noexcept {
-    if (active_m <= 1) {
-        return active_m;
-    }
+    if (active_m <= 1) return active_m;
     constexpr double kCrossingEps = 1e-7;
     double p_cum = probs[0];
     double s_cum = (probs[0] > 0.0) ? (-probs[0] * std::log(probs[0])) : 0.0;
@@ -268,21 +258,97 @@ inline size_t compute_ees_cutoff_from_probs(const double* probs, size_t active_m
     for (size_t k = 2; k <= active_m; ++k) {
         const double p_i = probs[k - 1];
         p_cum += p_i;
-        if (p_i > 0.0) {
-            s_cum -= p_i * std::log(p_i);
-        }
-        // Renormalized prefix entropy: H_k = S_k / P_k + ln(P_k)
+        if (p_i > 0.0) s_cum -= p_i * std::log(p_i);
         double h_k = 0.0;
         if (p_cum > 0.0) {
             h_k = s_cum / p_cum + std::log(p_cum);
             if (h_k < 0.0) h_k = 0.0;
         }
         const double h_bar_k = h_k / std::log(static_cast<double>(k));
-        if (p_cum > h_bar_k + kCrossingEps) {
-            return k - 1;  // Preceding prefix [0, k-1), minimum 1 token
-        }
+        if (p_cum > h_bar_k + kCrossingEps) return k - 1;
     }
     return active_m;
+}
+
+inline void mask_outside_top_k(float* logits,
+                               size_t vocab_size,
+                               const CandidateLogit* top_m,
+                               size_t k_star) noexcept {
+    std::fill_n(logits, vocab_size, -std::numeric_limits<float>::infinity());
+    for (size_t i = 0; i < k_star; ++i) {
+        logits[top_m[i].id] = top_m[i].logit;
+    }
+}
+
+inline void scale_finite_logits(float* logits, size_t vocab_size, float inv_t) noexcept {
+    for (size_t i = 0; i < vocab_size; ++i) {
+        if (std::isfinite(logits[i])) logits[i] *= inv_t;
+    }
+}
+
+// Shared plausibility-masked CCD contrastive pass. When `rebuild_top_m != nullptr`,
+// maintains the top-M min-heap of post-CCD finite logits in-flight to eliminate a
+// second full-vocab scan when EDT or EES follows in the composed pipeline.
+inline size_t apply_ccd_contrastive_pass(float* upper_logits,
+                                         const float* lower_logits,
+                                         size_t vocab_size,
+                                         float max_logit,
+                                         float alpha,
+                                         float beta,
+                                         std::vector<CandidateLogit>* rebuild_top_m,
+                                         size_t top_m_cap,
+                                         size_t* active_m_out) {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const float plaus_logit_thresh =
+        (beta > 0.0f && std::isfinite(beta)) ? (max_logit + std::log(beta)) : neg_inf;
+    const float one_plus_alpha = 1.0f + alpha;
+
+    const bool track_heap = (rebuild_top_m != nullptr && top_m_cap > 0);
+    const size_t cap = track_heap ? std::min(vocab_size, top_m_cap) : 0;
+    size_t heap_size = 0;
+    bool heap_built = false;
+    float heap_min = neg_inf;
+    CandidateLogit* heap = nullptr;
+    if (track_heap) {
+        rebuild_top_m->resize(cap);
+        heap = rebuild_top_m->data();
+    }
+
+    size_t plausible_count = 0;
+    for (size_t i = 0; i < vocab_size; ++i) {
+        const float lu = upper_logits[i];
+        if (std::isfinite(lu) && lu >= plaus_logit_thresh) {
+            const float ll = lower_logits[i];
+            const float adj = one_plus_alpha * lu - alpha * (std::isfinite(ll) ? ll : lu);
+            const float safe_adj = std::isfinite(adj) ? adj : neg_inf;
+            upper_logits[i] = safe_adj;
+            ++plausible_count;
+            if (track_heap && std::isfinite(safe_adj)) {
+                if (heap_size < cap) {
+                    heap[heap_size++] = {safe_adj, static_cast<uint32_t>(i)};
+                    if (heap_size == cap) {
+                        for (size_t k = cap >> 1; k > 0; --k) sift_down_min_heap(heap, cap, k - 1);
+                        heap_built = true;
+                        heap_min = heap[0].logit;
+                    }
+                } else if (safe_adj > heap_min) {
+                    heap[0] = {safe_adj, static_cast<uint32_t>(i)};
+                    sift_down_min_heap(heap, cap, 0);
+                    heap_min = heap[0].logit;
+                }
+            }
+        } else {
+            upper_logits[i] = neg_inf;
+        }
+    }
+
+    if (track_heap) {
+        (void) heap_built;
+        rebuild_top_m->resize(heap_size);
+        const size_t active = finalize_top_m_descending(heap, heap_size);
+        if (active_m_out) *active_m_out = active;
+    }
+    return plausible_count;
 }
 
 }  // namespace detail
@@ -348,16 +414,12 @@ inline size_t apply_ees(float* logits,
                         size_t vocab_size,
                         size_t top_m,
                         FrontierSamplerScratch& scratch) {
-    if (logits == nullptr || vocab_size == 0) {
-        return 0;
-    }
+    if (logits == nullptr || vocab_size == 0) return 0;
     const size_t effective_m = std::min(vocab_size, std::max<size_t>(top_m, 1));
     const size_t active_m = detail::select_top_m_descending(logits, vocab_size, effective_m, scratch.top_m);
     if (active_m <= 1) {
         if (active_m == 1 && vocab_size > 1) {
-            const detail::CandidateLogit kept = scratch.top_m[0];
-            std::fill_n(logits, vocab_size, -std::numeric_limits<float>::infinity());
-            logits[kept.id] = kept.logit;
+            detail::mask_outside_top_k(logits, vocab_size, scratch.top_m.data(), 1);
         }
         return active_m;
     }
@@ -366,12 +428,8 @@ inline size_t apply_ees(float* logits,
     detail::compute_top_m_probs_and_entropy(scratch.top_m.data(), active_m, scratch.probs, entropy);
     const size_t k_star = detail::compute_ees_cutoff_from_probs(scratch.probs.data(), active_m);
 
-    // Mask all tokens outside the retained prefix [0, k_star)
     if (k_star < vocab_size) {
-        std::fill_n(logits, vocab_size, -std::numeric_limits<float>::infinity());
-        for (size_t i = 0; i < k_star; ++i) {
-            logits[scratch.top_m[i].id] = scratch.top_m[i].logit;
-        }
+        detail::mask_outside_top_k(logits, vocab_size, scratch.top_m.data(), k_star);
     }
     return k_star;
 }
@@ -385,16 +443,12 @@ inline float compute_edt_temperature(double entropy,
                                      float theta = kDefaultEdtTheta,
                                      float t_min = kDefaultEdtTMin,
                                      float t_max = kDefaultEdtTMax) noexcept {
-    const double h_safe = (std::isfinite(entropy) && entropy > kEdtEntropyFloor)
-                              ? entropy
-                              : kEdtEntropyFloor;
+    const double h_safe = (std::isfinite(entropy) && entropy > kEdtEntropyFloor) ? entropy : kEdtEntropyFloor;
     const double n_safe = std::clamp(static_cast<double>(n_base), 1e-6, 1.0 - 1e-6);
     const double raw = static_cast<double>(t0) * std::pow(n_safe, static_cast<double>(theta) / h_safe);
     const float lo = std::min(t_min, t_max);
     const float hi = std::max(t_min, t_max);
-    if (!std::isfinite(raw)) {
-        return lo;
-    }
+    if (!std::isfinite(raw)) return lo;
     return std::clamp(static_cast<float>(raw), lo, hi);
 }
 
@@ -411,18 +465,12 @@ inline float apply_edt(float* logits,
     const size_t active_m = detail::select_top_m_descending(logits, vocab_size, top_m, scratch.top_m);
     double entropy = 0.0;
     detail::compute_top_m_probs_and_entropy(scratch.top_m.data(), active_m, scratch.probs, entropy);
-    if (entropy_out) {
-        *entropy_out = static_cast<float>(entropy);
-    }
+    if (entropy_out) *entropy_out = static_cast<float>(entropy);
 
     const float t_eff = compute_edt_temperature(
         entropy, cfg.edt_t0, cfg.edt_n, cfg.edt_theta, cfg.edt_t_min, cfg.edt_t_max);
-    const float inv_t = 1.0f / t_eff;
-    for (size_t i = 0; i < vocab_size; ++i) {
-        if (std::isfinite(logits[i])) {
-            logits[i] *= inv_t;
-        }
-    }
+    const float inv_t = (t_eff > 0.0f && std::isfinite(t_eff)) ? (1.0f / t_eff) : 1.0f;
+    detail::scale_finite_logits(logits, vocab_size, inv_t);
     return t_eff;
 }
 
@@ -438,51 +486,22 @@ inline bool apply_ccd(float* upper_logits,
                       size_t* plausible_count_out = nullptr) {
     if (plausible_count_out) *plausible_count_out = 0;
     if (top1_prob_out) *top1_prob_out = 0.0f;
-    if (upper_logits == nullptr || lower_logits == nullptr || vocab_size == 0) {
-        return false;
-    }
+    if (upper_logits == nullptr || lower_logits == nullptr || vocab_size == 0) return false;
 
     const size_t top_m = std::max<size_t>(cfg.ees_top_m, 2);
     const size_t active_m = detail::select_top_m_descending(upper_logits, vocab_size, top_m, scratch.top_m);
-    if (active_m == 0) {
-        return false;
-    }
+    if (active_m == 0) return false;
 
     double entropy = 0.0;
     const double p_top1 = detail::compute_top_m_probs_and_entropy(
         scratch.top_m.data(), active_m, scratch.probs, entropy);
-    if (top1_prob_out) {
-        *top1_prob_out = static_cast<float>(p_top1);
-    }
+    if (top1_prob_out) *top1_prob_out = static_cast<float>(p_top1);
+    if (p_top1 >= static_cast<double>(cfg.ccd_conf_thresh)) return false;
 
-    // Confidence gate: confident token skips contrastive pass completely (bit-exact)
-    if (p_top1 >= static_cast<double>(cfg.ccd_conf_thresh)) {
-        return false;
-    }
-
-    // Plausibility threshold in logit space:
-    //   p_upper[i] >= beta * p_top1  <=>  l_upper[i] >= max_logit + ln(beta)
-    const float max_logit = scratch.top_m[0].logit;
-    const float neg_inf = -std::numeric_limits<float>::infinity();
-    const float plaus_logit_thresh =
-        (cfg.ccd_beta > 0.0f) ? (max_logit + std::log(cfg.ccd_beta)) : neg_inf;
-    const float alpha = cfg.ccd_alpha;
-    const float one_plus_alpha = 1.0f + alpha;
-
-    size_t plausible_count = 0;
-    for (size_t i = 0; i < vocab_size; ++i) {
-        const float lu = upper_logits[i];
-        if (lu >= plaus_logit_thresh) {
-            const float ll = lower_logits[i];
-            upper_logits[i] = one_plus_alpha * lu - alpha * (std::isfinite(ll) ? ll : lu);
-            ++plausible_count;
-        } else {
-            upper_logits[i] = neg_inf;
-        }
-    }
-    if (plausible_count_out) {
-        *plausible_count_out = plausible_count;
-    }
+    const size_t plausible_count = detail::apply_ccd_contrastive_pass(
+        upper_logits, lower_logits, vocab_size, scratch.top_m[0].logit,
+        cfg.ccd_alpha, cfg.ccd_beta, nullptr, 0, nullptr);
+    if (plausible_count_out) *plausible_count_out = plausible_count;
     return true;
 }
 
@@ -490,9 +509,9 @@ inline bool apply_ccd(float* upper_logits,
 // Composed Zero-VRAM Frontier Sampler Pipeline: CCD -> EDT -> EES
 // -----------------------------------------------------------------------------
 // Guarantees:
-//   - All default OFF (!cfg.any_enabled()): immediate return, 0-op bit-exact passthrough (dKLD=0).
-//   - When EES is enabled with EDT, fuses the temperature scaling into the top-M buffer to avoid
-//     an extra full-V read/write pass over 248K logits.
+//   - All default OFF (!cfg.any_enabled()): branchless 0-op bit-exact passthrough (dKLD=0).
+//   - Fuses post-CCD top-M heap rebuild and EDT temperature scaling to eliminate redundant
+//     full-V passes over 248K logits.
 inline FrontierSamplerResult apply_frontier_sampler(float* logits,
                                                     size_t vocab_size,
                                                     const FrontierSamplerConfig& cfg,
@@ -500,7 +519,6 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
                                                     const float* lower_logits = nullptr) {
     FrontierSamplerResult res;
     if (!cfg.any_enabled() || logits == nullptr || vocab_size == 0) {
-        res.passthrough = true;
         return res;
     }
     res.passthrough = false;
@@ -520,32 +538,24 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
         }
     };
 
-    // Stage 1: CCD / EAACD (optional, confidence-gated)
+    // Stage 1: CCD / EAACD (optional, confidence-gated, fused top-M rebuild)
     if (cfg.ccd_enabled && lower_logits != nullptr) {
         ensure_top_m_and_stats();
         res.ccd_top1_prob = static_cast<float>(cached_p_top1);
         if (active_m > 0 && cached_p_top1 < static_cast<double>(cfg.ccd_conf_thresh)) {
+            const bool need_followup = cfg.edt_enabled || cfg.ees_enabled;
             const float max_logit = scratch.top_m[0].logit;
-            const float neg_inf = -std::numeric_limits<float>::infinity();
-            const float plaus_logit_thresh =
-                (cfg.ccd_beta > 0.0f) ? (max_logit + std::log(cfg.ccd_beta)) : neg_inf;
-            const float alpha = cfg.ccd_alpha;
-            const float one_plus_alpha = 1.0f + alpha;
-
-            size_t plausible_count = 0;
-            for (size_t i = 0; i < vocab_size; ++i) {
-                const float lu = logits[i];
-                if (lu >= plaus_logit_thresh) {
-                    const float ll = lower_logits[i];
-                    logits[i] = one_plus_alpha * lu - alpha * (std::isfinite(ll) ? ll : lu);
-                    ++plausible_count;
-                } else {
-                    logits[i] = neg_inf;
-                }
-            }
+            res.ccd_plausible_count = detail::apply_ccd_contrastive_pass(
+                logits, lower_logits, vocab_size, max_logit, cfg.ccd_alpha, cfg.ccd_beta,
+                need_followup ? &scratch.top_m : nullptr, top_m, &active_m);
             res.ccd_applied = true;
-            res.ccd_plausible_count = plausible_count;
-            top_m_valid = false;  // Logits changed; refresh top-M if EDT or EES follows
+            if (need_followup) {
+                cached_p_top1 = detail::compute_top_m_probs_and_entropy(
+                    scratch.top_m.data(), active_m, scratch.probs, cached_entropy);
+                top_m_valid = true;
+            } else {
+                top_m_valid = false;
+            }
         }
     }
 
@@ -558,21 +568,13 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
         res.edt_t_eff = t_eff;
         res.edt_applied = true;
 
-        const float inv_t = 1.0f / t_eff;
+        const float inv_t = (t_eff > 0.0f && std::isfinite(t_eff)) ? (1.0f / t_eff) : 1.0f;
         if (cfg.ees_enabled) {
-            // Fused path: positive inv_t preserves top-M order, and non-top-M tokens will be
-            // masked to -inf by EES anyway, so scale only the active_m candidates in-place.
-            for (size_t i = 0; i < active_m; ++i) {
-                scratch.top_m[i].logit *= inv_t;
-            }
+            for (size_t i = 0; i < active_m; ++i) scratch.top_m[i].logit *= inv_t;
             cached_p_top1 = detail::compute_top_m_probs_and_entropy(
                 scratch.top_m.data(), active_m, scratch.probs, cached_entropy);
         } else {
-            for (size_t i = 0; i < vocab_size; ++i) {
-                if (std::isfinite(logits[i])) {
-                    logits[i] *= inv_t;
-                }
-            }
+            detail::scale_finite_logits(logits, vocab_size, inv_t);
         }
     }
 
@@ -581,15 +583,10 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
         ensure_top_m_and_stats();
         res.ees_applied = true;
         res.ees_top_m_used = active_m;
-
         const size_t k_star = detail::compute_ees_cutoff_from_probs(scratch.probs.data(), active_m);
         res.ees_k_star = k_star;
-
         if (active_m > 0) {
-            std::fill_n(logits, vocab_size, -std::numeric_limits<float>::infinity());
-            for (size_t i = 0; i < k_star; ++i) {
-                logits[scratch.top_m[i].id] = scratch.top_m[i].logit;
-            }
+            detail::mask_outside_top_k(logits, vocab_size, scratch.top_m.data(), k_star);
         }
     }
 
