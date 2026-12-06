@@ -1,7 +1,7 @@
 # RX 7800 XT (`gfx1101`) Measured Optimization Ledger (Wins, Failures & Traps)
 
-**Last Updated:** 2026-12-06  
-**Active Consolidated Branch:** `feat/pr12-rx7800xt-consolidation-ledger-and-upstream-p0` (base: `rx7800xt-opt` @ Wave 24 `6c0b1bb`)  
+**Last Updated:** 2026-12-06 (through Step 17)  
+**Active Consolidated Branch:** `rx7800xt-opt` (PR #10–#19, Wave 25, Track 1–4 audited, integrated & measured)  
 **Target Machine (Stock-Clocked, No OC):** Windows 11 · Ryzen 7 9700X (8C/16T Zen 5 AVX-512, iGPU display) · 32 GB DDR5-5600 · Radeon RX 7800 XT (`gfx1101`, 60 CUs, 16 GB VRAM, **Safe HIP Cap `14848 MiB` / `14.50 GiB`**)
 
 > **Purpose:** Single source of truth for `agy` and future optimization sessions. Every entry below is backed by real silicon measurements on the target PC or verified upstream data. **Update this ledger after every real-hardware run (both wins and failures).**
@@ -63,36 +63,26 @@ Measured on Qwen4-35B-A3B (`UD-IQ3_S`, `--mtp mtp-rt-q4 --spec 3 --kv int8 --pre
 
 ---
 
-## 4. Active Unmeasured Queue (Consolidated in PR #12 — 22 Patches)
+## 4. Active Unmeasured Queue (Consolidated in PR #12 — 22 Patches; Status as of Step 17)
 
-All switches below are **opt-in (default OFF)** and ready for single-pass Windows 11 A/B ablation via `docs/NEXT_ACTION.md`:
+All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and measured through Step 17 (see Sections 6–7 for measured verdicts). Remaining unmeasured runtime items:
 
 ### Track 1 — PR #8 (Wave 25) + Upstream #7927 (DFlash2 Qwen4 Complete)
 - `patches/wave25_dflash2_qwen4_parity.patch` + `patches/pr12_upstream_7927_dflash2_causal_and_sync.patch`:
-  - Fixes Qwen4 DFlash2 `0/1275` acceptance, adds `block-input` taps, adds **Causal Block Attention (`STRATA_DF2_ATTN_MODE=causal` default for `q4_lite`)** and `cudaMemsetAsync` rebuild fix.
+  - **Integrated & build-verified (Step 15)**; real-hardware **DFlash2 (`--draft dflash2 --draft-tap block-input --spec 6`) vs MTP `--spec 3` A/B** still pending with a DFlash2 draft pack.
   - Upstream RTX 4090D reference: **+9.3% to +41.0% vs MTP** and **+700–1,350 MiB more free VRAM** than MTP.
-- `STRATA_GFX1101_DECODE_BUNDLE=1` (upstream #8139), `STRATA_MMVF_WAVE=1` (#8123), `STRATA_Q8_WAVE=1` (#8122)
-- `STRATA_ATTN_RDNA3_DPP=1`, `STRATA_KV_Q8_RDNA3_WIDE=1`, `STRATA_DP4A_R2=1`, `STRATA_DP4A_K_USE_DSY=1`
-- `STRATA_PLE_HOT_CACHE_MB` (<=512 MiB cap) + `STRATA_PLE_HOT_SCAN_GUARD=1`
+- Wave 25 RDNA3 kernels (`STRATA_DP4A_K_USE_DSY=1`, `STRATA_Q8_WAVE=1`, `STRATA_ATTN_RDNA3_DPP=1`, `STRATA_KV_Q8_RDNA3_WIDE=1`, `STRATA_MMVF_WAVE=1`, `STRATA_DP4A_R2=1`): **Measured in Step 16** (see Section 7).
 
 ### Track 2 — PR #9–#11 (Batch=1 `gfx1101` + Zen 5 + Win11 I/O + Thinking)
-- `STRATA_ROUTER_W32_NOSPILL=1`, `STRATA_L2_PF=3` (true MALL prefetch), `STRATA_HIP_SPLIT_GREEDY=1`, `STRATA_HIP_WARP_Q8K=1`
-- `STRATA_GFX1101_EW_FUSE=1`, `STRATA_RDNA3_SCOPED_DOORBELL=1`, `STRATA_GFX1101_MOE_VEC4=1`, `STRATA_ROPE_WAVE32_FAST=1`, `STRATA_QSA_SEL_NT=1`, `STRATA_RDNA_MMVQ_NT=1`
-- `STRATA_HIP_FAST_EVENTS=1`, `STRATA_KV_Q8_DEDUP=1`, `STRATA_GFX1101_KV_IC=1`, `STRATA_HIP_DEQUANT_WIDE=1`, `STRATA_GR_UP75=1`, `STRATA_ROPE_FAST_BUILD=1`, `STRATA_PLE_SIMD_FIX=1`
-- `STRATA_WIN32_PVM_BLOB=1` + `STRATA_IO_PF_SORT_CONF=1` (cold-start + Qwen4-Flash 125B)
-- `STRATA_SSE_FAST=1` + `STRATA_SSE_COALESCE_FIRST=1` (serve TTFT)
-- `STRATA_THINK_HESITATION_PENALTY=-2.0` + `STRATA_THINK_DEFAULT_BUDGET=4096` (thinking efficiency)
+- PR #10 Wave 3–4 kernels: **Measured & rejected/reverted in Steps 11–12** (see Section 6).
+- `STRATA_WIN32_PVM_BLOB=1`: **Measured & adopted opt-in in Step 15** (see Section 7).
 
 ### Track 3 — Upstream #8212 (`kvg_trim` +19.8% Post-Peak Recovery)
-- `patches/pr12_upstream_8212_kvg_trim_refill.patch`: Fixes permanent -19.8% decode drop after long-context `--kv-grow` spikes on heterogeneous-layer models.
+- `patches/pr12_upstream_8212_kvg_trim_refill.patch`: **Integrated & unit/build-verified in Step 15** (`kv_grow_rules_test` PASS).
 
 ### Track 4 — Upstream #8213 (Knapsack `hits/MiB` MoE Profiles) + #8280 (`STRATA_PF_KQ_OCC=1` K-Quant Extension)
-- `patches/pr12_upstream_8213_knapsack_profiles.patch`:
-  - Runtime `--expert-profile-save` knapsack ranking (`STRATA_PROFILE_KNAPSACK=1`, **opt-in default-OFF** on this fork; bit-exact on uniform-layer models).
-  - Offline `terminal/tools/make_profile.py --audit` / `--gguf` / `--layer-bytes` support for mixed-quantization MoE models (Qwen4-35B-A3B `UD-IQ3_S` / `UD-IQ2_S` and Qwen4-Flash 125B).
-  - Upstream 16 GiB GPU reference: **+40.0% / +42.0%** at 75% partial VRAM residency (`113.12 -> 158.41/160.68 tok/s`) and **+14.5%** at 128K `--kv-grow` (`123.85 -> 141.79 tok/s`).
-- `patches/pr12_upstream_8280_pf_kq_occ_extend.patch`:
-  - Extends opt-in `STRATA_PF_KQ_OCC=1` (default OFF) to `T_Q6_K` gate/up and `T_Q5_K`/`T_Q6_K`/`T_Q4_K` down in `engine/src/prefill/moe_fused_iq.cu` (upstream gfx1201 reference: +2.7% on 30K prefill).
+- `patches/pr12_upstream_8213_knapsack_profiles.patch`: **Measured in Step 14** (see Section 7).
+- `patches/pr12_upstream_8280_pf_kq_occ_extend.patch`: **Measured & kept opt-in in Step 13** (see Section 7).
 
 ---
 
@@ -105,7 +95,7 @@ All switches below are **opt-in (default OFF)** and ready for single-pass Window
      - `#8282`: `--draft-vocab` zero-repack indexed MTP head (**+4.2%–12.0%** on multilingual/code)
      - `#8283`: `<64 SM` `k_hc_nd` gate (test on 60-CU RX 7800 XT)
      - `#8237` / `#8236` / `#8238`: `q4-lite` HIP WMMA / shared-mem scales / pipelined GDN
-   - Enables direct head-to-head benchmark on the target PC: **`strata-q4-lite.exe` (`.strata` Balanced)** vs **`strata.exe` (GGUF `UD-IQ3_S`)**.
+   - **Code integrated in `rx7800xt-opt`; build & head-to-head benchmark still pending** (`strata-q4-lite.exe` `.strata` Balanced vs `strata.exe` GGUF `UD-IQ3_S`, plus `UD-IQ4_XS`).
 2. **PR #14 — Qwen4-Flash (125B-A6B + 51B PLE) 32 GB DDR5 + NVMe Runtime Wiring:**
    - Wire `router_lookahead_v2.hpp` + `nvme_expert_prefetch_plan.hpp` into `FileExpertSource::warm_scored`
    - Wire `ngq2_ple_avx512.hpp` (51B PLE -> 11.92 GiB in DDR5 with Zen 5 AVX-512 4KB TLUT) and `octave_kv_gfx1101.hpp`.
@@ -127,3 +117,48 @@ All switches below are **opt-in (default OFF)** and ready for single-pass Window
   - PR #10 Wave 3: `STRATA_GFX1101_EW_FUSE=1` (-13.5% ja / -5.4% code), `STRATA_RDNA3_SCOPED_DOORBELL=1` (-10.4% ja / -3.6% code) — reverted
   - PR #10 Wave 4: `qsa_decode_attn.cu` -81 VGPR bit-reversed carry-stack (-11.1% ja / -5.3% 128K dec), `STRATA_QSA_SEL_NT=1` (-5.6% 128K dec) — reverted
 - **Windows ROCm/WDDM operational note:** Killing `strata.exe` mid-run degrades kernel Compute/SDMA state (`pre-filled` drops ~8,000 → ~4,000 MB/s, decode halves); `Win+Ctrl+Shift+B` does not clear it — **PC reboot** restores full speed.
+
+---
+
+## 7. Track 1–4, Wave 25 & Bottleneck Profile Update (2026-12-06, Steps 13–17)
+
+### Step 13 — Upstream #8280 (`STRATA_PF_KQ_OCC=1`, `engine/src/prefill/moe_fused_iq.cu`)
+- Evidence: `K:\Strata\bench-results\step13_pf_kq_occ.log` (10/10 `rc=0`, `p16k kld=0.0` bit-exact, `128k needle 3/3`)
+- `p16k` (`--prefill 16384`): OFF `4,076.69` → ON **`4,135.60 tok/s` (+1.4%, peak `4,154.02` / dec `147.29`, `kld=0.0` Gold)**
+- `128k_needle` (`--prefill 8192`): OFF `3,670.46` → ON **`3,677.86 tok/s` (+0.2%, needle `3/3`)**
+- `p16k` (`--prefill 8192`): OFF `3,880.84` → ON `3,834.60` (-1.2%)
+- **Verdict:** **KEEP OPT-IN (default OFF)** — enable alongside `--prefill 16384`.
+
+### Step 14 — Upstream #8213 (`make_profile.py` Knapsack `hits/byte` Profile)
+- Evidence: `K:\Strata\bench-results\step14_knapsack.log` (16/16 `rc=0`, `top1=True`, 128K/256K `needle 3/3`, 46 traces)
+- `freq` vs `knapsack`:
+  - 32K: `ja` `112.28` vs `105.12` (-6.4%), `code` `139.31` vs `132.56` (-4.8%), `p16k` pf `3,930.57` vs `3,817.36` / dec `144.42` vs `126.32`
+  - 128K `needle_96k`: pf `3,693.89` vs `3,598.76` / dec `101.18` vs `98.87` (`3/3`)
+  - 256K `needle_192k`: pf `3,180.90` vs `3,152.66` / dec **`89.61` → `92.75 tok/s` (+3.5%, `3/3`)**
+- **Verdict:** Keep **`expert-profile-q4lite-freq.bin`** as default recommendation (fixed-slot `strata.exe` favors `freq` at 32K/128K); retain `knapsack` as opt-in for 256K decode (+3.5%).
+
+### Step 15 — 4-Patch Integration (Wave 25 DFlash2 + #7927 Causal + #8212 `kvg_trim` + PR #11 `WIN32_PVM_BLOB`)
+- Evidence: `K:\Strata\bench-results\step15_4patch_verify.log` (6/6 `rc=0`, `p16k kld=0.0` bit-exact, `BUILD_RC=0`)
+- **`STRATA_WIN32_PVM_BLOB=1` (ADOPT opt-in):** Reduced wall time across all 3 cases: `ja` `18.81 -> 18.14s`, `code` `18.12 -> 17.11s` (dec **`149.29`**), `p16k` `21.52 -> 18.77s` (**`-2.75s`**, pf `3,898.12` / dec `143.76`, `kld=0.0` Gold).
+- Note: DFlash2 (`--draft dflash2 --draft-tap block-input`) is integrated and builds cleanly, but real-hardware DFlash2 vs MTP `--spec 3` A/B with a draft pack has not yet been measured.
+
+### Step 16 — Wave 25 RDNA3 Kernels (`wave25_rdna3_wave32_and_kernels.patch`, 1-Var A/B)
+- Evidence: `K:\Strata\bench-results\step16_wave25_rdna3.log` (21/21 `rc=0`, `top1=True`, all `p16k kld=0.0` Gold; base: `ja 106.18 / code 140.65 / p16k pf 3,954.56 / dec 142.96`)
+- **`STRATA_DP4A_K_USE_DSY=1` (ADOPT opt-in):** `ja` **`114.12` (+7.5%, `kld=0.000222` Gold)** / `code` **`141.00` (+0.2%, `kld=0.002734`)** / `p16k` pf `3,937.22` / dec `142.74` (`kld=0.0`)
+- **`STRATA_Q8_WAVE=1` (KEEP OPT-IN):** `ja` **`113.23` (+6.6%)** / `code` **`142.04` (+1.0%)** / `p16k` pf **`3,964.22`** / dec `142.00` (`kld=0.0`)
+- **`STRATA_ATTN_RDNA3_DPP=1` (KEEP OPT-IN):** `ja` **`111.82` (+5.3%, `kld=0.000171` Gold)** / `code` `136.34` / `p16k` pf **`3,961.36`** / dec **`145.09` (+1.5%, `kld=0.0`)**
+- `STRATA_KV_Q8_RDNA3_WIDE=1` (`ja 111.29 / p16k 3,963.88`), `STRATA_MMVF_WAVE=1` (`ja 108.24`), `STRATA_DP4A_R2=1` (`ja 109.51`): keep opt-in default OFF.
+
+### Step 17 — Full-Combo Check & Latest Bottleneck Profile
+- Evidence: `K:\Strata\bench-results\step17_combo_profile.log`, `K:\Strata\bench-results\step17_combo_profile\p16k_timing.log`
+- **6-switch all-on combo:** `ja 110.08 / code 132.75 / p16k 3,831` (regressed vs `STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1` alone → **keep `SPLITK + IQ3S_MT1` as recommended base**).
+- **16K Prefill GPU Timeline (`4,060 ms`, `3,999.2 tok/s`):**
+  1. MoE `gemm gate/up` (+ fused down): **1,000 ms (24.6%)**
+  2. Hyper-Connection total (`hc write` 264 + `down+silu` 257 + `up` 228 + `inject` 105): **854 ms (21.0%)** ← largest untapped prefill bottleneck
+  3. QSA total (`attn` 494 + `proj` 213 + `select` 130): **837 ms (20.6%)**
+  4. GDN (`gdn` 461): **461 ms (11.4%)**
+  5. `wait copy` (PCIe DMA wait): **26 ms (0.6%)** (fully hidden)
+- **32K Decode Breakdown (`ja_r1`, `16.0 ms/round`):**
+  1. `wait for rings` (GPU 40-layer compute): **11.31 ms (70.7%)**
+  2. `mtp` (draft 1-layer × 2): **3.13 ms (19.6%)**
+  3. `pool` (CPU MoE): **1.44 ms (9.0%)**
