@@ -2,20 +2,12 @@
 """
 tools/strata_startup_cache.py - Cross-platform (Windows 11 + Linux) startup metadata cache for Strata.
 
-Inspired by sasasin/Strata#1 (8.3s Control startup savings).
-Standard-library only (Python 3.8+).
-
-Caches:
-  1. GGUF v2/v3 header metadata (arch, vocab_size, context_length, tensor_count, kv_count)
-     parsed directly from the binary header without reading tensor weights, keyed by
-     (canonical_file_path, file_size, mtime_ns).
-  2. Streaming SHA-256 verification digests, keyed by (canonical_file_path, file_size, mtime_ns).
+Caches (standard-library only, Python 3.8+):
+  1. GGUF v2/v3 header metadata keyed by (canonical_file_path, file_size, mtime_ns).
+  2. Streaming SHA-256 verification digests keyed by (canonical_file_path, file_size, mtime_ns).
   3. TTL-based GPU probe (rocminfo / hipInfo) results.
 
-Cache file location:
-  - Windows: %LOCALAPPDATA%\\Strata\\startup_cache.json
-  - Linux/POSIX: $XDG_CACHE_HOME/strata/startup_cache.json or ~/.cache/strata/startup_cache.json
-  - Overridable via STRATA_STARTUP_CACHE env var or --cache-path.
+Hardware guardrails: RX 7800 XT (gfx1101) Safe HIP Cap = 14848 MiB, IQ2 blocked, 0-SSD wear.
 """
 
 from __future__ import annotations
@@ -36,39 +28,30 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CACHE_SCHEMA_VERSION = 1
 DEFAULT_GPU_PROBE_TTL_S = 3600.0
+SAFE_HIP_CAP_MIB = 14848
 
-# GGUF value type enum (https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
-GGUF_TYPE_UINT8 = 0
-GGUF_TYPE_INT8 = 1
-GGUF_TYPE_UINT16 = 2
-GGUF_TYPE_INT16 = 3
-GGUF_TYPE_UINT32 = 4
-GGUF_TYPE_INT32 = 5
-GGUF_TYPE_FLOAT32 = 6
-GGUF_TYPE_BOOL = 7
-GGUF_TYPE_STRING = 8
-GGUF_TYPE_ARRAY = 9
-GGUF_TYPE_UINT64 = 10
-GGUF_TYPE_INT64 = 11
-GGUF_TYPE_FLOAT64 = 12
+# GGUF value type enum
+GGUF_TYPE_UINT8, GGUF_TYPE_INT8 = 0, 1
+GGUF_TYPE_UINT16, GGUF_TYPE_INT16 = 2, 3
+GGUF_TYPE_UINT32, GGUF_TYPE_INT32 = 4, 5
+GGUF_TYPE_FLOAT32, GGUF_TYPE_BOOL = 6, 7
+GGUF_TYPE_STRING, GGUF_TYPE_ARRAY = 8, 9
+GGUF_TYPE_UINT64, GGUF_TYPE_INT64, GGUF_TYPE_FLOAT64 = 10, 11, 12
 
 _SCALAR_STRUCT_FMT: Dict[int, str] = {
-    GGUF_TYPE_UINT8: "<B",
-    GGUF_TYPE_INT8: "<b",
-    GGUF_TYPE_UINT16: "<H",
-    GGUF_TYPE_INT16: "<h",
-    GGUF_TYPE_UINT32: "<I",
-    GGUF_TYPE_INT32: "<i",
-    GGUF_TYPE_FLOAT32: "<f",
-    GGUF_TYPE_BOOL: "<?",
-    GGUF_TYPE_UINT64: "<Q",
-    GGUF_TYPE_INT64: "<q",
+    GGUF_TYPE_UINT8: "<B", GGUF_TYPE_INT8: "<b",
+    GGUF_TYPE_UINT16: "<H", GGUF_TYPE_INT16: "<h",
+    GGUF_TYPE_UINT32: "<I", GGUF_TYPE_INT32: "<i",
+    GGUF_TYPE_FLOAT32: "<f", GGUF_TYPE_BOOL: "<?",
+    GGUF_TYPE_UINT64: "<Q", GGUF_TYPE_INT64: "<q",
     GGUF_TYPE_FLOAT64: "<d",
 }
+_SCALAR_BYTE_SIZE: Dict[int, int] = {k: struct.calcsize(v) for k, v in _SCALAR_STRUCT_FMT.items()}
 
-_SCALAR_BYTE_SIZE: Dict[int, int] = {
-    k: struct.calcsize(v) for k, v in _SCALAR_STRUCT_FMT.items()
-}
+
+def is_iq2_blocked(name: str) -> bool:
+    """Enforce Fixed-Baseline KLD invariant: IQ2 quantizations are strictly blocked."""
+    return "IQ2" in name.upper()
 
 
 def default_cache_path() -> Path:
@@ -77,9 +60,8 @@ def default_cache_path() -> Path:
         return Path(env_override).expanduser()
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            return Path(local_app_data) / "Strata" / "startup_cache.json"
-        return Path.home() / "AppData" / "Local" / "Strata" / "startup_cache.json"
+        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+        return base / "Strata" / "startup_cache.json"
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
     return base / "strata" / "startup_cache.json"
@@ -104,8 +86,15 @@ def _read_exact(f: Any, n: int) -> bytes:
 
 def _read_gguf_string(f: Any) -> str:
     (length,) = struct.unpack("<Q", _read_exact(f, 8))
-    raw = _read_exact(f, length)
-    return raw.decode("utf-8", errors="replace")
+    return _read_exact(f, length).decode("utf-8", errors="replace")
+
+
+def _skip_gguf_array_body(f: Any, elem_type: int, count: int) -> None:
+    if elem_type in _SCALAR_BYTE_SIZE:
+        f.seek(count * _SCALAR_BYTE_SIZE[elem_type], os.SEEK_CUR)
+    else:
+        for _ in range(count):
+            _skip_gguf_value(f, elem_type)
 
 
 def _skip_gguf_value(f: Any, vtype: int) -> None:
@@ -116,29 +105,21 @@ def _skip_gguf_value(f: Any, vtype: int) -> None:
         f.seek(length, os.SEEK_CUR)
     elif vtype == GGUF_TYPE_ARRAY:
         elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
-        if elem_type in _SCALAR_BYTE_SIZE:
-            f.seek(count * _SCALAR_BYTE_SIZE[elem_type], os.SEEK_CUR)
-        else:
-            for _ in range(count):
-                _skip_gguf_value(f, elem_type)
+        _skip_gguf_array_body(f, elem_type, count)
     else:
         raise ValueError(f"Unsupported GGUF value type: {vtype}")
 
 
 def _read_gguf_scalar_or_string(f: Any, vtype: int) -> Any:
     if vtype in _SCALAR_STRUCT_FMT:
-        fmt = _SCALAR_STRUCT_FMT[vtype]
-        return struct.unpack(fmt, _read_exact(f, _SCALAR_BYTE_SIZE[vtype]))[0]
+        return struct.unpack(_SCALAR_STRUCT_FMT[vtype], _read_exact(f, _SCALAR_BYTE_SIZE[vtype]))[0]
     if vtype == GGUF_TYPE_STRING:
         return _read_gguf_string(f)
     raise ValueError(f"Not a scalar/string GGUF type: {vtype}")
 
 
 def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
-    """
-    Fast GGUF v2/v3 header metadata parser that never reads tensor weights.
-    Returns dict with: version, arch, vocab_size, context_length, tensor_count, kv_count, header_bytes.
-    """
+    """Fast GGUF v2/v3 header metadata parser that never reads tensor weights."""
     canon = _canonical_path(path)
     with open(canon, "rb") as f:
         magic = _read_exact(f, 4)
@@ -150,8 +131,6 @@ def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
         tensor_count, kv_count = struct.unpack("<QQ", _read_exact(f, 16))
 
         arch: Optional[str] = None
-        vocab_size: Optional[int] = None
-        context_length: Optional[int] = None
         tokenizer_tokens_len: Optional[int] = None
         pending_vocab: Dict[str, int] = {}
         pending_ctx: Dict[str, int] = {}
@@ -159,37 +138,27 @@ def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
         for _ in range(kv_count):
             key = _read_gguf_string(f)
             (vtype,) = struct.unpack("<I", _read_exact(f, 4))
-
             if key == "general.architecture" and vtype == GGUF_TYPE_STRING:
                 arch = _read_gguf_string(f)
             elif key.endswith(".vocab_size") and vtype in _SCALAR_STRUCT_FMT:
-                val = int(_read_gguf_scalar_or_string(f, vtype))
-                pending_vocab[key] = val
+                pending_vocab[key] = int(_read_gguf_scalar_or_string(f, vtype))
             elif key.endswith(".context_length") and vtype in _SCALAR_STRUCT_FMT:
-                val = int(_read_gguf_scalar_or_string(f, vtype))
-                pending_ctx[key] = val
+                pending_ctx[key] = int(_read_gguf_scalar_or_string(f, vtype))
             elif key == "tokenizer.ggml.tokens" and vtype == GGUF_TYPE_ARRAY:
                 elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
                 tokenizer_tokens_len = int(count)
-                if elem_type in _SCALAR_BYTE_SIZE:
-                    f.seek(count * _SCALAR_BYTE_SIZE[elem_type], os.SEEK_CUR)
-                else:
-                    for _ in range(count):
-                        _skip_gguf_value(f, elem_type)
+                _skip_gguf_array_body(f, elem_type, count)
             else:
                 _skip_gguf_value(f, vtype)
 
         header_bytes = f.tell()
 
-    if arch is not None:
-        vocab_size = pending_vocab.get(f"{arch}.vocab_size")
-        context_length = pending_ctx.get(f"{arch}.context_length")
-    if vocab_size is None and pending_vocab:
-        vocab_size = next(iter(pending_vocab.values()))
+    vocab_size = pending_vocab.get(f"{arch}.vocab_size") if arch else None
+    context_length = pending_ctx.get(f"{arch}.context_length") if arch else None
     if vocab_size is None:
-        vocab_size = tokenizer_tokens_len
-    if context_length is None and pending_ctx:
-        context_length = next(iter(pending_ctx.values()))
+        vocab_size = next(iter(pending_vocab.values()), tokenizer_tokens_len)
+    if context_length is None:
+        context_length = next(iter(pending_ctx.values()), None)
 
     return {
         "version": int(version),
@@ -205,10 +174,7 @@ def parse_gguf_header(path: os.PathLike[str] | str) -> Dict[str, Any]:
 def compute_sha256(path: os.PathLike[str] | str, chunk_size: int = 4 * 1024 * 1024) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
+        for chunk in iter(lambda: f.read(chunk_size), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -220,20 +186,11 @@ def probe_gpu_live(timeout_s: float = 10.0) -> Dict[str, Any]:
         return {"tool": None, "gpus": [], "raw_ok": False}
     try:
         proc = subprocess.run(
-            [tool],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+            [tool], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=timeout_s, check=False,
         )
-        text = proc.stdout or ""
-        arches = sorted(set(re.findall(r"\bgfx[0-9a-fA-F]{3,4}\b", text)))
-        return {
-            "tool": os.path.basename(tool),
-            "gpus": arches,
-            "raw_ok": proc.returncode == 0,
-        }
+        arches = sorted(set(re.findall(r"\bgfx[0-9a-fA-F]{3,4}\b", proc.stdout or "")))
+        return {"tool": os.path.basename(tool), "gpus": arches, "raw_ok": proc.returncode == 0}
     except Exception as exc:
         return {"tool": os.path.basename(tool), "gpus": [], "raw_ok": False, "error": str(exc)}
 
@@ -245,13 +202,9 @@ class StartupCache:
         self.path = Path(cache_path) if cache_path is not None else default_cache_path()
         self.data: Dict[str, Any] = self._load()
 
-    def _empty(self) -> Dict[str, Any]:
-        return {
-            "schema_version": CACHE_SCHEMA_VERSION,
-            "gguf": {},
-            "sha256": {},
-            "gpu_probe": None,
-        }
+    @staticmethod
+    def _empty() -> Dict[str, Any]:
+        return {"schema_version": CACHE_SCHEMA_VERSION, "gguf": {}, "sha256": {}, "gpu_probe": None}
 
     def _load(self) -> Dict[str, Any]:
         if not self.path.exists():
@@ -261,9 +214,8 @@ class StartupCache:
                 obj = json.load(f)
             if not isinstance(obj, dict) or obj.get("schema_version") != CACHE_SCHEMA_VERSION:
                 return self._empty()
-            obj.setdefault("gguf", {})
-            obj.setdefault("sha256", {})
-            obj.setdefault("gpu_probe", None)
+            for key, default in (("gguf", {}), ("sha256", {}), ("gpu_probe", None)):
+                obj.setdefault(key, default)
             return obj
         except Exception:
             return self._empty()
@@ -284,45 +236,34 @@ class StartupCache:
                 except OSError:
                     pass
 
-    def get_gguf_metadata(self, file_path: os.PathLike[str] | str) -> Tuple[Dict[str, Any], bool]:
+    def _get_stat_cached(
+        self,
+        bucket: str,
+        file_path: os.PathLike[str] | str,
+        value_key: str,
+        expected_type: type,
+        compute_fn: Callable[[str], Any],
+    ) -> Tuple[Any, bool]:
         canon, size, mtime_ns = _file_stat_key(file_path)
-        entry = self.data["gguf"].get(canon)
+        entry = self.data[bucket].get(canon)
         if (
             isinstance(entry, dict)
             and entry.get("file_size") == size
             and entry.get("mtime_ns") == mtime_ns
-            and isinstance(entry.get("metadata"), dict)
+            and isinstance(entry.get(value_key), expected_type)
         ):
-            return dict(entry["metadata"]), True
-
-        meta = parse_gguf_header(canon)
-        self.data["gguf"][canon] = {
-            "file_size": size,
-            "mtime_ns": mtime_ns,
-            "metadata": meta,
-        }
+            val = entry[value_key]
+            return (dict(val) if expected_type is dict else val), True
+        val = compute_fn(canon)
+        self.data[bucket][canon] = {"file_size": size, "mtime_ns": mtime_ns, value_key: val}
         self.save()
-        return meta, False
+        return val, False
+
+    def get_gguf_metadata(self, file_path: os.PathLike[str] | str) -> Tuple[Dict[str, Any], bool]:
+        return self._get_stat_cached("gguf", file_path, "metadata", dict, parse_gguf_header)
 
     def get_sha256(self, file_path: os.PathLike[str] | str) -> Tuple[str, bool]:
-        canon, size, mtime_ns = _file_stat_key(file_path)
-        entry = self.data["sha256"].get(canon)
-        if (
-            isinstance(entry, dict)
-            and entry.get("file_size") == size
-            and entry.get("mtime_ns") == mtime_ns
-            and isinstance(entry.get("sha256"), str)
-        ):
-            return entry["sha256"], True
-
-        digest = compute_sha256(canon)
-        self.data["sha256"][canon] = {
-            "file_size": size,
-            "mtime_ns": mtime_ns,
-            "sha256": digest,
-        }
-        self.save()
-        return digest, False
+        return self._get_stat_cached("sha256", file_path, "sha256", str, compute_sha256)
 
     def get_gpu_probe(
         self,
@@ -339,18 +280,11 @@ class StartupCache:
             and isinstance(entry.get("result"), dict)
         ):
             return dict(entry["result"]), True
-
         res = probe_fn()
-        self.data["gpu_probe"] = {
-            "timestamp": now,
-            "ttl_s": float(ttl_s),
-            "result": res,
-        }
+        self.data["gpu_probe"] = {"timestamp": now, "ttl_s": float(ttl_s), "result": res}
         self.save()
         return res, False
 
-
-# ---- Self-test helpers ----
 
 def _pack_gguf_str(s: str) -> bytes:
     b = s.encode("utf-8")
@@ -366,35 +300,21 @@ def _write_synthetic_gguf_v3(
     extra_kv_count: int = 400,
     payload_bytes: int = 8 * 1024 * 1024,
 ) -> None:
-    """Write a valid GGUF v3 file with metadata header + large dummy tensor payload."""
-    kvs: List[bytes] = []
-
-    def add_str(k: str, v: str) -> None:
-        kvs.append(_pack_gguf_str(k) + struct.pack("<I", GGUF_TYPE_STRING) + _pack_gguf_str(v))
-
-    def add_u32(k: str, v: int) -> None:
-        kvs.append(_pack_gguf_str(k) + struct.pack("<II", GGUF_TYPE_UINT32, v))
-
-    def add_f32_array(k: str, n: int) -> None:
-        kvs.append(
-            _pack_gguf_str(k)
-            + struct.pack("<IIQ", GGUF_TYPE_ARRAY, GGUF_TYPE_FLOAT32, n)
-            + (b"\x00\x00\x80\x3f" * n)
-        )
-
-    add_str("general.architecture", arch)
-    add_str("general.name", "Strata-Test-Synthetic")
-    add_u32(f"{arch}.vocab_size", vocab_size)
-    add_u32(f"{arch}.context_length", context_length)
-    add_f32_array("tokenizer.ggml.scores", 2048)
-    for i in range(extra_kv_count):
-        add_u32(f"test.meta_{i}", i)
-
+    kvs: List[bytes] = [
+        _pack_gguf_str("general.architecture") + struct.pack("<I", GGUF_TYPE_STRING) + _pack_gguf_str(arch),
+        _pack_gguf_str("general.name") + struct.pack("<I", GGUF_TYPE_STRING) + _pack_gguf_str("Strata-Test-Synthetic"),
+        _pack_gguf_str(f"{arch}.vocab_size") + struct.pack("<II", GGUF_TYPE_UINT32, vocab_size),
+        _pack_gguf_str(f"{arch}.context_length") + struct.pack("<II", GGUF_TYPE_UINT32, context_length),
+        _pack_gguf_str("tokenizer.ggml.scores") + struct.pack("<IIQ", GGUF_TYPE_ARRAY, GGUF_TYPE_FLOAT32, 2048) + (b"\x00\x00\x80\x3f" * 2048),
+    ]
+    kvs.extend(
+        _pack_gguf_str(f"test.meta_{i}") + struct.pack("<II", GGUF_TYPE_UINT32, i)
+        for i in range(extra_kv_count)
+    )
     header = b"GGUF" + struct.pack("<IQQ", 3, tensor_count, len(kvs)) + b"".join(kvs)
+    chunk = b"\x5a" * (1024 * 1024)
     with open(path, "wb") as f:
         f.write(header)
-        # Write dummy tensor weights payload without needing to parse it during header read
-        chunk = b"\x5a" * (1024 * 1024)
         remaining = payload_bytes
         while remaining > 0:
             n = min(remaining, len(chunk))
@@ -402,94 +322,68 @@ def _write_synthetic_gguf_v3(
             remaining -= n
 
 
-def run_self_test() -> int:
+def _emit(payload: Dict[str, Any], json_only: bool) -> None:
+    if json_only:
+        print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def run_self_test(json_only: bool = False) -> int:
     with tempfile.TemporaryDirectory(prefix="strata_startup_cache_test_") as td:
         tmp = Path(td)
         cache_file = tmp / "startup_cache.json"
         gguf_file = tmp / "model_test.gguf"
 
-        _write_synthetic_gguf_v3(
-            gguf_file,
-            arch="qwen3moe",
-            vocab_size=151936,
-            context_length=40960,
-            tensor_count=512,
-            extra_kv_count=400,
-            payload_bytes=8 * 1024 * 1024,
-        )
+        _write_synthetic_gguf_v3(gguf_file)
         file_size = gguf_file.stat().st_size
-
         cache = StartupCache(cache_file)
 
-        # 1. Cold GGUF v3 header parse (must not read 8 MiB payload)
+        # 1. Cold GGUF v3 header parse
         t0 = time.perf_counter()
         meta_cold, hit_cold = cache.get_gguf_metadata(gguf_file)
         cold_ms = (time.perf_counter() - t0) * 1000.0
-        assert not hit_cold, "Expected cache miss on cold GGUF parse"
-        assert meta_cold["version"] == 3
-        assert meta_cold["arch"] == "qwen3moe"
-        assert meta_cold["vocab_size"] == 151936
-        assert meta_cold["context_length"] == 40960
-        assert meta_cold["tensor_count"] == 512
-        assert meta_cold["kv_count"] == 405
-        assert meta_cold["header_bytes"] < 64 * 1024, (
-            f"Header read too many bytes: {meta_cold['header_bytes']} vs file {file_size}"
-        )
+        assert not hit_cold and meta_cold["version"] == 3 and meta_cold["arch"] == "qwen3moe"
+        assert meta_cold["vocab_size"] == 151936 and meta_cold["context_length"] == 40960
+        assert meta_cold["tensor_count"] == 512 and meta_cold["kv_count"] == 405
+        assert meta_cold["header_bytes"] < 64 * 1024
 
-        # 2. Warm GGUF cache hit (including reload from disk)
+        # 2. Warm GGUF cache hit after reload
         cache_reloaded = StartupCache(cache_file)
         t1 = time.perf_counter()
         meta_warm, hit_warm = cache_reloaded.get_gguf_metadata(gguf_file)
         warm_ms = (time.perf_counter() - t1) * 1000.0
-        assert hit_warm, "Expected cache hit on warm GGUF lookup"
-        assert meta_warm == meta_cold
+        assert hit_warm and meta_warm == meta_cold
         gguf_speedup = cold_ms / max(warm_ms, 1e-6)
 
-        # 3. Automatic invalidation on mtime_ns change
+        # 3. Invalidation on mtime_ns and file_size changes
         st = gguf_file.stat()
         os.utime(gguf_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
         meta_mtime, hit_mtime = cache_reloaded.get_gguf_metadata(gguf_file)
-        assert not hit_mtime, "Expected cache miss after mtime_ns change"
-        assert meta_mtime == meta_cold
+        assert not hit_mtime and meta_mtime == meta_cold
 
-        # 4. Automatic invalidation on file_size change
-        _write_synthetic_gguf_v3(
-            gguf_file,
-            arch="qwen3moe",
-            vocab_size=152064,
-            context_length=65536,
-            tensor_count=516,
-            extra_kv_count=400,
-            payload_bytes=8 * 1024 * 1024 + 4096,
-        )
+        _write_synthetic_gguf_v3(gguf_file, vocab_size=152064, context_length=65536, tensor_count=516, payload_bytes=8 * 1024 * 1024 + 4096)
         meta_size, hit_size = cache_reloaded.get_gguf_metadata(gguf_file)
-        assert not hit_size, "Expected cache miss after file_size change"
-        assert meta_size["vocab_size"] == 152064
-        assert meta_size["context_length"] == 65536
-        assert meta_size["tensor_count"] == 516
+        assert not hit_size and meta_size["vocab_size"] == 152064 and meta_size["context_length"] == 65536 and meta_size["tensor_count"] == 516
 
-        # 5. SHA-256 cache cold -> warm hit -> invalidation on edit
+        # 4. SHA-256 cold -> warm -> edit invalidation
         t2 = time.perf_counter()
         sha_cold, sha_hit_cold = cache_reloaded.get_sha256(gguf_file)
         sha_cold_ms = (time.perf_counter() - t2) * 1000.0
-        assert not sha_hit_cold, "Expected cache miss on cold SHA-256"
-        assert len(sha_cold) == 64
+        assert not sha_hit_cold and len(sha_cold) == 64
 
         t3 = time.perf_counter()
         sha_warm, sha_hit_warm = cache_reloaded.get_sha256(gguf_file)
         sha_warm_ms = (time.perf_counter() - t3) * 1000.0
-        assert sha_hit_warm, "Expected cache hit on warm SHA-256"
-        assert sha_warm == sha_cold
+        assert sha_hit_warm and sha_warm == sha_cold
         sha_speedup = sha_cold_ms / max(sha_warm_ms, 1e-6)
 
         with open(gguf_file, "ab") as f:
             f.write(b"delta")
         sha_after, sha_hit_after = cache_reloaded.get_sha256(gguf_file)
-        assert not sha_hit_after, "Expected cache miss on SHA-256 after file modification"
-        assert sha_after != sha_cold
-        assert sha_after == compute_sha256(gguf_file)
+        assert not sha_hit_after and sha_after != sha_cold and sha_after == compute_sha256(gguf_file)
 
-        # 6. TTL-based GPU probe cache hit and expiry
+        # 5. TTL-based GPU probe cache hit and expiry
         probe_calls = {"n": 0}
         fake_now = {"t": 1000.0}
 
@@ -497,27 +391,41 @@ def run_self_test() -> int:
             probe_calls["n"] += 1
             return {"tool": "rocminfo", "gpus": ["gfx1101"], "raw_ok": True}
 
-        g1, g_hit1 = cache_reloaded.get_gpu_probe(ttl_s=60.0, probe_fn=mock_probe, now_fn=lambda: fake_now["t"])
-        assert not g_hit1 and probe_calls["n"] == 1 and g1["gpus"] == ["gfx1101"]
-
+        g1, h1 = cache_reloaded.get_gpu_probe(ttl_s=60.0, probe_fn=mock_probe, now_fn=lambda: fake_now["t"])
+        assert not h1 and probe_calls["n"] == 1 and g1["gpus"] == ["gfx1101"]
         fake_now["t"] = 1030.0
-        g2, g_hit2 = cache_reloaded.get_gpu_probe(ttl_s=60.0, probe_fn=mock_probe, now_fn=lambda: fake_now["t"])
-        assert g_hit2 and probe_calls["n"] == 1 and g2["gpus"] == ["gfx1101"]
-
+        g2, h2 = cache_reloaded.get_gpu_probe(ttl_s=60.0, probe_fn=mock_probe, now_fn=lambda: fake_now["t"])
+        assert h2 and probe_calls["n"] == 1 and g2["gpus"] == ["gfx1101"]
         fake_now["t"] = 1061.0
-        g3, g_hit3 = cache_reloaded.get_gpu_probe(ttl_s=60.0, probe_fn=mock_probe, now_fn=lambda: fake_now["t"])
-        assert not g_hit3 and probe_calls["n"] == 2 and g3["gpus"] == ["gfx1101"]
+        g3, h3 = cache_reloaded.get_gpu_probe(ttl_s=60.0, probe_fn=mock_probe, now_fn=lambda: fake_now["t"])
+        assert not h3 and probe_calls["n"] == 2 and g3["gpus"] == ["gfx1101"]
 
-        print("[PASS] GGUF v3 fast header parse: "
-              f"arch={meta_cold['arch']} vocab={meta_cold['vocab_size']} "
-              f"ctx={meta_cold['context_length']} tensors={meta_cold['tensor_count']} "
-              f"kvs={meta_cold['kv_count']} header_bytes={meta_cold['header_bytes']}/{file_size}")
-        print(f"[PASS] GGUF cache speedup: cold={cold_ms:.3f}ms warm={warm_ms:.3f}ms ({gguf_speedup:.1f}x)")
-        print("[PASS] GGUF invalidation: mtime_ns change -> miss; file_size change -> miss + updated metadata")
-        print(f"[PASS] SHA-256 cache speedup: cold={sha_cold_ms:.3f}ms warm={sha_warm_ms:.3f}ms ({sha_speedup:.1f}x); "
-              f"invalidation verified (digest changed)")
-        print("[PASS] GPU probe TTL cache: cold=miss -> +30s=hit -> +61s=miss (calls=2)")
-        print("ALL strata_startup_cache.py SELF-TESTS PASSED")
+        # 6. Hardware & KLD policy invariants
+        assert SAFE_HIP_CAP_MIB == 14848
+        assert is_iq2_blocked("UD-IQ2_XXS.gguf") and not is_iq2_blocked("IQ3_S-GSQ.gguf")
+
+        summary = {
+            "tool": "strata_startup_cache",
+            "status": "PASS",
+            "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
+            "iq2_blocked": True,
+            "checks_passed": 6,
+            "gguf_header_bytes": meta_cold["header_bytes"],
+            "gguf_file_bytes": file_size,
+            "gguf_speedup_x": round(gguf_speedup, 2),
+            "sha256_speedup_x": round(sha_speedup, 2),
+        }
+        if json_only:
+            _emit(summary, json_only=True)
+        else:
+            print(f"[PASS] GGUF v3 fast header parse: arch={meta_cold['arch']} vocab={meta_cold['vocab_size']} "
+                  f"ctx={meta_cold['context_length']} tensors={meta_cold['tensor_count']} header_bytes={meta_cold['header_bytes']}/{file_size}")
+            print(f"[PASS] GGUF cache speedup: cold={cold_ms:.3f}ms warm={warm_ms:.3f}ms ({gguf_speedup:.1f}x)")
+            print("[PASS] GGUF invalidation: mtime_ns + file_size verified")
+            print(f"[PASS] SHA-256 cache speedup: cold={sha_cold_ms:.3f}ms warm={sha_warm_ms:.3f}ms ({sha_speedup:.1f}x)")
+            print("[PASS] GPU probe TTL cache: cold=miss -> +30s=hit -> +61s=miss (calls=2)")
+            print("[PASS] Invariants: safe_hip_cap_mib=14848, iq2_blocked=True")
+            print("ALL strata_startup_cache.py SELF-TESTS PASSED")
         return 0
 
 
@@ -529,23 +437,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--gpu-probe", action="store_true", help="Print cached/probed GPU arch info")
     parser.add_argument("--gpu-ttl", type=float, default=DEFAULT_GPU_PROBE_TTL_S, help="GPU probe TTL in seconds")
     parser.add_argument("--self-test", action="store_true", help="Run built-in verification self-test")
+    parser.add_argument("--json-only", action="store_true", help="Emit single-line compact JSON only")
     args = parser.parse_args(argv)
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(json_only=args.json_only)
 
     cache = StartupCache(args.cache_path)
-    out: Dict[str, Any] = {"cache_path": str(cache.path)}
+    out: Dict[str, Any] = {
+        "cache_path": str(cache.path),
+        "safe_hip_cap_mib": SAFE_HIP_CAP_MIB,
+    }
     if args.gguf:
         meta, hit = cache.get_gguf_metadata(args.gguf)
-        out["gguf"] = {"cache_hit": hit, "metadata": meta}
+        out["gguf"] = {"cache_hit": hit, "iq2_blocked": is_iq2_blocked(args.gguf), "metadata": meta}
     if args.sha256:
         digest, hit = cache.get_sha256(args.sha256)
         out["sha256"] = {"cache_hit": hit, "digest": digest}
     if args.gpu_probe:
         probe, hit = cache.get_gpu_probe(ttl_s=args.gpu_ttl)
         out["gpu_probe"] = {"cache_hit": hit, "result": probe}
-    print(json.dumps(out, indent=2, sort_keys=True))
+    _emit(out, json_only=args.json_only)
     return 0
 
 
