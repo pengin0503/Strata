@@ -1,0 +1,280 @@
+diff --git a/engine/include/strata/kernels/cpu/pool.hpp b/engine/include/strata/kernels/cpu/pool.hpp
+index aa0da6f..81adea7 100644
+--- a/engine/include/strata/kernels/cpu/pool.hpp
++++ b/engine/include/strata/kernels/cpu/pool.hpp
+@@ -367,7 +367,10 @@ private:
+     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
+     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
+                              kWaitDone = -12;
+-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
++    struct alignas(64) WorkerStateSlot {
++        std::atomic<int32_t> v{kParked};
++    };
++    std::unique_ptr<WorkerStateSlot[]> wstate_;
+     std::atomic<int32_t> hstate_{kIdle};
+     std::atomic<int64_t> hstate_ms_{0};
+     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
+diff --git a/engine/src/kernels/cpu/pool.cpp b/engine/src/kernels/cpu/pool.cpp
+index 2e79d1b..952fc82 100644
+--- a/engine/src/kernels/cpu/pool.cpp
++++ b/engine/src/kernels/cpu/pool.cpp
+@@ -786,7 +786,7 @@ void ExpertPool::diag(std::FILE* f) const {
+     if (numa_n_ > 0) std::fprintf(f, "  expert pool NUMA slices:%s\n", numa_counters().c_str());
+     std::fprintf(f, "  expert pool threads:");
+     for (int i = 0; i < n_; ++i) {
+-        const int32_t s = wstate_[(size_t) i].load();
++        const int32_t s = wstate_[(size_t) i].v.load();
+         if (s == kParked) std::fprintf(f, " w%d=parked", i);
+         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
+         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
+@@ -911,8 +911,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
+     if (n_ < 1) n_ = 1;
+     scratch_.resize((size_t) n_);
+     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
+-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
+-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
++    wstate_.reset(new WorkerStateSlot[(size_t) n_]);
++    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].v.store(kParked);
+     hstate_ms_.store(now_ms());
+     g_diag_pool.store(this);
+     strata::core::diag_pool_fn().store(&diag_active_pool);
+@@ -1103,13 +1103,13 @@ void ExpertPool::worker(int id) {
+             }
+             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_) continue;
+             std::unique_lock<std::mutex> lk(sleep_mu_);
+-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
++            wstate_[(size_t) id].v.store(kSleeping, std::memory_order_relaxed);
+             sleepers_.fetch_add(1, std::memory_order_seq_cst);
+             sleep_cv_.wait(lk, [&] {
+                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+             });
+             sleepers_.fetch_sub(1, std::memory_order_relaxed);
+-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
++            wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+         }
+         if (stop_.load(std::memory_order_acquire)) return;
+         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
+@@ -1121,9 +1121,9 @@ void ExpertPool::worker(int id) {
+         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
+         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
+         // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
+-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
++        wstate_[(size_t) id].v.store(kBetween, std::memory_order_relaxed);
+         drain(id, scratch_[(size_t) id], seen);
+-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
++        wstate_[(size_t) id].v.store(kParked, std::memory_order_relaxed);
+         parked_of(id).fetch_add(1, std::memory_order_acq_rel);   // back at the park
+     }
+ }
+@@ -1313,7 +1313,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
+ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+         if (id < 0 || id >= n_) return;
+-        wstate_[(size_t) id].store(id, std::memory_order_relaxed);
++        wstate_[(size_t) id].v.store(id, std::memory_order_relaxed);
+         if (mode_ == 9) prefetch_task(id);
+         else {
+             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
+@@ -1336,7 +1336,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
+         const uint32_t i = (uint32_t) ci;
+         const bool dg_task = diag_pool_on() && mode_ >= 5;
+         const int64_t dg_t0 = dg_task ? now_ns() : 0;
+-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
++        if (id >= 0) wstate_[(size_t) id].v.store(ci, std::memory_order_relaxed);
+         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
+         if (mode_ == 0) {
+             const ExpertJob& j = jobs_[i];
+diff --git a/engine/src/kernels/cuda/native_router.cu b/engine/src/kernels/cuda/native_router.cu
+index f425dc4..62fcc30 100644
+--- a/engine/src/kernels/cuda/native_router.cu
++++ b/engine/src/kernels/cuda/native_router.cu
+@@ -213,6 +213,69 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
+ //   - Scans k_scan = max(k2, K) experts in registers,
+ //   - Normalizes top-k1 weights by max(sum_{j < k2} p_(j), 2^-14),
+ //   - Zeroes weights for ranks k1..K-1.
++
++// PR #10 opt-in (STRATA_ROUTER_W32_NOSPILL=1, default OFF, ΔKLD=0):
++// Eliminates AMDGPU flat-scratch spill from dynamic `values[expert / 32]` indexing via unrolled
++// register select (`v_cndmask_b32`) and launches a single Wave32 for batch=1 (n_tok == 1).
++template <int NE, int K>
++__launch_bounds__(256, 4)
++__global__ void route_topk_nospill(const float* __restrict__ logits, int32_t* __restrict__ ids,
++                                   float* __restrict__ weights, int n_tok) {
++    constexpr int N = NE / 32;
++    const int tk = (int) blockIdx.x * (int) blockDim.y + (int) threadIdx.y;
++    if (tk >= n_tok) return;
++    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
++    const int lane = threadIdx.x;
++    float values[N];
++#pragma unroll
++    for (int i = 0; i < N; ++i) values[i] = logits[lane + i * 32];
++    __syncwarp();
++    float maximum = -INFINITY;
++#pragma unroll
++    for (int i = 0; i < N; ++i) maximum = max(maximum, values[i]);
++    maximum = warp_max(maximum);
++    float sum = 0.0f;
++#pragma unroll
++    for (int i = 0; i < N; ++i) {
++        values[i] = expf(values[i] - maximum);
++        sum += values[i];
++    }
++    const float reciprocal = 1.0f / warp_sum(sum);
++#pragma unroll
++    for (int i = 0; i < N; ++i) {
++        values[i] *= reciprocal;
++        if (__isnanf(values[i])) values[i] = -FLT_MAX;
++    }
++    float selected = 0.0f, selected_sum = 0.0f;
++    for (int rank = 0; rank < K; ++rank) {
++        float best = values[0];
++        int expert = lane;
++#pragma unroll
++        for (int i = 1; i < N; ++i) {
++            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
++        }
++#pragma unroll
++        for (int mask = 16; mask; mask >>= 1) {
++            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
++            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
++            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
++        }
++        if ((expert & 31) == lane) {
++            const int win_slot = expert >> 5;
++#pragma unroll
++            for (int i = 0; i < N; ++i) {
++                if (i == win_slot) values[i] = -INFINITY;
++            }
++            ids[rank] = expert;
++            selected_sum += best;
++        }
++        if (rank == lane) selected = best;
++    }
++    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
++    const float inverse_selected_sum = 1.0f / selected_sum;
++    if (lane < K) weights[lane] = selected * inverse_selected_sum;
++}
++
+ template <int NE, int K>
+ __launch_bounds__(256, 1)
+ __global__ void route_topk_decoupled(const float* __restrict__ logits, int32_t* __restrict__ ids,
+@@ -347,8 +410,22 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
+         route_topk_decoupled<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+             logits, ids, weights, n_tok, k1, k2);
+     } else {
+-        route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+-            logits, ids, weights, n_tok);
++        static const bool router_nospill = [] {
++            const char* e = std::getenv("STRATA_ROUTER_W32_NOSPILL");
++            return e && e[0] == '1';
++        }();
++        if (router_nospill) {
++            if (n_tok == 1) {
++                route_topk_nospill<256, 8><<<1, dim3(32, 1), 0, static_cast<cudaStream_t>(stream)>>>(
++                    logits, ids, weights, 1);
++            } else {
++                route_topk_nospill<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++                    logits, ids, weights, n_tok);
++            }
++        } else {
++            route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++                logits, ids, weights, n_tok);
++        }
+     }
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 9255482..0608bd6 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -2008,6 +2008,28 @@ __global__ void l2_prefetch_coalesced_kernel(const L2PrefetchSet s) {
+         asm volatile("" : "+v"(sink));
+     }
+ }
++
++// STRATA_L2_PF=3 (PR #10 opt-in, default OFF, ΔKLD=0):
++// True gfx1101 64 MiB Infinity Cache (MALL) allocating prefetch. Unlike `const volatile` (which lowers
++// to `glc=1 dlc=1` bypassing MALL on RDNA3), plain non-volatile loads anchored via inline asm emit
++// `dlc=0` cacheable loads that actually warm MALL/L2.
++__launch_bounds__(128, 4)
++__global__ void l2_prefetch_mall_gfx1101_kernel(const L2PrefetchSet s) {
++    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
++    const unsigned stride = gridDim.x * blockDim.x;
++    uint32_t sink = 0;
++    for (int r = 0; r < s.n; ++r) {
++        const unsigned long long n_lines = (s.bytes[r] + 127ull) >> 7;
++        const unsigned long long base = s.ptr[r];
++        for (unsigned long long ln = tid; ln < n_lines; ln += stride) {
++            const unsigned long long off = ln << 7;
++            if (off + 4ull <= s.bytes[r]) {
++                sink ^= *reinterpret_cast<const uint32_t*>(base + off);
++            }
++        }
++    }
++    asm volatile("" : "+v"(sink));
++}
+ #endif
+ }  // namespace
+ 
+@@ -2025,6 +2047,11 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
+     const unsigned blocks = (unsigned) std::max(1, std::min(blocks_env, 64));
+ #if defined(__HIPCC__)
+     static const int l2_pf_mode = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
++    if (l2_pf_mode == 3) {
++        l2_prefetch_mall_gfx1101_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
++        check("l2_prefetch_ranges");
++        return;
++    }
+     if (l2_pf_mode == 2) {
+         l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
+         check("l2_prefetch_ranges");
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index b7851fa..dba654e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8665,18 +8665,44 @@ def make_handler(svc: Service):
+             # headers are out, would end the stream with an empty 200.
+             stream_options = req.get("stream_options")
+             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
++            coalesce_first = os.environ.get("STRATA_SSE_COALESCE_FIRST", "0") == "1"
++            pending_first = None
+             try:
+                 for c in chunks:
+                     if c is None:
++                        if pending_first is not None:
++                            self.wfile.write(pending_first)
++                            pending_first = None
+                         self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                     elif split_usage and c.get("usage") is not None:
++                        if pending_first is not None:
++                            self.wfile.write(pending_first)
++                            pending_first = None
+                         head = {k: v for k, v in c.items() if k != "usage"}
+                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                 "choices": [], "usage": c["usage"]}
+                         for part in (head, tail):
+                             self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                     else:
+-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
++                        payload = b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n"
++                        if coalesce_first and pending_first is None:
++                            ch = c.get("choices") or []
++                            d0 = ch[0].get("delta") if ch else None
++                            if (isinstance(d0, dict) and d0.get("role") == "assistant"
++                                    and not d0.get("content") and not d0.get("reasoning_content")
++                                    and not d0.get("tool_calls") and ch[0].get("finish_reason") is None):
++                                pending_first = payload
++                                coalesce_first = False
++                                continue
++                            coalesce_first = False
++                        if pending_first is not None:
++                            self.wfile.write(pending_first + payload)
++                            pending_first = None
++                        else:
++                            self.wfile.write(payload)
++                    self.wfile.flush()
++                if pending_first is not None:
++                    self.wfile.write(pending_first)
+                     self.wfile.flush()
+                 self.wfile.write(b"data: [DONE]\n\n")
+             except OSError:
