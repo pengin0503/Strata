@@ -403,3 +403,17 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - **🥉 `STRATA_ATTN_RDNA3_DPP=1`**: `ja` **111.82 (+5.3%, `kld=0.000171` Gold)** / `code` 136.34 / `p16k` pf **3,961.36** / dec **145.09 (+1.5%, `kld=0.0`)** → **KEEP OPT-IN**
   - `STRATA_KV_Q8_RDNA3_WIDE=1` (`ja 111.29 / p16k 3,963.88`), `STRATA_MMVF_WAVE=1` (`ja 108.24`), `STRATA_DP4A_R2=1` (`ja 109.51`) → opt-in デフォルト OFF 維持。
 - **マイルストーン**: これで既存 PR 群（PR #10〜#19 / Wave 25 / Track 1〜4）の未適用・未実測アイテムの棚卸し・統合・実測がすべて完了！
+
+### 2026-12-06 Step 17 — 最終コンボ検証 & 最新ボトルネックプロファイル採取完了
+- 証拠: `K:\Strata\bench-results\step17_combo_profile.log`, `K:\Strata\bench-results\step17_combo_profile\p16k_timing.log`
+- **6 スイッチ全部盛りコンボ**: `ja 110.08 / code 132.75 / p16k 3,831`（`STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1` 単体より低下 → 推奨ベースは `SPLITK + IQ3S_MT1` を維持）。
+- **最新 16K Prefill 内訳 (`GPU timeline 4,060 ms`, `3,999.2 tok/s`)**:
+  - ① MoE `gemm gate/up` (+ fused down): **1,000 ms (24.6%)**
+  - ② Hyper-Connection 合計 (`hc write` 264 + `down+silu` 257 + `up` 228 + `inject` 105): **854 ms (21.0%)** ← 最大の未開拓ボトルネック
+  - ③ QSA 合計 (`attn` 494 + `proj` 213 + `select` 130): **837 ms (20.6%)**
+  - ④ GDN (`gdn` 461): **461 ms (11.4%)**
+  - `wait copy` (PCIe DMA 待ち): わずか **26 ms (0.6%)**（完全隠蔽済み）
+- **最新 32K Decode 内訳 (`ja_r1`, `16.0 ms/round`)**:
+  - ① `wait for rings` (GPU 40 層計算): **11.31 ms (70.7%)**
+  - ② `mtp` (ドラフト 1 層 × 2): **3.13 ms (19.6%)**
+  - ③ `pool` (CPU MoE): **1.44 ms (9.0%)**
