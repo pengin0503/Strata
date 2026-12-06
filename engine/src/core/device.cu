@@ -135,11 +135,92 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 #include <windows.h>
 #include <dxgi1_4.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
+#include <thread>
+
+#include "strata/core/kfd_quiet.hpp"
+#include "strata/core/pin_budget.hpp"
+#include "strata/core/progress.hpp"
 
 namespace strata::hip_compat {
 namespace {
+
+// Windows HIP (WDDM/SDMA) graceful exit teardown: CTRL_C_EVENT / CTRL_BREAK_EVENT / CTRL_CLOSE_EVENT /
+// CTRL_LOGOFF_EVENT / CTRL_SHUTDOWN_EVENT release verify GPU spin waits, drain the device (up to 3 s, safely inside
+// Windows' 5 s CTRL_CLOSE_EVENT timeout), and unregister all tracked pinned host arena ranges before exiting via
+// _Exit().  Prevents abrupt termination with active SDMA/Compute queues and multi-GiB pinned arenas from degrading
+// the WDDM/ROCm driver state until reboot (PROGRESS.md Step 5.9).  Set STRATA_WDDM_QUIET_EXIT=0 to disable.
+namespace wddm_quiet_exit {
+std::atomic<int> g_dev{0};
+std::atomic<int> g_count{0};
+std::atomic<bool> g_installed{false};
+
+BOOL WINAPI handler(DWORD ctrl_type) {
+    const int exit_code = (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? 130 : 143;
+    const int prev = g_count.fetch_add(1, std::memory_order_acq_rel);
+    if (strata::core::kfd_quiet::on_signal(prev) == strata::core::kfd_quiet::OnSignal::DefaultAction) {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(exit_code);
+    }
+    using clk = std::chrono::steady_clock;
+    const clk::time_point base = clk::now();
+    auto now = [&] { return std::chrono::duration<double>(clk::now() - base).count(); };
+    auto stop = [] {};
+    auto release = [](int ms) { return strata::core::release_gpu_waits_within(ms); };
+    auto drain = [](int ms) {
+        struct Shared {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+            bool ok = false;
+        };
+        auto sh = std::make_shared<Shared>();
+        const int dev = g_dev.load(std::memory_order_relaxed);
+        std::thread([sh, dev] {   // may never return on a hung GPU: the wait below is bounded
+            (void) hipSetDevice(dev);
+            const bool ok = hipDeviceSynchronize() == hipSuccess;
+            std::lock_guard<std::mutex> lk(sh->mu);
+            sh->done = true;
+            sh->ok = ok;
+            sh->cv.notify_all();
+        }).detach();
+        std::unique_lock<std::mutex> lk(sh->mu);
+        sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
+        return sh->done && sh->ok;
+    };
+    int ranges = 0;
+    auto unreg = [&] { ranges = strata::core::pin_unregister_all_tracked(); };
+    const strata::core::kfd_quiet::TeardownResult r =
+        strata::core::kfd_quiet::teardown(stop, release, drain, unreg, now, strata::core::kfd_quiet::kExitBoundS);
+    if (std::getenv("STRATA_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "strata trace: wddm quiet exit: ctrl %lu: waits released %s, device drained %s, %d arena ranges unregistered, %.0f ms\n",
+                     (unsigned long) ctrl_type, r.released ? "yes" : "no", r.drained ? "yes" : "no", ranges, now() * 1000.0);
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(exit_code);
+    return TRUE;
+}
+
+void install(int dev) {
+    g_dev.store(dev, std::memory_order_relaxed);
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) return;
+    const char* env = std::getenv("STRATA_WDDM_QUIET_EXIT");
+    if (env != nullptr && env[0] == '0') return;
+    if (SetConsoleCtrlHandler(handler, TRUE) && std::getenv("STRATA_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "strata trace: wddm quiet exit: console ctrl handler installed (drains GPU up to %.0f s and unregisters pinned arena)\n",
+                     strata::core::kfd_quiet::kExitBoundS);
+    }
+}
+}  // namespace wddm_quiet_exit
+
 IDXGIAdapter3* budget_adapter(int device) {
     constexpr int kMaxDevices = 16;
     static std::mutex mu;
@@ -169,6 +250,8 @@ IDXGIAdapter3* budget_adapter(int device) {
 }
 }  // namespace
 
+void install_wddm_quiet_exit(int dev) { wddm_quiet_exit::install(dev); }
+
 // #873 / #654: on some Windows setups the first hipMemGetInfo of a process fails with hipErrorInvalidValue because the ROCm
 // runtime has not finished initialising against the Adrenalin WDDM driver, and the first kernel launch after that
 // crashes (0xC0000005 in amdhip64_7.dll).  A hipFree(0) before the first query initialises the context, and one
@@ -176,7 +259,10 @@ IDXGIAdapter3* budget_adapter(int device) {
 // error, and a failure of the retry, are returned as they are (a real failure is never retried).
 static hipError_t first_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     static std::atomic<bool> warmed{false}, retried{false};
-    if (!warmed.exchange(true)) (void) hipFree(nullptr);
+    if (!warmed.exchange(true)) {
+        (void) hipFree(nullptr);
+        wddm_quiet_exit::install(strata::core::primary_device());
+    }
     hipError_t e = hipMemGetInfo(free_bytes, total_bytes);
     if (e == hipErrorInvalidValue && !retried.exchange(true)) {
         (void) hipGetLastError();
@@ -271,6 +357,9 @@ DeviceInfo device_info(int ordinal) {
     DeviceInfo d;
     d.ordinal = ordinal;
     check(cudaSetDevice(ordinal), "cudaSetDevice");
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    strata::hip_compat::install_wddm_quiet_exit(ordinal);
+#endif
 
     cudaDeviceProp p{};
     check(cudaGetDeviceProperties(&p, ordinal), "cudaGetDeviceProperties");

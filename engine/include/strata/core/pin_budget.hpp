@@ -24,12 +24,14 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -41,6 +43,9 @@ struct State {
     uint64_t sim_used = 0;
     uint64_t sim_peak = 0;
     std::map<const void*, uint64_t> sim_ptrs;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    std::vector<void*> registered_ptrs;   // host ranges registered via pin_register (for WDDM quiet exit teardown)
+#endif
     void* soft = nullptr;
     uint64_t soft_bytes = 0;
     void* hard = nullptr;
@@ -100,21 +105,79 @@ inline uint64_t soft_reserve_default_mib() {
 /// cudaHostRegister through the (test) budget.
 inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
     auto& s = pin_detail::st();
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    if (s.sim_budget == 0) {
+        const cudaError_t e = cudaHostRegister(p, bytes, flags);
+        if (e == cudaSuccess && p != nullptr) {
+            std::lock_guard<std::mutex> g(s.mu);
+            s.registered_ptrs.push_back(p);
+        }
+        return e;
+    }
+    std::lock_guard<std::mutex> g(s.mu);
+    if (s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
+    const cudaError_t e = cudaHostRegister(p, bytes, flags);
+    if (e == cudaSuccess) {
+        pin_detail::sim_charge(s, p, bytes);
+        if (p != nullptr) s.registered_ptrs.push_back(p);
+    }
+    return e;
+#else
     if (s.sim_budget == 0) return cudaHostRegister(p, bytes, flags);
     std::lock_guard<std::mutex> g(s.mu);
     if (s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaHostRegister(p, bytes, flags);
     if (e == cudaSuccess) pin_detail::sim_charge(s, p, bytes);
     return e;
+#endif
 }
 inline cudaError_t pin_unregister(void* p) {
     auto& s = pin_detail::st();
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    {
+        std::lock_guard<std::mutex> g(s.mu);
+        if (s.sim_budget != 0) pin_detail::sim_uncharge(s, p);
+        auto it = std::find(s.registered_ptrs.begin(), s.registered_ptrs.end(), p);
+        if (it != s.registered_ptrs.end()) s.registered_ptrs.erase(it);
+    }
+#else
     if (s.sim_budget != 0) {
         std::lock_guard<std::mutex> g(s.mu);
         pin_detail::sim_uncharge(s, p);
     }
+#endif
     return cudaHostUnregister(p);
 }
+
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+/// Windows HIP graceful exit teardown: drops the GPU driver's registration of every host range currently registered via
+/// pin_register (and releases any still-held headroom reserves) for a process that ends right after via _Exit().
+/// The arenas stay mapped; their destructors must not run after this call.  Returns the number of ranges unregistered.
+inline int pin_unregister_all_tracked() {
+    auto& s = pin_detail::st();
+    std::vector<void*> ptrs;
+    void* soft = nullptr;
+    void* hard = nullptr;
+    {
+        std::lock_guard<std::mutex> g(s.mu);
+        ptrs.swap(s.registered_ptrs);
+        soft = s.soft;
+        s.soft = nullptr;
+        s.soft_bytes = 0;
+        hard = s.hard;
+        s.hard = nullptr;
+        s.hard_bytes = 0;
+    }
+    int n = 0;
+    for (void* p : ptrs) {
+        if (p != nullptr && cudaHostUnregister(p) == cudaSuccess) ++n;
+    }
+    if (soft != nullptr) (void) cudaFreeHost(soft);
+    if (hard != nullptr) (void) cudaFreeHost(hard);
+    (void) cudaGetLastError();
+    return n;
+}
+#endif
 
 /// Take the reserves (call before the expert arena pins).  Never fails.
 inline void pin_reserve_take() {
