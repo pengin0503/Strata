@@ -32,7 +32,34 @@ namespace {
 
 constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
-uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
+uint64_t align_up(uint64_t n, uint64_t a) {
+    if (a <= 1 || n > UINT64_MAX - (a - 1)) return n;
+    return (n + a - 1) / a * a;
+}
+
+struct EventGuard {
+    std::vector<cudaEvent_t> ev;
+    explicit EventGuard(size_t n) : ev(n, nullptr) {}
+    bool create_all() {
+        for (auto& e : ev) {
+            if (cudaEventCreate(&e) != cudaSuccess) return false;
+        }
+        return true;
+    }
+    ~EventGuard() {
+        for (auto e : ev) {
+            if (e != nullptr) cudaEventDestroy(e);
+        }
+    }
+};
+
+void destroy_graph_array(cudaGraphExec_t*& arr, int64_t n) {
+    if (arr == nullptr) return;
+    for (int64_t i = 0; i < n; ++i)
+        if (arr[i] != nullptr) cudaGraphExecDestroy(arr[i]);
+    delete[] arr;
+    arr = nullptr;
+}
 
 /// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
 /// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
@@ -53,6 +80,7 @@ static uint64_t ple_hist_bytes() {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    if (layer_lo > layer_hi) layer_lo = layer_hi;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
@@ -75,6 +103,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                       int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    if (layer_lo > layer_hi) layer_lo = layer_hi;
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -112,8 +141,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0) {
+            session_release(s);
+            delete[] s.qsa_states;
+            s.qsa_states = nullptr;
             return 0;
+        }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -128,11 +161,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.owns_rope) {
+            strata::kernels::rope_table_release(q.cos_tab);
+            q.owns_rope = false;
         }
+    }
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -206,15 +241,10 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     if (layer_lo < 0) layer_lo = 0;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
     gr.posts = new cudaGraphExec_t[(size_t) g.n_layers]();
-    for (int64_t i = 0; i < g.n_layers; ++i) gr.posts[i] = nullptr;
     if (split) {
         gr.preA = new cudaGraphExec_t[(size_t) g.n_layers]();
         gr.preB = new cudaGraphExec_t[(size_t) g.n_layers]();
-        for (int64_t i = 0; i < g.n_layers; ++i) { gr.preA[i] = nullptr; gr.preB[i] = nullptr; }
-        for (int k = 0; k < 5; ++k) {
-            gr.preP[k] = new cudaGraphExec_t[(size_t) g.n_layers]();
-            for (int64_t i = 0; i < g.n_layers; ++i) gr.preP[k][i] = nullptr;
-        }
+        for (int k = 0; k < 5; ++k) gr.preP[k] = new cudaGraphExec_t[(size_t) g.n_layers]();
     }
     gr.split_captured = split;
     gr.n = 0;
@@ -237,6 +267,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
@@ -248,23 +279,26 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                                 : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
                                                   s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
                                                   half, stage_prefix);
-            if (!ok) {
-                err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
-                return false;
-            }
             cudaGraph_t graph = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
             cudaStreamDestroy(cs);
+            if (!ok) {
+                if (graph != nullptr) cudaGraphDestroy(graph);
+                err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
             if (ce != cudaSuccess) {
+                if (graph != nullptr) cudaGraphDestroy(graph);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
                 return false;
             }
-            if (cudaGraphInstantiate(out, graph, 0) != cudaSuccess) {
+            const cudaError_t ie = cudaGraphInstantiate(out, graph, 0);
+            cudaGraphDestroy(graph);
+            if (ie != cudaSuccess) {
                 err = "session_capture: instantiate failed at layer " + std::to_string(l);
                 return false;
             }
-            cudaGraphDestroy(graph);
             return true;
         };
         if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
@@ -340,14 +374,9 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     // every layer to read them before the next launch overwrote them, and a per-layer sync would report the
     // serialised time rather than the graph's.
     const int64_t n = g.n_layers;
-    std::vector<cudaEvent_t> ev((size_t) (n * 4));
-    for (auto& e : ev) {
-        if (cudaEventCreate(&e) != cudaSuccess) { err = "session_replay_stages: event create"; return false; }
-    }
-    struct Free {
-        std::vector<cudaEvent_t>* v;
-        ~Free() { for (auto& e : *v) cudaEventDestroy(e); }
-    } frees{&ev};
+    EventGuard events((size_t) (n * 4));
+    if (!events.create_all()) { err = "session_replay_stages: event create"; return false; }
+    auto& ev = events.ev;
 
     for (int64_t l = 0; l < n; ++l) {
         cudaEventRecord(ev[(size_t) (l * 4 + 0)], cs);
@@ -393,32 +422,26 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
 
-    cudaEvent_t a, b;
-    if (cudaEventCreate(&a) != cudaSuccess || cudaEventCreate(&b) != cudaSuccess) {
+    EventGuard events(2);
+    if (!events.create_all()) {
         err = "session_replay_stage_sweep: event create";
         return false;
     }
-    cudaEventRecord(a, cs);
+    cudaEventRecord(events.ev[0], cs);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const cudaError_t e = cudaGraphLaunch(gr.preP[k - 1][l], cs);
         if (e != cudaSuccess) {
-            cudaEventDestroy(a);
-            cudaEventDestroy(b);
             err = std::string("session_replay_stage_sweep: launch: ") + cudaGetErrorString(e);
             return false;
         }
     }
-    cudaEventRecord(b, cs);
+    cudaEventRecord(events.ev[1], cs);
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
-        cudaEventDestroy(a);
-        cudaEventDestroy(b);
         err = "session_replay_stage_sweep: sync";
         return false;
     }
     float v = 0;
-    cudaEventElapsedTime(&v, a, b);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
+    cudaEventElapsedTime(&v, events.ev[0], events.ev[1]);
     ms = (double) v;
     return true;
 }
@@ -440,20 +463,13 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
         err = "session_replay_stage_prefixes: could not save the residual";
         return false;
     }
-    std::vector<cudaEvent_t> ev((size_t) (n * 6));
-    bool ev_ok = true;
-    for (auto& e : ev) if (cudaEventCreate(&e) != cudaSuccess) { ev_ok = false; break; }
-    if (!ev_ok) {
-        for (auto& e : ev) cudaEventDestroy(e);
-        cudaFree(saved);
+    struct DevFree { float* p; ~DevFree() { cudaFree(p); } } dev_free{saved};
+    EventGuard events((size_t) (n * 6));
+    if (!events.create_all()) {
         err = "session_replay_stage_prefixes: event create";
         return false;
     }
-    struct Cleanup {
-        std::vector<cudaEvent_t>* v;
-        float* p;
-        ~Cleanup() { for (auto& e : *v) cudaEventDestroy(e); cudaFree(p); }
-    } cleanup{&ev, saved};
+    auto& ev = events.ev;
 
     double t[5] = {0, 0, 0, 0, 0};
     mixer_per_layer.assign((size_t) n, 0.0);
@@ -496,37 +512,12 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 }
 
 void session_graphs_free(SessionGraphs& gr) {
-    if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i) cudaGraphExecDestroy(gr.execs[i]);
-        delete[] gr.execs;
-    }
-    if (gr.posts) {
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.posts[i] != nullptr) cudaGraphExecDestroy(gr.posts[i]);
-        delete[] gr.posts;
-    }
-    if (gr.preA) {
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.preA[i] != nullptr) cudaGraphExecDestroy(gr.preA[i]);
-        delete[] gr.preA;
-    }
-    if (gr.preB) {
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.preB[i] != nullptr) cudaGraphExecDestroy(gr.preB[i]);
-        delete[] gr.preB;
-    }
-    for (int k = 0; k < 5; ++k) {
-        if (gr.preP[k] == nullptr) continue;
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.preP[k][i] != nullptr) cudaGraphExecDestroy(gr.preP[k][i]);
-        delete[] gr.preP[k];
-        gr.preP[k] = nullptr;
-    }
-    gr.preA = nullptr;
-    gr.preB = nullptr;
+    destroy_graph_array(gr.execs, gr.n);
+    destroy_graph_array(gr.posts, gr.n);
+    destroy_graph_array(gr.preA, gr.n);
+    destroy_graph_array(gr.preB, gr.n);
+    for (int k = 0; k < 5; ++k) destroy_graph_array(gr.preP[k], gr.n);
     gr.split_captured = false;
-    gr.posts = nullptr;
-    gr.execs = nullptr;
     gr.parts_dev = nullptr;
     gr.n = 0;
     gr.captured = false;
@@ -745,40 +736,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                 lerr = "session_loop: alesha-v3 R H2D failed at layer " + std::to_string(l);
                 return false;
             }
-            const cudaError_t le = cudaGraphLaunch(gr.execs[l], cs);
-            if (le != cudaSuccess) {
-                lerr = "session_loop: alesha-v3 launch pre[" + std::to_string(l) + "]: " + cudaGetErrorString(le);
-                return false;
-            }
-            cudaEventRecord(probe, cs);
-            const uint32_t want = ++expected;
-            bool rang = false;
-            volatile uint32_t* const seq = s.db->h_seq;
-            for (;;) {
-                const cudaError_t q = cudaEventQuery(probe);
-                if (!rang && *seq >= want) rang = true;
-                if (q == cudaSuccess) break;
-                if (q != cudaErrorNotReady) {
-                    lerr = "session_loop: alesha-v3 query at layer " + std::to_string(l) + ": " + cudaGetErrorString(q);
-                    return false;
-                }
-                if (rang) break;
-                STRATA_SPIN_PAUSE();
-            }
-            strata_load_fence();
-            if (!rang) {
-                lerr = "session_loop: alesha-v3 layer " + std::to_string(l) + " ended without ringing";
-                return false;
-            }
-            if (hits != nullptr) hits(user, cs, HitPhase::Launch, s.db->h_ids, k);
-            if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, k, y_miss);
-            cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
-            if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
-            const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
-            if (pe != cudaSuccess) {
-                lerr = "session_loop: alesha-v3 launch post[" + std::to_string(l) + "]: " + cudaGetErrorString(pe);
-                return false;
-            }
+            if (!run_gpu_layer(l, lerr)) return false;
             if (cudaMemcpyAsync(R_host, s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
                 cudaStreamSynchronize(cs) != cudaSuccess) {
                 lerr = "session_loop: alesha-v3 R D2H failed after layer " + std::to_string(l);
@@ -810,14 +768,12 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         }
     }
     {
-        const auto t0 = std::chrono::steady_clock::now();
         const cudaError_t le = cudaGraphLaunch(gr.execs[0], cs);
         if (le != cudaSuccess) {
             err = "session_loop: launch pre[0]: " + std::string(cudaGetErrorString(le));
             return false;
         }
         cudaEventRecord(probe, cs);
-        (void) t0;
     }
 
     for (int64_t l = 0; l < g.n_layers; ++l) {
