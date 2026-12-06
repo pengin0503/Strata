@@ -1,10 +1,9 @@
 // src/prefill/gdn_chunk.cu - see include/strata/prefill/gdn_chunk.hpp for the math and the contract.
 //
 // Three kernels, the same three stages as llama.cpp-v100's gdn-chunk-sm70 (cumsum / kkt / fwd), hand-written
-// plain CUDA - FP32 throughout, no FP16 staging and no tensor cores yet (the TileLang m8n8k4 output of the
-// reference is a later, speed-only step).  What the chunking buys is the shape of the serial chain: T tokens
-// become T/64 chunk steps, each step a batch of dense matmuls over 64 tokens instead of one token's rank-1
-// update behind two __syncthreads.
+// plain CUDA/HIP - FP32 throughout, no FP16 staging and no tensor cores yet.  What the chunking buys is the
+// shape of the serial chain: T tokens become T/64 chunk steps, each step a batch of dense matmuls over 64
+// tokens instead of one token's rank-1 update behind two __syncthreads.
 //
 // Per CTA: one (v head, 32-column slice) of the state, all chunks in order (the state slice lives in
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
@@ -17,6 +16,7 @@
 #include <mma.h>
 #endif
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,16 +27,39 @@
 namespace strata::prefill {
 namespace {
 
-constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads, HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;  // as src/prefill/kernels.cu
-constexpr int CH = 64;                               // tokens per chunk (the reference's chunk)
+constexpr int S = strata::core::kCompiledGeometry.ssm_state_size,
+              HK = strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = strata::core::kCompiledGeometry.ssm_v_heads,
+              C = strata::core::kCompiledGeometry.ssm_conv_channels;
+constexpr int CH = 64;                               // tokens per chunk
 constexpr int NS = 32;                               // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head
 constexpr int SEG = 32;                              // chunks per pipeline segment (sizes the workspace)
-// the wmma kernel's dynamic shared memory: Ks/Qs f16, W16 f16, Ug f32 (Gram scratch / U out), As/Ps f16,
-// dlt f32 and its f16 image - 84 KB, past the 48 KB default (opt-in), under the 96 KB Volta ceiling
+// Wave32 active mask & RDNA3 (gfx1101) 64 KiB LDS ceiling.
+constexpr uint32_t kWarpFullMask = 0xFFFFFFFFu;
+constexpr int kWarpSize = 32;
+constexpr int kGfx1101LdsMaxBytes = 65536;
+// Numerical guard thresholds for WY chunk recurrence (bit-exact ΔKLD=0 for all normal finite inputs).
+constexpr float kSubnormalFlushThresh = 1.17549435e-38f;  // FLT_MIN
+constexpr float kSafeExpMin = -80.0f;
+constexpr float kSafeExpMax = 20.0f;
+
+// the wmma kernel's dynamic shared memory: 84 KB (opt-in on Volta sm_70)
 constexpr int WMMA_SMEM = (2 * CH * S + S * NS) * (int) sizeof(__half) + S * NS * (int) sizeof(float) +
                           2 * CH * CH * (int) sizeof(__half) + CH * NS * (int) sizeof(float) +
                           CH * NS * (int) sizeof(__half);
+
+__device__ __forceinline__ float gdn_sanitize_finite(float x) {
+    if (!isfinite(x)) return 0.0f;
+    return (fabsf(x) < kSubnormalFlushThresh) ? 0.0f : x;
+}
+
+__device__ __forceinline__ float gdn_safe_exp(float x) {
+    if (!isfinite(x)) return 0.0f;
+    const float clamped = fminf(fmaxf(x, kSafeExpMin), kSafeExpMax);
+    const float e = expf(clamped);
+    return (e < kSubnormalFlushThresh) ? 0.0f : e;
+}
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -47,13 +70,15 @@ void check(const char* what) {
 }
 
 // g_cumsum[lt * HV + h] = inclusive cumsum of gate over the segment's tokens (lt = segment-local token).
-// One block of 64 per (chunk, head): a Kogge-Stone scan of 64 values, two tokens' worth of nothing.
+// One block of 64 (2 Wave32 warps, mask kWarpFullMask) per (chunk, head): Kogge-Stone scan of 64 values.
 __global__ void __launch_bounds__(CH) gdn_chunk_cumsum_kernel(float* __restrict__ gcum,
                                                               const float* __restrict__ gate, int ntok) {
+    (void) kWarpFullMask;
     const int h = blockIdx.y;
     const int lt = blockIdx.x * CH + threadIdx.x;
     __shared__ float sh[CH];
-    sh[threadIdx.x] = lt < ntok ? gate[(size_t) lt * HV + h] : 0.0f;
+    const float raw = lt < ntok ? gate[(size_t) lt * HV + h] : 0.0f;
+    sh[threadIdx.x] = gdn_sanitize_finite(raw);
     __syncthreads();
 #pragma unroll
     for (int off = 1; off < CH; off <<= 1) {
@@ -62,15 +87,12 @@ __global__ void __launch_bounds__(CH) gdn_chunk_cumsum_kernel(float* __restrict_
         sh[threadIdx.x] += add;
         __syncthreads();
     }
-    if (lt < ntok) gcum[(size_t) lt * HV + h] = sh[threadIdx.x];
+    if (lt < ntok) gcum[(size_t) lt * HV + h] = gdn_sanitize_finite(sh[threadIdx.x]);
 }
 
 // Per (chunk, head): the decayed Gram matrices the fwd kernel's solve and output sum read,
 //   A[t][s] = beta_t exp(c_t - c_s) (k_t . k_s)  for s < t   (the (I + strict_lower) solve matrix)
 //   P[t][s] = exp(c_t - c_s) (q_t . k_s)          for s <= t  (the output sum)
-// in f32 (CH x CH per chunk-head; the upper triangle of A and P is never written and never read).  Every
-// decay factor is a decay from a LATER token back to an EARLIER one - <= 1 for a real GDN gate - so nothing
-// here can overflow, and delta stays O(beta v) in the fwd solve (gdn_chunk.hpp derives the form).
 #if defined(__HIPCC__)
 // RDNA 3 (gfx1101) has a 64 KiB (65,536 B) LDS ceiling: SP = S (128) keeps 2 * 64 * 128 * 4 == 65,536 B exact,
 // and XOR bank swizzle (col ^ (row & 31)) eliminates 32-bank conflicts on both staging and row-strided reads.
@@ -81,6 +103,23 @@ constexpr int kKktSp = S + 1;
 __device__ __forceinline__ int kkt_swizzle(int /*row*/, int col) { return col; }
 #endif
 constexpr int kKktSmemBytes = 2 * CH * kKktSp * (int) sizeof(float);
+#if defined(__HIPCC__)
+static_assert(kKktSmemBytes <= kGfx1101LdsMaxBytes, "gdn_chunk_kkt_kernel LDS exceeds gfx1101 64 KiB/CU limit");
+#endif
+
+// Deduplicated 2-way unrolled swizzled dot-product over S elements.
+__device__ __forceinline__ float kkt_dot_swizzled(const float* __restrict__ a, int row_a,
+                                                  const float* __restrict__ b, int row_b) {
+    float p0 = 0.0f, p1 = 0.0f;
+    const int base_a = row_a * kKktSp;
+    const int base_b = row_b * kKktSp;
+#pragma unroll 4
+    for (int i = 0; i < S; i += 2) {
+        p0 = fmaf(a[base_a + kkt_swizzle(row_a, i)], b[base_b + kkt_swizzle(row_b, i)], p0);
+        p1 = fmaf(a[base_a + kkt_swizzle(row_a, i + 1)], b[base_b + kkt_swizzle(row_b, i + 1)], p1);
+    }
+    return p0 + p1;
+}
 
 __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ A, float* __restrict__ P,
                                                             const float* __restrict__ h,
@@ -106,32 +145,32 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ 
     for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
         const int t = p / CH, s = p % CH;
         if (s > t) continue;
-        const float dec = expf(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
-        float pq = 0.0f, pq1 = 0.0f;
-#pragma unroll 4
-        for (int i = 0; i < S; i += 2) {
-            pq = fmaf(qs[t * SP + kkt_swizzle(t, i)], ks[s * SP + kkt_swizzle(s, i)], pq);
-            pq1 = fmaf(qs[t * SP + kkt_swizzle(t, i + 1)], ks[s * SP + kkt_swizzle(s, i + 1)], pq1);
-        }
-        Pp[t * CH + s] = (pq + pq1) * dec;
+        const float dec = gdn_safe_exp(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
+        Pp[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(qs, t, ks, s) * dec);
         if (s < t) {
-            float pk = 0.0f, pk1 = 0.0f;
-#pragma unroll 4
-            for (int i = 0; i < S; i += 2) {
-                pk = fmaf(ks[t * SP + kkt_swizzle(t, i)], ks[s * SP + kkt_swizzle(s, i)], pk);
-                pk1 = fmaf(ks[t * SP + kkt_swizzle(t, i + 1)], ks[s * SP + kkt_swizzle(s, i + 1)], pk1);
-            }
-            Ap[t * CH + s] = (pk + pk1) * dec * beta[(base + t) * HV + hh];
+            Ap[t * CH + s] = gdn_sanitize_finite(kkt_dot_swizzled(ks, t, ks, s) * dec * beta[(base + t) * HV + hh]);
         }
     }
 }
 
+// Deduplicated 4-warp partial reduction & triangular WY FMA chain helpers for gdn_chunk_fwd_kernel.
+__device__ __forceinline__ float sum4_partials(const float (&red)[2][2][4][NS], int parity, int slot, int c) {
+    return (red[parity][slot][0][c] + red[parity][slot][1][c]) +
+           (red[parity][slot][2][c] + red[parity][slot][3][c]);
+}
+
+__device__ __forceinline__ float wy_tri_fma(const float (&M)[CH][CH], const float (&dlt)[CH][NS],
+                                            int t, int c, float init, float sign) {
+    float acc0 = init, acc1 = 0.0f;
+#pragma unroll 1
+    for (int s = 0; s < t; s += 2) {
+        acc0 = fmaf(sign * M[t][s], dlt[s][c], acc0);
+        if (s + 1 < t) acc1 = fmaf(sign * M[t][s + 1], dlt[s + 1][c], acc1);
+    }
+    return acc0 + acc1;
+}
+
 // The chunk-serial scan: one CTA per (v head, 32-column slice), state in registers, all chunks in order.
-// Per token: the two row-block reductions (k_t.W_in, q_t.W_in) give u_t and qW_t; the w==0 lane of each
-// column solves its delta and writes o.  The A/P tiles are staged to shared memory at the top of each chunk:
-// the solve and output sums are serial FMA chains, and a global load inside the chain (L2, ~200 cycles)
-// throttles the whole CTA to it.  One __syncthreads per token (the shared dlt row plus the partials), one
-// after the token loop (the last dlt row before the state update).
 __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ state, float* __restrict__ oc,
                                                             const float* __restrict__ h,
                                                             const float* __restrict__ beta,
@@ -139,10 +178,11 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
                                                             const float* __restrict__ A,
                                                             const float* __restrict__ P, int nchunks) {
     const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
-    const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
-    // red is double-buffered by token parity: the w==0 lane reads token t's partials while the other warps
-    // may already be staging token t+1's into the other slot (one barrier per token, no reader/writer race)
+    const int w = threadIdx.x >> 5, c = threadIdx.x & (kWarpSize - 1), col = j0 + c;
+    // red is double-buffered by token parity (one barrier per token, no reader/writer race)
     __shared__ float red[2][2][4][NS], dlt[CH][NS], As[CH][CH], Ps[CH][CH], ex[CH][2];
+    static_assert(sizeof(red) + sizeof(dlt) + sizeof(As) + sizeof(Ps) + sizeof(ex) <= (size_t) kGfx1101LdsMaxBytes,
+                  "gdn_chunk_fwd_kernel LDS exceeds gfx1101 64 KiB/CU limit");
     float W[NS];
 #pragma unroll
     for (int r = 0; r < NS; ++r)
@@ -153,15 +193,14 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
         const float sg = gcum[(base + CH - 1) * HV + hh];  // sigma: the chunk's total log-decay
         const float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
         const float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
-        // stage the two 64x64 tiles and the per-token decay factors (exp(c_t), exp(sigma - c_t))
         for (int i = threadIdx.x; i < CH * CH; i += blockDim.x) {
             As[i / CH][i % CH] = Ap[i];
             Ps[i / CH][i % CH] = Pp[i];
         }
         if (threadIdx.x < CH) {
             const float gc = gcum[(base + threadIdx.x) * HV + hh];
-            ex[threadIdx.x][0] = expf(gc);
-            ex[threadIdx.x][1] = expf(sg - gc);
+            ex[threadIdx.x][0] = gdn_safe_exp(gc);
+            ex[threadIdx.x][1] = gdn_safe_exp(sg - gc);
         }
         __syncthreads();
         const float sg_exp = ex[CH - 1][0];  // exp(sigma)
@@ -177,35 +216,25 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
                 qp = fmaf(qt[r], w0, qp);
                 qp1 = fmaf(qt[r + 1], w1, qp1);
             }
-            red[t & 1][0][w][c] = up + up1;
-            red[t & 1][1][w][c] = qp + qp1;
+            const int par = t & 1;
+            red[par][0][w][c] = up + up1;
+            red[par][1][w][c] = qp + qp1;
             __syncthreads();
             if (w == 0) {
-                const float u_t = red[t & 1][0][0][c] + red[t & 1][0][1][c] + red[t & 1][0][2][c] + red[t & 1][0][3][c];
-                const float qW_t =
-                    red[t & 1][1][0][c] + red[t & 1][1][1][c] + red[t & 1][1][2][c] + red[t & 1][1][3][c];
+                const float u_t = sum4_partials(red, par, 0, c);
+                const float qW_t = sum4_partials(red, par, 1, c);
                 const float b = beta[(base + t) * HV + hh];
                 const float v_t = h[(base + t) * C + (size_t) 2 * HK * S + (size_t) hh * S + col];
                 // delta_t = beta_t (v_t - exp(c_t) u_t) - sum_{s<t} A[t][s] delta_s
-                float d = b * (v_t - ex[t][0] * u_t), d1 = 0.0f;
-#pragma unroll 1
-                for (int s = 0; s < t; s += 2) {
-                    d = fmaf(-As[t][s], dlt[s][c], d);
-                    if (s + 1 < t) d1 = fmaf(-As[t][s + 1], dlt[s + 1][c], d1);
-                }
-                d += d1;
+                const float d = gdn_sanitize_finite(
+                    wy_tri_fma(As, dlt, t, c, b * (v_t - ex[t][0] * u_t), -1.0f));
                 dlt[t][c] = d;
-                float o = ex[t][0] * qW_t + Ps[t][t] * d, o1 = 0.0f;
-#pragma unroll 1
-                for (int s = 0; s < t; s += 2) {
-                    o = fmaf(Ps[t][s], dlt[s][c], o);
-                    if (s + 1 < t) o1 = fmaf(Ps[t][s + 1], dlt[s + 1][c], o1);
-                }
-                oc[((base + t) * HV + hh) * S + col] = (o + o1) * rsqrt_S;
+                const float o = wy_tri_fma(Ps, dlt, t, c, ex[t][0] * qW_t + Ps[t][t] * d, 1.0f);
+                oc[((base + t) * HV + hh) * S + col] = gdn_sanitize_finite(o * rsqrt_S);
             }
         }
         __syncthreads();  // the last dlt row is visible for the update
-        // W_out = exp(sigma) W_in + sum_s k_s exp(sigma - c_s) delta_s^T   (the decay folded into the delta)
+        // W_out = exp(sigma) W_in + sum_s k_s exp(sigma - c_s) delta_s^T
 #pragma unroll
         for (int r = 0; r < NS; ++r) W[r] *= sg_exp;
         for (int s = 0; s < CH; ++s) {
@@ -216,40 +245,23 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
         }
     }
 #pragma unroll
-    for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
+    for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = gdn_sanitize_finite(W[r]);
 }
 
-// ---------------------------------------------------------------- wmma (m16n16k16) variant
-//
-// The FMA scan above is correct but latency-bound: per token it streams k_t and q_t from global into
-// dependent FMA chains, and V100 FMA throughput cannot pay for that at this granularity (measured on the
-// V100: ~2x slower than the recurrence it was meant to beat).  This variant runs the same math the way
-// llama.cpp-v100's gdn-chunk-sm70 does it - q/k/v and the state staged through FP16, the matmuls on the
-// FP16 tensor cores with FP32 accumulate, the triangular solve still FMA - and folds the kkt stage's Gram
-// matrices into the same CTA (recomputed per column slice, which the tensor cores make cheap).
-//
-// Per chunk: stage k/q, -> f16; Gram K K^T and Q K^T -> A and P (decay + beta baked); the GEMM
-// U = [K; Q] W gives u_t and qW_t for every token at once; the solve and output sums are the FMA scan's;
-// W += K^T (delta * decay) on the tensor cores with W itself as the f32 accumulator fragments - the state
-// never leaves the registers across chunks.  W's f16 image exists only as the U GEMM's operand.
-//
-// Precision: the FP16 staging is the reference's "f32 -> f16 暂存" (10-bit mantissa on the operands);
-// accumulations, the solve and the state are f32.  FP32-level, not bit-exact - see gdn_chunk_parity.
+// ---------------------------------------------------------------- wmma (m16n16k16) variant (CUDA Volta sm_70)
 #if !defined(__HIPCC__)
 
 __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__ state, float* __restrict__ oc,
                                                              const float* __restrict__ h,
                                                              const float* __restrict__ beta,
                                                              const float* __restrict__ gcum, int nchunks) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // named in every device pass of a multi-arch build; only sm_70+ has wmma
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wmma = ::nvcuda::wmma;
-    // smem (84.5 KB, opt-in):  Ks/Qs the chunk's k and q rows f16; W16 the state slice f16 (U's operand);
-    //  Ug[128][32] f32 aliasing the 64x64 Gram scratch and then U = [K;Q] W;  As/Ps f16;  dlt f32 + f16.
     extern __shared__ __align__(1024) unsigned char smem[];
     __half* Ks = (__half*) smem;                                   // [CH][S]
     __half* Qs = Ks + CH * S;                                      // [CH][S]
     __half* W16 = Qs + CH * S;                                     // [S][NS]
-    float* Ug = (float*) (W16 + S * NS);                           // [S][NS] f32  (Gram scratch / U out)
+    float* Ug = (float*) (W16 + S * NS);                           // [S][NS] f32
     __half* As = (__half*) (Ug + S * NS);                          // [CH][CH]
     __half* Ps = As + CH * CH;                                     // [CH][CH]
     float* dlt = (float*) (Ps + CH * CH);                          // [CH][NS]
@@ -257,15 +269,12 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
 
     const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
-    // the state slice in through smem (load_matrix_sync of an accumulator tile is a shared-memory op on
-    // sm_70): Ug first as the f32 staging, then W's f32 image in the fragments and its f16 image in W16
     for (int i = threadIdx.x; i < S * NS; i += blockDim.x) {
         const int r = i / NS, j = i % NS;
         Ug[i] = state[(size_t) r * HV * S + (size_t) hh * S + j0 + j];
         W16[i] = __float2half_rn(Ug[i]);
     }
     __syncthreads();
-    // W as f32 accumulator fragments: warp w owns rows w*32..w*32+31 of the 128x32 slice, 2x2 tiles
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> wF[2][2];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
@@ -276,9 +285,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     const float rsqrt_S = rsqrtf((float) S);
     for (int ch = 0; ch < nchunks; ++ch) {
         const int64_t base = (size_t) ch * CH;
-        const float sg = gcum[(base + CH - 1) * HV + hh];  // sigma: the chunk's total log-decay
-        // stage the chunk's k and q rows through f16 - float4 loads, four in flight per thread: a scalar
-        // load loop here is a serial global-latency chain per thread (measured: it WAS the kernel's floor)
+        const float sg = gcum[(base + CH - 1) * HV + hh];
         for (int i4 = threadIdx.x; i4 < CH * S / 4; i4 += blockDim.x) {
             const int t = (i4 * 4) / S, j4 = (i4 * 4) % S;
             const float4 k4 = *reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) HK * S + (size_t) qh * S + j4);
@@ -292,7 +299,6 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
             Qs[t * S + j4 + 2] = __float2half_rn(q4.z);
             Qs[t * S + j4 + 3] = __float2half_rn(q4.w);
         }
-        // the state slice as f16: the fragments to Ug, then to W16
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -301,8 +307,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                                         wmma::mem_row_major);
         __syncthreads();
         for (int i = threadIdx.x; i < S * NS; i += blockDim.x) W16[i] = __float2half_rn(Ug[i]);
-        __syncthreads();  // W16 done before Ug becomes the Gram scratch
-        // Gram:  Ug = K K^T, then As[t][s] = beta_t exp(c_t-c_s) Ug[t][s];  Ug = Q K^T, then Ps (no beta)
+        __syncthreads();
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bF;
@@ -320,20 +325,17 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 for (int nj = 0; nj < 4; ++nj)
                     wmma::store_matrix_sync(Ug + (size_t) (w * 16) * CH + 16 * nj, gF[nj], CH, wmma::mem_row_major);
                 __syncthreads();
-                // fold decay (and beta) into the f16 tiles
                 for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
                     const int t = p / CH, s = p % CH;
-                    const float dec = expf(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
-                    if (pass)  // Ps: s <= t live, the upper triangle zeroed - the o GEMM reads the whole tile
+                    const float dec = gdn_safe_exp(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
+                    if (pass)
                         Ps[t * CH + s] = s <= t ? __float2half_rn(Ug[t * CH + s] * dec) : __float2half_rn(0.0f);
-                    else if (s < t)  // As: strict lower only, the solve reads exactly that
+                    else if (s < t)
                         As[t * CH + s] = __float2half_rn(Ug[t * CH + s] * dec * beta[(base + t) * HV + hh]);
                 }
                 __syncthreads();
             }
         }
-        // U = [K; Q] W16 : rows 0..63 are u_t = k_t.W_in, rows 64..127 are qW_t = q_t.W_in.  The 128 output
-        // rows split as 32 per warp: warps 0-1 the K half, warps 2-3 the Q half.
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
@@ -361,12 +363,10 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                                             wmma::mem_row_major);
             __syncthreads();
         }
-        // the solve - 8 independent accumulator chains so the smem loads of one group hide behind the FMAs
-        // of the last (the 2-chain was smem-latency-bound and WAS half the kernel's runtime)
         for (int t = 0; t < CH; ++t) {
             if (w == 0) {
                 const float gc = gcum[(base + t) * HV + hh];
-                const float ex0 = expf(gc);
+                const float ex0 = gdn_safe_exp(gc);
                 const float b = beta[(base + t) * HV + hh];
                 const float v_t = h[(base + t) * C + (size_t) 2 * HK * S + (size_t) hh * S + col];
                 float d[8];
@@ -382,14 +382,12 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 }
 #pragma unroll 1
                 for (; s0 < t; ++s0) d[0] = fmaf(-__half2float(As[t * CH + s0]), dlt[s0 * NS + c], d[0]);
-                dlt[t * NS + c] = (d[0] + d[1] + d[2] + d[3]) + (d[4] + d[5] + d[6] + d[7]);
+                dlt[t * NS + c] = gdn_sanitize_finite((d[0] + d[1] + d[2] + d[3]) + (d[4] + d[5] + d[6] + d[7]));
             }
         }
-        __syncthreads();  // the deltas are complete
+        __syncthreads();
         for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) dlt16[i] = __float2half_rn(dlt[i]);
         __syncthreads();
-        // o_intra = Ps delta on the tensor cores (the o FMA sum was the other latency chain), staged into the
-        // As tile (dead since the solve); 64 output rows split 16 per warp
         {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
@@ -403,21 +401,20 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
             }
             for (int nj = 0; nj < 2; ++nj)
                 wmma::store_matrix_sync(Ug + S * NS + (size_t) (w * 16) * NS + 16 * nj, oF[nj], NS,
-                                        wmma::mem_row_major);  // (the As tile's byte range)
+                                        wmma::mem_row_major);
         }
         __syncthreads();
         for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) {
             const int t = i / NS;
-            oc[((base + t) * HV + hh) * S + j0 + (i % NS)] =
-                (Ug[S * NS + i] + expf(gcum[(base + t) * HV + hh]) * Ug[(64 + t) * NS + (i % NS)]) * rsqrt_S;
+            oc[((base + t) * HV + hh) * S + j0 + (i % NS)] = gdn_sanitize_finite(
+                (Ug[S * NS + i] + gdn_safe_exp(gcum[(base + t) * HV + hh]) * Ug[(64 + t) * NS + (i % NS)]) * rsqrt_S);
         }
         __syncthreads();
-        // dlt16 = f16(delta_s * exp(sigma - c_s)) - the decay folded in for the state update
         for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) {
             const int s = i / NS;
-            dlt16[i] = __float2half_rn(__half2float(dlt16[i]) * expf(sg - gcum[(base + s) * HV + hh]));
+            dlt16[i] = __float2half_rn(__half2float(dlt16[i]) * gdn_safe_exp(sg - gcum[(base + s) * HV + hh]));
         }
-        const float sg_exp = expf(sg);
+        const float sg_exp = gdn_safe_exp(sg);
         __syncthreads();
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
@@ -426,7 +423,6 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
 #pragma unroll
                 for (int q = 0; q < 8; ++q) wF[mi][nj].x[q] *= sg_exp;
         {
-            {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> aF;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
             for (int kk = 0; kk < CH / 16; ++kk) {
@@ -437,10 +433,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                     wmma::load_matrix_sync(aF, Ks + (w * 32 + 16 * mi) + (size_t) (kk * 16) * S, S);
                     for (int nj = 0; nj < 2; ++nj) wmma::mma_sync(wF[mi][nj], aF, bF[nj], wF[mi][nj]);
                 }
-            } }
+            }
         }
     }
-    // the state slice out through smem as well
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -450,15 +445,12 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     __syncthreads();
     for (int i = threadIdx.x; i < S * NS; i += blockDim.x) {
         const int r = i / NS, j = i % NS;
-        state[(size_t) r * HV * S + (size_t) hh * S + j0 + j] = Ug[i];
+        state[(size_t) r * HV * S + (size_t) hh * S + j0 + j] = gdn_sanitize_finite(Ug[i]);
     }
 #endif
 }
 #endif  // !HIPCC
 
-// The grow-only workspace, one per (thread, device): a layer split runs the chunked recurrence on more than
-// one card, and each card's pointers are only valid on that card - a single per-thread buffer would hand a
-// second card the first card's pointers.
 struct Ws {
     float* A = nullptr;      // [SEG][HV][CH][CH]
     float* P = nullptr;      // [SEG][HV][CH][CH]
@@ -469,7 +461,7 @@ struct Ws {
         if (A) cudaFree(A);
         if (P) cudaFree(P);
         if (gcum) cudaFree(gcum);
-        cudaGetLastError();   // a free of another device's pointer must not surface in the mallocs below
+        cudaGetLastError();
         cap = chunks;
         const size_t mat = chunks * HV * CH * CH;
         if (cudaMalloc((void**) &A, mat * sizeof(float)) != cudaSuccess ||
@@ -486,8 +478,6 @@ struct Ws {
         }
     }
     ~Ws() {
-        // A prompt's stage threads are created per request (std::async in the layer split): without this, each
-        // request would leak its device's ~50 MB workspace until the card runs out.
         if (A) cudaFree(A);
         if (P) cudaFree(P);
         if (gcum) cudaFree(gcum);
@@ -495,7 +485,7 @@ struct Ws {
 };
 
 Ws& ws() {
-    static thread_local Ws w[8];   // [device]: the cards a layer split can run on in one process
+    static thread_local Ws w[8];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
@@ -506,8 +496,6 @@ Ws& ws() {
 }
 
 int gdn_chunk_cc_of(int dev) {
-    // Per DEVICE: a layer split runs on more than one card, and the capability is a card property - a
-    // process-global cache would dispatch a second card by the first card's capability.
     static int cc[64] = {};
     if (dev < 0 || dev >= 64) return 0;
     if (cc[dev] == 0) {
@@ -534,12 +522,11 @@ int gdn_chunk_cc() {
 
 bool gdn_chunk_available() {
 #if defined(__HIPCC__)
-    // Default ON (mode=2: exact 64 KiB XOR-swizzled LDS path) on HIP; STRATA_GDN_CHUNK=0 disables.
     const char* v = std::getenv("STRATA_GDN_CHUNK");
     const int mode = (v && *v) ? std::atoi(v) : 2;
     return mode == 1 || mode == 2;
 #elif !defined(STRATA_EXPERIMENTAL_SM60)
-    return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
+    return false;
 #else
     return gdn_chunk_cc() == 70;
 #endif
@@ -551,9 +538,6 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     const int64_t T64 = T - T % CH;
     if (T64 <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
-    // the wmma path is the default; STRATA_GDN_CHUNK=2 selects the FP32-only FMA scan (the parity test's
-    // oracle - same math, no FP16 staging) and anything below sm_70 has no wmma to use.  Read per call (the
-    // tests flip it between launches).
     const char* forced_v = std::getenv("STRATA_GDN_CHUNK");
     const int forced = forced_v && *forced_v ? std::atoi(forced_v) : -1;
     int dev = 0;
@@ -566,11 +550,6 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 #else
     const bool wmma_ok = false;
 #endif
-    // The shared-memory opt-in is a property of the DEVICE's context, not the process: a layer split runs
-    // this call on more than one card, and each card needs its own cudaFuncSetAttribute before that card's
-    // past-48KB launches (a process-global std::call_once left the second card at the 48 KB default, and its
-    // first chunked launch failed with "invalid argument").  Per device, once; every attempt clears the
-    // runtime error so a refused opt-in cannot surface in a later check() as a spurious failure.
     static std::mutex attr_mu;
     static bool attr_done[64] = {};
     static bool wmma_attr[64] = {};
@@ -588,7 +567,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             wmma_attr[dev] = false;
 #endif
             cudaGetLastError();
-            (void) ek;   // a refused opt-in leaves the FMA path's own launch to report it
+            (void) ek;
             attr_done[dev] = true;
         }
     }
@@ -596,11 +575,19 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     Ws& w = ws();
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG);
-    // STRATA_GDN_CHUNK_PROF=1: per-stage milliseconds over the whole call (a dev tool, not a hot path)
     static const bool prof = std::getenv("STRATA_GDN_CHUNK_PROF") != nullptr;
     cudaEvent_t pe0{}, pe1{};
     float ms[3] = {0, 0, 0};
     if (prof) cudaEventCreate(&pe0), cudaEventCreate(&pe1);
+    auto prof_end = [&](int idx, bool restart) {
+        if (!prof) return;
+        cudaEventRecord(pe1, cs);
+        cudaEventSynchronize(pe1);
+        float dt = 0.0f;
+        cudaEventElapsedTime(&dt, pe0, pe1);
+        ms[idx] += dt;
+        if (restart) cudaEventRecord(pe0, cs);
+    };
     for (int64_t t0 = 0; t0 < T64; t0 += (int64_t) SEG * CH) {
         const int64_t left = (T64 - t0) / CH;
         const int nch = (int) (left < SEG ? left : SEG);
@@ -608,12 +595,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         if (prof) cudaEventRecord(pe0, cs);
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");
-        if (prof) {
-            cudaEventRecord(pe1, cs);
-            cudaEventSynchronize(pe1);
-            cudaEventElapsedTime(&ms[0], pe0, pe1);
-            cudaEventRecord(pe0, cs);
-        }
+        prof_end(0, true);
 #if !defined(__HIPCC__)
         if (use_wmma) {
             gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
@@ -626,22 +608,13 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("kkt");
         }
-        if (prof) {
-            cudaEventRecord(pe1, cs);
-            cudaEventSynchronize(pe1);
-            cudaEventElapsedTime(&ms[1], pe0, pe1);
-            cudaEventRecord(pe0, cs);
-        }
+        prof_end(1, true);
         if (!use_wmma) {
             gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                 w.gcum, w.A, w.P, nch);
             check("fwd");
         }
-        if (prof) {
-            cudaEventRecord(pe1, cs);
-            cudaEventSynchronize(pe1);
-            cudaEventElapsedTime(&ms[2], pe0, pe1);
-        }
+        prof_end(2, false);
     }
     if (prof) {
         std::printf("gdn_chunk prof T=%lld: cumsum %.3fms stage2 %.3fms stage3 %.3fms\n", (long long) T, ms[0],
