@@ -8,8 +8,26 @@
 
 namespace strata::kernels::cpu {
 namespace {
+
 HadamardSpec g_spec;
+
+// In-place normalized fast Walsh-Hadamard transform (Sylvester order: (-1)^popcount(r & c) / sqrt(block)).
+inline void fwht_butterfly_block(float* v, int block, float scale) {
+    for (int len = 1; len < block; len <<= 1) {
+        for (int i = 0; i < block; i += len << 1) {
+            float* a = v + i;
+            float* b = a + len;
+            for (int j = 0; j < len; ++j) {
+                const float x0 = a[j], x1 = b[j];
+                a[j] = x0 + x1;
+                b[j] = x0 - x1;
+            }
+        }
+    }
+    for (int i = 0; i < block; ++i) v[i] *= scale;
 }
+
+}  // namespace
 
 const HadamardSpec& hadamard_spec() { return g_spec; }
 void hadamard_set(HadamardSpec h) { g_spec = std::move(h); }
@@ -20,6 +38,7 @@ const float* hadamard_signs(int width) {
 }
 
 bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, std::string& err) {
+    if (n_layers < 0) { err = path + ": negative layer count"; return false; }
     std::ifstream in(path);
     if (!in) { err = "cannot read " + path; return false; }
     h = HadamardSpec{};
@@ -68,7 +87,7 @@ bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, 
         } else if (key == "layer") {
             long long l = -1;
             int g = -1, u = -1, d = -1;
-            if (!(ss >> l >> g >> u >> d) || l < 0 || l >= n_layers || (g | u | d) & ~1 || seen[(size_t) l]) {
+            if (!(ss >> l >> g >> u >> d) || l < 0 || l >= n_layers || ((g | u | d) & ~1) || seen[(size_t) l]) {
                 err = path + ": a bad or repeated layer line: " + line;
                 return false;
             }
@@ -84,27 +103,20 @@ bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, 
         }
     }
     if (!versioned || h.block == 0) { err = path + ": no version header or no block line"; return false; }
-    for (const auto& [w, v] : h.signs)
+    for (const auto& [w, v] : h.signs) {
+        (void) v;
         if (w % h.block) { err = path + ": sign width " + std::to_string(w) + " is not whole blocks"; return false; }
+    }
     return true;
 }
 
 void hadamard_rotate(float* x, int n, int block, const float* signs) {
-    if (signs)
+    if (!x || n <= 0 || block <= 0 || (block & (block - 1)) != 0 || (n % block) != 0) return;
+    if (signs) {
         for (int i = 0; i < n; ++i) x[i] *= signs[i];
-    const float scale = 1.0f / std::sqrt((float) block);
-    for (int b0 = 0; b0 < n; b0 += block) {
-        float* v = x + b0;
-        // the in-place fast Walsh-Hadamard transform in natural (Sylvester) order: entry (-1)^popcount(r & c)
-        for (int len = 1; len < block; len <<= 1)
-            for (int i = 0; i < block; i += len << 1)
-                for (int j = i; j < i + len; ++j) {
-                    const float a = v[j], c = v[j + len];
-                    v[j] = a + c;
-                    v[j + len] = a - c;
-                }
-        for (int i = 0; i < block; ++i) v[i] *= scale;
     }
+    const float scale = 1.0f / std::sqrt((float) block);
+    for (int b0 = 0; b0 < n; b0 += block) fwht_butterfly_block(x + b0, block, scale);
 }
 
 }  // namespace strata::kernels::cpu

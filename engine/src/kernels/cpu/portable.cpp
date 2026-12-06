@@ -48,14 +48,14 @@ inline float bf16f(uint16_t h) {
 
 }  // namespace
 
-
-
-
-
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     // The Q8_0 oracle contract (expert.cpp's quantize_oracle_q8_0) is an AVX rounding.  The legacy scalar loop
     // below is what the engine uses; the oracle flag would silently quantize differently here.
     if (oracle_q8_0.load(std::memory_order_relaxed)) unsupported("the Q8_0 oracle activation quantizer");
+    if (!x || n <= 0) {
+        a.nchunks = 0;
+        return;
+    }
     // expert.cpp's scalar loop: round half away from zero, clamp to +-127.
     a.nchunks = n / QKA;
     for (int k = 0; k < a.nchunks; ++k) {
@@ -82,106 +82,16 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
 
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) { act_quant_q8_1(x, n, a); }
 
-void s2_expert_vnni(const uint8_t*, const float*, float*, ExpertScratch&) { unsupported("the Q2_0 expert kernel"); }
-void s2_expert_vnni_q(const uint8_t*, const ActQ&, float*, ExpertScratch&) { unsupported("the Q2_0 expert kernel"); }
-void s2_expert_gu_rows(const uint8_t*, const ActQ&, float*, int, int) { unsupported("the Q2_0 expert kernel"); }
-void s2_expert_down_rows(const uint8_t*, const ActQ&, float*, int, int) { unsupported("the Q2_0 expert kernel"); }
-void s2_expert_gu_rows_multi(const uint8_t*, const ActQ* const*, int, float* const*, int, int) {
-    unsupported("the Q2_0 expert kernel");
-}
-void s2_expert_down_rows_multi(const uint8_t*, const ActQ* const*, int, float* const*, int, int) {
-    unsupported("the Q2_0 expert kernel");
-}
-void s2_expert_vnni_multi(const uint8_t*, const ActQ* const*, int, float* const*, ExpertScratchMulti&) {
-    unsupported("the Q2_0 expert kernel");
-}
-void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
-    unsupported("the Q2_0 GGUF row kernel");
-}
-void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
-    unsupported("the Q2_0 GGUF row kernel");
-}
-bool q2_bitplane_enabled() { return false; }
-void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
-    unsupported("the Q2_0 GGUF row kernel");
-}
-void q2_0_gguf_rows_multi_avx2_v(bool, const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
-    unsupported("the Q2_0 GGUF row kernel");
-}
-void s2_expert_scalar(const uint8_t*, const float*, float*, bool) { unsupported("the Q2_0 scalar oracle"); }
-
-void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 i-quant kernel");
-}
-void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 i-quant kernel");
-}
-bool iq512_gather_on() noexcept { return false; }
-bool iq512x_supported(int) noexcept { return false; }
-void iq512x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 exact i-quant kernel");
-}
-void q50_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 Q5_0 down kernel");
-}
-bool iq512f_supported(int) noexcept { return false; }
-bool q2_rows_512_ok() { return false; }
-void iq512_reference_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 reference gate/up kernel");
-}
-void iq512_fused_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 fused gate/up kernel");
-}
-bool iq256x_supported(int) noexcept { return false; }   // (the DeepSeek CPU lane's multi-token rows: ggml-cpu's NEON dots instead)
-void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX2 multi-token i-quant rows");
-}
-int iq256_variant() noexcept { return 0; }
-int iq256_variants() noexcept { return 0; }
-void iq256_gu_rows_v(int, int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 i-quant kernel");
-}
-void iq256_rows_v(int, int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 i-quant kernel");
-}
-void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 i-quant kernel");
-}
-void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 i-quant kernel");
-}
-void iq4nl256_down_rows_v(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 IQ4_NL kernel");
-}
-void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 IQ4_NL kernel");
-}
-void q8k_quant_avx2(const float*, void*, int64_t) { unsupported("the AVX-2 Q8_K quantizer"); }
-void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 k-quant kernel");
-}
-void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-2 k-quant kernel");
-}
-void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 k-quant kernel");
-}
-void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
-    unsupported("the AVX-512 k-quant kernel");
-}
-void bf16_rows_dot_multi_avx1(const uint16_t*, int, int, const float*, int, float*) {
-    unsupported("the AVX1 router dot");
-}
-
 void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float* out) {
     bf16_rows_dot_multi(w, rows, cols, x, 1, out);
 }
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+    if (!w || !x || !out || rows <= 0 || cols <= 0 || nt <= 0) return;
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) cols;
         for (int t = 0; t < nt; ++t) {
-            const float* xt = x + (size_t) t * cols;
+            const float* xt = x + (size_t) t * (size_t) cols;
             int c = 0;
             float s = 0.f;
 #if defined(__ARM_NEON)
@@ -196,33 +106,67 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
             s = vaddvq_f32(vaddq_f32(acc0, acc1));
 #endif
             for (; c < cols; ++c) s += bf16f(wr[c]) * xt[c];
-            out[(size_t) t * rows + r] = s;
+            out[(size_t) t * (size_t) rows + (size_t) r] = s;
         }
     }
 }
 
+// x86-only kernel stubs (referenced by shared code behind x86 ISA feature checks).
+void s2_expert_vnni(const uint8_t*, const float*, float*, ExpertScratch&) { unsupported("the Q2_0 expert kernel"); }
+void s2_expert_vnni_q(const uint8_t*, const ActQ&, float*, ExpertScratch&) { unsupported("the Q2_0 expert kernel"); }
+void s2_expert_gu_rows(const uint8_t*, const ActQ&, float*, int, int) { unsupported("the Q2_0 expert kernel"); }
+void s2_expert_down_rows(const uint8_t*, const ActQ&, float*, int, int) { unsupported("the Q2_0 expert kernel"); }
+void s2_expert_gu_rows_multi(const uint8_t*, const ActQ* const*, int, float* const*, int, int) { unsupported("the Q2_0 expert kernel"); }
+void s2_expert_down_rows_multi(const uint8_t*, const ActQ* const*, int, float* const*, int, int) { unsupported("the Q2_0 expert kernel"); }
+void s2_expert_vnni_multi(const uint8_t*, const ActQ* const*, int, float* const*, ExpertScratchMulti&) { unsupported("the Q2_0 expert kernel"); }
+void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { unsupported("the Q2_0 GGUF row kernel"); }
+void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { unsupported("the Q2_0 GGUF row kernel"); }
+bool q2_bitplane_enabled() { return false; }
+void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { unsupported("the Q2_0 GGUF row kernel"); }
+void q2_0_gguf_rows_multi_avx2_v(bool, const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { unsupported("the Q2_0 GGUF row kernel"); }
+void s2_expert_scalar(const uint8_t*, const float*, float*, bool) { unsupported("the Q2_0 scalar oracle"); }
 
-// aarch64 has none of the x86 kernels: these names are referenced by shared code but reached only behind
-// the x86 feature checks (all of them report unsupported here).
-[[noreturn]] static void cpu_kernel_unreachable(const char* name) {
-    std::fprintf(stderr, "strata: %s is an x86 kernel and cannot run on this CPU\n", name);
-    std::abort();
-}
-void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) { cpu_kernel_unreachable("act_quant_q8_1_avx1"); }
-void iq128_down_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) { cpu_kernel_unreachable("iq128_down_rows"); }
-bool iq128_down_supported(int ggml_type) noexcept { return false; }
-void iq128_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1) { cpu_kernel_unreachable("iq128_gu_rows"); }
-bool iq128_supported(int ggml_type) noexcept { return false; }
-void iq256_gu_rows_exact_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act, float* ff, int r0, int r1) { cpu_kernel_unreachable("iq256_gu_rows_exact_one"); }
-bool nvfp4_256_fits(int n) { return false; }
-void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1, float s_gate, float s_up) { cpu_kernel_unreachable("nvfp4_256_gu_rows"); }
-void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, float scale) { cpu_kernel_unreachable("nvfp4_256_rows"); }
-bool nvfp4_512_fits(int n) { return false; }
-void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1, float s_gate, float s_up) { cpu_kernel_unreachable("nvfp4_512_gu_rows"); }
-void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, float scale) { cpu_kernel_unreachable("nvfp4_512_rows"); }
-void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out, int r0, int r1) { cpu_kernel_unreachable("q2_0_gguf_rows_multi_avx1_legacy"); }
-void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out, int r0, int r1) { cpu_kernel_unreachable("q2_0_gguf_rows_multi_avx1"); }
-void q8k_quant_avx1(const float* x, void* y, int64_t n) { cpu_kernel_unreachable("q8k_quant_avx1"); }
-// (the trellis rows are tq_cpu.cpp's: its scalar kernel runs here, as in the Metal build)
+void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 i-quant kernel"); }
+void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 i-quant kernel"); }
+bool iq512_gather_on() noexcept { return false; }
+bool iq512x_supported(int) noexcept { return false; }
+void iq512x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 exact i-quant kernel"); }
+void q50_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 Q5_0 down kernel"); }
+bool iq512f_supported(int) noexcept { return false; }
+bool q2_rows_512_ok() { return false; }
+void iq512_reference_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 reference gate/up kernel"); }
+void iq512_fused_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 fused gate/up kernel"); }
+bool iq256x_supported(int) noexcept { return false; }
+void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX2 multi-token i-quant rows"); }
+int iq256_variant() noexcept { return 0; }
+int iq256_variants() noexcept { return 0; }
+void iq256_gu_rows_v(int, int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 i-quant kernel"); }
+void iq256_rows_v(int, int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 i-quant kernel"); }
+void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 i-quant kernel"); }
+void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 i-quant kernel"); }
+void iq4nl256_down_rows_v(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 IQ4_NL kernel"); }
+void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 IQ4_NL kernel"); }
+void q8k_quant_avx2(const float*, void*, int64_t) { unsupported("the AVX-2 Q8_K quantizer"); }
+void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 k-quant kernel"); }
+void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-2 k-quant kernel"); }
+void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 k-quant kernel"); }
+void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("the AVX-512 k-quant kernel"); }
+void bf16_rows_dot_multi_avx1(const uint16_t*, int, int, const float*, int, float*) { unsupported("the AVX1 router dot"); }
+
+void act_quant_q8_1_avx1(const float*, int, ActQ&) { unsupported("act_quant_q8_1_avx1"); }
+void iq128_down_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("iq128_down_rows"); }
+bool iq128_down_supported(int) noexcept { return false; }
+void iq128_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) { unsupported("iq128_gu_rows"); }
+bool iq128_supported(int) noexcept { return false; }
+void iq256_gu_rows_exact_one(int, const uint8_t*, size_t, size_t, int, const void*, float*, int, int) { unsupported("iq256_gu_rows_exact_one"); }
+bool nvfp4_256_fits(int) { return false; }
+void nvfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, float, float) { unsupported("nvfp4_256_gu_rows"); }
+void nvfp4_256_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, float) { unsupported("nvfp4_256_rows"); }
+bool nvfp4_512_fits(int) { return false; }
+void nvfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, float, float) { unsupported("nvfp4_512_gu_rows"); }
+void nvfp4_512_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, float) { unsupported("nvfp4_512_rows"); }
+void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { unsupported("q2_0_gguf_rows_multi_avx1_legacy"); }
+void q2_0_gguf_rows_multi_avx1(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { unsupported("q2_0_gguf_rows_multi_avx1"); }
+void q8k_quant_avx1(const float*, void*, int64_t) { unsupported("q8k_quant_avx1"); }
 
 }  // namespace strata::kernels::cpu
