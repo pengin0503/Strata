@@ -355,3 +355,11 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - `ja`: **114.18 (+1.1%)** (`max_kld=0.001484` Silver, r3 `0.000171` Gold)
   - `code`: **140.64 (+1.8%)** (peak `143.36`)
   - `p16k`: pf **3,965.77 (+0.1%, peak 3,991.16)** / dec **146.47 (+0.2%)** (`kld=0.0` bit-exact Gold)
+
+### 2026-12-06 Step 11 — PR #10 Wave 3 (`STRATA_GFX1101_EW_FUSE` / `STRATA_RDNA3_SCOPED_DOORBELL`) 実測（不採用・revert）
+- 証拠: `K:\Strata\bench-results\pr10_w3_ab.log`, `K:\Strata\bench-results\pr10_w3_ab\summary.json`（24/24 `rc=0`、`top1_vs_w9=True`、`p16k kld=0.0`、基準は `STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1` at `--prefill 8192`）
+- **`base_combo` (基準)**: `ja` **118.00** (117.38/118.62), `code` **137.98**, `p16k` pf **3,931.99** / dec **141.71**
+- **`STRATA_GFX1101_EW_FUSE=1`**: `ja` 102.04 (-13.5%), `code` 130.54 (-5.4%), `p16k` pf 3,857.42 / dec 137.51 → **REJECT（劣化）**
+- **`STRATA_RDNA3_SCOPED_DOORBELL=1`**: `ja` 105.69 (-10.4%), `code` 133.08 (-3.6%), `p16k` pf 3,853.67 / dec 125.71 → **REJECT（劣化）**
+- **`both`**: `ja` 107.73, `code` 131.62, `p16k` pf 3,833.76 / dec 106.87 → **REJECT（劣化）**
+- 処置: `engine/src/kernels/cuda/elementwise.cu` をクリーンに revert 済み（再検証禁止リスト入り）。
