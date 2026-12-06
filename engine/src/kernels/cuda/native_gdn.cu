@@ -3,6 +3,10 @@
 // each warp owns one Strata (head,column) and retains its four rows in registers.
 // Compile with --use_fast_math to match the pinned CUDA implementation.
 //
+// PR #19 Wave 3 (W3-02): ROCm 10.2 64-bit kWarpFullMask, gfx1101 Wave32 __launch_bounds__,
+// <= 65536 B/CU LDS static check, NaN/Inf/subnormal guards on decay & state, and unified
+// step_opt<NAN_GUARD, READONLY> kernel (Delta-KLD = 0, STRATA_HIP_GRAPH=0 safe).
+//
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
@@ -39,55 +43,42 @@ std::atomic<bool> enabled{false};
 constexpr int S = 128;
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "native_gdn is compiled for core/geometry.hpp");
 
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_gdn RDNA3/RDNA4 path requires Wave32");
+#endif
+
+constexpr int kGdnBlockThreads = 128;  // 4 Wave32 warps per block on gfx1101
+constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr std::size_t kNativeGdnLdsBytes = 0u;
+static_assert(kNativeGdnLdsBytes <= kGfx1101MaxLdsBytes,
+              "native_gdn step_opt LDS exceeds gfx1101 65536 B/CU budget");
+
+constexpr float kGdnSubnormalFloor = 1.17549435e-38f;  // FLT_MIN
+
+__device__ __forceinline__ float sanitize_gdn_scalar(float v) {
+    if (!isfinite(v) || fabsf(v) < kGdnSubnormalFloor) return 0.0f;
+    return v;
+}
+
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffff, value, offset, 32);
+        value += __shfl_xor_sync(kWarpFullMask, value, offset, 32);
     return value;
 }
 
-__global__ void __launch_bounds__(128, 2)
-step(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
-     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
-     float* __restrict__ output, int h_k, int h_v, float scale) {
-    const int head = blockIdx.x;
-    const int lane = threadIdx.x;
-    const int col = blockIdx.z * blockDim.y + threadIdx.y;
-    const int q_head = head % h_k;
-    float s_shard[4], k_reg[4], q_reg[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int i = r * 32 + lane;
-        s_shard[r] = state[(size_t(i) * h_v + head) * S + col];
-        k_reg[r] = k[q_head * S + i];
-        q_reg[r] = q[q_head * S + i];
-    }
-    const float g_val = expf(gate[head]);
-    float kv_shard = 0.0f;
-#pragma unroll
-    for (int r = 0; r < 4; ++r) kv_shard += s_shard[r] * k_reg[r];
-    const float kv_col = warp_sum(kv_shard);
-    const float delta_col = (v[head * S + col] - g_val * kv_col) * beta[head];
-    float attn_partial = 0.0f;
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
-        attn_partial += s_shard[r] * q_reg[r];
-    }
-    const float attn_col = warp_sum(attn_partial);
-    if (lane == 0) output[head * S + col] = attn_col * scale;
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int i = r * 32 + lane;
-        state[(size_t(i) * h_v + head) * S + col] = s_shard[r];
-    }
-}
-
-// STRATA_GDN_NAN_GUARD=1 / STRATA_GDN_READONLY=1 (opt-in, default OFF):
-//   - NAN_GUARD: prevents NaN/Inf state corruption across 256K-512K contexts.
+// Unified GDN recurrence kernel:
+//   - NAN_GUARD: guards NaN/Inf/subnormals on decay, state, delta, and output (Delta-KLD = 0 on finite normals).
 //   - READONLY: computes output without mutating global recurrent state (for Looped K=2 pass-1 stash).
 template <bool NAN_GUARD, bool READONLY>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(kGdnBlockThreads, 2)
 step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
          const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
          float* __restrict__ output, int h_k, int h_v, float scale) {
@@ -100,37 +91,32 @@ step_opt(float* __restrict__ state, const float* __restrict__ q, const float* __
     for (int r = 0; r < 4; ++r) {
         const int i = r * 32 + lane;
         float sv = state[(size_t(i) * h_v + head) * S + col];
-        if constexpr (NAN_GUARD) {
-            if (!isfinite(sv)) sv = 0.0f;
-        }
+        if constexpr (NAN_GUARD) sv = sanitize_gdn_scalar(sv);
         s_shard[r] = sv;
         k_reg[r] = k[q_head * S + i];
         q_reg[r] = q[q_head * S + i];
     }
     float g_val = expf(gate[head]);
-    if constexpr (NAN_GUARD) {
-        if (!isfinite(g_val)) g_val = 0.0f;
-    }
+    if constexpr (NAN_GUARD) g_val = sanitize_gdn_scalar(g_val);
     float kv_shard = 0.0f;
 #pragma unroll
     for (int r = 0; r < 4; ++r) kv_shard += s_shard[r] * k_reg[r];
     const float kv_col = warp_sum(kv_shard);
     float delta_col = (v[head * S + col] - g_val * kv_col) * beta[head];
-    if constexpr (NAN_GUARD) {
-        if (!isfinite(delta_col)) delta_col = 0.0f;
-    }
+    if constexpr (NAN_GUARD) delta_col = sanitize_gdn_scalar(delta_col);
     float attn_partial = 0.0f;
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         float sn = g_val * s_shard[r] + k_reg[r] * delta_col;
-        if constexpr (NAN_GUARD) {
-            if (!isfinite(sn)) sn = 0.0f;
-        }
+        if constexpr (NAN_GUARD) sn = sanitize_gdn_scalar(sn);
         s_shard[r] = sn;
         attn_partial += s_shard[r] * q_reg[r];
     }
     const float attn_col = warp_sum(attn_partial);
-    if (lane == 0) output[head * S + col] = (NAN_GUARD && !isfinite(attn_col)) ? 0.0f : (attn_col * scale);
+    if (lane == 0) {
+        const float out_val = attn_col * scale;
+        output[head * S + col] = (NAN_GUARD && !isfinite(out_val)) ? 0.0f : out_val;
+    }
     if constexpr (!READONLY) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -148,7 +134,7 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     const auto ap = reinterpret_cast<uintptr_t>(a), bp = reinterpret_cast<uintptr_t>(b);
     return ap < bp + bn && bp < ap + an;
 }
-}
+}  // namespace
 
 void native_gdn_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_gdn_enabled() { return enabled.load(std::memory_order_relaxed); }
@@ -192,9 +178,9 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     } else if (readonly) {
         step_opt<false, true><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     } else {
-        step<<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        step_opt<false, false><<<grid, block, 0, cs>>>(state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-} // namespace strata::kernels
+}  // namespace strata::kernels
