@@ -1,14 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    1-click Windows 11 A/B benchmark & greedy Top-1 parity verifier for PR #9 + PR #10 on RX 7800 XT + Ryzen 7 9700X.
-.DESCRIPTION
-    Runs 3 identical greedy (--temp 0) batch=1 single-stream passes against the same Qwen4-35B-A3B pack:
-      (A) Baseline (all new PR #9 / PR #10 switches OFF)
-      (B) PR #9 P0 Fixes ON
-      (C) PR #9 + PR #10 (Waves 1-3) ON
-    Compares exact generated text (Top-1 greedy parity), wall-clock latency, and reported tok/s,
-    writing a timestamped CSV summary under bench-results/.
+    1-click Windows 11 A/B benchmark & greedy Top-1 parity verifier for PR #9 + PR #10 (Waves 1-4).
 #>
 [CmdletBinding()]
 param(
@@ -34,7 +27,8 @@ $allSwitches = @(
     'STRATA_HIP_FAST_EVENTS', 'STRATA_DF2_FAST_PATH',
     'STRATA_ROUTER_W32_NOSPILL', 'STRATA_L2_PF', 'STRATA_SSE_COALESCE_FIRST',
     'STRATA_HIP_SPLIT_GREEDY', 'STRATA_HIP_WARP_Q8K', 'STRATA_GFX1101_EW_FUSE',
-    'STRATA_RDNA3_SCOPED_DOORBELL', 'STRATA_GFX1101_MOE_VEC4', 'STRATA_PCIE_MIN1'
+    'STRATA_RDNA3_SCOPED_DOORBELL', 'STRATA_GFX1101_MOE_VEC4', 'STRATA_PCIE_MIN1',
+    'STRATA_ROPE_WAVE32_FAST', 'STRATA_QSA_SEL_NT'
 )
 
 function Reset-OptEnv {
@@ -62,7 +56,8 @@ $profiles = @(
         STRATA_ROPE_FAST_BUILD='1'; STRATA_ROUTER_256_NATIVE='1'; STRATA_HIP_FAST_EVENTS='1';
         STRATA_ROUTER_W32_NOSPILL='1'; STRATA_L2_PF='3'; STRATA_HIP_SPLIT_GREEDY='1';
         STRATA_HIP_WARP_Q8K='1'; STRATA_GFX1101_EW_FUSE='1'; STRATA_RDNA3_SCOPED_DOORBELL='1';
-        STRATA_GFX1101_MOE_VEC4='1'; STRATA_PCIE_MIN1='0'
+        STRATA_GFX1101_MOE_VEC4='1'; STRATA_PCIE_MIN1='0';
+        STRATA_ROPE_WAVE32_FAST='1'; STRATA_QSA_SEL_NT='1'
     }}
 )
 

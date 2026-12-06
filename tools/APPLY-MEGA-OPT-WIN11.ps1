@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Idempotent 1-command Windows 11 apply + build (hip-win11-gfx1101-zen5) + verify script for PR #9 + PR #10.
+    Idempotent 1-command Windows 11 apply + build (hip-win11-gfx1101-zen5) + verify script for PR #9 + PR #10 (Waves 1-4).
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $repo
 try {
-    Write-Host "=== [1/4] Idempotent Patch Application (PR #9 + PR #10 Canonical Order) ===" -ForegroundColor Cyan
+    Write-Host "=== [1/4] Idempotent Patch Application (PR #9 + PR #10 Waves 1-4) ===" -ForegroundColor Cyan
     $patches = @(
         'patches/alesha_v3_verify_and_generate.patch',
         'patches/wave_a_gfx1101_critical_fixes.patch',
@@ -26,7 +26,8 @@ try {
         'patches/wave_d_critical_fixes.patch',
         'patches/pr10_batch1_wave1_gfx1101_zen5.patch',
         'patches/pr10_batch1_wave2_bugfixes_and_kernels.patch',
-        'patches/pr10_batch1_wave3_ew_doorbell_moe.patch'
+        'patches/pr10_batch1_wave3_ew_doorbell_moe.patch',
+        'patches/pr10_batch1_wave4_rope_attn_qsa_nt.patch'
     )
     foreach ($p in $patches) {
         if (-not (Test-Path $p)) {
@@ -158,7 +159,7 @@ try {
         Pop-Location
     }
 
-    Write-Host "=== ALL DONE: PR #9 + PR #10 (Waves 1-3) applied, built & verified ===" -ForegroundColor Green
+    Write-Host "=== ALL DONE: PR #9 + PR #10 (Waves 1-4) applied, built & verified ===" -ForegroundColor Green
 } finally {
     Pop-Location
 }
