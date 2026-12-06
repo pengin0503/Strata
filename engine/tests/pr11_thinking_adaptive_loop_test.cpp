@@ -1,12 +1,14 @@
 // engine/tests/pr11_thinking_adaptive_loop_test.cpp
-// Standalone C++17 unit test suite verifying PR #11 Wave 1:
+// Standalone C++17 unit test suite verifying PR #11 Waves 1-2:
 //   - AdaptiveLoopController (default-OFF, think-only, entropy/margin escalation + hysteresis)
 //   - ThinkEfficiencyEngine (hesitation penalty, soft-to-hard </think> ramp, ROM_CSC, SwiReasoning)
-//   - Unwired Qwen4-Flash readiness headers (MiraTierConfig, GdnSnapshotRing + TF-Rewind, TeGu CCD, Qwen4FlashTierPlanner)
+//   - Qwen4-Flash 32GB + NVMe readiness (MiraTierConfig, GdnSnapshotRing + TF-Rewind, TeGu CCD,
+//     Qwen4FlashTierPlanner, NvmePrefetchPlan + PhaseSplitHitStats)
 #include "strata/core/adaptive_loop_controller.hpp"
 #include "strata/core/expert_steering.hpp"
 #include "strata/core/gdn_thought_surgery.hpp"
 #include "strata/core/mira_tier_policy.hpp"
+#include "strata/core/nvme_expert_prefetch_plan.hpp"
 #include "strata/core/qwen4_flash_tier_planner.hpp"
 #include "strata/core/think_efficiency_engine.hpp"
 
@@ -148,6 +150,32 @@ int main() {
             plan32.expert_size_mib, plan32.routed_experts_total_gib,
             plan32.vram_expert_slots_total, plan32.vram_expert_slots_hot, plan32.vram_expert_slots_stage,
             plan32.ple_ngq2_gib, plan32.host_ram_expert_cache_gib, plan32.nvme_cold_spill_gib);
+    }
+
+    // 6. 32GB DDR5 + NVMe Lookahead Prefetch Batch & Phase-Split Telemetry (Qwen4-35B-A3B & Qwen4-Flash)
+    {
+        PhaseSplitHitStats hs{};
+        hs.record_prefill(false);
+        hs.record_prefill(true);
+        hs.record_decode(true, false);
+        hs.record_decode(false, true);
+        hs.record_decode(false, true);
+        hs.record_decode(false, false);
+        CHECK(std::fabs(hs.prefill_hit_rate() - 0.5) < 1e-6);
+        CHECK(std::fabs(hs.decode_memory_hit_rate() - 0.75) < 1e-6);
+
+        LookaheadPrediction pred{};
+        pred.layer = 5;
+        pred.experts = {10, 20, 30, 20};  // includes duplicate 20
+        pred.confidences = {0.4f, 0.2f, 0.35f, 0.2f};
+        auto batch = build_lookahead_prefetch_batch(
+            /*next_layer=*/5, pred, /*max_jobs=*/2,
+            [](int32_t, int32_t ex) { return ex == 10; },          // expert 10 already in VRAM
+            [](int32_t, int32_t ex) { return ex == 30 ? 0.9f : 0.1f; }  // expert 30 hotter EMA
+        );
+        CHECK(batch.count == 2);
+        CHECK(batch.jobs[0].expert == 30 && batch.jobs[1].expert == 20);
+        CHECK(batch.jobs[0].priority > batch.jobs[1].priority);
     }
 
     std::printf("pr11_thinking_adaptive_loop_test: ALL PASSED\n");

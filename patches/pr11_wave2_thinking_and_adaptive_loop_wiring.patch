@@ -1,0 +1,102 @@
+diff --git a/engine/include/strata/core/session.hpp b/engine/include/strata/core/session.hpp
+index 3e744a1..fc8e01c 100644
+--- a/engine/include/strata/core/session.hpp
++++ b/engine/include/strata/core/session.hpp
+@@ -60,6 +60,14 @@ struct SessionState {
+     const strata::kernels::AleshaV3DeviceArena* alesha_gpu = nullptr;
+     /// Monotonic counter of actual alesha-v3 loop executions (0 when OFF or T=1).
+     mutable uint64_t alesha_loop_fires = 0;
++    /// Optional per-token dynamic pass override from AdaptiveLoopController (0 = fixed alesha_loop->passes()).
++    mutable int alesha_dynamic_passes = 0;
++    int effective_alesha_passes() const noexcept {
++        if (alesha_loop == nullptr) return 1;
++        const int base_t = alesha_loop->passes();
++        if (alesha_dynamic_passes <= 0) return base_t;
++        return alesha_dynamic_passes < base_t ? alesha_dynamic_passes : base_t;
++    }
+     int64_t k = 10;                 ///< experts per token
+ 
+     // **THE LAYER-RANGE CARVE (multi-GPU).**  A split stage's session used to carve state for ALL 48 layers
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index 1de6bc0..87b978a 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -721,7 +721,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
+                          gpu_path ? "gpu" : "cpu_d2h");
+         }
+         if (gpu_path) {
+-            const int T = s.alesha_loop->passes();
++            const int T = s.effective_alesha_passes();
+             const auto& cfg = s.alesha_loop->adapter().config();
+             for (int l = 0; l < strata::loop::alesha_v3::kCoreStartLayer; ++l) {
+                 if (!run_gpu_layer(l, err)) return false;
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index e395c5b..bd81d6f 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -3062,7 +3062,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             }
+     } else {
+         using namespace strata::loop::alesha_v3;
+-        const int T_passes = ss.alesha_loop->passes();
++        const int T_passes = ss.effective_alesha_passes();
+         const auto& cfg = ss.alesha_loop->adapter().config();
+         if (alesha_a_prelude_ == nullptr || alesha_s_prev_ == nullptr) {
+             err = "verify: alesha-v3 multi-token scratch buffers not allocated";
+@@ -3977,7 +3977,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
+     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+     const bool alesha_on = alesha_verify_active(ss, *g_, lb_, le_, false);
+-    const int want_alesha_passes = alesha_on ? ss.alesha_loop->passes() : 1;
++    const int want_alesha_passes = alesha_on ? ss.effective_alesha_passes() : 1;
+     if (want_alesha_passes != captured_alesha_passes_) {
+         int dropped = 0;
+         if (!drop_window_graphs(dropped, err)) return false;
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 7fc46e0..b6b1c64 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -4869,6 +4869,10 @@ class Service:
+             value = self.reasoning_budget_tokens
+             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
+                 value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
++            if not value and not self.reasoning_budget_configured and not getattr(self, "inkling", False):
++                _env_tb = int(os.environ.get("STRATA_THINK_DEFAULT_BUDGET") or 0)
++                if _env_tb > 0:
++                    value = _env_tb
+         if isinstance(value, float) and value.is_integer():
+             value = int(value)
+         if isinstance(value, bool) or not isinstance(value, int):
+@@ -6432,6 +6436,32 @@ class Service:
+                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                         else:
+                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
++                        # PR #11 Wave 2 (opt-in, default OFF): STRATA_THINK_HESITATION_PENALTY (< 0.0)
++                        # suppresses quantized overthinking markers inside <think> via the existing GPU logit_bias path.
++                        _hp_raw = os.environ.get("STRATA_THINK_HESITATION_PENALTY", "")
++                        if (_hp_raw and not getattr(self, "inkling", False)
++                                and (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1
++                                and not getattr(self.engine, "split_engine", False)):
++                            try:
++                                _hp = float(_hp_raw)
++                            except ValueError:
++                                _hp = 0.0
++                            if -10.0 <= _hp < 0.0:
++                                _h_ids = getattr(self, "_hesitation_bias_ids", None)
++                                if _h_ids is None:
++                                    _h_ids = []
++                                    for _w in ("Wait", " Wait", "Hmm", " Hmm", "Alternatively", " Alternatively", "Actually", " Actually", "Hold", " Hold"):
++                                        _enc = self.tok.encode(_w, parse_special=False)
++                                        if len(_enc) == 1 and _enc[0] not in _h_ids:
++                                            _h_ids.append(_enc[0])
++                                    self._hesitation_bias_ids = tuple(_h_ids)
++                                if self._hesitation_bias_ids:
++                                    pass_sampling = dict(pass_sampling or {})
++                                    _merged_lb = dict(pass_sampling.get("logit_bias") or {})
++                                    for _tid in self._hesitation_bias_ids:
++                                        if _tid not in _merged_lb:
++                                            _merged_lb[_tid] = _hp
++                                    pass_sampling["logit_bias"] = _merged_lb
+                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
+                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
+                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
