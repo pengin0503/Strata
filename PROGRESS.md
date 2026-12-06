@@ -316,3 +316,27 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - **`STRATA_MTP_HIP_PRIO=1`**: `ja` **108.15 tok/s** (-3.8%, `max_kld=0.002630`), `code` **141.83 tok/s** (-0.1%, 142.17/141.48 分散極小, `max_kld=0.004618` Silver), `p16k` pf **3,661.24 tok/s** (+0.4%) / dec **147.24 tok/s** (`max_kld=0.000003` Gold) → **opt-in デフォルト OFF 維持**（分散改善はあるが平均ゲインなし）
   - **`STRATA_QSA_ROWS=1`**: `ja` **113.31 tok/s** (+0.8%, `max_kld=0.003425`), `code` **142.14 tok/s** (+0.1%, `kld=0.005413/0.003052`), `p16k` pf **3,601.51 tok/s** (-1.2%) / dec **142.02 tok/s** (-3.6%, `max_kld=0.000002` Gold) → **opt-in デフォルト OFF 維持**（16K で微減）
 - **総括**: `build-pr19-gfx1101\strata.exe` は本線水準（`ja ~112`, `code ~142`, `p16k pf ~3,647 / dec ~147`）を完全に達成・維持。`STRATA_MTP_HIP_PRIO`・`STRATA_QSA_ROWS`・`STRATA_ROUTE_WIN` はいずれもデフォルト ON 昇格不要（opt-in OFF 維持でコード変更不要）。
+
+### 2026-12-06 Step 7 — PR #19 未実測 opt-in スイッチ Wave A スクリーニング（`--prefill 8192`、9 アーム）
+- 最高記録基準（README）: `ja 117.60`, `code 142.99`, `p16k pf 3,953` (`--prefill 8192`)
+- 証拠: `K:\Strata\bench-results\pr19_opt_sweep_a.log`, `K:\Strata\bench-results\pr19_opt_sweep_a\summary.json`
+- 結果（1-run スクリーニング、`GPU_MAX_HW_QUEUES` 未設定、`STRATA_HIP_GRAPH=0`、`STRATA_HIP_SAFE_CAP_MIB=14848`）:
+  - **`base_p8k`**: `ja` 112.81 / `code` **144.92** / `p16k` pf **3,987.07** / dec 138.50 (`kld ≤ 0.002797`)
+  - **🏆 `STRATA_WMMA_SPLITK_HINTS=1`**: `ja` **119.15 (+5.6%, 新記録候補)** / `code` 142.68 / `p16k` pf **3,996.73 (新記録候補)** / dec **148.09 (+6.9%)** (`kld ≤ 0.003299` Silver, `p16k kld=0.000002` Gold) → **Wave B で 3-run 精密検証へ**
+  - **`STRATA_ONLINE_HOTSET_TRACKER=1`**: `ja` **117.32 (+4.0%)** / `code` **143.28** (`kld=0.008212` 要確認) / `p16k` pf 3,976.20 / dec **148.34**
+  - **OFF 維持（劣化）**: `STRATA_PR18_PACK=zero_kld` (`ja 99.06 / p16k 3,792.52`), `STRATA_PR18_PACK=gold` (`ja 107.49 / p16k 3,798.10`), `STRATA_DOT_X4=1` (`ja 104.67 / code 125.96`), `STRATA_NORM_ROPE=1` (`ja 105.68 / code 121.69`), `STRATA_SPEC_EWMA_FAST_THROTTLE=1` (`ja 111.42 / code 138.50`)
+  - **スキップ**: `STRATA_PLE_CP2_PATH=1`（パス指定用変数のため `rc=1`）
+- **次のアクション**: Wave B（`base_p8k` vs `STRATA_WMMA_SPLITK_HINTS=1` 3-run 精密検証 + `STRATA_ELASTIC_VRAM_REBALANCE=1` / `STRATA_IQ3S_MT1=1` / `STRATA_ZERO_SSD_SPILL=1` 1-run スクリーニング）を実行中。
+
+### 2026-12-06 Step 8 — PR #19 Wave B 実測完了（`STRATA_WMMA_SPLITK_HINTS=1` 3-run 完勝・新記録更新！）
+- 証拠: `K:\Strata\bench-results\pr19_opt_sweep_b.log`, `K:\Strata\bench-results\pr19_opt_sweep_b\summary.json`（全 27/27 `rc=0`、`top1_vs_w9=True`、`#4733=False`）
+- **3-run 精密検証 (`--prefill 8192`)**:
+  - **`base_p8k` (3-run 平均)**: `ja` **106.10** (107.12/102.99/108.20), `code` **141.67** (140.94/141.40/142.67), `p16k` pf **3,973.93** / dec **146.51** (`kld ≤ 0.004315`)
+  - **🏆 `STRATA_WMMA_SPLITK_HINTS=1` (3-run 平均) — ADOPT (opt-in 推奨)**:
+    - `ja`: **114.12 tok/s (+7.6%, peak 121.50 新記録!)**, `max_kld=0.003451` (Silver)
+    - `code`: **143.47 tok/s (+1.3%, 3-run 平均で過去最高 142.99 更新, peak 144.99!)**, `max_kld=0.003847` (Silver)
+    - `p16k`: pf **3,988.62 tok/s (+0.4%, 過去最高 3,953 更新)** / dec **147.80 tok/s (+0.9%)**, `max_kld=0.000002` (Gold)
+- **残りスイッチ 1-run スクリーニング**:
+  - `STRATA_IQ3S_MT1=1`: `ja 109.04 (+2.8%) / code 142.11 (+0.3%) / p16k pf 3,987.66 (+0.3%) / dec 145.24` (`kld ≤ 0.00287` Silver) → opt-in 維持（無害・微増）
+  - `STRATA_ZERO_SSD_SPILL=1`: `ja 108.51 / code 141.41 / p16k pf 3,962.22 / dec 147.47` (`kld ≤ 0.00386`) → opt-in 維持（中立）
+  - `STRATA_ELASTIC_VRAM_REBALANCE=1`: `ja 104.31 / code 133.44 / p16k pf 3,800.80 / dec 121.17` → **OFF 維持（劣化）**
