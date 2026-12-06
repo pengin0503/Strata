@@ -1,0 +1,551 @@
+diff --git a/engine/src/q4lite/q4_gemv.cu b/engine/src/q4lite/q4_gemv.cu
+index 3b1d194..c5ab1bc 100644
+--- a/engine/src/q4lite/q4_gemv.cu
++++ b/engine/src/q4lite/q4_gemv.cu
+@@ -273,6 +273,150 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
+     }
+ }
+ 
++template <int WPR, int UNR, int NT>
++__global__ void __launch_bounds__(128) k_s8_split_idx(const int8_t* __restrict__ q, const float* __restrict__ ep, const int* __restrict__ row_ids, int n_rows, int K,
++                                                      const float* __restrict__ x, float* __restrict__ out, int out_stride) {
++    constexpr int RPB = 4 / WPR;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row_in_block = warp / WPR, part = warp % WPR;
++    const int lrow = blockIdx.x * RPB + row_in_block;
++    const int nsb = K >> 8;
++    float acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++    if (lrow < n_rows) {
++        const int row = row_ids[lrow];
++        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
++        const int8_t* qr = q + static_cast<size_t>(row) * K;
++        const float* er = ep + static_cast<size_t>(row) * (K >> 6);
++#pragma unroll UNR
++        for (int sb = part; sb < nsb; sb += WPR) {
++            const float eff = er[sb * 4 + g];
++            const uint2 w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
++            const uint32_t ww[2] = {w.x, w.y};
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
++                const float4 xa = xp[0], xb = xp[1];
++                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
++                float s = 0.0f;
++#pragma unroll
++                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
++                acc[t] += eff * s;
++            }
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t)
++#pragma unroll
++        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
++    if (WPR == 1) {
++        if (lane == 0 && lrow < n_rows)
++#pragma unroll
++            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + lrow] = acc[t];
++    } else {
++        __shared__ float part_sum[4][NT];
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++            if (lane == 0) part_sum[warp][t] = acc[t];
++        __syncthreads();
++        if (lane == 0 && part == 0 && lrow < n_rows) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                float r = part_sum[warp][t];
++#pragma unroll
++                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
++                out[static_cast<size_t>(t) * out_stride + lrow] = r;
++            }
++        }
++    }
++}
++
++template <int WPR, int UNR, int NT>
++__global__ void __launch_bounds__(128) k_s8f_split_idx(const uint8_t* __restrict__ W, const int* __restrict__ row_ids, int n_rows, int K,
++                                                       const float* __restrict__ x, float* __restrict__ out, int out_stride) {
++    constexpr int RPB = 4 / WPR;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row_in_block = warp / WPR, part = warp % WPR;
++    const int lrow = blockIdx.x * RPB + row_in_block;
++    const int nsb = K >> 8;
++    float acc[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++    if (lrow < n_rows) {
++        const int row = row_ids[lrow];
++        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
++        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
++#pragma unroll UNR
++        for (int sb = part; sb < nsb; sb += WPR) {
++            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
++            const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
++            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
++            const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
++            const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
++            uint32_t ww[2];
++            if (a & 2) {
++                const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
++                ww[0] = __funnelshift_r(w0, w1, 16);
++                ww[1] = __funnelshift_r(w1, w2, 16);
++            } else {
++                ww[0] = wp[0];
++                ww[1] = wp[1];
++            }
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
++                const float4 xa = xp[0], xb = xp[1];
++                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
++                float s = 0.0f;
++#pragma unroll
++                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
++                acc[t] += eff * s;
++            }
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t)
++#pragma unroll
++        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
++    if (WPR == 1) {
++        if (lane == 0 && lrow < n_rows)
++#pragma unroll
++            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + lrow] = acc[t];
++    } else {
++        __shared__ float part_sum[4][NT];
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++            if (lane == 0) part_sum[warp][t] = acc[t];
++        __syncthreads();
++        if (lane == 0 && part == 0 && lrow < n_rows) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                float r = part_sum[warp][t];
++#pragma unroll
++                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
++                out[static_cast<size_t>(t) * out_stride + lrow] = r;
++            }
++        }
++    }
++}
++
++template <int NT>
++void launch_idx(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
++    const int nsb = K >> 8;
++    if (nsb >= 16) k_s8_split_idx<4, 8, NT><<<n_rows, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
++    else if (nsb >= 4) k_s8_split_idx<2, 8, NT><<<(n_rows + 1) / 2, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
++    else k_s8_split_idx<1, 4, NT><<<(n_rows + 3) / 4, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
++}
++
++template <int NT>
++void launch_f_idx(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
++    const int nsb = K >> 8;
++    if (nsb >= 16) k_s8f_split_idx<4, 8, NT><<<n_rows, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
++    else if (nsb >= 4) k_s8f_split_idx<2, 8, NT><<<(n_rows + 1) / 2, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
++    else k_s8f_split_idx<1, 4, NT><<<(n_rows + 3) / 4, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
++}
++
+ }  // namespace
+ 
+ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+@@ -319,4 +463,34 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
+     }
+ }
+ 
++void gemv_s8_split_indexed(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
++    if (n_rows <= 0 || N <= 0) return;
++    for (int t0 = 0; t0 < N; t0 += 4) {
++        const int nt = (N - t0) < 4 ? (N - t0) : 4;
++        const float* xt = x + static_cast<size_t>(t0) * K;
++        float* ot = out + static_cast<size_t>(t0) * out_stride;
++        switch (nt) {
++            case 1: launch_idx<1>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 2: launch_idx<2>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 3: launch_idx<3>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            default: launch_idx<4>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++        }
++    }
++}
++
++void gemv_s8f_indexed(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
++    if (n_rows <= 0 || N <= 0) return;
++    for (int t0 = 0; t0 < N; t0 += 4) {
++        const int nt = (N - t0) < 4 ? (N - t0) : 4;
++        const float* xt = x + static_cast<size_t>(t0) * K;
++        float* ot = out + static_cast<size_t>(t0) * out_stride;
++        switch (nt) {
++            case 1: launch_f_idx<1>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 2: launch_f_idx<2>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            case 3: launch_f_idx<3>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++            default: launch_f_idx<4>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
++        }
++    }
++}
++
+ }  // namespace strata::q4lite::gpu
+diff --git a/engine/src/q4lite/q4_gemv.hpp b/engine/src/q4lite/q4_gemv.hpp
+index e649ef7..df3340c 100644
+--- a/engine/src/q4lite/q4_gemv.hpp
++++ b/engine/src/q4lite/q4_gemv.hpp
+@@ -12,5 +12,8 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
+ 
+ // the same over the file form of an S8_K matrix (262-byte superblocks), bit-identical to gemv_s8_split of the packed copy; N = 1..4, K % 256 == 0
+ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
++// Indexed row-subset variants for sparse --draft-vocab (upstream #8282).
++void gemv_s8_split_indexed(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
++void gemv_s8f_indexed(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+ 
+ }  // namespace strata::q4lite::gpu
+diff --git a/engine/src/q4lite/q4_kv_elastic.hpp b/engine/src/q4lite/q4_kv_elastic.hpp
+index 10d7df7..107a5f2 100644
+--- a/engine/src/q4lite/q4_kv_elastic.hpp
++++ b/engine/src/q4lite/q4_kv_elastic.hpp
+@@ -28,6 +28,7 @@ public:
+     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
+     void release();
+     void set_source(ChunkPool* src) { src_ = src; }
++    ChunkPool* source() const { return src_; }
+ 
+     uint8_t* pool(int i) const;
+     int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)
+diff --git a/engine/src/q4lite/q4_main.cpp b/engine/src/q4lite/q4_main.cpp
+index ddf839a..b09d528 100644
+--- a/engine/src/q4lite/q4_main.cpp
++++ b/engine/src/q4lite/q4_main.cpp
+@@ -62,7 +62,8 @@ struct Opts {
+     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
+     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
+     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
+-    int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
++    int lookup = 0, lookup_max_t = 16, num_digit0 = -1;
++    std::string draft_vocab;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
+     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
+     int loop_passes = 0;
+     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
+@@ -184,6 +185,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
+         else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
+         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
+         else if (a == "--mtp-screen") o.mtp_screen = true;
++        else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
+         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
+         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
+         else if (a == "--top-k") o.top_k = std::atoi(next());
+@@ -352,7 +354,10 @@ int main(int argc, char** argv) {
+         const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+         std::string tier_lc = man.tier;
+         for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+-        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
++        const bool no_el_mtp_p = std::getenv("STRATA_Q4_NO_ELASTIC_MTP") && std::getenv("STRATA_Q4_NO_ELASTIC_MTP")[0] == '1';
++        const bool will_el_mtp = !no_el_mtp_p && (o.elastic == 1 || (o.elastic < 0 && strata::core::vmm_available()));
++        const long long mtp_plan_ctx = will_el_mtp ? std::min<long long>(o.max_ctx, std::max(256, o.kv_init_cells)) : o.max_ctx;
++        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, mtp_plan_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
+                                              tier_lc.find("ultra") != std::string::npos);
+         for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
+         o.max_tokens = plan_m.chunk;
+@@ -471,6 +476,13 @@ int main(int argc, char** argv) {
+         eopt.ring_slots = o.ring_slots;
+         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
+         for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
++        const bool no_el_mtp_r = std::getenv("STRATA_Q4_NO_ELASTIC_MTP") && std::getenv("STRATA_Q4_NO_ELASTIC_MTP")[0] == '1';
++        if (!o.mtp.empty() && !no_el_mtp_r) {
++            uint64_t n_full = 0;
++            for (const auto& ly : model.layers) if (ly.is_full) ++n_full;
++            if (n_full > 0 && kv_el.full_bytes_total() > kv_el.mapped_bytes())
++                eopt.kv_reserve_bytes += (kv_el.full_bytes_total() - kv_el.mapped_bytes()) / n_full;   // reserve 1 full-attention layer of elastic KV growth for the MTP drafter
++        }
+         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
+         else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
+             eopt.ram_budget_bytes = auto_ram_budget(strata::platform::total_physical_memory());
+@@ -541,7 +553,9 @@ int main(int argc, char** argv) {
+         mtp.profile = eo.profile;
+         mtp.set_head_rows(o.mtp_vocab);
+         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
++        if (o.mtp_screen && !o.draft_vocab.empty()) { std::fprintf(stderr, "cannot combine --mtp-screen and --draft-vocab\n"); return 2; }
+         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
++        if (!o.draft_vocab.empty() && !mtp.load_draft_vocab(o.draft_vocab, err)) { std::fprintf(stderr, "MTP draft-vocab: %s\n", err.c_str()); return 1; }
+         std::printf("%s\n", mtp.report().c_str());
+     }
+     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
+diff --git a/engine/src/q4lite/q4_mtp.cu b/engine/src/q4lite/q4_mtp.cu
+index c765817..8aaf7ee 100644
+--- a/engine/src/q4lite/q4_mtp.cu
++++ b/engine/src/q4lite/q4_mtp.cu
+@@ -3,7 +3,9 @@
+ #include "q4_mtp.hpp"
+ 
+ #include "q4_attn.hpp"
++#include "q4_gemv.hpp"
+ #include "q4_glue.hpp"
++#include "q4_kv_elastic.hpp"
+ #include "q4_moe.hpp"
+ #include "q4_spec.hpp"
+ #include "ling32_kernels.hpp"
+@@ -12,6 +14,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
++#include <fstream>
+ #include <functional>
+ #include <map>
+ #include <random>
+@@ -108,6 +111,16 @@ struct Q4Mtp::Impl {
+     AttnWinDev win;
+     AttnVerifyBuf vb;
+     int K = 2;
++    KvElastic kv_el;
++    bool use_kv_el = false;
++    int kv_pos_hi = 0;
++    bool ensure_kv(int need_cells, std::string& err, bool clamp_lookahead = false) {
++        if (!use_kv_el) return true;
++        if (!clamp_lookahead && need_cells > max_ctx) { err = "MTP elastic KV: context full"; return false; }
++        const int64_t want = std::min<int64_t>(std::max(need_cells, 0), max_ctx);
++        if (want <= kv_el.cells_mapped()) return true;
++        return kv_el.ensure(want, err);
++    }
+     bool use_graphs = true;
+     int head_rows = 0;              // 0: the full vocabulary
+     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
+@@ -120,6 +133,7 @@ struct Q4Mtp::Impl {
+     int* d_screen_idx = nullptr;
+     int screen_rows = 0;
+     bool use_screen = false;
++    int draft_mode = 0;             // 0: screen/off, 1: packed S8 indexed, 2: file-form S8 indexed
+     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
+     int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
+     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
+@@ -310,10 +324,35 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
+     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
+     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
+     for (size_t n : fl) total += al(n * 4);
+-    const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
++    static const bool no_el_mtp = [] { const char* e = std::getenv("STRATA_Q4_NO_ELASTIC_MTP"); return e && e[0] == '1'; }();
++    const bool want_kv_el = (eo.kv_elastic != nullptr && !no_el_mtp);
++    I.use_kv_el = false;
++    int kv_np = 0;
++    if (want_kv_el) {
++        KvPoolSpec sp[4];
++        kv_np = attn_kv_pool_specs(I.as, I.max_ctx, sp);
++        std::vector<KvElastic::Pool> pools(static_cast<size_t>(kv_np));
++        for (int k = 0; k < kv_np; ++k) {
++            pools[static_cast<size_t>(k)].per_cell = sp[k].per_cell;
++            pools[static_cast<size_t>(k)].full = sp[k].full;
++        }
++        I.kv_el.set_source(eo.kv_elastic->source());
++        const int64_t init_c = std::min<int64_t>(I.max_ctx, std::max<int64_t>(256, eo.kv_init_cells));
++        if (!I.kv_el.init(pools, init_c, err)) { err = "MTP elastic KV: " + err; return false; }
++        I.use_kv_el = true;
++    }
++    auto fail_init = [&]() {
++        if (I.use_kv_el) { I.kv_el.release(); I.use_kv_el = false; }
++        I.kv_pos_hi = 0;
++        if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
++        I.arena_bytes = 0;
++        return false;
++    };
++    const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx));
++    const size_t ast_b = al(I.use_kv_el ? attn_state_bytes_ext(I.as, I.max_ctx) : attn_state_bytes(I.as, I.max_ctx));
+     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
+     total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(96 * 4);
+-    if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
++    if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return fail_init();
+     I.arena_bytes = total;
+     uint8_t* p = static_cast<uint8_t*>(I.arena);
+     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
+@@ -321,15 +360,21 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
+     I.d_arg = static_cast<int*>(take(M * 4));
+     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
+     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
+-    if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
+-    if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
+-    if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
++    if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return fail_init(); }
++    if (I.use_kv_el) {
++        uint8_t* ext[4] = {nullptr, nullptr, nullptr, nullptr};
++        for (int k = 0; k < kv_np; ++k) ext[k] = I.kv_el.pool(k);
++        if (!attn_state_assign_ext(I.as, I.max_ctx, take(ast_b), ext, kv_np, I.ast)) { err = "MTP attn state (elastic)"; return fail_init(); }
++    } else {
++        if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return fail_init(); }
++    }
++    if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return fail_init(); }
+     I.Rsel = static_cast<float*>(take(HD * 4));
+     {
+         int* ip = static_cast<int*>(take(96 * 4));
+         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72);
+     }
+-    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
++    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return fail_init();
+     if (!target.embed.p) {
+         const int rows = std::min(c.V, 65536);
+         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
+@@ -339,8 +384,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
+             return false;
+         I.emb_rows = rows;
+     }
+-    if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
+-    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
++    if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return fail_init(); }
++    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return fail_init(); }
+     I.have_gw = true;
+     reset();
+     return cu_ok(cudaDeviceSynchronize(), "MTP init", err);
+@@ -368,6 +413,9 @@ void Q4Mtp::destroy() {
+     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+     I.use_screen = false;
+     I.screen_rows = 0;
++    I.draft_mode = 0;
++    if (I.use_kv_el) { I.kv_el.release(); I.use_kv_el = false; }
++    I.kv_pos_hi = 0;
+     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
+     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
+     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
+@@ -381,14 +429,25 @@ void Q4Mtp::reset() {
+     if (!I.arena) return;
+     attn_state_reset(I.as, I.ast, I.s);
+     cudaStreamSynchronize(I.s);
++    if (I.use_kv_el) {
++        I.kv_el.shrink_to_initial();
++        I.kv_pos_hi = 0;
++    }
+     I.last_n = 0;
+ }
+ 
+-uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
++uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes + (p_->use_kv_el ? p_->kv_el.mapped_bytes() : 0); }
+ std::string Q4Mtp::report() const {
+-    char b[200];
+-    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+-                  p_->load_seconds);
++    char b[320];
++    const char* dv = (p_->use_screen && p_->draft_mode > 0) ? (p_->draft_mode == 1 ? ", draft-vocab indexed-s8p" : ", draft-vocab indexed-s8f") : "";
++    if (p_->use_kv_el) {
++        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch %.0f MiB + KV %.0f/%.0f MiB (elastic)%s, load %.1f s",
++                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
++                      p_->kv_el.mapped_bytes() / 1048576.0, p_->kv_el.full_bytes_total() / 1048576.0, dv, p_->load_seconds);
++    } else {
++        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s",
++                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, dv, p_->load_seconds);
++    }
+     return b;
+ }
+ 
+@@ -479,13 +538,19 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
+         hc_read(fhc, Rsel, 1, false, x);
+         L::fwht128(x, xlast, 1, D, s);
+         if (use_screen && screen_rows > 0) {
+-            gemv_dense(screen, xlast, 1, lg, screen_rows, s);
++            if (draft_mode == 1) {
++                gpu::gemv_s8_split_indexed(tgt->head.qp, tgt->head.ep, d_screen_ids, screen_rows, tgt->head.cols, xlast, 1, lg, screen_rows, s);
++            } else if (draft_mode == 2) {
++                gpu::gemv_s8f_indexed(tgt->head.p, d_screen_ids, screen_rows, tgt->head.cols, xlast, 1, lg, screen_rows, s);
++            } else {
++                gemv_dense(screen, xlast, 1, lg, screen_rows, s);
++            }
+             if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
+             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
+             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+-        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
+-            // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
+-            gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
++        } else if (head_rows > 0 && head_rows < c.V && (tgt->head.cols & 255) == 0 && ((tgt->head.qp && tgt->head.ep) || (d_s8f_on() && tgt->head.p && tgt->head.code == 8))) {
++            if (tgt->head.qp && tgt->head.ep) gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
++            else gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+         } else {
+@@ -512,6 +577,8 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
+         I.prof[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
+         tprev = std::chrono::steady_clock::now();
+     };
++    if (!I.ensure_kv(pos0 + n, err)) return false;
++    I.kv_pos_hi = std::max(I.kv_pos_hi, pos0 + n);
+     ++I.prof_calls;
+     if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
+     if (!I.body(n, d_R, I.d_ids, 0, pos0, nullptr, next_tok ? I.d_arg : nullptr, sec, err)) return false;
+@@ -549,6 +616,43 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
+     return true;
+ }
+ 
++bool Q4Mtp::load_draft_vocab(const std::string& path, std::string& err) {
++    Impl& I = *p_;
++    if (!I.tgt || !I.arena) { err = "load_draft_vocab before init"; return false; }
++    std::ifstream f(path, std::ios::binary | std::ios::ate);
++    if (!f) { err = "cannot open draft vocab file: " + path; return false; }
++    const std::streamoff sz = f.tellg();
++    if (sz < 4 || (sz % 4) != 0) { err = "draft vocab file size must be a positive multiple of 4 bytes"; return false; }
++    const int n_ids = static_cast<int>(sz / 4);
++    if (n_ids > I.c.V) { err = "draft vocab has more ids than target vocabulary"; return false; }
++    std::vector<uint32_t> raw(static_cast<size_t>(n_ids));
++    f.seekg(0, std::ios::beg);
++    if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) { err = "failed to read draft vocab file: " + path; return false; }
++    std::vector<int> ids(static_cast<size_t>(n_ids));
++    for (int i = 0; i < n_ids; ++i) {
++        if (raw[i] >= static_cast<uint32_t>(I.c.V)) { err = "draft vocab id out of range [0, V)"; return false; }
++        ids[i] = static_cast<int>(raw[i]);
++    }
++    int mode = 0;
++    if (I.tgt->head.qp && I.tgt->head.ep && (I.tgt->head.cols % 256) == 0) mode = 1;
++    else if (I.tgt->head.p && I.tgt->head.code == 8 && (I.tgt->head.cols % 256) == 0) mode = 2;
++    else { err = "draft vocab requires target S8_K lm_head with cols % 256 == 0"; return false; }
++    I.use_screen = false;
++    I.screen_rows = 0;
++    I.draft_mode = 0;
++    if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
++    if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
++    if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
++    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), static_cast<size_t>(n_ids) * sizeof(int)), "draft vocab ids", err) ||
++        !cu_ok(cudaMemcpy(I.d_screen_ids, ids.data(), static_cast<size_t>(n_ids) * sizeof(int), cudaMemcpyHostToDevice), "draft vocab ids H2D", err) ||
++        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "draft vocab idx", err))
++        return false;
++    I.screen_rows = n_ids;
++    I.use_screen = true;
++    I.draft_mode = mode;
++    return true;
++}
++
+ bool Q4Mtp::spec_init(int K, std::string& err) {
+     Impl& I = *p_;
+     if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
+@@ -561,6 +665,8 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
+ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
+     Impl& I = *p_;
+     cudaStream_t s = I.s;
++    if (!I.ensure_kv(pn + I.K + 1, err, true)) return false;
++    I.kv_pos_hi = std::max(I.kv_pos_hi, pn);
+     const int hp[2] = {pn, d1};
+     const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
+     if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
+@@ -620,7 +726,8 @@ bool Q4Mtp::set_tail(int T, std::string& err) {
+ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err) {
+     Impl& I = *p_;
+     cudaStream_t s = I.s;
+-    if (N < 2 || N > 16) { err = "spec: window size out of range (2..16)"; return false; }   // N = K + 1 for MTP windows; host-drafted windows (--lookup) are 2..16 wide
++    if (N < 2 || N > 16) { err = "spec: window size out of range (2..16)"; return false; }
++    if (!I.ensure_kv(I.kv_pos_hi + N + I.K + 1, err, true)) return false;
+     auto refresh = [&](cudaStream_t st) -> bool {
+         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
+         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
+@@ -649,6 +756,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
+     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
+     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
+     std::memcpy(rep, I.h_report, 40 * sizeof(int));
++    if (rep[0] > 0) I.kv_pos_hi += rep[0];
+     return true;
+ }
+ 
+diff --git a/engine/src/q4lite/q4_mtp.hpp b/engine/src/q4lite/q4_mtp.hpp
+index dcb97b7..4aadada 100644
+--- a/engine/src/q4lite/q4_mtp.hpp
++++ b/engine/src/q4lite/q4_mtp.hpp
+@@ -71,6 +71,7 @@ public:
+     void set_graphs(bool on);
+     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
+     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
++    bool load_draft_vocab(const std::string& path, std::string& err);   // draft over a sparse headerless little-endian uint32_t[] token-id subset (upstream #8282)
+     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+ 
+     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
