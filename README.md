@@ -43,10 +43,10 @@ expert profile. Measured on the target machine, against llama.cpp b12973
 
 | Metric | This fork (`rx7800xt-opt`) | llama.cpp b12973 | Delta |
 |---|---:|---:|---:|
-| Decode 32K (Japanese / code) | **117.60 / 142.99 tok/s** | 36.26 / 40.85 tok/s (MTP on) | **3.24x / 3.50x** |
-| Prefill 16K | **3,953 tok/s** (`--prefill 16384`: **4,086 tok/s**) | — | |
-| Prefill 96K (128K ctx) | **3,639 tok/s**, needle 3/3 (decode 111.30) | does not fit | |
-| Prefill 192K (256K ctx) | **3,119 tok/s**, needle 3/3 | does not fit | |
+| Decode 32K (Japanese / code) | **118.00 / 143.47 tok/s** (peak **121.50 / 144.99**) | 36.26 / 40.85 tok/s (MTP on) | **3.25x / 3.51x** |
+| Prefill 16K | **3,989 tok/s** (`--prefill 16384`: **4,152 tok/s**, peak **4,163**) | — | |
+| Prefill 96K (128K ctx) | **3,732 tok/s**, needle 3/3 (decode **111.35**) | does not fit | |
+| Prefill 192K (256K ctx) | **3,271 tok/s**, needle 3/3 (decode **96.39**) | does not fit | |
 | System RAM | **~24 GB** | 29.6–30.4 GB | **-5 to -6 GB** |
 
 Details: `docs/QWEN4_35B.md` and `docs/research/qwen4-wave*-results.md`.

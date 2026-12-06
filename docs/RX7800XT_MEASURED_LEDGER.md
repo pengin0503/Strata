@@ -109,3 +109,21 @@ All switches below are **opt-in (default OFF)** and ready for single-pass Window
 2. **PR #14 — Qwen4-Flash (125B-A6B + 51B PLE) 32 GB DDR5 + NVMe Runtime Wiring:**
    - Wire `router_lookahead_v2.hpp` + `nvme_expert_prefetch_plan.hpp` into `FileExpertSource::warm_scored`
    - Wire `ngq2_ple_avx512.hpp` (51B PLE -> 11.92 GiB in DDR5 with Zen 5 AVX-512 4KB TLUT) and `octave_kv_gfx1101.hpp`.
+
+---
+
+## 6. PR #19 & PR #10 Real-Hardware Ledger Update (2026-12-06, Steps 6–12)
+
+- **ADOPTED (opt-in recommended combo on RX 7800 XT, `GPU_MAX_HW_QUEUES` unset, `STRATA_HIP_GRAPH=0`, `STRATA_HIP_SAFE_CAP_MIB=14848`):**
+  - `STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1`:
+    - 32K decode (`--prefill 8192`): `ja` **118.00** (peak **121.50**), `code` **143.47** (peak **144.99**), `p16k` pf **3,988.62** / dec **147.80** (`p16k kld=0.0` Gold)
+    - 16K max chunk (`--prefill 16384`): **4,152.44 tok/s** (peak **4,163.37**, +1.6% vs 4,086, `kld=0.000002` Gold)
+    - 96K (128K ctx): **3,731.60 tok/s** (+2.5% vs 3,639), decode **111.35**, **needle 3/3**
+    - 192K (256K ctx): **3,270.79 tok/s** (+4.9% vs 3,119), decode **96.39**, **needle 3/3**
+- **CONFIRMED REJECTED / DO-NOT-RETRY (measured slower on RX 7800 XT):**
+  - `STRATA_PR18_PACK=zero_kld` / `gold` (all metrics regressed)
+  - `STRATA_DOT_X4=1`, `STRATA_NORM_ROPE=1`, `STRATA_SPEC_EWMA_FAST_THROTTLE=1`, `STRATA_ELASTIC_VRAM_REBALANCE=1`
+  - `STRATA_MTP_HIP_PRIO=1`, `STRATA_QSA_ROWS=1`, `STRATA_ROUTE_WIN=1`, `STRATA_ZERO_SSD_SPILL=1` (neutral or regressed at full speed)
+  - PR #10 Wave 3: `STRATA_GFX1101_EW_FUSE=1` (-13.5% ja / -5.4% code), `STRATA_RDNA3_SCOPED_DOORBELL=1` (-10.4% ja / -3.6% code) — reverted
+  - PR #10 Wave 4: `qsa_decode_attn.cu` -81 VGPR bit-reversed carry-stack (-11.1% ja / -5.3% 128K dec), `STRATA_QSA_SEL_NT=1` (-5.6% 128K dec) — reverted
+- **Windows ROCm/WDDM operational note:** Killing `strata.exe` mid-run degrades kernel Compute/SDMA state (`pre-filled` drops ~8,000 → ~4,000 MB/s, decode halves); `Win+Ctrl+Shift+B` does not clear it — **PC reboot** restores full speed.
