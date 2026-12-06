@@ -1,9 +1,9 @@
 // engine/tests/pr11_thinking_adaptive_loop_test.cpp
-// Standalone C++17 unit test suite verifying PR #11 Waves 1-2:
+// Standalone C++17 unit test suite verifying PR #11 Waves 1-4:
 //   - AdaptiveLoopController (default-OFF, think-only, entropy/margin escalation + hysteresis)
 //   - ThinkEfficiencyEngine (hesitation penalty, soft-to-hard </think> ramp, ROM_CSC, SwiReasoning)
 //   - Qwen4-Flash 32GB + NVMe readiness (MiraTierConfig, GdnSnapshotRing + TF-Rewind, TeGu CCD,
-//     Qwen4FlashTierPlanner, NvmePrefetchPlan + PhaseSplitHitStats)
+//     Qwen4FlashTierPlanner, NvmePrefetchPlan + PhaseSplitHitStats, GdnThoughtRewindGuard)
 #include "strata/core/adaptive_loop_controller.hpp"
 #include "strata/core/expert_steering.hpp"
 #include "strata/core/gdn_thought_surgery.hpp"
@@ -11,6 +11,7 @@
 #include "strata/core/nvme_expert_prefetch_plan.hpp"
 #include "strata/core/qwen4_flash_tier_planner.hpp"
 #include "strata/core/think_efficiency_engine.hpp"
+#include "strata/core/thought_rewind_and_ccd_controller.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -56,14 +57,11 @@ int main() {
         CHECK(u_sharp.entropy_nats < 0.05f && u_sharp.top1_top2_margin > 8.0f);
         CHECK(u_flat.entropy_nats > 1.3f && u_flat.top1_top2_margin < 0.2f);
 
-        // Sharp token inside <think> -> T=1
         CHECK(ctl.select_passes(3, true, u_sharp) == 1);
-        // Narrow margin / high entropy -> escalates to T=3 and holds for 2 tokens
         CHECK(ctl.select_passes(3, true, u_flat) == 3);
-        CHECK(ctl.select_passes(3, true, u_sharp) == 3);  // hold 1
-        CHECK(ctl.select_passes(3, true, u_sharp) == 3);  // hold 2
-        CHECK(ctl.select_passes(3, true, u_sharp) == 1);  // released back to T=1
-        // Outside <think> -> immediately drops to T=1 even on flat logits
+        CHECK(ctl.select_passes(3, true, u_sharp) == 3);
+        CHECK(ctl.select_passes(3, true, u_sharp) == 3);
+        CHECK(ctl.select_passes(3, true, u_sharp) == 1);
         CHECK(ctl.select_passes(3, false, u_flat) == 1);
         CHECK(ctl.stats().t1_tokens == 3 && ctl.stats().t3_tokens == 3);
     }
@@ -76,17 +74,14 @@ int main() {
         ctl.swireasoning_entropy_h = 1.5f;
         ThinkEfficiencyEngine eng(ctl, /*close_think_id=*/42, /*hesitation_ids=*/{7, 13});
 
-        // Outside <think>: no intervention
         auto a_out = eng.step(false, 950, 2.5f);
         CHECK(!a_out.apply_hesitation_penalty && !a_out.force_close_think && a_out.close_think_logit_boost == 0.0f);
 
-        // Inside <think> at 500 tokens: hesitation penalty active, no </think> boost yet
         auto a_mid = eng.step(true, 500, 2.0f);
         CHECK(a_mid.apply_hesitation_penalty && std::fabs(a_mid.hesitation_delta - (-2.5f)) < 1e-6f);
         CHECK(a_mid.close_think_logit_boost == 0.0f && !a_mid.force_close_think);
         CHECK(a_mid.enter_latent_thought);
 
-        // Inside <think> at 925 tokens (92.5%): soft ramp boost on </think>
         auto a_soft = eng.step(true, 925, 0.5f);
         CHECK(a_soft.close_think_logit_boost >= 4.0f && !a_soft.force_close_think);
 
@@ -96,7 +91,6 @@ int main() {
         CHECK(std::fabs(logits[13] - (-2.5f)) < 1e-6f);
         CHECK(logits[42] >= 4.0f);
 
-        // At 1000 tokens (100%): forced close
         auto a_hard = eng.step(true, 1000, 0.5f);
         CHECK(a_hard.force_close_think);
     }
@@ -109,7 +103,6 @@ int main() {
         auto sp = mira_compute_split(5488, mcfg);
         CHECK(sp.hot_slots + sp.stage_slots == 5488 && sp.stage_slots > 0);
 
-        // GDN TF-Rewind exact invertibility check: S_t = alpha * S_{t-1} + c_t * k^T
         float S0[4] = {1.0f, 2.0f, 3.0f, 4.0f};
         const float k[2] = {0.5f, -0.25f};
         const float c[2] = {2.0f, 4.0f};
@@ -121,7 +114,6 @@ int main() {
         gdn_tf_rewind_head_f32(S1, k, c, 2, 2, alpha);
         for (int i = 0; i < 4; ++i) CHECK(std::fabs(S1[i] - S0[i]) < 1e-5f);
 
-        // TeGu CCD temporal contrastive logits
         const float main_l[3] = {5.0f, 4.5f, -10.0f};
         const float mtp_l[3]  = {4.0f, 4.8f, -10.0f};
         float out_l[3] = {};
@@ -166,16 +158,45 @@ int main() {
 
         LookaheadPrediction pred{};
         pred.layer = 5;
-        pred.experts = {10, 20, 30, 20};  // includes duplicate 20
+        pred.experts = {10, 20, 30, 20};
         pred.confidences = {0.4f, 0.2f, 0.35f, 0.2f};
         auto batch = build_lookahead_prefetch_batch(
             /*next_layer=*/5, pred, /*max_jobs=*/2,
-            [](int32_t, int32_t ex) { return ex == 10; },          // expert 10 already in VRAM
-            [](int32_t, int32_t ex) { return ex == 30 ? 0.9f : 0.1f; }  // expert 30 hotter EMA
+            [](int32_t, int32_t ex) { return ex == 10; },
+            [](int32_t, int32_t ex) { return ex == 30 ? 0.9f : 0.1f; }
         );
         CHECK(batch.count == 2);
         CHECK(batch.jobs[0].expert == 30 && batch.jobs[1].expert == 20);
         CHECK(batch.jobs[0].priority > batch.jobs[1].priority);
+    }
+
+    // 7. Wave 4: GDN Thought Rewind Guard & TeGu CCD opt-in mutual exclusion
+    {
+        ThoughtSurgeryConfig off_cfg{};
+        CHECK(!off_cfg.gdn_rewind_enabled && off_cfg.tegu_ccd_alpha == 0.0f);
+        float main_l[3] = {5.0f, 4.5f, -10.0f};
+        float mtp_l[3]  = {4.0f, 4.8f, -10.0f};
+        float out_l[3]  = {0.0f, 0.0f, 0.0f};
+        CHECK(!apply_tegu_ccd_opt_in(off_cfg, false, main_l, mtp_l, 3, out_l));
+
+        ThoughtSurgeryConfig on_cfg{};
+        on_cfg.gdn_rewind_enabled = true;
+        on_cfg.snapshot_interval_tokens = 32;
+        on_cfg.max_stalled_hesitations = 3;
+        on_cfg.tegu_ccd_alpha = 0.5f;
+        on_cfg.tegu_ccd_beta = 0.1f;
+
+        GdnThoughtRewindGuard guard(on_cfg);
+        CHECK(!guard.should_snapshot(false, 32));
+        CHECK(guard.should_snapshot(true, 32));
+        CHECK(!guard.observe_token(true, true));
+        CHECK(!guard.observe_token(true, true));
+        CHECK(guard.observe_token(true, true));
+        CHECK(guard.rewinds_triggered() == 1);
+
+        CHECK(!apply_tegu_ccd_opt_in(on_cfg, /*alesha_loop_active=*/true, main_l, mtp_l, 3, out_l));
+        CHECK(apply_tegu_ccd_opt_in(on_cfg, /*alesha_loop_active=*/false, main_l, mtp_l, 3, out_l));
+        CHECK(out_l[0] > main_l[0] && out_l[1] < main_l[1]);
     }
 
     std::printf("pr11_thinking_adaptive_loop_test: ALL PASSED\n");
