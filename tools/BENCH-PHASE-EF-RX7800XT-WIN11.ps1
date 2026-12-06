@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    RX 7800 XT (gfx1101, Win11 / ROCm 10.2) Phase E+F+G Benchmark & Verification Runner.
+    RX 7800 XT (gfx1101, Win11 / ROCm 10.2) Phase E+F Benchmark & Verification Runner.
 .DESCRIPTION
     Two-track verification for both GGUF (strata.exe) and .strata (strata-q4-lite.exe):
       - Track 1 (Deterministic / Fixed-Baseline KLD + 0-SSD): Verifies STRATA_STRICT_ZERO_SSD=1
@@ -38,12 +38,13 @@ $ErrorActionPreference = "Stop"
 
 # --- RX 7800 XT Win11 Hardware Safety Invariants ---
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
-$env:HIP_VISIBLE_DEVICES      = "0"
-$env:STRATA_HIP_GRAPH         = "0"
-$env:STRATA_HIP_SAFE_CAP_MIB  = "14848"
+$env:HIP_VISIBLE_DEVICES     = "0"
+$env:STRATA_HIP_GRAPH        = "0"
+$env:STRATA_HIP_SAFE_CAP_MIB = "14848"
 $env:STRATA_WMMA_SPLITK_HINTS = "1"
-$env:STRATA_IQ3S_MT1          = "1"
+$env:STRATA_IQ3S_MT1         = "1"
 $env:STRATA_PREFILL_CPU_SHARE = "0"   # Guards against Win11 ROCm 10.2 HIP 719 crash (Strata #8387)
+$env:STRATA_WDDM_MARGIN_MIB = "1024"  # Prevent WDDM Shrink<->Grow sawtooth collapse (PolyStrata#509)
 
 $managedVars = @(
     "STRATA_PF_HC_FUSE", "STRATA_RDNA3_BF16_FA", "STRATA_COLD_DYNAMIC_TOPK",
@@ -52,7 +53,8 @@ $managedVars = @(
     "STRATA_PHASE_AWARE_SAMPLING", "STRATA_THINK_TEMP", "STRATA_ANSWER_TEMP",
     "STRATA_ZEN5_FAST_POOL", "STRATA_PHASE_ADAPT", "STRATA_VRAM_FIT_MODE",
     "STRATA_Q4_IMMUTABLE_MIRROR", "STRATA_ATTN_RDNA3_DPP", "STRATA_PF_FUSED_BATCH_REL",
-    "STRATA_ADAPTIVE_DRAFT_WIDTH", "STRATA_ADAPTIVE_DRAFT_VOCAB", "STRATA_WIN32_LARGE_PAGES"
+    "STRATA_KV_GROW_COLD_VICTIM", "STRATA_AVG_BLOB_SIZING", "STRATA_SHADOW_SAM",
+    "STRATA_DRAFT_KV_FP16", "STRATA_ADAPTIVE_DRAFT_WIDTH", "STRATA_ADAPTIVE_DRAFT_VOCAB"
 )
 
 function Reset-ManagedEnv {
@@ -88,7 +90,7 @@ function Invoke-Arm {
     Reset-ManagedEnv
     foreach ($k in $EnvOverrides.Keys) { Set-Item "Env:$k" $EnvOverrides[$k] }
     $logFile = Join-Path $OutDir "${EngineName}_${ArmName}.log"
-    Write-Host "`n[Phase E+F+G] $EngineName / $ArmName" -ForegroundColor Cyan
+    Write-Host "`n[Phase E+F] $EngineName / $ArmName" -ForegroundColor Cyan
     if ($DryRun) {
         Write-Host "  DRYRUN: $ExePath $($ArgsList -join ' ')" -ForegroundColor Yellow
         return [pscustomobject]@{ engine=$EngineName; arm=$ArmName; status="DRYRUN"; zero_ssd_ok=$true; loop_detected=$false; think_closed=$true }
@@ -127,16 +129,16 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 # Step 1: CTest C++17 Unit Tests
 if (-not $SkipCtest -and -not $DryRun -and (Test-Path $BuildDir)) {
-    Write-Host "[Phase E+F+G] Running C++17 unit tests..." -ForegroundColor Cyan
-    & ctest --test-dir $BuildDir -R "rx7800xt_breakthrough_phase_bc_test|rx7800xt_phase_ef_test" --output-on-failure
+    Write-Host "[Phase E+F] Running C++17 unit tests..." -ForegroundColor Cyan
+    & ctest --test-dir $BuildDir -R "rx7800xt_breakthrough_phase_bc_test|rx7800xt_phase_ef_test|kv_grow_rules_test|suffix_drafter_test" --output-on-failure
     if ($LASTEXITCODE -ne 0) { throw "CTest failed with exit code $LASTEXITCODE" }
 }
 
 $arms = @(
     @{ name="00_base_off";            env=@{};                                                                                                                                             track=1 },
     @{ name="01_e_strict_zero_ssd";   env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1" };                                                                                       track=1 },
-    @{ name="02_efg_zero_kld_combo";  env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1"; STRATA_DECODE_MEGA_FUSE="1"; STRATA_ZERO_SYNC_DECODE="1"; STRATA_ZERO_COPY_MOE_MAILBOX="1"; STRATA_MTP_CUM_P="0.25"; STRATA_ZEN5_FAST_POOL="1"; STRATA_VRAM_FIT_MODE="stepped"; STRATA_PHASE_ADAPT="1" }; track=1 },
-    @{ name="03_efg_silver_combo";    env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1"; STRATA_DECODE_MEGA_FUSE="1"; STRATA_ZERO_SYNC_DECODE="1"; STRATA_ZERO_COPY_MOE_MAILBOX="1"; STRATA_MTP_CUM_P="0.25"; STRATA_ZEN5_FAST_POOL="1"; STRATA_COLD_DYNAMIC_TOPK="1" }; track=1 },
+    @{ name="02_ef_zero_kld_combo";   env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1"; STRATA_DECODE_MEGA_FUSE="1"; STRATA_ZERO_SYNC_DECODE="1"; STRATA_ZERO_COPY_MOE_MAILBOX="1"; STRATA_MTP_CUM_P="0.25"; STRATA_ZEN5_FAST_POOL="1"; STRATA_VRAM_FIT_MODE="stepped"; STRATA_PHASE_ADAPT="1" }; track=1 },
+    @{ name="03_ef_silver_combo";     env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1"; STRATA_DECODE_MEGA_FUSE="1"; STRATA_ZERO_SYNC_DECODE="1"; STRATA_ZERO_COPY_MOE_MAILBOX="1"; STRATA_MTP_CUM_P="0.25"; STRATA_ZEN5_FAST_POOL="1"; STRATA_COLD_DYNAMIC_TOPK="1" }; track=1 },
     @{ name="04_f_uniform_temp06";    env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1"; STRATA_PHASE_AWARE_SAMPLING="0" };                                                      track=2 },
     @{ name="05_f_phase_aware_09_06"; env=@{ STRATA_STRICT_ZERO_SSD="1"; STRATA_PLE_RAM_NOPIN="1"; STRATA_PHASE_AWARE_SAMPLING="1"; STRATA_THINK_TEMP="$ThinkTemp"; STRATA_ANSWER_TEMP="$AnswerTemp"; STRATA_PHASE_ADAPT="1" }; track=2 }
 )
@@ -165,5 +167,5 @@ foreach ($a in $arms) {
 
 $summaryPath = Join-Path $OutDir "phase_ef_summary.json"
 $results | ConvertTo-Json -Depth 4 | Set-Content -Path $summaryPath -Encoding UTF8
-Write-Host "`n[Phase E+F+G] Summary written to $summaryPath" -ForegroundColor Green
-Write-Host "[Phase E+F+G] Fixed-Baseline KLD Gate Reference: $FixedBaseDir (Gold <= 0.001, Silver <= 0.005)" -ForegroundColor Gray
+Write-Host "`n[Phase E+F] Summary written to $summaryPath" -ForegroundColor Green
+Write-Host "[Phase E+F] Fixed-Baseline KLD Gate Reference: $FixedBaseDir (Gold <= 0.001, Silver <= 0.005)" -ForegroundColor Gray

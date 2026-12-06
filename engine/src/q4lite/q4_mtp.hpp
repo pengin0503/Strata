@@ -72,6 +72,7 @@ public:
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+    void set_subset_active(bool on);    // Phase H opt-in: runtime toggle for AdaptiveDraftVocabGuard (CJK/JA fallback to full vocab)
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
@@ -98,7 +99,11 @@ struct SpecSampling {
     uint64_t seed = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     int pen_last_n = 64, pen_from = -1;
+    float think_temp = -1.0f, answer_temp = -1.0f;
+    int think_start_id = 248068, think_end_id = 248069;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    bool phase_enabled() const { return think_temp >= 0.0f || answer_temp >= 0.0f; }
+    bool needs_host_sampling() const { return temperature > 0.0f || think_temp > 0.0f || answer_temp > 0.0f || has_penalty(); }
 };
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
