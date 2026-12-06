@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    1-click Windows 11 A/B benchmark & greedy Top-1 parity verifier for PR #9 + PR #10 (Waves 1-4).
+    1-click Windows 11 A/B benchmark & greedy Top-1 parity verifier for PR #9 + PR #10 (Waves 1-5).
 #>
 [CmdletBinding()]
 param(
@@ -28,7 +28,8 @@ $allSwitches = @(
     'STRATA_ROUTER_W32_NOSPILL', 'STRATA_L2_PF', 'STRATA_SSE_COALESCE_FIRST',
     'STRATA_HIP_SPLIT_GREEDY', 'STRATA_HIP_WARP_Q8K', 'STRATA_GFX1101_EW_FUSE',
     'STRATA_RDNA3_SCOPED_DOORBELL', 'STRATA_GFX1101_MOE_VEC4', 'STRATA_PCIE_MIN1',
-    'STRATA_ROPE_WAVE32_FAST', 'STRATA_QSA_SEL_NT'
+    'STRATA_ROPE_WAVE32_FAST', 'STRATA_QSA_SEL_NT',
+    'STRATA_HIP_SAFE_CAP_MIB', 'STRATA_ALESHA_V3_NT_LOADS', 'STRATA_RDNA_MMVQ_NT'
 )
 
 function Reset-OptEnv {
@@ -57,7 +58,8 @@ $profiles = @(
         STRATA_ROUTER_W32_NOSPILL='1'; STRATA_L2_PF='3'; STRATA_HIP_SPLIT_GREEDY='1';
         STRATA_HIP_WARP_Q8K='1'; STRATA_GFX1101_EW_FUSE='1'; STRATA_RDNA3_SCOPED_DOORBELL='1';
         STRATA_GFX1101_MOE_VEC4='1'; STRATA_PCIE_MIN1='0';
-        STRATA_ROPE_WAVE32_FAST='1'; STRATA_QSA_SEL_NT='1'
+        STRATA_ROPE_WAVE32_FAST='1'; STRATA_QSA_SEL_NT='1';
+        STRATA_HIP_SAFE_CAP_MIB='14848'; STRATA_RDNA_MMVQ_NT='1'
     }}
 )
 
