@@ -55,9 +55,9 @@ void test_type_geometry_and_out_of_range() {
     };
 
     for (Type t : known_types) {
-        const TypeInfo* ti = type_info(t);
+        const TypeInfo* ti = strata::quant::type_info(t);
         require(ti != nullptr, "type_info must resolve known type " + std::to_string(static_cast<int>(t)));
-        require(ti == type_info(static_cast<int>(t)), "type_info(Type) must match type_info(int)");
+        require(ti == strata::quant::type_info(static_cast<int>(t)), "strata::quant::type_info(Type) must match strata::quant::type_info(int)");
         require(ti->type == t, "TypeInfo::type mismatch");
         require(ti->name != nullptr && ti->name[0] != '\0', "TypeInfo::name must be non-empty");
         require(ti->blck > 0 && ti->bytes > 0, "TypeInfo geometry must be positive");
@@ -84,7 +84,7 @@ void test_type_geometry_and_out_of_range() {
         std::numeric_limits<int>::max(),
     };
     for (int id : invalid_ids) {
-        require(type_info(id) == nullptr, "invalid type id must return nullptr: " + std::to_string(id));
+        require(strata::quant::type_info(id) == nullptr, "invalid type id must return nullptr: " + std::to_string(id));
         require(row_bytes(id, 256) == 0, "invalid type id must return 0 row_bytes: " + std::to_string(id));
     }
 
