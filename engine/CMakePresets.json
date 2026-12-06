@@ -1,6 +1,10 @@
 {
   "version": 5,
-  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "cpu-check",
@@ -20,7 +24,9 @@
       "displayName": "CPU check build with the native expert tests",
       "description": "As cpu-check plus the native (IQ) expert kernels and their tests. ggml comes from the vendored third_party/strata-ggml (no download); -DSTRATA_GGML_DIR=<llama.cpp checkout> overrides it.",
       "inherits": "cpu-check",
-      "cacheVariables": { "STRATA_NATIVE_EXPERTS": "ON" }
+      "cacheVariables": {
+        "STRATA_NATIVE_EXPERTS": "ON"
+      }
     },
     {
       "name": "cuda-compile",
@@ -53,20 +59,81 @@
         "STRATA_PORTABLE": "ON",
         "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1201"
       }
+    },
+    {
+      "name": "hip-win11-gfx1101-zen5",
+      "displayName": "Windows 11 RX 7800 XT (gfx1101) + Ryzen 7 9700X (Zen 5) Opt-In",
+      "description": "Opt-in single-arch gfx1101 + Zen 5 AVX-512 build for Windows 11 RX 7800 XT. All flags default-OFF outside this preset.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_HIP": "ON",
+        "STRATA_ENABLE_CUDA": "OFF",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_OWN_CPU_QUANT": "ON",
+        "STRATA_WINDOW_MAX_T": "8",
+        "STRATA_BUILD_INKLING": "OFF",
+        "STRATA_BUILD_INKLING2": "OFF",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1101",
+        "STRATA_HOST_ZEN5": "ON",
+        "STRATA_HIP_GFX1101_FAST_CODEGEN": "ON",
+        "STRATA_ENABLE_THINLTO": "ON",
+        "STRATA_ENABLE_SCCACHE": "ON"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
-    { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
-    { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
-    { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
+    {
+      "name": "cpu-check",
+      "configurePreset": "cpu-check",
+      "jobs": 0
+    },
+    {
+      "name": "cpu-check-native",
+      "configurePreset": "cpu-check-native",
+      "jobs": 0
+    },
+    {
+      "name": "cuda-compile",
+      "configurePreset": "cuda-compile",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    },
+    {
+      "name": "hip-compile",
+      "configurePreset": "hip-compile",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    },
+    {
+      "name": "hip-win11-gfx1101-zen5",
+      "configurePreset": "hip-win11-gfx1101-zen5",
+      "targets": [
+        "strata"
+      ],
+      "jobs": 0
+    }
   ],
   "testPresets": [
     {
       "name": "cpu-check",
       "configurePreset": "cpu-check",
-      "output": { "outputOnFailure": true, "shortProgress": true },
-      "execution": { "timeout": 120, "noTestsAction": "error", "jobs": 4 }
+      "output": {
+        "outputOnFailure": true,
+        "shortProgress": true
+      },
+      "execution": {
+        "timeout": 120,
+        "noTestsAction": "error",
+        "jobs": 4
+      }
     },
     {
       "name": "cpu-check-native",
