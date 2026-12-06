@@ -24,7 +24,8 @@ try {
         'patches/wave_c_critical_fixes.patch',
         'patches/cmake_gfx1101_zen5_opt.patch',
         'patches/wave_d_critical_fixes.patch',
-        'patches/pr10_batch1_wave1_gfx1101_zen5.patch'
+        'patches/pr10_batch1_wave1_gfx1101_zen5.patch',
+        'patches/pr10_batch1_wave2_bugfixes_and_kernels.patch'
     )
     foreach ($p in $patches) {
         if (-not (Test-Path $p)) {
