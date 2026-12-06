@@ -15,6 +15,18 @@
 
 namespace strata::prefill::mmq {
 namespace {
+
+#if defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+constexpr int kHelperThreads = 256;   // 8 x Wave32 on RDNA3 gfx1101
+constexpr size_t kGfx1101MaxLdsBytes = 65536u;
+constexpr size_t kHelperStaticLdsBytes = 0u;
+static_assert(kHelperThreads % 32 == 0, "gfx1101 Wave32 threadblock multiple");
+static_assert(kHelperStaticLdsBytes <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "prefill mmq: %s: %s\n", what, cudaGetErrorString(e));
@@ -29,12 +41,27 @@ int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 constexpr size_t kQ8_1MmqBytes = 144;
 constexpr int kQK8_1 = 32;
 
+__device__ __forceinline__ float finite_or_zero(float v) { return isfinite(v) ? v : 0.0f; }
+
+__device__ __forceinline__ float safe_swiglu(float g, float u) {
+    const float gf = finite_or_zero(g), uf = finite_or_zero(u);
+    const float y = gf / (1.0f + __expf(-gf)) * uf;
+    return isfinite(y) ? y : 0.0f;
+}
+
+__device__ __forceinline__ int find_expert_slot(const int32_t* __restrict__ bounds, int n, int64_t row) {
+    int q = 0;
+    while (q + 1 < n && row >= bounds[q + 1]) ++q;
+    return q;
+}
+
 // ... plus, in the same launch, the expert's 16-byte NVFP4 tail (tail -> tail_dst) and the zeroed MMQ tails after
 // the group's last slot (nz uint4 after ab_dst's and c_dst's copies): one launch per expert instead of a kernel,
 // a 16-byte copy and, per group, two memsets.
-__global__ void copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__ b, int64_t nb,
-                              uint4* __restrict__ ab_dst, const uint4* __restrict__ c, int64_t nc, uint4* __restrict__ c_dst,
-                              const uint4* __restrict__ tail, uint4* __restrict__ tail_dst, int64_t nz) {
+__global__ void __launch_bounds__(kHelperThreads)
+copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__ b, int64_t nb,
+              uint4* __restrict__ ab_dst, const uint4* __restrict__ c, int64_t nc, uint4* __restrict__ c_dst,
+              const uint4* __restrict__ tail, uint4* __restrict__ tail_dst, int64_t nz) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t n = na + nb + nc;
     if (i < na) ab_dst[i] = a[i];
@@ -50,8 +77,9 @@ struct GroupArgs {
     const uint8_t* blob[kGatherGroupMax];
     int64_t up_off, down_off, gu_stride, d_stride, tail_off;   // in uint4
 };
-__global__ void copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, int64_t nc, int64_t nz,
-                                    uint4* __restrict__ gu_dst, uint4* __restrict__ d_dst, uint4* __restrict__ tail_dst) {
+__global__ void __launch_bounds__(kHelperThreads)
+copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, int64_t nc, int64_t nz,
+                    uint4* __restrict__ gu_dst, uint4* __restrict__ d_dst, uint4* __restrict__ tail_dst) {
     const int q = first + (int) blockIdx.y;
     const uint4* src = (const uint4*) ga.blob[q];
     uint4* ab = gu_dst + (int64_t) q * ga.gu_stride;
@@ -65,8 +93,9 @@ __global__ void copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, 
     else if (i < m + 2 * nz) { if (q == n - 1) cd[ga.d_stride + (i - m - nz)] = make_uint4(0, 0, 0, 0); }
     else if (i == m + 2 * nz && tail_dst != nullptr) tail_dst[q] = src[ga.tail_off];
 }
-__global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const uint8_t* __restrict__ b, int64_t nb,
-                             uint8_t* __restrict__ ab_dst, const uint8_t* __restrict__ c, int64_t nc, uint8_t* __restrict__ c_dst) {
+__global__ void __launch_bounds__(kHelperThreads)
+copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const uint8_t* __restrict__ b, int64_t nb,
+             uint8_t* __restrict__ ab_dst, const uint8_t* __restrict__ c, int64_t nc, uint8_t* __restrict__ c_dst) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < na) ab_dst[i] = a[i];
     else if (i < na + nb) ab_dst[i] = b[i - na];
@@ -79,7 +108,8 @@ __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const ui
 // bytes} with the same 2-bit codes in the same order, so a block is a scale and a 16-byte run of codes.
 constexpr int Q2_GU_ROWS = fused::kMoeGuRows, Q2_ROW_GU = fused::kMoeEmbd / 4, Q2_ROW_D = fused::kMoeFF / 4, Q2_SC_GU = fused::kMoeEmbd / 64, Q2_SC_D = fused::kMoeFF / 64;
 static_assert(fused::kMoeEmbd % 64 == 0 && fused::kMoeFF % 64 == 0, "the Strata Q2 blob holds whole 64-weight blocks");
-__global__ void strata_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu, uint16_t* __restrict__ dn) {
+__global__ void __launch_bounds__(kHelperThreads)
+strata_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu, uint16_t* __restrict__ dn) {
     constexpr size_t O_D_CODES = (size_t) Q2_GU_ROWS * Q2_ROW_GU, O_GU_SC = O_D_CODES + (size_t) fused::kMoeEmbd * Q2_ROW_D,
                      O_D_SC = O_GU_SC + (size_t) Q2_GU_ROWS * Q2_SC_GU * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one GGUF block
@@ -107,45 +137,44 @@ __global__ void strata_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __r
     for (int k = 0; k < 8; ++k) out[1 + k] = qh[k];
 }
 
-__global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
-                              bool interleaved) {
+__global__ void __launch_bounds__(kHelperThreads)
+swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff, bool interleaved) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
     const int64_t r = i / n_ff, k = i % n_ff;
     const float* row = gu + r * 2 * n_ff;
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
-    h[i] = g / (1.0f + __expf(-g)) * u;
+    h[i] = safe_swiglu(g, u);
 }
 
 // swiglu_kernel on the MMQ gate/up output with each expert's gate and up scales applied as it is read: the products
 // scale_gu_rows stored, without the pass that stored them
-__global__ void swiglu_scaled_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
-                                     const int32_t* __restrict__ bounds, int n, const float* __restrict__ tails,
-                                     int64_t row0) {
+__global__ void __launch_bounds__(kHelperThreads)
+swiglu_scaled_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
+                     const int32_t* __restrict__ bounds, int n, const float* __restrict__ tails, int64_t row0) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
-    const int64_t r = i / n_ff, k = i % n_ff, ra = row0 + r;
-    int q = 0;
-    while (q + 1 < n && ra >= bounds[q + 1]) ++q;
+    const int64_t r = i / n_ff, k = i % n_ff;
+    const int q = find_expert_slot(bounds, n, row0 + r);
     const float* row = gu + r * 2 * n_ff;
-    const float g = row[k] * tails[4 * q], u = row[n_ff + k] * tails[4 * q + 1];
-    h[i] = g / (1.0f + __expf(-g)) * u;
+    h[i] = safe_swiglu(row[k] * tails[4 * q], row[n_ff + k] * tails[4 * q + 1]);
 }
-__global__ void down_row_scales_kernel(float* __restrict__ sd, const int32_t* __restrict__ bounds, int n,
-                                       const float* __restrict__ tails, int64_t nrows) {
+__global__ void __launch_bounds__(kHelperThreads)
+down_row_scales_kernel(float* __restrict__ sd, const int32_t* __restrict__ bounds, int n,
+                       const float* __restrict__ tails, int64_t nrows) {
     const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= nrows) return;
-    int q = 0;
-    while (q + 1 < n && r >= bounds[q + 1]) ++q;
-    sd[r] = tails[4 * q + 2];
+    const int q = find_expert_slot(bounds, n, r);
+    sd[r] = finite_or_zero(tails[4 * q + 2]);
 }
 
-__global__ void iota_kernel(int32_t* dst, int64_t n) {
+__global__ void __launch_bounds__(kHelperThreads)
+iota_kernel(int32_t* dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = (int32_t) i;
 }
 
-unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
+unsigned blocks(int64_t n) { return (unsigned) ((n + kHelperThreads - 1) / kHelperThreads); }
 
 }  // namespace
 
@@ -169,7 +198,7 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
                       (uintptr_t) tail | (uintptr_t) tail_dst | gu_half_bytes | d_bytes | zero_bytes) % 16 == 0;
     if (a16) {
         const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
-        copy16_kernel<<<blocks(2 * na + nc + 2 * nz + 1), 256, 0, s>>>(
+        copy16_kernel<<<blocks(2 * na + nc + 2 * nz + 1), kHelperThreads, 0, s>>>(
             (const uint4*) gate, na, (const uint4*) up, na, (uint4*) gu_dst, (const uint4*) down, nc, (uint4*) d_dst,
             (const uint4*) tail, (uint4*) tail_dst, nz);
     } else {
@@ -179,8 +208,8 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
             cudaMemsetAsync((uint8_t*) d_dst + d_bytes, 0, zero_bytes, s);
         }
         const int64_t na = (int64_t) gu_half_bytes, nc = (int64_t) d_bytes;
-        copy1_kernel<<<blocks(2 * na + nc), 256, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
-                                                         (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
+        copy1_kernel<<<blocks(2 * na + nc), kHelperThreads, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
+                                                                    (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
     }
     ck(cudaGetLastError(), "gather_native");
 }
@@ -203,39 +232,39 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     ga.tail_off = (int64_t) tail_off / 16;
     const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
     const int64_t work = 2 * na + nc + 2 * nz + (tail_dst != nullptr ? 1 : 0);
-    copy16_group_kernel<<<dim3(blocks(work), (unsigned) (g.n - g.first)), 256, 0, (cudaStream_t) stream>>>(
+    copy16_group_kernel<<<dim3(blocks(work), (unsigned) (g.n - g.first)), kHelperThreads, 0, (cudaStream_t) stream>>>(
         ga, g.first, g.n, na, nc, nz, (uint4*) gu_dst, (uint4*) d_dst, (uint4*) tail_dst);
     ck(cudaGetLastError(), "gather_native_group");
     return true;
 }
 
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
-    strata_q2_kernel<<<blocks((int64_t) Q2_GU_ROWS * Q2_SC_GU + (int64_t) fused::kMoeEmbd * Q2_SC_D), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
-                                                                                         (uint16_t*) d_dst);
+    strata_q2_kernel<<<blocks((int64_t) Q2_GU_ROWS * Q2_SC_GU + (int64_t) fused::kMoeEmbd * Q2_SC_D), kHelperThreads, 0, (cudaStream_t) stream>>>(
+        blob, (uint16_t*) gu_dst, (uint16_t*) d_dst);
     ck(cudaGetLastError(), "gather_strata_q2");
 }
 
 void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
                    const float* tails, int64_t row0, void* stream) {
-    if (rows <= 0) return;
-    swiglu_scaled_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, bounds, n, tails, row0);
+    if (rows <= 0 || n_ff <= 0 || n <= 0) return;
+    swiglu_scaled_kernel<<<blocks(rows * n_ff), kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, bounds, n, tails, row0);
     ck(cudaGetLastError(), "swiglu_scaled");
 }
 void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails, int64_t nrows, void* stream) {
     if (nrows <= 0 || n <= 0) return;
-    down_row_scales_kernel<<<blocks(nrows), 256, 0, (cudaStream_t) stream>>>(sd, bounds, n, tails, nrows);
+    down_row_scales_kernel<<<blocks(nrows), kHelperThreads, 0, (cudaStream_t) stream>>>(sd, bounds, n, tails, nrows);
     ck(cudaGetLastError(), "down_row_scales");
 }
 
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
-    if (rows <= 0) return;
-    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
+    if (rows <= 0 || n_ff <= 0) return;
+    swiglu_kernel<<<blocks(rows * n_ff), kHelperThreads, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
     ck(cudaGetLastError(), "swiglu");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {
     if (n <= 0) return;
-    iota_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(dst, n);
+    iota_kernel<<<blocks(n), kHelperThreads, 0, (cudaStream_t) stream>>>(dst, n);
     ck(cudaGetLastError(), "iota");
 }
 

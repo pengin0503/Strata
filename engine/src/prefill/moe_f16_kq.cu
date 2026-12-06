@@ -40,6 +40,14 @@ namespace {
 
 using namespace f16;
 
+#if defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+constexpr size_t kGfx1101MaxLdsBytes = 65536u;
+static_assert(THREADS % 32 == 0, "gfx1101 Wave32 threadblock multiple");
+
 constexpr int T_Q4_K = (int) strata::quant::Type::Q4_K, T_Q5_K = (int) strata::quant::Type::Q5_K;
 constexpr int GU_NS = kMoeEmbd / 64, D_NS = kMoeFF / 64;   // stages of 64 values (the compiled geometry's: 40 and 10 for Flash-Next)
 constexpr int FEAT = 64;                             // features (gate rows = up rows) per gate/up item
@@ -53,6 +61,12 @@ __device__ __forceinline__ uint32_t header_byte(const uint4& h, uint32_t i) {
 __device__ __forceinline__ uint32_t gather_bit(uint32_t w, int s) { return (((w >> s) & 0x01010101U) * 0x01020408U) >> 24U; }
 // Bits 0-3 of `bits` to bit 4 of each byte.
 __device__ __forceinline__ uint32_t spread_high_bits(uint32_t bits) { return (__umul24(bits, 0x00204081U) & 0x01010101U) << 4U; }
+__device__ __forceinline__ int swizzle_code(int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); }
+__device__ __forceinline__ float finite_or_zero(float v) { return isfinite(v) ? v : 0.0f; }
+template <int BN> __device__ __forceinline__ void zero_acc(v8f (&acc)[BN / 16]) {
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) acc[j] = v8f{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+}
 
 constexpr uint32_t HALF_MAGIC = 0x64646464U;   // the high bytes of 1024.0 as F16
 // Four code bytes (< 32) to four halves: 1024 + q exactly, minus 1024, then q * scale + bias.
@@ -85,6 +99,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
     constexpr int SCALE_BYTES = 2 * ROWS * 4;
     constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
     static_assert(GU_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
+    static_assert((size_t) STAGE_BYTES + sizeof(int) * (size_t) BN <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
     __shared__ int srow[BN];
     auto* s_codes = reinterpret_cast<uint4*>(lds);
@@ -94,7 +109,6 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
 
     const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
     const int f_c = tid & 1;   // this thread's chunk (and K block) of its weight row
-    const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
     const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
 
     int fb, e, row0, nrows;
@@ -152,7 +166,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
 
     const auto commit_stage = [&]() {
         const int row = tid >> 1;
-        s_codes[swizzle(row, f_c)] = f_codes;
+        s_codes[swizzle_code(row, f_c)] = f_codes;
         if constexpr (Q5K) s_high[f_c * ROWS + row] = f_high;
         const int sb32 = f_sb32;
         uint32_t sc, mn;
@@ -164,18 +178,18 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
             mn = (header_byte(f_header, 8 + sb32) >> 4U) | ((header_byte(f_header, 4 + sb32) >> 6U) << 4U);
         }
         const __half2 dm = __builtin_bit_cast(__half2, f_header.x);
-        const float scale = __low2float(dm) * (float) sc, offset = __high2float(dm) * (float) mn;
+        const float scale = finite_or_zero(__low2float(dm) * (float) sc);
+        const float offset = finite_or_zero(__high2float(dm) * (float) mn);
         s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
         as.commit(s_act);
     };
 
     v8f acc[BN / 16];
-#pragma unroll
-    for (int j = 0; j < BN / 16; ++j) acc[j] = v8f{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    zero_acc<BN>(acc);
 
     const auto compute_stage = [&]() {
         const int row = wave * 16 + sub_lane;   // waves 0-3: gate rows, 4-7: the matching up rows
-        const uint4 raw0 = s_codes[swizzle(row, 0)], raw1 = s_codes[swizzle(row, 1)];
+        const uint4 raw0 = s_codes[swizzle_code(row, 0)], raw1 = s_codes[swizzle_code(row, 1)];
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
             const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
@@ -223,6 +237,7 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
     constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4, SCALE_BYTES = 2 * ROWS * 4;
     constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
+    static_assert((size_t) STAGE_BYTES + sizeof(int) * (size_t) BN <= kGfx1101MaxLdsBytes, "gfx1101 LDS <= 64 KB/CU");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
     __shared__ int srow[BN];
     auto* s_codes = reinterpret_cast<uint4*>(lds);
@@ -232,7 +247,6 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
 
     const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
     const int f_c = tid & 1;   // this thread's K block of its weight row
-    const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
     const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
 
     int fb, e, row0, nrows;
@@ -256,17 +270,16 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
     };
     const auto commit_stage = [&]() {
         const int row = tid >> 1;
-        s_codes[swizzle(row, f_c)] = f_codes;
+        s_codes[swizzle_code(row, f_c)] = f_codes;
         s_high[f_c * ROWS + row] = f_high;
         s_scale[f_c * ROWS + row] = f_dm;   // the half2 (d, m): w = q d + m
         as.commit(s_act);
     };
     v8f acc[BN / 16];
-#pragma unroll
-    for (int j = 0; j < BN / 16; ++j) acc[j] = v8f{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    zero_acc<BN>(acc);
     const auto compute_stage = [&]() {
         const int row = wave * 16 + sub_lane;
-        const uint4 raw[2] = {s_codes[swizzle(row, 0)], s_codes[swizzle(row, 1)]};
+        const uint4 raw[2] = {s_codes[swizzle_code(row, 0)], s_codes[swizzle_code(row, 1)]};
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
             const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
@@ -303,6 +316,20 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
 #endif
 }
 
+template <int BN>
+void launch_gu(unsigned grid, bool q5k, const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles,
+               const int32_t* off, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
+    if (q5k) gate_up_kernel<T_Q5_K, BN><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
+    else gate_up_kernel<T_Q4_K, BN><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
+}
+
+template <int BN>
+void launch_down(unsigned grid, bool d16, const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles,
+                 const int32_t* off, const uint8_t* h, float* dm, cudaStream_t s) {
+    if (d16) down_kernel<BN, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+    else down_kernel<BN><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+}
+
 }  // namespace
 
 bool covers(int gu_type) { return gu_type == T_Q4_K || gu_type == T_Q5_K; }
@@ -311,29 +338,17 @@ bool covers_down(int d_type) { return d_type == (int) strata::quant::Type::Q5_1;
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
              int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
-    // one block per work item, the grid the batch's bound (gufo's launch: the hardware balances the blocks; the items
-    // of a tile are consecutive, so they meet its activations in L2)
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * GU_NFB);
     const bool q5k = g.gu_type == T_Q5_K;
-    if (pick_bn(n, n_expert) == 2 * kTileRows) {
-        if (q5k) gate_up_kernel<T_Q5_K, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
-        else gate_up_kernel<T_Q4_K, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
-    } else {
-        if (q5k) gate_up_kernel<T_Q5_K, kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
-        else gate_up_kernel<T_Q4_K, kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
-    }
+    if (pick_bn(n, n_expert) == 2 * kTileRows) launch_gu<2 * kTileRows>(grid, q5k, b, g, ts, tiles, off, act, src, out, s);
+    else launch_gu<kTileRows>(grid, q5k, b, g, ts, tiles, off, act, src, out, s);
 }
 
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
           int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s, bool d16) {
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * D_NFB);
-    if (pick_bn(n, n_expert) == 2 * kTileRows) {
-        if (d16) down_kernel<2 * kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-        else down_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-    } else {
-        if (d16) down_kernel<kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-        else down_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-    }
+    if (pick_bn(n, n_expert) == 2 * kTileRows) launch_down<2 * kTileRows>(grid, d16, b, g, ts, tiles, off, h, dm, s);
+    else launch_down<kTileRows>(grid, d16, b, g, ts, tiles, off, h, dm, s);
 }
 
 }  // namespace strata::prefill::fused::f16kq
