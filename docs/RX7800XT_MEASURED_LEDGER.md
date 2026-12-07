@@ -251,7 +251,12 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
         - `pr20_em7_ja_nolora.log` (`ja` 32K, NO LoRA): **`118.71 tok/s`** (`2,156.5 ms`, `wait 12.163 ms`, `pool 0.255 ms`, `0.10 CPU exp/layer`) — **beats mainline `117.60` & Step 17 `118.00 tok/s`!**
         - `pr20_em7_ja_gpulora.log` (`ja` 32K, **WITH GPU LoRA**): **`107.32 tok/s`** (`2,385.4 ms`, `wait 11.938 ms`, `pool 0.235 ms`, +3.47 tok/s vs 103.85).
         - `pr20_em7_code_gpulora.log` (`code` 32K, **WITH GPU LoRA**): **`161.03 tok/s`** (`1,589.7 ms`, `3.08 tok/round`, `0.906` acceptance, `wait 12.968 ms`) — **first 160+ tok/s record on RX 7800 XT (3.94x vs llama.cpp Vulkan 40.85)!**
-        - **Caveat on `p16k` (`pr20_em7_p16k_gpulora.log`):** `STRATA_EXP_MODE=7` drops 16K prefill to `3,528.99 tok/s` (chunk `3,663.5` vs `4,092.4` default, -9.6%). Next optimization: gate `EXP_MODE=7` to decode/verify (`cap_groups` small) only so prefill keeps `4,092+ tok/s`.
+        - **Caveat on `p16k` (`pr20_em7_p16k_gpulora.log`):** `STRATA_EXP_MODE=7` drops 16K prefill to `3,528.99 tok/s` (chunk `3,663.5` vs `4,092.4` default, -9.6%).
+      - **Decode-Only Gate (`STRATA_EXP_MODE_DEC=7`, opt-in default OFF) + `IQ3_XXS/IQ2_XXS/IQ2_XS` LDS `down` Kernel (`iq_kernels.cu`) — NEW ALL-TIME `ja` RECORD:**
+        - `pr20_em7dec_ja_nolora.log` (`ja` 32K, NO LoRA): **`126.42 tok/s`** (`2,025.1 ms`, `wait 12.007 ms`, `pool 0.219 ms`, `0.09 CPU exp/layer`, `2.15 tok/round`) — **first 125+ tok/s `ja` record (+8.82 tok/s / +7.5% over mainline `117.60`)!**
+        - `pr20_em7dec_ja_gpulora.log` (`ja` 32K, **WITH GPU LoRA**): **`109.73 tok/s`** (`2,333.0 ms`, `wait 11.855 ms`, `pool 0.277 ms`, +5.88 tok/s over 103.85).
+        - `pr20_em7dec_code_gpulora.log` (`code` 32K, **WITH GPU LoRA**): `wait for rings` dropped **`12.968 → 12.004 ms/round`** (-0.96 ms/round, `145.63 tok/s` at 98 rounds).
+        - `pr20_em7dec_p16k_gpulora.log` (`p16k` GPU LoRA): 16-tok decode recovered **`56.96 → 87.21 tok/s`** (prefill `3,565.86 tok/s`, chunk `3,702.7 tok/s`).
     - **`strata-q4-lite.exe` (PR #13 Standalone HIP `gfx1101`) Build Fix & `Qwen4-Balanced-Abliterated.strata` Benchmark:**
       - Fixed Windows HIP + MSVC `<utility>` `std::min<int64_t>` mangled-name collision in `engine/src/q4lite/q4_elastic.cu`.
       - Benchmarked `K:\Models\Qwen4-Balanced-Abliterated\Qwen4-35B-A3B-Balanced-abliterated.strata` (22.6 GB, ~50% VRAM / ~50% pinned RAM) + `Qwen4-35B-A3B-MTP.strata` (`--spec 3 --max-context 32768 --vram-cap-mib 14848`):

@@ -7610,7 +7610,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
-    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+    // STRATA_EXP_MODE_DEC (opt-in, default 0): apply an EXP_MODE (e.g. 7) only on decode/verify windows (cap_entries <= 64)
+    // so large prefill chunks keep the fast default path.
+    static const int exp_mode_dec = env_int_or("STRATA_EXP_MODE_DEC", 0);
+    const int em_raw = (exp_mode_dec > 0 && cap_entries <= 64) ? exp_mode_dec : exp_mode();
+    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : em_raw;
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
@@ -7778,7 +7782,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
-                              L.d_type == 18 || L.d_type == 21 || L.d_type == 23 ||
+                              L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 || L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
@@ -7790,9 +7794,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_down_lds_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
 #endif
+            case 16: native_down_lds_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
+            case 17: native_down_lds_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 18: native_down_lds_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 20: native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 21: native_down_lds_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
+            case 22: native_down_lds_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 23: native_down_lds_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             case 40: native_down_lds_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
             default: native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, lds_nt, g_qwen4_subwarp); break;
