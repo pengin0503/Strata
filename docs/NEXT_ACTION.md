@@ -1,36 +1,35 @@
 # NEXT_ACTION.md — RX 7800 XT (`gfx1101`) Next Session Runbook
 
-> Updated: 2026-12-06 (after Step 17 on `rx7800xt-opt`).
-> All existing PRs (PR #10–#19, Wave 25, Track 1–4) are now audited, integrated, and measured on `origin/rx7800xt-opt`.
+> Updated: 2026-12-07 (after PR #20 merged into `origin/rx7800xt-opt` at `2d17683a8`).
+> Full 2026-12-07 session summary: `docs/RX7800XT_2026-12-07_SUMMARY.md`.
 
 ## Current Best Configuration (RX 7800 XT 16GB Stock / Win11 / ROCm 10.2)
-- **Invariants**: `GPU_MAX_HW_QUEUES` UNSET, `STRATA_HIP_GRAPH=0`, `STRATA_HIP_SAFE_CAP_MIB=14848`, Fixed-Baseline KLD vs `K:\Strata\bench-results\opt_sweep_phase2\base_w9`
-- **Recommended opt-in combo**: `STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1`
-  - Add `STRATA_PF_KQ_OCC=1` for `--prefill 16384` (+1.4%, `kld=0.0`)
-  - Add `STRATA_WIN32_PVM_BLOB=1` for faster cold start (-2.75s on p16k, `kld=0.0`)
-  - Optional decode opt-ins: `STRATA_DP4A_K_USE_DSY=1` (+7.5% ja, `kld=0.000222` Gold), `STRATA_Q8_WAVE=1`, `STRATA_ATTN_RDNA3_DPP=1`
-- **Current Records (`UD-IQ3_S`, `--mtp mtp-rt-q4 --spec 3 --kv int8`)**:
-  - 32K decode: `ja` **118.00** (peak **121.50**) / `code` **143.47** (peak **144.99**)
-  - 16K prefill: **3,989 tok/s** (`--prefill 8192`) / **4,152 tok/s** (peak **4,163**, `--prefill 16384`)
-  - 96K prefill (128K ctx): **3,732 tok/s** (dec **111.35**, needle **3/3**)
-  - 192K prefill (256K ctx): **3,271 tok/s** (dec **96.39**, needle **3/3**)
-- **Win11 Operational Note**: Never kill `strata.exe` mid-run; if a crash/kill halves `pre-filled` bandwidth (~8,000 → ~4,000 MB/s), reboot the PC (`Win+Ctrl+Shift+B` does not reset KFD/Compute state).
+- **Invariants:** `GPU_MAX_HW_QUEUES` UNSET, `STRATA_HIP_GRAPH=0`, `STRATA_HIP_SAFE_CAP_MIB=14848`
+- **Primary Model Stack (`SC117 GSQ-RCO IQ3_XXS + PLE Q5_1 + LPFchan GPU LoRA`):**
+  - `--pack D:\Models\Qwen4-35B-A3B-PR20\pack-iq3xxs`
+  - `--native D:\Models\Qwen4-35B-A3B-PR20\qwen4-35b-a3b-gsq-rco-iq3xxs-trunk40.gguf`
+  - `--ple-gguf D:\Models\Qwen4-35B-A3B-PR20\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00002-of-00002.gguf`
+  - `--mtp K:\Qwen4-35B-A3B\strata-iq3s\mtp-rt-q4 --spec 3 --kv int8 --expert-cache 7650` (`8,768 slots` / 85.6% VRAM)
+  - `--expert-profile K:\Qwen4-35B-A3B\strata-iq3s\expert-profile-q4lite-freq.bin`
+  - `STRATA_LM_HEAD_LORA_PATH=D:\Models\Qwen4-35B-A3B-PR20\qwen4-35b-a3b-multilingual-fix.lhl`
+- **Recommended Opt-In Flags:**
+  - `STRATA_EXP_MODE_DEC=7` `STRATA_DECODE_MEGA_FUSE=1` `STRATA_QSA_DECODE_PERMLANE=1` `STRATA_GDN_STATE_VEC2=1`
+  - Prefill: `STRATA_PF_HC_FUSE=1` `STRATA_GDN_CHUNKED=1` `STRATA_GDN_FUSE_GFX11=1`
+- **Current Records (2026-12-07):**
+  - 32K decode (`IQ3_XXS`): `ja` **`126.42 tok/s`** (no LoRA) / **`109.73 tok/s`** (GPU LoRA) | `code` **`161.03 tok/s`** (GPU LoRA)
+  - 16K prefill (`IQ3_XXS` + LoRA): **`3,904.19 tok/s`** (chunk **`4,092.4`**), decode **`87.21 tok/s`**
+  - 32K/96K/192K (`UD-IQ3_S`): `ja 118.00 / code 143.47`, `p16k 4,152`, `96K 3,732 (needle 3/3)`, `192K 3,271 (needle 3/3)`
 
 ---
 
-## Tomorrow's Action Queue (in order)
+## Next Action Queue (in priority order)
 
-### 1. New Optimization: Prefill Hyper-Connection (21.0% = 854 ms of 16K Prefill)
-- Latest Step 17 `STRATA_PREFILL_TIMING=1` breakdown (`4,060 ms` GPU timeline):
-  - `hc write` 264 ms (6.5%) + `hc read: down+silu` 257 ms (6.3%) + `hc read: up` 228 ms (5.6%) + `hc read: inject` 105 ms (2.6%) = **854 ms (21.0%)**
-- Target: Profile and implement RDNA3 (`gfx1101`) opt-in fusion/WMMA optimization for Prefill HC kernels in `engine/src/prefill/` → build `build-gfx1101-verify\strata.exe` → 1-var A/B vs `SPLITK + IQ3S_MT1`.
+### 1. Long-Context Verification on `IQ3_XXS + PLE Q5_1 + GPU LoRA`
+- Measure 96K (`--max-context 131072`) and 192K (`--max-context 262144`) prefill, decode, and needle recall (3/3) with `STRATA_EXP_MODE_DEC=7` under `14848 MiB` safe cap.
 
-### 2. New Optimization: Decode `mtp` (19.6% = 3.13 ms/round) & `wait for rings` (70.7% = 11.31 ms/round)
-- Target: Reduce MTP draft overhead (1-layer × 2 drafts = 3.13 ms/round) and GPU 40-layer decode latency (`wait for rings` 11.31 ms/round) with opt-in RDNA3 kernels → 1-var A/B.
+### 2. Further Decode & Prefill Bottleneck Optimization
+- **Decode (`wait for rings ~11.86–12.01 ms/round`):** Profile remaining time inside the 40-layer verify window (GDN / QSA / `lm_head` / `mtp 3.0 ms/round`).
+- **Prefill (`p16k`):** Investigate `STRATA_EXP_MODE_DEC=7` + `p16k` prefill path (`3,566` vs `3,904 tok/s` — check whether `STRATA_PF_HC_FUSE=1` + `GDN_CHUNKED=1` + `GDN_FUSE_GFX11=1` interaction caused the delta on `IQ3_XXS`).
 
-### 3. Additional Local Model Verification (`D:\Models`)
-After #1 and #2 are complete, benchmark both local models:
-1. **`D:\Models\Qwen4-Balanced-Abliterated\Qwen4-35B-A3B-Balanced-abliterated.strata`** (21.08 GB):
-   - Build PR #13 side-by-side `strata-q4-lite.exe` in a dedicated build dir (e.g. `build-pr13-q4lite` from `engine/src/q4lite/CMakeLists.txt`, already integrated in `rx7800xt-opt`) and run `tools/BENCH-Q4LITE-VS-GGUF-WIN11.ps1`.
-2. **`D:\Models\Qwen4-SC117-UD-IQ4_XS\UD-IQ4_XS\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf`** (19.11 + 10.73 GB):
-   - Split/pack or run with `strata.exe` to measure `UD-IQ4_XS` speed and quality on RX 7800 XT.
+### 3. Additional Local Model Verification
+- `D:\Models\Gemma4` and `D:\Models\MiniCPM5-15B-A2.5B` (both already downloaded locally, untested).

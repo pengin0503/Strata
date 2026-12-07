@@ -17,8 +17,23 @@
   4. **Zero-Spill & Zero extra SSD wear:** No AMDGPU flat-scratch register spills; `0 B` additional SSD write/read burden on Qwen4-35B-A3B.
   5. **`ink_*` / `inkling2` files untouched** unless explicitly requested.
   6. **Consolidated PR workflow, NO GitHub Releases or git tags.**
-  7. **Never re-test confirmed dead ends** (`STRATA_QSA_SEL_BATCH=64`, `STRATA_L2_PF=2`, post-hoc `alesha-v3` looping on Qwen4-35B-A3B, 7-worker CPU pool) without a new architectural reason — see `docs/RX7800XT_MEASURED_LEDGER.md`.
-  8. **Always log new measured results (both wins AND failures)** back into `docs/RX7800XT_MEASURED_LEDGER.md`.
+  7. **Never re-test confirmed dead ends** (`STRATA_QSA_SEL_BATCH=64`, `STRATA_L2_PF=2`, post-hoc `alesha-v3` looping on Qwen4-35B-A3B, 7-worker CPU pool, `lm_head_lora_proj_b_kernel MAX_T=8`, global `STRATA_EXP_MODE=7` on `p16k`, DFlash2 on `ja`, `STRATA_RDNA3_BF16_FA=1`, `STRATA_GDN_MMA=1 + STRATA_GDN_CHUNKED=1`, `--spec 4`) without a new architectural reason — see `docs/RX7800XT_MEASURED_LEDGER.md`.
+  8. **Always persist cross-chat memory:** Log new measured results (wins AND failures) into `docs/RX7800XT_MEASURED_LEDGER.md`, and keep the **Snapshot below** and `docs/NEXT_ACTION.md` updated at the end of every session so new chats inherit all experience automatically.
+
+## Current State & Local Assets Snapshot (Auto-Loaded Every Chat — Updated 2026-12-07)
+- **Active Branch / Head:** `rx7800xt-opt` (PR #20 merged; summary in `docs/RX7800XT_2026-12-07_SUMMARY.md`).
+- **Best Measured Records (`SC117 GSQ-RCO IQ3_XXS + PLE Q5_1`, `--expert-cache 7650` = `8,768 slots` / 85.6% VRAM):**
+  - `ja` 32K (no LoRA): **`126.42 tok/s`** | `ja` 32K (GPU LoRA): **`109.73 tok/s`** | `code` 32K (GPU LoRA): **`161.03 tok/s`** | `p16k` (GPU LoRA): **`3,904.19 tok/s`** (chunk **`4,092.4`**).
+  - Recommended opt-in flags: `STRATA_EXP_MODE_DEC=7` (decode-only LDS MoE `gate/up`+`down`), `STRATA_DECODE_MEGA_FUSE=1`, `STRATA_QSA_DECODE_PERMLANE=1`, `STRATA_GDN_STATE_VEC2=1`, `STRATA_PF_HC_FUSE=1`, `STRATA_GDN_CHUNKED=1`, `STRATA_GDN_FUSE_GFX11=1`.
+- **Verified Local Paths (check these first; do NOT assume assets are missing):**
+  - Primary binary: `K:\Strata\build-gfx1101-verify\strata.exe` | Standalone q4-lite: `K:\Strata\build-q4lite-standalone\strata-q4-lite.exe`
+  - PR #20 IQ3_XXS stack: `D:\Models\Qwen4-35B-A3B-PR20\` (`qwen4-35b-a3b-gsq-rco-iq3xxs-trunk40.gguf`, `pack-iq3xxs`, `qwen4-35b-a3b-multilingual-fix.lhl`, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00002-of-00002.gguf`)
+  - MTP & optimal profile: `K:\Qwen4-35B-A3B\strata-iq3s\mtp-rt-q4` and `K:\Qwen4-35B-A3B\strata-iq3s\expert-profile-q4lite-freq.bin`
+  - Other local models: `D:\Models\Gemma4`, `D:\Models\MiniCPM5-15B-A2.5B`, `K:\Qwen4-35B-A3B\UD-IQ3_S`, `K:\Models\Qwen4-Balanced-Abliterated` (measured `64.79 / 68.54 tok/s` — slower than `IQ3_XXS`).
+- **Windows 11 Build / Run / Git Pitfalls:**
+  - Always prepend `K:\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_devel\bin;K:\Strata\.rocm-win\Lib\site-packages\_rocm_sdk_core\bin` to `PATH` (prevents `0xC06D007E`), plus Windows SDK `mt.exe` dir for `ninja`.
+  - Use `git -c http.sslBackend=openssl push ...` to avoid Windows schannel `SEC_E_UNTRUSTED_ROOT`.
+  - Never kill `strata.exe` mid-run (degrades WDDM SDMA until PC reboot).
 
 ---
 
