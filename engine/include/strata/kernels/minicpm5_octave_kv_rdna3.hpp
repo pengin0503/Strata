@@ -12,12 +12,15 @@
 //         128-token sink + 2048-token recent window protection (F16 or Q8_0).
 // ============================================================================
 
+#include "strata/common/photon_r_kv_cleanroom.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -33,25 +36,13 @@ namespace minicpm5_octave_kv {
 // ----------------------------------------------------------------------------
 // Opt-in runtime toggle (strictly default-OFF; Delta-KLD = 0.0 when unset)
 // ----------------------------------------------------------------------------
-inline constexpr const char* kEnvMiniCpm5OctaveKv = "STRATA_MINICPM5_OCTAVE_KV";
+inline constexpr const char* kEnvMiniCpm5OctaveKv =
+    strata::common::env_aliases::kKvTieredPager[1];
 
 inline bool is_minicpm5_octave_kv_enabled(const char* env_override = nullptr) noexcept {
-    if (env_override != nullptr) {
-        return env_override[0] == '1' && env_override[1] == '\0';
-    }
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, kEnvMiniCpm5OctaveKv) != 0 || buf == nullptr) {
-        return false;
-    }
-    const bool on = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* raw = std::getenv(kEnvMiniCpm5OctaveKv);
-    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
-#endif
+    return strata::common::is_exact_one(
+        env_override != nullptr ? env_override
+                                : strata::common::default_env_lookup(kEnvMiniCpm5OctaveKv));
 }
 
 // ----------------------------------------------------------------------------
@@ -72,19 +63,19 @@ struct MiniCPM5OctaveSpec {
     static constexpr uint32_t kRecentWindowTokens    = 2048u;
     static constexpr uint32_t kMaxProtectedTokens    = kSinkTokens + kRecentWindowTokens;  // 2176
     static constexpr float    kMaxDeltaKldTarget     = 0.005f;
-    static constexpr float    kDeltaKldWhenDisabled  = 0.0f;
+    static constexpr float    kDeltaKldWhenDisabled  = static_cast<float>(strata::common::kDefaultOptInDeltaKld);
 
-    // RX 7800 XT (gfx1101) hardware constants
-    static constexpr uint32_t kGfx1101ComputeUnits   = 60u;
-    static constexpr uint32_t kGfx1101WaveSize       = 32u;
-    static constexpr uint32_t kGfx1101WmmaSplits     = 120u;  // 2 splits/CU
-    static constexpr uint64_t kGfx1101MallBytes      = 64ull * 1024ull * 1024ull;
+    // RX 7800 XT (gfx1101) hardware constants (delegated to strata::common)
+    static constexpr uint32_t kGfx1101ComputeUnits   = strata::common::Gfx1101HardwareSpec::kNumCus;
+    static constexpr uint32_t kGfx1101WaveSize       = strata::common::Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t kGfx1101WmmaSplits     = kGfx1101ComputeUnits * 2u;  // 2 splits/CU
+    static constexpr uint64_t kGfx1101MallBytes      = strata::common::Gfx1101HardwareSpec::kMallBytes;
 
-    // Hardware VRAM safe caps
+    // Hardware VRAM safe caps (delegated to strata::common)
     static constexpr uint64_t kBytesPerMiB           = 1024ull * 1024ull;
     static constexpr uint64_t kBytesPerGiB           = 1024ull * 1024ull * 1024ull;
-    static constexpr uint64_t kLinuxSafeVramMib      = 15872ull;  // 15.50 GiB
-    static constexpr uint64_t kWin11SafeVramMib      = 14848ull;  // 14.50 GiB
+    static constexpr uint64_t kLinuxSafeVramMib      = strata::common::kLinuxRocmVramCapMiB;  // 15.50 GiB
+    static constexpr uint64_t kWin11SafeVramMib      = strata::common::kWin11WddmVramCapMiB;  // 14.50 GiB
     static constexpr uint64_t kLinuxSafeVramBytes    = kLinuxSafeVramMib * kBytesPerMiB;
     static constexpr uint64_t kWin11SafeVramBytes    = kWin11SafeVramMib * kBytesPerMiB;
 
@@ -260,11 +251,10 @@ inline constexpr uint64_t target_weight_bytes(TargetWeightQuant q) noexcept {
 }
 
 inline constexpr uint64_t os_safe_vram_bytes(HostOsCap os) noexcept {
-    switch (os) {
-        case HostOsCap::Linux_15_50GiB: return MiniCPM5OctaveSpec::kLinuxSafeVramBytes;
-        case HostOsCap::Win11_14_50GiB: return MiniCPM5OctaveSpec::kWin11SafeVramBytes;
-    }
-    return MiniCPM5OctaveSpec::kWin11SafeVramBytes;
+    const auto kind = (os == HostOsCap::Linux_15_50GiB)
+                          ? strata::common::PlatformKind::LinuxRocm
+                          : strata::common::PlatformKind::Win11Wddm;
+    return strata::common::get_platform_caps(kind).vram_cap_mib * MiniCPM5OctaveSpec::kBytesPerMiB;
 }
 
 inline constexpr bool is_octave_polar_mode(KvCompressionMode mode) noexcept {

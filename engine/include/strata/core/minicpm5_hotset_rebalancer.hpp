@@ -6,34 +6,20 @@
 // MiniCPM5-15B-A2.5B + 5L DSpark Unified MIRA Hot-Stage Cache, EMA Zipf Online
 // Router Hotset Tracker, RDNA3 MALL Pinning Policy, and Elastic VRAM-RAM Rebalancer.
 //
-// Ported from Qwen4 Strata core planners:
-//   - online_router_hotset_tracker.hpp
-//   - mira_hot_stage_cache.hpp
-//   - elastic_vram_rebalancer.hpp
-//   - rdna3_infinity_cache_expert_pin.hpp
-//
-// Target Architecture (MiniCPM5-15B-A2.5B):
-//   - 28 layers total: Layer 0 dense FFN (n_ff=8192) + Layers 1..27 MoE (27 layers)
-//   - 160 routed experts per MoE layer, top-16 active + 1 shared expert (n_ff_exp=512)
-//   - Gated GQA 32Q / 2KV, head_dim=128, n_embd=2048, n_vocab=130560 (untied)
-//   - 5L DSpark speculative draft (BF16, 862,445,472 B = 0.8032 GiB)
-//   - 33L combined KV cache (28L target + 5L DSpark)
-//
-// Target Hardware:
-//   - AMD Radeon RX 7800 XT (gfx1101, 16 GiB GDDR6, 64 MiB Infinity Cache / MALL)
-//   - 32 GB DDR5-5600 system RAM
-//   - Linux ROCm 10.2.0 cap: 15.50 GiB (15,872 MiB) VRAM, 27.50 GiB max RAM spill
-//   - Windows 11 WDDM cap  : 14.50 GiB (14,848 MiB) VRAM, 25.50 GiB max RAM spill
+// Delegates shared env-guard parsing, platform caps, MIRA 85/15 hot-stage caching,
+// and O(1) lazy-decay Zipf EMA tracking to strata::common.
 //
 // Safety & Quality Contract:
 //   - Strictly opt-in, default-OFF env guard: STRATA_MINICPM5_HOTSET_REBALANCE=1
-//     (and STRATA_MINICPM5_PREFETCH_ROUTE=1 for LES 1.0 Layer-Lookahead Prefetch).
+//     (alias: STRATA_RX7800XT_HOTSET=1; and STRATA_MINICPM5_PREFETCH_ROUTE=1 for LES 1.0).
 //     Only exact "1" enables; unset, "", "0", or any other value -> disabled (Delta-KLD = 0.0).
 //   - Always pins 100% in VRAM: all 28 attention layers, Layer 0 dense FFN, all 27 shared
 //     experts (+ routers/norms), token_embd + lm_head, 5L DSpark draft, and 33L KV cache.
 //   - Strict 0-SSD invariant: ram_spill <= 25.50 GiB (Win11) / 27.50 GiB (Linux), SwapUsed == 0.
 //   - Pure C++17 header-only, warning-clean under -Wall -Wextra -Werror, host-testable.
 
+#include "strata/common/moe_hotset_and_trustkl.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -43,9 +29,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,10 +42,10 @@ namespace strata::core {
 // 1. Strict Opt-In Env Guard & MiniCPM5-15B-A2.5B Architecture Constants
 // =============================================================================
 
-inline constexpr const char* kEnvMiniCpm5HotsetRebalance = "STRATA_MINICPM5_HOTSET_REBALANCE";
+inline constexpr const char* kEnvMiniCpm5HotsetRebalance = strata::common::kEnvMinicpm5HotsetRebalance;
 
 inline bool is_minicpm5_hotset_rebalance_enabled() noexcept {
-    return env_flag_enabled(kEnvMiniCpm5HotsetRebalance);
+    return strata::common::eval_opt_in_alias_chain(strata::common::env_aliases::kHotsetRebalance);
 }
 
 enum class MiniCpm5Platform : uint8_t {
@@ -99,15 +85,15 @@ struct MiniCpm5ArchSpec {
     static constexpr uint64_t kMiB = 1024ull * 1024ull;
     static constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
 
-    // Platform VRAM & 0-SSD DDR5-5600 RAM spill caps (RX 7800 XT 16 GiB + 32 GB DDR5)
-    static constexpr double   kLinuxVramCapGiB     = 15.50;
-    static constexpr double   kWin11VramCapGiB     = 14.50;
-    static constexpr uint64_t kLinuxVramCapBytes   = 15872ull * kMiB;  // 15.50 GiB
-    static constexpr uint64_t kWin11VramCapBytes   = 14848ull * kMiB;  // 14.50 GiB
-    static constexpr double   kLinuxRamSpillCapGiB = 27.50;
-    static constexpr double   kWin11RamSpillCapGiB = 25.50;
-    static constexpr uint64_t kLinuxRamSpillCapB   = 28160ull * kMiB;  // 27.50 GiB
-    static constexpr uint64_t kWin11RamSpillCapB   = 26112ull * kMiB;  // 25.50 GiB
+    // Platform VRAM & 0-SSD DDR5-5600 RAM spill caps (delegated to strata::common)
+    static constexpr double   kLinuxVramCapGiB     = strata::common::kLinuxRocmVramCapGiB;
+    static constexpr double   kWin11VramCapGiB     = strata::common::kWin11WddmVramCapGiB;
+    static constexpr uint64_t kLinuxVramCapBytes   = strata::common::kLinuxRocmVramCapMiB * kMiB;
+    static constexpr uint64_t kWin11VramCapBytes   = strata::common::kWin11WddmVramCapMiB * kMiB;
+    static constexpr double   kLinuxRamSpillCapGiB = strata::common::kLinuxRocmRamCapGiB;
+    static constexpr double   kWin11RamSpillCapGiB = strata::common::kWin11WddmRamCapGiB;
+    static constexpr uint64_t kLinuxRamSpillCapB   = strata::common::kLinuxRocmRamCapMiB * kMiB;
+    static constexpr uint64_t kWin11RamSpillCapB   = strata::common::kWin11WddmRamCapMiB * kMiB;
 
     // RDNA3 (gfx1101) Infinity Cache (MALL) & memory bandwidth
     static constexpr uint64_t kRdna3MallTotalBytes     = opt::kRdna3MallBytes;  // 64 MiB
@@ -117,17 +103,15 @@ struct MiniCpm5ArchSpec {
     static constexpr double   kDdr5EffBandwidthGBps    = 53.75;
 
     // Exact bartowski/MiniCPM5-15B-A2.5B-GGUF Q5_K_M + DSpark BF16 byte sizes
-    // Q5_K_M keeps 28L attn, L0 dense FFN, 27L shared experts, token_embd, lm_head at Q8_0 (34/32 B/elem)
-    // and routers + RMSNorms + exp_probs_b at F32 (4 B/elem).
     static constexpr uint64_t kQ5KMTotalFileBytes     = 11634537760ull;  // 10.8355 GiB
     static constexpr uint64_t kDSparkBf16Bytes        = 862445472ull;    //  0.8032 GiB
     static constexpr uint64_t kDefaultScratchBytes    = 768ull * kMiB;   //  0.7500 GiB
 
-    static constexpr uint64_t kTokEmbdAndLmHeadBytes  = 568197120ull;    // 2 * 2048 * 130560 * 34/32
-    static constexpr uint64_t kAttn28LBytes           = 779878400ull;    // 28 * 26,214,400 * 34/32
-    static constexpr uint64_t kLayer0DenseFfnBytes    = 53477376ull;     // 3 * 2048 * 8192 * 34/32
-    static constexpr uint64_t kShared27LBytes         = 90243072ull;     // 27 * 3 * 2048 * 512 * 34/32
-    static constexpr uint64_t kRouterAndNormsBytes    = 35873664ull;     // 27*(2048*160+160) + 57*2048 F32
+    static constexpr uint64_t kTokEmbdAndLmHeadBytes  = 568197120ull;
+    static constexpr uint64_t kAttn28LBytes           = 779878400ull;
+    static constexpr uint64_t kLayer0DenseFfnBytes    = 53477376ull;
+    static constexpr uint64_t kShared27LBytes         = 90243072ull;
+    static constexpr uint64_t kRouterAndNormsBytes    = 35873664ull;
     static constexpr uint64_t kPinnedTargetBytes      =
         kTokEmbdAndLmHeadBytes + kAttn28LBytes + kLayer0DenseFfnBytes +
         kShared27LBytes + kRouterAndNormsBytes;                          // 1,527,669,632 B (1.4228 GiB)
@@ -137,16 +121,24 @@ struct MiniCpm5ArchSpec {
         (kQ5KMRoutedTotalBytes + kTotalRoutedExperts - 1ull) / kTotalRoutedExperts;  // 2,339,553 B (~2.2312 MiB)
 };
 
-inline constexpr uint64_t minicpm5_vram_cap_bytes(MiniCpm5Platform platform) noexcept {
+namespace detail {
+
+inline constexpr strata::common::PlatformKind to_common_platform(MiniCpm5Platform platform) noexcept {
     return (platform == MiniCpm5Platform::LinuxRocm102)
-               ? MiniCpm5ArchSpec::kLinuxVramCapBytes
-               : MiniCpm5ArchSpec::kWin11VramCapBytes;
+               ? strata::common::PlatformKind::LinuxRocm
+               : strata::common::PlatformKind::Win11Wddm;
+}
+
+}  // namespace detail
+
+inline constexpr uint64_t minicpm5_vram_cap_bytes(MiniCpm5Platform platform) noexcept {
+    return strata::common::get_platform_caps(detail::to_common_platform(platform)).vram_cap_mib *
+           MiniCpm5ArchSpec::kMiB;
 }
 
 inline constexpr uint64_t minicpm5_ram_spill_cap_bytes(MiniCpm5Platform platform) noexcept {
-    return (platform == MiniCpm5Platform::LinuxRocm102)
-               ? MiniCpm5ArchSpec::kLinuxRamSpillCapB
-               : MiniCpm5ArchSpec::kWin11RamSpillCapB;
+    return strata::common::get_platform_caps(detail::to_common_platform(platform)).ram_cap_mib *
+           MiniCpm5ArchSpec::kMiB;
 }
 
 inline constexpr uint64_t minicpm5_kv_bytes_per_token(uint32_t n_layers, MiniCpm5KvPrecision prec) noexcept {
@@ -181,14 +173,14 @@ inline double minicpm5_zipf_hit_rate(uint32_t h_vram, uint32_t total_experts, do
 // =============================================================================
 
 struct MiniCpm5PinnedVramBreakdown {
-    uint64_t attn_28l_bytes            = MiniCpm5ArchSpec::kAttn28LBytes;
-    uint64_t l0_dense_ffn_bytes        = MiniCpm5ArchSpec::kLayer0DenseFfnBytes;
-    uint64_t shared_27l_bytes          = MiniCpm5ArchSpec::kShared27LBytes;
-    uint64_t router_and_norms_bytes    = MiniCpm5ArchSpec::kRouterAndNormsBytes;
+    uint64_t attn_28l_bytes             = MiniCpm5ArchSpec::kAttn28LBytes;
+    uint64_t l0_dense_ffn_bytes         = MiniCpm5ArchSpec::kLayer0DenseFfnBytes;
+    uint64_t shared_27l_bytes           = MiniCpm5ArchSpec::kShared27LBytes;
+    uint64_t router_and_norms_bytes     = MiniCpm5ArchSpec::kRouterAndNormsBytes;
     uint64_t tok_embd_and_lm_head_bytes = MiniCpm5ArchSpec::kTokEmbdAndLmHeadBytes;
-    uint64_t dspark_5l_bytes           = MiniCpm5ArchSpec::kDSparkBf16Bytes;
-    uint64_t kv_33l_bytes              = 0ull;
-    uint64_t runtime_scratch_bytes     = MiniCpm5ArchSpec::kDefaultScratchBytes;
+    uint64_t dspark_5l_bytes            = MiniCpm5ArchSpec::kDSparkBf16Bytes;
+    uint64_t kv_33l_bytes               = 0ull;
+    uint64_t runtime_scratch_bytes      = MiniCpm5ArchSpec::kDefaultScratchBytes;
 
     constexpr uint64_t target_pinned_weights_bytes() const noexcept {
         return attn_28l_bytes + l0_dense_ffn_bytes + shared_27l_bytes +
@@ -205,14 +197,14 @@ struct MiniCpm5PinnedVramBreakdown {
 };
 
 struct MiniCpm5RebalanceConfig {
-    bool                enabled             = false;
-    MiniCpm5Platform    platform            = MiniCpm5Platform::LinuxRocm102;
-    uint64_t            vram_cap_bytes      = MiniCpm5ArchSpec::kLinuxVramCapBytes;
-    uint64_t            ram_spill_cap_bytes = MiniCpm5ArchSpec::kLinuxRamSpillCapB;
-    uint64_t            per_expert_bytes    = MiniCpm5ArchSpec::kQ5KMPerExpertBytes;
+    bool                enabled               = false;
+    MiniCpm5Platform    platform              = MiniCpm5Platform::LinuxRocm102;
+    uint64_t            vram_cap_bytes        = MiniCpm5ArchSpec::kLinuxVramCapBytes;
+    uint64_t            ram_spill_cap_bytes   = MiniCpm5ArchSpec::kLinuxRamSpillCapB;
+    uint64_t            per_expert_bytes      = MiniCpm5ArchSpec::kQ5KMPerExpertBytes;
     uint64_t            runtime_scratch_bytes = MiniCpm5ArchSpec::kDefaultScratchBytes;
-    bool                use_dspark_5l       = true;
-    double              zipf_exponent       = 0.72;
+    bool                use_dspark_5l         = true;
+    double              zipf_exponent         = 0.72;
 
     static MiniCpm5RebalanceConfig for_platform(
         MiniCpm5Platform platform,
@@ -275,14 +267,14 @@ struct MiniCpm5RebalancePlan {
 };
 
 struct MiniCpm5RebalanceTransition {
-    uint32_t from_context_tokens = 0u;
-    uint32_t to_context_tokens   = 0u;
-    int32_t  delta_h_vram_per_layer = 0;
-    int64_t  delta_kv_bytes      = 0;
-    int64_t  delta_ram_spill_bytes = 0;
-    uint64_t peak_vram_bytes     = 0ull;
+    uint32_t from_context_tokens         = 0u;
+    uint32_t to_context_tokens           = 0u;
+    int32_t  delta_h_vram_per_layer      = 0;
+    int64_t  delta_kv_bytes              = 0;
+    int64_t  delta_ram_spill_bytes       = 0;
+    uint64_t peak_vram_bytes             = 0ull;
     bool     host_weight_reload_required = false;
-    double   delta_kld           = 0.0;
+    double   delta_kld                   = 0.0;
 };
 
 class MiniCpm5ElasticRebalancer {
@@ -297,12 +289,12 @@ public:
         uint32_t context_tokens,
         MiniCpm5KvPrecision kv_prec) const noexcept {
         MiniCpm5RebalancePlan p{};
-        p.enabled        = cfg_.enabled;
-        p.platform       = cfg_.platform;
-        p.kv_precision   = kv_prec;
-        p.context_tokens = context_tokens;
-        p.delta_kld      = 0.0;
-        p.kld_tier       = FixedBaselineKldTier::GoldAutoAccept;
+        p.enabled         = cfg_.enabled;
+        p.platform        = cfg_.platform;
+        p.kv_precision    = kv_prec;
+        p.context_tokens  = context_tokens;
+        p.delta_kld       = 0.0;
+        p.kld_tier        = FixedBaselineKldTier::GoldAutoAccept;
         p.swap_used_bytes = 0ull;
 
         const uint64_t vram_cap = cfg_.effective_vram_cap_bytes();
@@ -310,8 +302,8 @@ public:
         p.vram_cap_gib      = static_cast<double>(vram_cap) / static_cast<double>(MiniCpm5ArchSpec::kGiB);
         p.ram_spill_cap_gib = static_cast<double>(ram_cap) / static_cast<double>(MiniCpm5ArchSpec::kGiB);
 
-        p.pinned.dspark_5l_bytes       = cfg_.use_dspark_5l ? MiniCpm5ArchSpec::kDSparkBf16Bytes : 0ull;
-        p.pinned.kv_33l_bytes          = minicpm5_kv_bytes_per_token(
+        p.pinned.dspark_5l_bytes = cfg_.use_dspark_5l ? MiniCpm5ArchSpec::kDSparkBf16Bytes : 0ull;
+        p.pinned.kv_33l_bytes    = minicpm5_kv_bytes_per_token(
             cfg_.use_dspark_5l ? MiniCpm5ArchSpec::kCombinedKvLayers : MiniCpm5ArchSpec::kNumLayers,
             kv_prec) * static_cast<uint64_t>(context_tokens);
         p.pinned.runtime_scratch_bytes = cfg_.runtime_scratch_bytes;
@@ -376,17 +368,17 @@ public:
         const MiniCpm5RebalancePlan after  = plan_for_context(to_ctx, kv_prec);
 
         MiniCpm5RebalanceTransition tr{};
-        tr.from_context_tokens    = from_ctx;
-        tr.to_context_tokens      = to_ctx;
-        tr.delta_h_vram_per_layer =
+        tr.from_context_tokens         = from_ctx;
+        tr.to_context_tokens           = to_ctx;
+        tr.delta_h_vram_per_layer      =
             static_cast<int32_t>(after.h_vram_per_layer) - static_cast<int32_t>(before.h_vram_per_layer);
-        tr.delta_kv_bytes =
+        tr.delta_kv_bytes              =
             static_cast<int64_t>(after.pinned.kv_33l_bytes) - static_cast<int64_t>(before.pinned.kv_33l_bytes);
-        tr.delta_ram_spill_bytes =
+        tr.delta_ram_spill_bytes       =
             static_cast<int64_t>(after.ram_spill_bytes) - static_cast<int64_t>(before.ram_spill_bytes);
-        tr.peak_vram_bytes = std::max(before.total_vram_used_bytes, after.total_vram_used_bytes);
+        tr.peak_vram_bytes             = std::max(before.total_vram_used_bytes, after.total_vram_used_bytes);
         tr.host_weight_reload_required = false;
-        tr.delta_kld = 0.0;
+        tr.delta_kld                   = 0.0;
         return tr;
     }
 
@@ -395,7 +387,7 @@ private:
 };
 
 // =============================================================================
-// 3. MIRA HOT + STAGE Probationary Expert Cache (27 MoE Layers x 160 Experts)
+// 3. MIRA HOT + STAGE Probationary Expert Cache (delegated to strata::common::MiraHotStageCache)
 //    + Linux amdgpu Sysfs VRAM Reader
 // =============================================================================
 
@@ -451,212 +443,111 @@ public:
             return false;
         }
 
-        cfg_ = cfg;
-        if (!std::isfinite(cfg_.hot_ratio) || cfg_.hot_ratio < 0.50 || cfg_.hot_ratio > 0.98) {
-            cfg_.hot_ratio = 0.85;
+        double hot_ratio = cfg.hot_ratio;
+        if (!std::isfinite(hot_ratio) || hot_ratio < 0.50 || hot_ratio > 0.98) {
+            hot_ratio = 0.85;
         }
-        if (cfg_.promote_threshold < 2u) cfg_.promote_threshold = 2u;
-        if (!std::isfinite(cfg_.decay_factor) || cfg_.decay_factor <= 0.0 || cfg_.decay_factor > 1.0) {
-            cfg_.decay_factor = 0.90;
-        }
-        if (cfg_.decay_window_steps == 0ull) cfg_.decay_window_steps = 64ull;
+        const uint32_t promote_thresh = std::max<uint32_t>(2u, cfg.promote_threshold);
 
-        n_layers_  = n_moe_layers;
-        n_experts_ = n_experts_per_layer;
-        total_cap_ = static_cast<int32_t>(total_slots_u64);
-        if (total_cap_ == 1) {
-            hot_cap_   = 1;
-            stage_cap_ = 0;
-        } else {
-            int32_t hot = static_cast<int32_t>(std::floor(static_cast<double>(total_cap_) * cfg_.hot_ratio));
-            hot = std::clamp(hot, 1, total_cap_ - 1);
-            hot_cap_   = hot;
-            stage_cap_ = total_cap_ - hot_cap_;
-        }
-
-        slots_.assign(static_cast<std::size_t>(total_cap_), SlotEntry{});
-        for (int32_t i = 0; i < total_cap_; ++i) {
-            slots_[static_cast<std::size_t>(i)].partition =
-                (i < hot_cap_) ? MiniCpm5MiraPartition::Hot : MiniCpm5MiraPartition::Stage;
-        }
-        residency_.assign(static_cast<std::size_t>(n_layers_) * n_experts_, -1);
+        cache_.emplace(n_moe_layers, n_experts_per_layer, hot_ratio, promote_thresh, capped_h);
+        const auto split = cache_->layer_split(0u);
+        n_layers_   = n_moe_layers;
+        n_experts_  = n_experts_per_layer;
+        total_cap_  = static_cast<int32_t>(total_slots_u64);
+        hot_cap_    = static_cast<int32_t>(static_cast<uint64_t>(n_moe_layers) * split.hot_capacity);
+        stage_cap_  = static_cast<int32_t>(static_cast<uint64_t>(n_moe_layers) * split.stage_capacity);
         return true;
     }
 
     void reset() {
+        cache_.reset();
         n_layers_   = 0u;
         n_experts_  = 0u;
         total_cap_  = 0;
         hot_cap_    = 0;
         stage_cap_  = 0;
-        hot_used_   = 0;
-        stage_used_ = 0;
-        step_       = 0ull;
-        slots_.clear();
-        residency_.clear();
-        stats_ = MiniCpm5MiraStats{};
+        stats_      = MiniCpm5MiraStats{};
     }
 
     int32_t total_capacity() const noexcept { return total_cap_; }
     int32_t hot_capacity() const noexcept { return hot_cap_; }
     int32_t stage_capacity() const noexcept { return stage_cap_; }
-    int32_t hot_used() const noexcept { return hot_used_; }
-    int32_t stage_used() const noexcept { return stage_used_; }
+
+    int32_t hot_used() const noexcept {
+        if (!cache_) return 0;
+        std::size_t sum = 0u;
+        for (uint32_t l = 0u; l < n_layers_; ++l) sum += cache_->hot_count(l);
+        return static_cast<int32_t>(sum);
+    }
+
+    int32_t stage_used() const noexcept {
+        if (!cache_) return 0;
+        std::size_t sum = 0u;
+        for (uint32_t l = 0u; l < n_layers_; ++l) sum += cache_->stage_count(l);
+        return static_cast<int32_t>(sum);
+    }
+
     const MiniCpm5MiraStats& stats() const noexcept { return stats_; }
 
     MiniCpm5MiraAccessOutcome access(uint32_t moe_layer, uint32_t expert_id) noexcept {
         MiniCpm5MiraAccessOutcome out{};
-        if (moe_layer >= n_layers_ || expert_id >= n_experts_ || total_cap_ <= 0) {
+        if (!cache_ || moe_layer >= n_layers_ || expert_id >= n_experts_ || total_cap_ <= 0) {
             return out;
         }
 
-        ++step_;
-        ++stats_.accesses;
-        if (cfg_.decay_window_steps > 0ull && (step_ % cfg_.decay_window_steps) == 0ull) {
-            apply_decay();
-        }
+        const auto res = cache_->access(moe_layer, expert_id);
+        const int32_t flat_slot = static_cast<int32_t>(
+            static_cast<std::size_t>(moe_layer) * n_experts_ + expert_id);
 
-        const std::size_t kidx = static_cast<std::size_t>(moe_layer) * n_experts_ + expert_id;
-        const int32_t existing = residency_[kidx];
-        if (existing >= 0) {
-            SlotEntry& e = slots_[static_cast<std::size_t>(existing)];
-            e.decayed_freq += 1.0;
-            e.last_step = step_;
-            out.hit = true;
-
-            if (e.partition == MiniCpm5MiraPartition::Hot) {
-                ++stats_.hot_hits;
+        switch (res) {
+            case strata::common::MiraHotStageCache::AccessOutcome::HitHot:
+                out.hit = true;
                 out.partition = MiniCpm5MiraPartition::Hot;
-                out.slot = existing;
-                return out;
-            }
-
-            ++stats_.stage_hits;
-            ++e.stage_hits;
-            if (e.stage_hits >= cfg_.promote_threshold && hot_cap_ > 0) {
-                const int32_t hot_slot = select_victim_or_free(0, hot_cap_, true, out);
-                const double freq_copy = e.decayed_freq;
-                const uint32_t hits_copy = e.stage_hits;
-
-                e.occupied     = false;
-                e.layer        = -1;
-                e.expert       = -1;
-                e.decayed_freq = 0.0;
-                e.stage_hits   = 0u;
-                e.last_step    = 0ull;
-                if (stage_used_ > 0) --stage_used_;
-
-                SlotEntry& h = slots_[static_cast<std::size_t>(hot_slot)];
-                if (!h.occupied) ++hot_used_;
-                h.occupied     = true;
-                h.partition    = MiniCpm5MiraPartition::Hot;
-                h.layer        = static_cast<int32_t>(moe_layer);
-                h.expert       = static_cast<int32_t>(expert_id);
-                h.decayed_freq = freq_copy;
-                h.stage_hits   = hits_copy;
-                h.last_step    = step_;
-
-                residency_[kidx] = hot_slot;
-                ++stats_.promotions;
+                out.slot = flat_slot;
+                break;
+            case strata::common::MiraHotStageCache::AccessOutcome::HitStage:
+                out.hit = true;
+                out.partition = MiniCpm5MiraPartition::Stage;
+                out.slot = flat_slot;
+                break;
+            case strata::common::MiraHotStageCache::AccessOutcome::PromotedToHot:
+                out.hit = true;
+                out.promoted = true;
                 out.partition = MiniCpm5MiraPartition::Hot;
-                out.slot      = hot_slot;
-                out.promoted  = true;
-                return out;
-            }
-
-            out.partition = MiniCpm5MiraPartition::Stage;
-            out.slot = existing;
-            return out;
+                out.slot = flat_slot;
+                break;
+            case strata::common::MiraHotStageCache::AccessOutcome::MissCold:
+                out.hit = false;
+                out.admitted_to_stage = (stage_cap_ > 0);
+                out.partition = out.admitted_to_stage
+                                    ? MiniCpm5MiraPartition::Stage
+                                    : MiniCpm5MiraPartition::Hot;
+                out.slot = flat_slot;
+                if (out.admitted_to_stage) ++stats_.stage_admissions;
+                break;
+            case strata::common::MiraHotStageCache::AccessOutcome::Invalid:
+                break;
         }
 
-        ++stats_.misses;
-        const bool use_stage = (stage_cap_ > 0);
-        const int32_t lo = use_stage ? hot_cap_ : 0;
-        const int32_t hi = use_stage ? total_cap_ : hot_cap_;
-        const int32_t dst_slot = select_victim_or_free(lo, hi, !use_stage, out);
-
-        SlotEntry& dst = slots_[static_cast<std::size_t>(dst_slot)];
-        if (!dst.occupied) {
-            if (use_stage) ++stage_used_;
-            else ++hot_used_;
-        }
-        dst.occupied     = true;
-        dst.partition    = use_stage ? MiniCpm5MiraPartition::Stage : MiniCpm5MiraPartition::Hot;
-        dst.layer        = static_cast<int32_t>(moe_layer);
-        dst.expert       = static_cast<int32_t>(expert_id);
-        dst.decayed_freq = 1.0;
-        dst.stage_hits   = 1u;
-        dst.last_step    = step_;
-
-        residency_[kidx] = dst_slot;
-        if (use_stage) {
-            ++stats_.stage_admissions;
-            out.admitted_to_stage = true;
-        }
-        out.partition = dst.partition;
-        out.slot = dst_slot;
+        const auto& cs = cache_->stats();
+        stats_.accesses        = cs.hot_hits + cs.stage_hits + cs.cold_misses;
+        stats_.hot_hits        = cs.hot_hits;
+        stats_.stage_hits      = cs.stage_hits;
+        stats_.misses          = cs.cold_misses;
+        stats_.promotions      = cs.promotions;
+        stats_.stage_evictions = cs.stage_evictions;
+        stats_.hot_evictions   = cs.hot_evictions;
         return out;
     }
 
 private:
-    struct SlotEntry {
-        bool                  occupied     = false;
-        MiniCpm5MiraPartition partition    = MiniCpm5MiraPartition::None;
-        int32_t               layer        = -1;
-        int32_t               expert       = -1;
-        double                decayed_freq = 0.0;
-        uint32_t              stage_hits   = 0u;
-        uint64_t              last_step    = 0ull;
-    };
-
-    void apply_decay() noexcept {
-        for (SlotEntry& s : slots_) {
-            if (s.occupied) s.decayed_freq *= cfg_.decay_factor;
-        }
-        ++stats_.decay_epochs;
-    }
-
-    int32_t select_victim_or_free(
-        int32_t lo, int32_t hi, bool is_hot, MiniCpm5MiraAccessOutcome& out) noexcept {
-        for (int32_t i = lo; i < hi; ++i) {
-            if (!slots_[static_cast<std::size_t>(i)].occupied) return i;
-        }
-        int32_t victim = lo;
-        for (int32_t i = lo + 1; i < hi; ++i) {
-            const SlotEntry& cand = slots_[static_cast<std::size_t>(i)];
-            const SlotEntry& best = slots_[static_cast<std::size_t>(victim)];
-            if (cand.decayed_freq < best.decayed_freq ||
-                (cand.decayed_freq == best.decayed_freq && cand.last_step < best.last_step)) {
-                victim = i;
-            }
-        }
-        SlotEntry& v = slots_[static_cast<std::size_t>(victim)];
-        if (v.occupied && v.layer >= 0 && v.expert >= 0 &&
-            static_cast<uint32_t>(v.layer) < n_layers_ &&
-            static_cast<uint32_t>(v.expert) < n_experts_) {
-            const std::size_t vidx =
-                static_cast<std::size_t>(v.layer) * n_experts_ + static_cast<std::size_t>(v.expert);
-            residency_[vidx]   = -1;
-            out.evicted_layer  = v.layer;
-            out.evicted_expert = v.expert;
-            if (is_hot) ++stats_.hot_evictions;
-            else ++stats_.stage_evictions;
-        }
-        return victim;
-    }
-
-    MiniCpm5MiraConfig cfg_{};
-    uint32_t n_layers_   = 0u;
-    uint32_t n_experts_  = 0u;
-    int32_t  total_cap_  = 0;
-    int32_t  hot_cap_    = 0;
-    int32_t  stage_cap_  = 0;
-    int32_t  hot_used_   = 0;
-    int32_t  stage_used_ = 0;
-    uint64_t step_       = 0ull;
-    std::vector<SlotEntry> slots_;
-    std::vector<int32_t>   residency_;
-    MiniCpm5MiraStats      stats_{};
+    std::optional<strata::common::MiraHotStageCache> cache_;
+    uint32_t          n_layers_   = 0u;
+    uint32_t          n_experts_  = 0u;
+    int32_t           total_cap_  = 0;
+    int32_t           hot_cap_    = 0;
+    int32_t           stage_cap_  = 0;
+    MiniCpm5MiraStats stats_{};
 };
 
 struct MiniCpm5SysfsVramInfo {
@@ -715,7 +606,7 @@ inline MiniCpm5SysfsVramInfo query_minicpm5_sysfs_vram(
 }
 
 // =============================================================================
-// 4. EMA Zipf Online Router Hotset Tracker (27 MoE Layers x 160 Experts, Top-16)
+// 4. EMA Zipf Online Router Hotset Tracker (delegated to strata::common::ZipfEmaHotsetTracker)
 //    with Hysteresis Swap Prevention & Rate-Limited Async PCIe DMA Swap Planner
 // =============================================================================
 
@@ -776,12 +667,10 @@ public:
         : cfg_(cfg),
           enabled_(enabled_override),
           total_experts_(static_cast<std::size_t>(cfg.num_moe_layers) * cfg.experts_per_layer),
-          ewma_hotness_(total_experts_, 0.0),
-          last_update_token_(total_experts_, 0ull),
+          ema_tracker_(cfg.num_moe_layers, cfg.experts_per_layer, std::clamp(cfg.ewma_alpha, 0.001, 0.999)),
           last_swap_token_(total_experts_, 0ull),
           in_vram_(total_experts_, uint8_t{0}),
           vram_count_per_layer_(cfg.num_moe_layers, 0u) {
-        init_decay_lut();
         init_placement();
     }
 
@@ -805,21 +694,17 @@ public:
     }
 
     double current_hotness(uint32_t moe_layer, uint32_t expert_id) const noexcept {
-        if (moe_layer >= cfg_.num_moe_layers || expert_id >= cfg_.experts_per_layer) return 0.0;
-        return decayed_hotness(flat_idx(moe_layer, expert_id), current_token_);
+        return ema_tracker_.frequency(moe_layer, expert_id);
     }
 
     void record_activation(uint32_t moe_layer, uint32_t expert_id, double gate_weight = 1.0) noexcept {
-        if (moe_layer >= cfg_.num_moe_layers || expert_id >= cfg_.experts_per_layer) return;
-        const std::size_t idx = flat_idx(moe_layer, expert_id);
-        ewma_hotness_[idx] =
-            decayed_hotness(idx, current_token_) + cfg_.ewma_alpha * std::max(0.0, gate_weight);
-        last_update_token_[idx] = current_token_;
+        ema_tracker_.record_access(moe_layer, expert_id, gate_weight);
     }
 
     MiniCpm5TokenStepPlan step_token(const std::vector<std::vector<uint32_t>>& activated_per_moe_layer) {
         commit_inflight_swaps();
         ++current_token_;
+        ema_tracker_.advance_all_steps(1ull);
 
         MiniCpm5TokenStepPlan plan{};
         plan.token_step         = current_token_;
@@ -851,7 +736,6 @@ public:
             return plan;
         }
 
-        // Pick hottest RAM-resident candidate per MoE layer
         std::vector<int32_t> best_ram_id(cfg_.num_moe_layers, -1);
         std::vector<double>  best_ram_h(cfg_.num_moe_layers, -1.0);
         for (const auto& [l, e] : touched_ram_experts) {
@@ -888,7 +772,7 @@ public:
             for (uint32_t e = 0u; e < cfg_.experts_per_layer; ++e) {
                 if (in_vram_[base + e] == 0u) continue;
                 if (in_cooldown(base + e)) continue;
-                const double vh = decayed_hotness(base + e, current_token_);
+                const double vh = current_hotness(l, e);
                 if (vh < coldest_h) {
                     coldest_h  = vh;
                     coldest_id = e;
@@ -930,8 +814,6 @@ public:
     }
 
 private:
-    static constexpr std::size_t kDecayLutSize = 512u;
-
     std::size_t flat_idx(uint32_t moe_layer, uint32_t expert_id) const noexcept {
         return static_cast<std::size_t>(moe_layer) * cfg_.experts_per_layer + expert_id;
     }
@@ -939,26 +821,6 @@ private:
     bool in_cooldown(std::size_t idx) const noexcept {
         const uint64_t last = last_swap_token_[idx];
         return last > 0ull && (current_token_ - last) < cfg_.swap_cooldown_tokens;
-    }
-
-    void init_decay_lut() {
-        decay_lut_.resize(kDecayLutSize);
-        const double decay = 1.0 - std::clamp(cfg_.ewma_alpha, 0.001, 0.999);
-        decay_lut_[0] = 1.0;
-        for (std::size_t i = 1; i < kDecayLutSize; ++i) {
-            decay_lut_[i] = decay_lut_[i - 1] * decay;
-        }
-    }
-
-    double decayed_hotness(std::size_t idx, uint64_t now_token) const noexcept {
-        const double raw = ewma_hotness_[idx];
-        if (raw <= 0.0) return 0.0;
-        const uint64_t last = last_update_token_[idx];
-        if (now_token <= last) return raw;
-        const uint64_t dt = now_token - last;
-        if (dt < kDecayLutSize) return raw * decay_lut_[static_cast<std::size_t>(dt)];
-        return raw * std::pow(1.0 - std::clamp(cfg_.ewma_alpha, 0.001, 0.999),
-                              static_cast<double>(dt));
     }
 
     void init_placement() {
@@ -990,8 +852,8 @@ private:
             const std::size_t evict_idx = flat_idx(op.moe_layer_id, op.evict_expert_id);
             if (in_vram_[prom_idx] == 0u && in_vram_[evict_idx] != 0u &&
                 current_vram_bytes_ <= cfg_.vram_cap_bytes) {
-                in_vram_[evict_idx]        = 0u;
-                in_vram_[prom_idx]         = 1u;
+                in_vram_[evict_idx]         = 0u;
+                in_vram_[prom_idx]          = 1u;
                 last_swap_token_[evict_idx] = current_token_;
                 last_swap_token_[prom_idx]  = current_token_;
                 ++total_swaps_executed_;
@@ -1001,17 +863,15 @@ private:
     }
 
     MiniCpm5HotsetTrackerConfig cfg_;
-    bool        enabled_                    = false;
-    std::size_t total_experts_              = 0u;
-    uint32_t    active_h_vram_per_layer_    = 0u;
-    uint64_t    current_token_              = 0ull;
-    uint64_t    current_vram_bytes_         = 0ull;
-    uint64_t    peak_vram_bytes_            = 0ull;
-    uint64_t    total_swaps_executed_       = 0ull;
+    bool        enabled_                     = false;
+    std::size_t total_experts_               = 0u;
+    uint32_t    active_h_vram_per_layer_     = 0u;
+    uint64_t    current_token_               = 0ull;
+    uint64_t    current_vram_bytes_          = 0ull;
+    uint64_t    peak_vram_bytes_             = 0ull;
+    uint64_t    total_swaps_executed_        = 0ull;
     uint64_t    swaps_blocked_by_hysteresis_ = 0ull;
-    std::vector<double>   decay_lut_;
-    std::vector<double>   ewma_hotness_;
-    std::vector<uint64_t> last_update_token_;
+    strata::common::ZipfEmaHotsetTracker ema_tracker_;
     std::vector<uint64_t> last_swap_token_;
     std::vector<uint8_t>  in_vram_;
     std::vector<uint32_t> vram_count_per_layer_;
@@ -1029,13 +889,13 @@ enum class MiniCpm5MallPolicy : uint8_t {
 };
 
 enum class MiniCpm5TensorRole : uint8_t {
-    SharedExpert        = 0,
-    RouterWeights       = 1,
-    DSparkDraft         = 2,
-    Layer0DenseFfn      = 3,
-    AttentionQkvGateO   = 4,
-    HotRoutedExpert     = 5,
-    ColdRoutedExpert    = 6,
+    SharedExpert      = 0,
+    RouterWeights     = 1,
+    DSparkDraft       = 2,
+    Layer0DenseFfn    = 3,
+    AttentionQkvGateO = 4,
+    HotRoutedExpert   = 5,
+    ColdRoutedExpert  = 6,
 };
 
 struct MiniCpm5MallTensorDesc {
@@ -1047,13 +907,13 @@ struct MiniCpm5MallTensorDesc {
 };
 
 struct MiniCpm5MallPlanSummary {
-    bool     enabled                  = false;
-    double   delta_kld                = 0.0;
-    uint64_t mall_pin_budget_bytes    = MiniCpm5ArchSpec::kRdna3MallPinBudgetBytes;
-    uint64_t pinned_working_set_bytes = 0ull;
-    uint64_t bypassed_bytes           = 0ull;
-    std::size_t pinned_count          = 0u;
-    std::size_t bypassed_count        = 0u;
+    bool        enabled                  = false;
+    double      delta_kld                = 0.0;
+    uint64_t    mall_pin_budget_bytes    = MiniCpm5ArchSpec::kRdna3MallPinBudgetBytes;
+    uint64_t    pinned_working_set_bytes = 0ull;
+    uint64_t    bypassed_bytes           = 0ull;
+    std::size_t pinned_count             = 0u;
+    std::size_t bypassed_count           = 0u;
     std::vector<MiniCpm5MallPolicy> policies;
 };
 
@@ -1109,7 +969,7 @@ inline MiniCpm5MallPlanSummary plan_minicpm5_rdna3_mall(
 inline constexpr const char* kEnvMiniCpm5PrefetchRoute = "STRATA_MINICPM5_PREFETCH_ROUTE";
 
 inline bool is_minicpm5_prefetch_route_enabled() noexcept {
-    return env_flag_enabled(kEnvMiniCpm5PrefetchRoute);
+    return strata::common::moe_env_flag_enabled(kEnvMiniCpm5PrefetchRoute);
 }
 
 inline bool is_minicpm5_les_prefetch_enabled() noexcept {
@@ -1149,7 +1009,7 @@ struct MiniCpm5LesPrefetchCandidate {
 };
 
 struct MiniCpm5LesPrefetchOp {
-    uint32_t target_moe_layer     = 0u;    // Layer L+1 in [0..26] (maps to model layer L+2)
+    uint32_t target_moe_layer     = 0u;    // Layer L+1 in [0..26] (model layer L+2)
     uint32_t expert_id            = 0u;
     uint64_t expert_bytes         = 0ull;
     uint64_t staging_offset_bytes = 0ull;

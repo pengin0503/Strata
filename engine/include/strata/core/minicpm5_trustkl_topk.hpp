@@ -8,8 +8,8 @@
 //   - FP32 sigmoid router with auxiliary-loss-free exp_probs_b.bias
 //   - norm_topk_prob = true, routed_scaling_factor = 3.66
 //
-// Ported from Qwen4 ReMoE Trust-KL Router (remoe_trustkl_router.hpp) and
-// Fixed-Baseline KLD-Gated Cold-Miss-Only Dynamic Top-K (cold_dynamic_topk.hpp).
+// Delegates opt-in env parsing and Trust-KL dynamic top-K pruning to strata::common
+// (rx7800xt_env_guard.hpp and moe_hotset_and_trustkl.hpp).
 //
 // Safety invariants:
 //   1. Strictly opt-in, default OFF via env var STRATA_MINICPM5_TRUSTKL_TOPK=1
@@ -21,6 +21,8 @@
 //      strictly enforcing Delta-KLD <= 0.005 and re-normalizing surviving weights to
 //      exact sum = 3.66 (verified with automatic unmodified backoff on any violation).
 
+#include "strata/common/moe_hotset_and_trustkl.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -33,28 +35,33 @@
 
 namespace strata::core {
 
-inline constexpr const char* kMiniCpm5TrustKlTopkEnvVar = "STRATA_MINICPM5_TRUSTKL_TOPK";
-inline constexpr int kMiniCpm5NumExperts = 160;
-inline constexpr int kMiniCpm5BaseTopK = 16;
+inline constexpr const char* kMiniCpm5TrustKlTopkEnvVar =
+    strata::common::kEnvMinicpm5TrustKlTopK;
+inline constexpr int kMiniCpm5NumExperts =
+    static_cast<int>(strata::common::MoeArchSpec::minicpm5().n_experts);
+inline constexpr int kMiniCpm5BaseTopK =
+    static_cast<int>(strata::common::MoeArchSpec::minicpm5().top_k);
 inline constexpr int kMiniCpm5MinTopK = 12;
 inline constexpr int kMiniCpm5MaxColdDrops = kMiniCpm5BaseTopK - kMiniCpm5MinTopK;  // 4
 inline constexpr bool kMiniCpm5NormTopkProb = true;
-inline constexpr double kMiniCpm5RoutedScalingFactor = 3.66;
+inline constexpr double kMiniCpm5RoutedScalingFactor =
+    strata::common::MoeArchSpec::minicpm5().routed_scaling_factor;
 inline constexpr float kMiniCpm5RoutedScalingFactorF = 3.66f;
 
 inline constexpr double kMiniCpm5GoldKldCap = kFixedBaselineKldGoldCap;  // 0.001
-inline constexpr double kMiniCpm5MaxKldCap = kFixedBaselineKldSilverCap; // 0.005 (hard upper bound)
+inline constexpr double kMiniCpm5MaxKldCap =
+    strata::common::TrustKlDynamicPruner::kDefaultKldCap;  // 0.005
 
-// For K=16, ln(12)/ln(16) ~= 0.896; 0.98 cleanly separates near-uniform high-entropy tokens
-// from skewed tokens with a prunable low-mass cold tail.
-inline constexpr double kMiniCpm5DefaultMaxEntropyRatio = 0.98;
+inline constexpr double kMiniCpm5DefaultMaxEntropyRatio =
+    strata::common::TrustKlDynamicPruner::kDefaultMaxEntropyRatio;  // 0.98
 inline constexpr double kMiniCpm5DefaultTailWeightThreshold = 0.045;
 inline constexpr double kMiniCpm5DefaultMaxTailMass = 0.10;  // sqrt(2 * 0.005)
 inline constexpr double kMiniCpm5DefaultWeightSumTolerance = 1e-4;
 
 // Strictly opt-in gate: only exact "1" enables. Unset, "", "0", or any other value -> disabled.
 inline bool minicpm5_trustkl_topk_enabled() noexcept {
-    return env_flag_enabled(kMiniCpm5TrustKlTopkEnvVar);
+    return strata::common::eval_opt_in_alias_chain(
+        strata::common::env_aliases::kTrustKlTopk);
 }
 
 struct MiniCpm5TrustKlTopKConfig {
@@ -66,22 +73,10 @@ struct MiniCpm5TrustKlTopKConfig {
     bool norm_topk_prob = kMiniCpm5NormTopkProb;
     double routed_scaling_factor = kMiniCpm5RoutedScalingFactor;
 
-    // Strict Trust-KL upper bound; always clamped to <= kMiniCpm5MaxKldCap (0.005).
     double kld_cap = kMiniCpm5MaxKldCap;
-
-    // Normalized Shannon entropy gate H(p) / ln(K) in [0, 1].
-    // When token entropy exceeds this threshold, full K=16 is preserved.
     double max_entropy_ratio = kMiniCpm5DefaultMaxEntropyRatio;
-
-    // Maximum normalized probability (p_i = w_i / sum_w) for a cold RAM-resident expert
-    // to be eligible as a low-mass tail candidate.
     double tail_weight_threshold = kMiniCpm5DefaultTailWeightThreshold;
-
-    // Maximum cumulative normalized probability mass allowed to be pruned per token.
-    // Effective bound is min(max_tail_mass, sqrt(2 * effective_kld_cap())).
     double max_tail_mass = kMiniCpm5DefaultMaxTailMass;
-
-    // Tolerance for verifying post-renormalization sum == routed_scaling_factor (3.66).
     double weight_sum_tolerance = kMiniCpm5DefaultWeightSumTolerance;
 
     static constexpr double extra_vram_mib() noexcept { return 0.0; }
@@ -232,7 +227,6 @@ struct MiniCpm5TrustKlBatchSummary {
     FixedBaselineKldTier worst_kld_tier = FixedBaselineKldTier::GoldAutoAccept;
 };
 
-// Numerically stable FP64 sigmoid for FP32 router logits.
 inline double minicpm5_sigmoid(double logit) noexcept {
     if (!std::isfinite(logit)) {
         return 0.0;
@@ -245,32 +239,22 @@ inline double minicpm5_sigmoid(double logit) noexcept {
     return z / (1.0 + z);
 }
 
-// Quadratic Trust-KL upper bound induced by dropping normalized tail probability mass m:
-//   Delta-KLD_upper(m) = 0.5 * m^2  (matches Fixed-Baseline KLD gate in cold_dynamic_topk.hpp).
 inline double compute_tail_prune_kld_bound(double dropped_mass_fraction) noexcept {
     if (!std::isfinite(dropped_mass_fraction) || dropped_mass_fraction < 0.0 ||
         dropped_mass_fraction >= 1.0) {
         return std::numeric_limits<double>::infinity();
     }
-    if (dropped_mass_fraction == 0.0) {
-        return 0.0;
-    }
-    return 0.5 * dropped_mass_fraction * dropped_mass_fraction;
+    return (dropped_mass_fraction == 0.0) ? 0.0 : (0.5 * dropped_mass_fraction * dropped_mass_fraction);
 }
 
-// Exact reverse KL divergence D_KL(Q_pruned || P_base) = -ln(1 - m) on the surviving support.
 inline double compute_exact_reverse_routing_kld(double dropped_mass_fraction) noexcept {
     if (!std::isfinite(dropped_mass_fraction) || dropped_mass_fraction < 0.0 ||
         dropped_mass_fraction >= 1.0) {
         return std::numeric_limits<double>::infinity();
     }
-    if (dropped_mass_fraction == 0.0) {
-        return 0.0;
-    }
-    return -std::log(1.0 - dropped_mass_fraction);
+    return (dropped_mass_fraction == 0.0) ? 0.0 : (-std::log(1.0 - dropped_mass_fraction));
 }
 
-// Normalized Shannon entropy H(p) / ln(active_count) in [0.0, 1.0] for positive weights.
 inline double compute_normalized_topk_entropy(const double* weights, int count) noexcept {
     if (weights == nullptr || count <= 1) {
         return 0.0;
@@ -300,11 +284,6 @@ inline double compute_normalized_topk_entropy(const double* weights, int count) 
     return std::clamp(entropy / max_entropy, 0.0, 1.0);
 }
 
-// MiniCPM5-15B-A2.5B FP32 sigmoid router with auxiliary-loss-free exp_probs_b.bias:
-//   - Selection score: score[e] = sigmoid(logits[e]) + (exp_probs_b_bias ? exp_probs_b_bias[e] : 0)
-//   - Top-K (K=16) experts selected by descending score[e] (tie-break by lower expert ID).
-//   - Routing weights use unbiased sigmoid(logits[e]), normalized across Top-K (norm_topk_prob=true),
-//     and scaled by routed_scaling_factor = 3.66 so sum(out_weights) == 3.66.
 inline bool route_minicpm5_sigmoid_topk(const float* router_logits,
                                         const float* exp_probs_b_bias,
                                         int n_expert,
@@ -369,22 +348,30 @@ inline bool route_minicpm5_sigmoid_topk(const float* router_logits,
     return true;
 }
 
+namespace detail {
+
+inline strata::common::TrustKlDynamicPruner::Config make_common_pruner_config(
+    const MiniCpm5TrustKlTopKConfig& cfg,
+    int active_count,
+    int allowed_drops) noexcept {
+    const double hard_kld_cap = cfg.effective_kld_cap();
+    const double max_tail_mass = cfg.effective_max_tail_mass();
+    strata::common::TrustKlDynamicPruner::Config pcfg;
+    pcfg.enabled = cfg.enabled;
+    pcfg.n_experts = static_cast<std::uint32_t>(std::max(1, cfg.num_experts));
+    pcfg.top_k = static_cast<std::uint32_t>(std::max(1, active_count));
+    pcfg.min_active_experts = static_cast<std::uint32_t>(cfg.effective_min_active_experts());
+    pcfg.max_drops = static_cast<std::uint32_t>(std::max(0, allowed_drops));
+    pcfg.kld_cap = std::min(hard_kld_cap, 0.5 * max_tail_mass * max_tail_mass);
+    pcfg.max_entropy_ratio = cfg.max_entropy_ratio;
+    return pcfg;
+}
+
+}  // namespace detail
+
 /// Host-side reference function for MiniCPM5-15B-A2.5B Trust-KL Dynamic Top-K cold-tail pruning.
-///
-/// Operates in-place on a batch of `n_tok` tokens, each with `k` routed experts (default k=16,
-/// n_expert=160). `res_layer[e] >= 0` denotes a VRAM-resident hot expert (NEVER pruned);
-/// `res_layer[e] < 0` denotes a cold RAM-resident expert eligible for tail pruning.
-///
-/// Guarantees:
-///   - When `!cfg.enabled` (default OFF unless STRATA_MINICPM5_TRUSTKL_TOPK=1): zero mutation,
-///     Delta-KLD = 0.0.
-///   - Keeps full K=16 when all selected experts are VRAM-resident OR token routing entropy
-///     exceeds `cfg.max_entropy_ratio`.
-///   - Selectively prunes only low-mass tail cold RAM-resident experts down to K_min=12 while
-///     strictly enforcing `Delta-KLD <= 0.005` and cumulative tail mass bound.
-///   - Re-normalizes surviving weights to exact sum = `cfg.routed_scaling_factor` (3.66) and
-///     verifies both weight sum preservation (3.66) and tail mass bound per token; backs off
-///     to unmodified K=16 if any check fails.
+/// Delegates core pruning, entropy gating, KLD bounding, and renormalization to
+/// `strata::common::TrustKlDynamicPruner`.
 inline MiniCpm5TrustKlBatchSummary prune_cold_tail_trustkl(
     int32_t* ids,
     float* weights,
@@ -424,8 +411,6 @@ inline MiniCpm5TrustKlBatchSummary prune_cold_tail_trustkl(
 
         std::array<int32_t, 32> orig_ids{};
         std::array<float, 32> orig_w{};
-        std::array<double, 32> row_w_d{};
-
         double orig_sum = 0.0;
         int active = 0;
         int cold_count = 0;
@@ -439,15 +424,11 @@ inline MiniCpm5TrustKlBatchSummary prune_cold_tail_trustkl(
                 break;
             }
             if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
-                const double wd = static_cast<double>(row_w[r]);
-                row_w_d[static_cast<std::size_t>(r)] = wd;
-                orig_sum += wd;
+                orig_sum += static_cast<double>(row_w[r]);
                 ++active;
                 if (res_layer[row_ids[r]] < 0) {
                     ++cold_count;
                 }
-            } else {
-                row_w_d[static_cast<std::size_t>(r)] = 0.0;
             }
         }
 
@@ -457,122 +438,84 @@ inline MiniCpm5TrustKlBatchSummary prune_cold_tail_trustkl(
             continue;
         }
 
-        // Preserve full K=16 whenever all selected experts are VRAM-resident.
         if (cold_count == 0) {
             ++summary.tokens_kept_all_vram;
             summary.total_active_experts_after += active;
             continue;
         }
 
-        // Preserve full K=16 whenever token routing entropy is high.
-        const double norm_entropy = compute_normalized_topk_entropy(row_w_d.data(), k);
-        if (std::isfinite(cfg.max_entropy_ratio) && norm_entropy > cfg.max_entropy_ratio) {
-            ++summary.tokens_kept_high_entropy;
+        const int allowed = std::min(max_drops_cfg, std::max(0, active - min_active));
+        if (allowed <= 0) {
             summary.total_active_experts_after += active;
             continue;
         }
 
-        if (active <= min_active || max_drops_cfg <= 0) {
-            summary.total_active_experts_after += active;
-            continue;
-        }
-
-        const int allowed = std::min(max_drops_cfg, active - min_active);
-        std::array<bool, 32> dropped{};
-        int drops = 0;
-        double dropped_mass = 0.0;
-
-        for (int step = 0; step < allowed; ++step) {
-            int best_r = -1;
-            double best_prob = 0.0;
-            int32_t best_id = 0;
-
-            for (int r = 0; r < k; ++r) {
-                if (dropped[static_cast<std::size_t>(r)]) {
-                    continue;
-                }
-                const int32_t eid = row_ids[r];
-                if (eid < 0 || eid >= n_expert) {
-                    continue;
-                }
-                if (res_layer[eid] >= 0) {
-                    continue;  // VRAM-resident hot expert: NEVER prune
-                }
-                const double wr = row_w_d[static_cast<std::size_t>(r)];
-                if (wr <= 0.0) {
-                    continue;
-                }
-                const double prob = wr / orig_sum;
-                if (prob >= cfg.tail_weight_threshold) {
-                    continue;
-                }
-                if (best_r < 0 || prob < best_prob || (prob == best_prob && eid < best_id)) {
-                    best_r = r;
-                    best_prob = prob;
-                    best_id = eid;
-                }
-            }
-
-            if (best_r < 0) {
-                break;
-            }
-
-            const double cand_mass = dropped_mass + best_prob;
-            const double cand_kld = compute_tail_prune_kld_bound(cand_mass);
-            if (cand_mass > max_tail_mass || !std::isfinite(cand_kld) ||
-                cand_kld > hard_kld_cap || cand_kld > kMiniCpm5MaxKldCap) {
-                break;
-            }
-
-            dropped[static_cast<std::size_t>(best_r)] = true;
-            dropped_mass = cand_mass;
-            ++drops;
-        }
-
-        if (drops == 0) {
-            summary.total_active_experts_after += active;
-            continue;
-        }
-
-        // Apply pruning and re-normalize surviving weights to exact sum = routed_scaling_factor (3.66).
-        double kept_sum = 0.0;
+        std::vector<strata::common::TrustKlDynamicPruner::ExpertSlot> slots;
+        std::vector<int> slot_to_r;
+        slots.reserve(static_cast<std::size_t>(active));
+        slot_to_r.reserve(static_cast<std::size_t>(active));
         for (int r = 0; r < k; ++r) {
-            if (!dropped[static_cast<std::size_t>(r)] && row_ids[r] >= 0 &&
-                row_ids[r] < n_expert && row_w_d[static_cast<std::size_t>(r)] > 0.0) {
-                kept_sum += row_w_d[static_cast<std::size_t>(r)];
+            if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+                const double prob = static_cast<double>(row_w[r]) / orig_sum;
+                const bool protected_slot =
+                    (res_layer[row_ids[r]] >= 0) || (prob >= cfg.tail_weight_threshold);
+                slots.push_back(strata::common::TrustKlDynamicPruner::ExpertSlot{
+                    static_cast<std::uint32_t>(row_ids[r]),
+                    prob * target_sum,
+                    protected_slot,
+                });
+                slot_to_r.push_back(r);
             }
         }
 
-        if (kept_sum <= 0.0) {
-            ++summary.tokens_rejected_backoff;
+        const strata::common::TrustKlDynamicPruner pruner(
+            detail::make_common_pruner_config(cfg, active, allowed));
+        const auto pr = pruner.prune(slots);
+
+        if (pr.backed_off) {
+            if (std::isfinite(cfg.max_entropy_ratio) && pr.normalized_entropy > cfg.max_entropy_ratio) {
+                ++summary.tokens_kept_high_entropy;
+            } else {
+                ++summary.tokens_rejected_backoff;
+            }
             summary.total_active_experts_after += active;
             continue;
         }
 
-        const double scale = target_sum / kept_sum;
+        if (!pr.pruning_applied) {
+            summary.total_active_experts_after += active;
+            continue;
+        }
+
+        std::array<bool, 32> keep_r{};
+        std::size_t kept_idx = 0;
         double verified_sum = 0.0;
-        for (int r = 0; r < k; ++r) {
-            if (dropped[static_cast<std::size_t>(r)]) {
-                row_ids[r] = -1;
-                row_w[r] = 0.0f;
-            } else if (row_ids[r] >= 0 && row_ids[r] < n_expert &&
-                       row_w_d[static_cast<std::size_t>(r)] > 0.0) {
-                const float scaled_f = static_cast<float>(row_w_d[static_cast<std::size_t>(r)] * scale);
+        for (std::size_t s = 0; s < slots.size() && kept_idx < pr.kept.size(); ++s) {
+            if (slots[s].expert_id == pr.kept[kept_idx].expert_id) {
+                const int r = slot_to_r[s];
+                keep_r[static_cast<std::size_t>(r)] = true;
+                const float scaled_f = static_cast<float>(pr.kept[kept_idx].weight);
                 row_w[r] = scaled_f;
                 verified_sum += static_cast<double>(scaled_f);
+                ++kept_idx;
+            }
+        }
+        for (int r = 0; r < k; ++r) {
+            if (!keep_r[static_cast<std::size_t>(r)]) {
+                row_ids[r] = -1;
+                row_w[r] = 0.0f;
             }
         }
 
-        // Verify weight sum preservation (3.66), tail mass bound, and strict Delta-KLD <= 0.005.
+        const int drops = static_cast<int>(pr.dropped_expert_ids.size());
         const double sum_abs_err = std::fabs(verified_sum - target_sum);
-        const double token_kld = compute_tail_prune_kld_bound(dropped_mass);
         const bool sum_ok = std::isfinite(verified_sum) && (sum_abs_err <= sum_tol);
-        const bool mass_ok = std::isfinite(dropped_mass) && (dropped_mass <= max_tail_mass + 1e-12);
-        const bool kld_ok = std::isfinite(token_kld) && (token_kld <= hard_kld_cap) &&
-                            (token_kld <= kMiniCpm5MaxKldCap);
+        const bool mass_ok = std::isfinite(pr.dropped_mass) && (pr.dropped_mass <= max_tail_mass + 1e-12);
+        const bool kld_ok = std::isfinite(pr.estimated_kld) &&
+                            (pr.estimated_kld <= hard_kld_cap) &&
+                            (pr.estimated_kld <= kMiniCpm5MaxKldCap);
 
-        if (!sum_ok || !mass_ok || !kld_ok) {
-            // Hard safety backoff: restore exact unmodified K=16 weights (Delta-KLD = 0.0).
+        if (!sum_ok || !mass_ok || !kld_ok || kept_idx != pr.kept.size()) {
             for (int r = 0; r < k; ++r) {
                 row_ids[r] = orig_ids[static_cast<std::size_t>(r)];
                 row_w[r] = orig_w[static_cast<std::size_t>(r)];
@@ -588,16 +531,10 @@ inline MiniCpm5TrustKlBatchSummary prune_cold_tail_trustkl(
         ++summary.tokens_pruned;
         summary.total_cold_experts_pruned += drops;
         summary.total_active_experts_after += (active - drops);
-        if (dropped_mass > summary.max_dropped_mass_fraction) {
-            summary.max_dropped_mass_fraction = dropped_mass;
-        }
-        if (token_kld > summary.max_delta_kld_upper_bound) {
-            summary.max_delta_kld_upper_bound = token_kld;
-        }
-        if (sum_abs_err > summary.max_weight_sum_abs_error) {
-            summary.max_weight_sum_abs_error = sum_abs_err;
-        }
-        kld_sum += token_kld;
+        summary.max_dropped_mass_fraction = std::max(summary.max_dropped_mass_fraction, pr.dropped_mass);
+        summary.max_delta_kld_upper_bound = std::max(summary.max_delta_kld_upper_bound, pr.estimated_kld);
+        summary.max_weight_sum_abs_error = std::max(summary.max_weight_sum_abs_error, sum_abs_err);
+        kld_sum += pr.estimated_kld;
     }
 
     if (summary.tokens_processed > 0) {
@@ -609,10 +546,8 @@ inline MiniCpm5TrustKlBatchSummary prune_cold_tail_trustkl(
 }
 
 /// Single-token structured host-side reference overload of `prune_cold_tail_trustkl`.
-/// Normalizes input weights to exact sum = `cfg.routed_scaling_factor` (3.66), enforces the
-/// VRAM-only and high-entropy preservation gates, prunes only low-mass cold tail experts down
-/// to K_min=12 within `Delta-KLD <= 0.005`, renormalizes survivors to exact sum = 3.66, and
-/// populates explicit verification flags.
+/// Delegates pruning, entropy gating, KLD bounding, and renormalization to
+/// `strata::common::TrustKlDynamicPruner`.
 inline MiniCpm5TrustKlTokenResult prune_cold_tail_trustkl(
     const std::vector<MiniCpm5ExpertCandidate>& candidates,
     const MiniCpm5TrustKlTopKConfig& cfg) {
@@ -636,6 +571,7 @@ inline MiniCpm5TrustKlTokenResult prune_cold_tail_trustkl(
 
     const double uniform_p = 1.0 / static_cast<double>(baseline.size());
     std::vector<double> norm_probs(baseline.size(), 0.0);
+    std::vector<strata::common::TrustKlDynamicPruner::ExpertSlot> slots(baseline.size());
     for (std::size_t i = 0; i < baseline.size(); ++i) {
         const double p = (raw_sum > 0.0 && std::isfinite(baseline[i].weight) && baseline[i].weight > 0.0)
                              ? (baseline[i].weight / raw_sum)
@@ -648,6 +584,11 @@ inline MiniCpm5TrustKlTokenResult prune_cold_tail_trustkl(
         } else {
             ++res.input_cold_count;
         }
+        slots[i] = strata::common::TrustKlDynamicPruner::ExpertSlot{
+            static_cast<std::uint32_t>(std::max<int32_t>(0, baseline[i].expert_id)),
+            baseline[i].weight,
+            baseline[i].is_vram_hot || (p >= cfg.tail_weight_threshold),
+        };
     }
 
     res.normalized_entropy =
@@ -671,18 +612,13 @@ inline MiniCpm5TrustKlTokenResult prune_cold_tail_trustkl(
         return res;
     };
 
-    // Opt-in OFF fast path: exact baseline, Delta-KLD = 0.0.
     if (!cfg.enabled) {
         return finalize_unmodified();
     }
-
-    // Keep full K=16 when all selected experts are VRAM-resident.
     if (res.input_cold_count == 0) {
         res.kept_full_k_all_vram = true;
         return finalize_unmodified();
     }
-
-    // Keep full K=16 when token routing entropy is high.
     if (std::isfinite(cfg.max_entropy_ratio) && res.normalized_entropy > cfg.max_entropy_ratio) {
         res.kept_full_k_high_entropy = true;
         return finalize_unmodified();
@@ -690,112 +626,67 @@ inline MiniCpm5TrustKlTokenResult prune_cold_tail_trustkl(
 
     const double hard_kld_cap = cfg.effective_kld_cap();
     const double max_tail_mass = cfg.effective_max_tail_mass();
-    const int min_active = cfg.effective_min_active_experts();
-    const int max_drops_by_floor = std::max(0, res.input_active_count - min_active);
-    const int allowed_drops = std::min(cfg.effective_max_cold_drops(), max_drops_by_floor);
+    const int allowed_drops = std::min(
+        cfg.effective_max_cold_drops(),
+        std::max(0, res.input_active_count - cfg.effective_min_active_experts()));
 
     if (hard_kld_cap <= 0.0 || max_tail_mass <= 0.0 || allowed_drops <= 0) {
         return finalize_unmodified();
     }
 
-    std::vector<std::size_t> eligible_cold;
-    eligible_cold.reserve(baseline.size());
-    for (std::size_t i = 0; i < baseline.size(); ++i) {
-        if (!baseline[i].is_vram_hot && norm_probs[i] < cfg.tail_weight_threshold) {
-            eligible_cold.push_back(i);
-        }
-    }
+    const strata::common::TrustKlDynamicPruner pruner(
+        detail::make_common_pruner_config(cfg, res.input_active_count, allowed_drops));
+    const auto pr = pruner.prune(slots);
 
-    std::sort(eligible_cold.begin(), eligible_cold.end(),
-              [&](std::size_t a, std::size_t b) {
-                  if (norm_probs[a] != norm_probs[b]) {
-                      return norm_probs[a] < norm_probs[b];
-                  }
-                  return baseline[a].expert_id < baseline[b].expert_id;
-              });
-
-    std::vector<bool> drop_mask(baseline.size(), false);
-    int drops = 0;
-    double dropped_mass = 0.0;
-    for (std::size_t idx : eligible_cold) {
-        if (drops >= allowed_drops) {
-            break;
-        }
-        const double cand_mass = dropped_mass + norm_probs[idx];
-        const double cand_kld = compute_tail_prune_kld_bound(cand_mass);
-        if (cand_mass > max_tail_mass || !std::isfinite(cand_kld) ||
-            cand_kld > hard_kld_cap || cand_kld > kMiniCpm5MaxKldCap) {
-            break;
-        }
-        drop_mask[idx] = true;
-        dropped_mass = cand_mass;
-        res.dropped_cold_expert_ids.push_back(baseline[idx].expert_id);
-        ++drops;
-    }
-
-    if (drops == 0) {
-        return finalize_unmodified();
-    }
-
-    double kept_prob_sum = 0.0;
-    res.kept_experts.reserve(baseline.size() - static_cast<std::size_t>(drops));
-    for (std::size_t i = 0; i < baseline.size(); ++i) {
-        if (drop_mask[i]) {
-            continue;
-        }
-        res.kept_experts.push_back(baseline[i]);
-        kept_prob_sum += norm_probs[i];
-        ++res.kept_active_count;
-        if (baseline[i].is_vram_hot) {
-            ++res.kept_hot_count;
-        } else {
-            ++res.kept_cold_count;
-        }
-    }
-
-    if (kept_prob_sum <= 0.0) {
-        res.dropped_cold_expert_ids.clear();
-        res.kept_experts.clear();
-        res.kept_active_count = 0;
-        res.kept_hot_count = 0;
-        res.kept_cold_count = 0;
+    if (pr.backed_off) {
         res.rejected_and_backed_off = true;
         return finalize_unmodified();
     }
-
-    // Re-normalize surviving weights to exact sum = routed_scaling_factor (3.66).
-    const double rescale = 1.0 / kept_prob_sum;
-    double verified_sum = 0.0;
-    for (auto& c : res.kept_experts) {
-        c.weight *= rescale;
-        verified_sum += c.weight;
+    if (!pr.pruning_applied) {
+        return finalize_unmodified();
     }
 
-    const double token_kld = compute_tail_prune_kld_bound(dropped_mass);
-    const bool sum_ok = std::isfinite(verified_sum) && (std::fabs(verified_sum - target_sum) <= sum_tol);
-    const bool mass_ok = std::isfinite(dropped_mass) && (dropped_mass <= max_tail_mass + 1e-12);
-    const bool kld_ok = std::isfinite(token_kld) && (token_kld <= hard_kld_cap) &&
-                        (token_kld <= kMiniCpm5MaxKldCap);
+    const bool sum_ok = std::isfinite(pr.renormalized_weight_sum) &&
+                        (std::fabs(pr.renormalized_weight_sum - target_sum) <= sum_tol);
+    const bool mass_ok = std::isfinite(pr.dropped_mass) && (pr.dropped_mass <= max_tail_mass + 1e-12);
+    const bool kld_ok = std::isfinite(pr.estimated_kld) &&
+                        (pr.estimated_kld <= hard_kld_cap) &&
+                        (pr.estimated_kld <= kMiniCpm5MaxKldCap);
 
     if (!sum_ok || !mass_ok || !kld_ok) {
-        res.dropped_cold_expert_ids.clear();
-        res.kept_experts.clear();
-        res.kept_active_count = 0;
-        res.kept_hot_count = 0;
-        res.kept_cold_count = 0;
         res.rejected_and_backed_off = true;
         return finalize_unmodified();
     }
 
-    res.dropped_cold_count = drops;
-    res.dropped_mass_fraction = dropped_mass;
-    res.renormalized_weight_sum = verified_sum;
-    res.delta_kld_upper_bound = token_kld;
+    res.kept_experts.reserve(pr.kept.size());
+    std::size_t kept_idx = 0;
+    for (std::size_t i = 0; i < baseline.size() && kept_idx < pr.kept.size(); ++i) {
+        if (slots[i].expert_id == pr.kept[kept_idx].expert_id) {
+            MiniCpm5ExpertCandidate c = baseline[i];
+            c.weight = pr.kept[kept_idx].weight;
+            res.kept_experts.push_back(c);
+            ++res.kept_active_count;
+            if (c.is_vram_hot) {
+                ++res.kept_hot_count;
+            } else {
+                ++res.kept_cold_count;
+            }
+            ++kept_idx;
+        }
+    }
+    res.dropped_cold_expert_ids.reserve(pr.dropped_expert_ids.size());
+    for (std::uint32_t id : pr.dropped_expert_ids) {
+        res.dropped_cold_expert_ids.push_back(static_cast<int32_t>(id));
+    }
+    res.dropped_cold_count = static_cast<int>(res.dropped_cold_expert_ids.size());
+    res.dropped_mass_fraction = pr.dropped_mass;
+    res.renormalized_weight_sum = pr.renormalized_weight_sum;
+    res.delta_kld_upper_bound = pr.estimated_kld;
     res.pruning_applied = true;
     res.weight_sum_verified = sum_ok;
     res.tail_mass_bound_verified = mass_ok;
     res.kld_bound_verified = kld_ok;
-    res.kld_tier = classify_fixed_baseline_kld(token_kld);
+    res.kld_tier = classify_fixed_baseline_kld(pr.estimated_kld);
     return res;
 }
 
