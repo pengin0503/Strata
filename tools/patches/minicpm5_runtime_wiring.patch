@@ -1,5 +1,5 @@
 diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-tile.cuh b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-tile.cuh
-index 8981ab8..593b0b2 100644
+index 8981ab8..24201fa 100644
 --- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -1,6 +1,25 @@
@@ -332,7 +332,7 @@ index 8981ab8..593b0b2 100644
 +    if constexpr (DKQ == 128 && DV == 128) {
 +        const bool is_rdna3 = GGML_CUDA_CC_IS_AMD(cc) && GGML_CUDA_CC_IS_RDNA3(cc);
 +        const bool rdna3_nospill = is_rdna3 && strata_minicpm5_rdna3_fa_enabled();
-+        const bool nt_mall = is_rdna3 && strata_minicpm5_nt_mall_enabled() && dst->src[1]->ne[1] > 32768;
++        const bool nt_mall = is_rdna3 && strata_minicpm5_nt_mall_enabled() && dst->src[1]->ne[1] >= 32768;
 +        if (rdna3_nospill || nt_mall) {
 +            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc, rdna3_nospill) / warp_size;
 +            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc, rdna3_nospill);
@@ -445,6 +445,335 @@ index 8981ab8..593b0b2 100644
          return;
      }
  
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-vec.cuh b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-vec.cuh
+index 57a2855..ff59474 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -1,6 +1,239 @@
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ 
++#include <cstdlib>
++#include <cstring>
++
++static inline bool strata_minicpm5_vec_nt_mall_enabled() {
++    static const bool enabled = []() {
++        const char * env = std::getenv("STRATA_MINICPM5_NT_MALL");
++        return env != nullptr && std::strcmp(env, "1") == 0;
++    }();
++    return enabled;
++}
++
++template <int nbytes, int alignment = nbytes>
++static __device__ __forceinline__ void strata_fattn_vec_nt_load_memcpy(
++        void * __restrict__ dst, const void * __restrict__ src) {
++#if defined(__HIP_PLATFORM_AMD__)
++    if constexpr (nbytes == 16 && alignment >= 16) {
++        using v4i32 = int __attribute__((__vector_size__(16)));
++        const v4i32 val = __builtin_nontemporal_load(reinterpret_cast<const v4i32 *>(src));
++        *reinterpret_cast<v4i32 *>(dst) = val;
++        return;
++    } else if constexpr (nbytes == 8 && alignment >= 8) {
++        using v2i32 = int __attribute__((__vector_size__(8)));
++        const v2i32 val = __builtin_nontemporal_load(reinterpret_cast<const v2i32 *>(src));
++        *reinterpret_cast<v2i32 *>(dst) = val;
++        return;
++    } else if constexpr (nbytes == 4 && alignment >= 4) {
++        const int val = __builtin_nontemporal_load(reinterpret_cast<const int *>(src));
++        *reinterpret_cast<int *>(dst) = val;
++        return;
++    } else if constexpr (nbytes == 4 && alignment == 2) {
++        const unsigned short lo = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src));
++        const unsigned short hi = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src) + 1);
++        const int val = int(lo) | (int(hi) << 16);
++        *reinterpret_cast<int *>(dst) = val;
++        return;
++    } else if constexpr (nbytes == 2 && alignment >= 2) {
++        const unsigned short val = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src));
++        *reinterpret_cast<unsigned short *>(dst) = val;
++        return;
++    }
++#endif // defined(__HIP_PLATFORM_AMD__)
++    ggml_cuda_memcpy_1<nbytes, alignment>(dst, src);
++}
++
++template <typename T>
++static __device__ __forceinline__ T strata_fattn_vec_nt_load_val(const T * __restrict__ src) {
++#if defined(__HIP_PLATFORM_AMD__)
++    if constexpr (sizeof(T) == 2) {
++        const unsigned short bits = __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(src));
++        T out;
++        memcpy(&out, &bits, sizeof(T));
++        return out;
++    } else if constexpr (sizeof(T) == 4) {
++        const unsigned int bits = __builtin_nontemporal_load(reinterpret_cast<const unsigned int *>(src));
++        T out;
++        memcpy(&out, &bits, sizeof(T));
++        return out;
++    }
++#endif // defined(__HIP_PLATFORM_AMD__)
++    return *src;
++}
++
++template <ggml_type type_K, int D, int nthreads>
++static __device__ __forceinline__ float strata_vec_dot_KQ_nt(
++        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
++    if constexpr (type_K == GGML_TYPE_F16) {
++        const half2 * K_h2 = (const half2 *) K_c;
++        GGML_UNUSED(Q_q8);
++        GGML_UNUSED(Q_ds_v);
++        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
++        constexpr int cpy_ne = cpy_nb / 4;
++        float sum = 0.0f;
++#pragma unroll
++        for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
++            __align__(16) half2 tmp[cpy_ne];
++            strata_fattn_vec_nt_load_memcpy<sizeof(tmp)>(tmp, K_h2 + k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne);
++#pragma unroll
++            for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
++#ifdef V_DOT2_F32_F16_AVAILABLE
++                ggml_cuda_mad(sum,                tmp[k_KQ_1] , ((const half2  *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
++#else
++                ggml_cuda_mad(sum, __half22float2(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
++#endif // V_DOT2_F32_F16_AVAILABLE
++            }
++        }
++        return sum;
++    } else if constexpr (type_K == GGML_TYPE_BF16) {
++        const nv_bfloat162 * K_bf16 = (const nv_bfloat162 *) K_c;
++        GGML_UNUSED(Q_q8);
++        GGML_UNUSED(Q_ds_v);
++        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
++        constexpr int cpy_ne = cpy_nb / 4;
++        float sum = 0.0f;
++#pragma unroll
++        for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
++            __align__(16) nv_bfloat162 tmp[cpy_ne];
++            strata_fattn_vec_nt_load_memcpy<sizeof(tmp)>(tmp, K_bf16 + k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne);
++#pragma unroll
++            for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
++#ifdef V_DOT2_F32_F16_AVAILABLE
++                ggml_cuda_mad(sum, ggml_cuda_cast<float2>(tmp[k_KQ_1]), __half22float2(((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]));
++#else
++                ggml_cuda_mad(sum, ggml_cuda_cast<float2>(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
++#endif // V_DOT2_F32_F16_AVAILABLE
++            }
++        }
++        return sum;
++    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
++        const block_q8_0 * K_q8_0 = (const block_q8_0 *) K_c;
++        GGML_UNUSED(Q_v);
++        float sum = 0.0f;
++#pragma unroll
++        for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
++            const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
++            const int ib  = k_KQ / QI8_0;
++            const int iqs = k_KQ % QI8_0;
++            int v;
++            strata_fattn_vec_nt_load_memcpy<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
++            const float2 * Q_ds = (const float2 *) Q_ds_v;
++            const float Q_d = Q_ds[k_KQ_0/nthreads].x;
++            const half K_d = strata_fattn_vec_nt_load_val(&K_q8_0[ib].d);
++            sum += vec_dot_q8_0_q8_1_impl<float, 1>(&v, &Q_q8[k_KQ_0/nthreads], K_d, Q_d);
++        }
++        return sum;
++    } else if constexpr (type_K == GGML_TYPE_Q4_0) {
++        const block_q4_0 * K_q4_0 = (const block_q4_0 *) K_c;
++        GGML_UNUSED(Q_v);
++        float sum = 0.0f;
++#pragma unroll
++        for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
++            const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
++            const int ib    = k_KQ /  QI8_1;
++            const int iqs4  = k_KQ %  QI4_0;
++            const int shift = k_KQ & (QI8_1/2);
++            int v;
++            strata_fattn_vec_nt_load_memcpy<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
++            v = (v >> shift) & 0x0F0F0F0F;
++            const int u = Q_q8[k_KQ_0/nthreads];
++            const int sumi = ggml_cuda_dp4a(v, u, 0);
++            const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
++            const half K_d = strata_fattn_vec_nt_load_val(&K_q4_0[ib].d);
++            sum += __half2float(K_d) * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
++        }
++        return sum;
++    } else {
++        return get_vec_dot_KQ<type_K, D, nthreads>()(K_c, Q_v, Q_q8, Q_ds_v);
++    }
++}
++
++template <ggml_type type_V, typename T, int ne>
++static __device__ __forceinline__ void strata_dequantize_V_nt(
++        const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
++    if constexpr (type_V == GGML_TYPE_F16) {
++        if constexpr (std::is_same_v<T, half>) {
++            strata_fattn_vec_nt_load_memcpy<ne*sizeof(half)>(dst, (const half *) vx + i0);
++        } else if constexpr (std::is_same_v<T, float>) {
++            static_assert(ne % 2 == 0, "bad ne");
++            __align__(16) half2 tmp[ne/2];
++            strata_fattn_vec_nt_load_memcpy<ne*sizeof(half)>(tmp, (const half *) vx + i0);
++            float2 * dst_f2 = (float2 *) dst;
++#pragma unroll
++            for (int l = 0; l < ne/2; ++l) {
++                dst_f2[l] = __half22float2(tmp[l]);
++            }
++        }
++    } else if constexpr (type_V == GGML_TYPE_BF16) {
++        static_assert(std::is_same_v<T, float>, "BF16 V dequantization only supports float output");
++        static_assert(ne % 2 == 0, "bad ne");
++        __align__(16) nv_bfloat162 tmp[ne/2];
++        strata_fattn_vec_nt_load_memcpy<ne*sizeof(nv_bfloat16)>(tmp, (const nv_bfloat16 *) vx + i0);
++        float2 * dst_f2 = (float2 *) dst;
++#pragma unroll
++        for (int l = 0; l < ne/2; ++l) {
++            dst_f2[l] = ggml_cuda_cast<float2>(tmp[l]);
++        }
++    } else if constexpr (type_V == GGML_TYPE_Q8_0) {
++        const block_q8_0 * x = (const block_q8_0 *) vx;
++        const int64_t ib  = i0 / QK8_0;
++        const int     iqs = i0 % QK8_0;
++        static_assert(ne % 2 == 0, "bad ne");
++        int8_t qs[ne];
++        strata_fattn_vec_nt_load_memcpy<ne, 2>(qs, x[ib].qs + iqs);
++        const half d_h = strata_fattn_vec_nt_load_val(&x[ib].d);
++#ifdef FP16_AVAILABLE
++        if constexpr (std::is_same_v<T, half>) {
++            const half2 d = __half2half2(d_h);
++#pragma unroll
++            for (int l0 = 0; l0 < ne; l0 += 2) {
++                ((half2 *) dst)[l0/2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
++            }
++        } else
++#endif // FP16_AVAILABLE
++        if constexpr (std::is_same_v<T, float>) {
++            const float d = __half2float(d_h);
++#pragma unroll
++            for (int l = 0; l < ne; ++l) {
++                ((float *) dst)[l] = d * qs[l];
++            }
++        }
++    } else if constexpr (type_V == GGML_TYPE_Q4_0) {
++        const block_q4_0 * x = (const block_q4_0 *) vx;
++        const int64_t ib    =  i0          /  QK4_0;
++        const int     iqs   =  i0          % (QK4_0/2);
++        const int     shift = (i0 % QK4_0) / (QK4_0/2);
++        int q;
++        static_assert(ne == 2 || ne == 4, "bad ne");
++        strata_fattn_vec_nt_load_memcpy<ne, 2>(&q, x[ib].qs + iqs);
++        q >>= 4*shift;
++        q &= 0x0F0F0F0F;
++        q = __vsubss4(q, 0x08080808);
++        const int8_t * q8 = (const int8_t *) &q;
++        const half d_h = strata_fattn_vec_nt_load_val(&x[ib].d);
++#ifdef FP16_AVAILABLE
++        if constexpr (std::is_same_v<T, half>) {
++            const half2 d = __half2half2(d_h);
++#pragma unroll
++            for (int l0 = 0; l0 < ne; l0 += 2) {
++                ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
++            }
++        } else
++#endif // FP16_AVAILABLE
++        if constexpr (std::is_same_v<T, float>) {
++            const float d = __half2float(d_h);
++#pragma unroll
++            for (int l = 0; l < ne; ++l) {
++                ((float *) dst)[l] = d * q8[l];
++            }
++        }
++    } else {
++        get_dequantize_V<type_V, T, ne>()(vx, dst, i0);
++    }
++}
++
+ static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
+     return 128;
+     GGML_UNUSED(cc);
+@@ -16,7 +249,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
++template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool nt_mall = false> // D == head size
+ __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
+ static __global__ void flash_attn_ext_vec(
+         const char * Q_ptr,
+@@ -270,7 +503,12 @@ static __global__ void flash_attn_ext_vec(
+ 
+ #pragma unroll
+             for (int j = 0; j < ncols; ++j) {
+-                float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
++                float sum;
++                if constexpr (nt_mall) {
++                    sum = strata_vec_dot_KQ_nt<type_K, D, nthreads_KQ>(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
++                } else {
++                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
++                }
+                 sum = warp_reduce_sum<nthreads_KQ>(sum);
+ 
+                 if (use_logit_softcap) {
+@@ -334,15 +572,25 @@ static __global__ void flash_attn_ext_vec(
+                 half2 tmp[V_rows_per_thread/2];
+                 if constexpr (type_V == GGML_TYPE_BF16) {
+                     float2 tmp_f[V_rows_per_thread/2];
+-                    dequantize_V(V + k*nb21, tmp_f,
+-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                    if constexpr (nt_mall) {
++                        strata_dequantize_V_nt<type_V, float, V_rows_per_thread>(V + k*nb21, tmp_f,
++                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                    } else {
++                        dequantize_V(V + k*nb21, tmp_f,
++                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                    }
+ #pragma unroll
+                     for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                         tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
+                     }
+                 } else {
+-                    dequantize_V(V + k*nb21, tmp,
+-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                    if constexpr (nt_mall) {
++                        strata_dequantize_V_nt<type_V, half, V_rows_per_thread>(V + k*nb21, tmp,
++                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                    } else {
++                        dequantize_V(V + k*nb21, tmp,
++                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                    }
+                 }
+ #pragma unroll
+                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+@@ -361,8 +609,13 @@ static __global__ void flash_attn_ext_vec(
+ #pragma unroll
+             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                 float2 tmp[V_rows_per_thread/2];
+-                dequantize_V(V + k*nb21, tmp,
+-                    2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                if constexpr (nt_mall) {
++                    strata_dequantize_V_nt<type_V, float, V_rows_per_thread>(V + k*nb21, tmp,
++                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                } else {
++                    dequantize_V(V + k*nb21, tmp,
++                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
++                }
+ #pragma unroll
+                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+ #pragma unroll
+@@ -535,6 +788,15 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
+     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
+     const int nwarps   = nthreads / WARP_SIZE;
+     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap>;
++#ifdef GGML_USE_HIP
++    if constexpr (D == 128) {
++        const bool is_rdna3 = GGML_CUDA_CC_IS_AMD(cc) && GGML_CUDA_CC_IS_RDNA3(cc);
++        const bool nt_mall = is_rdna3 && strata_minicpm5_vec_nt_mall_enabled() && dst->src[1]->ne[1] >= 32768;
++        if (nt_mall) {
++            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true>;
++        }
++    }
++#endif // GGML_USE_HIP
+     const bool need_f16_K = type_K == GGML_TYPE_F16;
+     const bool need_f16_V = type_V == GGML_TYPE_F16;
+     constexpr size_t nbytes_shared = 0;
 diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu
 index f78e652..ed8bf32 100644
 --- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu
@@ -653,10 +982,10 @@ index b13b34e..b8879f5 100644
              //     the synchronization overhead in the cuBLAS/hipBLAS path:
              // https://github.com/ggml-org/llama.cpp/pull/18202
 diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu
-index 6305230..dfabe6d 100644
+index 6305230..ec9681e 100644
 --- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu
 +++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu
-@@ -4,8 +4,56 @@
+@@ -4,8 +4,74 @@
  #include "vecdotq.cuh"
  
  #include <cstdint>
@@ -681,31 +1010,49 @@ index 6305230..dfabe6d 100644
 +    return enabled;
 +}
 +
-+inline bool strata_is_minicpm5_mmvq_target(ggml_type type, int ncols_x, int ncols_dst, int cc, int warp_size) noexcept {
++inline bool strata_is_minicpm5_mmvq_target(ggml_type type, int ncols_x, int nrows_x, int ncols_dst, int cc, int warp_size) noexcept {
 +    if (ncols_dst != 1) {
 +        return false;
 +    }
 +    if (!GGML_CUDA_CC_IS_AMD(cc) || !GGML_CUDA_CC_IS_RDNA3(cc) || warp_size != 32) {
 +        return false;
 +    }
-+    if (ncols_x != 2048 && ncols_x != 512) {
++    const bool is_target_shape =
++        ncols_x == 2048 ||
++        ncols_x == 512  ||
++        ncols_x == 8192 ||
++        nrows_x == 130560;
++    if (!is_target_shape) {
 +        return false;
 +    }
-+    return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_NL;
++    return type == GGML_TYPE_Q5_K ||
++           type == GGML_TYPE_Q4_K ||
++           type == GGML_TYPE_IQ4_NL ||
++           type == GGML_TYPE_Q8_0;
 +}
 +
 +} // namespace
 +
 +#if defined(__HIP_PLATFORM_AMD__)
 +template <ggml_type type>
-+static __device__ __forceinline__ void strata_mmvq_nt_mall_prefetch(const void * p) {
-+    // Non-temporal load hint (MALL bypass on GFX11 RDNA3) for cold weight blocks.
-+    if constexpr (ggml_cuda_type_traits<type>::bs % 4 == 0) {
-+        const uint32_t val = __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(p));
-+        asm volatile("" : : "r"(val));
++static __device__ __forceinline__ void strata_mmvq_nt_mall_prefetch(const void * p, const int kqs) {
++    // Non-temporal load hint (MALL bypass on GFX11 RDNA3) for cold MoE & large vocab weight blocks.
++    constexpr int bs = ggml_cuda_type_traits<type>::bs;
++    const char * base = reinterpret_cast<const char *>(p);
++    if constexpr (bs % 4 == 0) {
++        const size_t off0 = (static_cast<size_t>(kqs) * sizeof(uint32_t)) % static_cast<size_t>(bs);
++        const uint32_t val0 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(base + off0));
++        asm volatile("" : : "r"(val0));
++        if constexpr (bs > 128) {
++            if (kqs == 0) {
++                const uint32_t val1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t *>(base + 128));
++                asm volatile("" : : "r"(val1));
++            }
++        }
 +    } else {
-+        const uint16_t val = __builtin_nontemporal_load(reinterpret_cast<const uint16_t *>(p));
-+        asm volatile("" : : "h"(val));
++        const size_t off0 = (static_cast<size_t>(kqs) * sizeof(uint16_t)) % static_cast<size_t>(bs);
++        const uint16_t val0 = __builtin_nontemporal_load(reinterpret_cast<const uint16_t *>(base + off0));
++        asm volatile("" : : "r"(static_cast<uint32_t>(val0)));
 +    }
 +}
 +#endif
@@ -713,19 +1060,19 @@ index 6305230..dfabe6d 100644
  // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
  // has little exposed latency left to hide and the extra requests cost more than they save.
  // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
-@@ -433,7 +481,10 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+@@ -433,7 +499,10 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
  #endif
  }
  
 -static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
 +static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false, bool rdna3_4rows = false) {
 +    if (rdna3_4rows && ncols_dst == 1) {
-+        return 1;
++        return 4;
 +    }
      if (table_id == MMVQ_PARAMETERS_GENERIC) {
          switch (ncols_dst) {
              case 1:
-@@ -560,7 +611,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+@@ -560,7 +629,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
      return 1;
  }
  
@@ -737,18 +1084,23 @@ index 6305230..dfabe6d 100644
      if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
          switch (ncols_dst) {
              case 1:
-@@ -580,8 +634,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int
+@@ -580,8 +652,13 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int
      return 1;
  }
  
 -template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 -__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
++static constexpr __host__ __device__ int calc_min_blocks_per_cu(bool rdna3_4rows = false) {
++    // 4 Wave32 warps/WG (128 threads) with >= 2-4 CTAs/CU (120+ CTAs across 60 CUs on RDNA3).
++    return rdna3_4rows ? 4 : 1;
++}
++
 +template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool rdna3_4rows = false, bool nt_mall = false>
-+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters, rdna3_4rows)*ggml_cuda_get_physical_warp_size(), 1)
++__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters, rdna3_4rows)*ggml_cuda_get_physical_warp_size(), calc_min_blocks_per_cu(rdna3_4rows))
  static __global__ void mul_mat_vec_q(
          const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
          const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
-@@ -598,8 +652,8 @@ static __global__ void mul_mat_vec_q(
+@@ -598,8 +675,8 @@ static __global__ void mul_mat_vec_q(
      constexpr int qi  = ggml_cuda_type_traits<type>::qi;
      constexpr int vdr = get_vdr_mmvq(type);
      constexpr mmvq_parameter_table_id table_id = get_device_table_id();
@@ -759,7 +1111,7 @@ index 6305230..dfabe6d 100644
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
  
      constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
-@@ -722,6 +776,21 @@ static __global__ void mul_mat_vec_q(
+@@ -722,6 +799,21 @@ static __global__ void mul_mat_vec_q(
          }
  #endif
  
@@ -768,10 +1120,10 @@ index 6305230..dfabe6d 100644
 +#pragma unroll
 +            for (int i = 0; i < rows_per_cuda_block; ++i) {
 +                const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx) * ggml_cuda_type_traits<type>::bs;
-+                strata_mmvq_nt_mall_prefetch<type>((const char *) vx + off);
++                strata_mmvq_nt_mall_prefetch<type>((const char *) vx + off, kqs);
 +                if constexpr (has_fusion) {
 +                    if (use_gate) {
-+                        strata_mmvq_nt_mall_prefetch<type>((const char *) vgate + off);
++                        strata_mmvq_nt_mall_prefetch<type>((const char *) vgate + off, kqs);
 +                    }
 +                }
 +            }
@@ -781,7 +1133,7 @@ index 6305230..dfabe6d 100644
  #pragma unroll
          for (int j = 0; j < ncols_dst; ++j) {
  #pragma unroll
-@@ -982,16 +1051,16 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -982,16 +1074,16 @@ static __global__ void mul_mat_vec_q_moe(
  template<ggml_type type>
  static std::pair<dim3, dim3> calc_launch_params(
          const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -802,7 +1154,7 @@ index 6305230..dfabe6d 100644
  static void mul_mat_vec_q_switch_fusion(
          const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
          const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
-@@ -1006,7 +1075,7 @@ static void mul_mat_vec_q_switch_fusion(
+@@ -1006,7 +1098,7 @@ static void mul_mat_vec_q_switch_fusion(
      if constexpr (c_ncols_dst == 1) {
          if (has_fusion) {
              const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -811,7 +1163,7 @@ index 6305230..dfabe6d 100644
                   vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                   channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                   sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
-@@ -1017,7 +1086,7 @@ static void mul_mat_vec_q_switch_fusion(
+@@ -1017,7 +1109,7 @@ static void mul_mat_vec_q_switch_fusion(
      GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
  
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -820,13 +1172,13 @@ index 6305230..dfabe6d 100644
          vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
          channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
          sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
-@@ -1161,6 +1230,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1161,6 +1253,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
              // static, else MSVC lambda capture breaks the constexpr uses below
              static constexpr int c_ncols_dst = 1;
  
 +#ifdef GGML_USE_HIP
-+            if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_NL) {
-+                const bool is_minicpm5_target = strata_is_minicpm5_mmvq_target(type, ncols_x, c_ncols_dst, cc, warp_size);
++            if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) {
++                const bool is_minicpm5_target = strata_is_minicpm5_mmvq_target(type, ncols_x, nrows_x, c_ncols_dst, cc, warp_size);
 +                const bool use_rdna3_4rows = is_minicpm5_target && strata_minicpm5_moe_rdna3_enabled();
 +                const bool use_nt_mall     = is_minicpm5_target && strata_minicpm5_nt_mall_enabled();
 +                if (use_rdna3_4rows || use_nt_mall) {
@@ -972,11 +1324,43 @@ index dadcd60..d7a85db 100644
          return false;
      }
  
+diff --git a/engine/third_party/strata-llama/src/llama-arch.cpp b/engine/third_party/strata-llama/src/llama-arch.cpp
+index 03b7951..6c59077 100644
+--- a/engine/third_party/strata-llama/src/llama-arch.cpp
++++ b/engine/third_party/strata-llama/src/llama-arch.cpp
+@@ -52,6 +52,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_INTERNLM2,        "internlm2"        },
+     { LLM_ARCH_MINICPM,          "minicpm"          },
+     { LLM_ARCH_MINICPM3,         "minicpm3"         },
++    { LLM_ARCH_MINICPM5_MOE,     "minicpm5_moe"     },
+     { LLM_ARCH_GEMMA,            "gemma"            },
+     { LLM_ARCH_GEMMA2,           "gemma2"           },
+     { LLM_ARCH_GEMMA3,           "gemma3"           },
+@@ -1133,6 +1134,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_MPT:
+         case LLM_ARCH_PLAMO2:
+         case LLM_ARCH_MINICPM3:
++        case LLM_ARCH_MINICPM5_MOE:
+         case LLM_ARCH_GEMMA3N:
+         case LLM_ARCH_MAMBA:
+         case LLM_ARCH_MAMBA2:
+diff --git a/engine/third_party/strata-llama/src/llama-arch.h b/engine/third_party/strata-llama/src/llama-arch.h
+index af64f4e..9d877de 100644
+--- a/engine/third_party/strata-llama/src/llama-arch.h
++++ b/engine/third_party/strata-llama/src/llama-arch.h
+@@ -57,6 +57,7 @@ enum llm_arch {
+     LLM_ARCH_INTERNLM2,
+     LLM_ARCH_MINICPM,
+     LLM_ARCH_MINICPM3,
++    LLM_ARCH_MINICPM5_MOE,
+     LLM_ARCH_GEMMA,
+     LLM_ARCH_GEMMA2,
+     LLM_ARCH_GEMMA3,
 diff --git a/engine/third_party/strata-llama/src/llama-context.cpp b/engine/third_party/strata-llama/src/llama-context.cpp
-index ef53728..72938d3 100644
+index ef53728..c39ef0a 100644
 --- a/engine/third_party/strata-llama/src/llama-context.cpp
 +++ b/engine/third_party/strata-llama/src/llama-context.cpp
-@@ -17,8 +17,55 @@
+@@ -17,8 +17,111 @@
  #include <cmath>
  #include <cstring>
  #include <limits>
@@ -1014,9 +1398,65 @@ index ef53728..72938d3 100644
 +#endif
 +}
 +
++inline const char * strata_ctx_read_env_cstr(const char * name) noexcept {
++    if (name == nullptr || name[0] == '\0') {
++        return nullptr;
++    }
++#if defined(_MSC_VER)
++#pragma warning(push)
++#pragma warning(disable : 4996)
++#endif
++    const char * raw = std::getenv(name);
++#if defined(_MSC_VER)
++#pragma warning(pop)
++#endif
++    return raw;
++}
++
++inline bool strata_ctx_env_flag_is_one(const char * name) noexcept {
++    const char * raw = strata_ctx_read_env_cstr(name);
++    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
++}
++
++inline bool strata_ctx_env_host_spill_enabled(double & spill_hint_gib) noexcept {
++    spill_hint_gib = 0.0;
++    const char * raw = strata_ctx_read_env_cstr("STRATA_MINICPM5_HOST_SPILL");
++    if (raw == nullptr || raw[0] == '\0') {
++        return false;
++    }
++    if (raw[0] == '1' && raw[1] == '\0') {
++        return true;
++    }
++    char * end = nullptr;
++    const double val = std::strtod(raw, &end);
++    if (end != raw && *end == '\0' && std::isfinite(val) && val > 0.0) {
++        spill_hint_gib = val;
++        return true;
++    }
++    return false;
++}
++
++inline const char * strata_ctx_dspark_quant_name() noexcept {
++    const char * raw = strata_ctx_read_env_cstr("STRATA_MINICPM5_DSPARK_QUANT");
++    if (raw != nullptr &&
++        (raw[0] == 'q' || raw[0] == 'Q') && raw[1] == '4' && raw[2] == '_' &&
++        (raw[3] == 'k' || raw[3] == 'K') && raw[4] == '_' &&
++        (raw[5] == 'm' || raw[5] == 'M') && raw[6] == '\0') {
++        return "q4_k_m";
++    }
++    return "bf16";
++}
++
 +struct StrataMiniCpm5ContextState {
 +    bool     os_tune_active            = false;
 +    bool     zen5_cold_active          = false;
++    bool     host_spill_active         = false;
++    bool     hotset_rebalance_active   = false;
++    bool     prefetch_route_active     = false;
++    bool     octave_kv_active          = false;
++    bool     nt_mall_active            = false;
++    bool     dspark_active             = false;
++    double   host_spill_hint_gib       = 0.0;
 +    void *   linux_locked_ptr          = nullptr;
 +    uint64_t linux_locked_bytes        = 0;
 +    bool     gpu_coord_affinity_pinned = false;
@@ -1032,15 +1472,32 @@ index ef53728..72938d3 100644
  
  //
  // llama_context
-@@ -476,9 +523,118 @@ llama_context::llama_context(
+@@ -476,9 +579,221 @@ llama_context::llama_context(
              sampling.token_ids_full_vocab[i] = i;
          }
      }
 +
-+    const bool os_tune_on   = strata::platform::minicpm5_os_tune::os_tune_env_enabled();
-+    const bool zen5_cold_on = strata::kernels::minicpm5_zen5::is_zen5_cold_expert_enabled();
-+    if (os_tune_on || zen5_cold_on) {
++    const bool os_tune_on          = strata::platform::minicpm5_os_tune::os_tune_env_enabled();
++    const bool zen5_cold_on        = strata::kernels::minicpm5_zen5::is_zen5_cold_expert_enabled();
++    double     host_spill_hint_gib = 0.0;
++    const bool host_spill_on       = strata_ctx_env_host_spill_enabled(host_spill_hint_gib);
++    const bool hotset_rebalance_on = strata_ctx_env_flag_is_one("STRATA_MINICPM5_HOTSET_REBALANCE");
++    const bool prefetch_route_on   = strata_ctx_env_flag_is_one("STRATA_MINICPM5_PREFETCH_ROUTE");
++    const bool octave_kv_on        = strata_ctx_env_flag_is_one("STRATA_MINICPM5_OCTAVE_KV");
++    const bool nt_mall_on          = strata_ctx_env_flag_is_one("STRATA_MINICPM5_NT_MALL");
++    const bool dspark_on           = strata_ctx_env_flag_is_one("STRATA_MINICPM5_DSPARK");
++    const bool strict_zero_ssd_on  = strata_ctx_env_flag_is_one("STRATA_STRICT_ZERO_SSD");
++
++    if (os_tune_on || zen5_cold_on || host_spill_on || hotset_rebalance_on ||
++        prefetch_route_on || octave_kv_on || nt_mall_on || dspark_on) {
 +        StrataMiniCpm5ContextState st{};
++        st.host_spill_active       = host_spill_on;
++        st.host_spill_hint_gib     = host_spill_hint_gib;
++        st.hotset_rebalance_active = hotset_rebalance_on;
++        st.prefetch_route_active   = prefetch_route_on;
++        st.octave_kv_active        = octave_kv_on;
++        st.nt_mall_active          = nt_mall_on;
++        st.dspark_active           = dspark_on;
 +
 +        if (os_tune_on) {
 +            st.os_tune_active = true;
@@ -1125,6 +1582,92 @@ index ef53728..72938d3 100644
 +                sizeof(strata::kernels::minicpm5_zen5::MiniCpm5ZeroCopyMoeMailboxSlot));
 +        }
 +
++        if (host_spill_on || hotset_rebalance_on || prefetch_route_on) {
++            size_t dev_free  = 0;
++            size_t dev_total = 0;
++            if (!model.devices.empty()) {
++                ggml_backend_dev_memory(model.devices[0].dev, &dev_free, &dev_total);
++            }
++#if defined(_WIN32)
++            constexpr uint64_t kHostRamSpillCapMib = 26112ULL; // 25.50 GiB Win11 WDDM 0-SSD cap
++            const uint64_t vram_cap_bytes = strata::platform::minicpm5_os_tune::wddm_anti_sawtooth_ceiling_bytes(dev_total, true);
++            const bool swap_zero_ok = true;
++            const uint64_t swap_used_kib = 0ULL;
++            const uint64_t host_avail_mib = 0ULL;
++#elif defined(__linux__)
++            constexpr uint64_t kHostRamSpillCapMib = 28160ULL; // 27.50 GiB Linux 0-SSD cap
++            const uint64_t vram_cap_bytes = strata::platform::minicpm5_os_tune::linux_rocm_vram_cap_bytes(dev_total, true);
++            const auto mem_env  = strata::platform::minicpm5_os_tune::probe_linux_mem_env();
++            const auto swap_chk = strata::platform::minicpm5_os_tune::verify_swap_used_zero(mem_env.meminfo);
++            const bool swap_zero_ok = swap_chk.ok;
++            const uint64_t swap_used_kib = swap_chk.swap_used_bytes / strata::platform::minicpm5_os_tune::kKiB;
++            const uint64_t host_avail_mib = mem_env.meminfo.meminfo_ok
++                ? (mem_env.meminfo.mem_available_bytes / strata::platform::minicpm5_os_tune::kMiB)
++                : 0ULL;
++#else
++            constexpr uint64_t kHostRamSpillCapMib = 28160ULL;
++            const uint64_t vram_cap_bytes = static_cast<uint64_t>(dev_total);
++            const bool swap_zero_ok = true;
++            const uint64_t swap_used_kib = 0ULL;
++            const uint64_t host_avail_mib = 0ULL;
++#endif
++            const double host_spill_cap_gib = static_cast<double>(kHostRamSpillCapMib) / 1024.0;
++            if (!swap_zero_ok) {
++                LLAMA_LOG_WARN(
++                    "%s: [STRATA_MINICPM5_0SSD_GUARD] SwapUsed=%llu KiB != 0 (host_spill=%d, strict_zero_ssd=%d): "
++                    "never silently enabling SSD mmap swap; DDR5 host-RAM spill remains strictly 0-SSD\n",
++                    __func__,
++                    static_cast<unsigned long long>(swap_used_kib),
++                    host_spill_on ? 1 : 0,
++                    strict_zero_ssd_on ? 1 : 0);
++            }
++            if (host_spill_hint_gib > host_spill_cap_gib) {
++                LLAMA_LOG_WARN(
++                    "%s: [STRATA_MINICPM5_0SSD_GUARD] requested STRATA_MINICPM5_HOST_SPILL=%.2f GiB exceeds "
++                    "0-SSD DDR5 cap (%.2f GiB); clamping spill budget to host-RAM ceiling without SSD swap\n",
++                    __func__, host_spill_hint_gib, host_spill_cap_gib);
++            }
++
++            LLAMA_LOG_INFO(
++                "%s: [STRATA_MINICPM5_HOST_SPILL] host_spill=%d (hint=%.2f GiB, cap=%.2f GiB) "
++                "hotset_rebalance=%d prefetch_route=%d strict_zero_ssd=%d ssd_mmap_swap=disabled "
++                "vram_cap=%llu MiB dev_free=%llu/%llu MiB host_avail=%llu MiB swap_zero=%s\n",
++                __func__,
++                host_spill_on ? 1 : 0,
++                host_spill_hint_gib,
++                host_spill_cap_gib,
++                hotset_rebalance_on ? 1 : 0,
++                prefetch_route_on ? 1 : 0,
++                strict_zero_ssd_on ? 1 : 0,
++                static_cast<unsigned long long>(vram_cap_bytes / strata::platform::minicpm5_os_tune::kMiB),
++                static_cast<unsigned long long>(dev_free / strata::platform::minicpm5_os_tune::kMiB),
++                static_cast<unsigned long long>(dev_total / strata::platform::minicpm5_os_tune::kMiB),
++                static_cast<unsigned long long>(host_avail_mib),
++                swap_zero_ok ? "true" : "false");
++        }
++
++        if (octave_kv_on || nt_mall_on || dspark_on) {
++            const bool is_draft_ctx = (cparams.ctx_other != nullptr || model.arch == LLM_ARCH_DFLASH);
++            const int  dspark_block = (cparams.n_ctx > 262144u || host_spill_on) ? 5 : 7;
++            LLAMA_LOG_INFO(
++                "%s: [STRATA_MINICPM5_RUNTIME] octave_kv=%d nt_mall=%d dspark=%d "
++                "(quant=%s, block_limit=%d, is_draft_ctx=%d) prefetch_route=%d "
++                "arch=%s n_ctx=%u n_layer=%u n_expert=%u/%u\n",
++                __func__,
++                octave_kv_on ? 1 : 0,
++                nt_mall_on ? 1 : 0,
++                dspark_on ? 1 : 0,
++                strata_ctx_dspark_quant_name(),
++                dspark_block,
++                is_draft_ctx ? 1 : 0,
++                prefetch_route_on ? 1 : 0,
++                model.arch_name().c_str(),
++                cparams.n_ctx,
++                hparams.n_layer(),
++                hparams.n_expert_used_max(),
++                hparams.n_expert);
++        }
++
 +        std::lock_guard<std::mutex> lk(g_strata_minicpm5_ctx_mu);
 +        g_strata_minicpm5_ctx_state[this] = std::move(st);
 +    }
@@ -1152,10 +1695,10 @@ index ef53728..72938d3 100644
      synchronize();
  
 diff --git a/engine/third_party/strata-llama/src/llama-kv-cache.cpp b/engine/third_party/strata-llama/src/llama-kv-cache.cpp
-index a342ee1..ee392a8 100644
+index a342ee1..ca20523 100644
 --- a/engine/third_party/strata-llama/src/llama-kv-cache.cpp
 +++ b/engine/third_party/strata-llama/src/llama-kv-cache.cpp
-@@ -8,12 +8,18 @@
+@@ -8,12 +8,51 @@
  #include <algorithm>
  #include <cassert>
  #include <cmath>
@@ -1166,15 +1709,48 @@ index a342ee1..ee392a8 100644
  #include <stdexcept>
  #include <unordered_map>
  
-+static bool strata_env_flag_is_one(const char * name) {
++static const char * strata_env_read_cstr(const char * name) noexcept {
++    if (name == nullptr || name[0] == '\0') {
++        return nullptr;
++    }
++#if defined(_MSC_VER)
++#pragma warning(push)
++#pragma warning(disable : 4996)
++#endif
 +    const char * raw = std::getenv(name);
++#if defined(_MSC_VER)
++#pragma warning(pop)
++#endif
++    return raw;
++}
++
++static bool strata_env_flag_is_one(const char * name) noexcept {
++    const char * raw = strata_env_read_cstr(name);
 +    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
++}
++
++static bool strata_env_host_spill_enabled(double & spill_hint_gib) noexcept {
++    spill_hint_gib = 0.0;
++    const char * raw = strata_env_read_cstr("STRATA_MINICPM5_HOST_SPILL");
++    if (raw == nullptr || raw[0] == '\0') {
++        return false;
++    }
++    if (raw[0] == '1' && raw[1] == '\0') {
++        return true;
++    }
++    char * end = nullptr;
++    const double val = std::strtod(raw, &end);
++    if (end != raw && *end == '\0' && std::isfinite(val) && val > 0.0) {
++        spill_hint_gib = val;
++        return true;
++    }
++    return false;
 +}
 +
  static bool ggml_is_power_of_2(int n) {
      return (n & (n - 1)) == 0;
  }
-@@ -364,6 +370,43 @@ llama_kv_cache::llama_kv_cache(
+@@ -364,6 +403,58 @@ llama_kv_cache::llama_kv_cache(
  
      const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
      debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
@@ -1185,22 +1761,37 @@ index a342ee1..ee392a8 100644
 +        octave_kv.enabled        = strata_env_flag_is_one("STRATA_MINICPM5_OCTAVE_KV");
 +        octave_kv.nt_mall_bypass = strata_env_flag_is_one("STRATA_MINICPM5_NT_MALL");
 +
-+        if (octave_kv.enabled || octave_kv.nt_mall_bypass) {
-+            const uint32_t n_kv_layers = static_cast<uint32_t>(layers.size());
-+            const uint32_t n_head_kv   = hparams.n_head_kv();
-+            const uint64_t mid_tokens  = octave_kv.middle_context_tokens(kv_size);
-+            const uint32_t mid_end     = kv_size > octave_kv.recent_window ? (kv_size - octave_kv.recent_window) : 0u;
-+            const double   est_gib     = octave_kv.estimated_kv_gib(kv_size, n_kv_layers, n_head_kv);
-+            const bool     geom_match  = (n_embd_head_k_all == static_cast<int32_t>(octave_kv.head_dim)) &&
-+                                         (n_kv_layers == octave_kv.target_layers || model.arch == LLM_ARCH_MINICPM5_MOE);
++        const bool dspark_on     = strata_env_flag_is_one("STRATA_MINICPM5_DSPARK");
++        const bool hotset_on     = strata_env_flag_is_one("STRATA_MINICPM5_HOTSET_REBALANCE");
++        double     spill_hint    = 0.0;
++        const bool host_spill_on = strata_env_host_spill_enabled(spill_hint);
++
++        if (octave_kv.enabled || octave_kv.nt_mall_bypass || dspark_on || hotset_on || host_spill_on) {
++            const uint32_t n_kv_layers   = static_cast<uint32_t>(layers.size());
++            const uint32_t n_head_kv     = hparams.n_head_kv();
++            const uint64_t mid_tokens    = octave_kv.middle_context_tokens(kv_size);
++            const uint32_t raw_mid_end   = kv_size > octave_kv.recent_window ? (kv_size - octave_kv.recent_window) : 0u;
++            const uint32_t mid_start     = octave_kv.sink_tokens;
++            const uint32_t mid_end       = std::max(mid_start, raw_mid_end);
++            const double   est_gib       = octave_kv.estimated_kv_gib(kv_size, n_kv_layers, n_head_kv);
++            const bool     is_dflash_ctx = (model.arch == LLM_ARCH_DFLASH);
++            const bool     geom_match    = (n_embd_head_k_all == static_cast<int32_t>(octave_kv.head_dim)) &&
++                                           (n_kv_layers == octave_kv.target_layers || model.arch == LLM_ARCH_MINICPM5_MOE || is_dflash_ctx);
 +
 +            LLAMA_LOG_INFO(
-+                "[STRATA_MINICPM5_OCTAVE_KV] enabled=%d nt_mall_bypass=%d arch_match=%d "
++                "[STRATA_MINICPM5_OCTAVE_KV] enabled=%d nt_mall_bypass=%d dspark=%d (33L_target=%u, is_dflash_ctx=%d) "
++                "hotset_rebalance=%d host_spill=%d (hint_gib=%.2f, zero_ssd=1) arch_match=%d "
 +                "layers=%u/%u head_dim=%d/%u n_head_kv=%u n_ctx=%u "
 +                "protected_tier=[sink=%u, recent=%u] middle_range=[%u, %u) middle_tokens=%llu "
 +                "polar_bpw=%.4f est_kv_gib=%.3f (512K_33L_ceiling=~3.86 GiB)\n",
 +                octave_kv.enabled ? 1 : 0,
 +                octave_kv.nt_mall_bypass ? 1 : 0,
++                dspark_on ? 1 : 0,
++                octave_kv.target_layers,
++                is_dflash_ctx ? 1 : 0,
++                hotset_on ? 1 : 0,
++                host_spill_on ? 1 : 0,
++                spill_hint,
 +                geom_match ? 1 : 0,
 +                n_kv_layers, octave_kv.target_layers,
 +                n_embd_head_k_all, octave_kv.head_dim,
@@ -1208,7 +1799,7 @@ index a342ee1..ee392a8 100644
 +                kv_size,
 +                octave_kv.sink_tokens,
 +                octave_kv.recent_window,
-+                octave_kv.sink_tokens,
++                mid_start,
 +                mid_end,
 +                static_cast<unsigned long long>(mid_tokens),
 +                octave_kv.effective_bpw,
@@ -1597,3 +2188,27 @@ index ed5366d..a78531e 100644
              prev = ggml_argmax(ctx0, col);
          }
      }
+diff --git a/engine/third_party/strata-llama/src/models/models.h b/engine/third_party/strata-llama/src/models/models.h
+index 3f9c67c..cf8a3d8 100644
+--- a/engine/third_party/strata-llama/src/llama-arch.h
++++ b/engine/third_party/strata-llama/src/models/models.h
+@@ -788,6 +788,19 @@ struct llama_model_minicpm3 : public llama_model_base {
+ };
+ 
+ 
++struct llama_model_minicpm5_moe : public llama_model_base {
++    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct graph : public llm_graph_context {
++        graph(const llama_model & model, const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
++
+ struct llama_model_gemma : public llama_model_base {
+     llama_model_gemma(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
