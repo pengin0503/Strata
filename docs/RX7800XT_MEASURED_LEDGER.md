@@ -225,3 +225,17 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
           - `ja` 32K decode (NO LoRA): **`108.02 tok/s`** (`pool` **`0.275 ms/round`**, 0.10 CPU experts/layer)
           - `ja` 32K decode (**WITH GPU LoRA**): **`103.85 tok/s`** (**+2.34x** vs 44.46 CPU LoRA, `pool` **`0.325 ms/round`**, `mtp` **`2.999 ms/round`**)
           - `p16k` (`--prefill 16384`, **WITH GPU LoRA**): prefill **`3,904.19 tok/s`** (chunk **`4,092.4 tok/s`**), 16-tok decode **`85.49 tok/s`** (`pool` `4.60 → 2.22 ms/round`).
+    - **10-Arm Unmeasured Opt-In 1-Var A/B Sweep (`IQ3_XXS`, `8,768 slots`, `ja` 32K, 256 tok, no LoRA):**
+      - **`STRATA_GDN_STATE_VEC2=1` (ADOPT opt-in):** **`111.21 tok/s`** (`2,301.8 ms`, +3.19 tok/s vs 108.02 base, `pool 0.263 ms`, `mtp 3.075 ms`).
+      - `STRATA_HC_PERSIST=1`: `109.72 tok/s` (`wait for rings 13.633 ms`)
+      - `STRATA_EXP8_DYN_LDS_NT=1`: `108.68 tok/s` (`wait for rings 13.914 ms`)
+      - `STRATA_SCORES_DX=1`: `107.99 tok/s`, `STRATA_GDN_VGPR_VERIFY=1`: `107.85 tok/s`, `STRATA_TOPK_MULTI=1`: `107.33 tok/s` (neutral)
+      - `STRATA_ATTN_RDNA3_DPP=1`: `104.27 tok/s` (lowest `wait for rings` at **`13.453 ms/round`** and `mtp 3.042 ms`, but 132 rounds vs 122)
+      - `STRATA_QWEN4_SUBWARP=1` (`103.18`), `STRATA_GR_RDNA=1` (`102.43`), `--spec 4` (`90.64`, `mtp 4.225 ms`): keep OFF / `--spec 3`.
+    - **DFlash2 vs MTP A/B (`K:\Qwen4-35B-A3B\dflash2-qwen4-q4.pack` + `draft_vocab_qwen4_full.bin`, `IQ3_XXS`, `8,768 slots`, `ja` 32K):**
+      - `pr20_iq3xxs_df2_spec6_ja.log` (`--spec 6`): `74.14 tok/s` (`drafts accepted 0.148`, `1.73 tok/round`, `dflash2 2.560 ms/round` eager due to `df2_hip_graph_disabled()`, `816 MiB` VRAM).
+      - `pr20_iq3xxs_df2_spec4_ja.log` (`--spec 4`): `83.12 tok/s` (`drafts accepted 0.242`, `1.72 tok/round`, `dflash2 2.470 ms/round`).
+      - **Verdict:** **MTP `--spec 3` (`111.21 tok/s`, `0.524` acceptance, `545 MiB` VRAM) clearly beats DFlash2 on Japanese `ja`**. Keep MTP `--spec 3` as default for `ja`.
+    - **`code` 32K Decode (`IQ3_XXS + PLE Q5_1`, `8,768 slots`, `STRATA_GDN_STATE_VEC2=1`, 256 tok) — NEW ALL-TIME RECORD:**
+      - `pr20_iq3xxs_8768_code_nolora.log` (NO LoRA): **`152.39 tok/s`** (`1,679.9 ms`, `3.19 tok/round`, `0.863` acceptance, `pool 0.705 ms`, `mtp 3.136 ms`).
+      - `pr20_iq3xxs_8768_code_gpulora.log` (**WITH LPFchan GPU LoRA**): **`153.44 tok/s`** (`1,668.4 ms`, `3.27 tok/round`, `0.873` acceptance, `pool 0.691 ms`, `mtp 3.040 ms`) — **beats mainline `142.99 tok/s` by +10.45 tok/s (+7.3%) and Step 17 peak `144.99 tok/s` by +8.45 tok/s!**
