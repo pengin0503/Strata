@@ -226,6 +226,8 @@ OPT_IN_WAVE_VARS=(
   STRATA_I8_IQ_DOWN STRATA_NATIVE_ROUTER_256 STRATA_GDN_MMA STRATA_PLE_Q5_1_SIMD
   STRATA_HOST_EXPERT_SPILLOVER_ONLY STRATA_PLE_PREFETCH_OVERLAP STRATA_QWEN4_DRAFT_HEAD2
   STRATA_KV_ROT STRATA_PF_VRAM_CAP_MIB STRATA_QWEN4_SUBWARP
+  STRATA_GDN_STATE_VEC2 STRATA_TOPK_MULTI STRATA_SCORES_DX
+  STRATA_KV_GROW_HOLD STRATA_LINUX_PLE_MLOCK
 )
 
 reset_wave_env() {
@@ -300,6 +302,11 @@ apply_preset_env() {
       export STRATA_GDN_MMA="1"
       export STRATA_QWEN4_SUBWARP="1"
       export STRATA_QWEN4_DRAFT_HEAD2="1"
+      export STRATA_GDN_STATE_VEC2="1"
+      export STRATA_TOPK_MULTI="1"
+      export STRATA_SCORES_DX="1"
+      export STRATA_KV_GROW_HOLD="1"
+      export STRATA_LINUX_PLE_MLOCK="1"
       USE_NATIVE_HEAD=1
       PRESET_KV_MODE="k8v4"
       PRESET_PLE_IO="ram"
@@ -325,6 +332,11 @@ apply_preset_env() {
       export STRATA_GDN_MMA="1"
       export STRATA_QWEN4_SUBWARP="1"
       export STRATA_QWEN4_DRAFT_HEAD2="1"
+      export STRATA_GDN_STATE_VEC2="1"
+      export STRATA_TOPK_MULTI="1"
+      export STRATA_SCORES_DX="1"
+      export STRATA_KV_GROW_HOLD="1"
+      export STRATA_LINUX_PLE_MLOCK="1"
       USE_NATIVE_HEAD=1
       PRESET_KV_MODE="k8v4"
       PRESET_PLE_IO="ram"
@@ -370,6 +382,11 @@ invoke_gsq_arm() {
   local log_file="${OUT_DIR}/${arm_name}.log"
   echo -e "\n${C_CYAN}=== [GSQ-RCO IQ3_XXS | Linux ROCm] Arm: ${arm_name} (Preset: ${preset_name}) ===${C_RESET}"
   if [[ ${DRY_RUN} -eq 1 ]]; then
+    local dry_env=()
+    for v in "${OPT_IN_WAVE_VARS[@]}"; do
+      [[ -n "${!v:-}" ]] && dry_env+=("${v}=${!v}")
+    done
+    echo -e "  ${C_GRAY}DRYRUN_ENV: STRATA_HIP_SAFE_CAP_MIB=${STRATA_HIP_SAFE_CAP_MIB} ${dry_env[*]}${C_RESET}"
     echo -e "  ${C_YELLOW}DRYRUN: ${STRATA_BIN} ${args[*]}${C_RESET}"
     return 0
   fi

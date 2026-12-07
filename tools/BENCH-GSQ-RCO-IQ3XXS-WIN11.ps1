@@ -5,9 +5,13 @@
     for ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (IQ3_XXS).
 .DESCRIPTION
     - Enforces RX 7800 XT Win11 safety invariants (GPU_MAX_HW_QUEUES unset, HIP Graph OFF,
-      Safe Cap 14848 MiB, WDDM Margin 1024 MiB, Prefill CPU Share 0).
+      Safe Cap 14848 MiB, WDDM Margin 1024 MiB, Prefill CPU Share 0, Linux-only
+      STRATA_LINUX_PLE_MLOCK unset, Win11 STRATA_ZEN5_6WORKERS behavior untouched).
     - Keeps model weights strictly 0-SSD (STRATA_ARENA_RAM_FALLBACK=0) and prevents
       Windows ERROR_WORKING_SET_QUOTA (1453) via STRATA_PLE_AUTO_RAM=0.
+    - Supports opt-in A/B presets for Wave N2/O/P and safe Wave S/T flags
+      (STRATA_QWEN4_SUBWARP, STRATA_QWEN4_DRAFT_HEAD2, STRATA_GDN_STATE_VEC2,
+      STRATA_TOPK_MULTI, STRATA_SCORES_DX, STRATA_KV_GROW_HOLD) plus Win11Full.
     - Benchmarks Q5_1 (15.36 GB, Gold +0.0006 KLD) vs Q8_0 (21.76 GB, 0.0000 KLD)
       and runs deterministic logit dumps for Fixed-Baseline KLD gating against base_w9.
 #>
@@ -18,10 +22,13 @@ param(
     [string]$PleQ51Path    = 'D:\Models\Qwen4-35B-A3B-GSQ-RCO\ngram\Qwen4-35B-A3B-engram-Q5_1.gguf_file',
     [string]$PleQ80Path    = 'D:\Models\Qwen4-35B-A3B-GSQ-RCO\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf',
     [string]$MtpPackedPath = '',
+    [string]$NativeHeadGguf= '',
     [string]$FixedBaseDir  = 'K:\Strata\bench-results\opt_sweep_phase2\base_w9',
     [string]$OutDir        = 'K:\Strata\bench-results\gsq_rco_iq3xxs_m4',
     [ValidateSet('Q5_1','Q8_0','Both')]
-    [string]$PleMode       = 'Q5_1',
+    [string]$PleMode       = 'Both',
+    [ValidateSet('Baseline','WaveN2','WaveO','WaveP','WaveNOP','WaveS','WaveT','WaveST','Win11Full','ABMatrix')]
+    [string[]]$Preset      = @('Baseline'),
     [int]$MaxCtx           = 32768,
     [int]$GenTokens        = 256,
     [int]$SpecWindow       = 3,
@@ -34,7 +41,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # --- 1. Hard RX 7800 XT Win11 ROCm 10.2 Safety Invariants ---
-Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
+Remove-Item Env:GPU_MAX_HW_QUEUES      -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_LINUX_PLE_MLOCK -ErrorAction SilentlyContinue
 $env:HIP_VISIBLE_DEVICES       = '0'
 $env:STRATA_HIP_GRAPH          = '0'
 $env:STRATA_HIP_SAFE_CAP_MIB   = '14848'
@@ -59,11 +67,29 @@ $env:STRATA_PLE_AUTO_RAM       = '0'   # Never VirtualLock PLE on 32 GB Win11 (a
 $env:STRATA_ARENA_RAM_FALLBACK = '0'   # Forbid silent fallback to --mmap-experts for model weights
 $env:STRATA_SSD_KEEPALIVE      = '0'   # No idle NVMe keepalive reads
 
-# Keep experimental / non-zero-KLD switches strictly OFF
+# Wave N2 + Wave O + Wave P + Wave S/T opt-in A/B matrix env flags (all OFF in Baseline)
+$optInWaveVars = @(
+    'STRATA_EXP8_DYN_LDS_NT',
+    'STRATA_RDNA_Q6K_V2',
+    'STRATA_I8_IQ_DOWN',
+    'STRATA_NATIVE_ROUTER_256',
+    'STRATA_PLE_Q5_1_SIMD',
+    'STRATA_HOST_EXPERT_SPILLOVER_ONLY',
+    'STRATA_WDDM_ANTI_SAWTOOTH',
+    'STRATA_QWEN4_SUBWARP',
+    'STRATA_QWEN4_DRAFT_HEAD2',
+    'STRATA_GDN_STATE_VEC2',
+    'STRATA_TOPK_MULTI',
+    'STRATA_SCORES_DX',
+    'STRATA_KV_GROW_HOLD'
+)
+
+# Keep experimental / non-zero-KLD, Linux-only, and opt-in wave switches strictly OFF by default
 foreach ($v in @(
     'STRATA_PLE_RAM_NOPIN', 'STRATA_STRICT_ZERO_SSD', 'STRATA_PLE_CP2_PATH',
-    'STRATA_COLD_DYNAMIC_TOPK', 'STRATA_PF_HC_FUSE', 'STRATA_RDNA3_BF16_FA'
-)) {
+    'STRATA_COLD_DYNAMIC_TOPK', 'STRATA_PF_HC_FUSE', 'STRATA_RDNA3_BF16_FA',
+    'STRATA_LINUX_PLE_MLOCK'
+) + $optInWaveVars) {
     Remove-Item "Env:$v" -ErrorAction SilentlyContinue
 }
 
@@ -74,12 +100,30 @@ if (-not $DryRun) {
 function Invoke-GsqArm {
     param(
         [string]$ArmName,
+        [string]$PresetName = 'Baseline',
         [string]$PlePath,
         [int]$RowCacheRows,
         [bool]$RamNoPin,
+        [hashtable]$ExtraEnv = @{},
+        [string]$HeadGgufPath = '',
         [string]$PromptText,
         [string]$DumpLogitsPath = ''
     )
+
+    foreach ($v in $optInWaveVars) {
+        Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+    }
+    foreach ($k in $ExtraEnv.Keys) {
+        Set-Item -Path "Env:$k" -Value ([string]$ExtraEnv[$k])
+    }
+
+    # Re-assert hard Win11 WDDM invariants & Linux-only exclusions after preset env (cannot be overridden)
+    Remove-Item Env:GPU_MAX_HW_QUEUES      -ErrorAction SilentlyContinue
+    Remove-Item Env:STRATA_LINUX_PLE_MLOCK -ErrorAction SilentlyContinue
+    $env:STRATA_HIP_GRAPH         = '0'
+    $env:STRATA_HIP_SAFE_CAP_MIB  = '14848'
+    $env:STRATA_WDDM_MARGIN_MIB   = '1024'
+    $env:STRATA_PREFILL_CPU_SHARE = '0'
 
     Remove-Item Env:STRATA_PLE_RAM_NOPIN   -ErrorAction SilentlyContinue
     Remove-Item Env:STRATA_STRICT_ZERO_SSD -ErrorAction SilentlyContinue
@@ -107,6 +151,10 @@ function Invoke-GsqArm {
         $argsList += @('--mtp', $MtpPackedPath, '--spec', "$SpecWindow")
     }
 
+    if (-not [string]::IsNullOrWhiteSpace($HeadGgufPath)) {
+        $argsList += @('--stream-token', '--native-head-gguf', $HeadGgufPath)
+    }
+
     if (-not [string]::IsNullOrWhiteSpace($DumpLogitsPath)) {
         $argsList += @('--max-new', '1', '--greedy', '--dump-logits', $DumpLogitsPath, '--prompt', $PromptText)
     } else {
@@ -114,8 +162,12 @@ function Invoke-GsqArm {
     }
 
     $logFile = Join-Path $OutDir "$ArmName.log"
-    Write-Host "`n=== [GSQ-RCO IQ3_XXS] Arm: $ArmName ===" -ForegroundColor Cyan
+    Write-Host "`n=== [GSQ-RCO IQ3_XXS] Arm: $ArmName (Preset: $PresetName) ===" -ForegroundColor Cyan
     Write-Host "  PLE: $PlePath (row_cache=$RowCacheRows, ram_nopin=$RamNoPin)" -ForegroundColor Gray
+    if ($ExtraEnv.Count -gt 0) {
+        $envPairs = ($ExtraEnv.Keys | Sort-Object | ForEach-Object { "$_=$($ExtraEnv[$_])" }) -join ' '
+        Write-Host "  Opt-In Env: $envPairs" -ForegroundColor Gray
+    }
 
     if ($DryRun) {
         Write-Host "  DRYRUN: $StrataGenExe $($argsList -join ' ')" -ForegroundColor Yellow
@@ -144,14 +196,32 @@ if ($PleMode -eq 'Q8_0' -or $PleMode -eq 'Both') {
     $targets += @{ Tag = 'ple_q8_0'; Path = $PleQ80Path; Cache = 2097152; NoPin = $false }
 }
 
-$summary = @()
-foreach ($t in $targets) {
-    $summary += Invoke-GsqArm -ArmName "$($t.Tag)_ja"   -PlePath $t.Path -RowCacheRows $t.Cache -RamNoPin $t.NoPin -PromptText $promptJa
-    $summary += Invoke-GsqArm -ArmName "$($t.Tag)_code" -PlePath $t.Path -RowCacheRows $t.Cache -RamNoPin $t.NoPin -PromptText $promptCode
+$presetDefs = @{
+    Baseline  = @{ Env = @{}; UseNativeHead = $false }
+    WaveN2    = @{ Env = @{ STRATA_PLE_Q5_1_SIMD = '1'; STRATA_HOST_EXPERT_SPILLOVER_ONLY = '1' }; UseNativeHead = $false }
+    WaveO     = @{ Env = @{ STRATA_EXP8_DYN_LDS_NT = '1'; STRATA_RDNA_Q6K_V2 = '1'; STRATA_I8_IQ_DOWN = '1'; STRATA_NATIVE_ROUTER_256 = '1' }; UseNativeHead = $false }
+    WaveP     = @{ Env = @{ STRATA_WDDM_ANTI_SAWTOOTH = '1' }; UseNativeHead = $true }
+    WaveNOP   = @{ Env = @{ STRATA_PLE_Q5_1_SIMD = '1'; STRATA_HOST_EXPERT_SPILLOVER_ONLY = '1'; STRATA_EXP8_DYN_LDS_NT = '1'; STRATA_RDNA_Q6K_V2 = '1'; STRATA_I8_IQ_DOWN = '1'; STRATA_NATIVE_ROUTER_256 = '1'; STRATA_WDDM_ANTI_SAWTOOTH = '1' }; UseNativeHead = $true }
+    WaveS     = @{ Env = @{ STRATA_QWEN4_SUBWARP = '1'; STRATA_QWEN4_DRAFT_HEAD2 = '1' }; UseNativeHead = $false }
+    WaveT     = @{ Env = @{ STRATA_GDN_STATE_VEC2 = '1'; STRATA_TOPK_MULTI = '1'; STRATA_SCORES_DX = '1'; STRATA_KV_GROW_HOLD = '1' }; UseNativeHead = $false }
+    WaveST    = @{ Env = @{ STRATA_QWEN4_SUBWARP = '1'; STRATA_QWEN4_DRAFT_HEAD2 = '1'; STRATA_GDN_STATE_VEC2 = '1'; STRATA_TOPK_MULTI = '1'; STRATA_SCORES_DX = '1'; STRATA_KV_GROW_HOLD = '1' }; UseNativeHead = $false }
+    Win11Full = @{ Env = @{ STRATA_PLE_Q5_1_SIMD = '1'; STRATA_HOST_EXPERT_SPILLOVER_ONLY = '1'; STRATA_EXP8_DYN_LDS_NT = '1'; STRATA_RDNA_Q6K_V2 = '1'; STRATA_I8_IQ_DOWN = '1'; STRATA_NATIVE_ROUTER_256 = '1'; STRATA_WDDM_ANTI_SAWTOOTH = '1'; STRATA_QWEN4_SUBWARP = '1'; STRATA_QWEN4_DRAFT_HEAD2 = '1'; STRATA_GDN_STATE_VEC2 = '1'; STRATA_TOPK_MULTI = '1'; STRATA_SCORES_DX = '1'; STRATA_KV_GROW_HOLD = '1' }; UseNativeHead = $true }
+}
+$activePresets = if ($Preset -contains 'ABMatrix') { @('Baseline', 'WaveN2', 'WaveO', 'WaveP', 'WaveNOP', 'WaveS', 'WaveT', 'WaveST', 'Win11Full') } else { $Preset }
 
-    if (-not $SkipKldDump) {
-        $logitsOut = Join-Path $OutDir "$($t.Tag)_logits.bin"
-        $summary += Invoke-GsqArm -ArmName "$($t.Tag)_kld_dump" -PlePath $t.Path -RowCacheRows $t.Cache -RamNoPin $t.NoPin -PromptText $promptJa -DumpLogitsPath $logitsOut
+$summary = @()
+foreach ($pName in $activePresets) {
+    $pDef = $presetDefs[$pName]
+    $headPath = if ($pDef.UseNativeHead) { $NativeHeadGguf } else { '' }
+    foreach ($t in $targets) {
+        $prefix = if ($pName -eq 'Baseline') { $t.Tag } else { "$($t.Tag)_$($pName.ToLowerInvariant())" }
+        $summary += Invoke-GsqArm -ArmName "${prefix}_ja"   -PresetName $pName -PlePath $t.Path -RowCacheRows $t.Cache -RamNoPin $t.NoPin -ExtraEnv $pDef.Env -HeadGgufPath $headPath -PromptText $promptJa
+        $summary += Invoke-GsqArm -ArmName "${prefix}_code" -PresetName $pName -PlePath $t.Path -RowCacheRows $t.Cache -RamNoPin $t.NoPin -ExtraEnv $pDef.Env -HeadGgufPath $headPath -PromptText $promptCode
+
+        if (-not $SkipKldDump) {
+            $logitsOut = Join-Path $OutDir "${prefix}_logits.bin"
+            $summary += Invoke-GsqArm -ArmName "${prefix}_kld_dump" -PresetName $pName -PlePath $t.Path -RowCacheRows $t.Cache -RamNoPin $t.NoPin -ExtraEnv $pDef.Env -HeadGgufPath $headPath -PromptText $promptJa -DumpLogitsPath $logitsOut
+        }
     }
 }
 
