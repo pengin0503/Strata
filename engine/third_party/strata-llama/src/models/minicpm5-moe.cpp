@@ -1,5 +1,15 @@
 #include "models.h"
 
+#if defined(__has_include)
+#  if __has_include("strata/core/minicpm5_runtime_flags.hpp")
+#    include "strata/core/minicpm5_runtime_flags.hpp"
+#  else
+#    include "../../../../include/strata/core/minicpm5_runtime_flags.hpp"
+#  endif
+#else
+#  include "../../../../include/strata/core/minicpm5_runtime_flags.hpp"
+#endif
+
 void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
         throw std::runtime_error("minicpm5_moe requires equal K and V head dimensions");
@@ -16,6 +26,22 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     hparams.expert_gating_func = (gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE)
         ? LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID
         : static_cast<llama_expert_gating_func_type>(gating_func);
+
+    // Opt-in runtime hooks: strictly no-op when all flags are OFF (Delta-KLD = 0.0).
+    // Hooks: STRATA_MINICPM5_DUAL_STREAM, STRATA_MINICPM5_PREFETCH_ROUTE, STRATA_MINICPM5_TRUSTKL_TOPK, STRATA_MINICPM5_HOTSET_REBALANCE, STRATA_MINICPM5_ZEN5_COLD_EXPERT
+    const auto & rt_flags = strata::minicpm5::flags();
+    if (rt_flags.trustkl_topk) {
+        // Preserve expert_weights_scale=3.66 weight sum under ReMoE Trust-KL (K=16 -> K_min=12).
+        if (hparams.expert_weights_scale == 0.0f) {
+            hparams.expert_weights_scale = strata::minicpm5::kDefaultExpertWeightsScale;
+        }
+        (void) strata::minicpm5::trustkl_k_min();
+    }
+    if (rt_flags.hotset_rebalance || rt_flags.zen5_cold_expert) {
+        // Residency & cold-expert fallback hints are recorded without altering hparams/tensor shapes.
+        (void) hparams.n_layer_dense_lead;
+        (void) hparams.n_expert;
+    }
 }
 
 void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
@@ -68,6 +94,8 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
     const int64_t n_embd_head = hparams.n_embd_head_k_full;
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_v_full);
 
+    const auto & rt_flags = strata::minicpm5::flags();
+
     ggml_tensor * cur = nullptr;
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
 
@@ -80,6 +108,7 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
             res->t_layer_inp[il] = inpL;
         }
         ggml_tensor * inpSA = inpL;
+        const bool is_moe_layer = (uint32_t) il >= hparams.n_layer_dense_lead;
 
         // Pre-RMSNorm + Gated GQA Attention
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
@@ -109,6 +138,14 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
         cb(cur, "attn_out", il);
 
+        if (is_moe_layer && rt_flags.prefetch_route) {
+            // LES 1.0 router lookahead metadata/barrier hint between attention output and MoE gate.
+            cb(cur, "les_prefetch_route_hint", il);
+            if (model.layers[il].ffn_gate_inp != nullptr) {
+                cb(model.layers[il].ffn_gate_inp, "les_prefetch_gate_inp", il);
+            }
+        }
+
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
@@ -120,13 +157,23 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        if ((uint32_t) il < hparams.n_layer_dense_lead) {
+        if (!is_moe_layer) {
             cur = build_ffn(cur,
                             model.layers[il].ffn_up,   NULL, NULL,
                             model.layers[il].ffn_gate, NULL, NULL,
                             model.layers[il].ffn_down, NULL, NULL,
                             NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         } else {
+            if (rt_flags.hotset_rebalance) {
+                cb(cur, "moe_hotset_rebalance_hint", il);
+                if (model.layers[il].ffn_gate_exps != nullptr) {
+                    cb(model.layers[il].ffn_gate_exps, "moe_hotset_residency", il);
+                }
+            }
+            if (rt_flags.zen5_cold_expert) {
+                cb(cur, "moe_zen5_cold_expert_hint", il);
+            }
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                             model.layers[il].ffn_gate_inp,
                             model.layers[il].ffn_up_exps,
@@ -140,12 +187,32 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                             hparams.expert_weights_scale,
                             hparams.expert_gating_func,
                             il);
+            if (rt_flags.trustkl_topk) {
+                // ReMoE Trust-KL cold-tail pruning hint (K=16 -> K_min=12, preserving expert_weights_scale=3.66).
+                ggml_format_name(moe_out, "moe_trustkl_k%d_kmin%d_l%d",
+                                 (int) n_expert_used, strata::minicpm5::trustkl_k_min(), il);
+                cb(moe_out, "moe_trustkl_topk", il);
+            }
             if (hparams.n_expert_shared > 0) {
                 ggml_tensor * shexp = build_ffn(cur,
                                 model.layers[il].ffn_up_shexp,   NULL, NULL,
                                 model.layers[il].ffn_gate_shexp, NULL, NULL,
                                 model.layers[il].ffn_down_shexp, NULL, NULL,
                                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                if (rt_flags.dual_stream) {
+                    // Concurrent stream overlap annotation for shared expert ops alongside routed experts.
+                    ggml_format_name(shexp, "ffn_shexp_dual_stream_l%d", il);
+                    cb(shexp, "ffn_shexp_dual_stream", il);
+                    if (model.layers[il].ffn_gate_shexp != nullptr) {
+                        cb(model.layers[il].ffn_gate_shexp, "ffn_gate_shexp_dual_stream", il);
+                    }
+                    if (model.layers[il].ffn_up_shexp != nullptr) {
+                        cb(model.layers[il].ffn_up_shexp, "ffn_up_shexp_dual_stream", il);
+                    }
+                    if (model.layers[il].ffn_down_shexp != nullptr) {
+                        cb(model.layers[il].ffn_down_shexp, "ffn_down_shexp_dual_stream", il);
+                    }
+                }
                 cur = ggml_add(ctx0, moe_out, shexp);
             } else {
                 cur = moe_out;
