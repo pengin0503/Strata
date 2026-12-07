@@ -26,7 +26,8 @@
 //   - Windows 11 WDDM cap  : 14.50 GiB (14,848 MiB) VRAM, 25.50 GiB max RAM spill
 //
 // Safety & Quality Contract:
-//   - Strictly opt-in, default-OFF env guard: STRATA_MINICPM5_HOTSET_REBALANCE=1.
+//   - Strictly opt-in, default-OFF env guard: STRATA_MINICPM5_HOTSET_REBALANCE=1
+//     (and STRATA_MINICPM5_PREFETCH_ROUTE=1 for LES 1.0 Layer-Lookahead Prefetch).
 //     Only exact "1" enables; unset, "", "0", or any other value -> disabled (Delta-KLD = 0.0).
 //   - Always pins 100% in VRAM: all 28 attention layers, Layer 0 dense FFN, all 27 shared
 //     experts (+ routers/norms), token_embd + lm_head, 5L DSpark draft, and 33L KV cache.
@@ -1099,6 +1100,196 @@ inline MiniCpm5MallPlanSummary plan_minicpm5_rdna3_mall(
     }
     out.pinned_working_set_bytes = used;
     return out;
+}
+
+// =============================================================================
+// 6. LES 1.0 Layer-Lookahead Predictive Prefetch Staging (L -> L+1 Overlap)
+// =============================================================================
+
+inline constexpr const char* kEnvMiniCpm5PrefetchRoute = "STRATA_MINICPM5_PREFETCH_ROUTE";
+
+inline bool is_minicpm5_prefetch_route_enabled() noexcept {
+    return env_flag_enabled(kEnvMiniCpm5PrefetchRoute);
+}
+
+inline bool is_minicpm5_les_prefetch_enabled() noexcept {
+    return is_minicpm5_hotset_rebalance_enabled() && is_minicpm5_prefetch_route_enabled();
+}
+
+struct MiniCpm5LesPrefetchConfig {
+    bool             enabled                  = is_minicpm5_les_prefetch_enabled();
+    MiniCpm5Platform platform                 = MiniCpm5Platform::LinuxRocm102;
+    uint64_t         staging_slot_bytes       = MiniCpm5ArchSpec::kRdna3MallTotalBytes;  // 64 MiB MALL/VRAM cap
+    uint64_t         vram_headroom_bytes      = MiniCpm5ArchSpec::kRdna3MallTotalBytes;
+    uint64_t         per_expert_bytes         = MiniCpm5ArchSpec::kQ5KMPerExpertBytes;
+    uint64_t         ram_spill_bytes          = 0ull;
+    uint64_t         swap_used_bytes          = 0ull;  // Strict 0-SSD invariant: must be 0
+    uint32_t         max_prefetch_experts     = MiniCpm5ArchSpec::kTopKExperts;  // Up to top-16
+    double           pcie_bw_gbps             = 25.0;   // PCIe 4.0 x16 effective H2D DMA GB/s
+    double           default_layer_compute_us = 180.0;  // Layer L attn + shared-expert overlap window
+    double           min_predicted_score      = 0.0;
+
+    static MiniCpm5LesPrefetchConfig from_plan(
+        const MiniCpm5RebalancePlan& plan,
+        bool enabled_override = is_minicpm5_les_prefetch_enabled()) noexcept {
+        MiniCpm5LesPrefetchConfig cfg{};
+        cfg.enabled             = enabled_override && plan.enabled;
+        cfg.platform            = plan.platform;
+        cfg.vram_headroom_bytes = plan.vram_headroom_bytes;
+        cfg.ram_spill_bytes     = plan.ram_spill_bytes;
+        cfg.swap_used_bytes     = plan.swap_used_bytes;
+        return cfg;
+    }
+};
+
+struct MiniCpm5LesPrefetchCandidate {
+    uint32_t expert_id       = 0u;
+    double   predicted_score = 0.0;
+    uint64_t expert_bytes    = MiniCpm5ArchSpec::kQ5KMPerExpertBytes;
+};
+
+struct MiniCpm5LesPrefetchOp {
+    uint32_t target_moe_layer     = 0u;    // Layer L+1 in [0..26] (maps to model layer L+2)
+    uint32_t expert_id            = 0u;
+    uint64_t expert_bytes         = 0ull;
+    uint64_t staging_offset_bytes = 0ull;
+    double   predicted_score      = 0.0;
+    bool     non_temporal_bypass  = true;  // Cold expert SLC=1 bypass preserves MALL temporal pins
+    bool     async_pcie_dma       = true;
+};
+
+struct MiniCpm5LesPrefetchPlan {
+    bool                 enabled                        = false;
+    bool                 valid                          = false;
+    bool                 zero_ssd_ok                    = false;
+    bool                 staging_bounded_ok             = false;
+    bool                 fully_hidden                   = false;
+    uint32_t             current_layer_l                = 0u;
+    uint32_t             lookahead_layer_l_plus_1       = 0u;
+    uint64_t             effective_staging_budget_bytes = 0ull;
+    uint64_t             staged_bytes                   = 0ull;
+    uint64_t             swap_used_bytes                = 0ull;  // Always 0
+    double               dma_transfer_us                = 0.0;
+    double               layer_l_compute_us             = 0.0;
+    double               overlapped_us                  = 0.0;
+    double               exposed_stall_us               = 0.0;
+    double               delta_kld                      = 0.0;   // Lossless prefetch invariant
+    FixedBaselineKldTier kld_tier                       = FixedBaselineKldTier::GoldAutoAccept;
+    std::vector<MiniCpm5LesPrefetchOp> ops;
+};
+
+inline MiniCpm5LesPrefetchPlan prefetch_layer_l_plus_1(
+    uint32_t current_moe_layer_l,
+    const std::vector<MiniCpm5LesPrefetchCandidate>& lookahead_cold_candidates,
+    const MiniCpm5LesPrefetchConfig& cfg = MiniCpm5LesPrefetchConfig{},
+    double layer_l_compute_us_override = -1.0) {
+    MiniCpm5LesPrefetchPlan plan{};
+    plan.enabled                  = cfg.enabled;
+    plan.current_layer_l          = current_moe_layer_l;
+    plan.lookahead_layer_l_plus_1 = current_moe_layer_l + 1u;
+    plan.delta_kld                = 0.0;
+    plan.kld_tier                 = FixedBaselineKldTier::GoldAutoAccept;
+    plan.swap_used_bytes          = 0ull;
+
+    const double compute_us = (layer_l_compute_us_override >= 0.0 && std::isfinite(layer_l_compute_us_override))
+                                  ? layer_l_compute_us_override
+                                  : ((cfg.default_layer_compute_us > 0.0 && std::isfinite(cfg.default_layer_compute_us))
+                                         ? cfg.default_layer_compute_us
+                                         : 0.0);
+    plan.layer_l_compute_us = compute_us;
+
+    const uint64_t ram_cap = minicpm5_ram_spill_cap_bytes(cfg.platform);
+    plan.zero_ssd_ok = (cfg.swap_used_bytes == 0ull) && (cfg.ram_spill_bytes <= ram_cap);
+
+    const uint64_t mall_cap   = MiniCpm5ArchSpec::kRdna3MallTotalBytes;
+    const uint64_t slot_cap   = std::min(cfg.staging_slot_bytes, mall_cap);
+    const uint64_t eff_budget = std::min(slot_cap, cfg.vram_headroom_bytes);
+    plan.effective_staging_budget_bytes = eff_budget;
+    plan.staging_bounded_ok             = (eff_budget <= mall_cap);
+
+    if (!cfg.enabled || !plan.zero_ssd_ok) {
+        return plan;
+    }
+
+    if (plan.lookahead_layer_l_plus_1 >= MiniCpm5ArchSpec::kNumMoeLayers) {
+        plan.valid        = true;
+        plan.fully_hidden = true;
+        return plan;
+    }
+
+    std::vector<MiniCpm5LesPrefetchCandidate> filtered;
+    filtered.reserve(lookahead_cold_candidates.size());
+    for (const auto& c : lookahead_cold_candidates) {
+        if (c.expert_id >= MiniCpm5ArchSpec::kNumRoutedExperts) continue;
+        const double score = std::isfinite(c.predicted_score) ? c.predicted_score : 0.0;
+        if (score < cfg.min_predicted_score) continue;
+        const uint64_t bytes = (c.expert_bytes > 0ull) ? c.expert_bytes : cfg.per_expert_bytes;
+        if (bytes == 0ull) continue;
+        filtered.push_back(MiniCpm5LesPrefetchCandidate{c.expert_id, score, bytes});
+    }
+
+    std::sort(filtered.begin(), filtered.end(),
+              [](const MiniCpm5LesPrefetchCandidate& a, const MiniCpm5LesPrefetchCandidate& b) {
+                  if (a.predicted_score != b.predicted_score) {
+                      return a.predicted_score > b.predicted_score;
+                  }
+                  return a.expert_id < b.expert_id;
+              });
+
+    std::array<bool, MiniCpm5ArchSpec::kNumRoutedExperts> seen{};
+    uint64_t offset = 0ull;
+    for (const auto& c : filtered) {
+        if (plan.ops.size() >= cfg.max_prefetch_experts) break;
+        if (seen[c.expert_id]) continue;
+        if (offset + c.expert_bytes > eff_budget) continue;
+        seen[c.expert_id] = true;
+
+        MiniCpm5LesPrefetchOp op{};
+        op.target_moe_layer     = plan.lookahead_layer_l_plus_1;
+        op.expert_id            = c.expert_id;
+        op.expert_bytes         = c.expert_bytes;
+        op.staging_offset_bytes = offset;
+        op.predicted_score      = c.predicted_score;
+        op.non_temporal_bypass  = true;
+        op.async_pcie_dma       = true;
+        plan.ops.push_back(op);
+        offset += c.expert_bytes;
+    }
+
+    plan.staged_bytes       = offset;
+    plan.staging_bounded_ok = (plan.staged_bytes <= eff_budget) && (eff_budget <= mall_cap);
+    plan.valid              = plan.zero_ssd_ok && plan.staging_bounded_ok;
+
+    const double bw_gbps = (cfg.pcie_bw_gbps > 0.0 && std::isfinite(cfg.pcie_bw_gbps))
+                               ? cfg.pcie_bw_gbps
+                               : 25.0;
+    plan.dma_transfer_us  = static_cast<double>(plan.staged_bytes) / (bw_gbps * 1000.0);
+    plan.overlapped_us    = std::min(plan.dma_transfer_us, plan.layer_l_compute_us);
+    plan.exposed_stall_us = std::max(0.0, plan.dma_transfer_us - plan.layer_l_compute_us);
+    plan.fully_hidden     = (plan.dma_transfer_us <= plan.layer_l_compute_us);
+    return plan;
+}
+
+inline MiniCpm5LesPrefetchPlan prefetch_layer_l_plus_1(
+    uint32_t current_moe_layer_l,
+    const std::vector<uint32_t>& predicted_l_plus_1_experts,
+    const MiniCpm5OnlineHotsetTracker& tracker,
+    const MiniCpm5LesPrefetchConfig& cfg = MiniCpm5LesPrefetchConfig{},
+    double layer_l_compute_us_override = -1.0) {
+    const uint32_t next_layer = current_moe_layer_l + 1u;
+    std::vector<MiniCpm5LesPrefetchCandidate> cold;
+    if (cfg.enabled && next_layer < tracker.config().num_moe_layers) {
+        cold.reserve(predicted_l_plus_1_experts.size());
+        for (std::size_t i = 0; i < predicted_l_plus_1_experts.size(); ++i) {
+            const uint32_t e = predicted_l_plus_1_experts[i];
+            if (e >= tracker.config().experts_per_layer) continue;
+            if (tracker.is_expert_in_vram(next_layer, e)) continue;
+            const double h = tracker.current_hotness(next_layer, e);
+            const double tie_rank = 1e-6 * static_cast<double>(predicted_l_plus_1_experts.size() - i);
+            cold.push_back(MiniCpm5LesPrefetchCandidate{e, h + tie_rank, cfg.per_expert_bytes});
+        }
+    }
+    return prefetch_layer_l_plus_1(current_moe_layer_l, cold, cfg, layer_l_compute_us_override);
 }
 
 }  // namespace strata::core

@@ -325,6 +325,16 @@ inline void prefetch_t0(const void* p) noexcept {
 #endif
 }
 
+inline void prefetch_t2(const void* p) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T2);
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 1);
+#else
+    (void)p;
+#endif
+}
+
 // Cross-platform 2 MiB Large-Page allocator for resident cold-expert slabs.
 struct LargePageBuffer {
     void*       ptr              = nullptr;
@@ -884,6 +894,406 @@ inline Ddr5BandwidthLatencyEstimate estimate_ddr5_5600_cold_expert_latency(
                                        ? (out.wddm_serial_us_per_layer / out.mailbox_overlap_us_per_layer)
                                        : 1.0;
     return out;
+}
+
+// ----------------------------------------------------------------------------
+// 7. Ryzen 7 9700X AVX-512 VNNI Cold-Expert Dot-Product &
+//    32 MiB Single-CCD L3 Cache Partitioning + Software Prefetch Schedule
+// ----------------------------------------------------------------------------
+
+enum class Zen5PrefetchHint : uint8_t {
+    kNone = 0u,
+    kT0   = 1u,
+    kT2   = 2u,
+    kNta  = 3u
+};
+
+inline void prefetch_with_hint(const void* p, Zen5PrefetchHint hint) noexcept {
+    if (p == nullptr) {
+        return;
+    }
+    switch (hint) {
+        case Zen5PrefetchHint::kT0:
+            prefetch_t0(p);
+            break;
+        case Zen5PrefetchHint::kT2:
+            prefetch_t2(p);
+            break;
+        case Zen5PrefetchHint::kNta:
+            prefetch_nta(p);
+            break;
+        case Zen5PrefetchHint::kNone:
+        default:
+            break;
+    }
+}
+
+namespace detail {
+
+// Unsigned x Signed 8-bit dot product accelerated via AVX-512 VNNI (_mm512_dpbusd_epi32)
+// when compiled with __AVX512VNNI__, with a clean portable scalar fallback.
+inline int32_t dot_u8_i8_avx512_vnni(
+    const uint8_t* a_u8,
+    const int8_t*  b_i8,
+    std::size_t    n_elems) noexcept {
+    if (a_u8 == nullptr || b_i8 == nullptr || n_elems == 0u) {
+        return 0;
+    }
+#if defined(__AVX512VNNI__)
+    __m512i vsum = _mm512_setzero_si512();
+    std::size_t i = 0u;
+    for (; i + 64u <= n_elems; i += 64u) {
+        const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a_u8 + i));
+        const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b_i8 + i));
+        vsum = _mm512_dpbusd_epi32(vsum, va, vb);
+    }
+    int32_t sum = _mm512_reduce_add_epi32(vsum);
+    for (; i < n_elems; ++i) {
+        sum += static_cast<int32_t>(a_u8[i]) * static_cast<int32_t>(b_i8[i]);
+    }
+    return sum;
+#else
+    int32_t sum = 0;
+    for (std::size_t i = 0u; i < n_elems; ++i) {
+        sum += static_cast<int32_t>(a_u8[i]) * static_cast<int32_t>(b_i8[i]);
+    }
+    return sum;
+#endif
+}
+
+// Signed x Signed 8-bit dot product via AVX-512 VNNI (_mm512_dpbusd_epi32):
+// biases a_i8 by +128 (XOR 0x80 -> uint8) and subtracts 128 * sum(b_i8).
+inline int32_t dot_i8_i8_avx512_vnni(
+    const int8_t* a_i8,
+    const int8_t* b_i8,
+    std::size_t   n_elems) noexcept {
+    if (a_i8 == nullptr || b_i8 == nullptr || n_elems == 0u) {
+        return 0;
+    }
+#if defined(__AVX512VNNI__)
+    const __m512i v_sign_bit = _mm512_set1_epi8(static_cast<char>(0x80));
+    const __m512i v_ones_u8  = _mm512_set1_epi8(1);
+    __m512i vsum  = _mm512_setzero_si512();
+    __m512i vbsum = _mm512_setzero_si512();
+    std::size_t i = 0u;
+    for (; i + 64u <= n_elems; i += 64u) {
+        const __m512i va_s8 = _mm512_loadu_si512(reinterpret_cast<const void*>(a_i8 + i));
+        const __m512i vb_s8 = _mm512_loadu_si512(reinterpret_cast<const void*>(b_i8 + i));
+        const __m512i va_u8 = _mm512_xor_si512(va_s8, v_sign_bit);
+        vsum  = _mm512_dpbusd_epi32(vsum, va_u8, vb_s8);
+        vbsum = _mm512_dpbusd_epi32(vbsum, v_ones_u8, vb_s8);
+    }
+    int32_t sum = _mm512_reduce_add_epi32(vsum) - 128 * _mm512_reduce_add_epi32(vbsum);
+    for (; i < n_elems; ++i) {
+        sum += static_cast<int32_t>(a_i8[i]) * static_cast<int32_t>(b_i8[i]);
+    }
+    return sum;
+#else
+    int32_t sum = 0;
+    for (std::size_t i = 0u; i < n_elems; ++i) {
+        sum += static_cast<int32_t>(a_i8[i]) * static_cast<int32_t>(b_i8[i]);
+    }
+    return sum;
+#endif
+}
+
+// Q8_0 x Q8_0 block-wise dot product using AVX-512 VNNI when available.
+inline float dot_q8_0_q8_0_avx512_vnni(
+    const BlockQ8_0* row_w,
+    const BlockQ8_0* x_q8,
+    std::size_t      n_blocks) noexcept {
+    if (row_w == nullptr || x_q8 == nullptr || n_blocks == 0u) {
+        return 0.0f;
+    }
+    float acc = 0.0f;
+#if defined(__AVX512VNNI__)
+    std::size_t b = 0u;
+    for (; b + 1u < n_blocks; b += 2u) {
+        // Two contiguous 36-byte BlockQ8_0 blocks cannot be loaded as a single 64-byte qs
+        // vector without packing, so compute each 32-element block cleanly via VNNI/scalar
+        // or pair into a 64-byte stack buffer for _mm512_dpbusd_epi32.
+        alignas(64) int8_t w_pair[64];
+        alignas(64) int8_t x_pair[64];
+        std::memcpy(w_pair,      row_w[b].qs,      32u);
+        std::memcpy(w_pair + 32, row_w[b + 1u].qs, 32u);
+        std::memcpy(x_pair,      x_q8[b].qs,       32u);
+        std::memcpy(x_pair + 32, x_q8[b + 1u].qs,  32u);
+
+        const __m512i v_sign_bit = _mm512_set1_epi8(static_cast<char>(0x80));
+        const __m512i v_ones_u8  = _mm512_set1_epi8(1);
+        const __m512i va_s8 = _mm512_load_si512(reinterpret_cast<const void*>(w_pair));
+        const __m512i vb_s8 = _mm512_load_si512(reinterpret_cast<const void*>(x_pair));
+        const __m512i va_u8 = _mm512_xor_si512(va_s8, v_sign_bit);
+        const __m512i vprod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), va_u8, vb_s8);
+        const __m512i vbsum = _mm512_dpbusd_epi32(_mm512_setzero_si512(), v_ones_u8, vb_s8);
+
+        // Lanes 0..7 belong to block b; lanes 8..15 belong to block b + 1.
+        const __m256i prod_lo = _mm512_castsi512_si256(vprod);
+        const __m256i prod_hi = _mm512_extracti64x4_epi64(vprod, 1);
+        const __m256i bsum_lo = _mm512_castsi512_si256(vbsum);
+        const __m256i bsum_hi = _mm512_extracti64x4_epi64(vbsum, 1);
+
+        alignas(32) int32_t p_lo[8];
+        alignas(32) int32_t p_hi[8];
+        alignas(32) int32_t s_lo[8];
+        alignas(32) int32_t s_hi[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(p_lo), prod_lo);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(p_hi), prod_hi);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(s_lo), bsum_lo);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(s_hi), bsum_hi);
+
+        int32_t dot0 = 0;
+        int32_t b0   = 0;
+        int32_t dot1 = 0;
+        int32_t b1   = 0;
+        for (int k = 0; k < 8; ++k) {
+            dot0 += p_lo[k];
+            b0   += s_lo[k];
+            dot1 += p_hi[k];
+            b1   += s_hi[k];
+        }
+        dot0 -= 128 * b0;
+        dot1 -= 128 * b1;
+
+        acc += (row_w[b].d * x_q8[b].d) * static_cast<float>(dot0);
+        acc += (row_w[b + 1u].d * x_q8[b + 1u].d) * static_cast<float>(dot1);
+    }
+    for (; b < n_blocks; ++b) {
+        const int32_t qdot = dot_i8_i8_avx512_vnni(
+            row_w[b].qs, x_q8[b].qs, Avx512TileContract::kQ8_0BlockSize);
+        acc += (row_w[b].d * x_q8[b].d) * static_cast<float>(qdot);
+    }
+#else
+    for (std::size_t b = 0u; b < n_blocks; ++b) {
+        const int32_t qdot = dot_i8_i8_avx512_vnni(
+            row_w[b].qs, x_q8[b].qs, Avx512TileContract::kQ8_0BlockSize);
+        acc += (row_w[b].d * x_q8[b].d) * static_cast<float>(qdot);
+    }
+#endif
+    return acc;
+}
+
+}  // namespace detail
+
+// Quantizes FP32 activations (length multiple of 32) into Q8_0 blocks for VNNI evaluation.
+inline bool quantize_f32_to_q8_0(
+    const float* src,
+    BlockQ8_0*   dst,
+    std::size_t  n_elems) noexcept {
+    if (src == nullptr || dst == nullptr || n_elems == 0u ||
+        (n_elems % Avx512TileContract::kQ8_0BlockSize) != 0u) {
+        return false;
+    }
+    const std::size_t n_blocks = n_elems / Avx512TileContract::kQ8_0BlockSize;
+    for (std::size_t b = 0u; b < n_blocks; ++b) {
+        const float* xb = src + b * Avx512TileContract::kQ8_0BlockSize;
+        float amax = 0.0f;
+        for (std::size_t i = 0u; i < Avx512TileContract::kQ8_0BlockSize; ++i) {
+            const float av = std::fabs(xb[i]);
+            if (av > amax) {
+                amax = av;
+            }
+        }
+        const float d = amax / 127.0f;
+        const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+        dst[b].d = d;
+        for (std::size_t i = 0u; i < Avx512TileContract::kQ8_0BlockSize; ++i) {
+            const long q = std::lround(xb[i] * id);
+            const long clamped = std::max<long>(-127L, std::min<long>(127L, q));
+            dst[b].qs[i] = static_cast<int8_t>(clamped);
+        }
+    }
+    return true;
+}
+
+// 32 MiB Single-CCD L3 Cache Partitioning & Software Prefetch Schedule for
+// Ryzen 7 9700X (cores 0..6 cold-expert workers, core 7 reserved for HIP GPU).
+struct Zen5SingleCcdL3PartitionPlan {
+    bool             opt_in_enabled               = false;  // STRATA_MINICPM5_ZEN5_COLD_EXPERT=1
+    std::size_t      total_l3_bytes               = Ryzen7_9700XSpec::kL3Bytes;           // 32 MiB
+    std::size_t      gpu_reserved_l3_bytes        = 4u * 1024u * 1024u;                   // 4 MiB (core 7)
+    std::size_t      worker_pool_l3_bytes         = 28u * 1024u * 1024u;                  // 28 MiB (cores 0..6)
+    std::size_t      per_worker_l3_bytes          = 4u * 1024u * 1024u;                   // 4 MiB / worker core
+    uint32_t         worker_core_start            = Ryzen7_9700XSpec::kColdWorkerCoreStart;
+    uint32_t         worker_core_end              = Ryzen7_9700XSpec::kColdWorkerCoreEnd;
+    uint32_t         worker_count                 = Ryzen7_9700XSpec::kColdWorkerCount;
+    uint32_t         gpu_hip_dispatch_core        = Ryzen7_9700XSpec::kGpuHipDispatchCore;
+    std::size_t      n_embd                       = MiniCpm5ColdSpec::kHiddenDim;         // 2048
+    std::size_t      n_ff_exp                     = MiniCpm5ColdSpec::kExpertFfDim;       // 512
+    std::size_t      worker_expert_bytes          = 0u;
+    std::size_t      total_cold_working_set_bytes = 0u;
+    bool             fits_per_worker_l3_slice     = false;
+    bool             fits_worker_pool_l3          = false;
+    Zen5PrefetchHint activation_prefetch          = Zen5PrefetchHint::kT0;
+    Zen5PrefetchHint weight_prefetch              = Zen5PrefetchHint::kNta;
+    uint32_t         gate_up_prefetch_ahead_rows  = 2u;
+    uint32_t         down_prefetch_ahead_rows     = 4u;
+};
+
+struct Zen5WorkerSliceSchedule {
+    uint32_t worker_id      = 0u;
+    uint32_t physical_core  = 0u;
+    uint32_t ff_row_begin   = 0u;
+    uint32_t ff_row_end     = 0u;
+    uint32_t embd_row_begin = 0u;
+    uint32_t embd_row_end   = 0u;
+    bool     valid          = false;
+};
+
+inline Zen5SingleCcdL3PartitionPlan plan_zen5_single_ccd_l3_partition(
+    uint32_t n_cold_experts,
+    double   bytes_per_weight,
+    bool     opt_in_enabled) noexcept {
+    Zen5SingleCcdL3PartitionPlan plan{};
+    plan.opt_in_enabled = opt_in_enabled;
+
+    const uint32_t clamped_cold =
+        std::min<uint32_t>(n_cold_experts, static_cast<uint32_t>(MiniCpm5ColdSpec::kTopKExperts));
+    const double bpw = std::max(0.125, bytes_per_weight);
+    const double expert_bytes_d =
+        static_cast<double>(MiniCpm5ColdSpec::kParamsPerExpert) * bpw;
+    const std::size_t expert_bytes = static_cast<std::size_t>(std::llround(expert_bytes_d));
+
+    plan.total_cold_working_set_bytes = expert_bytes * static_cast<std::size_t>(clamped_cold);
+    plan.worker_expert_bytes =
+        (plan.worker_count > 0u)
+            ? ((plan.total_cold_working_set_bytes + plan.worker_count - 1u) / plan.worker_count)
+            : plan.total_cold_working_set_bytes;
+
+    plan.fits_worker_pool_l3 =
+        (plan.total_cold_working_set_bytes <= plan.worker_pool_l3_bytes);
+    plan.fits_per_worker_l3_slice =
+        (plan.worker_expert_bytes <= plan.per_worker_l3_bytes);
+
+    plan.activation_prefetch = Zen5PrefetchHint::kT0;
+    if (!opt_in_enabled) {
+        plan.weight_prefetch = Zen5PrefetchHint::kNone;
+        plan.gate_up_prefetch_ahead_rows = 0u;
+        plan.down_prefetch_ahead_rows = 0u;
+    } else if (plan.fits_worker_pool_l3 && plan.fits_per_worker_l3_slice) {
+        plan.weight_prefetch = Zen5PrefetchHint::kT2;
+        plan.gate_up_prefetch_ahead_rows = 2u;
+        plan.down_prefetch_ahead_rows = 4u;
+    } else {
+        plan.weight_prefetch = Zen5PrefetchHint::kNta;
+        plan.gate_up_prefetch_ahead_rows = 2u;
+        plan.down_prefetch_ahead_rows = 4u;
+    }
+    return plan;
+}
+
+inline Zen5SingleCcdL3PartitionPlan plan_zen5_single_ccd_l3_partition_from_env(
+    uint32_t n_cold_experts = 4u,
+    double   bytes_per_weight = 1.125) noexcept {
+    return plan_zen5_single_ccd_l3_partition(
+        n_cold_experts, bytes_per_weight, is_zen5_cold_expert_enabled());
+}
+
+inline constexpr Zen5WorkerSliceSchedule compute_zen5_worker_slice(
+    uint32_t                            worker_id,
+    const Zen5SingleCcdL3PartitionPlan& plan) noexcept {
+    Zen5WorkerSliceSchedule s{};
+    if (worker_id >= plan.worker_count || plan.worker_count == 0u) {
+        return s;
+    }
+    s.worker_id     = worker_id;
+    s.physical_core = worker_index_to_core_id(worker_id);
+    partition_work_range(
+        worker_id,
+        plan.worker_count,
+        static_cast<uint32_t>(plan.n_ff_exp),
+        s.ff_row_begin,
+        s.ff_row_end);
+    partition_work_range(
+        worker_id,
+        plan.worker_count,
+        static_cast<uint32_t>(plan.n_embd),
+        s.embd_row_begin,
+        s.embd_row_end);
+    s.valid = (s.physical_core <= Ryzen7_9700XSpec::kColdWorkerCoreEnd);
+    return s;
+}
+
+// Evaluates a Q8_0 cold expert using AVX-512 VNNI (_mm512_dpbusd_epi32 when available)
+// and the 32 MiB Single-CCD L3 prefetch schedule.
+inline bool eval_expert_silu_glu_q8_0_vnni(
+    const BlockQ8_0*                    w_gate,
+    const BlockQ8_0*                    w_up,
+    const BlockQ8_0*                    w_down,
+    const float*                        x,
+    float*                              out,
+    const Zen5SingleCcdL3PartitionPlan& l3_plan,
+    float                               scale = 1.0f,
+    bool                                accumulate = false) noexcept {
+    if (w_gate == nullptr || w_up == nullptr || w_down == nullptr ||
+        x == nullptr || out == nullptr) {
+        return false;
+    }
+
+    constexpr std::size_t D       = MiniCpm5ColdSpec::kHiddenDim;           // 2048
+    constexpr std::size_t FF      = MiniCpm5ColdSpec::kExpertFfDim;         // 512
+    constexpr std::size_t D_BLKS  = Avx512TileContract::kHiddenQ8Blocks;    // 64
+    constexpr std::size_t FF_BLKS = Avx512TileContract::kExpertFfQ8Blocks;  // 16
+
+    alignas(Ryzen7_9700XSpec::kCacheLineBytes) std::array<BlockQ8_0, D_BLKS>  x_q8{};
+    alignas(Ryzen7_9700XSpec::kCacheLineBytes) std::array<float, FF>         hidden_ff{};
+    alignas(Ryzen7_9700XSpec::kCacheLineBytes) std::array<BlockQ8_0, FF_BLKS> hidden_q8{};
+
+    if (!quantize_f32_to_q8_0(x, x_q8.data(), D)) {
+        return false;
+    }
+    for (std::size_t b = 0u; b < D_BLKS; b += 2u) {
+        prefetch_with_hint(x_q8.data() + b, l3_plan.activation_prefetch);
+    }
+
+    const std::size_t gate_ahead = static_cast<std::size_t>(l3_plan.gate_up_prefetch_ahead_rows);
+    for (std::size_t j = 0u; j < FF; ++j) {
+        if (gate_ahead > 0u && (j + gate_ahead) < FF) {
+            prefetch_with_hint(w_gate + (j + gate_ahead) * D_BLKS, l3_plan.weight_prefetch);
+            prefetch_with_hint(w_up   + (j + gate_ahead) * D_BLKS, l3_plan.weight_prefetch);
+        }
+        const float g = detail::dot_q8_0_q8_0_avx512_vnni(w_gate + j * D_BLKS, x_q8.data(), D_BLKS);
+        const float u = detail::dot_q8_0_q8_0_avx512_vnni(w_up   + j * D_BLKS, x_q8.data(), D_BLKS);
+        hidden_ff[j] = detail::silu_f32(g) * u;
+    }
+
+    if (!quantize_f32_to_q8_0(hidden_ff.data(), hidden_q8.data(), FF)) {
+        return false;
+    }
+    for (std::size_t b = 0u; b < FF_BLKS; b += 2u) {
+        prefetch_with_hint(hidden_q8.data() + b, l3_plan.activation_prefetch);
+    }
+
+    const std::size_t down_ahead = static_cast<std::size_t>(l3_plan.down_prefetch_ahead_rows);
+    for (std::size_t d = 0u; d < D; ++d) {
+        if (down_ahead > 0u && (d + down_ahead) < D) {
+            prefetch_with_hint(w_down + (d + down_ahead) * FF_BLKS, l3_plan.weight_prefetch);
+        }
+        const float y = scale * detail::dot_q8_0_q8_0_avx512_vnni(
+            w_down + d * FF_BLKS, hidden_q8.data(), FF_BLKS);
+        out[d] = accumulate ? (out[d] + y) : y;
+    }
+    return true;
+}
+
+// Strictly opt-in entry point (STRATA_MINICPM5_ZEN5_COLD_EXPERT=1, default-OFF).
+// Returns false immediately when disabled so callers preserve Delta-KLD = 0.0.
+inline bool eval_expert_silu_glu_q8_0_vnni_opt_in(
+    const BlockQ8_0* w_gate,
+    const BlockQ8_0* w_up,
+    const BlockQ8_0* w_down,
+    const float*     x,
+    float*           out,
+    uint32_t         n_cold_experts = 4u,
+    float            scale = 1.0f,
+    bool             accumulate = false) noexcept {
+    if (!is_zen5_cold_expert_enabled()) {
+        return false;
+    }
+    const Zen5SingleCcdL3PartitionPlan l3_plan =
+        plan_zen5_single_ccd_l3_partition(n_cold_experts, 1.125, true);
+    return eval_expert_silu_glu_q8_0_vnni(
+        w_gate, w_up, w_down, x, out, l3_plan, scale, accumulate);
 }
 
 }  // namespace minicpm5_zen5
