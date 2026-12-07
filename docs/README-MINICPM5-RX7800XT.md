@@ -79,3 +79,24 @@ bash tools/BENCH-MINICPM5-RX7800XT-LINUX.sh --self-test
 .\tools\SERVE-MINICPM5-RX7800XT-WIN11.ps1 -Quant q5_k_m -Ctx 262144 -Kv octave3
 .\tools\SERVE-MINICPM5-RX7800XT-WIN11.ps1 -Quant iq4_nl -Ctx 524288 -Kv octave3
 ```
+
+### Turnkey Stack Download, Patch Check & Service Setup (Linux & Windows 11)
+
+See [`docs/MINICPM5_RUNTIME_WIRING_GUIDE.md`](MINICPM5_RUNTIME_WIRING_GUIDE.md) for the complete 12-flag `strata-llama` runtime wiring map, DSpark BF16 vs. `Q4_K_M` tradeoffs, and 256K–512K VRAM/RAM budgets.
+
+```bash
+# Linux: Download MiniCPM5 GGUF stack (Q5_K_M / Q4_K_M / IQ4_NL + DSpark BF16)
+bash tools/DOWNLOAD-MINICPM5-STACK-LINUX.sh
+
+# Linux: Verify arch patch & runtime-wired STRATA_MINICPM5_* hooks across strata-llama
+bash tools/APPLY-MINICPM5-PATCH.sh --check
+
+# Linux: Install & enable systemd user service for MiniCPM5-15B-A2.5B + DSpark
+bash tools/INSTALL-MINICPM5-SERVICE-LINUX.sh
+```
+
+```powershell
+# Windows 11: Download MiniCPM5 GGUF stack + build & tune hipBLASLt for gfx1101
+.\tools\DOWNLOAD-MINICPM5-STACK-WIN11.ps1
+.\tools\BUILD-AND-TUNE-MINICPM5-WIN11.ps1
+```
