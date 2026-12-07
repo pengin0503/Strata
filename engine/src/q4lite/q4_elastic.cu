@@ -395,7 +395,8 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         std::printf("q4lite tier: STRATA_HIP_SAFE_CAP_MIB=%llu MiB caps expert VRAM to %llu MiB (used %llu MiB)\n",
                     static_cast<unsigned long long>(safe_cap_applied), static_cast<unsigned long long>(avail >> 20), static_cast<unsigned long long>(used >> 20));
     }
-    const int64_t want = std::min<int64_t>(total_chunks_, static_cast<int64_t>(avail / gran_));
+    const int64_t avail_chunks = static_cast<int64_t>(avail / gran_);
+    const int64_t want = (total_chunks_ < avail_chunks) ? total_chunks_ : avail_chunks;
     if (want > 0) I.range.map_range(0, want, [] { return 0ull; });
     mapped_ = 0;
     while (mapped_ < total_chunks_ && I.range.mapped(mapped_)) ++mapped_;

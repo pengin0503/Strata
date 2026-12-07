@@ -244,3 +244,17 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
       - `--spec-min-p 0.15`: `99.92 tok/s` (`wait for rings 13.17 ms`, `1.84 tok/round`; keep default `0`).
       - `--adapt-async 1`: `103.68 tok/s` (neutral on 256-tok single turn; recommended for `--serve` multi-turn).
       - `STRATA_COLD_DYNAMIC_TOPK=1`: `102.35 tok/s` (CPU experts `0.14 → 0.11/layer`, `pool 0.325 → 0.275 ms`; minimal gain at 8,768 slots, keep default OFF).
+    - **Breakthrough MoE Kernel Sweep (`STRATA_EXP_MODE=6/7/8`, `STRATA_GU_SWIGLU=1`, `IQ3_XXS`, `8,768 slots`) — NEW ALL-TIME DECODE RECORDS:**
+      - `lm_head_lora_proj_b_kernel` `MAX_T=8` multi-token register array: regressed `wait for rings` by `+0.4 ms/round` due to VGPR pressure — **reverted** (existing GPU LoRA kernel is already ~0.2 ms/round).
+      - 5-arm A/B (`expert-profile.bin`, `ja` GPU LoRA): `BASE 89.14 tok/s` (`wait 13.99 ms`) → `STRATA_GU_SWIGLU=1 96.23` (`13.85 ms`) → `STRATA_EXP_MODE=8 95.17` (`13.86 ms`) → `STRATA_EXP_MODE=6 111.14` (`12.23 ms`) → **`STRATA_EXP_MODE=7 109.71`** (**`wait for rings 11.48 ms/round`, -2.51 ms / -18%**, identical valid Japanese output).
+      - **Full-speed records with `STRATA_EXP_MODE=7` + `expert-profile-q4lite-freq.bin` (`IQ3_XXS + PLE Q5_1`, `8,768 slots`):**
+        - `pr20_em7_ja_nolora.log` (`ja` 32K, NO LoRA): **`118.71 tok/s`** (`2,156.5 ms`, `wait 12.163 ms`, `pool 0.255 ms`, `0.10 CPU exp/layer`) — **beats mainline `117.60` & Step 17 `118.00 tok/s`!**
+        - `pr20_em7_ja_gpulora.log` (`ja` 32K, **WITH GPU LoRA**): **`107.32 tok/s`** (`2,385.4 ms`, `wait 11.938 ms`, `pool 0.235 ms`, +3.47 tok/s vs 103.85).
+        - `pr20_em7_code_gpulora.log` (`code` 32K, **WITH GPU LoRA**): **`161.03 tok/s`** (`1,589.7 ms`, `3.08 tok/round`, `0.906` acceptance, `wait 12.968 ms`) — **first 160+ tok/s record on RX 7800 XT (3.94x vs llama.cpp Vulkan 40.85)!**
+        - **Caveat on `p16k` (`pr20_em7_p16k_gpulora.log`):** `STRATA_EXP_MODE=7` drops 16K prefill to `3,528.99 tok/s` (chunk `3,663.5` vs `4,092.4` default, -9.6%). Next optimization: gate `EXP_MODE=7` to decode/verify (`cap_groups` small) only so prefill keeps `4,092+ tok/s`.
+    - **`strata-q4-lite.exe` (PR #13 Standalone HIP `gfx1101`) Build Fix & `Qwen4-Balanced-Abliterated.strata` Benchmark:**
+      - Fixed Windows HIP + MSVC `<utility>` `std::min<int64_t>` mangled-name collision in `engine/src/q4lite/q4_elastic.cu`.
+      - Benchmarked `K:\Models\Qwen4-Balanced-Abliterated\Qwen4-35B-A3B-Balanced-abliterated.strata` (22.6 GB, ~50% VRAM / ~50% pinned RAM) + `Qwen4-35B-A3B-MTP.strata` (`--spec 3 --max-context 32768 --vram-cap-mib 14848`):
+        - `q4lite_balanced_ja.log`: `64.79 tok/s` (`verify 40.1 ms/round, mtp 7.3 ms/round`, no PLE).
+        - `q4lite_balanced_code.log`: `68.54 tok/s` (`verify 25.4 ms/round, mtp 7.2 ms/round`).
+        - **Verdict:** `SC117 GSQ-RCO IQ3_XXS + PLE Q5_1 + GPU LoRA` on `strata.exe` (`118.71 / 161.03 tok/s`, 85.6% VRAM resident, 10.5 GB) decisively outperforms the 22.6 GB Balanced `.strata` pack on 16 GB RX 7800 XT.
