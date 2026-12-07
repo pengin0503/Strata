@@ -3,7 +3,11 @@
 // STRATA_QSA_PHOTON=1, default OFF, Delta-KLD=0.0 when off, HIP-safe).
 //
 // Pure C++17 header-only implementation (no CUDA/HIP/OS headers required).
-#pragma once
+#ifndef STRATA_CORE_QSA_PHOTON_RESIDUAL_HPP
+#define STRATA_CORE_QSA_PHOTON_RESIDUAL_HPP
+
+#include "strata/common/photon_r_kv_cleanroom.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +15,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <limits>
 #include <vector>
 
 namespace strata::core {
@@ -47,14 +49,13 @@ inline constexpr bool qsa_photon_is_hip_build() noexcept {
 
 /// Strictly opt-in runtime gate (default OFF, Delta-KLD = 0.0 when off).
 /// Pass an explicit env string in unit tests, or nullptr to read `STRATA_QSA_PHOTON`.
+/// Delegates env lookup and exact `"1"` parsing to `strata::common`.
 inline bool qsa_photon_env_enabled(const char* env_override = nullptr) noexcept {
     if (env_override != nullptr) {
-        return env_override[0] == '1' && env_override[1] == '\0';
+        return strata::common::is_exact_one(env_override);
     }
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_QSA_PHOTON");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
+    static const bool on = strata::common::is_exact_one(
+        strata::common::default_env_lookup("STRATA_QSA_PHOTON"));
     return on;
 }
 
@@ -134,15 +135,6 @@ struct QsaPhotonVramEstimate {
 /// Preset specification for RX 7800 XT (16 GiB) running q4_lite (Qwen4-35B-A3B) at 256K context.
 inline QsaPhotonVramSpec rx7800xt_256k_q4_lite_vram_spec(bool include_pure_buffers = false) noexcept {
     QsaPhotonVramSpec spec;
-    spec.n_qsa_layers = kQsaPhotonQ4LiteQsaLayers;
-    spec.max_context_tokens = kQsaPhotonMaxBlocks256k * kQsaPhotonBlockTokens;  // 262,144
-    spec.n_kv_heads = kQsaPhotonQ4LiteKvHeads;
-    spec.head_dim = kQsaPhotonQ4LiteHeadDim;
-    spec.gqa_group = kQsaPhotonQ4LiteGqaGroup;
-    spec.block_tokens = kQsaPhotonBlockTokens;
-    spec.m_atoms = kQsaPhotonAtomsPerBlock;
-    spec.splits = kQsaPhotonSplits;
-    spec.max_nq = kQsaPhotonMaxNq;
     spec.include_pure_buffers = include_pure_buffers;
     return spec;
 }
@@ -518,3 +510,5 @@ inline std::vector<float> merge_qsa_and_photon_lse(
 }
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_QSA_PHOTON_RESIDUAL_HPP

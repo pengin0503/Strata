@@ -6,35 +6,34 @@
 //
 // Inspects:
 //   1. RLIMIT_MEMLOCK (via getrlimit)
-//   2. /proc/meminfo (MemAvailable:, MemTotal:)
+//   2. /proc/meminfo (MemAvailable:, MemTotal:) via strata::common
 //   3. /sys/kernel/mm/transparent_hugepage/enabled ([always] / [madvise] / [never])
 //
 // Enforces a safe 2.5 GiB headroom floor on 32 GB RAM before applying madvise(MADV_WILLNEED)
 // and mlock() on the PLE mapping. Header-only C++17; portable across OSes for unit testing.
-#pragma once
+#ifndef STRATA_PLATFORM_LINUX_MEM_TUNE_HPP
+#define STRATA_PLATFORM_LINUX_MEM_TUNE_HPP
 
-#include <algorithm>
+#include "strata/common/rx7800xt_env_guard.hpp"
+#include "strata/common/rx7800xt_os_mem_guard.hpp"
+
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
+#include <system_error>
 
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <sys/resource.h>
-#include <unistd.h>
 #endif
 
 namespace strata::platform::linux_mem_tune {
 
-inline constexpr uint64_t kKiB = 1024ULL;
-inline constexpr uint64_t kMiB = 1024ULL * 1024ULL;
-inline constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kKiB = strata::common::kKiB;
+inline constexpr uint64_t kMiB = strata::common::kMiB;
+inline constexpr uint64_t kGiB = strata::common::kGiB;
 inline constexpr uint64_t kUnlimited = ~uint64_t{0};
 
 /// Safe RAM headroom floor on 32 GB bare-metal Linux hosts: 2.5 GiB (2,684,354,560 bytes).
@@ -45,8 +44,9 @@ inline constexpr uint64_t kQ51PleTableBytes = 15365245501ULL;
 
 /// Opt-in environment gate: STRATA_LINUX_PLE_MLOCK=1 (default OFF).
 inline bool ple_mlock_env_enabled(const char* env_override = nullptr) noexcept {
-    const char* v = env_override != nullptr ? env_override : std::getenv("STRATA_LINUX_PLE_MLOCK");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return strata::common::is_exact_one(
+        env_override != nullptr ? env_override
+                                : strata::common::default_env_lookup("STRATA_LINUX_PLE_MLOCK"));
 }
 
 enum class ThpMode {
@@ -157,45 +157,42 @@ struct AlignedRange {
     uint64_t length = 0;
 };
 
+namespace detail {
+
+inline bool meminfo_to_bytes(const strata::common::LinuxMemInfo& info,
+                             uint64_t& mem_available_bytes,
+                             uint64_t& mem_total_bytes) noexcept {
+    mem_available_bytes = info.has_mem_available ? (info.mem_available_kib * kKiB) : 0ULL;
+    mem_total_bytes = info.has_mem_total ? (info.mem_total_kib * kKiB) : 0ULL;
+    return info.has_mem_available;
+}
+
+inline uint64_t aligned_mlock_requirement(uint64_t table_bytes, uint64_t page_size) noexcept {
+    const uint64_t ps = (page_size > 0 && (page_size & (page_size - 1)) == 0) ? page_size : 4096ULL;
+    const uint64_t pad = (ps <= (UINT64_MAX / 2ULL)) ? (2ULL * ps) : UINT64_MAX;
+    return (table_bytes <= (UINT64_MAX - pad)) ? (table_bytes + pad) : UINT64_MAX;
+}
+
+}  // namespace detail
+
 /// Parses `/proc/meminfo` text for `MemAvailable:` and `MemTotal:` (values in kB -> bytes).
 inline bool parse_meminfo_text(const std::string& text,
                                uint64_t& mem_available_bytes,
-                               uint64_t& mem_total_bytes) noexcept {
-    mem_available_bytes = 0;
-    mem_total_bytes = 0;
-    bool saw_avail = false;
-
-    std::istringstream iss(text);
-    std::string line;
-    while (std::getline(iss, line)) {
-        unsigned long long kb = 0;
-        if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) {
-            mem_available_bytes = static_cast<uint64_t>(kb) * kKiB;
-            saw_avail = true;
-        } else if (std::sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) {
-            mem_total_bytes = static_cast<uint64_t>(kb) * kKiB;
-        }
-    }
-    return saw_avail;
+                               uint64_t& mem_total_bytes) {
+    return detail::meminfo_to_bytes(
+        strata::common::parse_proc_meminfo_string(text), mem_available_bytes, mem_total_bytes);
 }
 
 /// Reads `/proc/meminfo` (or a synthetic fixture path) for `MemAvailable:` and `MemTotal:`.
 inline bool read_meminfo(uint64_t& mem_available_bytes,
                          uint64_t& mem_total_bytes,
                          const std::string& path = "/proc/meminfo") {
-    std::ifstream f(path);
-    if (!f) {
-        mem_available_bytes = 0;
-        mem_total_bytes = 0;
-        return false;
-    }
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    return parse_meminfo_text(oss.str(), mem_available_bytes, mem_total_bytes);
+    return detail::meminfo_to_bytes(
+        strata::common::read_proc_meminfo(path.c_str()), mem_available_bytes, mem_total_bytes);
 }
 
 /// Parses `/sys/kernel/mm/transparent_hugepage/enabled` text (e.g. `always [madvise] never`).
-inline ThpMode parse_thp_enabled_text(const std::string& text) noexcept {
+inline ThpMode parse_thp_enabled_text(const std::string& text) {
     const auto lb = text.find('[');
     if (lb == std::string::npos) return ThpMode::Unknown;
     const auto rb = text.find(']', lb + 1);
@@ -209,11 +206,13 @@ inline ThpMode parse_thp_enabled_text(const std::string& text) noexcept {
 
 /// Reads `/sys/kernel/mm/transparent_hugepage/enabled` (or a synthetic fixture path).
 inline ThpMode read_thp_enabled(const std::string& path = "/sys/kernel/mm/transparent_hugepage/enabled") {
-    std::ifstream f(path);
+    std::FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return ThpMode::Unknown;
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    return parse_thp_enabled_text(oss.str());
+    char buf[256];
+    const std::size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = '\0';
+    return parse_thp_enabled_text(std::string(buf, n));
 }
 
 /// Queries `RLIMIT_MEMLOCK` on Linux. Returns false on non-Linux or syscall error.
@@ -235,12 +234,7 @@ inline bool query_rlimit_memlock(uint64_t& soft_bytes, uint64_t& hard_bytes) noe
 
 /// Returns host page size in bytes (4096 fallback).
 inline uint64_t host_page_size() noexcept {
-#if defined(__linux__)
-    const long ps = ::sysconf(_SC_PAGESIZE);
-    return (ps > 0) ? static_cast<uint64_t>(ps) : 4096ULL;
-#else
-    return 4096ULL;
-#endif
+    return static_cast<uint64_t>(strata::common::detail::linux_page_size());
 }
 
 /// Probes `/proc/meminfo`, `RLIMIT_MEMLOCK`, and `/sys/kernel/mm/transparent_hugepage/enabled`.
@@ -327,9 +321,10 @@ inline PleTunePlan plan_ple_mem_tune(uint64_t table_bytes,
     plan.should_madvise_willneed = true;
     plan.should_madvise_hugepage = cfg.allow_thp_madvise && (env.thp_mode == ThpMode::Madvise);
 
+    const uint64_t aligned_req = detail::aligned_mlock_requirement(table_bytes, env.page_size);
     const bool rlimit_allows =
         env.rlimit_ok &&
-        (env.rlimit_memlock_soft == kUnlimited || env.rlimit_memlock_soft >= table_bytes);
+        (env.rlimit_memlock_soft == kUnlimited || env.rlimit_memlock_soft >= aligned_req);
 
     if (!rlimit_allows) {
         plan.decision = TuneDecision::ApplyWillneedOnlyRlimitLow;
@@ -395,6 +390,9 @@ inline PleTuneResult apply_ple_mem_tune_with_env(void* ptr,
     const AlignedRange range = align_range_to_page(ptr, table_bytes, env.page_size);
     if (range.addr == nullptr || range.length == 0) {
         res.plan.decision = TuneDecision::InvalidRange;
+        res.plan.should_madvise_willneed = false;
+        res.plan.should_madvise_hugepage = false;
+        res.plan.should_mlock = false;
         res.note = "failed to page-align PLE mapping range";
         return res;
     }
@@ -426,14 +424,43 @@ inline PleTuneResult apply_ple_mem_tune_with_env(void* ptr,
             res.locked_bytes = range.length;
         } else {
             res.mlock_errno = errno;
+            const std::string err_msg = std::error_code(res.mlock_errno, std::generic_category()).message();
             char buf[256];
             std::snprintf(buf, sizeof(buf), "%s (mlock failed: errno=%d %s)",
-                          res.plan.note.c_str(), res.mlock_errno, std::strerror(res.mlock_errno));
+                          res.plan.note.c_str(), res.mlock_errno, err_msg.c_str());
             res.note = buf;
         }
     }
 
     return res;
+#endif
+}
+
+/// Best-effort raise of soft RLIMIT_MEMLOCK up to hard limit when needed (non-fatal if denied).
+inline void try_raise_rlimit_memlock(uint64_t required_bytes, LinuxMemEnv& env) noexcept {
+#if defined(__linux__)
+    if (!env.rlimit_ok || env.rlimit_memlock_soft == kUnlimited || env.rlimit_memlock_soft >= required_bytes)
+        return;
+    if (env.rlimit_memlock_hard <= env.rlimit_memlock_soft) return;
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) != 0) return;
+    struct rlimit up = rl;
+    if (rl.rlim_max == RLIM_INFINITY) {
+        up.rlim_cur = RLIM_INFINITY;
+    } else {
+        const rlim_t req = (required_bytes >= static_cast<uint64_t>(rl.rlim_max))
+                               ? rl.rlim_max
+                               : static_cast<rlim_t>(required_bytes);
+        if (req <= rl.rlim_cur) return;
+        up.rlim_cur = req;
+    }
+    if (::setrlimit(RLIMIT_MEMLOCK, &up) == 0) {
+        env.rlimit_memlock_soft =
+            (up.rlim_cur == RLIM_INFINITY) ? kUnlimited : static_cast<uint64_t>(up.rlim_cur);
+    }
+#else
+    (void)required_bytes;
+    (void)env;
 #endif
 }
 
@@ -446,7 +473,8 @@ inline PleTuneResult apply_ple_mem_tune(void* ptr,
         LinuxMemEnv empty_env;
         return apply_ple_mem_tune_with_env(ptr, table_bytes, empty_env, cfg);
     }
-    const LinuxMemEnv env = probe_linux_mem_env(paths);
+    LinuxMemEnv env = probe_linux_mem_env(paths);
+    try_raise_rlimit_memlock(detail::aligned_mlock_requirement(table_bytes, env.page_size), env);
     return apply_ple_mem_tune_with_env(ptr, table_bytes, env, cfg);
 }
 
@@ -465,3 +493,5 @@ inline bool unlock_ple_region(void* ptr, uint64_t table_bytes, uint64_t page_siz
 }
 
 }  // namespace strata::platform::linux_mem_tune
+
+#endif  // STRATA_PLATFORM_LINUX_MEM_TUNE_HPP
