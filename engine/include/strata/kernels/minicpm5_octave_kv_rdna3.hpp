@@ -102,6 +102,16 @@ struct MiniCPM5OctaveSpec {
     static constexpr uint64_t kCtx256K               = 262144ull;
     static constexpr uint64_t kCtx512K               = 524288ull;
 
+    // FWHT 128-dim butterfly geometry (log2(128) = 7 stages, O(D log D) = 896 ops vs 16384 naive matmul)
+    static constexpr uint32_t kFwhtStages128         = 7u;
+    static constexpr uint32_t kFwhtButterflyOps128   = kHeadDim * kFwhtStages128;  // 896
+    static constexpr uint32_t kNaiveMatmulOps128     = kHeadDim * kHeadDim;        // 16384
+
+    // Paged-KV block granularity for 256K / 512K eviction & promotion policy
+    static constexpr uint32_t kDefaultKvPageTokens   = 16u;
+    static constexpr uint32_t kSinkPages128          = kSinkTokens / kDefaultKvPageTokens;          // 8
+    static constexpr uint32_t kRecentPages2048       = kRecentWindowTokens / kDefaultKvPageTokens;  // 128
+
     // Compressed slot sizes per (token, kv_head) at head_dim = 128
     static constexpr uint32_t kPacked3BitBytes       = (kHeadDim * 3u) / 8u;  // 48 B
     static constexpr uint32_t kQjlSignBytes          = kHeadDim / 8u;         // 16 B
@@ -517,9 +527,15 @@ STRATA_MCPM5_OCTAVE_HD float det_sign(uint32_t seed, int idx) noexcept {
     return (x & 1u) ? -1.0f : 1.0f;
 }
 
-STRATA_MCPM5_OCTAVE_HD void fwht128_inplace(float* x) noexcept {
+// Fast Walsh-Hadamard Transform (FWHT) 128-dim in-place butterfly rotation:
+//   - log2(128) = 7 butterfly stages (h = 1, 2, 4, 8, 16, 32, 64)
+//   - O(D log D) = 896 add/sub ops vs 16384 ops for naive 128x128 matmul
+//   - 1 / sqrt(128) orthonormal scaling (involutive: H_128 * H_128 = I)
+STRATA_MCPM5_OCTAVE_HD void fwht_128_inplace(float* x) noexcept {
+    if (x == nullptr) return;
     constexpr int kN = static_cast<int>(MiniCPM5OctaveSpec::kHeadDim);
-    for (int h = 1; h < kN; h <<= 1) {
+    for (int stage = 0; stage < static_cast<int>(MiniCPM5OctaveSpec::kFwhtStages128); ++stage) {
+        const int h = 1 << stage;
         const int step = h << 1;
         for (int i = 0; i < kN; i += step) {
             for (int j = i; j < i + h; ++j) {
@@ -533,6 +549,14 @@ STRATA_MCPM5_OCTAVE_HD void fwht128_inplace(float* x) noexcept {
     for (int i = 0; i < kN; ++i) {
         x[i] *= kInvSqrtHeadDim128;
     }
+}
+
+STRATA_MCPM5_OCTAVE_HD void fwht_128_inverse_inplace(float* x) noexcept {
+    fwht_128_inplace(x);
+}
+
+STRATA_MCPM5_OCTAVE_HD void fwht128_inplace(float* x) noexcept {
+    fwht_128_inplace(x);
 }
 
 STRATA_MCPM5_OCTAVE_HD void rwht128_forward(
@@ -890,6 +914,359 @@ inline Head128VerificationResult verify_head128_polar35_roundtrip(
     res.relative_l2_error = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : 0.0;
     res.passed            = (res.cosine_similarity >= min_cosine_threshold);
     return res;
+}
+
+
+// ----------------------------------------------------------------------------
+// Host-Testable FWHT 128-Dim Orthogonality & Polar 3.0/3.5-Bit Roundtrip
+// ----------------------------------------------------------------------------
+struct Fwht128RoundtripResult {
+    float    max_abs_err       = 0.0f;
+    double   cosine_similarity = 0.0;
+    uint32_t butterfly_ops     = MiniCPM5OctaveSpec::kFwhtButterflyOps128;  // 896
+    uint32_t naive_matmul_ops  = MiniCPM5OctaveSpec::kNaiveMatmulOps128;    // 16384
+    bool     passed            = false;
+};
+
+inline Fwht128RoundtripResult verify_fwht_128_roundtrip(
+    const float* in_vec,
+    float max_err_threshold = 1e-5f) noexcept {
+    Fwht128RoundtripResult res{};
+    if (in_vec == nullptr) return res;
+
+    float buf[MiniCPM5OctaveSpec::kHeadDim];
+    for (uint32_t i = 0u; i < MiniCPM5OctaveSpec::kHeadDim; ++i) {
+        buf[i] = std::isfinite(in_vec[i]) ? in_vec[i] : 0.0f;
+    }
+    fwht_128_inplace(buf);
+    fwht_128_inverse_inplace(buf);
+
+    float max_err = 0.0f;
+    for (uint32_t i = 0u; i < MiniCPM5OctaveSpec::kHeadDim; ++i) {
+        const float err = std::fabs(buf[i] - in_vec[i]);
+        if (err > max_err) max_err = err;
+    }
+    res.max_abs_err       = max_err;
+    res.cosine_similarity = cosine_similarity_128(in_vec, buf);
+    res.passed            = std::isfinite(max_err) && (max_err <= max_err_threshold);
+    return res;
+}
+
+inline Head128VerificationResult verify_head128_polar30_roundtrip(
+    const float* in_vec,
+    double min_cosine_threshold = 0.980) noexcept {
+    Head128VerificationResult res{};
+    if (in_vec == nullptr) return res;
+
+    QuantizedVec128Polar30 qv{};
+    float recon[MiniCPM5OctaveSpec::kHeadDim];
+    quantize_head128_polar30(in_vec, qv);
+    dequantize_head128_polar30(qv, recon);
+
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    for (uint32_t i = 0u; i < MiniCPM5OctaveSpec::kHeadDim; ++i) {
+        const double diff = static_cast<double>(in_vec[i]) - static_cast<double>(recon[i]);
+        err2 += diff * diff;
+        ref2 += static_cast<double>(in_vec[i]) * static_cast<double>(in_vec[i]);
+    }
+    res.cosine_similarity = cosine_similarity_128(in_vec, recon);
+    res.mse               = err2 / static_cast<double>(MiniCPM5OctaveSpec::kHeadDim);
+    res.relative_l2_error = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : 0.0;
+    res.passed            = (res.cosine_similarity >= min_cosine_threshold);
+    return res;
+}
+
+struct Polar30And35RoundtripResult {
+    Fwht128RoundtripResult    fwht{};
+    Head128VerificationResult polar30{};
+    Head128VerificationResult polar35{};
+    bool                      passed = false;
+};
+
+inline Polar30And35RoundtripResult verify_polar_30_35_roundtrip(
+    const float* in_vec,
+    float max_fwht_err_threshold = 1e-5f,
+    double min_polar35_cosine = 0.994,
+    double min_polar30_cosine = 0.980) noexcept {
+    Polar30And35RoundtripResult res{};
+    if (in_vec == nullptr) return res;
+    res.fwht    = verify_fwht_128_roundtrip(in_vec, max_fwht_err_threshold);
+    res.polar30 = verify_head128_polar30_roundtrip(in_vec, min_polar30_cosine);
+    res.polar35 = verify_head128_polar35_roundtrip(in_vec, min_polar35_cosine);
+    res.passed  = res.fwht.passed && res.polar30.passed && res.polar35.passed;
+    return res;
+}
+
+// ----------------------------------------------------------------------------
+// 256K / 512K Paged-KV Block Eviction & Promotion Policy (Strictly Opt-In)
+// Preserves 128 sink tokens + 2048 recent window tokens; Delta-KLD = 0.0 when OFF
+// ----------------------------------------------------------------------------
+enum class KvBlockTier : uint8_t {
+    ProtectedSink     = 0,  // Tokens [0, 128) in F16/Q8_0 (never evicted/compressed)
+    ProtectedRecent   = 1,  // Tokens [seq_len - 2048, seq_len) in F16/Q8_0 (never evicted/compressed)
+    CompressedPolar35 = 2,  // Middle context compressed at Polar 3.5-bit (118 B/(tok*head))
+    CompressedPolar30 = 3,  // Cold middle context compressed at Polar 3.0-bit (100 B/(tok*head))
+    Evicted           = 4   // Evicted from resident VRAM pool
+};
+
+enum class KvBlockAction : uint8_t {
+    Keep               = 0,
+    PromoteToProtected = 1,
+    DemoteToPolar35    = 2,
+    DemoteToPolar30    = 3,
+    Evict              = 4
+};
+
+struct PagedKvBlockMeta {
+    uint32_t    block_id         = 0u;
+    uint64_t    start_token      = 0ull;
+    uint32_t    token_count      = MiniCPM5OctaveSpec::kDefaultKvPageTokens;
+    KvBlockTier tier             = KvBlockTier::ProtectedRecent;
+    uint64_t    last_access_step = 0ull;
+    float       attention_score  = 0.0f;
+    bool        pinned           = false;
+};
+
+struct PagedKvPolicyConfig {
+    bool                  enabled                   = false;  // Strictly default-OFF
+    uint64_t              target_ctx_tokens         = MiniCPM5OctaveSpec::kCtx256K;
+    uint32_t              block_tokens              = MiniCPM5OctaveSpec::kDefaultKvPageTokens;
+    uint32_t              sink_tokens               = MiniCPM5OctaveSpec::kSinkTokens;
+    uint32_t              recent_window_tokens      = MiniCPM5OctaveSpec::kRecentWindowTokens;
+    uint32_t              max_resident_blocks       = 0u;     // 0 = derive from target_ctx_tokens / block_tokens
+    KvCompressionMode     compressed_mode           = KvCompressionMode::OctavePolar3_5;
+    ProtectedWindowFormat protected_fmt             = ProtectedWindowFormat::F16;
+    float                 promotion_score_threshold = 0.25f;
+
+    static constexpr PagedKvPolicyConfig disabled() noexcept {
+        PagedKvPolicyConfig cfg{};
+        cfg.enabled = false;
+        return cfg;
+    }
+
+    static PagedKvPolicyConfig from_env(
+        uint64_t target_ctx_tokens = MiniCPM5OctaveSpec::kCtx256K,
+        KvCompressionMode compressed_mode = KvCompressionMode::OctavePolar3_5,
+        ProtectedWindowFormat protected_fmt = ProtectedWindowFormat::F16,
+        const char* env_override = nullptr) noexcept {
+        PagedKvPolicyConfig cfg{};
+        cfg.enabled           = is_minicpm5_octave_kv_enabled(env_override);
+        cfg.target_ctx_tokens = target_ctx_tokens;
+        cfg.compressed_mode   = compressed_mode;
+        cfg.protected_fmt     = protected_fmt;
+        cfg.max_resident_blocks =
+            static_cast<uint32_t>(target_ctx_tokens / static_cast<uint64_t>(cfg.block_tokens));
+        return cfg;
+    }
+
+    constexpr uint32_t effective_max_resident_blocks() const noexcept {
+        if (max_resident_blocks > 0u) return max_resident_blocks;
+        const uint32_t blk = (block_tokens > 0u) ? block_tokens : MiniCPM5OctaveSpec::kDefaultKvPageTokens;
+        return static_cast<uint32_t>(target_ctx_tokens / static_cast<uint64_t>(blk));
+    }
+};
+
+struct PagedKvPolicyStats {
+    uint32_t total_blocks            = 0u;
+    uint32_t protected_sink_blocks   = 0u;
+    uint32_t protected_recent_blocks = 0u;
+    uint32_t compressed_blocks       = 0u;
+    uint32_t promoted_blocks         = 0u;
+    uint32_t demoted_blocks          = 0u;
+    uint32_t evicted_blocks          = 0u;
+    uint64_t estimated_kv_bytes_33l  = 0ull;
+};
+
+inline constexpr bool is_block_protected_sink(
+    uint64_t start_token,
+    uint32_t token_count,
+    uint32_t sink_tokens = MiniCPM5OctaveSpec::kSinkTokens) noexcept {
+    if (token_count == 0u || sink_tokens == 0u) return false;
+    return start_token < static_cast<uint64_t>(sink_tokens);
+}
+
+inline constexpr bool is_block_protected_recent(
+    uint64_t start_token,
+    uint32_t token_count,
+    uint64_t seq_len,
+    uint32_t recent_window_tokens = MiniCPM5OctaveSpec::kRecentWindowTokens) noexcept {
+    if (token_count == 0u || seq_len == 0ull || recent_window_tokens == 0u) return false;
+    const uint64_t recent_start =
+        (seq_len > static_cast<uint64_t>(recent_window_tokens))
+            ? (seq_len - static_cast<uint64_t>(recent_window_tokens))
+            : 0ull;
+    const uint64_t block_end = start_token + static_cast<uint64_t>(token_count);
+    return block_end > recent_start;
+}
+
+inline constexpr bool is_block_protected(
+    uint64_t start_token,
+    uint32_t token_count,
+    uint64_t seq_len,
+    uint32_t sink_tokens = MiniCPM5OctaveSpec::kSinkTokens,
+    uint32_t recent_window_tokens = MiniCPM5OctaveSpec::kRecentWindowTokens) noexcept {
+    return is_block_protected_sink(start_token, token_count, sink_tokens) ||
+           is_block_protected_recent(start_token, token_count, seq_len, recent_window_tokens);
+}
+
+inline constexpr KvBlockAction classify_paged_kv_block(
+    const PagedKvBlockMeta& blk,
+    uint64_t seq_len,
+    const PagedKvPolicyConfig& cfg) noexcept {
+    if (!cfg.enabled) {
+        return KvBlockAction::Keep;  // Strictly opt-in: no-op when disabled
+    }
+    if (blk.tier == KvBlockTier::Evicted) {
+        return KvBlockAction::Keep;
+    }
+
+    const bool prot_sink   = is_block_protected_sink(blk.start_token, blk.token_count, cfg.sink_tokens);
+    const bool prot_recent = is_block_protected_recent(
+        blk.start_token, blk.token_count, seq_len, cfg.recent_window_tokens);
+
+    if (prot_sink || prot_recent || blk.pinned) {
+        if (blk.tier != KvBlockTier::ProtectedSink && blk.tier != KvBlockTier::ProtectedRecent) {
+            return KvBlockAction::PromoteToProtected;
+        }
+        return KvBlockAction::Keep;
+    }
+
+    // Non-protected middle-context block: promote if hot, otherwise compress
+    if (blk.attention_score >= cfg.promotion_score_threshold) {
+        if (blk.tier == KvBlockTier::CompressedPolar30 || blk.tier == KvBlockTier::CompressedPolar35) {
+            return KvBlockAction::PromoteToProtected;
+        }
+        return KvBlockAction::Keep;
+    }
+
+    const KvBlockTier target_tier =
+        (cfg.compressed_mode == KvCompressionMode::OctavePolar3_0)
+            ? KvBlockTier::CompressedPolar30
+            : KvBlockTier::CompressedPolar35;
+
+    if (blk.tier != target_tier) {
+        return (target_tier == KvBlockTier::CompressedPolar30)
+                   ? KvBlockAction::DemoteToPolar30
+                   : KvBlockAction::DemoteToPolar35;
+    }
+    return KvBlockAction::Keep;
+}
+
+inline PagedKvPolicyStats apply_paged_kv_eviction_promotion(
+    PagedKvBlockMeta* blocks,
+    uint32_t num_blocks,
+    uint64_t seq_len,
+    const PagedKvPolicyConfig& cfg) noexcept {
+    PagedKvPolicyStats stats{};
+    if (!cfg.enabled || blocks == nullptr || num_blocks == 0u) {
+        return stats;
+    }
+    stats.total_blocks = num_blocks;
+
+    // Pass 1: Enforce sink/recent protection, hot-block promotion, and middle-block compression
+    uint32_t resident_count = 0u;
+    for (uint32_t i = 0u; i < num_blocks; ++i) {
+        PagedKvBlockMeta& blk = blocks[i];
+        if (blk.tier == KvBlockTier::Evicted) {
+            continue;
+        }
+        const bool prot_sink   = is_block_protected_sink(blk.start_token, blk.token_count, cfg.sink_tokens);
+        const bool prot_recent = is_block_protected_recent(
+            blk.start_token, blk.token_count, seq_len, cfg.recent_window_tokens);
+
+        const KvBlockAction act = classify_paged_kv_block(blk, seq_len, cfg);
+        switch (act) {
+            case KvBlockAction::PromoteToProtected:
+                blk.tier = prot_sink ? KvBlockTier::ProtectedSink : KvBlockTier::ProtectedRecent;
+                ++stats.promoted_blocks;
+                break;
+            case KvBlockAction::DemoteToPolar35:
+                blk.tier = KvBlockTier::CompressedPolar35;
+                ++stats.demoted_blocks;
+                break;
+            case KvBlockAction::DemoteToPolar30:
+                blk.tier = KvBlockTier::CompressedPolar30;
+                ++stats.demoted_blocks;
+                break;
+            case KvBlockAction::Evict:
+                blk.tier = KvBlockTier::Evicted;
+                break;
+            case KvBlockAction::Keep:
+                if (prot_sink) blk.tier = KvBlockTier::ProtectedSink;
+                else if (prot_recent) blk.tier = KvBlockTier::ProtectedRecent;
+                break;
+        }
+        if (blk.tier != KvBlockTier::Evicted) {
+            ++resident_count;
+        }
+    }
+
+    // Pass 2: Evict lowest-priority non-protected blocks if over 256K/512K resident block cap
+    const uint32_t cap = cfg.effective_max_resident_blocks();
+    while (cap > 0u && resident_count > cap) {
+        uint32_t victim_idx = num_blocks;
+        for (uint32_t i = 0u; i < num_blocks; ++i) {
+            const PagedKvBlockMeta& blk = blocks[i];
+            if (blk.tier == KvBlockTier::Evicted || blk.pinned) continue;
+            if (is_block_protected(blk.start_token, blk.token_count, seq_len,
+                                   cfg.sink_tokens, cfg.recent_window_tokens)) {
+                continue;  // Never evict 128 sinks or 2048 recent tokens
+            }
+            if (victim_idx == num_blocks) {
+                victim_idx = i;
+            } else {
+                const PagedKvBlockMeta& cur = blocks[victim_idx];
+                if (blk.attention_score < cur.attention_score ||
+                    (blk.attention_score == cur.attention_score && blk.last_access_step < cur.last_access_step)) {
+                    victim_idx = i;
+                }
+            }
+        }
+        if (victim_idx == num_blocks) {
+            break;  // Only protected/pinned blocks remain
+        }
+        blocks[victim_idx].tier = KvBlockTier::Evicted;
+        --resident_count;
+    }
+
+    // Pass 3: Summarize final tier counts and 33-layer KV VRAM footprint
+    const uint64_t prot_bpt = static_cast<uint64_t>(MiniCPM5OctaveSpec::kCombinedKvLayers) *
+                              static_cast<uint64_t>(MiniCPM5OctaveSpec::kNumKvHeads) *
+                              static_cast<uint64_t>(protected_slot_bytes_per_head(cfg.protected_fmt));
+    const uint64_t p35_bpt  = static_cast<uint64_t>(MiniCPM5OctaveSpec::kCombinedKvLayers) *
+                              static_cast<uint64_t>(MiniCPM5OctaveSpec::kNumKvHeads) *
+                              static_cast<uint64_t>(MiniCPM5OctaveSpec::kSlotPolar35Bytes);
+    const uint64_t p30_bpt  = static_cast<uint64_t>(MiniCPM5OctaveSpec::kCombinedKvLayers) *
+                              static_cast<uint64_t>(MiniCPM5OctaveSpec::kNumKvHeads) *
+                              static_cast<uint64_t>(MiniCPM5OctaveSpec::kSlotPolar30Bytes);
+
+    for (uint32_t i = 0u; i < num_blocks; ++i) {
+        const PagedKvBlockMeta& blk = blocks[i];
+        const uint64_t toks = static_cast<uint64_t>(blk.token_count);
+        switch (blk.tier) {
+            case KvBlockTier::ProtectedSink:
+                ++stats.protected_sink_blocks;
+                stats.estimated_kv_bytes_33l += toks * prot_bpt;
+                break;
+            case KvBlockTier::ProtectedRecent:
+                ++stats.protected_recent_blocks;
+                stats.estimated_kv_bytes_33l += toks * prot_bpt;
+                break;
+            case KvBlockTier::CompressedPolar35:
+                ++stats.compressed_blocks;
+                stats.estimated_kv_bytes_33l += toks * p35_bpt;
+                break;
+            case KvBlockTier::CompressedPolar30:
+                ++stats.compressed_blocks;
+                stats.estimated_kv_bytes_33l += toks * p30_bpt;
+                break;
+            case KvBlockTier::Evicted:
+                ++stats.evicted_blocks;
+                break;
+        }
+    }
+    return stats;
 }
 
 }  // namespace minicpm5_octave_kv
