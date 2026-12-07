@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <numeric>
 #include <vector>
 
@@ -27,26 +26,12 @@ namespace strata {
 namespace kernels {
 namespace gemma4 {
 
-inline bool gemma4_moe_env_flag_is_one(const char* name) noexcept {
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
-    const bool on = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* env = std::getenv(name);
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
-#endif
-}
-
 inline bool is_gemma4_moe_rdna3_enabled() noexcept {
-    return gemma4_moe_env_flag_is_one("STRATA_GEMMA4_MOE_RDNA3");
+    return strata::common::env_flag_enabled("STRATA_GEMMA4_MOE_RDNA3");
 }
 
 inline bool is_gemma4_moe_dual_stream_enabled() noexcept {
-    return gemma4_moe_env_flag_is_one("STRATA_GEMMA4_MOE_DUAL_STREAM") ||
+    return strata::common::env_flag_enabled("STRATA_GEMMA4_MOE_DUAL_STREAM") ||
            strata::common::is_dual_stream_enabled();
 }
 

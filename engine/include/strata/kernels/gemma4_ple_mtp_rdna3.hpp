@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -22,26 +21,12 @@ namespace strata {
 namespace kernels {
 namespace gemma4 {
 
-inline bool gemma4_env_flag_is_one(const char* name) noexcept {
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
-    const bool on = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* env = std::getenv(name);
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
-#endif
-}
-
 inline bool is_gemma4_ple_fuse_enabled() noexcept {
-    return gemma4_env_flag_is_one("STRATA_GEMMA4_PLE_FUSE");
+    return strata::common::read_env_flag_default_off("STRATA_GEMMA4_PLE_FUSE");
 }
 
 inline bool is_gemma4_mtp_opt_enabled() noexcept {
-    return gemma4_env_flag_is_one("STRATA_GEMMA4_MTP_OPT");
+    return strata::common::read_env_flag_default_off("STRATA_GEMMA4_MTP_OPT");
 }
 
 enum class GemmaNextSpecKind : uint8_t {
