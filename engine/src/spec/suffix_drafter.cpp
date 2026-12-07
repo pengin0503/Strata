@@ -63,6 +63,79 @@ bool fit_column(const std::vector<long long>& v, ColFit& f) {
     }
     return false;
 }
+
+uint64_t trigram_key(int32_t a, int32_t b, int32_t c) {
+    const uint64_t ua = static_cast<uint32_t>(a);
+    const uint64_t ub = static_cast<uint32_t>(b);
+    const uint64_t uc = static_cast<uint32_t>(c);
+    return mix(ua * 0x9E3779B97F4A7C15ull ^ mix(ub + 0x632BE59BD9B4E019ull) ^ (uc << 1)) | 1ull;   // never 0
+}
+
+template <typename TokAt>
+int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
+                int min_match, int max_match, int max_k, int32_t* out, int& last_match) {
+    last_match = 0;
+    size_t best_end = 0;
+    int best_len = 0;
+    for (int w = 0; w < n_pos; ++w) {
+        const size_t p = pos[w];
+        if (p >= cur) continue;                             // the current suffix itself
+        int len = 0;
+        while (len < max_match && len <= static_cast<int>(p) &&
+               tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
+            ++len;
+        }
+        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+    }
+    if (best_len < min_match) return 0;
+    last_match = best_len;
+    int k = 0;
+    // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
+    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
+    return k;
+}
+
+template <typename TokAt>
+int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
+                    int min_match, int max_match, int cons_single, int max_k, int32_t* out, int& last_match) {
+    last_match = 0;
+    size_t ends[SuffixDrafter::WAYS];
+    int lens[SuffixDrafter::WAYS];
+    int m = 0;
+    for (int w = 0; w < n_pos; ++w) {
+        const size_t p = pos[w];
+        if (p >= cur) continue;
+        int len = 0;
+        while (len < max_match && len <= static_cast<int>(p) &&
+               tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
+            ++len;
+        }
+        if (len >= min_match) { ends[m] = p; lens[m] = len; ++m; }
+    }
+    if (m == 0) return 0;
+    int k = 0;
+    if (m >= 2) {
+        for (; k < max_k; ++k) {
+            const size_t a = ends[0] + 1 + static_cast<size_t>(k);
+            const size_t b = ends[1] + 1 + static_cast<size_t>(k);
+            if (a > cur || b > cur || tok_at(a) != tok_at(b)) break;
+            bool ok = true;
+            for (int j = 2; j < m && ok; ++j) {
+                const size_t c2 = ends[j] + 1 + static_cast<size_t>(k);
+                ok = c2 <= cur && tok_at(c2) == tok_at(a);
+            }
+            if (!ok) break;
+            out[k] = tok_at(a);
+        }
+        if (k > 0) { last_match = std::min(lens[0], lens[1]); return k; }
+    }
+    int best = 0;
+    for (int j = 1; j < m; ++j) if (lens[j] > lens[best]) best = j;
+    if (lens[best] < cons_single) return 0;
+    for (size_t q = ends[best] + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
+    last_match = lens[best];
+    return k;
+}
 }  // namespace
 
 int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, int32_t* out) {
@@ -184,9 +257,10 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
 }
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)) {
+    const size_t min_cap = std::max<size_t>(capacity_tokens, 16);
     size_t cap = 1;
-    while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
+    while (cap < min_cap * 2) cap <<= 1;                  // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
     mask_ = cap - 1;
     hist_.reserve(capacity_tokens);
@@ -216,8 +290,7 @@ void SuffixDrafter::reset() {
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
-    const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
-    return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
+    return trigram_key(hist_[end - 2], hist_[end - 1], hist_[end]);
 }
 
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
@@ -254,63 +327,25 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     const size_t cur = n - 1;
     const Slot* s = find_slot(key_at(cur), false);
     if (s == nullptr) return 0;
-    size_t best_end = 0;
-    int best_len = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;                             // the current suffix itself
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
-    }
-    if (best_len < min_match_) return 0;
-    last_match_ = best_len;
-    int k = 0;
-    // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    return k;
+    auto tok_at = [this](size_t idx) { return hist_[idx]; };
+    return match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
 }
 
 // the continuation the latest earlier occurrences of the current suffix agree on, or a single long match
 int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
-    if (n < 4 || max_k <= 0) return 0;
+    if (out == nullptr || n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
     const Slot* s = find_slot(key_at(cur), false);
     if (s == nullptr) return 0;
-    size_t ends[WAYS];
-    int lens[WAYS], m = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len >= min_match_) { ends[m] = p; lens[m] = len; ++m; }
-    }
-    if (m == 0) return 0;
-    int k = 0;
-    if (m >= 2) {
-        for (; k < max_k; ++k) {
-            const size_t a = ends[0] + 1 + k, b = ends[1] + 1 + k;
-            if (a > cur || b > cur || hist_[a] != hist_[b]) break;
-            bool ok = true;
-            for (int j = 2; j < m && ok; ++j) { const size_t c2 = ends[j] + 1 + k; ok = c2 <= cur && hist_[c2] == hist_[a]; }
-            if (!ok) break;
-            out[k] = hist_[a];
-        }
-        if (k > 0) { last_match_ = std::min(lens[0], lens[1]); return k; }
-    }
-    int best = 0;
-    for (int j = 1; j < m; ++j) if (lens[j] > lens[best]) best = j;
-    if (lens[best] < cons_single_) return 0;
-    for (size_t q = ends[best] + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    last_match_ = lens[best];
-    return k;
+    auto tok_at = [this](size_t idx) { return hist_[idx]; };
+    return match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_);
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_source_ = 0;
+    if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
     int nn = 0;
     int32_t nb[16];
     if (digit0_ >= 0) nn = numeric_progression_draft(hist_, digit0_, std::min(max_k, 16), nb);
@@ -349,14 +384,68 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 }
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
+    last_source_ = 0;
     if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
     if (extra == nullptr || n_extra <= 0) return propose(max_k, out);
-    // the index holds the history's trigrams only: appended without indexing, the extra tokens just form the suffix
+    // Non-mutating virtual view over hist_ ++ extra[0..n_extra-1]: never resizes or reallocates hist_.
     const size_t n0 = hist_.size();
-    hist_.insert(hist_.end(), extra, extra + n_extra);
-    const int k = propose(max_k, out);
-    hist_.resize(n0);
-    return k;
+    const size_t total = n0 + static_cast<size_t>(n_extra);
+    auto tok_at = [this, n0, extra](size_t idx) -> int32_t {
+        return idx < n0 ? hist_[idx] : extra[idx - n0];
+    };
+
+    int nn = 0;
+    int32_t nb[16];
+    if (digit0_ >= 0 && total >= 8) {
+        const size_t w = std::min<size_t>(total, 400);
+        const size_t start = total - w;
+        std::vector<int32_t> tail;
+        tail.reserve(w);
+        for (size_t i = start; i < total; ++i) tail.push_back(tok_at(i));
+        nn = numeric_progression_draft(tail, digit0_, std::min(max_k, 16), nb);
+    }
+
+    last_match_ = 0;
+    int nl = 0;
+    if (total >= 4) {
+        const size_t cur = total - 1;
+        const Slot* s = find_slot(trigram_key(tok_at(cur - 2), tok_at(cur - 1), tok_at(cur)), false);
+        if (s != nullptr) {
+            nl = cons_single_ > 0
+                     ? match_consensus(s->pos, s->n, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
+                     : match_plain(s->pos, s->n, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
+        }
+    }
+
+    if (nn > 0 && nn >= nl) {
+        std::copy(nb, nb + nn, out);
+        last_match_ = max_match_;
+        last_source_ = 2;
+        return nn;
+    }
+    if (nl > 0) last_source_ = 1;
+
+    if (shadow_sam_on_ && total >= static_cast<size_t>(min_match_ + 1) && !(nl >= max_k && last_match_ >= 12)) {
+        if (!sam_holder_) sam_holder_ = std::make_shared<SamHolder>();
+        if (sam_synced_ > n0) {
+            sam_holder_->sam.reset();
+            sam_synced_ = 0;
+        }
+        if (sam_synced_ < n0) {
+            sam_holder_->sam.append(hist_.data() + sam_synced_, n0 - sam_synced_);
+            sam_synced_ = n0;
+        }
+        int32_t sb[32];
+        int sm = 0;
+        const int ns = sam_holder_->sam.propose_after(extra, n_extra, std::min(max_k, 32), sb, &sm);
+        if (sm >= min_match_ && ns > 0 && (nl == 0 || sm > last_match_ || (sm == last_match_ && ns > nl))) {
+            std::copy(sb, sb + ns, out);
+            last_match_ = sm;
+            last_source_ = 3;
+            return ns;
+        }
+    }
+    return nl;
 }
 
 }  // namespace strata::spec

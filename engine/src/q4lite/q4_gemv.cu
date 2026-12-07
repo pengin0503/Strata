@@ -6,7 +6,7 @@
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
 #include "ling32_dev.cuh"
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 static __device__ __forceinline__ float q4_ldcg(const float* p) { return __builtin_nontemporal_load(p); }
 #else
 static __device__ __forceinline__ float q4_ldcg(const float* p) { return __ldcg(p); }
@@ -15,10 +15,21 @@ static __device__ __forceinline__ float q4_ldcg(const float* p) { return __ldcg(
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::q4lite::gpu {
 
 namespace {
+
+#if defined(STRATA_USE_HIP)
+inline bool gemv_nt_hip_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_GEMV_NT_HIP");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+#endif
 
 template <int WPR, int UNR, int NT>
 __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
@@ -258,14 +269,16 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
     if constexpr (NT <= 4) {
 #if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
-            const int nsb_hip = K / 256;
-            if (nsb_hip >= 16 && rows >= 1024) {
-                k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
-                return;
-            }
-            if (rows >= 4096 && nsb_hip >= 4 && nsb_hip < 16) {
-                k_s8_nt<2, NT, 2, true><<<(rows + 3) / 4, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
-                return;
+            if (gemv_nt_hip_enabled()) {
+                const int nsb_hip = K / 256;
+                if (nsb_hip >= 16 && rows >= 1024) {
+                    k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+                    return;
+                }
+                if (rows >= 4096 && nsb_hip >= 4 && nsb_hip < 16) {
+                    k_s8_nt<2, NT, 2, true><<<(rows + 3) / 4, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
+                    return;
+                }
             }
         }
 #endif
@@ -288,14 +301,16 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
     if constexpr (NT <= 4) {
 #if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
-            const int nsb_hip = K / 256;
-            if (nsb_hip >= 16 && rows >= 1024) {
-                k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
-                return;
-            }
-            if (rows >= 4096 && nsb_hip >= 4 && nsb_hip < 16) {
-                k_s8_nt<2, NT, 2, false><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
-                return;
+            if (gemv_nt_hip_enabled()) {
+                const int nsb_hip = K / 256;
+                if (nsb_hip >= 16 && rows >= 1024) {
+                    k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+                    return;
+                }
+                if (rows >= 4096 && nsb_hip >= 4 && nsb_hip < 16) {
+                    k_s8_nt<2, NT, 2, false><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+                    return;
+                }
             }
         }
 #endif
@@ -346,7 +361,7 @@ __device__ __forceinline__ void row_dot_s8f(const uint8_t* __restrict__ rowp, in
     }
 }
 
-template <int NT>
+template <int NT, bool FUSED = true>
 __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
     const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
     int rows, int K, const float* __restrict__ act, int N,
@@ -379,8 +394,10 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
                     tmp[static_cast<size_t>(t0 + t) * rows + row] = siluf_sw(ag[t]) * au[t];
         }
     }
-    __shared__ int is_last;
+    if constexpr (!FUSED) return;
     const int slot = blockIdx.y * (rows >> 7) + tile;
+    if (slot < 0 || slot >= kSwFwhtMaxSlots) return;
+    __shared__ int is_last;
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
@@ -401,17 +418,46 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
     if (threadIdx.x == 0) g_sw_fwht_ctr[slot] = 0u;
 }
 
+__global__ void __launch_bounds__(128) k_fwht128_tile(
+    const float* __restrict__ tmp, int rows, int N,
+    float* __restrict__ out, int out_stride) {
+    const int warp  = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int tile  = blockIdx.x * 4 + warp;
+    const int tiles = rows >> 7;
+    const int t     = blockIdx.y;
+    if (tile >= tiles || t >= N) return;
+    const float* src = tmp + static_cast<size_t>(t) * rows + tile * 128 + lane * 4;
+    float v[4] = { q4_ldcg(src + 0), q4_ldcg(src + 1), q4_ldcg(src + 2), q4_ldcg(src + 3) };
+    strata::ling32::gpu::dev::fwht128_warp(v, lane);
+    *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * out_stride + tile * 128 + lane * 4) =
+        make_float4(v[0], v[1], v[2], v[3]);
+}
+
 }  // namespace
 
 void gemv2_swiglu_fwht128_s8(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const float* act, int N,
                              float* tmp, float* out, int out_stride, cudaStream_t s) {
+    if (N <= 0 || rows <= 0) return;
     const int tiles = rows >> 7;
-    if (N <= 1)
-        k_gemv2_swiglu_fwht128_s8<1><<<dim3(tiles * kSwFwhtBpt, N), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
-    else if (N <= 4)
-        k_gemv2_swiglu_fwht128_s8<4><<<dim3(tiles * kSwFwhtBpt, (N + 3) / 4), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
-    else
-        k_gemv2_swiglu_fwht128_s8<8><<<dim3(tiles * kSwFwhtBpt, (N + 7) / 8), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+    if (tiles <= 0) return;
+    const int grid_y = (N <= 1) ? N : ((N <= 4) ? (N + 3) / 4 : (N + 7) / 8);
+    const bool can_fuse = static_cast<int64_t>(tiles) * grid_y <= kSwFwhtMaxSlots;
+    if (can_fuse) {
+        if (N <= 1)
+            k_gemv2_swiglu_fwht128_s8<1, true><<<dim3(tiles * kSwFwhtBpt, grid_y), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        else if (N <= 4)
+            k_gemv2_swiglu_fwht128_s8<4, true><<<dim3(tiles * kSwFwhtBpt, grid_y), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        else
+            k_gemv2_swiglu_fwht128_s8<8, true><<<dim3(tiles * kSwFwhtBpt, grid_y), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+    } else {
+        if (N <= 1)
+            k_gemv2_swiglu_fwht128_s8<1, false><<<dim3(tiles * kSwFwhtBpt, grid_y), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        else if (N <= 4)
+            k_gemv2_swiglu_fwht128_s8<4, false><<<dim3(tiles * kSwFwhtBpt, grid_y), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        else
+            k_gemv2_swiglu_fwht128_s8<8, false><<<dim3(tiles * kSwFwhtBpt, grid_y), 128, 0, s>>>(Wg, Wu, rows, K, act, N, tmp, out, out_stride);
+        k_fwht128_tile<<<dim3((tiles + 3) / 4, N), 128, 0, s>>>(tmp, rows, N, out, out_stride);
+    }
 }
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {

@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 __device__ __forceinline__ float __ldcg(const float* p) { return __builtin_nontemporal_load(p); }   // HIP has no __ldcg: a cache-global load
 #endif
 
@@ -24,11 +24,26 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const float* __restrict__ x, int D, int lane, bool fast) {
     float acc = 0.0f;
     if (fast && D == 2048) {   // STRATA_Q4_D_ROUTER (default on, =0 off): all 16 weight and 16 activation float4 loads in flight before the first use; the same arithmetic in the same order
+#if defined(__HIP_DEVICE_COMPILE__)
+        // Stage 4 float4 pairs per chunk (32 VGPRs live instead of 128) to avoid gfx1101 Wave32 VGPR spills while preserving exact FMA order.
+#pragma unroll 1
+        for (int base = 0; base < 16; base += 4) {
+            float4 a[4], b[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                a[k] = reinterpret_cast<const float4*>(w)[lane + 32 * (base + k)];
+                b[k] = reinterpret_cast<const float4*>(x)[lane + 32 * (base + k)];
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+        }
+#else
         float4 a[16], b[16];
 #pragma unroll
         for (int k = 0; k < 16; ++k) { a[k] = reinterpret_cast<const float4*>(w)[lane + 32 * k]; b[k] = reinterpret_cast<const float4*>(x)[lane + 32 * k]; }
 #pragma unroll
         for (int k = 0; k < 16; ++k) acc += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+#endif
         return warp_sum(acc);
     }
     for (int i = lane; i < D / 4; i += 32) {
@@ -42,6 +57,9 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                 float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
     __shared__ int is_last;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ float s_chosen[16];
+#endif
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
     logits += static_cast<size_t>(tok) * E;
@@ -83,6 +101,44 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+#if defined(__HIP_DEVICE_COMPILE__)
+    float csum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1.0f;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = i * 32 + lane;
+            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+        }
+        float mv = bv;
+        int mi = bi;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0) {
+            out_idx[k] = mi;
+            s_chosen[k] = mv;
+        }
+        csum += mv;
+        if ((mi & 31) == lane) {
+            const int bucket = mi >> 5;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == bucket) p[i] = -1.0f;
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int k = 0; k < top_k; ++k) {
+            out_w[k] = norm_topk ? s_chosen[k] / csum : s_chosen[k];
+        }
+        *ctr = 0;
+    }
+#else
     float chosen[16];
     int cidx[16];
     float csum = 0.0f;
@@ -114,6 +170,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         }
         *ctr = 0;
     }
+#endif
 }
 
 // rows_each rows of A then rows_each rows of B (both [rows_each, D] fp32) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.
@@ -136,6 +193,9 @@ template <int NT>
 __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
                                                   float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
     __shared__ int is_last;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ float s_chosen[NT][16];
+#endif
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
@@ -203,6 +263,44 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+#if defined(__HIP_DEVICE_COMPILE__)
+    float csum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1.0f;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = i * 32 + lane;
+            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+        }
+        float mv = bv;
+        int mi = bi;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0) {
+            oidx[k] = mi;
+            s_chosen[tok][k] = mv;
+        }
+        csum += mv;
+        if ((mi & 31) == lane) {
+            const int bucket = mi >> 5;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == bucket) p[i] = -1.0f;
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int k = 0; k < top_k; ++k) {
+            ow[k] = norm_topk ? s_chosen[tok][k] / csum : s_chosen[tok][k];
+        }
+        if (tok == 0) *ctr = 0;
+    }
+#else
     float chosen[16];
     int cidx[16];
     float csum = 0.0f;
@@ -234,21 +332,26 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
         }
         if (tok == 0) *ctr = 0;
     }
+#endif
 }
 
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+    static const bool router_n_opt_in = [] { const char* e = std::getenv("STRATA_Q4_ROUTER_N"); return e != nullptr && e[0] == '1' && e[1] == '\0'; }();
     const int ntk = norm_topk ? 1 : 0;
-    switch (N) {
-    case 2: k_router_n<2><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    case 3: k_router_n<3><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    case 4: k_router_n<4><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    case 5: k_router_n<5><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    case 6: k_router_n<6><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    case 7: k_router_n<7><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    case 8: k_router_n<8><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
-    default: k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast); return;
+    if (fast && router_n_opt_in) {
+        switch (N) {
+        case 2: k_router_n<2><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 3: k_router_n<3><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 4: k_router_n<4><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 5: k_router_n<5><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 6: k_router_n<6><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 7: k_router_n<7><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        case 8: k_router_n<8><<<E / 8 + 1, 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr); return;
+        default: break;
+        }
     }
+    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, ntk, logits, sg, idx, w, ctr, fast);
 }
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {

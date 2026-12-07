@@ -564,18 +564,20 @@ cat <<EOF
 
 # 3) Launch RX 7800 XT Linux ROCm server:
 ./tools/SERVE-RX7800XT-LINUX.sh \\
-  --model-shard1 "${CORE_LOCAL_PATH}" \\
-  --ple-path "${PLE_LOCAL_PATH}" \\
+  --profile 256k-coding \\
+  --model "${CORE_LOCAL_PATH}" \\
+  --ngram "${PLE_LOCAL_PATH}"
 EOF
 
 if [[ ${SKIP_JA_HEAD} -eq 0 ]]; then
   cat <<EOF
-  --native-head-gguf "${JA_HEAD_LOCAL_PATH}" \\
-  --use-full-ram-ple
-EOF
-else
-  cat <<EOF
-  --use-full-ram-ple
+
+# 3b) Launch Japanese-optimized server (output-head-ja-cond-a20-q6_k.gguf):
+./tools/SERVE-RX7800XT-LINUX.sh \\
+  --profile japanese-chat \\
+  --model "${CORE_LOCAL_PATH}" \\
+  --ngram "${PLE_LOCAL_PATH}" \\
+  --native-head "${JA_HEAD_LOCAL_PATH}"
 EOF
 fi
 
