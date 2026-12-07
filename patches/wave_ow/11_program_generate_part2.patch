@@ -1,0 +1,431 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -15210,6 +15210,13 @@ int main(int argc, char** argv) {
+         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+         const bool all_experts_resident = !host_res.empty() &&
+             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
++        const bool may_evict_experts = strata::core::kv_grow_may_evict_experts(
++            all_experts_resident, kvg.on, kvg.from_cache, xcache.segmented(), kvg.opt_in.refill_hetero);
++        auto adapt_live_due = [&](bool armed) -> bool {
++            if (!kvg.opt_in.refill_hetero) return armed;
++            return strata::core::kv_grow_should_run_adapt(
++                armed, strata::core::kv_grow_all_resident_now(host_res.data(), host_res.size()), true);
++        };
+         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
+         // HIP gfx1200/gfx1201 where it applied, and users reported lower quality).  A missed expert that every token of a verify window routes at the rank or
+         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
+@@ -15277,10 +15284,10 @@ int main(int argc, char** argv) {
+                 }
+             }
+         }
+-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
++        if (o.adapt_every > 0 && o.adapt_swaps > 0 && may_evict_experts && live_gpu_slots > 0)
+             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+         PcieAuto pcie_auto;
+-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
++        if (o.pcie_frac_auto && may_evict_experts && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+             const auto& pl = strata::kernels::cpu::expert_layout();
+             double sum = 0.0;
+             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
+@@ -15292,7 +15299,7 @@ int main(int argc, char** argv) {
+         // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
+         // rate, on both parities' routing (the pipelined loop's second verifier).
+         auto pcie_auto_step = [&](double& req_pcie_frac) {
+-            if (!pcie_auto.on) return;
++            if (!adapt_live_due(pcie_auto.on)) return;
+             double tc_us = 0.0, rate = 0.0;
+             const double nf = req_pcie_frac == o.pcie_frac
+                                   ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
+@@ -15370,7 +15377,7 @@ int main(int argc, char** argv) {
+         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
+         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
+         std::vector<double> heat;
+-        if (!o.expert_profile_save.empty() && !all_experts_resident) {
++        if (!o.expert_profile_save.empty() && may_evict_experts) {
+             if (drive.d.usage.empty() || host_res.empty())
+                 std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
+                                      "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
+@@ -15729,7 +15736,7 @@ int main(int argc, char** argv) {
+                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                     main_live = true;
+                     host_res[out] = strata::core::kNotResident;
+-                    srcp->prefetch(s.layer, s.out);
++                    if (!src.complement_ready()) srcp->prefetch(s.layer, s.out);
+                     pending.emplace_back((int32_t) in, slot);
+                     if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                     continue;
+@@ -15745,7 +15752,7 @@ int main(int argc, char** argv) {
+                 if (gs) gs->adapt_live = true;
+                 else main_live = true;
+                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
++                if (!src.complement_ready()) srcp->prefetch(s.layer, s.out);   // skip file prefetch when 0-SSD RAM-resident
+                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                 if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
+                     (agate.hland != nullptr
+@@ -16076,7 +16083,7 @@ int main(int argc, char** argv) {
+                 if (a_err.load()) return false;
+                 switch (astate) {
+                 case AState::Idle:
+-                    if (drain || a_win - a_last < (int64_t) o.adapt_every) return true;
++                    if (drain || !adapt_live_due(true) || a_win - a_last < (int64_t) o.adapt_every) return true;
+                     a_last = a_win;
+                     ++a_rounds;
+                     a_t0 = Clock::now();
+@@ -16234,7 +16241,13 @@ int main(int argc, char** argv) {
+         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
+         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
+         auto save_profile = [&](const char* why) {
+-            if (heat.empty()) return;
++            const bool all_res_now = kvg.opt_in.refill_hetero
++                ? strata::core::kv_grow_all_resident_now(host_res.data(), host_res.size())
++                : false;
++            const bool any_heat = kvg.opt_in.refill_hetero &&
++                std::any_of(heat.begin(), heat.end(), [](double h) { return h > 0.0; });
++            if (!strata::core::kv_grow_should_save_profile(!heat.empty(), all_res_now, any_heat, kvg.opt_in.refill_hetero))
++                return;
+             std::vector<uint8_t> resident(host_res.size(), 0);
+             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
+             for (const auto& p : pending) resident[(size_t) p.first] = 1;
+@@ -16362,7 +16375,10 @@ int main(int argc, char** argv) {
+             size_t free_b = 0, total_b = 0;
+             cudaMemGetInfo(&free_b, &total_b);
+             // STRATA_VRAM_FREE=device: the whole card's figure when it is the smaller one (the same value otherwise)
+-            free_b = std::min(free_b, strata::core::device_free_bytes());
++#if defined(_WIN32) && defined(STRATA_USE_HIP)
++            if (!strata::core::wddm_anti_sawtooth_enabled())
++#endif
++                free_b = std::min(free_b, strata::core::device_free_bytes());
+             // below ~256 MiB a later allocation (a first-used window's buffers, the desktop, another program) can make
+             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
+             const int64_t free_mib = (int64_t) (free_b >> 20);
+@@ -16699,11 +16715,22 @@ int main(int argc, char** argv) {
+         strata::spec::DraftPolicy::ChainState chain_st;
+         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
+         policy.set_robust(spec_cost);
+-        if (spec_cost && use_mtp)
++        const double mtp_cum_thresh = strata::spec::mtp_cum_p();
++        double mtp_cum_surv = 1.0;
++        if ((spec_cost || mtp_cum_thresh > 0.0) && use_mtp)
+             mtp.set_chain_rule([&](int idx, float pj) {
+-                const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
+-                chain_rows = chain_st.best_rows;
+-                return k;
++                bool keep = true;
++                if (mtp_cum_thresh > 0.0) {
++                    if (idx == 0) mtp_cum_surv = 1.0;
++                    mtp_cum_surv *= strata::spec::sanitize_draft_prob(pj);
++                    if (mtp_cum_surv < mtp_cum_thresh) keep = false;
++                }
++                if (spec_cost) {
++                    const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
++                    chain_rows = chain_st.best_rows;
++                    keep = keep && k;
++                }
++                return keep;
+             });
+         policy.set_sizes(lookup_size_mask(o));
+         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
+@@ -17532,7 +17559,7 @@ int main(int argc, char** argv) {
+                 bool ok = true;
+                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
+             } adapt_run;
+-            if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
++            if (adapt_live_due(!drive.d.usage.empty()) && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty()) {
+                 auto usnap = snapshot_usage();
+                 adapt_run.th = std::thread([&, u = std::move(usnap)] { adapt_run.ok = adapt(u); });
+             }
+@@ -19104,6 +19131,8 @@ int main(int argc, char** argv) {
+             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
+             // only).  Absent keys keep today's behavior: greedy, no penalties.
+             float req_temperature = 0.0f, req_top_p = 1.0f;
++            float req_think_temp = -1.0f, req_answer_temp = -1.0f;
++            int32_t req_think_start_id = strata::core::kQwen4ThinkStartId, req_think_end_id = strata::core::kQwen4ThinkEndId;
+             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
+             unsigned long long req_seed = 0;
+             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
+@@ -19178,6 +19207,10 @@ int main(int argc, char** argv) {
+                         }
+                     }
+                     else if (key == "temperature") req_temperature = fv;
++                    else if (key == "think_temp") req_think_temp = fv;
++                    else if (key == "answer_temp") req_answer_temp = fv;
++                    else if (key == "think_start_id") req_think_start_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
++                    else if (key == "think_end_id") req_think_end_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "top_p") req_top_p = fv;
+                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
+                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
+@@ -19227,6 +19260,17 @@ int main(int argc, char** argv) {
+                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
+                 continue;
+             }
++            if (!script_ban_bias.empty()) {
++                if (req_bias.empty()) {
++                    req_bias = script_ban_bias;
++                } else {
++                    for (size_t i = 0; i < req_bias.size() && i < script_ban_bias.size(); ++i) {
++                        if (std::isinf(script_ban_bias[i]) && script_ban_bias[i] < 0.0f) {
++                            req_bias[i] = script_ban_bias[i];
++                        }
++                    }
++                }
++            }
+             // per-request sampling for the verify window's head (greedy when temperature is absent)
+             auto request_sampling = [&]() {
+                 strata::kernels::SamplerParams s;
+@@ -20344,9 +20388,8 @@ int main(int argc, char** argv) {
+             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
+             if (kvg.on) {
+                 kv_quiesce();
+-                // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
+-                static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
+-                if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
++                // STRATA_KV_GROW_HOLD=1 (opt-in, default OFF): keep the K/V as long as the longest parked conversation.
++                if (!kvg_trim(n + 256, conversations.longest_tokens())) {
+                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
+                     std::fflush(stdout);
+                     return 1;
+@@ -20903,13 +20946,19 @@ int main(int argc, char** argv) {
+                 const int64_t floor_t = Prefill::stream_all_min_tokens();
+                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
+                                      !o.prefill_head_alias && o.batch <= 1;
++                const char* lend_guard_env = std::getenv("STRATA_KV_GROW_COLD_VICTIM");
++                const bool opt_lend_guard = (lend_guard_env != nullptr && lend_guard_env[0] == '1');
+                 for (PfPart& p : pf_parts) {
+                     if (p.first < 0) continue;
++                    const int64_t min_first = opt_lend_guard
++                        ? strata::core::kv_lend_min_first(g_lend_keep, kvg.on && kvg.from_cache && p.cache == &xcache, kvg.lo, kvg.top)
++                        : g_lend_keep;
+                     if (!p.lent.empty()) {
+                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
+                         // chunk needs when it is read in the loan's own chunks
+-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+-                                                         : want <= p.lent_chunk) continue;
++                        if (p.first_now >= min_first &&
++                            (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
++                                                          : want <= p.lent_chunk)) continue;
+                         // ONLY this participant's loan goes back: `refill` would return the other participants'
+                         // loans too, and their buffers are still laid out in their caches - marking those slots
+                         // resident again would hand the next window a prompt buffer in place of an expert
+@@ -20942,7 +20991,7 @@ int main(int argc, char** argv) {
+                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
+                             const int64_t eq_tail = tail_for(eq_w);
+                             const int64_t eq_need = part_slots(p, eq_w, eq_tail);
+-                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - (int64_t) g_lend_keep)) {
++                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - min_first)) {
+                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
+                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
+                                              (long long) want_p, (long long) eq_w);
+@@ -20953,12 +21002,12 @@ int main(int argc, char** argv) {
+                             }
+                         }
+ #endif
+-                        while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
++                        while ((need_p <= 0 || need_p + min_first > p.cache->slots()) && want_p > 256) {
+                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                             tail_p = tail_for(want_p);
+                             need_p = part_slots(p, want_p, tail_p);
+                         }
+-                        if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
++                        if (need_p <= 0 || need_p + min_first > p.cache->slots()) {
+                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
+                             return false;
+                         }
+@@ -21695,7 +21744,15 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+             // per-request sampling for the verify window's head (greedy when temperature is absent)
++            strata::core::PhaseSamplingState req_phase = (req_think_temp >= 0.0f || req_answer_temp >= 0.0f)
++                ? strata::core::PhaseSamplingState::from_params(req_think_temp, req_answer_temp, req_temperature, req_think_start_id, req_think_end_id)
++                : strata::core::PhaseSamplingState::from_env();
++            if (req_phase.enabled) req_phase.init_from_prompt(ids.data(), ids.size());
+             strata::kernels::SamplerParams req_sp = request_sampling();
++            if (req_phase.enabled) {
++                const float pt = req_phase.effective_temp(req_sp.temperature);
++                req_sp.temperature = pt; req_sp.greedy = (pt <= 0.0f);
++            }
+             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+                 std::printf("ERR %s\n", err.c_str());
+                 return 1;
+@@ -22331,7 +22388,7 @@ int main(int argc, char** argv) {
+                     }
+                     if (pl_adapt_thr.joinable()) return true;   // still adapting
+                     pl_apply();
+-                    if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
++                    if (adapt_live_due(!drive.d.usage.empty()) && o.adapt_every > 0 && (rounds % o.adapt_iv(rounds)) == 0 && pending.empty() &&
+                         !exch_wait) {
+                         auto usnap = snapshot_usage();
+                         pl_adapt_done = false;
+@@ -22986,6 +23043,9 @@ int main(int argc, char** argv) {
+                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                         T = strata::spec::choose_window(wr);
++                        if (!first_window && use_mtp && !req_df2 && mtp_cum_thresh > 0.0) {
++                            T = std::min(T, strata::spec::choose_cum_mtp_window(dprob.data(), S_mtp, mtp_cum_thresh));
++                        }
+                     }
+                     if (first_window) T = merge_T > 0 ? merge_T : 1;
+                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
+@@ -23326,6 +23386,8 @@ int main(int argc, char** argv) {
+                                                        outv.data(), [&](int32_t y) {
+                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                     }) - 1;
++                if (req_phase.enabled && !merged)
++                    a = req_phase.bound_accepted(a + 1, outv.data()) - 1;
+                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+                 if (!from_sfx && !first_window)
+@@ -23338,7 +23400,7 @@ int main(int argc, char** argv) {
+                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                 bool adapt_ok = true;
+                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
+-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
++                if (adapt_live_due(!drive.d.usage.empty()) && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                     auto usnap = snapshot_usage();
+                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                 }
+@@ -23388,9 +23450,15 @@ int main(int argc, char** argv) {
+                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
+                 first_window = false;
+                 bool eos = false;
++                bool phase_flipped = false;
+                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
+                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
++                    if (req_phase.enabled && req_phase.observe_token(outv[(size_t) i])) phase_flipped = true;
++                    static const bool phase_adapt_on = [] { const char* e = std::getenv("STRATA_PHASE_ADAPT"); return e != nullptr && e[0] == '1' && e[1] == '\0'; }();
++                    if (phase_adapt_on && (int64_t) outv[(size_t) i] == (req_hold_id >= 0 ? req_hold_id : (int64_t) strata::core::kQwen4ThinkEndId)) {
++                        for (float& uv : drive.d.usage) uv *= 0.35f;
++                    }
+                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
+                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                     strata::core::progress_beat();
+@@ -23400,6 +23468,13 @@ int main(int argc, char** argv) {
+                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                 }
+                 std::fflush(stdout);
++                if (phase_flipped && req_phase.enabled) {
++                    const float pt = req_phase.effective_temp(req_temperature);
++                    req_sp.temperature = pt; req_sp.greedy = (pt <= 0.0f);
++                    ver.set_sampling(req_sp);
++                    if (pipe) ver_b.set_sampling(req_sp);
++                    if (use_mtp) mtp.set_draft_sampling(req_sp);
++                }
+                 ++rounds;
+                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
+                 const Clock::time_point tw2 = Clock::now();
+@@ -23441,7 +23516,7 @@ int main(int argc, char** argv) {
+                 }
+                 // the session's choice of the adaptive tier (adapt_async_default.hpp): ~64 windows on the blocking tier, then
+                 // ~64 on the asynchronous one if the swaps held the windows up, kept only if the decode got faster
+-                if (!asw_skip && (asw.phase() == strata::core::AdaptAsyncSelf::Phase::Measure || asw.trialing())) {
++                if (!asw_skip && adapt_live_due(asw.phase() == strata::core::AdaptAsyncSelf::Phase::Measure || asw.trialing())) {
+                     const bool was_trial = asw.trialing();
+                     const double asw_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
+                     const auto act = asw.window(asw_ms, asw_wait_ms, a + 1);
+@@ -24720,7 +24795,14 @@ int main(int argc, char** argv) {
+         // position and recording only from `n_prompt - 1` onward is what keeps the two cases from needing
+         // separate handling - and the version that "obviously" only samples after the prompt loses exactly one
+         // token's worth of conditioning.
+-        if (pos >= n_prompt - 1) produced.push_back(next);
++        if (pos >= n_prompt - 1) {
++            produced.push_back(next);
++            if (cli_phase.enabled && cli_phase.observe_token(next)) {
++                const float pt = cli_phase.effective_temp(o.temperature);
++                sp.temperature = pt;
++                sp.greedy = (pt <= 0.0f);
++            }
++        }
+         if ((int64_t) produced.size() >= o.max_new) break;
+         if (o.stop_eos && pos >= n_prompt - 1 &&
+             std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
+@@ -24816,6 +24898,10 @@ int main(int argc, char** argv) {
+         }
+         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
+         mem_mark("the verifier and the drafter's binding");
++        if (!script_ban_bias.empty() && !ver.set_logit_bias(script_ban_bias, err)) {
++            std::fprintf(stderr, "strata generate: --script-ban-file: %s\n", err.c_str());
++            return 1;
++        }
+         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+         ver.set_split(o.spec_split);
+@@ -25061,7 +25147,7 @@ int main(int argc, char** argv) {
+                     return false;
+                 }
+                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
++                if (!src.complement_ready()) srcp->prefetch(s.layer, s.out);   // skip file prefetch when 0-SSD RAM-resident
+                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+             }
+@@ -25167,11 +25253,22 @@ int main(int argc, char** argv) {
+             }
+         }
+         policy.set_robust(spec_cost);
+-        if (spec_cost && use_mtp)
++        const double mtp_cum_thresh = strata::spec::mtp_cum_p();
++        double mtp_cum_surv = 1.0;
++        if ((spec_cost || mtp_cum_thresh > 0.0) && use_mtp)
+             mtp.set_chain_rule([&](int idx, float pj) {
+-                const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
+-                chain_rows = chain_st.best_rows;
+-                return k;
++                bool keep = true;
++                if (mtp_cum_thresh > 0.0) {
++                    if (idx == 0) mtp_cum_surv = 1.0;
++                    mtp_cum_surv *= strata::spec::sanitize_draft_prob(pj);
++                    if (mtp_cum_surv < mtp_cum_thresh) keep = false;
++                }
++                if (spec_cost) {
++                    const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
++                    chain_rows = chain_st.best_rows;
++                    keep = keep && k;
++                }
++                return keep;
+             });
+         policy.set_sizes(lookup_size_mask(o));
+         std::vector<int32_t> sbuf((size_t) o.spec, 0);
+@@ -25315,6 +25412,9 @@ int main(int argc, char** argv) {
+                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
+                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                 T = strata::spec::choose_window(wr);
++                if (!first_window && use_mtp && !spec_uses_df2 && mtp_cum_thresh > 0.0) {
++                    T = std::min(T, strata::spec::choose_cum_mtp_window(dprob.data(), S_mtp, mtp_cum_thresh));
++                }
+             }
+             if (first_window) T = 1;
+             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
+@@ -25445,6 +25545,8 @@ int main(int argc, char** argv) {
+             }
+             int a = 0;
+             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
++            if (cli_phase.enabled)
++                a = cli_phase.bound_accepted(a + 1, outv.data()) - 1;
+             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
+             if (first_window) {
+                 first_window = false;
+@@ -25482,13 +25584,22 @@ int main(int argc, char** argv) {
+             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+             bool eos = false;
++            bool phase_flipped = false;
+             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
+                 produced.push_back(outv[(size_t) i]);
++                if (cli_phase.enabled && cli_phase.observe_token(outv[(size_t) i])) phase_flipped = true;
+                 if (sfx_on) sfx.append(outv[(size_t) i]);
+                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
+             }
++            if (phase_flipped && cli_phase.enabled) {
++                const float pt = cli_phase.effective_temp(o.temperature);
++                sp.temperature = pt;
++                sp.greedy = (pt <= 0.0f);
++                ver.set_sampling(sp);
++                if (use_mtp) mtp.set_draft_sampling(sp);
++            }
+             if (eos) {
+                 if (adapt_thr.joinable()) adapt_thr.join();
+                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

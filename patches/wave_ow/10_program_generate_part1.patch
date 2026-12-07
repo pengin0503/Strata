@@ -1,0 +1,556 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -40,6 +40,7 @@
+ #include "strata/core/watchdog_limits.hpp"
+ #include "strata/core/adapt_coverage_rules.hpp"
+ #include "strata/core/low_vram_rules.hpp"
++#include "strata/core/wddm_anti_sawtooth.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/batch_telemetry.hpp"
+ #include "strata/core/dma_batch.hpp"
+@@ -148,6 +149,8 @@
+ #include "strata/program/message_boundary.hpp"
+ #include "strata/program/reply_branch.hpp"
+ #include "strata/spec/draft_policy.hpp"
++#include "strata/spec/mtp_cum_window.hpp"
++#include "strata/core/phase_sampling.hpp"
+ #include "strata/spec/draft_vocab.hpp"
+ #include "strata/spec/window_rule.hpp"
+ #include "strata/spec/draft_source.hpp"
+@@ -766,6 +769,12 @@ struct Options {
+     int top_k = 20;
+     float top_p = 0.95f;
+     float temperature = 1.0f;
++    float think_temp = -1.0f;         // --think-temp F: opt-in temperature inside <think>...</think> (-1 = unset/off)
++    float answer_temp = -1.0f;        // --answer-temp F: opt-in temperature outside <think>...</think> (-1 = unset/off)
++    bool think_temp_set = false;
++    bool answer_temp_set = false;
++    int32_t think_start_id = strata::core::kQwen4ThinkStartId; // --think-start-id N: <think> token ID
++    int32_t think_end_id = strata::core::kQwen4ThinkEndId;     // --think-end-id N: </think> token ID
+     std::string dump_logits;          // one line of logits per generated position
+     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
+     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
+@@ -1207,8 +1216,49 @@ struct Options {
+     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
+     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
++    /// Opt-in (default OFF): path to a text file of token IDs (whitespace/comma-separated, `#` comments)
++    /// hard-banned via static `-inf` logit_bias (0.00 ms per-token decode overhead).
++    std::string script_ban_file;
+ };
+ 
++bool load_script_ban_file(const std::string& path, int64_t n_vocab, std::vector<float>& out,
++                          int64_t& banned_count, std::string& err) {
++    out.clear();
++    banned_count = 0;
++    if (path.empty()) return true;
++    if (n_vocab <= 0) { err = "invalid vocabulary size"; return false; }
++    std::ifstream in(path);
++    if (!in) { err = "cannot open '" + path + "'"; return false; }
++    std::vector<float> bias((size_t) n_vocab, 0.0f);
++    std::string line;
++    int64_t lineno = 0;
++    while (std::getline(in, line)) {
++        ++lineno;
++        const size_t hash = line.find('#');
++        if (hash != std::string::npos) line.resize(hash);
++        const char* p = line.c_str();
++        while (*p != '\0') {
++            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') ++p;
++            if (*p == '\0') break;
++            char* end = nullptr;
++            const long long id = std::strtoll(p, &end, 10);
++            if (end == p || (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n' && *end != ',') ||
++                id < 0 || id >= n_vocab) {
++                err = "invalid token ID at " + path + ":" + std::to_string(lineno);
++                return false;
++            }
++            if (!std::isinf(bias[(size_t) id])) {
++                bias[(size_t) id] = -std::numeric_limits<float>::infinity();
++                ++banned_count;
++            }
++            p = end;
++        }
++    }
++    if (banned_count == n_vocab) { err = "script-ban-file bans the entire vocabulary"; return false; }
++    if (banned_count > 0) out = std::move(bias);
++    return true;
++}
++
+ void usage() {
+     std::fprintf(stderr,
+                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
+@@ -1284,6 +1334,8 @@ void usage() {
+                  "  --greedy             argmax (the default)\n"
+                  "  --seed S             enable sampling with this Philox seed\n"
+                  "  --top-k N --top-p F --temperature F\n"
++                 "  --think-temp F --answer-temp F  opt-in phase-aware sampling temperatures inside/outside <think>...</think> (default: off)\n"
++                 "  --think-start-id N --think-end-id N  override <think> / </think> token IDs for phase sampling (default: 248068 / 248069)\n"
+                  "  --dump-logits PATH   write one line of raw logits per position\n"
+                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
+                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
+@@ -1376,6 +1428,7 @@ void usage() {
+                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
+                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
++                 "  --script-ban-file PATH  opt-in token ID list (# comments) hard-banned via static -inf logit_bias (default off)\n"
+                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
+                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
+                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
+@@ -3887,6 +3940,10 @@ int main(int argc, char** argv) {
+         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
+         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
+         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
++        else if (a == "--think-temp") { o.think_temp = (float) std::atof(next("--think-temp")); o.think_temp_set = true; }
++        else if (a == "--answer-temp") { o.answer_temp = (float) std::atof(next("--answer-temp")); o.answer_temp_set = true; }
++        else if (a == "--think-start-id") o.think_start_id = (int32_t) std::atoi(next("--think-start-id"));
++        else if (a == "--think-end-id") o.think_end_id = (int32_t) std::atoi(next("--think-end-id"));
+         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
+         else if (a == "--logits-stride") {
+             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
+@@ -4205,6 +4262,7 @@ int main(int argc, char** argv) {
+             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
+         }
++        else if (a == "--script-ban-file") o.script_ban_file = next("--script-ban-file");
+         else if (a == "--no-spec-split") o.spec_split = false;
+         else if (a == "--eos-ids") {
+             std::string e;
+@@ -4883,6 +4941,34 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
+         return 2;
+     }
++    // STRATA_HOST_EXPERT_SPILLOVER_ONLY=1 (Wave N2, opt-in default OFF): skip full host expert arena so
++    // VRAM-resident experts are not duplicated in host RAM; keep only non-VRAM spillover complement in host RAM
++    // (enabling Q5_1 14.31 GiB PLE + IQ3_XXS spillover to fit 100% 0-SSD in 32 GB RAM).
++    if (const char* so = std::getenv("STRATA_HOST_EXPERT_SPILLOVER_ONLY");
++        so != nullptr && so[0] == '1' && so[1] == '\0') {
++        if (!o.shared_expert_arena.empty()) {
++            std::fprintf(stderr, "strata generate: STRATA_HOST_EXPERT_SPILLOVER_ONLY=1 ignored "
++                                 "(incompatible with --shared-expert-arena)\n");
++        } else if (o.ssd_experts) {
++            std::fprintf(stderr, "strata generate: STRATA_HOST_EXPERT_SPILLOVER_ONLY=1 ignored "
++                                 "(--ssd-experts requested)\n");
++        } else {
++            o.mmap_experts = true;
++            o.resident_cpu_experts = true;
++            o.resident_pin = strata::core::resident_pin_from_env(std::getenv("STRATA_RESIDENT_PIN"));
++            o.resident_soft = !strata::core::strict_zero_ssd_from_env();
++            if (o.resident_headroom == 0) {
++                o.resident_headroom = 2ull << 30;
++                if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
++                    o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
++            }
++            std::fprintf(stderr, "strata generate: STRATA_HOST_EXPERT_SPILLOVER_ONLY=1: skipping full host "
++                                 "expert arena; host RAM holds only non-VRAM spillover experts "
++                                 "(pin=%d, headroom=%.2f GiB, strict_zero_ssd=%d)\n",
++                         o.resident_pin ? 1 : 0, (double) o.resident_headroom / 1073741824.0,
++                         o.resident_soft ? 0 : 1);
++        }
++    }
+     const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
+                                o.expert_cache_remote[2] > 0;
+     // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
+@@ -5276,7 +5362,10 @@ int main(int argc, char** argv) {
+             return 2;
+         }
+     }
+-    if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
++    if (!std::isfinite(o.temperature) || o.temperature < 0 ||
++        (o.think_temp_set && (!std::isfinite(o.think_temp) || o.think_temp < 0.0f)) ||
++        (o.answer_temp_set && (!std::isfinite(o.answer_temp) || o.answer_temp < 0.0f)) ||
++        !std::isfinite(o.top_p) ||
+         o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
+         o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                            [](int slots) { return slots < 0; }) ||
+@@ -8439,6 +8528,16 @@ int main(int argc, char** argv) {
+     const strata::core::WeightRef* wo = wt.find("output.weight");
+     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
+     const int64_t n_vocab = wo->ne1;
++    std::vector<float> script_ban_bias;
++    if (!o.script_ban_file.empty()) {
++        int64_t banned_n = 0;
++        if (!load_script_ban_file(o.script_ban_file, n_vocab, script_ban_bias, banned_n, err)) {
++            std::fprintf(stderr, "strata generate: --script-ban-file: %s\n", err.c_str());
++            return 2;
++        }
++        std::fprintf(stderr, "strata generate: --script-ban-file loaded '%s' (%lld banned tokens)\n",
++                     o.script_ban_file.c_str(), (long long) banned_n);
++    }
+     strata::core::NativeHead native_head;
+     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+         const auto head_t0 = std::chrono::steady_clock::now();
+@@ -9163,15 +9262,30 @@ int main(int argc, char** argv) {
+ #endif
+                 wddm_discrete = strata::core::is_wddm_discrete(true, wp.integrated != 0, tcc);
+                 if (wddm_discrete && tb_w > 0) {
+-                    const int w_res = strata::core::wddm_effective_reserve_mib(
+-                        true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
+-                        std::getenv("STRATA_WDDM_VRAM_FLOOR"));
+-                    if (w_res > o.vram_reserve_mib) {
+-                        std::fprintf(stderr, "strata generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
+-                                             "so the driver does not page GPU memory to host RAM (#6128/#5915; "
+-                                             "STRATA_WDDM_VRAM_FLOOR=0 or explicit --vram-reserve-mib N overrides)\n",
+-                                     (double) tb_w / 1073741824.0, w_res, o.vram_reserve_mib);
+-                        o.vram_reserve_mib = w_res;
++#if defined(STRATA_USE_HIP)
++                    if (strata::core::wddm_anti_sawtooth_enabled()) {
++                        const int as_res = strata::core::wddm_anti_sawtooth_reserve_mib(
++                            o.vram_reserve_given, o.vram_reserve_mib);
++                        if (as_res != o.vram_reserve_mib) {
++                            std::fprintf(stderr,
++                                         "strata generate: STRATA_WDDM_ANTI_SAWTOOTH=1: single-margin VRAM reserve "
++                                         "%d MiB (was %d MiB; skips stacked 1280/2560 MiB WDDM floors)\n",
++                                         as_res, o.vram_reserve_mib);
++                            o.vram_reserve_mib = as_res;
++                        }
++                    } else
++#endif
++                    {
++                        const int w_res = strata::core::wddm_effective_reserve_mib(
++                            true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
++                            std::getenv("STRATA_WDDM_VRAM_FLOOR"));
++                        if (w_res > o.vram_reserve_mib) {
++                            std::fprintf(stderr, "strata generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
++                                                 "so the driver does not page GPU memory to host RAM (#6128/#5915; "
++                                                 "STRATA_WDDM_VRAM_FLOOR=0 or explicit --vram-reserve-mib N overrides)\n",
++                                         (double) tb_w / 1073741824.0, w_res, o.vram_reserve_mib);
++                            o.vram_reserve_mib = w_res;
++                        }
+                     }
+                 }
+             } else {
+@@ -9221,6 +9335,7 @@ int main(int argc, char** argv) {
+         constexpr int kWddmAutoReserveMib = 2560;
+         if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib) {
+ #if defined(_WIN32) && defined(STRATA_USE_HIP)
++            if (!strata::core::wddm_anti_sawtooth_enabled()) {
+             size_t fb_now = 0, tb_now = 0;
+             // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up
+             // G16: and for a DISCRETE card only.  An integrated GPU (the device property, as the UMA sizing above reads it) shares the RAM with the budget's
+@@ -9235,6 +9350,7 @@ int main(int argc, char** argv) {
+                                      "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
+                 o.vram_reserve_mib = kWddmAutoReserveMib;
+             }
++            }
+ #endif
+         }
+         // Track 6A (v0.2.20): lower automatic non-vision reserve on Linux/TCC discrete <= 12.5 GiB GPUs to recover
+@@ -9271,12 +9387,34 @@ int main(int argc, char** argv) {
+         // smaller K/IQ layers (1.3-3.1 MiB). Sizing auto slots from max_blob under-counts capacity by 40-150% and can
+         // push 6-12 GB cards below min_slots. Use the mean 256B-aligned layer blob when the pack is heterogeneous.
+         int64_t blob = max_blob;
+-        if (native_pack && !profile.empty() && !o.expert_cache_per_layer && g.n_layers > 0) {
+-            uint64_t sum_b = 0;
+-            for (int64_t l = 0; l < g.n_layers; ++l)
+-                sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
+-            const int64_t avg_blob = (int64_t) (sum_b / (uint64_t) g.n_layers);
+-            if (avg_blob > 0 && avg_blob < max_blob) blob = avg_blob;
++        const char* avg_blob_env = std::getenv("STRATA_AVG_BLOB_SIZING");
++        const bool opt_avg_blob_sizing = (avg_blob_env != nullptr && avg_blob_env[0] == '1');
++        uint64_t sum_b_het = 0;
++        int64_t min_b_het = max_blob;
++        if (native_pack && g.n_layers > 0 && ((!profile.empty() && !o.expert_cache_per_layer) || opt_avg_blob_sizing)) {
++            for (int64_t l = 0; l < g.n_layers; ++l) {
++                const int64_t lb = opt_avg_blob_sizing
++                    ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard)
++                    : (int64_t) ((((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull);
++                sum_b_het += (uint64_t) lb;
++                if (lb < min_b_het) min_b_het = lb;
++            }
++            const int64_t avg_blob = (int64_t) (sum_b_het / (uint64_t) g.n_layers);
++            if (avg_blob > 0 && avg_blob < max_blob) {
++                // Phase H (#8415 RX 7800 XT safe): when opt_avg_blob_sizing is enabled without profile, only use avg_blob
++                // if per-layer sized slots are already active or all experts fit under free_b - reserve (prevents uniform overshoot).
++                const uint64_t total_per_layer_b = sum_b_het * (uint64_t) g.n_expert;
++                const uint64_t avail_b = free_b > (uint64_t) reserve ? free_b - (uint64_t) reserve : 0ull;
++                if (!profile.empty() || o.expert_cache_per_layer || (min_b_het < max_blob && total_per_layer_b <= avail_b)) {
++                    blob = avg_blob;
++                    if (opt_avg_blob_sizing && !o.expert_cache_per_layer && min_b_het < max_blob && total_per_layer_b <= avail_b) {
++                        o.expert_cache_per_layer = true;
++                        std::fprintf(stderr, "strata generate: STRATA_AVG_BLOB_SIZING=1 heterogeneous pack (%.2f GiB per-layer vs %.2f GiB uniform): enabling per-layer sized slots\n",
++                                     (double) total_per_layer_b / 1073741824.0,
++                                     (double) ((uint64_t) g.n_layers * (uint64_t) g.n_expert * (uint64_t) max_blob) / 1073741824.0);
++                    }
++                }
++            }
+         }
+         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
+         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
+@@ -9734,7 +9872,11 @@ int main(int argc, char** argv) {
+                     std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
+                                   (double) ms.ullAvailPageFile / 1073741824.0);
+ #endif
+-                if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
++                const char* fit_env = std::getenv("STRATA_VRAM_FIT_MODE");
++                const bool stepped_fit = fit_env != nullptr && (std::strcmp(fit_env, "stepped") == 0 || std::strcmp(fit_env, "binary") == 0);
++                const int max_fail = stepped_fit ? 16 : 8;
++                const int64_t next_b = stepped_fit ? (cache_bytes() - std::max<int64_t>(cache_bytes() / 16, 128ll << 20)) : (cache_bytes() / 4 * 3);
++                if (auto_cache && failed < max_fail && next_b > 0 && shrink_to(next_b)) {
+                     ++failed;
+                     std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
+                                  commit, o.expert_cache);
+@@ -9766,7 +9908,11 @@ int main(int argc, char** argv) {
+             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
+             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
+             int64_t give = want - (int64_t) free_b + (64ll << 20);
++#if defined(_WIN32) && defined(STRATA_USE_HIP)
++            if (free_b < ((size_t) 16 << 20) && !strata::core::wddm_anti_sawtooth_enabled())
++#else
+             if (free_b < ((size_t) 16 << 20))
++#endif
+                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
+             const int64_t keep_bytes = xcache.bytes() - give;
+             std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %d MiB + %lld MiB post-cache); "
+@@ -10704,6 +10850,23 @@ int main(int argc, char** argv) {
+     sp.top_k = o.top_k;
+     sp.top_p = o.top_p;
+     sp.temperature = o.temperature;
++    strata::core::PhaseSamplingState cli_phase;
++    if (!o.serve) {
++        if (o.think_temp_set || o.answer_temp_set) {
++            cli_phase = strata::core::PhaseSamplingState::from_params(
++                o.think_temp, o.answer_temp, o.temperature, o.think_start_id, o.think_end_id);
++        } else {
++            cli_phase = strata::core::PhaseSamplingState::from_env();
++            cli_phase.think_start_id = o.think_start_id;
++            cli_phase.think_end_id = o.think_end_id;
++        }
++        if (cli_phase.enabled) {
++            cli_phase.init_from_prompt(o.tokens);
++            const float pt = cli_phase.effective_temp(sp.temperature);
++            sp.temperature = pt;
++            sp.greedy = (pt <= 0.0f);
++        }
++    }
+     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
+     // per request instead
+     if (!o.serve) {
+@@ -10713,6 +10876,10 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
+                          (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
+                          (unsigned long long) sp.seed);
++        if (cli_phase.enabled)
++            std::fprintf(stderr, "strata generate: phase sampling think_temp=%g answer_temp=%g start_id=%d end_id=%d (in_think=%d)\n",
++                         (double) cli_phase.think_temp, (double) cli_phase.answer_temp,
++                         (int) cli_phase.think_start_id, (int) cli_phase.think_end_id, cli_phase.in_think ? 1 : 0);
+     }
+ 
+     std::FILE* dump = nullptr;
+@@ -11597,9 +11764,9 @@ int main(int argc, char** argv) {
+         int64_t floor = 128;              // the cache keeps at least these slots
+         int64_t step = 8192;              // the K/V grows in whole steps of cells
+         int64_t cells = 0;                // what every K/V pool holds now
+-        struct KvMove { int32_t oi; int32_t src; int32_t dst; };
++        strata::core::KvGrowOptInConfig opt_in = strata::core::kv_grow_opt_in_from_env();   // STRATA_KV_GROW_REFILL_HETERO / STRATA_KV_GROW_HOLD (strictly opt-in, default OFF)
+         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+-        std::vector<KvMove> moves;                   // experts moved out of [lo, top) into tail slots >= top during kvg_ensure
++        std::vector<strata::core::KvGrowMove> moves; // experts moved out of [lo, top) into tail slots >= top during kvg_ensure
+         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
+     } kvg;
+     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
+@@ -11646,7 +11813,9 @@ int main(int argc, char** argv) {
+             // moves into that one's slot (a device copy), and the coldest is given up instead - the cache then holds what
+             // a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
+             std::vector<int32_t> rank;
+-            std::vector<std::pair<float, int32_t>> cold;   // the loan region's residents, hottest first
++            const char* cold_victim_env = std::getenv("STRATA_KV_GROW_COLD_VICTIM");
++            const bool opt_cold_victim = (cold_victim_env != nullptr && cold_victim_env[0] == '1');
++            std::vector<strata::core::KvColdCandidate> cold;   // the loan region's residents, hottest first
+             auto heat = [&](int32_t i) -> float {
+                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
+                 return u * 1048576.0f - (float) rank[(size_t) i];
+@@ -11667,25 +11836,39 @@ int main(int argc, char** argv) {
+                     rank.assign(host_res.size(), (int32_t) profile.size());
+                     for (size_t r = 0; r < profile.size(); ++r)
+                         rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
+-                    for (size_t i = 0; i < host_res.size(); ++i)
+-                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
+-                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++                    for (size_t i = 0; i < host_res.size(); ++i) {
++                        const int32_t s = host_res[i];
++                        if (s >= kvg.top && s < xcache.slots()) {
++                            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
++                            cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
++                        }
++                    }
++                    std::sort(cold.begin(), cold.end(),
++                              [](const strata::core::KvColdCandidate& a, const strata::core::KvColdCandidate& b) {
++                                  return a.heat > b.heat;
++                              });
+                 }
+                 --kvg.lo;
+                 ++gave;
+                 if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
+                     const int64_t layer = oi / g.n_expert;
++                    const uint64_t need_bytes = lay.blob_bytes(layer);
+                     int32_t vi = -1;
+-                    if (!cold.empty() && cold.back().first < heat(oi)) {
+-                        vi = cold.back().second;
+-                        const int32_t vs = host_res[(size_t) vi];
++                    int64_t pick = -1;
++                    if (opt_cold_victim) {
++                        pick = strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), heat(oi), need_bytes);
++                    } else if (!cold.empty() && cold.back().heat < heat(oi) && cold.back().slot_room >= need_bytes) {
++                        pick = (int64_t) cold.size() - 1;
++                    }
++                    if (pick >= 0) {
++                        vi = cold[(size_t) pick].expert;
++                        const int32_t vs = cold[(size_t) pick].slot;
+                         nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
+-                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
+-                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
+-                                       (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
++                        if (cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
++                                       (size_t) need_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
+                             vi = -1;
+                         else {
+-                            cold.pop_back();
++                            cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
+                             host_res[(size_t) oi] = vs;
+                             host_res[(size_t) vi] = strata::core::kNotResident;
+                             kvg.moves.push_back({oi, (int32_t) kvg.lo, vs});
+@@ -11744,14 +11927,13 @@ int main(int argc, char** argv) {
+     };
+     // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
+     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
+-    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
++    auto kvg_trim = [&](int64_t cells, int64_t longest_parked_tokens) -> bool {
+         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
+-        // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
+-        // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
+-        // longest parked conversation's cells while it is parked
+-        const int64_t want = std::max<int64_t>(cells, hold);
+-        const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
+-        if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
++        // #1128 (opt-in STRATA_KV_GROW_HOLD=1, default OFF): when enabled, hold at least longest_parked_tokens + 256 cells.
++        const strata::core::KvTrimTargetDecision td = strata::core::kv_grow_trim_target(
++            cells, kvg.cells, kvg.step, kvg.lo, kvg.top, kvg.opt_in.hold, longest_parked_tokens);
++        if (!td.should_trim) return true;
++        const int64_t target = td.target_cells;
+         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+         kvg.cells = strata::core::qsa_kv_elastic_cells();
+         strata::core::VmmRange& r = *xcache.vmm_range();
+@@ -11778,84 +11960,53 @@ int main(int argc, char** argv) {
+             if (!all) break;
+             ++kvg.lo;
+         }
+-        // Undo recorded kvg_ensure moves whose original slots just remapped in [lo0, kvg.lo) (upstream #8212).
++        // Plan move-undo (D2D) and profile refill (H2D) via kv_grow_rules.hpp (PR #8212: opt-in STRATA_KV_GROW_REFILL_HETERO=1, default OFF).
+         const auto& lay = strata::kernels::cpu::expert_layout();
+-        std::vector<int32_t> slot_owner((size_t) xcache.slots(), -1);
+-        for (size_t i = 0; i < host_res.size(); ++i)
+-            if (host_res[i] >= 0 && (size_t) host_res[i] < slot_owner.size()) slot_owner[(size_t) host_res[i]] = (int32_t) i;
+-        std::vector<uint8_t> src_taken((size_t) (kvg.lo - lo0), 0);
+-        std::vector<uint8_t> dst_freed((size_t) xcache.slots(), 0);
+-        std::vector<KvGrow::KvMove> undone;
+-        std::vector<KvGrow::KvMove> kept_moves;
+-        kept_moves.reserve(kvg.moves.size());
+-        for (size_t k = kvg.moves.size(); k-- > 0;) {
+-            const KvGrow::KvMove& m = kvg.moves[k];
+-            if (m.src >= lo0 && m.src < kvg.lo) {
+-                if (!src_taken[(size_t) (m.src - lo0)] && m.dst >= kvg.top && m.dst < xcache.slots() &&
+-                    !dst_freed[(size_t) m.dst]) {
+-                    const int32_t cur = slot_owner[(size_t) m.dst];
+-                    const uint64_t src_room = xcache.slot_offset(m.src + 1) - xcache.slot_offset(m.src);
+-                    const uint64_t dst_room = xcache.slot_offset(m.dst + 1) - xcache.slot_offset(m.dst);
+-                    if (cur >= 0) {
+-                        const int64_t cur_layer = (int64_t) cur / g.n_expert;
+-                        const uint64_t cur_bytes = lay.blob_bytes(cur_layer);
+-                        if (strata::core::kv_trim_should_undo_move(src_room, dst_room, cur_bytes)) {
+-                            nib::guard_raw(cur_layer, "the elastic K/V's move undo (kvg_trim)");
+-                            const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
+-                                                                     (size_t) cur_bytes, cudaMemcpyDeviceToDevice, nullptr);
+-                            if (cerr != cudaSuccess) {
+-                                std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cerr));
+-                                return false;
+-                            }
+-                            src_taken[(size_t) (m.src - lo0)] = 1;
+-                            dst_freed[(size_t) m.dst] = 1;
+-                            undone.push_back({cur, m.src, m.dst});
+-                        }
+-                    }
++        std::vector<int32_t> flat_profile;
++        flat_profile.reserve(profile.size());
++        for (const auto& [l, e] : profile) {
++            if (srcp->blob_stable(l, e) != nullptr)
++                flat_profile.push_back((int32_t) ((int64_t) l * g.n_expert + e));
++        }
++        const strata::core::KvTrimRefillPlan plan = strata::core::kv_trim_plan_refill(
++            lo0, kvg.lo, kvg.top, xcache.slots(), kvg.moves, host_res, flat_profile,
++            [&](int32_t s) -> uint64_t { return xcache.slot_offset(s + 1) - xcache.slot_offset(s); },
++            [&](int32_t exp) -> uint64_t { return lay.blob_bytes((int64_t) exp / g.n_expert); },
++            kvg.opt_in.refill_hetero);
++        if (!plan.undo_moves.empty()) {
++            for (const strata::core::KvGrowMove& m : plan.undo_moves) {
++                const int64_t cur_layer = (int64_t) m.expert / g.n_expert;
++                const uint64_t cur_bytes = lay.blob_bytes(cur_layer);
++                nib::guard_raw(cur_layer, "the elastic K/V's move undo (kvg_trim)");
++                const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(m.src), xcache.device_slot(m.dst),
++                                                         (size_t) cur_bytes, cudaMemcpyDeviceToDevice, nullptr);
++                if (cerr != cudaSuccess) {
++                    std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cerr));
++                    return false;
+                 }
+-            } else {
+-                kept_moves.push_back(m);
+             }
+-        }
+-        std::reverse(kept_moves.begin(), kept_moves.end());
+-        kvg.moves = std::move(kept_moves);
+-        if (!undone.empty()) {
+             if (cudaDeviceSynchronize() != cudaSuccess) {
+                 std::fprintf(stderr, "strata: restoring moved experts failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                 return false;
+             }
+-            for (const KvGrow::KvMove& m : undone) host_res[(size_t) m.oi] = m.src;
++            for (const strata::core::KvGrowMove& m : plan.undo_moves) host_res[(size_t) m.expert] = m.src;
+         }
+-        std::vector<int32_t> refill_slots;
+-        refill_slots.reserve((size_t) (kvg.lo - lo0) + undone.size());
+-        for (int64_t s = lo0; s < kvg.lo; ++s)
+-            if (!src_taken[(size_t) (s - lo0)]) refill_slots.push_back((int32_t) s);
+-        for (const KvGrow::KvMove& m : undone) refill_slots.push_back(m.dst);
+-        std::stable_sort(refill_slots.begin(), refill_slots.end(), [&](int32_t a, int32_t b) {
+-            return (xcache.slot_offset(a + 1) - xcache.slot_offset(a)) <
+-                   (xcache.slot_offset(b + 1) - xcache.slot_offset(b));
+-        });
++        kvg.moves = plan.kept_moves;
+         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
+-        std::vector<uint8_t> queued(host_res.size(), 0);
+-        for (const int32_t s : refill_slots) {
+-            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+-            for (size_t pi = 0; pi < profile.size(); ++pi) {
+-                const int32_t l = profile[pi].first, e = profile[pi].second;
+-                const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+-                if (host_res[i] >= 0 || queued[i] || lay.blob_bytes(l) > room) continue;
+-                const uint8_t* b = srcp->blob_stable(l, e);
+-                if (b == nullptr) continue;
+-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
+-                const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(s), b, (size_t) lay.blob_bytes(l),
+-                                                         cudaMemcpyHostToDevice, nullptr);
+-                if (cerr != cudaSuccess) {
+-                    std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
+-                    return false;
+-                }
+-                queued[i] = 1;
+-                filled.emplace_back(i, s);
+-                break;
++        filled.reserve(plan.fills.size());
++        for (const strata::core::KvTrimRefillAssign& f : plan.fills) {
++            const int32_t l = (int32_t) ((int64_t) f.expert / g.n_expert);
++            const int32_t e = (int32_t) ((int64_t) f.expert % g.n_expert);
++            const uint8_t* b = srcp->blob_stable(l, e);
++            if (b == nullptr) continue;
++            nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
++            const cudaError_t cerr = cudaMemcpyAsync(xcache.device_slot(f.slot), b, (size_t) lay.blob_bytes(l),
++                                                     cudaMemcpyHostToDevice, nullptr);
++            if (cerr != cudaSuccess) {
++                std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cerr));
++                return false;
+             }
++            filled.emplace_back((size_t) f.expert, f.slot);
+         }
+         if (cudaDeviceSynchronize() != cudaSuccess) {
+             std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
