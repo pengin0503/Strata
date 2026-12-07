@@ -1,0 +1,24 @@
+[Unit]
+Description=Strata OpenAI-Compatible Local Server (RX 7800 XT, profile=@PROFILE@)
+Documentation=file://@SERVE_SCRIPT@
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO_ROOT@
+UnsetEnvironment=GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION
+ExecStart=/usr/bin/env bash @SERVE_SCRIPT_QUOTED@ @SERVE_ARGS@
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=strata-rx7800xt
+
+[Install]
+WantedBy=default.target
