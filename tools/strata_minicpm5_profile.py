@@ -9,7 +9,7 @@ Primary targets (256K-512K 0-SSD):
       * 512K 100% VRAM on Linux (octave3) / <2 GiB RAM-hybrid (0-SSD) on Win11 (octave3)
   - Q4_K_M / IQ4_NL (9.1046 GiB, 5.21 bpw):
       * 512K 100% VRAM on BOTH Linux & Win11 (octave3)
-  - Draft: openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF (0.8032 GiB BF16, 5L, block_size=7)
+  - Draft: openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF (0.8032 GiB BF16 or ~0.30 GiB Q4_K_M, 5L, block_size=7)
   - Combined KV: 33 layers (28 target + 5 DSpark) x 2 KV heads x 128 head_dim
 """
 from __future__ import annotations
@@ -18,8 +18,10 @@ import argparse
 import json
 import math
 import sys
+import tempfile
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 B_TO_GIB = 1.0 / float(1024 ** 3)
 
@@ -36,7 +38,28 @@ NON_ROUTED_PARAMS = 1_410_000_000  # embd + lm_head + L0 dense + 27 shared + 28 
 DSPARK_LAYERS = 5
 KV_HEADS = 2
 HEAD_DIM = 128
-DSPARK_BF16_BYTES = 862_445_472  # 0.8032 GiB exact
+DSPARK_BF16_BYTES = 862_445_472    # 0.8032 GiB exact
+DSPARK_Q4_K_M_BYTES = 322_122_547  # ~0.3000 GiB (saves ~0.5032 GiB VRAM)
+
+DSPARK_QUANTS: Dict[str, Tuple[int, str]] = {
+    "bf16":   (DSPARK_BF16_BYTES,   "MiniCPM5-15B-A2.5B-DSpark.gguf"),
+    "q4_k_m": (DSPARK_Q4_K_M_BYTES, "MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf"),
+}
+
+STRATA_MINICPM5_OPT_FLAGS: Tuple[Tuple[str, str], ...] = (
+    ("STRATA_MINICPM5_RDNA3_FA",         "strata::minicpm5::rdna3_fa"),
+    ("STRATA_MINICPM5_MOE_RDNA3",        "strata::minicpm5::moe_rdna3"),
+    ("STRATA_MINICPM5_DUAL_STREAM",      "strata::minicpm5::dual_stream"),
+    ("STRATA_MINICPM5_NT_MALL",          "strata::minicpm5::nt_mall"),
+    ("STRATA_MINICPM5_PREFETCH_ROUTE",   "strata::minicpm5::prefetch_route"),
+    ("STRATA_MINICPM5_DSPARK",           "strata::minicpm5::dspark"),
+    ("STRATA_MINICPM5_OCTAVE_KV",        "strata::minicpm5::octave_kv"),
+    ("STRATA_MINICPM5_HOTSET_REBALANCE", "strata::minicpm5::hotset_rebalance"),
+    ("STRATA_MINICPM5_ZEN5_COLD_EXPERT", "strata::minicpm5::zen5_cold_expert"),
+    ("STRATA_MINICPM5_TRUSTKL_TOPK",     "strata::minicpm5::trustkl_topk"),
+    ("STRATA_MINICPM5_MONOMOE",          "strata::minicpm5::monomoe"),
+    ("STRATA_MINICPM5_OS_TUNE",          "strata::minicpm5::os_tune"),
+)
 
 
 @dataclass(frozen=True)
@@ -128,6 +151,7 @@ def plan_minicpm5(
     kv_fmt: Optional[str] = None,
     platform: str = "linux-rocm10.2",
     use_dspark: bool = True,
+    dspark_quant: str = "bf16",
 ) -> Dict[str, object]:
     qspec = QUANTS[quant]
     safe_cap, partial_pin, usable_ram = PLATFORM_CAPS[platform]
@@ -140,7 +164,8 @@ def plan_minicpm5(
             kv_fmt = "octave3"
 
     kv = compute_kv_gib(ctx_tokens, kv_fmt, use_dspark)
-    dspark_gib = (DSPARK_BF16_BYTES * B_TO_GIB) if use_dspark else 0.0
+    dspark_bytes, dspark_filename = DSPARK_QUANTS[dspark_quant]
+    dspark_gib = (dspark_bytes * B_TO_GIB) if use_dspark else 0.0
     scratch_gib = 0.70
     total_need = qspec.gib + dspark_gib + kv["total_kv_gib"] + scratch_gib
 
@@ -171,6 +196,8 @@ def plan_minicpm5(
     }
     if kv_fmt == "octave3":
         env_map["STRATA_MINICPM5_OCTAVE_KV"] = "1"
+    if use_dspark and dspark_quant == "q4_k_m":
+        env_map["STRATA_MINICPM5_DSPARK_QUANT"] = "q4_k_m"
     if mode == "MOE_HYBRID_ZERO_SSD":
         env_map["GGML_CUDA_DISABLE_GRAPHS"] = "1"
 
@@ -183,7 +210,7 @@ def plan_minicpm5(
     ]
     if use_dspark:
         args.append(
-            f"-md MiniCPM5-15B-A2.5B-DSpark.gguf --spec-type draft-dspark "
+            f"-md {dspark_filename} --spec-type draft-dspark "
             f"--spec-draft-n-max {dspark_block} --n-gpu-layers-draft 99 "
             f"--spec-draft-type-k {ctk} --spec-draft-type-v {ctv}"
         )
@@ -200,6 +227,7 @@ def plan_minicpm5(
         "filename": qspec.filename,
         "quant": quant,
         "weights_gib": round(qspec.gib, 4),
+        "dspark_quant": dspark_quant if use_dspark else "none",
         "dspark_gib": round(dspark_gib, 4),
         "platform": platform,
         "safe_vram_cap_gib": safe_cap,
@@ -216,6 +244,40 @@ def plan_minicpm5(
         "expert_residency": expert_residency,
         "launch_cmd": f"{lin_env} {core}",
         "launch_ps1": f"{ps1_env}; & {core}",
+    }
+
+
+def audit_wiring(strata_llama_dir: Optional[Path] = None) -> Dict[str, object]:
+    """Verify all 12 STRATA_MINICPM5_* flags are wired into engine/third_party/strata-llama/."""
+    if strata_llama_dir is None:
+        repo_root = Path(__file__).resolve().parent.parent
+        strata_llama_dir = repo_root / "engine" / "third_party" / "strata-llama"
+
+    source_exts = {".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh"}
+    wired_flags: Dict[str, List[str]] = {flag: [] for flag, _ in STRATA_MINICPM5_OPT_FLAGS}
+
+    if strata_llama_dir.is_dir():
+        for path in sorted(strata_llama_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in source_exts:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rel = str(path.relative_to(strata_llama_dir))
+            for flag, helper in STRATA_MINICPM5_OPT_FLAGS:
+                if flag in text or f"{helper}(" in text:
+                    wired_flags[flag].append(rel)
+
+    missing_flags = [flag for flag, files in wired_flags.items() if not files]
+    wired_count = len(STRATA_MINICPM5_OPT_FLAGS) - len(missing_flags)
+    return {
+        "strata_llama_dir": str(strata_llama_dir),
+        "total_flags": len(STRATA_MINICPM5_OPT_FLAGS),
+        "wired_count": wired_count,
+        "all_wired": len(missing_flags) == 0,
+        "missing_flags": missing_flags,
+        "wired_flags": {k: v for k, v in wired_flags.items() if v},
     }
 
 
@@ -277,6 +339,25 @@ def self_test() -> None:
     assert r_q8_hyb["mode"] == "MOE_HYBRID_ZERO_SSD" and r_q8_hyb["zero_ssd_ok"] and r_q8_hyb["dspark_block_size"] in (4, 5), r_q8_hyb
     assert r_q8_hyb["expert_residency"]["cold_experts_ram"] > 0
 
+    # 7. DSpark quant bf16 (0.8032 GiB) vs q4_k_m (~0.30 GiB) VRAM savings
+    r_dsp_bf16 = plan_minicpm5("q5_k_m", 262144, "q4_0", "linux-rocm10.2", True, "bf16")
+    r_dsp_q4km = plan_minicpm5("q5_k_m", 262144, "q4_0", "linux-rocm10.2", True, "q4_k_m")
+    assert r_dsp_bf16["dspark_quant"] == "bf16" and abs(r_dsp_bf16["dspark_gib"] - 0.8032) < 0.001, r_dsp_bf16
+    assert r_dsp_q4km["dspark_quant"] == "q4_k_m" and abs(r_dsp_q4km["dspark_gib"] - 0.3000) < 0.005, r_dsp_q4km
+    assert (r_dsp_bf16["vram_used_gib"] - r_dsp_q4km["vram_used_gib"]) > 0.49
+    assert "STRATA_MINICPM5_DSPARK_QUANT=q4_k_m" in r_dsp_q4km["launch_cmd"]
+
+    # 8. --audit-wiring detector contract (empty vs all-12 wired)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        empty_res = audit_wiring(tmp_path)
+        assert not empty_res["all_wired"] and empty_res["wired_count"] == 0, empty_res
+        (tmp_path / "minicpm5-moe.cpp").write_text(
+            "\n".join(flag for flag, _ in STRATA_MINICPM5_OPT_FLAGS), encoding="utf-8"
+        )
+        full_res = audit_wiring(tmp_path)
+        assert full_res["all_wired"] and full_res["wired_count"] == 12, full_res
+
     print("strata_minicpm5_profile.py --self-test: PASS")
 
 
@@ -286,13 +367,31 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=262144)
     ap.add_argument("--kv", choices=list(KV_BYTES_PER_ELEM.keys()), default=None)
     ap.add_argument("--platform", choices=list(PLATFORM_CAPS.keys()), default="linux-rocm10.2")
+    ap.add_argument("--dspark-quant", choices=list(DSPARK_QUANTS.keys()), default="bf16")
     ap.add_argument("--no-dspark", action="store_true")
+    ap.add_argument("--audit-wiring", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         self_test()
         return 0
-    print(json.dumps(plan_minicpm5(args.quant, args.ctx, args.kv, args.platform, not args.no_dspark), indent=2))
+    if args.audit_wiring:
+        report = audit_wiring()
+        print(json.dumps(report, indent=2))
+        return 0 if report["all_wired"] else 1
+    print(
+        json.dumps(
+            plan_minicpm5(
+                args.quant,
+                args.ctx,
+                args.kv,
+                args.platform,
+                not args.no_dspark,
+                args.dspark_quant,
+            ),
+            indent=2,
+        )
+    )
     return 0
 
 
