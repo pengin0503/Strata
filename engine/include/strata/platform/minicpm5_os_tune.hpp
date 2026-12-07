@@ -30,10 +30,13 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <system_error>
+
+#include "strata/common/rx7800xt_os_mem_guard.hpp"
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -59,15 +62,15 @@ inline constexpr uint64_t kUnlimited = ~uint64_t{0};
 inline constexpr const char* kEnvGateName = "STRATA_MINICPM5_OS_TUNE";
 
 /// Ubuntu 24.04.5 LTS + ROCm 10.2.0 VRAM cap: 15,872 MiB (15.50 GiB).
-inline constexpr uint64_t kLinuxRocmVramCapMib = 15872ULL;
-inline constexpr uint64_t kLinuxRocmVramCapBytes = kLinuxRocmVramCapMib * kMiB;
+inline constexpr uint64_t kLinuxRocmVramCapMib = strata::common::kLinuxRocmVramCapMib;
+inline constexpr uint64_t kLinuxRocmVramCapBytes = strata::common::kLinuxRocmVramCapBytes;
 
 /// Safe RAM headroom floor on 32 GiB bare-metal Linux hosts: 2.50 GiB (2,560 MiB).
 inline constexpr uint64_t kLinuxDefaultHeadroomFloorBytes = 2560ULL * kMiB;
 
 /// Windows 11 WDDM anti-sawtooth VRAM ceiling: 14,848 MiB (14.50 GiB).
-inline constexpr uint64_t kWin11WddmVramCeilingMib = 14848ULL;
-inline constexpr uint64_t kWin11WddmVramCeilingBytes = kWin11WddmVramCeilingMib * kMiB;
+inline constexpr uint64_t kWin11WddmVramCeilingMib = strata::common::kWddmDefaultCeilingMib;
+inline constexpr uint64_t kWin11WddmVramCeilingBytes = strata::common::kWddmDefaultCeilingBytes;
 
 /// Windows 11 WDDM hysteresis band below the 14,848 MiB ceiling (512 MiB -> 14,336 MiB / 14.00 GiB resume).
 inline constexpr uint64_t kWin11WddmHysteresisBandMib = 512ULL;
@@ -79,7 +82,7 @@ inline constexpr uint64_t kWin11WddmSharedPagingTriggerBytes = 64ULL * kMiB;
 inline constexpr uint64_t kWin11WddmSharedPagingClearBytes = 16ULL * kMiB;
 
 /// Single-margin DXGI VRAM reserve bounds (MiB) under Windows 11 WDDM anti-sawtooth.
-inline constexpr int kWddmDefaultReserveMib = 768;
+inline constexpr int kWddmDefaultReserveMib = static_cast<int>(strata::common::kWddmDefaultReserveMib);
 inline constexpr int kWddmMinReserveMib = 256;
 inline constexpr int kWddmMaxReserveMib = 4096;
 
@@ -235,54 +238,39 @@ struct AlignedRange {
     uint64_t length = 0;
 };
 
-/// Parses `/proc/meminfo` text for `MemAvailable:`, `MemTotal:`, `SwapTotal:`, and `SwapFree:` (kB -> bytes).
-inline bool parse_meminfo_text(const std::string& text, LinuxMemInfo& out) {
+namespace detail {
+
+inline void convert_common_meminfo(const strata::common::LinuxMemInfo& ci, LinuxMemInfo& out) noexcept {
     out = LinuxMemInfo{};
-    bool saw_avail = false;
-    bool saw_swap_total = false;
-    bool saw_swap_free = false;
+    out.meminfo_ok = ci.has_mem_available;
+    out.swap_fields_ok = ci.has_swap_total && ci.has_swap_free;
+    out.mem_total_bytes = ci.mem_total_kib * kKiB;
+    out.mem_available_bytes = ci.mem_available_kib * kKiB;
+    out.swap_total_bytes = ci.swap_total_kib * kKiB;
+    out.swap_free_bytes = ci.swap_free_kib * kKiB;
+    out.swap_used_bytes = out.swap_fields_ok ? (ci.swap_used_kib() * kKiB) : 0ULL;
+}
 
-    std::istringstream iss(text);
-    std::string line;
-    while (std::getline(iss, line)) {
-        unsigned long long kb = 0;
-        if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) {
-            out.mem_available_bytes = static_cast<uint64_t>(kb) * kKiB;
-            saw_avail = true;
-        } else if (std::sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) {
-            out.mem_total_bytes = static_cast<uint64_t>(kb) * kKiB;
-        } else if (std::sscanf(line.c_str(), "SwapTotal: %llu kB", &kb) == 1) {
-            out.swap_total_bytes = static_cast<uint64_t>(kb) * kKiB;
-            saw_swap_total = true;
-        } else if (std::sscanf(line.c_str(), "SwapFree: %llu kB", &kb) == 1) {
-            out.swap_free_bytes = static_cast<uint64_t>(kb) * kKiB;
-            saw_swap_free = true;
-        }
-    }
+}  // namespace detail
 
-    out.meminfo_ok = saw_avail;
-    out.swap_fields_ok = saw_swap_total && saw_swap_free;
-    if (out.swap_fields_ok && out.swap_total_bytes > out.swap_free_bytes) {
-        out.swap_used_bytes = out.swap_total_bytes - out.swap_free_bytes;
-    } else {
-        out.swap_used_bytes = 0;
-    }
+/// Parses `/proc/meminfo` text for `MemAvailable:`, `MemTotal:`, `SwapTotal:`, and `SwapFree:` (kB -> bytes).
+/// Delegates parsing to `strata::common::parse_proc_meminfo_string`.
+inline bool parse_meminfo_text(const std::string& text, LinuxMemInfo& out) {
+    const strata::common::LinuxMemInfo ci = strata::common::parse_proc_meminfo_string(text);
+    detail::convert_common_meminfo(ci, out);
     return out.meminfo_ok;
 }
 
 /// Reads `/proc/meminfo` (or a synthetic fixture path) into `LinuxMemInfo`.
+/// Delegates file reading and parsing to `strata::common::read_proc_meminfo`.
 inline bool read_meminfo(LinuxMemInfo& out, const std::string& path = "/proc/meminfo") {
-    std::ifstream f(path);
-    if (!f) {
-        out = LinuxMemInfo{};
-        return false;
-    }
-    std::ostringstream oss;
-    oss << f.rdbuf();
-    return parse_meminfo_text(oss.str(), out);
+    const strata::common::LinuxMemInfo ci = strata::common::read_proc_meminfo(path.c_str());
+    detail::convert_common_meminfo(ci, out);
+    return out.meminfo_ok;
 }
 
 /// Strict `SwapUsed == 0` verifier over a parsed `LinuxMemInfo`.
+/// Delegates SwapUsed == 0 verification to `strata::common::verify_swap_used_zero`.
 inline SwapVerifyResult verify_swap_used_zero(const LinuxMemInfo& info) {
     SwapVerifyResult res;
     res.swap_fields_ok = info.swap_fields_ok;
@@ -296,7 +284,18 @@ inline SwapVerifyResult verify_swap_used_zero(const LinuxMemInfo& info) {
         return res;
     }
 
-    if (info.swap_used_bytes != 0) {
+    strata::common::LinuxMemInfo ci{};
+    ci.has_mem_total = true;
+    ci.has_mem_available = info.meminfo_ok;
+    ci.has_swap_total = info.swap_fields_ok;
+    ci.has_swap_free = info.swap_fields_ok;
+    ci.mem_total_kib = info.mem_total_bytes / kKiB;
+    ci.mem_available_kib = info.mem_available_bytes / kKiB;
+    ci.swap_total_kib = info.swap_total_bytes / kKiB;
+    ci.swap_free_kib = info.swap_free_bytes / kKiB;
+
+    const bool common_ok = strata::common::verify_swap_used_zero(ci);
+    if (!common_ok || info.swap_used_bytes != 0) {
         res.ok = false;
         char buf[192];
         std::snprintf(buf, sizeof(buf),
@@ -539,33 +538,31 @@ inline ColdExpertTuneResult apply_linux_cold_expert_tune_with_env(
         return res;
     }
 
+    const strata::common::LinuxColdRegionAdviceResult adv =
+        strata::common::advise_linux_cold_region(
+            range.addr, static_cast<std::size_t>(range.length), res.plan.should_mlock);
+
 #if defined(MADV_HUGEPAGE)
     if (res.plan.should_madvise_hugepage) {
-        res.madvise_hugepage_called = true;
-        if (::madvise(range.addr, static_cast<std::size_t>(range.length), MADV_HUGEPAGE) == 0) {
-            res.madvise_hugepage_ok = true;
-        } else {
-            res.madvise_hugepage_errno = errno;
-        }
+        res.madvise_hugepage_called = adv.executed;
+        res.madvise_hugepage_ok = adv.hugepage_ok;
+        res.madvise_hugepage_errno = adv.hugepage_errno;
     }
 #endif
 
     if (res.plan.should_madvise_willneed) {
-        res.madvise_willneed_called = true;
-        if (::madvise(range.addr, static_cast<std::size_t>(range.length), MADV_WILLNEED) == 0) {
-            res.madvise_willneed_ok = true;
-        } else {
-            res.madvise_willneed_errno = errno;
-        }
+        res.madvise_willneed_called = adv.executed;
+        res.madvise_willneed_ok = adv.willneed_ok;
+        res.madvise_willneed_errno = adv.willneed_errno;
     }
 
     if (res.plan.should_mlock) {
-        res.mlock_called = true;
-        if (::mlock(range.addr, static_cast<std::size_t>(range.length)) == 0) {
+        res.mlock_called = adv.executed;
+        if (adv.mlocked) {
             res.mlock_ok = true;
-            res.locked_bytes = range.length;
+            res.locked_bytes = static_cast<uint64_t>(adv.aligned_bytes);
         } else {
-            res.mlock_errno = errno;
+            res.mlock_errno = adv.mlock_errno;
             const std::string err_msg = std::error_code(res.mlock_errno, std::generic_category()).message();
             res.note = res.plan.note + " (mlock failed: errno=" + std::to_string(res.mlock_errno) + " " + err_msg + ")";
         }
@@ -622,19 +619,13 @@ inline ColdExpertTuneResult apply_linux_cold_expert_tune(
 }
 
 /// Best-effort `munlock` for a previously locked cold-expert range.
+/// Delegates to `strata::common::munlock_linux_cold_region`.
 inline bool unlock_linux_cold_expert_region(void* ptr,
                                             uint64_t cold_expert_bytes,
                                             uint64_t page_size = host_page_size()) noexcept {
-#if defined(__linux__)
     const AlignedRange range = align_range_to_page(ptr, cold_expert_bytes, page_size);
     if (range.addr == nullptr || range.length == 0) return false;
-    return ::munlock(range.addr, static_cast<std::size_t>(range.length)) == 0;
-#else
-    (void)ptr;
-    (void)cold_expert_bytes;
-    (void)page_size;
-    return false;
-#endif
+    return strata::common::munlock_linux_cold_region(range.addr, static_cast<std::size_t>(range.length));
 }
 
 // ============================================================================
@@ -719,7 +710,14 @@ public:
         return guard;
     }
 
-    explicit WddmAntiSawtoothGuard(const WddmHysteresisConfig& cfg = {}) noexcept : cfg_(cfg) {}
+    explicit WddmAntiSawtoothGuard(const WddmHysteresisConfig& cfg = {}) noexcept
+        : cfg_(cfg),
+          common_guard_(std::make_unique<strata::common::WddmAntiSawtoothGuard>(
+              cfg.ceiling_bytes / kMiB,
+              0ULL,
+              (cfg.ceiling_bytes > cfg.low_water_bytes)
+                  ? ((cfg.ceiling_bytes - cfg.low_water_bytes) / kMiB)
+                  : 0ULL)) {}
 
     void configure(const WddmHysteresisConfig& cfg) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
@@ -730,12 +728,18 @@ public:
         if (cfg_.shared_paging_clear_bytes > cfg_.shared_paging_trigger_bytes) {
             cfg_.shared_paging_clear_bytes = cfg_.shared_paging_trigger_bytes;
         }
+        common_guard_ = std::make_unique<strata::common::WddmAntiSawtoothGuard>(
+            cfg_.ceiling_bytes / kMiB,
+            0ULL,
+            (cfg_.ceiling_bytes - cfg_.low_water_bytes) / kMiB);
     }
 
     /// Record bytes released via `hipFree`/`cudaFree` that DXGI `CurrentUsage` may still report.
     void on_free(uint64_t freed_bytes) noexcept {
         if (freed_bytes == 0) return;
         std::lock_guard<std::mutex> lk(mu_);
+        if (common_guard_) common_guard_->on_free(freed_bytes);
+        common_reclaim_tracker_.on_free(freed_bytes);
         if (!has_last_usage_) return;
         pending_reclaim_bytes_ = (freed_bytes > kUnlimited - pending_reclaim_bytes_)
                                      ? kUnlimited
@@ -746,6 +750,8 @@ public:
     void on_alloc(uint64_t alloc_bytes) noexcept {
         if (alloc_bytes == 0) return;
         std::lock_guard<std::mutex> lk(mu_);
+        if (common_guard_) common_guard_->on_alloc(alloc_bytes);
+        common_reclaim_tracker_.on_alloc(alloc_bytes);
         const uint64_t consumed = std::min(pending_reclaim_bytes_, alloc_bytes);
         pending_reclaim_bytes_ -= consumed;
     }
@@ -762,6 +768,7 @@ public:
         if (total_bytes > 0 && free_b > total_bytes) {
             free_b = total_bytes;
         }
+        common_reclaim_tracker_.observe_dxgi_free(free_b);
         return free_b;
     }
 
@@ -811,6 +818,7 @@ public:
         if (obs.device_total_bytes > 0 && headroom > obs.device_total_bytes) {
             headroom = obs.device_total_bytes;
         }
+        common_reclaim_tracker_.observe_dxgi_free(headroom);
         dec.headroom_bytes = headroom;
         dec.allow_vram_growth = (state_ == WddmHysteresisState::Normal);
         dec.spill_cold_experts_to_ram = (state_ == WddmHysteresisState::PagingGuarded);
@@ -829,6 +837,8 @@ public:
 
     void reset() noexcept {
         std::lock_guard<std::mutex> lk(mu_);
+        if (common_guard_) common_guard_->reset();
+        common_reclaim_tracker_.reset();
         last_usage_bytes_ = 0;
         pending_reclaim_bytes_ = 0;
         has_last_usage_ = false;
@@ -857,6 +867,8 @@ private:
 
     mutable std::mutex mu_;
     WddmHysteresisConfig cfg_;
+    std::unique_ptr<strata::common::WddmAntiSawtoothGuard> common_guard_;
+    strata::common::WddmDxgiReclaimTracker common_reclaim_tracker_;
     uint64_t last_usage_bytes_ = 0;
     uint64_t pending_reclaim_bytes_ = 0;
     bool has_last_usage_ = false;
@@ -905,6 +917,7 @@ struct Win32LargePageAdvice {
 };
 
 /// Pure policy advisor for `SeLockMemoryPrivilege` 2 MiB large-page allocation of RAM-spilled cold experts.
+/// Delegates 2 MiB large-page planning to `strata::common::advise_win32_large_pages`.
 inline Win32LargePageAdvice advise_win32_large_pages(std::size_t bytes,
                                                      bool se_lock_memory_privilege_enabled,
                                                      std::size_t large_page_min_bytes,
@@ -935,9 +948,16 @@ inline Win32LargePageAdvice advise_win32_large_pages(std::size_t bytes,
         adv.decision = Win32LargePageDecision::FallbackOverflow;
         return adv;
     }
+
+    const strata::common::Win32LargePagePlan common_plan =
+        strata::common::advise_win32_large_pages(
+            static_cast<uint64_t>(bytes), /*force_enable=*/true, /*min_large_page_arena_bytes=*/1ULL);
+
     adv.decision = Win32LargePageDecision::UseLargePages;
-    adv.use_large_pages = true;
-    adv.aligned_bytes = aligned;
+    adv.use_large_pages = common_plan.use_large_pages;
+    adv.aligned_bytes = (large_page_min_bytes == strata::common::kWin32LargePageBytes)
+                            ? static_cast<std::size_t>(common_plan.aligned_bytes)
+                            : aligned;
     return adv;
 }
 

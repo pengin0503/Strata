@@ -13,6 +13,7 @@
 //   - STRATA_MINICPM5_OCTAVE_KV=1   : Enable Polar 3.0/3.5-bit Tier 1 compression
 //   - STRATA_MINICPM5_HOST_SPILL=1  : Enable Tier 1 -> Tier 2 DDR5 pinned spill
 //   - STRATA_MINICPM5_NT_MALL=1     : Enable non-temporal MALL-bypass H2D promotion
+//   - STRATA_RX7800XT_PHOTON_KV=1   : Enable cleanroom PHOTON-R KV helpers
 //
 // Only exact "1" enables each flag; unset, "", "0", or any other value -> OFF.
 // Warning-clean under: g++ -std=c++17 -O2 -Wall -Wextra -Werror
@@ -24,6 +25,9 @@
 #include <cstdlib>
 #include <limits>
 #include <vector>
+
+#include "strata/common/photon_r_kv_cleanroom.hpp"
+#include "strata/common/rx7800xt_kv_tiered_pager.hpp"
 
 namespace strata::core {
 
@@ -64,17 +68,19 @@ struct MiniCpm5KvEnvFlags {
     bool octave_kv  = false;  // STRATA_MINICPM5_OCTAVE_KV=1
     bool host_spill = false;  // STRATA_MINICPM5_HOST_SPILL=1
     bool nt_mall    = false;  // STRATA_MINICPM5_NT_MALL=1
+    bool photon_kv  = false;  // STRATA_RX7800XT_PHOTON_KV=1
 
     static MiniCpm5KvEnvFlags from_env() noexcept {
         MiniCpm5KvEnvFlags f;
         f.octave_kv  = minicpm5_kv_detail::parse_strict_opt_in(kEnvMiniCpm5OctaveKv);
         f.host_spill = minicpm5_kv_detail::parse_strict_opt_in(kEnvMiniCpm5HostSpill);
         f.nt_mall    = minicpm5_kv_detail::parse_strict_opt_in(kEnvMiniCpm5NtMall);
+        f.photon_kv  = strata::common::photon_kv_enabled();
         return f;
     }
 
     constexpr bool any_enabled() const noexcept {
-        return octave_kv || host_spill || nt_mall;
+        return octave_kv || host_spill || nt_mall || photon_kv;
     }
 
     // When all opt-in flags are unset/OFF, Delta-KLD is strictly 0.0.
@@ -290,20 +296,231 @@ struct KvInvariantReport {
 };
 
 // =============================================================================
+// 3b. Common RX 7800 XT Policy & Type Bridges
+// =============================================================================
+
+inline constexpr strata::common::ModelKvConstraintPolicy minicpm5_constraint_policy() noexcept {
+    return strata::common::ModelKvConstraintPolicy::for_minicpm5_33l(
+        MiniCpm5KvGeometry::kKvHeads, MiniCpm5KvGeometry::kHeadDim);
+}
+
+inline constexpr strata::common::HostPlatform to_common_host_platform(
+    KvHostPlatform platform) noexcept {
+    return (platform == KvHostPlatform::Win11Wddm)
+               ? strata::common::HostPlatform::Windows11
+               : strata::common::HostPlatform::Linux;
+}
+
+inline constexpr strata::common::KvTier to_common_kv_tier(KvResidencyTier tier) noexcept {
+    switch (tier) {
+        case KvResidencyTier::Tier0VramProtected:
+            return strata::common::KvTier::Tier0_VramProtected;
+        case KvResidencyTier::Tier1VramOctave:
+            return strata::common::KvTier::Tier1_VramCompressed;
+        case KvResidencyTier::Tier2RamPinned:
+            return strata::common::KvTier::Tier2_HostPinned;
+    }
+    return strata::common::KvTier::Tier2_HostPinned;
+}
+
+inline constexpr strata::common::KvPrecision to_common_tier0_precision(
+    Tier0Precision prec) noexcept {
+    return (prec == Tier0Precision::Q8_0)
+               ? strata::common::KvPrecision::Q8_0
+               : strata::common::KvPrecision::F16;
+}
+
+inline constexpr strata::common::KvPrecision to_common_tier1_precision(
+    OctavePolarMode mode) noexcept {
+    return (mode == OctavePolarMode::Polar3_0)
+               ? strata::common::KvPrecision::OctavePolar3_0
+               : strata::common::KvPrecision::OctavePolar3_5;
+}
+
+inline constexpr strata::common::KvPrecision to_common_block_precision(
+    const KvBlockMeta& blk,
+    const MiniCpm5KvPagerConfig& cfg) noexcept {
+    const strata::common::ModelKvConstraintPolicy policy = minicpm5_constraint_policy();
+    if (blk.tier == KvResidencyTier::Tier0VramProtected || !blk.is_polar_compressed) {
+        return policy.sanitize_precision(to_common_tier0_precision(cfg.tier0_prec));
+    }
+    return policy.sanitize_precision(to_common_tier1_precision(cfg.polar_mode));
+}
+
+// =============================================================================
 // 4. MiniCpm5KvTieredPager
 // =============================================================================
 
 class MiniCpm5KvTieredPager {
 public:
     explicit MiniCpm5KvTieredPager(const MiniCpm5KvPagerConfig& cfg = MiniCpm5KvPagerConfig{}) noexcept
-        : cfg_(cfg) {
+        : cfg_(cfg), policy_(minicpm5_constraint_policy()) {
         sanitize_config();
     }
 
     const MiniCpm5KvPagerConfig& config() const noexcept { return cfg_; }
+    const strata::common::ModelKvConstraintPolicy& constraint_policy() const noexcept {
+        return policy_;
+    }
     const std::vector<KvBlockMeta>& blocks() const noexcept { return blocks_; }
     std::uint32_t total_tokens() const noexcept { return total_tokens_; }
     std::uint64_t current_step() const noexcept { return step_counter_; }
+
+    strata::common::TieredKvBudget common_budget() const noexcept {
+        strata::common::TieredKvBudget budget = strata::common::TieredKvBudget::for_platform(
+            cfg_.effective_vram_cap(), to_common_host_platform(cfg_.platform));
+        budget.page_tokens                 = cfg_.block_size;
+        budget.tier0_sink_tokens           = cfg_.sink_tokens;
+        budget.tier0_recent_tokens         = cfg_.recent_tokens;
+        budget.tier2_host_pinned_cap_bytes = cfg_.effective_ram_cap();
+        budget.require_zero_swap           = true;
+        return budget;
+    }
+
+    std::vector<strata::common::KvPageDescriptor> to_common_page_descriptors(
+        std::uint32_t layer_id = 0u) const {
+        std::vector<strata::common::KvPageDescriptor> pages;
+        pages.reserve(blocks_.size());
+        for (const KvBlockMeta& b : blocks_) {
+            strata::common::KvPageDescriptor desc{};
+            desc.page_id            = b.block_id;
+            desc.layer_id           = layer_id;
+            desc.token_start        = b.token_start;
+            desc.token_count        = b.token_count;
+            desc.tier               = to_common_kv_tier(b.tier);
+            desc.precision          = to_common_block_precision(b, cfg_);
+            desc.byte_size          = static_cast<std::uint32_t>(
+                (b.tier == KvResidencyTier::Tier2RamPinned) ? b.ram_bytes : b.vram_bytes);
+            desc.attention_salience = b.attention_score;
+            desc.last_access_step   = b.last_access_step;
+            desc.pinned_tier0       = b.is_protected();
+            pages.push_back(desc);
+        }
+        return pages;
+    }
+
+    // Plans Tier 2 -> Tier 1 H2D promotions using common DistributedQuotaWaterFiller.
+    // Default-OFF: returns an empty plan when host_spill/nt_mall/RX7800XT pager are all OFF.
+    strata::common::WaterFillPlanResult plan_water_fill_h2d_promotions(
+        std::uint64_t vram_promotion_budget_bytes,
+        std::uint64_t tier1_capacity_bytes,
+        const strata::common::WaterFillerConfig& wf_cfg = strata::common::WaterFillerConfig{},
+        std::uint32_t layer_id = 0u) const {
+        if (!cfg_.flags.host_spill && !cfg_.flags.nt_mall &&
+            !strata::common::is_rx7800xt_kv_pager_enabled()) {
+            return strata::common::WaterFillPlanResult{};
+        }
+        const std::vector<strata::common::KvPageDescriptor> pages =
+            to_common_page_descriptors(layer_id);
+        strata::common::DistributedQuotaWaterFiller filler(wf_cfg);
+        return filler.plan(pages,
+                           vram_promotion_budget_bytes,
+                           tier1_capacity_bytes,
+                           vram_tier1_bytes_);
+    }
+
+    // Bridges DistributedQuotaWaterFiller output into MiniCpm5 H2dPromotionPlan.
+    H2dPromotionPlan build_water_fill_h2d_promotion_plan(
+        std::uint64_t vram_promotion_budget_bytes,
+        std::uint64_t tier1_capacity_bytes,
+        const strata::common::WaterFillerConfig& wf_cfg = strata::common::WaterFillerConfig{},
+        std::uint32_t stream_id = 0u,
+        std::uint32_t layer_id = 0u) const {
+        H2dPromotionPlan plan;
+        plan.non_temporal_mall_bypass = cfg_.flags.nt_mall || true;
+        plan.async_pcie_h2d           = true;
+
+        const strata::common::WaterFillPlanResult wf = plan_water_fill_h2d_promotions(
+            vram_promotion_budget_bytes, tier1_capacity_bytes, wf_cfg, layer_id);
+        if (wf.promoted_page_ids.empty()) {
+            return plan;
+        }
+
+        const std::uint64_t promo_bytes = tier1_or_tier0_middle_bytes();
+        plan.executed_with_eviction     = !wf.evicted_tier1_page_ids.empty();
+        plan.ops.reserve(wf.promoted_page_ids.size());
+        for (std::uint32_t bid : wf.promoted_page_ids) {
+            if (bid >= blocks_.size()) {
+                continue;
+            }
+            const KvBlockMeta& blk = blocks_[bid];
+            if (blk.tier != KvResidencyTier::Tier2RamPinned) {
+                continue;
+            }
+            H2dPromotionOp op;
+            op.block_id                 = bid;
+            op.bytes                    = promo_bytes;
+            op.non_temporal_mall_bypass = plan.non_temporal_mall_bypass;
+            op.stream_id                = stream_id;
+            plan.ops.push_back(op);
+            plan.total_bytes += promo_bytes;
+        }
+        return plan;
+    }
+
+    // Cleanroom PHOTON-R guard status (Delta-KLD == 0.0 and allocations == 0 when disabled).
+    strata::common::PhotonKvGuardStatus photon_guard_status(
+        bool force_enable = false) const noexcept {
+        strata::common::PhotonKvConfig pcfg;
+        pcfg.force_enable = cfg_.flags.photon_kv || force_enable;
+        return strata::common::check_photon_kv_guard(pcfg);
+    }
+
+    // Cleanroom PHOTON-R dual-slot min-entropy split + Post-RoPE convex-hull enforcement.
+    // Default-OFF: returns invalid empty result with zero heap allocations when disabled.
+    strata::common::DualSlotSplitResult compact_photon_dual_slot(
+        const std::vector<std::vector<double>>& keys,
+        const std::vector<std::vector<double>>& values,
+        double start_position = 0.0,
+        const strata::common::PhotonKvConfig& pcfg = strata::common::PhotonKvConfig{}) const {
+        if (!(cfg_.flags.photon_kv || pcfg.force_enable ||
+              strata::common::photon_kv_enabled())) {
+            return strata::common::DualSlotSplitResult{};
+        }
+        strata::common::DualSlotMinEntropySplit splitter(pcfg.chunk_size, pcfg.power_iters);
+        strata::common::DualSlotSplitResult res =
+            splitter.split_tokens(keys, values, start_position);
+        if (res.valid) {
+            strata::common::PostRoPeConvexZeroBreaker convex_guard(pcfg.convex_tol);
+            (void)convex_guard.verify_and_enforce(res.slot1.key, keys);
+            (void)convex_guard.verify_and_enforce(res.slot2.key, keys);
+        }
+        return res;
+    }
+
+    // Cleanroom PHOTON-R hierarchical semigroup parent compaction.
+    // Default-OFF: returns invalid empty result with zero heap allocations when disabled.
+    strata::common::RecomposeResult recompose_photon_parent(
+        const std::vector<strata::common::KvSlot>& parent_slots,
+        const std::vector<strata::common::KvSlot>& residual_slots,
+        std::size_t k_p,
+        bool merge_promoted_into_parent = false,
+        const strata::common::PhotonKvConfig& pcfg = strata::common::PhotonKvConfig{}) const {
+        if (!(cfg_.flags.photon_kv || pcfg.force_enable ||
+              strata::common::photon_kv_enabled())) {
+            return strata::common::RecomposeResult{};
+        }
+        strata::common::SemigroupParentCompactor compactor(
+            pcfg.grouping_factor, pcfg.power_iters);
+        return compactor.recompose_with_residual(
+            parent_slots, residual_slots, k_p, merge_promoted_into_parent);
+    }
+
+    // Cleanroom PHOTON-R separable RoPE DC correction (Partial-RoPE / YaRN / Standard).
+    // Default-OFF: returns invalid empty report with zero heap allocations when disabled.
+    strata::common::DcCorrectionReport correct_photon_rope_dc(
+        const std::vector<std::vector<double>>& reference_keys,
+        std::vector<std::vector<double>>& approx_keys,
+        const strata::common::RopeDcParams& rope_params = strata::common::RopeDcParams{},
+        const std::vector<double>& weights = {},
+        const strata::common::PhotonKvConfig& pcfg = strata::common::PhotonKvConfig{}) const {
+        if (!(cfg_.flags.photon_kv || pcfg.force_enable ||
+              strata::common::photon_kv_enabled())) {
+            return strata::common::DcCorrectionReport{};
+        }
+        strata::common::SeparableRopeDcCorrector corrector(rope_params);
+        return corrector.correct_separable(reference_keys, approx_keys, weights);
+    }
 
     void reset() noexcept {
         blocks_.clear();
@@ -551,6 +768,7 @@ public:
 
 private:
     MiniCpm5KvPagerConfig cfg_;
+    strata::common::ModelKvConstraintPolicy policy_;
     std::vector<KvBlockMeta> blocks_;
     std::uint32_t total_tokens_        = 0u;
     std::uint64_t step_counter_        = 0ULL;

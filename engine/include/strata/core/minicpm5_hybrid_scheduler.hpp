@@ -19,6 +19,8 @@
 // Pure C++17 header-only, warning-clean under -std=c++17 -O2 -Wall -Wextra -Werror.
 
 #include "strata_opt_common.hpp"
+#include "strata/common/zen5_hybrid_scheduler.hpp"
+#include "strata/common/moe_hotset_and_trustkl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -98,6 +100,24 @@ struct HybridEnvGuards {
 
     constexpr bool dual_stream_ready() const noexcept {
         return zen5_cold_expert && hotset_rebalance;
+    }
+
+    constexpr strata::common::Zen5EnvGuards to_common_zen5_guards() const noexcept {
+        return strata::common::Zen5EnvGuards{
+            zen5_cold_expert,
+            hotset_rebalance,
+            dual_stream_ready(),
+        };
+    }
+
+    static constexpr HybridEnvGuards from_common_zen5_guards(
+        const strata::common::Zen5EnvGuards& common_guards,
+        bool prefetch_enabled = false) noexcept {
+        return HybridEnvGuards{
+            common_guards.zen5_cold_enabled,
+            common_guards.hotset_rebalance_enabled,
+            prefetch_enabled,
+        };
     }
 };
 
@@ -360,6 +380,66 @@ public:
         sol.vram_used_bytes            = best.vram_used_bytes;
         sol.ram_spill_bytes            = best.ram_spill_bytes;
         return sol;
+    }
+
+    static constexpr strata::common::TargetPlatform to_common_platform(HybridPlatform plat) noexcept {
+        return (plat == HybridPlatform::LinuxRocm102)
+                   ? strata::common::TargetPlatform::LinuxRocm102
+                   : strata::common::TargetPlatform::Win11Wddm;
+    }
+
+    strata::common::ModelMoeGeometry to_common_geometry() const noexcept {
+        return strata::common::ModelMoeGeometry{
+            cfg_.num_moe_layers,
+            cfg_.experts_per_layer,
+            cfg_.top_k,
+            cfg_.per_expert_bytes,
+            HybridHardwareSpec::kHiddenDim,
+            cfg_.pinned_vram_bytes + cfg_.kv_cache_bytes,
+            0ull,
+        };
+    }
+
+    strata::common::PlatformMemoryCaps to_common_caps() const noexcept {
+        strata::common::PlatformMemoryCaps caps =
+            strata::common::make_platform_caps(to_common_platform(cfg_.platform));
+        caps.vram_budget_bytes = hybrid_vram_cap_bytes(cfg_.platform);
+        caps.host_ram_budget_bytes = hybrid_ram_cap_bytes(cfg_.platform);
+        caps.swap_used_bytes = 0ull;  // Hard invariant: SwapUsed == 0
+        caps.gpu_dispatch_overhead_us =
+            cfg_.t_gpu_dispatch_us +
+            ((cfg_.platform == HybridPlatform::Win11Wddm) ? cfg_.t_wddm_sync_penalty_us : 0.0);
+        return caps;
+    }
+
+    strata::common::HybridLayerCostModel to_common_cost_model() const noexcept {
+        return strata::common::HybridLayerCostModel(to_common_geometry(), to_common_caps());
+    }
+
+    strata::common::HybridPlacementPlan compute_common_placement(
+        uint64_t override_vram_budget = 0ull,
+        uint64_t override_host_budget = 0ull) const noexcept {
+        return to_common_cost_model().compute_placement(override_vram_budget, override_host_budget);
+    }
+
+    strata::common::MiraHotStageCache make_mira_hot_stage_cache(
+        uint32_t layer_capacity = 0u,
+        double hot_ratio = 0.85,
+        uint32_t promote_threshold = 2u) const {
+        return strata::common::MiraHotStageCache(
+            cfg_.num_moe_layers,
+            cfg_.experts_per_layer,
+            hot_ratio,
+            promote_threshold,
+            layer_capacity);
+    }
+
+    strata::common::MiraHotStageCache make_mira_cache_from_solution(
+        const HybridCostSolution& sol,
+        double hot_ratio = 0.85,
+        uint32_t promote_threshold = 2u) const {
+        const uint32_t cap = sol.valid ? sol.optimal_h_vram : 0u;
+        return make_mira_hot_stage_cache(cap, hot_ratio, promote_threshold);
     }
 
 private:
@@ -706,6 +786,151 @@ public:
 
     const DualStreamDispatchStats& stats() const noexcept { return stats_; }
 
+    void attach_hot_stage_cache(strata::common::MiraHotStageCache* cache) noexcept {
+        hot_cache_ = cache;
+    }
+
+    strata::common::MiraHotStageCache* hot_stage_cache() const noexcept {
+        return hot_cache_;
+    }
+
+    static strata::common::MiraHotStageCache make_mira_hot_stage_cache(
+        uint32_t layer_capacity = 0u,
+        double hot_ratio = 0.85,
+        uint32_t promote_threshold = 2u) {
+        return strata::common::MiraHotStageCache(
+            HybridHardwareSpec::kNumMoeLayers,
+            HybridHardwareSpec::kNumRoutedExperts,
+            hot_ratio,
+            promote_threshold,
+            layer_capacity);
+    }
+
+    DualStreamLayerRequest partition_experts_with_cache(
+        uint32_t moe_layer_idx,
+        const int32_t* expert_ids,
+        const float* expert_weights,
+        uint32_t n_experts,
+        const float* hidden_in,
+        const float* shared_out,
+        std::size_t hidden_dim = HybridHardwareSpec::kHiddenDim) const {
+        DualStreamLayerRequest req{};
+        req.moe_layer_idx = moe_layer_idx;
+        req.hidden_in = hidden_in;
+        req.shared_out = shared_out;
+        req.hidden_dim = hidden_dim;
+
+        const uint32_t clamped = std::min(n_experts, HybridHardwareSpec::kTopKExperts);
+        const bool cache_active = (hot_cache_ != nullptr) && guards_.hotset_rebalance;
+
+        for (uint32_t i = 0u; i < clamped; ++i) {
+            const int32_t eid = (expert_ids != nullptr) ? expert_ids[i] : -1;
+            const float wt = (expert_weights != nullptr) ? expert_weights[i] : 0.0f;
+            bool is_hot = true;
+            if (cache_active && eid >= 0) {
+                const auto outcome = hot_cache_->access(moe_layer_idx, static_cast<uint32_t>(eid));
+                is_hot = (outcome == strata::common::MiraHotStageCache::AccessOutcome::HitHot) ||
+                         (outcome == strata::common::MiraHotStageCache::AccessOutcome::HitStage) ||
+                         (outcome == strata::common::MiraHotStageCache::AccessOutcome::PromotedToHot);
+            }
+            if (is_hot) {
+                req.hot_expert_ids[req.n_hot] = eid;
+                req.hot_expert_weights[req.n_hot] = wt;
+                ++req.n_hot;
+            } else {
+                req.cold_expert_ids[req.n_cold] = eid;
+                req.cold_expert_weights[req.n_cold] = wt;
+                ++req.n_cold;
+            }
+        }
+        return req;
+    }
+
+    strata::common::DualStreamLayerDispatcher make_common_dispatcher(
+        strata::common::ColdWorkerPoolHarness* common_pool = nullptr) const noexcept {
+        return strata::common::DualStreamLayerDispatcher(
+            common_pool, guards_.to_common_zen5_guards());
+    }
+
+    static void populate_common_mailbox_slot(
+        const DualStreamLayerRequest& req,
+        strata::common::ZeroCopyMoeMailboxSlot& slot,
+        uint32_t token_idx = 0u) noexcept {
+        slot.reset();
+        slot.layer_idx = req.moe_layer_idx;
+        slot.token_idx = token_idx;
+        const std::size_t dim = std::min(
+            req.hidden_dim,
+            static_cast<std::size_t>(HybridHardwareSpec::kHiddenDim));
+        slot.hidden_dim = static_cast<uint32_t>(dim);
+
+        const uint32_t n_hot = std::min(req.n_hot, HybridHardwareSpec::kTopKExperts);
+        const uint32_t n_cold = std::min(
+            req.n_cold,
+            static_cast<uint32_t>(HybridHardwareSpec::kTopKExperts - n_hot));
+        slot.top_k = n_hot + n_cold;
+        slot.num_cold_experts = n_cold;
+
+        uint32_t idx = 0u;
+        for (uint32_t i = 0u; i < n_hot; ++i, ++idx) {
+            slot.expert_ids[idx] = req.hot_expert_ids[i];
+            slot.expert_weights[idx] = req.hot_expert_weights[i];
+            slot.is_cold_expert[idx] = 0u;
+        }
+        for (uint32_t i = 0u; i < n_cold; ++i, ++idx) {
+            slot.expert_ids[idx] = req.cold_expert_ids[i];
+            slot.expert_weights[idx] = req.cold_expert_weights[i];
+            slot.is_cold_expert[idx] = 1u;
+        }
+        if (req.hidden_in != nullptr && dim > 0u) {
+            std::memcpy(slot.input_hidden.data(), req.hidden_in, dim * sizeof(float));
+        }
+        if (req.shared_out != nullptr && dim > 0u) {
+            std::memcpy(slot.shared_output.data(), req.shared_out, dim * sizeof(float));
+        }
+    }
+
+    bool dispatch_via_common(
+        const DualStreamLayerRequest& req,
+        float* merged_out,
+        const strata::common::DualStreamLayerDispatcher::StreamEvalFn& gpu_shared_and_hot_fn,
+        const strata::common::DualStreamLayerDispatcher::StreamEvalFn& cpu_cold_fallback_fn = nullptr,
+        strata::common::ColdWorkerPoolHarness* common_pool = nullptr,
+        uint32_t token_idx = 0u) {
+        if (merged_out == nullptr) {
+            return false;
+        }
+        strata::common::ZeroCopyMoeMailboxSlot common_slot{};
+        populate_common_mailbox_slot(req, common_slot, token_idx);
+        strata::common::DualStreamLayerDispatcher common_disp = make_common_dispatcher(common_pool);
+        const std::size_t dim = std::min(
+            req.hidden_dim,
+            static_cast<std::size_t>(HybridHardwareSpec::kHiddenDim));
+        auto wrapped_gpu_fn = [&req, &gpu_shared_and_hot_fn, dim](
+                                  strata::common::ZeroCopyMoeMailboxSlot& s) {
+            if (req.shared_out != nullptr && dim > 0u) {
+                std::memcpy(s.shared_output.data(), req.shared_out, dim * sizeof(float));
+            }
+            if (gpu_shared_and_hot_fn) {
+                gpu_shared_and_hot_fn(s);
+            }
+        };
+        const bool ok = common_disp.dispatch_layer(
+            common_slot, merged_out, wrapped_gpu_fn, cpu_cold_fallback_fn);
+        if (ok) {
+            ++stats_.layers_dispatched;
+            stats_.total_hot_experts += req.n_hot;
+            if (guards_.dual_stream_ready() && common_pool != nullptr && common_pool->is_running() && req.n_cold > 0u) {
+                ++stats_.dual_stream_layers;
+                stats_.total_cold_cpu_experts += req.n_cold;
+            } else {
+                ++stats_.baseline_layers;
+            }
+            stats_.delta_kld = 0.0;
+        }
+        return ok;
+    }
+
     MiniCpm5ZeroCopyMoeMailboxSlot& mailbox_slot(uint32_t moe_layer_idx) noexcept {
         return mailboxes_[moe_layer_idx % HybridHardwareSpec::kNumMoeLayers];
     }
@@ -722,16 +947,8 @@ public:
         if (merged_out == nullptr || hidden_dim == 0u) {
             return;
         }
-        for (std::size_t d = 0u; d < hidden_dim; ++d) {
-            float acc = (shared_out != nullptr) ? shared_out[d] : 0.0f;
-            if (gpu_hot_out != nullptr) {
-                acc = acc + gpu_hot_out[d];
-            }
-            if (cpu_cold_out != nullptr) {
-                acc = acc + cpu_cold_out[d];
-            }
-            merged_out[d] = acc;
-        }
+        strata::common::deterministic_reduce_layer_outputs(
+            shared_out, gpu_hot_out, cpu_cold_out, merged_out, hidden_dim);
     }
 
     DualStreamLayerResult dispatch_layer(
@@ -751,6 +968,19 @@ public:
 
         const uint32_t n_hot = std::min(req.n_hot, HybridHardwareSpec::kTopKExperts);
         const uint32_t n_cold = std::min(req.n_cold, HybridHardwareSpec::kTopKExperts);
+
+        if (hot_cache_ != nullptr && guards_.hotset_rebalance) {
+            for (uint32_t i = 0u; i < n_hot; ++i) {
+                if (req.hot_expert_ids[i] >= 0) {
+                    hot_cache_->access(req.moe_layer_idx, static_cast<uint32_t>(req.hot_expert_ids[i]));
+                }
+            }
+            for (uint32_t i = 0u; i < n_cold; ++i) {
+                if (req.cold_expert_ids[i] >= 0) {
+                    hot_cache_->access(req.moe_layer_idx, static_cast<uint32_t>(req.cold_expert_ids[i]));
+                }
+            }
+        }
         const bool dual_active = guards_.dual_stream_ready() && (pool_ != nullptr) && (n_cold > 0u);
         const uint32_t n_cold_cpu = dual_active ? std::min(n_cold, cold_cpu_threshold_) : 0u;
 
@@ -838,6 +1068,7 @@ public:
 private:
     ColdWorkerPoolHarness* pool_ = nullptr;
     HybridEnvGuards guards_{};
+    strata::common::MiraHotStageCache* hot_cache_ = nullptr;
     uint32_t cold_cpu_threshold_ = HybridHardwareSpec::kTopKExperts;
     std::array<MiniCpm5ZeroCopyMoeMailboxSlot, HybridHardwareSpec::kNumMoeLayers> mailboxes_{};
     DualStreamDispatchStats stats_{};
