@@ -20,6 +20,7 @@ ggml_cgraph * clip_graph_gemma4uv::build() {
         // inp shape: [patch_size * patch_size * c, n_patches]
 
         inp = ggml_mul_mat(ctx0, model.patch_embeddings_0, inp);
+        ggml_mul_mat_set_prec(inp, GGML_PREC_F32); // Fix #24146/#24251: prevent GPU F16 overflow / <unused49> NaN on 12B Unified
         inp = ggml_add(ctx0, inp, model.patch_bias);
         // inp shape: [n_embd, n_patches]
 
