@@ -3,15 +3,20 @@
 MiniCPM5-15B-A2.5B + DSpark RX 7800 XT (16 GB VRAM) + 32 GB DDR5-5600
 Zero-SSD Budget Planner & Dual-OS Launcher Generator (Linux ROCm 10.2.0 + Windows 11).
 
-Verified primary sweet spot (128K-256K 100% VRAM + DSpark):
-  - Target: bartowski/MiniCPM5-15B-A2.5B-GGUF Q5_K_M (10.8355 GiB, 6.20 bpw, imatrix, Q8_0 attn/shared)
-  - Draft:  openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF (0.8032 GiB BF16, 5L, block_size=7, 4.12-5.77 tok/step)
+Primary targets (256K-512K 0-SSD):
+  - Q5_K_M (10.8355 GiB, 6.20 bpw, imatrix, Q8_0 attn/shared):
+      * 256K 100% VRAM on Linux (q4_0 / octave3) & Win11 (octave3)
+      * 512K 100% VRAM on Linux (octave3) / <2 GiB RAM-hybrid (0-SSD) on Win11 (octave3)
+  - Q4_K_M / IQ4_NL (9.1046 GiB, 5.21 bpw):
+      * 512K 100% VRAM on BOTH Linux & Win11 (octave3)
+  - Draft: openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF (0.8032 GiB BF16, 5L, block_size=7)
   - Combined KV: 33 layers (28 target + 5 DSpark) x 2 KV heads x 128 head_dim
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -24,6 +29,10 @@ PLATFORM_CAPS: Dict[str, Tuple[float, float, float]] = {
 }
 
 TARGET_LAYERS = 28
+MOE_LAYERS = 27
+EXPERTS_PER_LAYER = 160
+TOTAL_ROUTED_EXPERTS = MOE_LAYERS * EXPERTS_PER_LAYER  # 4,320 routed experts
+NON_ROUTED_PARAMS = 1_410_000_000  # embd + lm_head + L0 dense + 27 shared + 28 attn (~1.41B)
 DSPARK_LAYERS = 5
 KV_HEADS = 2
 HEAD_DIM = 128
@@ -45,18 +54,26 @@ class QuantSpec:
 
 QUANTS: Dict[str, QuantSpec] = {
     "q5_k_m": QuantSpec("q5_k_m", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q5_K_M.gguf", 11_634_537_760, 6.20),
+    "q4_k_m": QuantSpec("q4_k_m", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",  9_775_936_800, 5.21),
+    "iq4_nl": QuantSpec("iq4_nl", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-IQ4_NL.gguf",  9_775_936_800, 5.21),
+    "q4_k_s": QuantSpec("q4_k_s", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q4_K_S.gguf",  9_120_000_000, 4.86),
+    "iq4_xs": QuantSpec("iq4_xs", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-IQ4_XS.gguf",  8_550_000_000, 4.56),
+    "q4_k_l": QuantSpec("q4_k_l", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q4_K_L.gguf", 10_590_000_000, 5.64),
     "q5_k_s": QuantSpec("q5_k_s", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q5_K_S.gguf", 10_875_630_880, 5.80),
     "q6_k_s": QuantSpec("q6_k_s", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q6_K_S.gguf", 12_721_124_640, 6.78),
     "q6_k":   QuantSpec("q6_k",   "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q6_K.gguf",   13_330_609_440, 7.11),
-    "q4_k_m": QuantSpec("q4_k_m", "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",  9_775_936_800, 5.21),
     "q8_0":   QuantSpec("q8_0",   "bartowski/MiniCPM5-15B-A2.5B-GGUF", "MiniCPM5-15B-A2.5B-Q8_0.gguf",   15_971_710_240, 8.52),
 }
 
+# Bytes per element for (K, V).
+# octave3: OctaveKV 3-bit K3V3 compact + F16/Q8_0 sink & recent protected window
+# (~3.2 bpw nominal / 0.3697 B/elem effective per K or V -> ~1.525 GiB @ 256K 33L, ~3.05 GiB @ 512K 33L).
 KV_BYTES_PER_ELEM: Dict[str, Tuple[float, float]] = {
-    "f16":  (2.0, 2.0),
-    "q8_0": (34.0 / 32.0, 34.0 / 32.0),
-    "k8v4": (34.0 / 32.0, 18.0 / 32.0),
-    "q4_0": (18.0 / 32.0, 18.0 / 32.0),
+    "f16":     (2.0, 2.0),
+    "q8_0":    (34.0 / 32.0, 34.0 / 32.0),
+    "k8v4":    (34.0 / 32.0, 18.0 / 32.0),
+    "q4_0":    (18.0 / 32.0, 18.0 / 32.0),
+    "octave3": (0.3697, 0.3697),
 }
 
 
@@ -72,9 +89,42 @@ def compute_kv_gib(ctx_tokens: int, kv_fmt: str, use_dspark: bool) -> Dict[str, 
     }
 
 
+def compute_expert_residency(qspec: QuantSpec, ram_spill_gib: float) -> Dict[str, object]:
+    """Compute exact hot-expert count in VRAM vs cold-expert DDR5 RAM spill (strict 0-SSD)."""
+    # Non-routed tensors (embd, lm_head, L0 dense, 27 shared experts, 28 attn layers) stay Q8_0 in VRAM.
+    non_routed_gib = min(qspec.gib * 0.20, NON_ROUTED_PARAMS * (34.0 / 32.0) * B_TO_GIB)
+    routed_total_gib = max(1e-6, qspec.gib - non_routed_gib)
+    per_expert_gib = routed_total_gib / float(TOTAL_ROUTED_EXPERTS)
+
+    if ram_spill_gib <= 0.0:
+        cold_experts = 0
+        hot_experts = TOTAL_ROUTED_EXPERTS
+        actual_ram_spill_gib = 0.0
+    else:
+        cold_experts = min(TOTAL_ROUTED_EXPERTS, int(math.ceil(ram_spill_gib / per_expert_gib)))
+        hot_experts = TOTAL_ROUTED_EXPERTS - cold_experts
+        actual_ram_spill_gib = cold_experts * per_expert_gib
+
+    return {
+        "total_routed_experts": TOTAL_ROUTED_EXPERTS,
+        "moe_layers": MOE_LAYERS,
+        "experts_per_layer": EXPERTS_PER_LAYER,
+        "non_routed_pinned_gib": round(non_routed_gib, 4),
+        "routed_experts_total_gib": round(routed_total_gib, 4),
+        "per_expert_mib": round(per_expert_gib * 1024.0, 3),
+        "hot_experts_vram": hot_experts,
+        "cold_experts_ram": cold_experts,
+        "hot_experts_per_layer_avg": round(hot_experts / float(MOE_LAYERS), 2),
+        "cold_experts_per_layer_avg": round(cold_experts / float(MOE_LAYERS), 2),
+        "vram_hot_pct": round(100.0 * hot_experts / float(TOTAL_ROUTED_EXPERTS), 2),
+        "cold_ram_spill_gib": round(actual_ram_spill_gib, 4),
+        "ssd_spill_gib": 0.0,
+    }
+
+
 def plan_minicpm5(
     quant: str = "q5_k_m",
-    ctx_tokens: int = 131072,
+    ctx_tokens: int = 262144,
     kv_fmt: Optional[str] = None,
     platform: str = "linux-rocm10.2",
     use_dspark: bool = True,
@@ -84,8 +134,10 @@ def plan_minicpm5(
     if kv_fmt is None:
         if ctx_tokens <= 131072:
             kv_fmt = "q8_0" if platform == "linux-rocm10.2" else "k8v4"
+        elif ctx_tokens <= 262144:
+            kv_fmt = "q4_0" if platform == "linux-rocm10.2" else "octave3"
         else:
-            kv_fmt = "q4_0"
+            kv_fmt = "octave3"
 
     kv = compute_kv_gib(ctx_tokens, kv_fmt, use_dspark)
     dspark_gib = (DSPARK_BF16_BYTES * B_TO_GIB) if use_dspark else 0.0
@@ -104,16 +156,21 @@ def plan_minicpm5(
         dspark_block = 5 if (ram_used / qspec.gib) <= 0.25 else 4
 
     zero_ssd_ok = ram_used <= usable_ram
+    expert_residency = compute_expert_residency(qspec, ram_used)
+
     ctk, ctv = {
-        "f16":  ("f16", "f16"),
-        "q8_0": ("q8_0", "q8_0"),
-        "k8v4": ("q8_0", "q4_0"),
-        "q4_0": ("q4_0", "q4_0"),
+        "f16":     ("f16", "f16"),
+        "q8_0":    ("q8_0", "q8_0"),
+        "k8v4":    ("q8_0", "q4_0"),
+        "q4_0":    ("q4_0", "q4_0"),
+        "octave3": ("q4_0", "q4_0"),
     }[kv_fmt]
 
     env_map: Dict[str, str] = {
         "ROCBLAS_USE_HIPBLASLT": "1",
     }
+    if kv_fmt == "octave3":
+        env_map["STRATA_MINICPM5_OCTAVE_KV"] = "1"
     if mode == "MOE_HYBRID_ZERO_SSD":
         env_map["GGML_CUDA_DISABLE_GRAPHS"] = "1"
 
@@ -156,36 +213,77 @@ def plan_minicpm5(
         "headroom_gib": round(safe_cap - vram_used, 3),
         "zero_ssd_ok": zero_ssd_ok,
         "kv_breakdown": kv,
+        "expert_residency": expert_residency,
         "launch_cmd": f"{lin_env} {core}",
         "launch_ps1": f"{ps1_env}; & {core}",
     }
 
 
 def self_test() -> None:
-    # 1. Primary winner: bartowski Q5_K_M + DSpark @ 128K fits 100% VRAM on Linux (q8_0) & Win11 (k8v4)
+    # 0. Verify all added quants and octave3 KV footprints (~1.525 GiB @ 256K, ~3.05 GiB @ 512K)
+    assert abs(QUANTS["q4_k_l"].gib - 9.8627) < 0.005, QUANTS["q4_k_l"]
+    assert abs(QUANTS["iq4_nl"].gib - 9.1046) < 0.001, QUANTS["iq4_nl"]
+    assert abs(QUANTS["q4_k_s"].gib - 8.4937) < 0.005, QUANTS["q4_k_s"]
+    assert abs(QUANTS["iq4_xs"].gib - 7.9628) < 0.005, QUANTS["iq4_xs"]
+    kv_256 = compute_kv_gib(262144, "octave3", True)["total_kv_gib"]
+    kv_512 = compute_kv_gib(524288, "octave3", True)["total_kv_gib"]
+    assert abs(kv_256 - 1.525) < 0.01, kv_256
+    assert abs(kv_512 - 3.050) < 0.02, kv_512
+
+    # 1. Q5_K_M + DSpark @ 128K fits 100% VRAM on Linux (q8_0) & Win11 (k8v4)
     r_lin_128 = plan_minicpm5("q5_k_m", 131072, "q8_0", "linux-rocm10.2", True)
     assert r_lin_128["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_128["dspark_block_size"] == 7, r_lin_128
     r_win_128 = plan_minicpm5("q5_k_m", 131072, "k8v4", "win11", True)
     assert r_win_128["mode"] == "100%_VRAM_ALL_RESIDENT" and r_win_128["dspark_block_size"] == 7, r_win_128
 
-    # 2. Q5_K_M + DSpark @ 256K Linux (q4_0 KV) fits 100% VRAM
-    r_lin_256 = plan_minicpm5("q5_k_m", 262144, "q4_0", "linux-rocm10.2", True)
-    assert r_lin_256["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_256["vram_used_gib"] <= 15.50, r_lin_256
+    # 2. Q5_K_M + DSpark @ 256K (q4_0 Linux, octave3 Linux & Win11) -> 100% VRAM
+    r_lin_256_q4 = plan_minicpm5("q5_k_m", 262144, "q4_0", "linux-rocm10.2", True)
+    assert r_lin_256_q4["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_256_q4["vram_used_gib"] <= 15.50, r_lin_256_q4
+    assert r_lin_256_q4["expert_residency"]["hot_experts_vram"] == TOTAL_ROUTED_EXPERTS
+    assert r_lin_256_q4["expert_residency"]["cold_experts_ram"] == 0
 
-    # 3. Q4_K_M + DSpark @ 512K Linux (q4_0 KV) fits 100% VRAM
-    r_lin_512 = plan_minicpm5("q4_k_m", 524288, "q4_0", "linux-rocm10.2", True)
-    assert r_lin_512["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_512["vram_used_gib"] <= 15.50, r_lin_512
+    r_lin_256_oct = plan_minicpm5("q5_k_m", 262144, "octave3", "linux-rocm10.2", True)
+    assert r_lin_256_oct["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_256_oct["vram_used_gib"] <= 15.50, r_lin_256_oct
 
-    # 4. Q8_0 @ 256K falls back cleanly to 0-SSD Hybrid with adaptive block size
+    r_win_256_oct = plan_minicpm5("q5_k_m", 262144, "octave3", "win11", True)
+    assert r_win_256_oct["mode"] == "100%_VRAM_ALL_RESIDENT" and r_win_256_oct["vram_used_gib"] <= 14.50, r_win_256_oct
+
+    # 3. Q5_K_M + DSpark @ 512K: Linux (octave3) -> 100% VRAM; Win11 (octave3) -> MOE_HYBRID_ZERO_SSD with <2 GiB RAM spill
+    r_lin_512_q5 = plan_minicpm5("q5_k_m", 524288, "octave3", "linux-rocm10.2", True)
+    assert r_lin_512_q5["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_512_q5["vram_used_gib"] <= 15.50, r_lin_512_q5
+    assert r_lin_512_q5["expert_residency"]["cold_experts_ram"] == 0
+
+    r_win_512_q5 = plan_minicpm5("q5_k_m", 524288, "octave3", "win11", True)
+    assert r_win_512_q5["mode"] == "MOE_HYBRID_ZERO_SSD" and r_win_512_q5["zero_ssd_ok"], r_win_512_q5
+    assert 0.0 < r_win_512_q5["ram_used_gib"] < 2.0, r_win_512_q5
+    res_w512 = r_win_512_q5["expert_residency"]
+    assert res_w512["cold_experts_ram"] > 0 and res_w512["hot_experts_vram"] + res_w512["cold_experts_ram"] == TOTAL_ROUTED_EXPERTS
+    assert res_w512["cold_ram_spill_gib"] < 2.0 and res_w512["ssd_spill_gib"] == 0.0, res_w512
+
+    # 4. Q4_K_M & IQ4_NL + DSpark @ 512K (octave3) -> 100% VRAM on BOTH Linux & Win11
+    for qname in ("q4_k_m", "iq4_nl"):
+        for plat, cap in (("linux-rocm10.2", 15.50), ("win11", 14.50)):
+            r = plan_minicpm5(qname, 524288, "octave3", plat, True)
+            assert r["mode"] == "100%_VRAM_ALL_RESIDENT" and r["vram_used_gib"] <= cap, (qname, plat, r)
+            assert r["expert_residency"]["hot_experts_vram"] == TOTAL_ROUTED_EXPERTS
+            assert r["expert_residency"]["cold_experts_ram"] == 0
+
+    # 5. Q4_K_M + DSpark @ 512K Linux (q4_0 KV) fits 100% VRAM
+    r_lin_512_q4 = plan_minicpm5("q4_k_m", 524288, "q4_0", "linux-rocm10.2", True)
+    assert r_lin_512_q4["mode"] == "100%_VRAM_ALL_RESIDENT" and r_lin_512_q4["vram_used_gib"] <= 15.50, r_lin_512_q4
+
+    # 6. Q8_0 @ 256K falls back cleanly to 0-SSD Hybrid with exact hot/cold expert split
     r_q8_hyb = plan_minicpm5("q8_0", 262144, "k8v4", "linux-rocm10.2", True)
     assert r_q8_hyb["mode"] == "MOE_HYBRID_ZERO_SSD" and r_q8_hyb["zero_ssd_ok"] and r_q8_hyb["dspark_block_size"] in (4, 5), r_q8_hyb
+    assert r_q8_hyb["expert_residency"]["cold_experts_ram"] > 0
+
     print("strata_minicpm5_profile.py --self-test: PASS")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="MiniCPM5-15B-A2.5B + DSpark RX 7800 XT 0-SSD Budget Planner")
     ap.add_argument("--quant", choices=list(QUANTS.keys()), default="q5_k_m")
-    ap.add_argument("--ctx", type=int, default=131072)
+    ap.add_argument("--ctx", type=int, default=262144)
     ap.add_argument("--kv", choices=list(KV_BYTES_PER_ELEM.keys()), default=None)
     ap.add_argument("--platform", choices=list(PLATFORM_CAPS.keys()), default="linux-rocm10.2")
     ap.add_argument("--no-dspark", action="store_true")

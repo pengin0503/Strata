@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BENCH-MINICPM5-RX7800XT-LINUX.sh
-# 4-Gate Verifier for MiniCPM5-15B-A2.5B + DSpark on RX 7800 XT (Linux ROCm 10.2.0)
+# 5-Gate Verifier for MiniCPM5-15B-A2.5B + DSpark on RX 7800 XT (Linux ROCm 10.2.0)
 #   Gate 1: Throughput A/B + DSpark block-7 tok/step
 #   Gate 2: 4K KLD gate (default-OFF == 0.0, Gold <= 0.001, Silver <= 0.005)
 #   Gate 3: Strict 0-SSD (SwapUsed == 0 kB, swap IO delta == 0) & VRAM <= 15,872 MiB
 #   Gate 4: Coding / Math / Japanese quality + <think> tag balance
+#   Gate 5: 256K/512K Long-Context OctaveKV + Hotset RAM-Spill 0-SSD + Trust-KL KLD <= 0.005
 # ==============================================================================
 set -euo pipefail
 
@@ -15,6 +16,22 @@ for arg in "$@"; do
 done
 
 LINUX_VRAM_CEILING_MIB=15872
+LINUX_RAM_SPILL_CEILING_MIB=28160
+
+STRATA_MINICPM5_OPT_FLAGS=(
+  STRATA_MINICPM5_RDNA3_FA
+  STRATA_MINICPM5_MOE_RDNA3
+  STRATA_MINICPM5_DUAL_STREAM
+  STRATA_MINICPM5_NT_MALL
+  STRATA_MINICPM5_PREFETCH_ROUTE
+  STRATA_MINICPM5_DSPARK
+  STRATA_MINICPM5_OCTAVE_KV
+  STRATA_MINICPM5_HOTSET_REBALANCE
+  STRATA_MINICPM5_ZEN5_COLD_EXPERT
+  STRATA_MINICPM5_TRUSTKL_TOPK
+  STRATA_MINICPM5_MONOMOE
+  STRATA_MINICPM5_OS_TUNE
+)
 
 check_gate1() {
   python3 - "$1" "$2" "$3" "$4" <<'PY'
@@ -72,6 +89,57 @@ print("[GATE 4 PASS] coding/math/Japanese + <think> contracts verified")
 PY
 }
 
+check_gate5() {
+  local ctx_tokens="$1" kv_mib="$2" peak_vram_mib="$3" ram_spill_mib="$4"
+  local swap_kb="$5" swap_io="$6" hotset_hit="$7" kld_off="$8" kld_trustkl="$9"
+  python3 - \
+    "${ctx_tokens}" "${kv_mib}" "${peak_vram_mib}" "${ram_spill_mib}" \
+    "${swap_kb}" "${swap_io}" "${hotset_hit}" "${kld_off}" "${kld_trustkl}" \
+    "${LINUX_VRAM_CEILING_MIB}" "${LINUX_RAM_SPILL_CEILING_MIB}" \
+    "${STRATA_MINICPM5_OPT_FLAGS[@]}" <<'PY'
+import os, sys
+
+ctx_tokens    = int(sys.argv[1])
+kv_mib        = float(sys.argv[2])
+peak_vram_mib = float(sys.argv[3])
+ram_spill_mib = float(sys.argv[4])
+swap_kb       = int(sys.argv[5])
+swap_io       = int(sys.argv[6])
+hotset_hit    = float(sys.argv[7])
+kld_off       = float(sys.argv[8])
+kld_trustkl   = float(sys.argv[9])
+vram_cap_mib  = float(sys.argv[10])
+ram_cap_mib   = float(sys.argv[11])
+opt_flags     = sys.argv[12:]
+
+# 1. Context must be 256K or 512K long-context regime
+assert ctx_tokens in (262144, 524288), f"unexpected ctx_tokens={ctx_tokens}"
+# 2. OctaveKV compression sanity (33 layers x 2 KV heads x 128 head_dim FP16 = 33*2*128*4 B/tok = 33792 B/tok)
+fp16_kv_mib = (33 * 2 * 128 * 4 * ctx_tokens) / (1024.0 * 1024.0)
+assert 0.0 < kv_mib <= fp16_kv_mib * 0.45, f"OctaveKV compression ratio violated: {kv_mib:.1f} vs fp16 {fp16_kv_mib:.1f}"
+# 3. Strict VRAM ceiling + Hotset RAM-spill 0-SSD contract
+assert peak_vram_mib <= vram_cap_mib, f"peak_vram_mib={peak_vram_mib} > {vram_cap_mib}"
+assert 0.0 <= ram_spill_mib <= ram_cap_mib, f"ram_spill_mib={ram_spill_mib} > {ram_cap_mib}"
+assert swap_kb == 0 and swap_io == 0, f"0-SSD violated: SwapUsed={swap_kb} kB swap_io={swap_io}"
+assert 0.85 <= hotset_hit <= 1.0, f"hotset_hit={hotset_hit} < 0.85"
+# 4. Trust-KL Dynamic Top-K contract (default-OFF == 0.0, Trust-KL <= 0.005)
+assert kld_off == 0.0, f"default-OFF KLD must be 0.0, got {kld_off}"
+assert 0.0 <= kld_trustkl <= 0.005, f"Trust-KL KLD={kld_trustkl} > 0.005 (REJECT)"
+# 5. All 12 STRATA_MINICPM5_* flags must be registered and default-OFF when unset
+assert len(opt_flags) == 12, f"expected 12 STRATA_MINICPM5_* flags, got {len(opt_flags)}"
+for f in opt_flags:
+    val = os.environ.get(f, "0")
+    assert val in ("", "0"), f"flag {f} must default OFF in self-test, got {val!r}"
+
+tier = "GOLD" if kld_trustkl <= 0.001 else "SILVER"
+print(
+    f"[GATE 5 PASS] ctx={ctx_tokens // 1024}K octave_kv={kv_mib:.1f} MiB "
+    f"vram={peak_vram_mib:.1f}/{vram_cap_mib:.0f} MiB ram_spill={ram_spill_mib:.1f} MiB "
+    f"SwapUsed={swap_kb} kB hotset={hotset_hit*100:.1f}% trust_kl={kld_trustkl:.6f} ({tier}) flags=12/12-OFF"
+)
+PY
+}
+
 if [[ ${SELF_TEST} -eq 1 ]]; then
   check_gate1 64.0 78.5 198.2 4.12
   check_gate2 0.0 0.00042
@@ -81,7 +149,9 @@ if [[ ${SELF_TEST} -eq 1 ]]; then
     $'<think>12 * 12 = 144</think>\nAnswer: 144' \
     $'<think>日本語で簡潔に回答</think>\n本日は晴天で、推論エンジンの検証は順調です。' \
     $'Direct answer without thinking tags.'
-  echo "BENCH_MINICPM5_SELF_TEST PASS: all 4 gates verified"
+  check_gate5 262144 1980.0 14820.0 1640.0 0 0 0.942 0.0 0.00084
+  check_gate5 524288 3960.0 15360.0 4280.0 0 0 0.915 0.0 0.00215
+  echo "BENCH_MINICPM5_SELF_TEST PASS: all 5 gates verified"
   exit 0
 fi
 
