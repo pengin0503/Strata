@@ -37,45 +37,72 @@ chmod +x tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh
 
 ## 3. Bare-Metal Ubuntu 24.04.5 LTS + ROCm 10.2.0 + Antigravity (`agy`) Quick-Start
 
-**主ターゲット `256K VRAM-Fast`（15.5 GiB VRAM 常駐・厳密 0-SSD）＋拡張ターゲット `512K Zero-SSD`（Host-RAM KV オフロード・20.3 GiB / 32 GB RAM）** を、Ubuntu 24.04.5 LTS + ROCm 10.2.0 環境へ最短で構築・検証・サービング起動するためのターンキー手順です。BIOS チェックリスト・Exact Acceptance Gates・`agy` ハンドオフ指示文の詳細は [`docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md`](docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md) を参照してください。
+**主ターゲット `256K VRAM-Fast`（15.5 GiB VRAM 常駐・厳密 0-SSD）＋拡張ターゲット `512K Zero-SSD`（Host-RAM KV オフロード・20.3 GiB / 32 GB RAM）** を、Ubuntu 24.04.5 LTS + ROCm 10.2.0 環境へ最短で構築・検証・サービング起動・常駐化するためのターンキー手順です。BIOS チェックリスト・Exact Acceptance Gates・`agy` ハンドオフ指示文の詳細は [`docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md`](docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md)、PR #20 同期状態と全 11 件の Wave O–W 分割大型パッチ一覧は [`docs/WAVE_OU_SYNC_MANIFEST.md`](docs/WAVE_OU_SYNC_MANIFEST.md) を参照してください。
 
-### 3.1 4-Step ターンキー導入・検証・起動
+### 3.1 ターンキー導入・パッチ適用・検証・常駐化フロー
 
 ```bash
-# 1) OS / ROCm 10.2.0 / render・video グループ / memlock unlimited 構築（実行後、再ログイン推奨）
+# 0) Wave O–W 大型ファイルパッチ適用（PR #20 同期済みの patches/wave_ow/01..11*.patch を冪等適用）
 chmod +x tools/*.sh
-./tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh
+./tools/APPLY-WAVE-OW-LARGE-PATCHES.sh --check
+./tools/APPLY-WAVE-OW-LARGE-PATCHES.sh --apply
+
+# 1) OS / ROCm 10.2.0 / render・video グループ / memlock unlimited 構築（実行後、再ログイン推奨）
+./tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh --dry-run
+./tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh --apply
 
 # 2) 公式スタック取得（IQ3_XXS + Q5_1 PLE + ja-kit を /models 配下へ配置）
 ./tools/DOWNLOAD-QWEN4-STACK-LINUX.sh
 
-# 3) Antigravity (`agy`) 1コマンド自動検証（6 ステージ + Stage 05b_kld_gate）
-./tools/AGY-VERIFY-RX7800XT-LINUX.sh --dry-run
-./tools/AGY-VERIFY-RX7800XT-LINUX.sh
+# 3) ホスト C++17 回帰テスト（CUDA/HIP ランタイム非依存、Wave S/T/U/V/W 不変条件＆0-SSD 検証）
+g++ -std=c++17 -O2 -Iengine/include engine/tests/core/wave_vw_regression_test.cpp -o /tmp/wave_vw_regression_test
+/tmp/wave_vw_regression_test
 
-# 4) サービング起動（主: 256k-coding / 拡張: 512k-zero-ssd / 日本語: japanese-chat / 比較: baseline）
-./tools/SERVE-RX7800XT-LINUX.sh 256k-coding
-./tools/SERVE-RX7800XT-LINUX.sh 512k-zero-ssd
-./tools/SERVE-RX7800XT-LINUX.sh japanese-chat
-./tools/SERVE-RX7800XT-LINUX.sh baseline
+# 4) 並行テレメトリ監視 + Antigravity (`agy`) 6 ステージ自動検証（Stage 05b_kld_gate 含む）
+./tools/ROCM-TELEMETRY-WATCH-LINUX.sh --interval 1.0 --format jsonl --out /tmp/rx7800xt_telemetry.jsonl &
+TELEM_PID=$!
+./tools/AGY-VERIFY-RX7800XT-LINUX.sh --dry-run
+./tools/AGY-VERIFY-RX7800XT-LINUX.sh --write-report
+kill "${TELEM_PID}" 2>/dev/null || true
+
+# 5) サービング起動（主: 256k-coding / 拡張: 512k-zero-ssd / 日本語: japanese-chat / 比較: baseline）
+./tools/SERVE-RX7800XT-LINUX.sh --profile 256k-coding --host 127.0.0.1 --port 8080
+./tools/SERVE-RX7800XT-LINUX.sh --profile 512k-zero-ssd --host 127.0.0.1 --port 8080
+./tools/SERVE-RX7800XT-LINUX.sh --profile japanese-chat --host 127.0.0.1 --port 8080
+./tools/SERVE-RX7800XT-LINUX.sh --profile baseline --host 127.0.0.1 --port 8080
+
+# 6) 日本語＋コーディング品質ベンチ（ja-kit 適用時の簡体字・キリル・ハングル混入 0% ＆ AST/JSON 検証）
+./tools/BENCH-JAPANESE-QUALITY-LINUX.sh --self-test
+./tools/BENCH-JAPANESE-QUALITY-LINUX.sh --server-url http://127.0.0.1:8080/v1 --model qwen4-35b-a3b
+
+# 7) systemd ユーザーサービス常駐化（自動起動・LimitMEMLOCK=infinity・クラッシュ復帰）
+./tools/INSTALL-SYSTEMD-USER-SERVICE.sh --profile 256k-coding --host 127.0.0.1 --port 8080 --dry-run
+./tools/INSTALL-SYSTEMD-USER-SERVICE.sh --profile 256k-coding --host 127.0.0.1 --port 8080 --enable
 ```
 
+- **Wave O–W 大型パッチ同期（PR #20）**: `patches/wave_ow/01_cmake_and_core_small.patch` 〜 `11_program_generate_part2.patch` の全 11 本は PR #20（`pengin0503/Strata#20`）へプッシュ済みです。`./tools/APPLY-WAVE-OW-LARGE-PATCHES.sh` は `--apply`（既定・冪等）・`--check`・`--dry-run`・`--reverse` に対応します。
 - **Stage `05b_kld_gate`（自動 KLD ゲート）**: `tools/AGY-VERIFY-RX7800XT-LINUX.sh` 内で `tools/verify_kld_gate.py` を自動実行し、固定ベースライン `base_w9`（自動リベース厳禁）に対して **Gold `ΔKLD <= 0.001`** / **Silver `<= 0.005`** / **`> 0.005` 即 REJECT** を判定します。
 - **環境ハイジーン**: ネイティブ `gfx1101` 運用のため `HSA_OVERRIDE_GFX_VERSION` と `GPU_MAX_HW_QUEUES` は必ず未設定を維持してください。
 
-### 3.2 ターンキースクリプト・ランブック一覧
+### 3.2 ターンキースクリプト・テスト・ランブック一覧
 
 | ファイル | 対象 OS | 役割・主な用途 |
 |---|---|---|
+| `tools/APPLY-WAVE-OW-LARGE-PATCHES.sh` | Linux | `patches/wave_ow/01..11*.patch`（全 11 本・PR #20 同期済み）を辞書順で冪等適用・検証・ロールバック（`--apply` / `--check` / `--dry-run` / `--reverse`） |
 | `tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh` | Linux | Ubuntu 24.04.5 LTS + ROCm 10.2.0 (`gfx1101`)、依存パッケージ、`render`/`video` 権限、`memlock unlimited` 一括構築 |
 | `tools/DOWNLOAD-QWEN4-STACK-LINUX.sh` | Linux | `Qwen4-35B-A3B-GSQ-RCO` (`IQ3_XXS`)・`Q5_1` PLE・`ja-kit` ヘッドを標準 `/models` 構成へ取得 |
+| `engine/tests/core/wave_vw_regression_test.cpp` | Linux / Host | CUDA/HIP 非依存のスタンドアロン C++17 回帰テスト（全 opt-in 既定 OFF / `ΔKLD=0`、`linux_mem_tune`、`photon_hip` Wave32、`qsa_idx8` INT8、`kv_grow_rules` 256K/512K、0-SSD 不変条件） |
+| `tools/ROCM-TELEMETRY-WATCH-LINUX.sh` | Linux | RX 7800 XT VRAM / GPU 使用率 / SCLK・MCLK / 温度・電力 / Host RAM・Swap 監視＋厳密 `zero_ssd_ok` (`SwapUsed == 0`) 判定（`table` / `csv` / `jsonl`） |
 | `tools/AGY-VERIFY-RX7800XT-LINUX.sh` | Linux | `agy` 向け 6 ステージ自動検証（Preflight → ビルド → `ctest` → hipBLASLt → 長文脈ベンチ → Stage `05b_kld_gate` via `tools/verify_kld_gate.py` → MD/JSON レポート） |
+| `tools/BENCH-JAPANESE-QUALITY-LINUX.sh` | Linux | OpenAI 互換 `/v1/chat/completions` に対する日本語自然さ・簡体字/キリル/ハングル混入 0%・Python AST / JSON / C++ / Rust 品質検証（`--self-test` / `--dry-run` 対応） |
 | `tools/SERVE-RX7800XT-LINUX.sh` | Linux | プリセット別サービング起動（`256k-coding` 主ターゲット / `512k-zero-ssd` 拡張ターゲット / `japanese-chat` / `baseline`） |
+| `tools/INSTALL-SYSTEMD-USER-SERVICE.sh` | Linux | `tools/strata-rx7800xt.service.template` から `~/.config/systemd/user/strata-rx7800xt.service` を生成・登録・有効化（`--enable` / `--dry-run` / `--uninstall`） |
 | `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh` | Linux | `IQ3_XXS` + `Q5_1` PLE ビルド＆プリセット A/B 計測（`LinuxFull` / `256k_vram_fast` / `512k_zero_ssd`） |
 | `tools/BENCH-LONGCTX-RX7800XT-LINUX.sh` | Linux | 32K〜512K 長文脈（Coding/NIAH・日本語）＋固定 `base_w9` KLD ゲート付きマトリクス計測（`--fail-on-reject`） |
 | `tools/TUNE-HIPBLASLT-GFX1101-LINUX.sh` | Linux | `gfx1101` 専用 hipBLASLt チューニングテーブル生成（`gfx1101-hipblaslt-100500.txt`、プリフィル `+30〜80%`） |
 | `tools/BENCH-GSQ-RCO-IQ3XXS-WIN11.ps1` | Win11 | Windows 11 ROCm 10.2 安全不変条件付き A/B ベンチ＆KLD ダンプ（`ABMatrix` / `Win11Full`） |
 | [`docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md`](docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md) | Linux | BIOS 設定、`agy` ハンドオフ指示文、KLD / 0-SSD / 256K・512K 合否基準（Exact Acceptance Gates） |
+| [`docs/WAVE_OU_SYNC_MANIFEST.md`](docs/WAVE_OU_SYNC_MANIFEST.md) | Linux / PR #20 | Wave O–Y 同期マニフェスト、PR #20 反映状況、全 11 本の `patches/wave_ow/*.patch` ハッシュ・対象ファイル一覧 |
 
 ## 4. 256K VRAM-Fast & 512K Zero-SSD 長文脈運用ガイド（Linux 15.5 GiB VRAM / 32 GB RAM）
 
@@ -115,6 +142,22 @@ Qwen4-35B-A3B（40 層 = 30 GDN + 10 QSA、2 KV heads、`head_dim=256`）のハ�
 - 一括 A/B 検証: `tools/BENCH-GSQ-RCO-IQ3XXS-WIN11.ps1 -PleMode Q5_1 -Preset ABMatrix`
 
 ## 6. Complete Opt-In Flag Reference（全デフォルト OFF・ΔKLD = 0）
+
+### 6.1 Wave X & Wave Y RDNA3 (`gfx1101`) Opt-In Speed Flags
+
+> すべて未設定時はデフォルト OFF（`ΔKLD = 0.0` 保証）。Ubuntu 24.04.5 + ROCm 10.2.0 環境では Stage `05b_kld_gate` 付きで個別 A/B 計測し、`ΔKLD > 0.005` または速度後退時は即 OFF に戻してください。
+
+| 環境変数 | 実装ファイル | 対象 OS | 機能概要・A/B 留意点 |
+|---|---|---|---|
+| `STRATA_ROUTE_WIN=1` | `engine/src/core/verify.cpp` | Win / Linux (HIP) | 検証ウィンドウ単位のバッチ化 MoE ルーター（bitwise 一致・HIP 既定 OFF；長文脈で中立・後退する場合は `=0` を維持） |
+| `STRATA_Q4_HC_WAVE32_FUSE=1` | `engine/src/q4lite/q4_hc.cu` | Win / Linux (`gfx1101`) | `D=2048` 向け Wave32 融合 Hyper-Connection Norm＋FWHT-128（`k_hc_norm_rot_w32`、LDS 32 B 化・単一パス `float4`・WGP 安全バリア 1 回） |
+| `STRATA_Q4_MIXERS_WAVE32=1` | `engine/src/q4lite/q4_mixers_fn.cu` | Win / Linux (`gfx1101`) | 小バッチ向け 1-Wave32/block `fwht128_wave32_kernel`（`n128 <= 256` で 60 CU へ分散）＋ `gdn` / `gdn_batch` / `gdn_seg` の `gemv_f32_pair` 融合上限を `N/B <= 16` へ拡張 |
+| `STRATA_Q4_MTP_WAVE32=1` | `engine/src/q4lite/q4_mtp.cu` | Win / Linux (`gfx1101`) | MTP 向け Wave32 ベクトル化 `float4` カーネル群（`dim=2048` ゼロスピル単一パス RMSNorm、broadcast add、SwiGLU、融合 `hc_down_act` + `w_up` GEMV + `hc_mix`） |
+| `STRATA_QSA_ROWS=1` | `engine/src/kernels/cuda/qsa_select.cu` | Win / Linux (HIP/CUDA) | QSA 検証ウィンドウ（最大 4 クエリ）のブロックスコア計算でクエリをレジスタ常駐化する `block_scores_rows_kernel`（bitwise 一致） |
+| `STRATA_MTP_HIP_PRIO=1` | `engine/src/core/mtp.cpp` | Win / Linux (HIP) | MTP ドラフトストリームへ高優先度 HIP ストリームを割り当て（`gfx1200`/`gfx1201` 既定 ON、`gfx1101` は `=1` で opt-in、`=0` で無効） |
+| `STRATA_ATTN_PRE75=1` | `engine/src/kernels/cuda/qsa_decode_attn.cu` | Win / Linux (HIP/CUDA) | PR #540 の Wave32 DPP チャンク化 QSA Decode/Verify Attention カーネル（シャッフル削減・bit-exact；`=0` で標準カーネルへ復帰） |
+
+### 6.2 Core / Memory / Platform Opt-In Flags
 
 | 環境変数 / CMake / CLI | 対象 OS | 機能概要 |
 |---|---|---|

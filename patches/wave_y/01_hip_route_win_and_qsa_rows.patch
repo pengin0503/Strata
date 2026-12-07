@@ -1,0 +1,63 @@
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -225,10 +225,10 @@
+   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
+   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
+   # model.  Not in the default build: `cmake --build <dir> --target qsa_rows_bench`.
+-  if(STRATA_ENABLE_CUDA)
++  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     add_executable(qsa_rows_bench EXCLUDE_FROM_ALL src/kernels/qsa_rows_bench.cpp)
+-    target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+-    target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
++    target_include_directories(qsa_rows_bench PRIVATE ${_strata_gpu_include_directories})
++    target_link_libraries(qsa_rows_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   endif()
+   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
+   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
+diff --git a/engine/src/kernels/route_window_parity.cpp b/engine/src/kernels/route_window_parity.cpp
+--- a/engine/src/kernels/route_window_parity.cpp
++++ b/engine/src/kernels/route_window_parity.cpp
+@@ -23,10 +23,16 @@
+ }  // namespace
+ 
+ int main() {
+-    const int N = 2560, E = 256, K = 10;
++    struct RouterCase { int n; int e; int k; };
++    const RouterCase cases[] = {
++        {2560, 256, 10},   // GSQ-RCO Coder
++        {2048, 256, 8},    // Qwen4-35B-A3B (q4_lite)
++    };
+     int bad = 0;
+     std::mt19937 rng(7);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
++    for (const RouterCase& rc : cases) {
++        const int N = rc.n, E = rc.e, K = rc.k;
+     for (int n_out : {E, 1}) {
+         for (int T : {1, 2, 3, 4, 5, 6}) {
+             std::vector<uint16_t> w((size_t) n_out * N);
+@@ -46,7 +52,7 @@
+             ck(cudaMemcpy(y1.data(), dy1, y1.size() * 4, cudaMemcpyDeviceToHost), "down 1");
+             ck(cudaMemcpy(yn.data(), dyn, yn.size() * 4, cudaMemcpyDeviceToHost), "down n");
+             const bool same = std::memcmp(y1.data(), yn.data(), y1.size() * 4) == 0;
+-            std::printf("  mmvf cols  n_out %3d  T %d  %s\n", n_out, T, same ? "bit-identical" : "*** DIFFERS ***");
++            std::printf("  mmvf cols  N %4d  n_out %3d  T %d  %s\n", N, n_out, T, same ? "bit-identical" : "*** DIFFERS ***");
+             if (!same) ++bad;
+             if (n_out == E) {
+                 int *i1, *in_; float *w1, *wn;
+@@ -63,13 +69,14 @@
+                 ck(cudaMemcpy(fa.data(), w1, fa.size() * 4, cudaMemcpyDeviceToHost), "w1");
+                 ck(cudaMemcpy(fb.data(), wn, fb.size() * 4, cudaMemcpyDeviceToHost), "wn");
+                 const bool s2 = a == b && std::memcmp(fa.data(), fb.data(), fa.size() * 4) == 0;
+-                std::printf("  top10 n    T %d            %s\n", T, s2 ? "bit-identical" : "*** DIFFERS ***");
++                std::printf("  top%d n     N %4d  E %3d  T %d  %s\n", K, N, E, T, s2 ? "bit-identical" : "*** DIFFERS ***");
+                 if (!s2) ++bad;
+                 cudaFree(i1); cudaFree(in_); cudaFree(w1); cudaFree(wn);
+             }
+             cudaFree(dw); cudaFree(dx); cudaFree(dy1); cudaFree(dyn);
+         }
+     }
++    }
+     std::printf(bad ? "route_window_parity: %d FAILURES\n" : "route_window_parity OK\n", bad);
+     return bad ? 1 : 0;
+ }
