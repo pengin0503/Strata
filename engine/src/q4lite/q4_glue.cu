@@ -9,6 +9,62 @@
 namespace strata::q4lite::gpu {
 
 namespace {
+
+// ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
+inline bool spec_wave32_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_SPEC_WAVE32");
+        if (e == nullptr || e[0] != '1' || e[1] != '\0') return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
+        return true;
+    }();
+    return on;
+}
+
+inline bool is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+template <typename T>
+__device__ __forceinline__ T w32_shfl_xor(T v, int lane_mask) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, lane_mask, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
+#endif
+}
+
+__device__ __forceinline__ float w32_reduce_sum(float v) {
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += w32_shfl_xor(v, off);
+    return v;
+}
+
+__device__ __forceinline__ float w32_reduce_max(float v) {
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v = fmaxf(v, w32_shfl_xor(v, off));
+    return v;
+}
+
+// Two-stage Wave32 block sum (blockDim.x <= 1024): eliminates per-thread serial LDS reduction loop
+__device__ __forceinline__ float block_sum_w32(float v, float* sh) {
+    v = w32_reduce_sum(v);
+    const int tid = threadIdx.x;
+    const int w = tid >> 5, nw = (blockDim.x + 31) >> 5;
+    if ((tid & 31) == 0) sh[w] = v;
+    __syncthreads();
+    if (tid < 32) {
+        float s = tid < nw ? sh[tid] : 0.0f;
+        s = w32_reduce_sum(s);
+        if (tid == 0) sh[0] = s;
+    }
+    __syncthreads();
+    return sh[0];
+}
+
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
 
@@ -36,9 +92,51 @@ __global__ void hc_norm_kernel(const float* __restrict__ h, const float* __restr
     for (int d = threadIdx.x; d < D; d += blockDim.x) hn[base + d] = h[base + d] * r * (1.0f + w[wb + d]);
 }
 
+// Opt-in Wave32 vectorized hc_norm (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 I/O + single-pass register cache for D == 2048
+__global__ void __launch_bounds__(256) hc_norm_w32_kernel(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn) {
+    __shared__ float sh[8];
+    const int d4 = D >> 2;
+    const float4* h4 = reinterpret_cast<const float4*>(h + (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D);
+    const float4* w4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(blockIdx.y) * D);
+    float4* hn4 = reinterpret_cast<float4*>(hn + (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D);
+    if (D == 2048) {
+        const float4 v0 = h4[threadIdx.x];
+        const float4 v1 = h4[threadIdx.x + 256];
+        float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+                 + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+        ss = block_sum_w32(ss, sh);
+        const float r = rsqrtf(ss / static_cast<float>(D) + eps);
+        const float4 w0 = w4[threadIdx.x];
+        const float4 w1 = w4[threadIdx.x + 256];
+        hn4[threadIdx.x] = make_float4(v0.x * r * (1.0f + w0.x), v0.y * r * (1.0f + w0.y), v0.z * r * (1.0f + w0.z), v0.w * r * (1.0f + w0.w));
+        hn4[threadIdx.x + 256] = make_float4(v1.x * r * (1.0f + w1.x), v1.y * r * (1.0f + w1.y), v1.z * r * (1.0f + w1.z), v1.w * r * (1.0f + w1.w));
+        return;
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d4; i += 256) {
+        const float4 v = h4[i];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = block_sum_w32(ss, sh);
+    const float r = rsqrtf(ss / static_cast<float>(D) + eps);
+    for (int i = threadIdx.x; i < d4; i += 256) {
+        const float4 v = h4[i];
+        const float4 wv = w4[i];
+        hn4[i] = make_float4(v.x * r * (1.0f + wv.x), v.y * r * (1.0f + wv.y), v.z * r * (1.0f + wv.z), v.w * r * (1.0f + wv.w));
+    }
+}
+
 __global__ void hc_down_act_kernel(float* __restrict__ t, int total, float inv_hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) t[i] = siluf_(t[i] * inv_hc);
+}
+
+__global__ void __launch_bounds__(256) hc_down_act_w32_kernel(float* __restrict__ t, int total4, float inv_hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total4) return;
+    float4* t4 = reinterpret_cast<float4*>(t);
+    const float4 v = t4[i];
+    t4[i] = make_float4(siluf_(v.x * inv_hc), siluf_(v.y * inv_hc), siluf_(v.z * inv_hc), siluf_(v.w * inv_hc));
 }
 
 __global__ void hc_mix_kernel(const float* __restrict__ u, const float* __restrict__ hn, int hc, int D, float* __restrict__ x) {
@@ -52,6 +150,27 @@ __global__ void hc_mix_kernel(const float* __restrict__ u, const float* __restri
     x[static_cast<size_t>(t) * D + d] = s / static_cast<float>(hc);
 }
 
+__global__ void __launch_bounds__(256) hc_mix_w32_kernel(const float* __restrict__ u, const float* __restrict__ hn, int hc, int D, float* __restrict__ x) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const int t = blockIdx.y;
+    const float4* u4 = reinterpret_cast<const float4*>(u);
+    const float4* hn4 = reinterpret_cast<const float4*>(hn);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t at4 = (static_cast<size_t>(t) * hc + c) * D4 + d4;
+        const float4 uv = u4[at4];
+        const float4 hv = hn4[at4];
+        s0 += sigmoidf_(uv.x) * hv.x;
+        s1 += sigmoidf_(uv.y) * hv.y;
+        s2 += sigmoidf_(uv.z) * hv.z;
+        s3 += sigmoidf_(uv.w) * hv.w;
+    }
+    const float fhc = static_cast<float>(hc);
+    reinterpret_cast<float4*>(x)[static_cast<size_t>(t) * D4 + d4] = make_float4(s0 / fhc, s1 / fhc, s2 / fhc, s3 / fhc);
+}
+
 __global__ void hc_inject_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw, int hc, int D) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
@@ -62,11 +181,41 @@ __global__ void hc_inject_kernel(float* __restrict__ h, const float* __restrict_
     }
 }
 
+__global__ void __launch_bounds__(256) hc_inject_w32_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw, int hc, int D) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const int t = blockIdx.y;
+    const float4 yv = reinterpret_cast<const float4*>(y)[static_cast<size_t>(t) * D4 + d4];
+    float4* h4 = reinterpret_cast<float4*>(h);
+    const float fhc = static_cast<float>(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float wgt = 2.0f * sigmoidf_(raw[t * hc + c] / fhc);
+        const size_t at4 = (static_cast<size_t>(t) * hc + c) * D4 + d4;
+        float4 hv = h4[at4];
+        hv.x += yv.x * wgt;
+        hv.y += yv.y * wgt;
+        hv.z += yv.z * wgt;
+        hv.w += yv.w * wgt;
+        h4[at4] = hv;
+    }
+}
+
 __global__ void hc_repeat_kernel(const float* __restrict__ x, int hc, int D, float* __restrict__ h) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const float v = x[static_cast<size_t>(t) * D + d];
     for (int c = 0; c < hc; ++c) h[(static_cast<size_t>(t) * hc + c) * D + d] = v;
+}
+
+__global__ void __launch_bounds__(256) hc_repeat_w32_kernel(const float* __restrict__ x, int hc, int D, float* __restrict__ h) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const int t = blockIdx.y;
+    const float4 v = reinterpret_cast<const float4*>(x)[static_cast<size_t>(t) * D4 + d4];
+    float4* h4 = reinterpret_cast<float4*>(h);
+    for (int c = 0; c < hc; ++c) h4[(static_cast<size_t>(t) * hc + c) * D4 + d4] = v;
 }
 
 // one block per token, E <= 1024 threads (one expert per thread); the top_k rounds pick the max (lowest index on ties)
@@ -122,6 +271,87 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int E, int t
         for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? outv[k] / chosen_sum : outv[k];
 }
 
+// Opt-in Wave32 route_topk (STRATA_Q4_SPEC_WAVE32=1): __launch_bounds__, LDS s_outv (no private-memory spills), Wave32 two-stage shuffle reductions
+template <int MAX_THR>
+__global__ void __launch_bounds__(MAX_THR) route_topk_w32_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
+    extern __shared__ float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
+    __shared__ float s_outv[16];
+    float* p = sm;
+    float* redv = sm + E;
+    int* redi = reinterpret_cast<int*>(sm + E + 32);
+    const int t = blockIdx.x, e = threadIdx.x;
+    const int lane = e & 31, warp = e >> 5;
+    const int nw = (blockDim.x + 31) >> 5;
+    const float v = e < E ? logits[static_cast<size_t>(t) * E + e] : -INFINITY;
+
+    // softmax max
+    float m = w32_reduce_max(v);
+    if (nw > 1) {
+        if (lane == 0) redv[warp] = m;
+        __syncthreads();
+        if (e < 32) {
+            float wm = e < nw ? redv[e] : -INFINITY;
+            wm = w32_reduce_max(wm);
+            if (e == 0) redv[0] = wm;
+        }
+        __syncthreads();
+        m = redv[0];
+    }
+
+    // softmax sum
+    const float ex = e < E ? expf(v - m) : 0.0f;
+    float ssum = w32_reduce_sum(ex);
+    if (nw > 1) {
+        if (lane == 0) redv[warp] = ssum;
+        __syncthreads();
+        if (e < 32) {
+            float ws = e < nw ? redv[e] : 0.0f;
+            ws = w32_reduce_sum(ws);
+            if (e == 0) redv[0] = ws;
+        }
+        __syncthreads();
+        ssum = redv[0];
+    }
+    if (e < E) p[e] = ex / ssum;
+    __syncthreads();
+
+    float chosen_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float mv = e < E ? p[e] : -1.0f;
+        int mi = e;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = w32_shfl_xor(mv, off);
+            const int oi = w32_shfl_xor(mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (nw > 1) {
+            if (lane == 0) { redv[warp] = mv; redi[warp] = mi; }
+            __syncthreads();
+            if (e < 32) {
+                float wv = e < nw ? redv[e] : -2.0f;
+                int wi = e < nw ? redi[e] : 0x7fffffff;
+#pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) {
+                    const float ov = w32_shfl_xor(wv, off);
+                    const int oi = w32_shfl_xor(wi, off);
+                    if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+                }
+                if (e == 0) { redv[0] = wv; redi[0] = wi; }
+            }
+            __syncthreads();
+            mv = redv[0];
+            mi = redi[0];
+        }
+        if (e == 0) { idx[t * top_k + k] = mi; s_outv[k] = mv; }
+        if (e == mi) p[e] = -1.0f;
+        chosen_sum += mv;
+        __syncthreads();
+    }
+    if (e == 0)
+        for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? s_outv[k] / chosen_sum : s_outv[k];
+}
+
 __global__ void moe_merge_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, int top_k, int D, float* __restrict__ y) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
@@ -130,6 +360,29 @@ __global__ void moe_merge_kernel(const float* __restrict__ ye, const float* __re
     const size_t at = static_cast<size_t>(t) * D + d;
     y[at] = s + sigmoidf_(sg[t]) * sh[at];
 }
+
+__global__ void __launch_bounds__(256) moe_merge_w32_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, int top_k, int D,
+                                                            float* __restrict__ y) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const int t = blockIdx.y;
+    const float4* ye4 = reinterpret_cast<const float4*>(ye);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const float wk = w[t * top_k + k];
+        const float4 yev = ye4[(static_cast<size_t>(t) * top_k + k) * D4 + d4];
+        s0 += wk * yev.x;
+        s1 += wk * yev.y;
+        s2 += wk * yev.z;
+        s3 += wk * yev.w;
+    }
+    const size_t at4 = static_cast<size_t>(t) * D4 + d4;
+    const float sgt = sigmoidf_(sg[t]);
+    const float4 shv = reinterpret_cast<const float4*>(sh)[at4];
+    reinterpret_cast<float4*>(y)[at4] = make_float4(s0 + sgt * shv.x, s1 + sgt * shv.y, s2 + sgt * shv.z, s3 + sgt * shv.w);
+}
+
 // grid (hc, N), block 256
 __global__ void ple_gate_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
     __shared__ float sh[32];
@@ -143,6 +396,32 @@ __global__ void ple_gate_kernel(const float* __restrict__ key_n, const float* __
     gate = sqrtf(fmaxf(fabsf(gate), 1e-6f)) * sgn;
     const float sg = sigmoidf_(gate);
     for (int d = threadIdx.x; d < D; d += blockDim.x) gv[base + d] = sg * value[static_cast<size_t>(t) * D + d];
+}
+
+__global__ void __launch_bounds__(256) ple_gate_w32_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
+    __shared__ float sh[8];
+    const int c = blockIdx.x, t = blockIdx.y;
+    const int D4 = D >> 2;
+    const size_t base4 = (static_cast<size_t>(t) * hc + c) * D4;
+    const float4* k4 = reinterpret_cast<const float4*>(key_n) + base4;
+    const float4* q4 = reinterpret_cast<const float4*>(q_n) + base4;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < D4; i += 256) {
+        const float4 kv = k4[i];
+        const float4 qv = q4[i];
+        acc += kv.x * qv.x + kv.y * qv.y + kv.z * qv.z + kv.w * qv.w;
+    }
+    acc = block_sum_w32(acc, sh);
+    float gate = acc / sqrtf(static_cast<float>(D));
+    const float sgn = gate > 0.0f ? 1.0f : (gate < 0.0f ? -1.0f : 0.0f);
+    gate = sqrtf(fmaxf(fabsf(gate), 1e-6f)) * sgn;
+    const float sg = sigmoidf_(gate);
+    const float4* v4 = reinterpret_cast<const float4*>(value) + static_cast<size_t>(t) * D4;
+    float4* gv4 = reinterpret_cast<float4*>(gv) + base4;
+    for (int i = threadIdx.x; i < D4; i += 256) {
+        const float4 vv = v4[i];
+        gv4[i] = make_float4(sg * vv.x, sg * vv.y, sg * vv.z, sg * vv.w);
+    }
 }
 
 // grid (ceil(ch/256), N): element (t, ch)
@@ -160,6 +439,44 @@ __global__ void ple_conv_kernel(float* __restrict__ h, const float* __restrict__
     const size_t at = static_cast<size_t>(t) * ch + c;
     h[at] += gv[at] + siluf_(acc);
 }
+
+__global__ void __launch_bounds__(256) ple_conv_w32_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist,
+                                                           int N, int ch, int K, int dil) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ch4 = ch >> 2;
+    if (c4 >= ch4) return;
+    const int c = c4 << 2;
+    const int t = blockIdx.y;
+    const int H = (K - 1) * dil;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int j = 0; j < K; ++j) {
+        const int src = t - (K - 1 - j) * dil;
+        float x0, x1, x2, x3;
+        if (src >= 0) {
+            const float4 xv = reinterpret_cast<const float4*>(gvn)[static_cast<size_t>(src) * ch4 + c4];
+            x0 = xv.x; x1 = xv.y; x2 = xv.z; x3 = xv.w;
+        } else {
+            const int hoff = H + src;
+            x0 = hist[static_cast<size_t>(c + 0) * H + hoff];
+            x1 = hist[static_cast<size_t>(c + 1) * H + hoff];
+            x2 = hist[static_cast<size_t>(c + 2) * H + hoff];
+            x3 = hist[static_cast<size_t>(c + 3) * H + hoff];
+        }
+        acc0 += w[static_cast<size_t>(c + 0) * K + j] * x0;
+        acc1 += w[static_cast<size_t>(c + 1) * K + j] * x1;
+        acc2 += w[static_cast<size_t>(c + 2) * K + j] * x2;
+        acc3 += w[static_cast<size_t>(c + 3) * K + j] * x3;
+    }
+    const size_t at4 = static_cast<size_t>(t) * ch4 + c4;
+    const float4 gvv = reinterpret_cast<const float4*>(gv)[at4];
+    float4 hv = reinterpret_cast<const float4*>(h)[at4];
+    hv.x += gvv.x + siluf_(acc0);
+    hv.y += gvv.y + siluf_(acc1);
+    hv.z += gvv.z + siluf_(acc2);
+    hv.w += gvv.w + siluf_(acc3);
+    reinterpret_cast<float4*>(h)[at4] = hv;
+}
+
 __global__ void ple_hist_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, int N, int ch, int H) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ch * H) return;
@@ -169,31 +486,82 @@ __global__ void ple_hist_kernel(const float* __restrict__ gvn, const float* __re
 }
 }  // namespace
 
-void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s) { ple_gate_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv); }
+void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(key_n) && is_aligned16(q_n) && is_aligned16(value) && is_aligned16(gv)) {
+        ple_gate_w32_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv);
+        return;
+    }
+    ple_gate_kernel<<<dim3(hc, N), 256, 0, s>>>(key_n, q_n, value, hc, D, gv);
+}
 void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, float* hist, float* scratch, int N, int ch, int K, int dil, cudaStream_t s) {
     const int H = (K - 1) * dil;
-    ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
+    if (spec_wave32_enabled() && (ch & 3) == 0 && is_aligned16(h) && is_aligned16(gv) && is_aligned16(gvn)) {
+        ple_conv_w32_kernel<<<dim3(((ch >> 2) + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
+    } else {
+        ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
+    }
     ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, N, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
 
-void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s) { hc_norm_kernel<<<dim3(N, hc), 256, 0, s>>>(h, w, hc, D, eps, hn); }
+void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(h) && is_aligned16(w) && is_aligned16(hn)) {
+        hc_norm_w32_kernel<<<dim3(N, hc), 256, 0, s>>>(h, w, hc, D, eps, hn);
+        return;
+    }
+    hc_norm_kernel<<<dim3(N, hc), 256, 0, s>>>(h, w, hc, D, eps, hn);
+}
 void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s) {
     const int total = N * rank;
+    if (spec_wave32_enabled() && (total & 3) == 0 && is_aligned16(t)) {
+        const int total4 = total >> 2;
+        hc_down_act_w32_kernel<<<(total4 + 255) / 256, 256, 0, s>>>(t, total4, 1.0f / static_cast<float>(hc));
+        return;
+    }
     hc_down_act_kernel<<<(total + 255) / 256, 256, 0, s>>>(t, total, 1.0f / static_cast<float>(hc));
 }
-void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cudaStream_t s) { hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x); }
-void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s) { hc_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D); }
-void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) { hc_repeat_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(x, hc, D, h); }
+void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(u) && is_aligned16(hn) && is_aligned16(x)) {
+        hc_mix_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x);
+        return;
+    }
+    hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x);
+}
+void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(h) && is_aligned16(y)) {
+        hc_inject_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D);
+        return;
+    }
+    hc_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D);
+}
+void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(x) && is_aligned16(h)) {
+        hc_repeat_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(x, hc, D, h);
+        return;
+    }
+    hc_repeat_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(x, hc, D, h);
+}
 void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, int* idx, float* w, cudaStream_t s) {
     const int thr = ((E + 31) / 32) * 32;
+    if (spec_wave32_enabled() && E > 0 && E <= 1024 && top_k <= 16) {
+        if (thr <= 256) {
+            route_topk_w32_kernel<256><<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
+        } else {
+            route_topk_w32_kernel<1024><<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
+        }
+        return;
+    }
     route_topk_kernel<<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
 }
 void moe_merge(const float* ye, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(ye) && is_aligned16(sh) && is_aligned16(y)) {
+        moe_merge_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, top_k, D, y);
+        return;
+    }
     moe_merge_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, top_k, D, y);
 }
 
-// moe_merge + hc_inject for N tokens: h[t][c*D + d] += y[t][d] * 2 * sigmoid(raw[t][c] / hc)
+// moe_merge + hc_inject for one token: h[c*D + d] += y[d] * 2 * sigmoid(raw[c] / hc) with y = sum_k w_k ye_k + sigmoid(sg) * sh (the same float operations as the two kernels)
 namespace {
 __global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc,
                                         float* __restrict__ h) {
@@ -208,8 +576,49 @@ __global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const floa
         h[(static_cast<size_t>(t) * hc + c) * D + d] += yv * wgt;
     }
 }
+
+__global__ void __launch_bounds__(256) moe_merge_inject_w32_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg,
+                                                                   const float* __restrict__ raw, int top_k, int D, int hc, float* __restrict__ h) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const int t = blockIdx.y;
+    const float4* ye4 = reinterpret_cast<const float4*>(ye);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const float wk = w[t * top_k + k];
+        const float4 yev = ye4[(static_cast<size_t>(t) * top_k + k) * D4 + d4];
+        s0 += wk * yev.x;
+        s1 += wk * yev.y;
+        s2 += wk * yev.z;
+        s3 += wk * yev.w;
+    }
+    const size_t at4 = static_cast<size_t>(t) * D4 + d4;
+    const float sgt = sigmoidf_(sg[t]);
+    const float4 shv = reinterpret_cast<const float4*>(sh)[at4];
+    const float y0 = s0 + sgt * shv.x;
+    const float y1 = s1 + sgt * shv.y;
+    const float y2 = s2 + sgt * shv.z;
+    const float y3 = s3 + sgt * shv.w;
+    float4* h4 = reinterpret_cast<float4*>(h);
+    const float fhc = static_cast<float>(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float wgt = 2.0f * sigmoidf_(raw[t * hc + c] / fhc);
+        const size_t hat4 = (static_cast<size_t>(t) * hc + c) * D4 + d4;
+        float4 hv = h4[hat4];
+        hv.x += y0 * wgt;
+        hv.y += y1 * wgt;
+        hv.z += y2 * wgt;
+        hv.w += y3 * wgt;
+        h4[hat4] = hv;
+    }
+}
 }  // namespace
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
+    if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(ye) && is_aligned16(sh) && is_aligned16(h)) {
+        moe_merge_inject_w32_kernel<<<dim3(((D >> 2) + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
+        return;
+    }
     moe_merge_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
 }
 
@@ -230,7 +639,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par(const float* __restrict_
     const int sl = slot + row;
     const float* r = logits + static_cast<size_t>(row) * V;
     const int lo = b * per_block, hi = min(V, lo + per_block);
-    float bv = -3.402823466e+38f;
+    float bv = -3.402823466e38f;
     int bi = 0;
     for (int i = lo + threadIdx.x; i < hi; i += kArgThr)
         if (r[i] > bv) { bv = r[i]; bi = i; }
@@ -258,7 +667,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par(const float* __restrict_
     if (!last) return;
     __threadfence();
     if (threadIdx.x < 32) {   // warp 0 merges the nb (<= 64) partials: lane l takes l and l + 32
-        float v = -3.402823466e+38f;
+        float v = -3.402823466e38f;
         int i = 0;
         for (int k = threadIdx.x; k < nb; k += 32) arg_better(v, i, ((volatile const float*)g_arg_v)[sl * kArgNb + k], ((volatile const int*)g_arg_i)[sl * kArgNb + k]);
 #pragma unroll
@@ -273,10 +682,79 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par(const float* __restrict_
         }
     }
 }
+
+// Opt-in Wave32 vectorized multi-block argmax (STRATA_Q4_SPEC_WAVE32=1): 128-bit float4 loads + Wave32 warp-0 shuffle merge
+__global__ void __launch_bounds__(kArgThr) k_argmax_par_w32(const float* __restrict__ logits, int V4, int per_block4, int* __restrict__ out, int slot) {
+    const int row = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
+    const int sl = slot + row;
+    const float4* r4 = reinterpret_cast<const float4*>(logits) + static_cast<size_t>(row) * V4;
+    const int lo4 = b * per_block4, hi4 = min(V4, lo4 + per_block4);
+    float bv = -3.402823466e38f;
+    int bi = 0;
+    for (int i4 = lo4 + threadIdx.x; i4 < hi4; i4 += kArgThr) {
+        const float4 v = r4[i4];
+        const int base = i4 << 2;
+        if (v.x > bv) { bv = v.x; bi = base; }
+        if (v.y > bv) { bv = v.y; bi = base + 1; }
+        if (v.z > bv) { bv = v.z; bi = base + 2; }
+        if (v.w > bv) { bv = v.w; bi = base + 3; }
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = w32_shfl_xor(bv, o);
+        const int oi = w32_shfl_xor(bi, o);
+        arg_better(bv, bi, ov, oi);
+    }
+    __shared__ float sv[kArgThr / 32];
+    __shared__ int si[kArgThr / 32];
+    __shared__ bool last;
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (kArgThr / 32) ? sv[threadIdx.x] : -3.402823466e38f;
+        int i = threadIdx.x < (kArgThr / 32) ? si[threadIdx.x] : 0;
+#pragma unroll
+        for (int o = 4; o >= 1; o >>= 1) {
+            const float ov = w32_shfl_xor(v, o);
+            const int oi = w32_shfl_xor(i, o);
+            arg_better(v, i, ov, oi);
+        }
+        if (threadIdx.x == 0) {
+            g_arg_v[sl * kArgNb + b] = v;
+            g_arg_i[sl * kArgNb + b] = i;
+            __threadfence();
+            last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+        }
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {
+        float v = -3.402823466e38f;
+        int i = 0;
+        for (int k = threadIdx.x; k < nb; k += 32) arg_better(v, i, ((volatile const float*)g_arg_v)[sl * kArgNb + k], ((volatile const int*)g_arg_i)[sl * kArgNb + k]);
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            const float ov = w32_shfl_xor(v, o);
+            const int oi = w32_shfl_xor(i, o);
+            arg_better(v, i, ov, oi);
+        }
+        if (threadIdx.x == 0) {
+            out[row] = i;
+            g_arg_ctr[sl] = 0;
+        }
+    }
+}
 }  // namespace
 
 void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
     const int nb = min(kArgNb, max(1, (V + 4095) / 4096));
+    if (spec_wave32_enabled() && (V & 3) == 0 && is_aligned16(logits)) {
+        const int V4 = V >> 2;
+        const int per_block4 = (V4 + nb - 1) / nb;
+        k_argmax_par_w32<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V4, per_block4, out, slot);
+        return;
+    }
     const int per_block = (V + nb - 1) / nb;
     k_argmax_par<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V, per_block, out, slot);
 }
