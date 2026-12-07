@@ -1,0 +1,20 @@
+{"turn": 1, "category": "ja_design", "max_tokens": 384, "prompt": "Windows 11上でRX 7800 XTのVRAM消費量・消費電力・トークン速度を監視する軽量CLIツールを設計したいです。必須要件と監視項目を日本語で箇条書き5点に整理してください。"}
+{"turn": 2, "category": "ja_chat", "max_tokens": 256, "prompt": "ありがとう。監視間隔は200msと1000msのどちらをデフォルトにすべきか、理由も含めて3文以内で答えてください。"}
+{"turn": 3, "category": "ja_chat", "max_tokens": 256, "prompt": "設定ファイルはJSONとTOMLのどちらが扱いやすいですか？Python標準ライブラリのみで動かす前提で推奨を教えてください。"}
+{"turn": 4, "category": "ja_chat", "max_tokens": 256, "prompt": "ツールのコマンド名案を3つ、それぞれの特徴と一緒に日本語で提案してください。"}
+{"turn": 5, "category": "code_impl", "max_tokens": 512, "prompt": "1番目の候補名を採用します。Python 3.11標準ライブラリのみで、HWiNFO CSVの1行をパースしてVRAMとPPT(W)を返す関数 `parse_hwinfo_row(row: dict) -> dict` を実装してください。"}
+{"turn": 6, "category": "code_impl", "max_tokens": 512, "prompt": "先ほどのコードに、台形則でエネルギー(Wh)と31円/kWh換算の電気代(円)を計算する関数 `calc_energy_cost(samples: list[tuple[float, float]], yen_per_kwh: float = 31.0)` を追加してください。"}
+{"turn": 7, "category": "code_impl", "max_tokens": 512, "prompt": "さらにJSONL形式で1秒ごとにログを追記保存する `JsonlLogger` クラスを追記してください。UTF-8固定でお願いします。"}
+{"turn": 8, "category": "code_impl", "max_tokens": 512, "prompt": "VRAM使用量が14848 MiBを超えたときに警告フラグを立てるガード関数 `check_wddm_budget(vram_mib: float, cap_mib: float = 14848.0)` を追加してください。"}
+{"turn": 9, "category": "ja_review", "max_tokens": 384, "prompt": "ここまでのコード全体を見直し、Windows環境でCP932とUTF-8が混在したときに起きうる例外やバグを日本語で3点指摘してください。"}
+{"turn": 10, "category": "code_fix", "max_tokens": 512, "prompt": "指摘してくれた3点のバグをすべて修正した `parse_hwinfo_row` と `JsonlLogger` の修正版コードを提示してください。"}
+{"turn": 11, "category": "code_test", "max_tokens": 512, "prompt": "修正版コードに対する `unittest` ベースの単体テストを4ケース作成してください。境界値と欠損値を含めてください。"}
+{"turn": 12, "category": "code_cli", "max_tokens": 512, "prompt": "`argparse` を使って `--csv`, `--yen-per-kwh`, `--out` を受け取る `main()` 関数を書いてください。"}
+{"turn": 13, "category": "code_refactor", "max_tokens": 512, "prompt": "`main()` の集計結果をコンソールにMarkdownテーブル1つで整形表示するヘルパー関数を追加してください。"}
+{"turn": 14, "category": "code_ext", "max_tokens": 384, "prompt": "終了時にプロセス終了コードとして、WDDM上限超過があれば `2`、正常なら `0` を返す仕様に変更してください。"}
+{"turn": 15, "category": "retry_edit", "max_tokens": 384, "prompt": "先ほどの終了コード仕様を変更し、WDDM上限超過時は `2`、CSVが空の場合は `3`、正常時は `0` を返すように書き直してください。"}
+{"turn": 16, "category": "ja_doc", "max_tokens": 384, "prompt": "このCLIツールをWindows 11で毎日使うための運用手順書を、事前準備・実行・ログ確認の3セクションで日本語作成してください。"}
+{"turn": 17, "category": "ja_doc", "max_tokens": 384, "prompt": "もしWDDMのSDMA帯域が半減する障害が起きた場合の切り分けと復旧チェックリストを日本語で5項目書いてください。"}
+{"turn": 18, "category": "ja_doc", "max_tokens": 384, "prompt": "電気代単価が31円/kWhから35円/kWhに変わったときの再計算例を、1Mトークン換算で分かりやすく日本語で説明してください。"}
+{"turn": 19, "category": "ja_review", "max_tokens": 384, "prompt": "これまでの設計と実装を振り返り、本番投入前に残っている改善余地を優先度順に3つ挙げてください。"}
+{"turn": 20, "category": "ja_summary", "max_tokens": 512, "prompt": "最後に、この20ターンの会話で完成したツールの仕様サマリと実行コマンド例を簡潔にまとめてください。"}

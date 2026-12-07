@@ -1,0 +1,139 @@
+{
+  "bench_id": "strata_task_bench_v1",
+  "version": "1.0.0",
+  "items": [
+    {
+      "id": "ja_01_tech_rdna3",
+      "category": "ja",
+      "prompt": "AMD RDNA 3 GPUにおけるWave32とLDSの役割を、自然な日本語の敬体（です・ます調）でちょうど3文で説明してください。",
+      "checks": {"exact_sentences": 3, "style": "desu_masu", "must_include": ["Wave32", "LDS"]}
+    },
+    {
+      "id": "ja_02_daily_miyazaki",
+      "category": "ja",
+      "prompt": "週末に宮崎でおすすめの過ごし方を、自然な日本語で3つ提案してください。各項目は『- 』で始まる箇条書きとし、1項目あたり40〜80文字にしてください。",
+      "checks": {"bullet_count": 3, "bullet_min_chars": 35, "bullet_max_chars": 90}
+    },
+    {
+      "id": "ja_03_business_email",
+      "category": "ja",
+      "prompt": "取引先の佐藤様宛に、来週火曜日の打ち合わせを木曜日の同時刻へ変更をお願いするお詫びと確認のメール文面を、件名と本文の形式で作成してください。",
+      "checks": {"must_include": ["件名", "佐藤"], "style": "keigo"}
+    },
+    {
+      "id": "ja_04_en2ja_translate",
+      "category": "ja",
+      "prompt": "次の英文を、日本のITエンジニア向けの自然な日本語に翻訳してください。訳文のみ出力すること。\n\"When the local inference server hits the VRAM ceiling, the driver silently pages tensors into system memory, causing throughput to drop sharply.\"",
+      "checks": {"must_include": ["VRAM"], "max_ascii_ratio": 0.25}
+    },
+    {
+      "id": "ja_05_cjk_trap",
+      "category": "ja",
+      "prompt": "スマートフォンのOSアップデート前に確認すべき『データのバックアップ』『空き容量の確保』『通信環境の安定』の3点について、一般ユーザー向けにやさしい日本語で150〜250文字の案内文を作成してください。",
+      "checks": {"min_chars": 140, "max_chars": 265, "must_include": ["バックアップ", "空き容量", "通信"]}
+    },
+    {
+      "id": "ja_06_summarize_rules",
+      "category": "ja",
+      "prompt": "次の仕様メモを、常体（だ・である調）で2文・120文字以内に要約してください。\n『本システムは16GBのVRAM上限のうち14.5GBを安全枠とし、超過時は自動的にシステムRAMへ退避する。ただし退避が発生すると生成速度が半分以下に低下するため、起動前に空きメモリを確認する必要がある。』",
+      "checks": {"exact_sentences": 2, "max_chars": 125, "style": "da_dearu"}
+    },
+    {
+      "id": "code_01_merge_intervals",
+      "category": "code",
+      "prompt": "Pythonコードのみ出力してください。未ソート入力・空リスト・接触区間([1,2],[2,3]など)も統合する `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` を実装してください。",
+      "tests": [
+        "assert merge_intervals([]) == []",
+        "assert merge_intervals([(1, 3)]) == [(1, 3)]",
+        "assert merge_intervals([(5, 7), (1, 3), (2, 4)]) == [(1, 4), (5, 7)]",
+        "assert merge_intervals([(1, 2), (2, 3)]) == [(1, 3)]",
+        "assert merge_intervals([(1, 10), (2, 5)]) == [(1, 10)]",
+        "assert merge_intervals([(-5, -1), (-2, 2)]) == [(-5, 2)]"
+      ]
+    },
+    {
+      "id": "code_02_lru_cache",
+      "category": "code",
+      "prompt": "Python標準ライブラリのみで `LRUCache(capacity: int)` クラス（`get(self, key: int) -> int` 未存在時 `-1`、`put(self, key: int, value: int) -> None`）を実装してください。`capacity <= 0` も安全処理し、コードのみ出力してください。",
+      "tests": [
+        "c = LRUCache(2); c.put(1, 1); c.put(2, 2); assert c.get(1) == 1; c.put(3, 3); assert c.get(2) == -1; assert c.get(3) == 3",
+        "c = LRUCache(1); c.put(1, 10); c.put(1, 20); assert c.get(1) == 20; c.put(2, 30); assert c.get(1) == -1 and c.get(2) == 30",
+        "c = LRUCache(0); c.put(1, 1); assert c.get(1) == -1"
+      ]
+    },
+    {
+      "id": "code_03_japanese_normalizer",
+      "category": "code",
+      "prompt": "Python標準ライブラリのみで `normalize_ja_text(text: str) -> str` を実装してください。NFKC正規化、全角スペース含む水平連続空白を半角スペース1つへ、各行前後空白除去、改行は `\\n` に統一し連続空行を1つに圧縮、全体前後改行除去。コードのみ出力してください。",
+      "tests": [
+        "assert normalize_ja_text('') == ''",
+        "assert normalize_ja_text('ＡＢＣ　　１２３\\r\\n\\r\\n\\r\\nﾃｽﾄ  です') == 'ABC 123\\n\\nテスト です'",
+        "assert normalize_ja_text('  行1　 　A \\n 行2  ') == '行1 A\\n行2'"
+      ]
+    },
+    {
+      "id": "code_04_bugfix_scheduler",
+      "category": "code",
+      "prompt": "Pythonコードのみ出力してください。辞書順最小のトポロジカルソートを行い、循環検出時は `ValueError` を送出する `topo_sort(nodes: list[str], edges: list[tuple[str, str]]) -> list[str]`（`(u, v)` は u が v より先）を標準ライブラリのみで実装してください。",
+      "tests": [
+        "assert topo_sort([], []) == []",
+        "assert topo_sort(['c', 'a', 'b'], [('c', 'a')]) == ['b', 'c', 'a']",
+        "assert topo_sort(['a', 'b', 'c'], [('a', 'b'), ('a', 'c')]) == ['a', 'b', 'c']",
+        "try:\n    topo_sort(['a', 'b'], [('a', 'b'), ('b', 'a')])\n    assert False\nexcept ValueError:\n    pass"
+      ]
+    },
+    {
+      "id": "code_05_log_aggregator",
+      "category": "code",
+      "prompt": "Pythonコードのみ出力してください。`summarize_latency(records: list[dict]) -> dict` を実装してください。`status == 200` かつ数値 `latency_ms` を持つレコードのみ対象に、`arm` ごとの `count`, `mean_ms`（小数第2位丸め）, `p95_ms`（ソート済み配列の `ceil(0.95*n)-1` インデックス値、小数第2位丸め）を辞書で返してください。",
+      "tests": [
+        "assert summarize_latency([]) == {}",
+        "r = [{'arm':'a','status':200,'latency_ms':10.0},{'arm':'a','status':500,'latency_ms':999.0},{'arm':'a','status':200,'latency_ms':20.0}]\nout = summarize_latency(r)\nassert out['a']['count'] == 2 and out['a']['mean_ms'] == 15.0 and out['a']['p95_ms'] == 20.0"
+      ]
+    },
+    {
+      "id": "code_06_rle_codec",
+      "category": "code",
+      "prompt": "Pythonコードのみ出力してください。数字や日本語を含む任意文字列を100%可逆で圧縮・復元できる `rle_encode(s: str) -> str` と `rle_decode(s: str) -> str` を実装してください。",
+      "tests": [
+        "for s in ['', 'a', 'aaabbc', 'a11b2', '日本語111\\\\n改行\\\\\\x00']: assert rle_decode(rle_encode(s)) == s"
+      ]
+    },
+    {
+      "id": "reason_01_mod_exp",
+      "category": "reason",
+      "prompt": "17^23 mod 100 の値を求めよ。最後に必ず `FINAL_ANSWER: <整数>` の1行を記載してください。",
+      "expected": "13"
+    },
+    {
+      "id": "reason_02_multi_step_math",
+      "category": "reason",
+      "prompt": "定価4,800円の商品をまず25%引きにし、その後クーポンでさらに400円引きにした。最後に10%の消費税を加えた支払金額（円、整数）を求めよ。最後に必ず `FINAL_ANSWER: <整数>` の1行を記載してください。",
+      "expected": "3520"
+    },
+    {
+      "id": "reason_03_logic_order",
+      "category": "reason",
+      "prompt": "A, B, C, D, Eの5人が1列に並ぶ。Dは2番目、CはDの直後、AはBより前、Bは4番目、Eは先頭ではない。5番目（最後）は誰か。最後に必ず `FINAL_ANSWER: <アルファベット1文字>` の1行を記載してください。",
+      "expected": "E"
+    },
+    {
+      "id": "reason_04_combinatorics",
+      "category": "reason",
+      "prompt": "赤玉4個、青玉3個、白玉2個の計9個から同時に3個を取り出すとき、3個すべてが異なる色になる取り出し方は何通りか。最後に必ず `FINAL_ANSWER: <整数>` の1行を記載してください。",
+      "expected": "24"
+    },
+    {
+      "id": "reason_05_calendar_time",
+      "category": "reason",
+      "prompt": "2026年12月7日は月曜日である。この日からちょうど100日後は何曜日か。『月』『火』『水』『木』『金』『土』『日』の1文字で答えよ。最後に必ず `FINAL_ANSWER: <1文字>` の1行を記載してください。",
+      "expected": "水"
+    },
+    {
+      "id": "reason_06_overthink_trap",
+      "category": "reason",
+      "prompt": "ある正の整数 N を3で割ると2余り、5で割ると3余り、7で割ると2余る。このような正の整数 N のうち最小のものを求めよ。最後に必ず `FINAL_ANSWER: <整数>` の1行を記載してください。",
+      "expected": "23"
+    }
+  ]
+}
