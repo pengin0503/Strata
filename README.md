@@ -23,33 +23,33 @@
 The optimisations live on the **`rx7800xt-opt`** branch. The `main` branch
 is an unmodified mirror of upstream.
 
-## Qwen4-35B-A3B (newest work, 2026-12-05)
+## Qwen4-35B-A3B (newest work, 2026-12-07)
 
-This fork also runs **Qwen4-35B-A3B** (`qwen4_exp`, unsloth UD-IQ3_S) on
-the RX 7800 XT. Upstream's Qwen4 path (PR #7774) targets NVIDIA / V100 and
-fails on gfx1101; this fork ports and tunes it for RDNA3 through Wave 23.
-The engine work is quant-independent by design — the current IQ3_S weights
-are placeholders, and a weight swap needs only a re-split, a re-pack and a
-KLD re-check.
+This fork also runs **Qwen4-35B-A3B** (`qwen4_exp`, both Unsloth `UD-IQ3_S` and
+`SC117 GSQ-RCO IQ3_XXS + PLE Q5_1 + LPFchan Multilingual-Fix-LoRA`) on the
+RX 7800 XT. Upstream's Qwen4 path (PR #7774) targets NVIDIA / V100 and fails on
+gfx1101; this fork ports and tunes it for RDNA3 through Wave 25 + PR #20.
 
-Final mainline (`rx7800xt-opt`, Wave 21–23): the Wave 10–15 default-ON
+Final mainline (`rx7800xt-opt`, Wave 21–25 + PR #20): the Wave 10–15 default-ON
 4-switch combo (`STRATA_GDN_CHUNK=2`, `STRATA_GGUF_HEADER_CACHE=1`,
-`STRATA_GDN_NAN_GUARD=1`, `STRATA_ZEN5_6WORKERS=1`) plus Windows HIP
-default sliced prefix pinning (13 GiB at <=64K, 11 GiB auto-cap at 128K+,
-without `GPU_MAX_HW_QUEUES=1`), with
-`--mtp mtp-rt-q4 --spec 3 --kv int8 --prefill 8192` and the frequency
-expert profile. Measured on the target machine, against llama.cpp b12973
-(Vulkan, same weights):
+`STRATA_GDN_NAN_GUARD=1`, `STRATA_ZEN5_6WORKERS=1`) plus Windows HIP default
+sliced prefix pinning (`14848 MiB` safe cap, without `GPU_MAX_HW_QUEUES=1`),
+native GPU `lm_head` LoRA (`verify_kernels.cu`), and opt-in
+`STRATA_EXP_MODE_DEC=7` (decode-only LDS MoE `gate/up` + `down` kernels for
+`IQ3_XXS`/`IQ2_XXS`/`IQ2_XS`), with `--mtp mtp-rt-q4 --spec 3 --kv int8`.
+Measured on the target machine, against llama.cpp b12973 (Vulkan):
 
 | Metric | This fork (`rx7800xt-opt`) | llama.cpp b12973 | Delta |
 |---|---:|---:|---:|
-| Decode 32K (Japanese / code) | **118.00 / 143.47 tok/s** (peak **121.50 / 144.99**) | 36.26 / 40.85 tok/s (MTP on) | **3.25x / 3.51x** |
-| Prefill 16K | **3,989 tok/s** (`--prefill 16384`: **4,152 tok/s**, peak **4,163**) | — | |
+| Decode 32K — `IQ3_XXS` (`STRATA_EXP_MODE_DEC=7`, no LoRA / GPU LoRA) | **126.42** (`ja`) / **109.73** (`ja` + LoRA) / **161.03 tok/s** (`code` + LoRA) | 36.26 / 40.85 tok/s (MTP on) | **3.49x / 3.94x** |
+| Decode 32K — `UD-IQ3_S` (Japanese / code) | **118.00 / 143.47 tok/s** (peak **121.50 / 144.99**) | 36.26 / 40.85 tok/s (MTP on) | **3.25x / 3.51x** |
+| Prefill 16K | **3,989 tok/s** (`--prefill 16384`: **4,152 tok/s**, peak **4,163**; `IQ3_XXS` + LoRA: **3,904 / 4,092**) | — | |
 | Prefill 96K (128K ctx) | **3,732 tok/s**, needle 3/3 (decode **111.35**) | does not fit | |
 | Prefill 192K (256K ctx) | **3,271 tok/s**, needle 3/3 (decode **96.39**) | does not fit | |
 | System RAM | **~24 GB** | 29.6–30.4 GB | **-5 to -6 GB** |
 
-Details: `docs/QWEN4_35B.md` and `docs/research/qwen4-wave*-results.md`.
+Details: `docs/RX7800XT_2026-12-07_SUMMARY.md`, `docs/RX7800XT_MEASURED_LEDGER.md`,
+`docs/QWEN4_35B.md`, and `docs/research/qwen4-wave*-results.md`.
 The PLE (n-gram) table (~11.5 GB) is still read from SSD by design;
 everything else is resident in VRAM + RAM.
 
