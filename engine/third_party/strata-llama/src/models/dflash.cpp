@@ -4,6 +4,61 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+// Opt-in RX 7800 XT (gfx1101) DSpark controls: strictly default-OFF unless STRATA_MINICPM5_DSPARK=1
+static bool strata_minicpm5_dspark_enabled() {
+    const char * v = std::getenv("STRATA_MINICPM5_DSPARK");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+static bool strata_minicpm5_dspark_quant_is_q4km() {
+    const char * raw = std::getenv("STRATA_MINICPM5_DSPARK_QUANT");
+    if (raw == nullptr) {
+        return false;
+    }
+    return (raw[0] == 'q' || raw[0] == 'Q') && raw[1] == '4' && raw[2] == '_' &&
+           (raw[3] == 'k' || raw[3] == 'K') && raw[4] == '_' &&
+           (raw[5] == 'm' || raw[5] == 'M') && raw[6] == '\0';
+}
+
+static float strata_minicpm5_dspark_conf_thres() {
+    float thres = 0.45f;
+    const char * raw = std::getenv("STRATA_MINICPM5_DSPARK_CONF_THRES");
+    if (raw != nullptr && raw[0] != '\0') {
+        char * end = nullptr;
+        const float v = std::strtof(raw, &end);
+        if (end != raw && std::isfinite(v)) {
+            thres = std::clamp(v, 0.0f, 1.0f);
+        }
+    }
+    return thres;
+}
+
+static int64_t strata_minicpm5_dspark_adaptive_block_limit(int64_t n_ctx) {
+    // 256K (100% VRAM) -> block=7; 512K RAM-hybrid pressure -> step down to block=5
+    bool hybrid_pressure = n_ctx > 262144;
+    if (!hybrid_pressure) {
+        const char * hyb = std::getenv("STRATA_MINICPM5_DSPARK_HYBRID");
+        if (hyb != nullptr && hyb[0] == '1' && hyb[1] == '\0') {
+            hybrid_pressure = true;
+        }
+    }
+    if (!hybrid_pressure) {
+        const char * spill = std::getenv("STRATA_MINICPM5_HOST_SPILL");
+        if (spill != nullptr && spill[0] != '\0') {
+            char * end = nullptr;
+            const float s = std::strtof(spill, &end);
+            if (end != spill && std::isfinite(s) && s > 0.0f) {
+                hybrid_pressure = true;
+            }
+        }
+    }
+    return hybrid_pressure ? 5 : 7;
+}
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -123,6 +178,14 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
 
         LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld)\n", __func__, (long long) dspark_markov_rank);
+        if (strata_minicpm5_dspark_enabled()) {
+            const bool is_q4km = strata_minicpm5_dspark_quant_is_q4km();
+            LLAMA_LOG_INFO("%s: [STRATA_MINICPM5_DSPARK] gfx1101 enabled: draft=%s (%s), conf_thres=%.2f\n",
+                    __func__,
+                    is_q4km ? "Q4_K_M" : "BF16 (MiniCPM5-15B-A2.5B-DSpark.gguf)",
+                    is_q4km ? "~0.28-0.32 GiB" : "0.8032 GiB",
+                    (double) strata_minicpm5_dspark_conf_thres());
+        }
     }
 
     const struct ggml_tensor * selector_meta = ml->get_tensor_meta("selector_hidden.weight");
@@ -314,8 +377,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
     prev = ggml_cont_1d(ctx0, prev, n_blocks);
 
-    ggml_tensor * cat      = nullptr;
-    ggml_tensor * cat_conf = nullptr;
+    const bool    dspark_opt_in         = strata_minicpm5_dspark_enabled();
+    const int64_t effective_block_limit = dspark_opt_in
+        ? std::min<int64_t>(block_size, strata_minicpm5_dspark_adaptive_block_limit(g.n_ctx))
+        : block_size;
+    const float   conf_thres            = dspark_opt_in ? strata_minicpm5_dspark_conf_thres() : 0.0f;
+
+    ggml_tensor * cat       = nullptr;
+    ggml_tensor * cat_conf  = nullptr;
+    ggml_tensor * conf_gate = nullptr;
+    ggml_tensor * thres_t   = (dspark_opt_in && has_conf)
+        ? ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), conf_thres)
+        : nullptr;
 
     if (!sample_from_anchor) {
         // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
@@ -328,6 +401,19 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // TODO: the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
     for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
+        // position i of every block: strided view [n_vocab, n_blocks]
+        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+
+        if (dspark_opt_in && i >= effective_block_limit) {
+            ggml_tensor * col = ggml_cont(ctx0, base_i);
+            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+            if (has_conf) {
+                ggml_tensor * zero_conf = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), 0.0f);
+                cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, zero_conf, 1) : zero_conf;
+            }
+            continue;
+        }
+
         ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev);                          // [R, n_blocks]
         ggml_tensor * bias    = g.build_lora_mm(w2, w1_prev, model.dspark_markov_w2_s); // [n_vocab_draft, n_blocks]
         if (model.d2t) {
@@ -340,9 +426,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             bias = ggml_reshape_2d(ctx0, bias, n_vocab, n_blocks);
         }
 
-        // position i of every block: strided view [n_vocab, n_blocks]
-        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
-        ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
+        ggml_tensor * col = ggml_add(ctx0, base_i, bias);
 
         cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
 
@@ -359,10 +443,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
             conf = ggml_sigmoid(ctx0, conf);
 
+            if (dspark_opt_in) {
+                // Early-abort gate: once confidence drops <= conf_thres, zero remaining positions to cut wasted Wave32 verification
+                ggml_tensor * above = ggml_step(ctx0, ggml_sub(ctx0, conf, thres_t));
+                conf_gate = conf_gate ? ggml_mul(ctx0, conf_gate, above) : above;
+                conf = ggml_mul(ctx0, conf, conf_gate);
+            }
+
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (i + 1 < block_drafts) {
+        if (i + 1 < block_drafts && (!dspark_opt_in || i + 1 < effective_block_limit)) {
             prev = ggml_argmax(ctx0, col);
         }
     }
