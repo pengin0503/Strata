@@ -239,3 +239,8 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
     - **`code` 32K Decode (`IQ3_XXS + PLE Q5_1`, `8,768 slots`, `STRATA_GDN_STATE_VEC2=1`, 256 tok) — NEW ALL-TIME RECORD:**
       - `pr20_iq3xxs_8768_code_nolora.log` (NO LoRA): **`152.39 tok/s`** (`1,679.9 ms`, `3.19 tok/round`, `0.863` acceptance, `pool 0.705 ms`, `mtp 3.136 ms`).
       - `pr20_iq3xxs_8768_code_gpulora.log` (**WITH LPFchan GPU LoRA**): **`153.44 tok/s`** (`1,668.4 ms`, `3.27 tok/round`, `0.873` acceptance, `pool 0.691 ms`, `mtp 3.040 ms`) — **beats mainline `142.99 tok/s` by +10.45 tok/s (+7.3%) and Step 17 peak `144.99 tok/s` by +8.45 tok/s!**
+    - **Practical Acceptance & Cache-Hit A/B (`IQ3_XXS + GPU LoRA`, `8,768 slots`, `ja` 32K, base `103.85 tok/s`):**
+      - `STRATA_MTP_CUM_P=0.25`: `99.94 tok/s` (acceptance `0.488 → 0.650`, `wait for rings 13.56 → 12.81 ms`, but `1.81` vs `1.97 tok/round` — cutoff too aggressive; keep default OFF).
+      - `--spec-min-p 0.15`: `99.92 tok/s` (`wait for rings 13.17 ms`, `1.84 tok/round`; keep default `0`).
+      - `--adapt-async 1`: `103.68 tok/s` (neutral on 256-tok single turn; recommended for `--serve` multi-turn).
+      - `STRATA_COLD_DYNAMIC_TOPK=1`: `102.35 tok/s` (CPU experts `0.14 → 0.11/layer`, `pool 0.325 → 0.275 ms`; minimal gain at 8,768 slots, keep default OFF).
