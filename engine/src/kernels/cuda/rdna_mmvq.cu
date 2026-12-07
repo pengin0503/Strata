@@ -3,6 +3,7 @@
 //
 // src/kernels/cuda/rdna_mmvq.cu - RDNA3/RDNA3.5 (gfx1100..gfx1151) Wave32 multi-column decode GEMV & T=8..16 WMMA verify:
 //   - rdna_q6k_kernel<NC>: Q6_K x q8_1 decode GEMV (one Wave32 per row, DPP reduction, NC=1..8, sliced for 9..16)
+//   - rdna_q6k_head_w32_kernel<NC>: opt-in (STRATA_RDNA3_Q6K_HEAD_W32=1) RDNA3 Wave32 Q6_K output-head GEMV (128-bit loads, Wave32 shuffle reduction)
 //   - rdna_kq_kernel<FMT, NC>: Q4_K (12), Q5_K (13), IQ4_XS (23), IQ3_S (21) using strata-quant-common.h iq3s_grid
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
@@ -79,6 +80,27 @@ __device__ __forceinline__ uint64_t ld64u(const uint8_t* p) {
     uint64_t v;
     __builtin_memcpy(&v, p, sizeof(v));
     return v;
+}
+
+__device__ __forceinline__ uint4 ld128u(const uint8_t* p) {
+    uint4 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ float wsum32_shfl(float v) {
+    v += __shfl_down_sync(0xffffffffu, v, 16, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 8, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 4, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 2, 32);
+    v += __shfl_down_sync(0xffffffffu, v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ int q6k_unpack4(uint32_t ql_w, uint32_t qh_w, int ql_shift, int qh_shift) {
+    const uint32_t lo = (ql_w >> ql_shift) & 0x0f0f0f0fu;
+    const uint32_t hi = ((qh_w >> qh_shift) & 0x03030303u) << 4;
+    return (int) ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
@@ -209,6 +231,81 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_v2_ke
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+// Opt-in (STRATA_RDNA3_Q6K_HEAD_W32=1, default OFF) RDNA3 gfx1101 Wave32 Q6_K output-head GEMV:
+//   - 1 Wave32 (32 lanes) per output row; 8 lanes cooperatively cover 1 Q6_K superblock (4 superblocks/iter)
+//   - 128-bit coalesced loads (uint4) for ql[128], qh[64], and Q8_1 qs[32] (exact 16-elem Q6_K scale alignment)
+//   - Explicit Wave32 __shfl_down_sync reduction (zero Wave64 assumptions), FP32-equivalent math
+template <int NC, int UNR = (NC <= 2 ? 2 : 1)>
+__global__ void STRATA_MMVQ_LAUNCH_BOUNDS(256, (NC <= 4 ? 2 : 1)) rdna_q6k_head_w32_kernel(
+    const uint8_t* __restrict__ w, const Q81* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
+    const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
+    const int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (w2 != nullptr && row >= n_out) {
+        row -= n_out;
+        w = w2;
+        y = y2;
+        n_out = n_out2;
+    }
+    if (row >= n_out) return;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int sb0 = lane >> 3;
+    const int t8 = lane & 7;
+    const int n = t8 >> 2;
+    const int qd0 = (t8 >> 1) & 1;
+    const int half16 = t8 & 1;
+    const int l = half16 << 4;
+    const int ql_off = t8 << 4;
+    const int qh_off = 128 + (n << 5) + l;
+    const int sc_off0 = 192 + (n << 3) + (qd0 << 1) + half16;
+    const int xb0 = (n << 2) + qd0;
+    const int hs0 = qd0 << 1;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+#pragma unroll UNR
+    for (int sb = sb0; sb < nsb; sb += 4) {
+        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+        const uint4 l128 = ld128u(b + ql_off);
+        const uint4 h128 = ld128u(b + qh_off);
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const float ds0 = d * (float) (int8_t) b[sc_off0];
+        const float ds2 = d * (float) (int8_t) b[sc_off0 + 4];
+        const int w00 = q6k_unpack4(l128.x, h128.x, 0, hs0);
+        const int w01 = q6k_unpack4(l128.y, h128.y, 0, hs0);
+        const int w02 = q6k_unpack4(l128.z, h128.z, 0, hs0);
+        const int w03 = q6k_unpack4(l128.w, h128.w, 0, hs0);
+        const int w20 = q6k_unpack4(l128.x, h128.x, 4, hs0 + 4);
+        const int w21 = q6k_unpack4(l128.y, h128.y, 4, hs0 + 4);
+        const int w22 = q6k_unpack4(l128.z, h128.z, 4, hs0 + 4);
+        const int w23 = q6k_unpack4(l128.w, h128.w, 4, hs0 + 4);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8_0 = x + (size_t) c * xs + sb * 8 + xb0;
+            const uint4 q0 = ld128u(reinterpret_cast<const uint8_t*>(xb8_0->qs) + l);
+            int s0 = dot4_s8(w00, (int) q0.x, 0);
+            s0 = dot4_s8(w01, (int) q0.y, s0);
+            s0 = dot4_s8(w02, (int) q0.z, s0);
+            s0 = dot4_s8(w03, (int) q0.w, s0);
+            acc[c] = fmaf(ds0 * __low2float(xb8_0->ds), (float) s0, acc[c]);
+
+            const Q81* xb8_2 = xb8_0 + 2;
+            const uint4 q2 = ld128u(reinterpret_cast<const uint8_t*>(xb8_2->qs) + l);
+            int s2 = dot4_s8(w20, (int) q2.x, 0);
+            s2 = dot4_s8(w21, (int) q2.y, s2);
+            s2 = dot4_s8(w22, (int) q2.z, s2);
+            s2 = dot4_s8(w23, (int) q2.w, s2);
+            acc[c] = fmaf(ds2 * __low2float(xb8_2->ds), (float) s2, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32_shfl(acc[c]);
         if (lane == 0) y[(size_t) c * n_out + row] = v;
     }
 }
@@ -460,6 +557,14 @@ bool arch_is_gfx11_wmma() {
     return ok[dev] == 2;
 }
 
+bool rdna3_q6k_head_w32_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_RDNA3_Q6K_HEAD_W32");
+        return v != nullptr && v[0] == '1';
+    }();
+    return env && arch_is_rdna3_or_4();
+}
+
 }  // namespace
 
 bool rdna_q6k_enabled() {
@@ -525,7 +630,8 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const bool use_head_w32 = rdna3_q6k_head_w32_enabled();
+    if ((!use_head_w32 && !rdna_q6k_enabled()) || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -542,7 +648,18 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
         const Q81* xc = x + (size_t) c0 * xs;
         float* yc = y + (size_t) c0 * n_out;
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
-        if (use_v2) {
+        if (use_head_w32) {
+            switch (nc) {
+                case 1: rdna_q6k_head_w32_kernel<1><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                case 2: rdna_q6k_head_w32_kernel<2><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                case 3: rdna_q6k_head_w32_kernel<3><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                case 4: rdna_q6k_head_w32_kernel<4><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                case 5: rdna_q6k_head_w32_kernel<5><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                case 6: rdna_q6k_head_w32_kernel<6><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                case 7: rdna_q6k_head_w32_kernel<7><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+                default: rdna_q6k_head_w32_kernel<8><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
+            }
+        } else if (use_v2) {
             switch (nc) {
                 case 1: rdna_q6k_v2_kernel<1><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
                 case 2: rdna_q6k_v2_kernel<2><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
