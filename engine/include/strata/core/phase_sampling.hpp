@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_CORE_PHASE_SAMPLING_HPP
+#define STRATA_CORE_PHASE_SAMPLING_HPP
 // engine/include/strata/core/phase_sampling.hpp
 //
 // Phase F: Model-Format-Agnostic Phase-Aware Sampling (GGUF `strata.exe` + `.strata` `strata-q4-lite.exe`).
@@ -6,8 +7,12 @@
 // (e.g., 0.9) to prevent thinking loops and stagnation, then lower temperature after `</think>` (e.g., 0.6)
 // for crisp, error-free final answers.
 //
+// Wired to `strata/common/adaptive_spec_controller.hpp` so env guards, `PhaseAwareTempController`,
+// and `verify_speculative_lossless` helpers share a single source of truth in `strata::common`.
 // Strictly opt-in (default OFF -> Delta-KLD = 0.0 when disabled).
 // Header-only C++17, no device types, safe for both engines and CPU unit tests.
+
+#include "strata/common/adaptive_spec_controller.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -15,9 +20,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
+
+// Bridged/delegated helpers from `strata::common` (`adaptive_spec_controller.hpp`).
+using strata::common::is_phase_aware_sampling_enabled;
+using strata::common::DecodePhase;
+using strata::common::PhaseTempConfig;
+using strata::common::PhaseAwareTempController;
+using strata::common::SpecVerifyStep;
+using strata::common::SpecVerifyResult;
+using strata::common::logits_to_probs;
+using strata::common::verify_speculative_lossless;
 
 inline constexpr int32_t kQwen4ThinkStartId = 248068;  ///< `<think>` token ID in Qwen4-35B-A3B
 inline constexpr int32_t kQwen4ThinkEndId   = 248069;  ///< `</think>` token ID in Qwen4-35B-A3B
@@ -31,13 +47,10 @@ inline bool parse_nonneg_float_strict(const char* s, float& out) noexcept {
     if (end == s) return false;
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
     if (*end != '\0' || !std::isfinite(v) || v < 0.0) return false;
-    out = static_cast<float>(v);
+    const float f = static_cast<float>(v);
+    if (!std::isfinite(f)) return false;
+    out = f;
     return true;
-}
-
-inline bool env_is_enabled_one(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 }  // namespace phase_sampling_detail
@@ -52,18 +65,20 @@ struct PhaseSamplingState {
     float answer_temp = -1.0f;                 ///< >= 0.0f when configured (e.g. 0.6f)
     uint64_t transitions = 0;                  ///< Count of think <-> answer phase flips
 
-    /// Read opt-in env defaults:
-    ///   - STRATA_PHASE_AWARE_SAMPLING=1 enables with defaults (think=0.9, answer=0.6) unless overridden.
+    /// Read opt-in env defaults via `strata::common::is_phase_aware_sampling_enabled()`:
+    ///   - STRATA_PHASE_AWARE_SAMPLING=1 (or master STRATA_RX7800XT_ADAPTIVE_SPEC=1 unless
+    ///     STRATA_PHASE_AWARE_SAMPLING=0) enables with defaults (think=0.9, answer=0.6) unless overridden.
     ///   - Explicit STRATA_THINK_TEMP / STRATA_ANSWER_TEMP override temperatures (and enable only when
-    ///     STRATA_PHASE_AWARE_SAMPLING=1 is also set, preventing accidental KLD drift on temp=0 runs).
+    ///     phase-aware sampling is enabled, preventing accidental KLD drift on temp=0 runs).
     static PhaseSamplingState from_env() noexcept {
         PhaseSamplingState st;
-        if (!phase_sampling_detail::env_is_enabled_one("STRATA_PHASE_AWARE_SAMPLING")) {
+        if (!is_phase_aware_sampling_enabled()) {
             return st;
         }
+        const PhaseTempConfig defaults{};
         st.enabled = true;
-        st.think_temp = 0.9f;
-        st.answer_temp = 0.6f;
+        st.think_temp = static_cast<float>(defaults.think_temp);
+        st.answer_temp = static_cast<float>(defaults.answer_temp);
         float parsed = -1.0f;
         if (phase_sampling_detail::parse_nonneg_float_strict(std::getenv("STRATA_THINK_TEMP"), parsed)) {
             st.think_temp = parsed;
@@ -91,6 +106,21 @@ struct PhaseSamplingState {
         st.think_temp = has_think ? req_think_temp : safe_base;
         st.answer_temp = has_answer ? req_answer_temp : safe_base;
         return st;
+    }
+
+    /// Build a `strata::common::PhaseAwareTempController` initialized from this state.
+    PhaseAwareTempController to_controller(float fallback_temp = 0.6f) const {
+        PhaseTempConfig cfg;
+        cfg.think_temp = static_cast<double>(think_temp >= 0.0f ? think_temp : fallback_temp);
+        cfg.answer_temp = static_cast<double>(answer_temp >= 0.0f ? answer_temp : fallback_temp);
+        cfg.start_in_think = in_think;
+        PhaseAwareTempController ctrl(cfg);
+        std::vector<int32_t> open_ids;
+        std::vector<int32_t> close_ids;
+        if (think_start_id >= 0) open_ids.push_back(think_start_id);
+        if (think_end_id >= 0) close_ids.push_back(think_end_id);
+        ctrl.set_transition_token_ids(std::move(open_ids), std::move(close_ids));
+        return ctrl;
     }
 
     /// Derive initial `in_think` from the LAST occurrence of `think_start_id` vs `think_end_id` in the prompt.
@@ -150,8 +180,8 @@ struct PhaseSamplingState {
     }
 
     /// Exact speculative verify-window boundary: if a verify window emits a phase-flipping token at
-    /// index `i < count`, clamp accepted count to `i + 1` so tokens after `</think>` are never sampled
-    /// under the stale thinking temperature.
+    /// index `i < count`, clamp accepted count to `i + 1` via `PhaseAwareTempController::bound_accepted()`
+    /// so tokens after `</think>` are never sampled under the stale thinking temperature.
     template <typename IntT>
     int bound_accepted(int count, const IntT* outputs) const noexcept {
         if (!enabled || !outputs || count <= 0) return count;
@@ -159,7 +189,7 @@ struct PhaseSamplingState {
             const int64_t tok = static_cast<int64_t>(outputs[i]);
             if ((!in_think && think_start_id >= 0 && tok == static_cast<int64_t>(think_start_id)) ||
                 ( in_think && think_end_id   >= 0 && tok == static_cast<int64_t>(think_end_id))) {
-                return i + 1;
+                return PhaseAwareTempController{}.bound_accepted(count, true, i);
             }
         }
         return count;
@@ -184,8 +214,18 @@ struct ThinkingLoopDetector {
     bool push(int32_t tok) {
         recent.push_back(tok);
         if (recent.size() > window_tokens) recent.pop_front();
-        if (loop_detected || ngram_len == 0 || recent.size() < ngram_len * repeat_threshold) {
+        if (loop_detected || ngram_len == 0) {
             return loop_detected;
+        }
+        if (repeat_threshold <= 1) {
+            if (recent.size() >= ngram_len) {
+                loop_detected = true;
+                return true;
+            }
+            return false;
+        }
+        if (recent.size() / ngram_len < repeat_threshold) {
+            return false;
         }
         const std::size_t n = recent.size();
         const std::size_t tail = n - ngram_len;
@@ -211,3 +251,5 @@ struct ThinkingLoopDetector {
 };
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_PHASE_SAMPLING_HPP

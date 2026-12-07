@@ -1,7 +1,8 @@
 // engine/include/strata/core/zero_copy_moe_mailbox.hpp
 // PR #16 Wave 2 Package I2: Persistent Coherent Zero-Copy MoE SPSC Mailbox.
 // Opt-in via STRATA_ZERO_COPY_MOE_MAILBOX=1 (default OFF -> Delta-KLD = 0.0).
-#pragma once
+#ifndef STRATA_CORE_ZERO_COPY_MOE_MAILBOX_HPP
+#define STRATA_CORE_ZERO_COPY_MOE_MAILBOX_HPP
 
 #include <algorithm>
 #include <atomic>
@@ -15,13 +16,24 @@
 #include <immintrin.h>
 #endif
 
+#include "strata/common/zen5_hybrid_scheduler.hpp"
+
 namespace strata::core {
 
 inline constexpr const char* kZeroCopyMoeMailboxEnvVar = "STRATA_ZERO_COPY_MOE_MAILBOX";
-inline constexpr std::size_t kMailboxCacheLineBytes = 64;
+inline constexpr std::size_t kMailboxCacheLineBytes = strata::common::kZen5CacheLineBytes;
 inline constexpr std::size_t kQwen4HiddenDim = 2048;
 inline constexpr std::size_t kQwen4TopK = 8;
 inline constexpr uint32_t kQwen4NumLayers = 40;
+
+using strata::common::Zen5CorePinningPlan;
+using strata::common::make_ryzen7_9700x_pinning_plan;
+using strata::common::deterministic_reduce_layer_outputs;
+using CommonDoorbellSlab = strata::common::ZeroCopyDoorbellSlab;
+
+inline constexpr Zen5CorePinningPlan default_mailbox_pinning_plan() noexcept {
+    return strata::common::make_ryzen7_9700x_pinning_plan();
+}
 
 inline bool is_zero_copy_moe_mailbox_enabled() noexcept {
     const char* env_val = std::getenv(kZeroCopyMoeMailboxEnvVar);
@@ -56,6 +68,33 @@ struct alignas(kMailboxCacheLineBytes) ZeroCopyDoorbellSlab {
 };
 static_assert(sizeof(ZeroCopyDoorbellSlab) == 4 * kMailboxCacheLineBytes,
               "ZeroCopyDoorbellSlab must place each doorbell word on its own 64B cache line");
+static_assert(sizeof(ZeroCopyDoorbellSlab) == sizeof(strata::common::ZeroCopyDoorbellSlab),
+              "ZeroCopyDoorbellSlab must match strata::common::ZeroCopyDoorbellSlab size");
+static_assert(alignof(ZeroCopyDoorbellSlab) == alignof(strata::common::ZeroCopyDoorbellSlab),
+              "ZeroCopyDoorbellSlab must match strata::common::ZeroCopyDoorbellSlab alignment");
+
+inline void bridge_to_common_doorbell_slab(
+    const ZeroCopyDoorbellSlab& src,
+    strata::common::ZeroCopyDoorbellSlab& dst) noexcept {
+    dst.seq.store(static_cast<uint64_t>(src.seq), std::memory_order_release);
+    dst.flag.store(src.flag, std::memory_order_release);
+    dst.flagA.store(src.flagA, std::memory_order_release);
+    dst.flagB.store(src.flagB, std::memory_order_release);
+}
+
+inline void bridge_from_common_doorbell_slab(
+    const strata::common::ZeroCopyDoorbellSlab& src,
+    ZeroCopyDoorbellSlab& dst) noexcept {
+    dst.seq = static_cast<uint32_t>(src.seq.load(std::memory_order_acquire));
+    dst.flag = src.flag.load(std::memory_order_acquire);
+    dst.flagA = src.flagA.load(std::memory_order_acquire);
+    dst.flagB = src.flagB.load(std::memory_order_acquire);
+}
+
+static_assert(kQwen4HiddenDim <= strata::common::ZeroCopyMoeMailboxSlot::kMaxHiddenDim,
+              "kQwen4HiddenDim must fit within strata::common::ZeroCopyMoeMailboxSlot::kMaxHiddenDim");
+static_assert(kQwen4TopK <= strata::common::ZeroCopyMoeMailboxSlot::kMaxTopK,
+              "kQwen4TopK must fit within strata::common::ZeroCopyMoeMailboxSlot::kMaxTopK");
 
 struct alignas(kMailboxCacheLineBytes) ZeroCopyMoeMailboxSlot {
     alignas(kMailboxCacheLineBytes) std::atomic<uint64_t> gpu_req_seq{0};
@@ -189,13 +228,8 @@ inline void merge_shared_and_routed_deterministic(
     const float* cpu_cold_out,
     float* merged_out,
     std::size_t n_embd = kQwen4HiddenDim) noexcept {
-    if (!merged_out || n_embd == 0) return;
-    for (std::size_t d = 0; d < n_embd; ++d) {
-        float acc = shared_out ? shared_out[d] : 0.0f;
-        if (gpu_hot_sum) acc = acc + gpu_hot_sum[d];
-        if (cpu_cold_out) acc = acc + cpu_cold_out[d];
-        merged_out[d] = acc;
-    }
+    strata::common::deterministic_reduce_layer_outputs(
+        shared_out, gpu_hot_sum, cpu_cold_out, merged_out, n_embd);
 }
 
 struct OverlapLatencyConfig {
@@ -252,3 +286,5 @@ inline OverlapLatencyEstimate estimate_dual_stream_overlap_latency(
 }
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_ZERO_COPY_MOE_MAILBOX_HPP

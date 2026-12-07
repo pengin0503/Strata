@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_CORE_COLD_DYNAMIC_TOPK_HPP
+#define STRATA_CORE_COLD_DYNAMIC_TOPK_HPP
 // engine/include/strata/core/cold_dynamic_topk.hpp
 //
 // PR #18 Package K1: Fixed-Baseline KLD-Gated Cold-Miss-Only Dynamic Top-K Pruning
@@ -7,6 +8,8 @@
 // Never prunes VRAM-resident hot experts; prunes at most max_cold_drops tail cold
 // experts below weight_threshold while keeping >= min_active_experts, then renormalizes.
 
+#include "strata/common/moe_hotset_and_trustkl.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -14,12 +17,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace strata::core {
 
 inline bool cold_dynamic_topk_enabled() noexcept {
-    return env_flag_enabled("STRATA_COLD_DYNAMIC_TOPK");
+    return strata::common::trustkl_enabled_from_env();
+}
+
+inline bool is_qwen4_cold_topk_weight_quant_allowed(std::string_view weight_quant) noexcept {
+    return strata::common::is_weight_quant_allowed(
+        strata::common::ModelFamilyPolicy::Qwen4_35B_A3B, weight_quant);
 }
 
 struct ColdDynamicTopKConfig {
@@ -31,8 +40,13 @@ struct ColdDynamicTopKConfig {
     double delta_kld_when_disabled = 0.0;
 
     static ColdDynamicTopKConfig from_env() noexcept {
+        const auto qwen_cfg =
+            strata::common::TrustKlDynamicPruner::Config::qwen4(cold_dynamic_topk_enabled());
         ColdDynamicTopKConfig cfg;
-        cfg.enabled = cold_dynamic_topk_enabled();
+        cfg.enabled = qwen_cfg.enabled;
+        cfg.base_top_k = static_cast<int>(qwen_cfg.top_k);
+        cfg.max_cold_drops = static_cast<int>(qwen_cfg.max_drops);
+        cfg.min_active_experts = static_cast<int>(qwen_cfg.min_active_experts);
         if (const char* v = std::getenv("STRATA_COLD_TOPK_MAX_DROPS"); v != nullptr && v[0] != '\0') {
             const int parsed = std::atoi(v);
             if (parsed >= 0 && parsed <= 8) cfg.max_cold_drops = parsed;
@@ -47,6 +61,21 @@ struct ColdDynamicTopKConfig {
             if (end != v && std::isfinite(parsed) && parsed > 0.0 && parsed < 1.0) cfg.weight_threshold = parsed;
         }
         return cfg;
+    }
+
+    strata::common::TrustKlDynamicPruner::Config to_trustkl_config() const noexcept {
+        auto cfg = strata::common::TrustKlDynamicPruner::Config::qwen4(enabled);
+        cfg.top_k = static_cast<std::uint32_t>(base_top_k > 0 ? base_top_k : 8);
+        cfg.min_active_experts = static_cast<std::uint32_t>(
+            min_active_experts > 0 ? min_active_experts : 1);
+        cfg.max_drops = static_cast<std::uint32_t>(
+            max_cold_drops >= 0 ? max_cold_drops : 0);
+        return cfg;
+    }
+
+    static bool is_weight_quant_allowed(std::string_view weight_quant) noexcept {
+        return strata::common::is_weight_quant_allowed(
+            strata::common::ModelFamilyPolicy::Qwen4_35B_A3B, weight_quant);
     }
 };
 
@@ -84,8 +113,9 @@ inline int prune_cold_tail_window_host(int32_t* ids, float* weights, const int32
     }
     int total_dropped = 0;
     for (int t = 0; t < n_tok; ++t) {
-        int32_t* row_ids = ids + t * k;
-        float* row_w = weights + t * k;
+        const std::size_t row_off = static_cast<std::size_t>(t) * static_cast<std::size_t>(k);
+        int32_t* row_ids = ids + row_off;
+        float* row_w = weights + row_off;
         float orig_sum = 0.0f;
         int active = 0;
         for (int r = 0; r < k; ++r) {
@@ -404,3 +434,5 @@ inline Qwen4ColdPruningSimReport simulate_qwen4_40layer_cold_pruning(
 }
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_COLD_DYNAMIC_TOPK_HPP
