@@ -151,8 +151,65 @@ Validate via 1-var A/B on `IQ3_XXS` (32K / 96K / 192K):
 
 ---
 
+## 6. Round 5 Deep Dive — Integration, Quality Gates, Startup, Profiling & 32K–256K Simulator
+
+### 6.1 Qwen4-35B-A3B Special Token IDs, Safe JA/EN Markers & `force_close_ids`
+- **Verified IDs (`n_vocab = 248,320`, `pre = "qwen35"` / `"qwen4"`):**
+  - *Control (type 3):* `<|endoftext|>=248044`, `<|im_start|>=248045`, `<|im_end|>=248046`, `<|image_pad|>=248056` (`vision_start=248053`, `vision_end=248054`).
+  - *User-defined (type 4, always single-token even with `parse_special=False`):* `<tool_call>=248058`, `</tool_call>=248059`, `<tool_response>=248066`, `</tool_response>=248067`, `<think>=248068` (`kQwen4ThinkStartId`), `</think>=248069` (`kQwen4ThinkEndId`).
+  - *Sanitization & MTP Clamp:* `terminal/serve/frontend.py` escapes literal user/tool `<think>`/`<tool_call>` to PUA `\U000F0E01`–`\U000F0E0A`; phase transitions must trigger strictly on generated IDs (`248068`/`248069`) and clamp speculative windows via `PhaseSamplingState::bound_accepted()`.
+- **Safe JA/EN Hesitation Markers (`in_think == true` only, soft penalty `-1.5f` to `-3.5f`, never `-100`):**
+  - *EN (both paragraph-start & space-prefixed `len(encode)==1` only):* `"Wait"`, `" Wait"`, `"Actually"`, `"Alternatively"`, `"Maybe"`, `" maybe"`, `"Perhaps"`, `" perhaps"`, `"Hmm"`, `" hmm"` (exclude/limit `" but"`/`" however"` to `<= -1.0`).
+  - *JA (multi-char single-token only, 0 single-kanji tokens):* `"うーん"`, `"んー"`, `"えーと"`, `"ちょっと待"`, `"待って"`, `"待てよ"`, `"あれ？"`, `"おかしいな"`, `"いや、"` — **never** single kanji (`待`, `確`, `違`, `別`, `考`).
+- **Hierarchical `boundary_ids` & Pre-tokenized `force_close_ids`:**
+  - *Tier 1 (immediate close):* `\n\n`, `\n`, `。\n\n`, `。\n`, `.\n\n`, `.\n`. *Tier 2 (outside code fences):* `。`, `。」`, `。）`. *Tier 3:* `.` (soft boost only, never solo hard-close).
+  - *`force_close_ids`:* Prepend pre-tokenized ```` ```\n ```` if `CodeFenceTracker::in_fenced_code()`, then `[248069, id("\n\n")]`, followed immediately by `PhaseSamplingState::observe_token(248069)`.
+
+### 6.2 HC REQ8 (`int8`) & `STRATA_COLD_DYNAMIC_TOPK` Quality Gates
+- **4-Stream HC REQ8 (`rdna_gr.cu` / `fused_gr.cu`, `647.5 -> 367.5 MiB/step`, `-43.2%`):**
+  - `fused_gr.cu` uses **W8A32** (per-32 FP32 scales, FP32 activations), whereas `rdna_gr.cu` uses **W8A8** (`quant4` + `sudot4`, non-bit-exact; `STRATA_GR_RDNA=1` already regressed). `w_inject` (`[4, 10240]`) stays BF16 in both, and `rdna_gr.cu` clamps `FLT_MIN`.
+  - *Safety Gates:* Validate `fused_gr.cu` (W8A32, `STRATA_GR_RDNA=0`) first; keep Layer `0–1`, Layer `38–39`, and MTP draft layer in BF16 (`s_down=s_up=nullptr`); keep per-32 FP32 scale granularity; gate at `ΔKLD <= 0.004`, `top1=True`, `128K/256K needle 3/3`, and `ja` MTP acceptance non-regression.
+  - *Phase-A `R_out` Compatibility:* **100% compatible** (computed in FP32 without quantization), though `STRATA_QFUSE_HC` falls back to `gr_up_multi_kernel` + `gr_q8_tail` (requires zero-init `q8_cnt`).
+- **`STRATA_COLD_DYNAMIC_TOPK` (`K=8 -> 6`) at 91–94% Residency:**
+  - `verify.cpp:2827–2838` executes `route_tail_renorm` before `route_cold_dynamic_topk`, risking double-drop; `route_cold_dynamic_topk_kernel` lacks `TrustKlDynamicPruner`'s high-entropy ($H(p)/\ln K > 0.98$) and cumulative KLD guards.
+  - Post-WDDM-fix (`91–94%` residency), `K=8->6` saves only `~0.02–0.04 ms/tok` (`<0.5%`) while risking `ΔKLD > 0.003` on `ja` and 256K multi-hop. **Policy:** keep `STRATA_COLD_DYNAMIC_TOPK=0` at 91–94%; opt-in only if 256K pushes residency `<88%`, with `STRATA_ROUTE_TAIL_SKIP=0`, `STRATA_COLD_TOPK_MIN_WEIGHT=0.015`, and `ΔKLD <= 0.003`.
+
+### 6.3 `--batch` (`BSlot`), `--serve` Cache Safety & 0 ms `Control Vector` Steering
+- **`BSlot` Integration (`generate.cpp:16266`):** Add fixed-size POD `think_budget`, `phase_tracker`, and `slot_sp` to `BSlot`; wire both `admit_slot` (`23174`) and `STRATA_SLOT_READ` (`18970`). Because `Verifier` `hipGraph` keys only on `rows` (`verify.hpp:306–320`), updating `set_slot_sampling(b, sl.slot_sp)` on phase-flips and slot-local `soft_budget` bias triggers **0 graph recaptures**. Clamp `keep[b]` in `batch_step` (`16791`) & `pump` (`17322`), disable global `STRATA_PHASE_ADAPT` during `--batch`, and append `think_tok=`/`answer_tok=`/`think_ms=`/`answer_ms=`/`phase_flips=` to `BDONE` only when enabled.
+- **`terminal/serve/` Cache-Safe Client Alignment (`server.py`, `frontend.py`, `chat_template.jinja`):**
+  - *Empty `<think></think>` Guard:* Add `and reasoning_content != ''` at `chat_template.jinja:119`; unify `ToolMarkupHold` retry (`server.py:6680–6682`).
+  - *`reasoning_effort` Mapping:* Extend `Service.reasoning_budget()` (`server.py:4851–4882`) beyond `self.inkling` (`none=0`, `low=1024–2048`, `medium=4096–8192`, `high=16384`, `xhigh=None`), keeping template prefix fixed (`xhigh` / `effort_position="end"`) and enforcing via `HOLD_KEY`.
+  - *Deterministic `tools` Sort:* Replace First-Seen `_TOOL_ORDERS` (`frontend.py:554–576`, LRU 64) with lexicographical `sorted(tools, key=name)` + recursive JSON schema key sorting.
+  - *`#1013` & Batch Strip:* Fix `whole = max(1, ...)` in `server.py:7333–7340` (`cache_creation_input_tokens >= 0`); keep `<think>` append-only during tool loops and batch-strip only at compaction boundaries (`>=85%` ctx).
+- **`--control-vector-scaled` × `StratEdit` (`arXiv:2612.04220`, 0 ms Overhead):**
+  - `cvec.cu` fuses residual write + steering in `block_layer_post` (`layer.cpp:1681, 1816–1828`), toggled per-request via `cvec=0|1` with **<0.2% overhead** and **0 graph recapture**.
+  - Extract via answer-free length stratification (512×4 rollouts) + `+Q85` Huber clipping + $\gamma_L \ge 0.20$ (**disable `+Prot`**) + `AutoKL` ($\mathrm{KL}^*=0.05$). Deploy `--control-vector-layer-range 28 38 --cvec-mode project --cvec-dir per-layer` at scale `0.70–0.90` (hard cap `1.00`; `add` cap `0.45`; $\mathrm{KL}_{\mathrm{tok}} \le 0.08$, PPL drift `< +0.5%`, Easy acc `>= 90%`).
+
+### 6.4 Bilingual Thinking Efficiency (JA vs EN/Symbolic SoT)
+- Under `LPFchan Multilingual-Fix LoRA v3.1`, JA CoT pays a `1.3–1.9x` token fertility tax and `0.488–0.524` MTP acceptance (`103.85–109.73 tok/s`), whereas EN/Symbolic **Sketch-of-Thought (SoT)** inside `<think>` cuts thinking tokens by **~75%** (`1/5–1/8` of JA CoT) and runs at `0.863–0.906` MTP acceptance (`153.44–161.03 tok/s`, **~1/7–1/12 thinking time**) with **0.0 LoRA interference** on EN/code anchors.
+- Enforce via system prompt (`<think>` strictly EN + symbolic notation `->` / `var=val`; final answer in natural JIS Japanese) with `presence_penalty=0.0`, `--think-temp 0.9 --answer-temp 0.6`, and automated JIS/Simplified-Chinese + `ΔKLD` gating.
+
+### 6.5 Win11 Startup (`~14.6s -> <3s`) & ROCm 10.2.0 Low-Distortion Profiling
+- **Startup Latency (`~14.6s -> ~2.5–2.7s`, 0-SSD):**
+  - Breakdown: HIP/probe (`~1.2s`) + 4 KB fallback / 37-slice `hipHostRegister` / `claim_alias` / `VirtualLock` (`~4.0s`) + 15.5 GB serial read + `fnv1a64` (`~4.2s`) + blocking `pre-fill` (`~1.4s`) + Dense/MTP/verify (`~3.8s`).
+  - *5-Pillar Design:* (1) Wire `large_pages_win32.hpp` into `pinned.cu::reserve()` with 512 MiB–1 GiB chunked `MEM_LARGE_PAGES` (`SeLockMemoryPrivilege`) & skip `VirtualLock`; (2) skip 37-slice `hipHostRegister`/`claim_alias` when `--pcie-frac 0` using a single 64–128 MiB pinned staging ring; (3) layer-pipelined `OVERLAPPED` I/O (`QD=32–64`) + Lazy Cold load + `STRATA_SKIP_LOAD_HASH=1` (`size+mtime`); (4) batched `hipMemcpyAsync` pre-fill; (5) parallel HIP/BLAS warm + unlocked `STRATA_WIN32_PVM_BLOB=1` for `14.31 GiB` PLE `Q5_1`.
+- **ROCm 10.2.0 Win11 Profiling:** `rocsys`, `rocprofiler-sdk`/`rocprofv3` (WSL2 only, DWM time-slicing distortion), and `rocprofiler-compute` (Linux Instinct/gfx1153 only) do not support native Win11 + `gfx1101`. Set `STRATA_VERIFY_PROFILE=0`, `STRATA_MTP_PROFILE=0`, `STRATA_DECODE_TIMING=0`, and capture `.rgp` hardware traces in 1 PowerShell command via `RadeonDeveloperServiceCLI.exe` + `RadeonDeveloperPanelCLI.exe` to measure exact single-kernel ms (`iq_kernels`, `fused_gdn`, `qsa_decode_attn`, `rdna_mmvq`, `lm_head`).
+
+### 6.6 Unified 32K–256K VRAM Budget Simulator (`14,848 MiB` WDDM Cap, 0-SSD)
+Combining **WDDM double-deduction fix (`+1,024 MiB` median)**, **`Q6/Q8_PACKED=0` (`+793.6 MiB`)**, **`draft_vocab_ja_code` (`+102.4 MiB`)**, and **Tier-2 RoPE-64 Octave K3V4 + INT8 Indexer** (`1,482.3 MiB < 1,536 MiB` autostream threshold at 256K; note `for_qwen4_10l_qsa()` requires `n_kv_heads=2` and `allow_octave_polar_3_0/3_5=true`):
+
+| Context | Config | Fixed VRAM (Dense+WS+GDN+MTP) | KV + Indexer | Expert Budget | Resident Experts (Median / Range) | Host RAM Spill |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **32K** | 4-Fix Integrated | `2,768.0 MiB` | `186.2 MiB` | `11,893.8 MiB` | **10,240 (100.0%)** *(99.3–100%)* | **0.00 GiB** |
+| **96K** | 4-Fix Integrated | `2,768.0 MiB` | `556.5 MiB` | `11,523.5 MiB` | **10,240 (100.0%)** *(96.1–100%)* | **0.00 GiB** |
+| **192K** | 4-Fix Integrated | `2,768.0 MiB` | `1,111.9 MiB` | `10,968.1 MiB` | **9,749 (95.2%)** *(91.3–100%)* | **0.54 GiB** |
+| **256K** | 4-Fix Integrated | `2,768.0 MiB` | `1,482.3 MiB` | `10,597.8 MiB` | **9,420 (92.0%)** *(88.1–97.3%)* | **0.90 GiB** |
+
+*(Host RAM total at 256K including `14.31 GiB` PLE `Q5_1` + `64 MiB` staging + `256 MiB` runtime = `15.52–15.96 GiB <= 25.50 GiB`, strict **0-SSD**; adding `PHOTON ResidualOnly` adds net `+2.50 MiB` over INT8 Indexer savings.)*
+
 ## Appendix — Ongoing Investigation Log
 - *2026-12-07 (Round 1 — 10 subagents):* Full ledger, subsystem, and 2025–2026 RDNA 3 SOTA audit archived.
 - *2026-12-07 (Round 2 — 10 subagents):* Deep-dive specs added for CMake, WDDM double-deduction/MIRA, `<=24 VGPR` GPU LoRA, 48K–64K `draft_vocab_ja_code.bin`, `<=72–96 VGPR` MoE `mode 8`, verify launch cuts, GDN `uint4×4-RG` DPP + `p16k` gap, QSA/FWHT/Octave K3V4, real `pool.cpp` Zen 5 audit, and PLE `+96 ms` + `q4lite` Eager-Verify backport.
 - *2026-12-07 (Round 3 — 10 subagents, Qwen4-35B-A3B exclusive):* Measured-data forensics, Dense MMVQ `Q8_PACKED`/`Q6_PACKED`, `STRATA_HC_PERSIST` no-op, 60-CU partial megakernels & `SelfResetParityCounter` TDR bug, 100% VRAM `IQ2_S` overlay, multi-turn `--serve` HIP blockades, DFlash-2 bugs + EVICT/SpecRouter, non-greedy `gfx11` sampling, Win11 25H2 / ROCm 10.2.0 tuning, and `moe_fused_iq_q36.cu` `gfx11` WMMA bypass.
 - *2026-12-07 (Round 4 — 10 subagents, Qwen4-35B-A3B deep-dive + token efficiency):* Root-caused Step 17 → PR #20 `+1.6–2.7 ms` bloat (`e3d06977` runtime `lds_nt`/`qwen4_subwarp`), `~1.71 ms` unaccounted tail, and `p16k` bimodal stall (`fill_slot_queued` un-staged H2D + unfreed `m.fr_xq` + Win32 `adapt`); finalized exact specs for MTP `Q4_0`, `PACKED=0` (~550M–1G freed), `mmvq2`, `moe_fused_iq_q36` `gfx1101` (`TP=96` XOR LDS 4 blocks/WGP), `HC_PERSIST` (`wall_clock64` + 56-CTA + `AGENT` atomics); and added full Section 5.4 covering zero-overhead `DecodePhaseTracker` telemetry, `30–60%` `ThinkingBudgetController` + SoT/TALE-EP, cache-safe `30–50%` input/agent pruning, and `strata-qwen4-pareto-v1` benchmark gate.
+- *2026-12-07 (Round 5 — 10 subagents, Qwen4-35B-A3B integration & quality/startup/VRAM):* Added Section 6 covering Qwen4 special IDs & JA/EN markers, HC REQ8 & `STRATA_COLD_DYNAMIC_TOPK` KLD gates, `--batch` (`BSlot`) & `--serve` zero-cache-break integration, 0 ms `Control Vector` × `StratEdit`, JA vs EN/Symbolic SoT thinking efficiency, Win11 `<3s` startup design, ROCm 10.2.0 Win11 RGP 1-command profiling, and unified 32K–256K VRAM budget simulator.
