@@ -1,0 +1,190 @@
+#pragma once
+
+// Opt-in RDNA3 (gfx1101) Per-Layer Embeddings (PLE) Fusion & 4-Layer G-MTP Speculative
+// Decoding Contracts for Gemma 4 (26B-A4B, 12B Unified, E4B, E2B).
+//
+// Activation flags (ALL default OFF; Delta-KLD = 0.0 when unset):
+//   - STRATA_GEMMA4_PLE_FUSE=1 : Single-launch per-layer PLE megakernel (E4B/E2B)
+//   - STRATA_GEMMA4_MTP_OPT=1  : 4-layer G-MTP clustered vocab + adaptive draft length guard
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
+
+namespace strata {
+namespace kernels {
+namespace gemma4 {
+
+inline bool is_gemma4_ple_fuse_enabled() noexcept {
+    const char* env = std::getenv("STRATA_GEMMA4_PLE_FUSE");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+inline bool is_gemma4_mtp_opt_enabled() noexcept {
+    const char* env = std::getenv("STRATA_GEMMA4_MTP_OPT");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+enum class Gemma4Variant : uint8_t {
+    k26BA4B = 0,
+    k12BUnified = 1,
+    kE4B = 2,
+    kE2B = 3,
+};
+
+enum class PleQuantType : uint8_t {
+    kQ2K = 0,
+    kQ3K = 1,
+    kQ4K = 2,
+    kQ5K = 3,
+    kQ6K = 4,
+    kQ8_0 = 5,
+    kBf16 = 6,
+};
+
+// 1. E4B / E2B Fused PLE Residual Block Contract
+// g_i = x * W_gate_i (R^256)
+// a_i = GELU_tanh(g_i) * p_i
+// y_i = RMSNorm(a_i * W_proj_i)
+// x_out = (x + y_i) * skip_scale
+struct FusedPleMegakernelPlan {
+    uint32_t n_layers = 42u;       // 42 for E4B, 35 for E2B
+    uint32_t hidden_dim = 2560u;   // 2560 for E4B, 1536 for E2B
+    uint32_t ple_dim = 256u;
+    uint32_t unfused_launches_per_layer = 6u;
+    uint32_t fused_launches_per_layer = 1u;
+
+    static constexpr FusedPleMegakernelPlan for_e4b() noexcept {
+        return FusedPleMegakernelPlan{42u, 2560u, 256u, 6u, 1u};
+    }
+
+    static constexpr FusedPleMegakernelPlan for_e2b() noexcept {
+        return FusedPleMegakernelPlan{35u, 1536u, 256u, 6u, 1u};
+    }
+
+    // LDS required: p_i / g_i (256 * 4 B = 1 KiB) + x/y (hidden_dim * 4 B = 6..10 KiB)
+    constexpr uint32_t lds_bytes() const noexcept {
+        return (ple_dim + hidden_dim) * sizeof(float);
+    }
+
+    constexpr bool fits_gfx1101_lds() const noexcept {
+        return lds_bytes() <= 16384u;  // <= 16 KiB -> >= 4 blocks/CU on 64 KiB LDS
+    }
+
+    constexpr uint32_t saved_launches_per_token() const noexcept {
+        return n_layers * (unfused_launches_per_layer - fused_launches_per_layer);
+    }
+};
+
+// Production PLE quantization quality floor (>= Q5_K recommended; Q4_K minimum)
+constexpr bool is_ple_quant_recommended(PleQuantType q) noexcept {
+    return static_cast<uint8_t>(q) >= static_cast<uint8_t>(PleQuantType::kQ5K);
+}
+
+// Residency selector: prefer 100% VRAM residency on 16 GB RX 7800 XT when headroom permits;
+// fall back to Host RAM + 2 MiB THP only when VRAM is contested (avoids HIP Graph split).
+enum class PleResidencyMode : uint8_t {
+    kVramFullResident = 0,
+    kHostRam2MiBThp = 1,
+};
+
+constexpr PleResidencyMode select_ple_residency(
+    uint32_t total_vram_with_ple_mib,
+    uint32_t safe_vram_cap_mib = 15872u) noexcept {
+    return (total_vram_with_ple_mib <= safe_vram_cap_mib)
+               ? PleResidencyMode::kVramFullResident
+               : PleResidencyMode::kHostRam2MiBThp;
+}
+
+// Host-testable exact PLE residual block reference
+inline void gemma4_ple_residual_ref(
+    const float* x,            // [d]
+    const float* p_i,          // [p]
+    const float* w_gate,       // [p, d] row-major
+    const float* w_proj,       // [d, p] row-major
+    const float* rms_weight,   // [d] (nullable -> 1.0f)
+    float skip_scale,
+    uint32_t d,
+    uint32_t p,
+    float* x_out,              // [d]
+    float eps = 1e-6f) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+
+    std::vector<float> a(p, 0.0f);
+    for (uint32_t j = 0; j < p; ++j) {
+        float g = 0.0f;
+        const float* row = w_gate + static_cast<size_t>(j) * d;
+        for (uint32_t k = 0; k < d; ++k) g += row[k] * x[k];
+        const float gelu = 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + kCoeff * g * g * g)));
+        a[j] = gelu * p_i[j];
+    }
+
+    std::vector<float> y(d, 0.0f);
+    double ss = 0.0;
+    for (uint32_t i = 0; i < d; ++i) {
+        float acc = 0.0f;
+        const float* row = w_proj + static_cast<size_t>(i) * p;
+        for (uint32_t j = 0; j < p; ++j) acc += row[j] * a[j];
+        y[i] = acc;
+        ss += static_cast<double>(acc) * static_cast<double>(acc);
+    }
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(d)) + eps);
+    for (uint32_t i = 0; i < d; ++i) {
+        const float w = rms_weight ? rms_weight[i] : 1.0f;
+        const float y_norm = y[i] * inv_rms * w;
+        x_out[i] = (x[i] + y_norm) * skip_scale;
+    }
+}
+
+// 2. 4-Layer G-MTP Speculative Decoding Contract (Zero Drafter KV Copy)
+struct ClusteredVocabHeadSpec {
+    static constexpr uint32_t kVocabSize = 262144u;
+    static constexpr uint32_t kNumClusters = 2048u;
+    static constexpr uint32_t kTokensPerCluster = 128u;
+    static constexpr uint32_t kTopClusters = 32u;
+
+    static constexpr uint32_t effective_proj_rows() noexcept {
+        return kNumClusters + kTopClusters * kTokensPerCluster;  // 2048 + 4096 = 6144
+    }
+
+    static constexpr double mac_reduction_factor() noexcept {
+        return static_cast<double>(kVocabSize) / static_cast<double>(effective_proj_rows());  // ~42.67x
+    }
+};
+
+struct Gemma4MtpPolicy {
+    Gemma4Variant variant = Gemma4Variant::k26BA4B;
+    uint32_t drafter_layers = 4u;        // 3 local + 1 global
+    uint32_t drafter_dim = 1024u;        // 1024 for 26B/12B, 256 for E4B/E2B
+    bool zero_drafter_kv = true;         // Cross-attends directly to target KV cache
+    bool clustered_vocab_head = false;   // True on E4B/E2B (top-32 x 128 clusters)
+    uint32_t recommended_draft_n = 2u;   // Optimal --spec-draft-n-max
+    bool hip_graph_safe = true;          // False if rocWMMA FA (#24961) or CPU MoE (#26738)
+
+    static constexpr Gemma4MtpPolicy resolve(
+        Gemma4Variant variant,
+        bool cpu_moe_offload,
+        bool rocwmma_fa_enabled,
+        uint32_t max_output_tokens = 512u) noexcept {
+        const bool is_edge = (variant == Gemma4Variant::kE4B || variant == Gemma4Variant::kE2B);
+        const uint32_t d_draft = is_edge ? 256u : 1024u;
+        // Short-output guard: disable MTP on tiny answers (<=16 tokens) where drafter overhead hurts 26B-A4B (-19%)
+        uint32_t n_draft = 3u;
+        if (max_output_tokens <= 16u) {
+            n_draft = 0u;
+        } else if (variant == Gemma4Variant::k26BA4B) {
+            n_draft = cpu_moe_offload ? 2u : 3u;
+        } else {
+            n_draft = 3u;  // 12B Unified, E4B, E2B match gamma_train=3 (up to 4 for code)
+        }
+        const bool graph_ok = !rocwmma_fa_enabled && !(variant == Gemma4Variant::k26BA4B && cpu_moe_offload);
+        return Gemma4MtpPolicy{variant, 4u, d_draft, true, is_edge, n_draft, graph_ok};
+    }
+};
+
+}  // namespace gemma4
+}  // namespace kernels
+}  // namespace strata
