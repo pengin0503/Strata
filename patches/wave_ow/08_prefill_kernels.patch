@@ -1,0 +1,608 @@
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index 39e95cf..e549cc9 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -11,7 +11,6 @@
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+-#include <algorithm>
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -1836,9 +1835,11 @@ template <bool WY>
+ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                               float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
+                                                               int64_t rows, int64_t ld16) {
+-    __shared__ float wsum[4];
++    __shared__ float wsum[2][4];
+     const int col = threadIdx.x;
+-    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
++    const float gam = gamma[col];
++    int buf = 0;
++    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x, buf ^= 1) {
+         const size_t at = (size_t) row * S + col;
+         const float oc = y[at];
+         // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
+@@ -1846,11 +1847,10 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
+         float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
+ #pragma unroll
+         for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
+-        __syncthreads();                               // the previous row's sums are read
+-        if ((col & 31) == 0) wsum[col >> 5] = sp;
++        if ((col & 31) == 0) wsum[buf][col >> 5] = sp;
+         __syncthreads();
+-        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+-        const float bp = oc * rsqrtf(ss / (float) S + eps) * gamma[col], sg = sigm(z[at]);
++        const float ss = wsum[buf][0] + wsum[buf][1] + wsum[buf][2] + wsum[buf][3];
++        const float bp = oc * rsqrtf(ss / (float) S + eps) * gam, sg = sigm(z[at]);
+         const size_t o16 = (size_t) (row / HV) * ld16 + (size_t) (row % HV) * S + col;
+         if constexpr (WY) {
+             const float v = bp * sg;
+@@ -1908,31 +1908,82 @@ inline bool gdn_chunked_auto(int64_t T) {   // unset: only on gfx12, only for lo
+     static const bool gfx12_defaults = [] { const char* e = std::getenv("STRATA_GFX12_DEFAULTS"); return !(e != nullptr && e[0] == '0'); }();   // (the gfx12 defaults' one off switch)
+     return gdn_chunked_env() < 0 && gfx12_defaults && T >= lo;
+ }
++// Opt-in Wave32 BF16->FP32 WMMA chunked GDN prefill on RDNA3 / gfx11 (default OFF, ΔKLD=0.0 when off).
++// Compile-time STRATA_GDN_MMA_DEFAULT=1 (CMake option STRATA_GDN_MMA) sets the default; runtime STRATA_GDN_MMA=1/0 overrides.
++inline bool gdn_mma_bf16_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_GDN_MMA");
++        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
++#if defined(STRATA_GDN_MMA_DEFAULT) && STRATA_GDN_MMA_DEFAULT
++        return true;
++#else
++        return false;
++#endif
++    }();
++    return on;
++}
+ typedef _Float16 gw_h16 __attribute__((ext_vector_type(16)));
+ typedef _Float16 gw_h8 __attribute__((ext_vector_type(8)));
+ typedef _Float16 gw_h2 __attribute__((ext_vector_type(2)));
++typedef __bf16 gw_b16 __attribute__((ext_vector_type(16)));
++typedef __bf16 gw_b8 __attribute__((ext_vector_type(8)));
+ typedef float gw_f8 __attribute__((ext_vector_type(8)));
+ typedef float gw_f4 __attribute__((ext_vector_type(4)));   // (HIP's float4 copies through memcpy, which kept a staged
+                                                            // copy in scratch: a store that waits for the load)
+-__device__ __forceinline__ gw_f8 gw_mma(gw_h16 a, gw_h16 b, gw_f8 c) {
++template <bool BF16>
++struct GwTraits;
++
++template <>
++struct GwTraits<false> {
++    using elem_t = _Float16;
++    using vec16_t = gw_h16;
++    using vec8_t = gw_h8;
++    __device__ static __forceinline__ elem_t from_f32(float x) { return (_Float16) x; }
++    __device__ static __forceinline__ unsigned pack2(float a, float b) {
++        const gw_h2 p = {(_Float16) a, (_Float16) b};
++        return __builtin_bit_cast(unsigned, p);
++    }
++    __device__ static __forceinline__ gw_f8 mma(vec16_t a, vec16_t b, gw_f8 c) {
+ #if defined(STRATA_GDN_WMMA)
+-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
++        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+ #else
+-    (void) a; (void) b; (void) c;
+-    __builtin_trap();   // not a gfx11 device pass: the runtime gate never launches it
++        (void) a; (void) b; (void) c;
++        __builtin_trap();   // not a gfx11 device pass: the runtime gate never launches it
+ #endif
+-}
++    }
++};
++
++template <>
++struct GwTraits<true> {
++    using elem_t = __bf16;
++    using vec16_t = gw_b16;
++    using vec8_t = gw_b8;
++    __device__ static __forceinline__ elem_t from_f32(float x) { return __builtin_bit_cast(__bf16, bf(x)); }
++    __device__ static __forceinline__ unsigned pack2(float a, float b) {
++        return (unsigned) bf(a) | ((unsigned) bf(b) << 16);
++    }
++    __device__ static __forceinline__ gw_f8 mma(vec16_t a, vec16_t b, gw_f8 c) {
++#if defined(STRATA_GDN_WMMA)
++        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
++#else
++        (void) a; (void) b; (void) c;
++        __builtin_trap();   // not a gfx11 device pass: the runtime gate never launches it
++#endif
++    }
++};
++
++__device__ __forceinline__ gw_f8 gw_mma(gw_h16 a, gw_h16 b, gw_f8 c) { return GwTraits<false>::mma(a, b, c); }
+ // An accumulator tile (lane l: rows 2v + (l >> 4) for v = 0..7, column l & 15) as a B operand (lane l: column l & 15,
+-// rows 0..15, both halves of the wave alike): pairs of rows rounded to FP16 and packed, the other half's pairs fetched
++// rows 0..15, both halves of the wave alike): pairs of rows rounded to FP16/BF16 and packed, the other half's pairs fetched
+ // across (permlanex16), then interleaved by a byte permute whose selector depends on the lane's half (gw_sel).
+ struct GwSel { unsigned even, odd; };
+ __device__ __forceinline__ GwSel gw_sel(int hi) { return hi ? GwSel{0x01000504u, 0x03020706u} : GwSel{0x05040100u, 0x07060302u}; }
+-__device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, GwSel ps) {
++template <bool BF16 = false>
++__device__ __forceinline__ typename GwTraits<BF16>::vec16_t gw_acc_to_b(gw_f8 x, GwSel ps) {
+     unsigned wd[8];
+ #pragma unroll
+     for (int m = 0; m < 4; ++m) {
+-        const gw_h2 p = {(_Float16) x[2 * m], (_Float16) x[2 * m + 1]};
+-        const unsigned own = __builtin_bit_cast(unsigned, p);
++        const unsigned own = GwTraits<BF16>::pack2(x[2 * m], x[2 * m + 1]);
+ #if defined(STRATA_GDN_WMMA)
+         const unsigned other = __builtin_amdgcn_permlanex16(own, own, 0x76543210u, 0xfedcba98u, false, false);
+ #else
+@@ -1941,12 +1992,13 @@ __device__ __forceinline__ gw_h16 gw_acc_to_b(gw_f8 x, GwSel ps) {
+         wd[2 * m] = __builtin_amdgcn_perm(other, own, ps.even);
+         wd[2 * m + 1] = __builtin_amdgcn_perm(other, own, ps.odd);
+     }
+-    return __builtin_bit_cast(gw_h16, wd);
++    return __builtin_bit_cast(typename GwTraits<BF16>::vec16_t, wd);
+ }
+-__device__ __forceinline__ gw_h16 gw_ld(const _Float16* p) {   // 32 bytes of LDS, 16-byte aligned
++template <bool BF16 = false>
++__device__ __forceinline__ typename GwTraits<BF16>::vec16_t gw_ld(const typename GwTraits<BF16>::elem_t* p) {   // 32 bytes of LDS, 16-byte aligned
+     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
+     const uint4 ab[2] = {a, b};
+-    return __builtin_bit_cast(gw_h16, ab);
++    return __builtin_bit_cast(typename GwTraits<BF16>::vec16_t, ab);
+ }
+ // The wave's own LDS writes complete (read back across its lanes).  A gfx11 instruction: gfx12 device passes never run these kernels.
+ __device__ __forceinline__ void gw_lds_wait() {
+@@ -1954,11 +2006,13 @@ __device__ __forceinline__ void gw_lds_wait() {
+     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+ #endif
+ }
+-// A barrier over LDS only.  __syncthreads() is a workgroup fence over all memory, which on gfx11 also waits for every
+-// global load in flight: the scan's loads of the next chunk would have to land before each barrier.
++// WGP-safe LDS-only barrier matching wmma_gemm.cu: prevents ROCm clang from reordering LDS ops or dropping
++// s_waitcnt lgkmcnt(0) before s_barrier in WGP mode on gfx11, without stalling global loads in flight.
+ __device__ __forceinline__ void gw_lds_barrier() {
+ #if defined(STRATA_GDN_WMMA)
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+     __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+ #else
+     __syncthreads();   // the gfx11-only instruction must not reach a gfx12 device pass
+ #endif
+@@ -1967,11 +2021,15 @@ __device__ __forceinline__ void gw_lds_barrier() {
+ // A block per (key head, chunk) - the grid's x the key head, so the blocks in flight read the same token rows (blocks
+ // that walked the key heads' slices of far-apart rows took 14 ms against 2.2 ms for 16K tokens on gfx1151) - and a wave per value head of the key head.
+ // T then P, FP16 row-major (1 KB), at tp[(chunk * HV + value head) * 512].
+-template<bool H16 = false>
++template<bool H16 = false, bool BF16 = false>
+ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float* __restrict__ h, const _Float16* __restrict__ h16,
+                                                                  const float* __restrict__ gate,
+-                                                                 const float* __restrict__ beta, _Float16* __restrict__ tp,
++                                                                 const float* __restrict__ beta,
++                                                                 typename GwTraits<BF16>::elem_t* __restrict__ tp,
+                                                                  int64_t T) {
++    using Traits = GwTraits<BF16>;
++    using ElemT = typename Traits::elem_t;
++    using Vec16 = typename Traits::vec16_t;
+     __shared__ float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
+     const int qh = blockIdx.x, ch = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
+     const int vh = qh + w * HK;
+@@ -1983,31 +2041,41 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float*
+             const _Float16* ht = h16 + (ok ? t0 + c : 0) * C;
+ #pragma unroll
+             for (int j = 0; j < S / 16; ++j) {
+-                gw_h16 ka = {}, qa = {};
++                Vec16 ka = {}, qa = {};
+                 if (ok) {
+-                    ka = gw_ld(ht + HK * S + qh * S + 16 * j);
+-                    qa = gw_ld(ht + qh * S + 16 * j);
++                    if constexpr (BF16) {
++                        const gw_h16 kh = gw_ld<false>(ht + HK * S + qh * S + 16 * j);
++                        const gw_h16 qh16 = gw_ld<false>(ht + qh * S + 16 * j);
++#pragma unroll
++                        for (int e = 0; e < 16; ++e) {
++                            ka[e] = Traits::from_f32((float) kh[e]);
++                            qa[e] = Traits::from_f32((float) qh16[e]);
++                        }
++                    } else {
++                        ka = gw_ld<false>(ht + HK * S + qh * S + 16 * j);
++                        qa = gw_ld<false>(ht + qh * S + 16 * j);
++                    }
+                 }
+-                kk = gw_mma(ka, ka, kk);
+-                qk = gw_mma(qa, ka, qk);
++                kk = Traits::mma(ka, ka, kk);
++                qk = Traits::mma(qa, ka, qk);
+             }
+         } else {
+             const float* ht = h + (ok ? t0 + c : 0) * C;
+ #pragma unroll
+             for (int j = 0; j < S / 16; ++j) {
+-                gw_h16 ka, qa;
++                Vec16 ka, qa;
+ #pragma unroll
+                 for (int i = 0; i < 4; ++i) {
+                     const gw_f4 k4 = *reinterpret_cast<const gw_f4*>(ht + HK * S + qh * S + 16 * j + 4 * i);
+                     const gw_f4 q4 = *reinterpret_cast<const gw_f4*>(ht + qh * S + 16 * j + 4 * i);
+ #pragma unroll
+                     for (int e = 0; e < 4; ++e) {
+-                        ka[4 * i + e] = (_Float16) (ok ? k4[e] : 0.0f);
+-                        qa[4 * i + e] = (_Float16) (ok ? q4[e] : 0.0f);
++                        ka[4 * i + e] = Traits::from_f32(ok ? k4[e] : 0.0f);
++                        qa[4 * i + e] = Traits::from_f32(ok ? q4[e] : 0.0f);
+                     }
+                 }
+-                kk = gw_mma(ka, ka, kk);   // B = K^T: lane i holds column i of K^T, row i of K - the A operand itself
+-                qk = gw_mma(qa, ka, qk);
++                kk = Traits::mma(ka, ka, kk);   // B = K^T: lane i holds column i of K^T, row i of K - the A operand itself
++                qk = Traits::mma(qa, ka, qk);
+             }
+         }
+     }
+@@ -2023,12 +2091,12 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float*
+         sb[w][l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
+     }
+     gw_lds_wait();   // the wave's own LDS writes, read across its lanes
+-    _Float16* out = tp + ((int64_t) ch * HV + vh) * (2 * GW_CK * GW_CK);
++    ElemT* out = tp + ((int64_t) ch * HV + vh) * (2 * GW_CK * GW_CK);
+ #pragma unroll
+     for (int v = 0; v < 8; ++v) {
+         const int t = 2 * v + hi;
+         sa[w][t * GW_CK + c] = c < t ? sb[w][t] * __expf(sg[w][t] - sg[w][c]) * kk[v] : 0.0f;
+-        out[GW_CK * GW_CK + t * GW_CK + c] = (_Float16) (c <= t ? __expf(sg[w][t] - sg[w][c]) * qk[v] : 0.0f);
++        out[GW_CK * GW_CK + t * GW_CK + c] = Traits::from_f32(c <= t ? __expf(sg[w][t] - sg[w][c]) * qk[v] : 0.0f);
+     }
+     gw_lds_wait();
+     if (l < GW_CK) {   // lane c: column c of T = (I + A)^-1 by forward substitution
+@@ -2039,7 +2107,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float*
+ #pragma unroll
+             for (int k = 0; k < t; ++k) v = fmaf(-sa[w][t * GW_CK + k], tc[k], v);
+             tc[t] = v;
+-            out[t * GW_CK + c] = (_Float16) v;
++            out[t * GW_CK + c] = Traits::from_f32(v);
+         }
+     }
+ }
+@@ -2109,18 +2177,22 @@ __device__ __forceinline__ unsigned gw_touch(const float* __restrict__ h, const
+ // the previous chunk's output rows (the z gate on its normed output, 16 bytes a thread); X = K S0, QS = Q S0; Y, D,
+ // o and the wave's sums of o^2; the state update; barrier (2); the norm.  LDS is single-buffered: an array written in
+ // the staging of chunk c + 1 or after its barrier (2) was last read before that wave reached barrier (1) of c + 1.
+-template<bool H16 = false>
++template<bool H16 = false, bool BF16 = false>
+ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                    const _Float16* __restrict__ h16,
+                                                                    const float* __restrict__ gate, const float* __restrict__ beta,
+                                                                    const float* __restrict__ z, const float* __restrict__ gamma,
+                                                                    const unsigned* __restrict__ tp, float eps,
+                                                                    uint16_t* __restrict__ y16, int64_t T, int64_t ld16) {
+-    __shared__ __attribute__((aligned(16))) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
++    using Traits = GwTraits<BF16>;
++    using ElemT = typename Traits::elem_t;
++    using Vec16 = typename Traits::vec16_t;
++    using Vec8 = typename Traits::vec8_t;
++    __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
+         stp[2 * GW_CK * GW_CK];
+     __shared__ __attribute__((aligned(16))) float sv[GW_CK * S], so[GW_CK * S], sn[GW_CK * GW_NW];
+     __shared__ float sg[GW_CK], sb[GW_CK], sgam[S];
+-    const _Float16 *st_ = stp, *sp_ = stp + GW_CK * GW_CK;   // T, P
++    const ElemT *st_ = stp, *sp_ = stp + GW_CK * GW_CK;   // T, P
+     const int vh = blockIdx.x, qh = vh % HK, w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
+     const int col = 16 * w + c;                                       // this lane's column in the products
+     const int st = threadIdx.x >> 4, sr = (threadIdx.x & 15) * 8;    // this thread's staging slice
+@@ -2147,11 +2219,11 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
+     };
+     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
+         {   // stage this chunk
+-            gw_h8 kh, qq;
++            Vec8 kh, qq;
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+-                kh[i] = (_Float16) (i < 4 ? cur.k0[i] : cur.k1[i - 4]);
+-                qq[i] = (_Float16) (i < 4 ? cur.q0[i] : cur.q1[i - 4]);
++                kh[i] = Traits::from_f32(i < 4 ? cur.k0[i] : cur.k1[i - 4]);
++                qq[i] = Traits::from_f32(i < 4 ? cur.q0[i] : cur.q1[i - 4]);
+                 skt[(sr + i) * GW_CK + st] = kh[i];
+             }
+             *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
+@@ -2185,9 +2257,9 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
+         gw_f8 x = {}, qs = {};   // K S0 and Q S0, this wave's columns
+ #pragma unroll
+         for (int j = 0; j < S / 16; ++j) {
+-            const gw_h16 b = gw_acc_to_b(s[j], ps);
+-            x = gw_mma(gw_ld(sk + c * GW_KP + 16 * j), b, x);
+-            qs = gw_mma(gw_ld(sq + c * GW_KP + 16 * j), b, qs);
++            const Vec16 b = gw_acc_to_b<BF16>(s[j], ps);
++            x = Traits::mma(gw_ld<BF16>(sk + c * GW_KP + 16 * j), b, x);
++            qs = Traits::mma(gw_ld<BF16>(sq + c * GW_KP + 16 * j), b, qs);
+         }
+         gw_f8 y;
+ #pragma unroll
+@@ -2195,11 +2267,11 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
+             const int t = 2 * v + hi;
+             y[v] = sb[t] * (sv[t * S + col] - __expf(sg[t]) * x[v]);
+         }
+-        const gw_f8 d = gw_mma(gw_ld(st_ + c * GW_CK), gw_acc_to_b(y, ps), gw_f8{});
++        const gw_f8 d = Traits::mma(gw_ld<BF16>(st_ + c * GW_CK), gw_acc_to_b<BF16>(y, ps), gw_f8{});
+         gw_f8 o;
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) o[v] = __expf(sg[2 * v + hi]) * qs[v];
+-        o = gw_mma(gw_ld(sp_ + c * GW_CK), gw_acc_to_b(d, ps), o);
++        o = Traits::mma(gw_ld<BF16>(sp_ + c * GW_CK), gw_acc_to_b<BF16>(d, ps), o);
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) {   // the wave's 16 columns of o^2 per token, then the 8 waves' through LDS
+             o[v] *= out_scale;
+@@ -2212,10 +2284,10 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
+         gw_f8 dd;
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
+-        const gw_h16 db = gw_acc_to_b(dd, ps);
++        const Vec16 db = gw_acc_to_b<BF16>(dd, ps);
+         const float eg = __expf(gl);
+ #pragma unroll
+-        for (int j = 0; j < S / 16; ++j) s[j] = gw_mma(gw_ld(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
++        for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
+         gw_lds_barrier();   // (2) the sums of o^2
+         const float g_col = sgam[col];
+ #pragma unroll
+@@ -2238,17 +2310,21 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
+ // W2-1 Step 1 (STRATA_GDN_CHUNKED_SPLIT=1): 64-block (grid=(HV, 2), 128 threads = 4 waves) split across value columns.
+ // Writes raw FP32 o (scaled by rsqrt(S)) into y; caller connects gdn_out_norm_kernel<false> afterwards.
+ // tp lives in a dedicated buffer so it never aliases y.
+-template<bool H16 = false>
++template<bool H16 = false, bool BF16 = false>
+ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                   const _Float16* __restrict__ h16,
+                                                                   const float* __restrict__ gate, const float* __restrict__ beta,
+                                                                   const unsigned* __restrict__ tp, float* __restrict__ y_out,
+                                                                   int64_t T) {
+-    __shared__ __attribute__((aligned(16))) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
++    using Traits = GwTraits<BF16>;
++    using ElemT = typename Traits::elem_t;
++    using Vec16 = typename Traits::vec16_t;
++    using Vec8 = typename Traits::vec8_t;
++    __shared__ __attribute__((aligned(16))) ElemT sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[S * GW_CK],
+         stp[2 * GW_CK * GW_CK];
+     __shared__ __attribute__((aligned(16))) float sv[GW_CK * 64];
+     __shared__ float sg[GW_CK], sb[GW_CK];
+-    const _Float16 *st_ = stp, *sp_ = stp + GW_CK * GW_CK;
++    const ElemT *st_ = stp, *sp_ = stp + GW_CK * GW_CK;
+     const int vh = blockIdx.x, half_id = blockIdx.y, qh = vh % HK;
+     const int w = threadIdx.x >> 5, l = threadIdx.x & 31, c = l & 15, hi = l >> 4;
+     const int col_local = 16 * w + c;
+@@ -2269,11 +2345,21 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
+             const int tid = threadIdx.x + pass * 128;
+             const int st = tid >> 4, sr = (tid & 15) * 8;
+             const int64_t tr = std::min<int64_t>(t0 + st, T - 1);
+-            gw_h8 kh, qq;
++            Vec8 kh, qq;
+             if constexpr (H16) {
+                 const _Float16* ht = h16 + tr * C;
+-                kh = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + sr);
+-                qq = *reinterpret_cast<const gw_h8*>(ht + qh * S + sr);
++                if constexpr (BF16) {
++                    const gw_h8 kh16 = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + sr);
++                    const gw_h8 qq16 = *reinterpret_cast<const gw_h8*>(ht + qh * S + sr);
++#pragma unroll
++                    for (int i = 0; i < 8; ++i) {
++                        kh[i] = Traits::from_f32((float) kh16[i]);
++                        qq[i] = Traits::from_f32((float) qq16[i]);
++                    }
++                } else {
++                    kh = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + sr);
++                    qq = *reinterpret_cast<const gw_h8*>(ht + qh * S + sr);
++                }
+             } else {
+                 const float* ht = h + tr * C;
+                 const gw_f4 k0 = *reinterpret_cast<const gw_f4*>(ht + HK * S + qh * S + sr);
+@@ -2282,8 +2368,8 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
+                 const gw_f4 q1 = *reinterpret_cast<const gw_f4*>(ht + qh * S + sr + 4);
+ #pragma unroll
+                 for (int i = 0; i < 4; ++i) {
+-                    kh[i] = (_Float16) k0[i]; kh[i + 4] = (_Float16) k1[i];
+-                    qq[i] = (_Float16) q0[i]; qq[i + 4] = (_Float16) q1[i];
++                    kh[i] = Traits::from_f32(k0[i]); kh[i + 4] = Traits::from_f32(k1[i]);
++                    qq[i] = Traits::from_f32(q0[i]); qq[i + 4] = Traits::from_f32(q1[i]);
+                 }
+             }
+             *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
+@@ -2324,9 +2410,9 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
+         gw_f8 x = {}, qs = {};
+ #pragma unroll
+         for (int j = 0; j < S / 16; ++j) {
+-            const gw_h16 b = gw_acc_to_b(s[j], ps);
+-            x = gw_mma(gw_ld(sk + c * GW_KP + 16 * j), b, x);
+-            qs = gw_mma(gw_ld(sq + c * GW_KP + 16 * j), b, qs);
++            const Vec16 b = gw_acc_to_b<BF16>(s[j], ps);
++            x = Traits::mma(gw_ld<BF16>(sk + c * GW_KP + 16 * j), b, x);
++            qs = Traits::mma(gw_ld<BF16>(sq + c * GW_KP + 16 * j), b, qs);
+         }
+         gw_f8 yv;
+ #pragma unroll
+@@ -2334,11 +2420,11 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
+             const int t = 2 * v + hi;
+             yv[v] = sb[t] * (sv[t * 64 + col_local] - __expf(sg[t]) * x[v]);
+         }
+-        const gw_f8 d = gw_mma(gw_ld(st_ + c * GW_CK), gw_acc_to_b(yv, ps), gw_f8{});
++        const gw_f8 d = Traits::mma(gw_ld<BF16>(st_ + c * GW_CK), gw_acc_to_b<BF16>(yv, ps), gw_f8{});
+         gw_f8 o;
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) o[v] = __expf(sg[2 * v + hi]) * qs[v];
+-        o = gw_mma(gw_ld(sp_ + c * GW_CK), gw_acc_to_b(d, ps), o);
++        o = Traits::mma(gw_ld<BF16>(sp_ + c * GW_CK), gw_acc_to_b<BF16>(d, ps), o);
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) {
+             const int t = 2 * v + hi;
+@@ -2348,10 +2434,10 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
+         gw_f8 dd;
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
+-        const gw_h16 db = gw_acc_to_b(dd, ps);
++        const Vec16 db = gw_acc_to_b<BF16>(dd, ps);
+         const float eg = __expf(gl);
+ #pragma unroll
+-        for (int j = 0; j < S / 16; ++j) s[j] = gw_mma(gw_ld(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
++        for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
+         gw_lds_barrier();
+     }
+     __asm__ volatile("" : "+s"(state));
+@@ -2360,13 +2446,17 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
+ #pragma unroll
+         for (int v = 0; v < 8; ++v) state[(size_t) (16 * j + 2 * v + hi) * rs + (size_t) vh * S + col] = s[j][v];
+ }
+-_Float16* gdn_split_tp_buf(size_t bytes) {
+-    static thread_local _Float16* ptr = nullptr;
++// Bounded super-tile for gdn_wmma_prep + gdn_wmma_scan_split: 2048 tokens = 128 chunks of 16 tokens,
++// capping tp_sp at <= 6 MiB (128 * 48 * 1 KiB = 6 MiB) instead of spiking to 96+ MiB during 128K-256K prefill.
++constexpr int64_t kGdnSplitTileT = 2048;
++static_assert(kGdnSplitTileT % GW_CK == 0, "kGdnSplitTileT must be a multiple of GW_CK");
++void* gdn_split_tp_buf(size_t bytes) {
++    static thread_local void* ptr = nullptr;
+     static thread_local size_t cap = 0;
+     if (bytes > cap) {
+         if (ptr) (void) cudaFree(ptr);
+         ptr = nullptr; cap = 0;
+-        if (cudaMalloc((void**) &ptr, bytes) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
++        if (cudaMalloc(&ptr, bytes) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+         cap = bytes;
+     }
+     return ptr;
+@@ -2378,9 +2468,43 @@ bool gdn_chunked_split_on() {
+ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
+                                                          int64_t ld16);
++template <bool H16, bool BF16>
++void gdn_launch_gfx11_wmma(float* state, const float* h, const _Float16* h16, const float* gate, const float* beta,
++                           const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
++                           cudaStream_t s, int64_t ld16) {
++    using ElemT = typename GwTraits<BF16>::elem_t;
++    const int64_t nch = (T + GW_CK - 1) / GW_CK;
++    if (gdn_chunked_split_on()) {
++        const int64_t max_tile_ch = (std::min<int64_t>(T, kGdnSplitTileT) + GW_CK - 1) / GW_CK;
++        const size_t tp_bytes = (size_t) max_tile_ch * HV * 2 * GW_CK * GW_CK * sizeof(ElemT);
++        if (ElemT* tp_sp = reinterpret_cast<ElemT*>(gdn_split_tp_buf(tp_bytes))) {
++            for (int64_t t_base = 0; t_base < T; t_base += kGdnSplitTileT) {
++                const int64_t t_tile = std::min<int64_t>(kGdnSplitTileT, T - t_base);
++                const int64_t nch_tile = (t_tile + GW_CK - 1) / GW_CK;
++                const float* h_tile = h ? h + t_base * C : nullptr;
++                const _Float16* h16_tile = h16 ? h16 + t_base * C : nullptr;
++                const float* gate_tile = gate + t_base * HV;
++                const float* beta_tile = beta + t_base * HV;
++                float* y_tile = y + (size_t) t_base * HV * S;
++                gdn_wmma_prep_kernel<H16, BF16><<<dim3(HK, (unsigned) nch_tile), 32 * GW_VPK, 0, s>>>(
++                    h_tile, h16_tile, gate_tile, beta_tile, tp_sp, t_tile);
++                gdn_wmma_scan_split_kernel<H16, BF16><<<dim3(HV, 2), 128, 0, s>>>(
++                    state, h_tile, h16_tile, gate_tile, beta_tile, reinterpret_cast<const unsigned*>(tp_sp), y_tile,
++                    t_tile);
++            }
++            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, ld16);
++            return;
++        }
++    }
++    ElemT* tp = reinterpret_cast<ElemT*>(y);
++    gdn_wmma_prep_kernel<H16, BF16><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, h16, gate, beta, tp, T);
++    gdn_wmma_scan_kernel<H16, BF16><<<HV, GW_NW * 32, 0, s>>>(state, h, h16, gate, beta, z, gamma,
++                                                              reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
++}
+ #include "gdn_wmma12.inc"
+-// The opt-in chunked recurrence on gfx11 and gfx12 (STRATA_GDN_CHUNKED=1): false (nothing launched) on another part.  y, the
+-// FP32 scratch of the other kernels (T x 6144 floats), holds T and P (1 KB per chunk and value head: T x 3 KB).
++// The opt-in chunked recurrence on gfx11 and gfx12 (STRATA_GDN_CHUNKED=1 FP16, or STRATA_GDN_MMA=1 BF16->FP32 on gfx11):
++// false (nothing launched) on another part.  y, the FP32 scratch of the other kernels (T x 6144 floats), holds T and P
++// (1 KB per chunk and value head: T x 3 KB).
+ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
+                   float eps, float* y, uint16_t* y16, int64_t T, cudaStream_t s, int64_t ld16) {
+     if (T < kGdnWmmaMin || ld16 % 8 != 0) return false;   // the rows are stored 16 bytes at a time
+@@ -2398,11 +2522,12 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float*
+         last_device = dev;
+     }
+     if (!gfx11 && !gfx12) return false;
++    const bool use_bf16_mma = gfx11 && gdn_mma_bf16_on();
+     if (gfx12 && T < kGdnW12MinT) return false;
+-    if (gdn_chunked_env() < 0 && !(gfx12 && gdn_chunked_auto(T))) return false;   // unset: gfx12, long chunks only
++    if (!use_bf16_mma && gdn_chunked_env() <= 0 && !(gfx12 && gdn_chunked_auto(T))) return false;   // unset: gfx12, long chunks only
+     const int64_t nch = (T + GW_CK - 1) / GW_CK;
+-    _Float16* tp = reinterpret_cast<_Float16*>(y);
+     if (gfx12) {
++        _Float16* tp = reinterpret_cast<_Float16*>(y);
+         gdn_w12_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
+         static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
+         if (lb)
+@@ -2413,18 +2538,10 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float*
+                                                                         reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+         return true;
+     }
+-    if (gdn_chunked_split_on()) {
+-        if (_Float16* tp_sp = gdn_split_tp_buf((size_t) nch * HV * 2 * GW_CK * GW_CK * sizeof(_Float16))) {
+-            gdn_wmma_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp_sp, T);
+-            gdn_wmma_scan_split_kernel<false><<<dim3(HV, 2), 128, 0, s>>>(state, h, nullptr, gate, beta,
+-                                                                          reinterpret_cast<const unsigned*>(tp_sp), y, T);
+-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, ld16);
+-            return true;
+-        }
+-    }
+-    gdn_wmma_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
+-    gdn_wmma_scan_kernel<false><<<HV, GW_NW * 32, 0, s>>>(state, h, nullptr, gate, beta, z, gamma,
+-                                                          reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
++    if (use_bf16_mma)
++        gdn_launch_gfx11_wmma<false, true>(state, h, nullptr, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
++    else
++        gdn_launch_gfx11_wmma<false, false>(state, h, nullptr, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
+     return true;
+ }
+ // STRATA_GDN_CHUNKED=1 on gfx12 (or gfx11 with STRATA_GDN_FUSE_GFX11=1) with the conv folded in:
+@@ -2434,7 +2551,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
+                     int64_t T, void* stream, int64_t ld16) {
+     static const bool on = [] {
+         const char* f = std::getenv("STRATA_GDN_FUSE");
+-        return gdn_chunked_env() != 0 && (f == nullptr || std::atoi(f) != 0);   // (unset: the length gate below, gfx12 only)
++        return (gdn_chunked_env() != 0 || gdn_mma_bf16_on()) && (f == nullptr || std::atoi(f) != 0);   // (unset: the length gate below, gfx12 only)
+     }();
+     static const bool gfx11_fuse = [] {
+         const char* v = std::getenv("STRATA_GDN_FUSE_GFX11");
+@@ -2458,6 +2575,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
+         gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+         last_device = dev;
+     }
++    const bool use_bf16_mma = gfx11 && gdn_mma_bf16_on();
+     const bool use_gfx11 = gfx11 && gfx11_fuse && T >= gfx11_min_t;
+     const bool use_gfx12 = gfx12 && T >= kGdnW12MinT && (gdn_chunked_env() >= 0 || gdn_chunked_auto(T));
+     if (!use_gfx11 && !use_gfx12) return false;
+@@ -2468,19 +2586,10 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
+     gdn_conv_l2_h16_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
+     gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);   // the history after the chunk (the conv above read the old one)
+     if (use_gfx11) {
+-        if (gdn_chunked_split_on()) {
+-            if (_Float16* tp_sp = gdn_split_tp_buf((size_t) nch * HV * 2 * GW_CK * GW_CK * sizeof(_Float16))) {
+-                gdn_wmma_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp_sp, T);
+-                gdn_wmma_scan_split_kernel<true><<<dim3(HV, 2), 128, 0, s>>>(state, nullptr, h16, gate, beta,
+-                                                                             reinterpret_cast<const unsigned*>(tp_sp), y, T);
+-                gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, ld16);
+-                check("gdn_conv_recurrence_fused");
+-                return true;
+-            }
+-        }
+-        gdn_wmma_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
+-        gdn_wmma_scan_kernel<true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
+-                                                             reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
++        if (use_bf16_mma)
++            gdn_launch_gfx11_wmma<true, true>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
++        else
++            gdn_launch_gfx11_wmma<true, false>(state, nullptr, h16, gate, beta, z, gamma, eps, y, y16, T, s, ld16);
+         check("gdn_conv_recurrence_fused");
+         return true;
+     }
+@@ -3303,14 +3412,15 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
+     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
+ #if defined(__HIPCC__)
+     if (variant == 0 || variant == 1) {
+-        // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
+-        // a shorter chunk or another part takes the kernels below)
++        // STRATA_GDN_CHUNKED=1 (opt-in, FP16) or STRATA_GDN_MMA=1 / STRATA_GDN_MMA_DEFAULT=1 (opt-in, BF16->FP32):
++        // the chunked recurrence on the gfx11 matrix cores (a shorter chunk or another part takes the kernels below)
+         static const bool chunked = gdn_chunked_env() != 0;   // (unset: gdn_rec_wmma applies the gfx12 length gate)
++        static const bool mma_bf16 = gdn_mma_bf16_on();
+         // only with the output: the scan fuses the output normalization (it reads z / gamma and writes y16), which the
+         // KVA state-only call passes as null - that combination faulted the device ("unspecified launch failure")
+-        if (chunked && !serial && with_out &&
++        if ((chunked || mma_bf16) && !serial && with_out &&
+             gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
+-            check("gdn_recurrence (chunked, WMMA)");
++            check(mma_bf16 ? "gdn_recurrence (chunked, BF16 WMMA)" : "gdn_recurrence (chunked, WMMA)");
+             return;
+         }
+     }
