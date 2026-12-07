@@ -4,19 +4,8 @@
 // engine/include/strata/core/minicpm5_hybrid_scheduler.hpp
 //
 // Hybrid GPU+CPU Dual-Stream Scheduler for MiniCPM5-15B-A2.5B + 5L DSpark
-// Target Hardware:
-//   - GPU: AMD Radeon RX 7800 XT (gfx1101, RDNA 3, 16 GiB GDDR6, 64 MiB MALL)
-//   - CPU: AMD Ryzen 7 9700X (8C/16T Zen 5, cores 0-6 cold workers, core 7 GPU HIP dispatch)
-//   - Linux ROCm 10.2.0: 15.50 GiB VRAM cap / 27.50 GiB RAM spill cap (SwapUsed == 0)
-//   - Win11 WDDM       : 14.50 GiB VRAM cap / 25.50 GiB RAM spill cap (SwapUsed == 0)
-//
-// Strictly Opt-In Default-OFF Env Guards:
-//   - STRATA_MINICPM5_ZEN5_COLD_EXPERT=1
-//   - STRATA_MINICPM5_HOTSET_REBALANCE=1
-//   - STRATA_MINICPM5_PREFETCH_ROUTE=1
-//   Only exact "1" enables each guard; unset / "" / "0" / other -> disabled (Delta-KLD = 0.0).
-//
-// Pure C++17 header-only, warning-clean under -std=c++17 -O2 -Wall -Wextra -Werror.
+// Target Hardware: RX 7800 XT (gfx1101, 16 GiB GDDR6) + Ryzen 7 9700X (Zen 5, cores 0-6 cold, core 7 HIP)
+// Strictly Opt-In Default-OFF Env Guards (only exact "1" enables; otherwise Delta-KLD = 0.0).
 
 #include "strata_opt_common.hpp"
 #include "strata/common/zen5_hybrid_scheduler.hpp"
@@ -28,7 +17,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -37,18 +25,14 @@
 #include <utility>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>
-#endif
-
 namespace strata::core {
 
 // =============================================================================
 // 1. Hardware, Model & Strict Opt-In Environment Guards
 // =============================================================================
 
-inline constexpr const char* kEnvHybridZen5ColdExpert  = "STRATA_MINICPM5_ZEN5_COLD_EXPERT";
-inline constexpr const char* kEnvHybridHotsetRebalance = "STRATA_MINICPM5_HOTSET_REBALANCE";
+inline constexpr const char* kEnvHybridZen5ColdExpert  = strata::common::kEnvMiniCpm5Zen5Cold;
+inline constexpr const char* kEnvHybridHotsetRebalance = strata::common::kEnvMiniCpm5Hotset;
 inline constexpr const char* kEnvHybridPrefetchRoute   = "STRATA_MINICPM5_PREFETCH_ROUTE";
 
 enum class HybridPlatform : uint8_t {
@@ -66,12 +50,12 @@ struct HybridHardwareSpec {
     static constexpr uint32_t kExpertIntermediate   = 512u;
     static constexpr uint32_t kTotalRoutedExperts   = kNumMoeLayers * kNumRoutedExperts;  // 4,320
 
-    // Ryzen 7 9700X (8C/16T Zen 5) core partition
-    static constexpr uint32_t kTotalPhysicalCores   = 8u;
+    // Ryzen 7 9700X (8C/16T Zen 5) core partition (delegated to common Zen5CorePinningPlan)
+    static constexpr uint32_t kTotalPhysicalCores   = strata::common::Zen5CorePinningPlan::kTotalPhysicalCores;
     static constexpr uint32_t kCpuWorkerCoreBegin   = 0u;
     static constexpr uint32_t kCpuWorkerCoreEnd     = 6u;    // Cores 0..6 inclusive
-    static constexpr uint32_t kNumCpuWorkerCores    = 7u;
-    static constexpr uint32_t kGpuDispatchCoreId    = 7u;    // Core 7: GPU HIP dispatch
+    static constexpr uint32_t kNumCpuWorkerCores    = strata::common::Zen5CorePinningPlan::kDefaultWorkerCoreCount;
+    static constexpr uint32_t kGpuDispatchCoreId    = strata::common::Zen5CorePinningPlan::kGpuDispatchCoreIndex;
 
     // RX 7800 XT (gfx1101) & memory caps
     static constexpr uint64_t kMiB                  = 1024ull * 1024ull;
@@ -86,7 +70,7 @@ struct HybridHardwareSpec {
     static constexpr uint64_t kDSparkBf16Bytes      = 862445472ull;     // ~0.8032 GiB
     static constexpr uint64_t kDefaultScratchBytes  = 768ull * kMiB;    //  0.7500 GiB
     static constexpr uint64_t kPerExpertBytes       = 2339553ull;       // ~2.2312 MiB (Q5_K_M)
-    static constexpr std::size_t kCacheLineBytes    = 64u;
+    static constexpr std::size_t kCacheLineBytes    = strata::common::kZen5CacheLineBytes;
 };
 
 struct HybridEnvGuards {
@@ -103,42 +87,34 @@ struct HybridEnvGuards {
     }
 
     constexpr strata::common::Zen5EnvGuards to_common_zen5_guards() const noexcept {
-        return strata::common::Zen5EnvGuards{
-            zen5_cold_expert,
-            hotset_rebalance,
-            dual_stream_ready(),
-        };
+        return strata::common::Zen5EnvGuards{zen5_cold_expert, hotset_rebalance, dual_stream_ready()};
     }
 
     static constexpr HybridEnvGuards from_common_zen5_guards(
         const strata::common::Zen5EnvGuards& common_guards,
         bool prefetch_enabled = false) noexcept {
-        return HybridEnvGuards{
-            common_guards.zen5_cold_enabled,
-            common_guards.hotset_rebalance_enabled,
-            prefetch_enabled,
-        };
+        return HybridEnvGuards{common_guards.zen5_cold_enabled, common_guards.hotset_rebalance_enabled, prefetch_enabled};
     }
 };
 
 inline bool is_hybrid_zen5_cold_expert_enabled() noexcept {
-    return env_flag_enabled(kEnvHybridZen5ColdExpert);
+    return strata::common::moe_env_flag_enabled(kEnvHybridZen5ColdExpert);
 }
 
 inline bool is_hybrid_hotset_rebalance_enabled() noexcept {
-    return env_flag_enabled(kEnvHybridHotsetRebalance);
+    return strata::common::moe_env_flag_enabled(kEnvHybridHotsetRebalance);
 }
 
 inline bool is_hybrid_prefetch_route_enabled() noexcept {
-    return env_flag_enabled(kEnvHybridPrefetchRoute);
+    return strata::common::moe_env_flag_enabled(kEnvHybridPrefetchRoute);
 }
 
 inline HybridEnvGuards read_hybrid_env_guards() noexcept {
-    HybridEnvGuards guards{};
-    guards.zen5_cold_expert = is_hybrid_zen5_cold_expert_enabled();
-    guards.hotset_rebalance = is_hybrid_hotset_rebalance_enabled();
-    guards.prefetch_route   = is_hybrid_prefetch_route_enabled();
-    return guards;
+    return HybridEnvGuards{
+        is_hybrid_zen5_cold_expert_enabled(),
+        is_hybrid_hotset_rebalance_enabled(),
+        is_hybrid_prefetch_route_enabled(),
+    };
 }
 
 inline constexpr uint64_t hybrid_vram_cap_bytes(HybridPlatform platform) noexcept {
@@ -154,14 +130,19 @@ inline constexpr uint64_t hybrid_ram_cap_bytes(HybridPlatform platform) noexcept
 }
 
 inline void hybrid_cpu_relax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    _mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#else
-    std::this_thread::yield();
-#endif
+    strata::common::cpu_relax_pause();
 }
+
+namespace detail {
+inline void hybrid_spin_or_yield(uint32_t& spins, uint32_t spin_before_yield) noexcept {
+    if (spins < spin_before_yield) {
+        hybrid_cpu_relax();
+        ++spins;
+    } else {
+        std::this_thread::yield();
+    }
+}
+}  // namespace detail
 
 // =============================================================================
 // 2. HybridLayerCostModel
@@ -174,7 +155,6 @@ struct HybridCostModelConfig {
     uint32_t       top_k             = HybridHardwareSpec::kTopKExperts;
     uint32_t       cpu_worker_cores  = HybridHardwareSpec::kNumCpuWorkerCores;
 
-    // Memory footprint parameters
     uint64_t       pinned_vram_bytes = HybridHardwareSpec::kPinnedTargetBytes +
                                        HybridHardwareSpec::kDSparkBf16Bytes +
                                        HybridHardwareSpec::kDefaultScratchBytes;
@@ -182,20 +162,18 @@ struct HybridCostModelConfig {
     uint64_t       per_expert_bytes  = HybridHardwareSpec::kPerExpertBytes;
     uint64_t       swap_used_bytes   = 0ull;  // Must be 0 for valid 0-SSD execution
 
-    // Zipf hotness model (s in [0.05, 0.99])
-    double         zipf_exponent     = 0.72;
+    double         zipf_exponent     = 0.72;  // s in [0.05, 0.99]
 
-    // Latency parameters (microseconds) for RX 7800 XT + Ryzen 7 9700X
-    double         t_gpu_base_us            = 42.0;   // Shared expert + router + attn prep
-    double         t_gpu_per_expert_us      = 3.8;    // Hot expert on gfx1101 GDDR6/MALL
-    double         t_gpu_dispatch_us        = 4.0;    // ROCm HIP dispatch (WDDM adds overhead)
-    double         t_wddm_sync_penalty_us   = 18.0;   // Extra WDDM queue/fence overhead on Win11
-    double         t_cpu_per_expert_us      = 24.0;   // Single Zen 5 core expert eval (AVX-512)
-    double         cpu_parallel_efficiency  = 0.85;   // Multi-core scaling across cores 0..6
-    double         t_dma_mailbox_us         = 2.2;    // Coherent zero-copy mailbox doorbell + hidden
-    double         t_dma_per_expert_us      = 89.0;   // ~2.23 MiB / ~25 GB/s PCIe 4.0 x16
+    double         t_gpu_base_us            = 42.0;
+    double         t_gpu_per_expert_us      = 3.8;
+    double         t_gpu_dispatch_us        = 4.0;
+    double         t_wddm_sync_penalty_us   = 18.0;
+    double         t_cpu_per_expert_us      = 24.0;
+    double         cpu_parallel_efficiency  = 0.85;
+    double         t_dma_mailbox_us         = 2.2;
+    double         t_dma_per_expert_us      = 89.0;
     bool           prefetch_route_enabled   = false;
-    double         prefetch_hide_ratio      = 0.70;   // Fraction of DMA hidden by lookahead
+    double         prefetch_hide_ratio      = 0.70;
 
     static HybridCostModelConfig for_platform(
         HybridPlatform plat,
@@ -219,7 +197,7 @@ struct HybridCostEvaluation {
     double   t_gpu_hot_us          = 0.0;
     double   t_cpu_cold_us         = 0.0;
     double   t_dma_us              = 0.0;
-    double   makespan_us           = 0.0;  // max(T_gpu_hot, T_cpu_cold + T_dma)
+    double   makespan_us           = 0.0;
     uint64_t vram_used_bytes       = 0ull;
     uint64_t ram_spill_bytes       = 0ull;
     bool     vram_cap_ok           = false;
@@ -275,18 +253,11 @@ public:
 
         const uint64_t vram_cap = hybrid_vram_cap_bytes(cfg_.platform);
         const uint64_t ram_cap  = hybrid_ram_cap_bytes(cfg_.platform);
-
         const uint64_t base_vram = cfg_.pinned_vram_bytes + cfg_.kv_cache_bytes;
-        const uint64_t vram_experts_bytes =
-            static_cast<uint64_t>(cfg_.num_moe_layers) *
-            static_cast<uint64_t>(clamped_h) * cfg_.per_expert_bytes;
-        const uint32_t ram_experts_per_layer = cfg_.experts_per_layer - clamped_h;
-        const uint64_t ram_spill_bytes =
-            static_cast<uint64_t>(cfg_.num_moe_layers) *
-            static_cast<uint64_t>(ram_experts_per_layer) * cfg_.per_expert_bytes;
+        const uint64_t layer_slot_bytes = static_cast<uint64_t>(cfg_.num_moe_layers) * cfg_.per_expert_bytes;
 
-        ev.vram_used_bytes = base_vram + vram_experts_bytes;
-        ev.ram_spill_bytes = ram_spill_bytes;
+        ev.vram_used_bytes = base_vram + static_cast<uint64_t>(clamped_h) * layer_slot_bytes;
+        ev.ram_spill_bytes = static_cast<uint64_t>(cfg_.experts_per_layer - clamped_h) * layer_slot_bytes;
         ev.vram_cap_ok     = (ev.vram_used_bytes <= vram_cap);
         ev.ram_cap_ok      = (ev.ram_spill_bytes <= ram_cap);
         ev.zero_ssd_ok     = (cfg_.swap_used_bytes == 0ull) && ev.ram_cap_ok;
@@ -304,8 +275,7 @@ public:
             ((cfg_.platform == HybridPlatform::Win11Wddm) ? cfg_.t_wddm_sync_penalty_us : 0.0);
 
         ev.t_gpu_hot_us =
-            std::max(0.0, cfg_.t_gpu_base_us) +
-            platform_dispatch +
+            std::max(0.0, cfg_.t_gpu_base_us) + platform_dispatch +
             (ev.expected_hot_experts + ev.expected_dma_experts) * std::max(0.0, cfg_.t_gpu_per_expert_us);
 
         const double eff_workers = std::max(
@@ -321,21 +291,19 @@ public:
                                     ? (1.0 - std::clamp(cfg_.prefetch_hide_ratio, 0.0, 0.95))
                                     : 1.0;
         const double mailbox_cost = (ev.expected_cpu_experts > 0.0) ? std::max(0.0, cfg_.t_dma_mailbox_us) : 0.0;
-        ev.t_dma_us = mailbox_cost +
-                      ev.expected_dma_experts * std::max(0.0, cfg_.t_dma_per_expert_us) * dma_hide;
-
+        ev.t_dma_us = mailbox_cost + ev.expected_dma_experts * std::max(0.0, cfg_.t_dma_per_expert_us) * dma_hide;
         ev.makespan_us = std::max(ev.t_gpu_hot_us, ev.t_cpu_cold_us + ev.t_dma_us);
         return ev;
     }
 
     HybridCostSolution solve() const noexcept {
         HybridCostSolution sol{};
-        sol.platform       = cfg_.platform;
-        sol.vram_cap_bytes = hybrid_vram_cap_bytes(cfg_.platform);
-        sol.ram_cap_bytes  = hybrid_ram_cap_bytes(cfg_.platform);
+        sol.platform        = cfg_.platform;
+        sol.vram_cap_bytes  = hybrid_vram_cap_bytes(cfg_.platform);
+        sol.ram_cap_bytes   = hybrid_ram_cap_bytes(cfg_.platform);
         sol.swap_used_bytes = cfg_.swap_used_bytes;
-        sol.delta_kld      = 0.0;
-        sol.kld_tier       = FixedBaselineKldTier::GoldAutoAccept;
+        sol.delta_kld       = 0.0;
+        sol.kld_tier        = FixedBaselineKldTier::GoldAutoAccept;
 
         if (cfg_.swap_used_bytes != 0ull) {
             return sol;
@@ -348,9 +316,7 @@ public:
         for (uint32_t h = 0u; h <= cfg_.experts_per_layer; ++h) {
             for (uint32_t thr = 0u; thr <= cfg_.top_k; ++thr) {
                 const HybridCostEvaluation ev = evaluate(h, thr);
-                if (!ev.feasible) {
-                    continue;
-                }
+                if (!ev.feasible) continue;
                 const bool better =
                     !found ||
                     (ev.makespan_us < best.makespan_us - 1e-9) ||
@@ -361,7 +327,6 @@ public:
                 }
             }
         }
-
         if (!found) {
             return sol;
         }
@@ -390,19 +355,13 @@ public:
 
     strata::common::ModelMoeGeometry to_common_geometry() const noexcept {
         return strata::common::ModelMoeGeometry{
-            cfg_.num_moe_layers,
-            cfg_.experts_per_layer,
-            cfg_.top_k,
-            cfg_.per_expert_bytes,
-            HybridHardwareSpec::kHiddenDim,
-            cfg_.pinned_vram_bytes + cfg_.kv_cache_bytes,
-            0ull,
+            cfg_.num_moe_layers, cfg_.experts_per_layer, cfg_.top_k, cfg_.per_expert_bytes,
+            HybridHardwareSpec::kHiddenDim, cfg_.pinned_vram_bytes + cfg_.kv_cache_bytes, 0ull,
         };
     }
 
     strata::common::PlatformMemoryCaps to_common_caps() const noexcept {
-        strata::common::PlatformMemoryCaps caps =
-            strata::common::make_platform_caps(to_common_platform(cfg_.platform));
+        auto caps = strata::common::make_platform_caps(to_common_platform(cfg_.platform));
         caps.vram_budget_bytes = hybrid_vram_cap_bytes(cfg_.platform);
         caps.host_ram_budget_bytes = hybrid_ram_cap_bytes(cfg_.platform);
         caps.swap_used_bytes = 0ull;  // Hard invariant: SwapUsed == 0
@@ -427,19 +386,14 @@ public:
         double hot_ratio = 0.85,
         uint32_t promote_threshold = 2u) const {
         return strata::common::MiraHotStageCache(
-            cfg_.num_moe_layers,
-            cfg_.experts_per_layer,
-            hot_ratio,
-            promote_threshold,
-            layer_capacity);
+            cfg_.num_moe_layers, cfg_.experts_per_layer, hot_ratio, promote_threshold, layer_capacity);
     }
 
     strata::common::MiraHotStageCache make_mira_cache_from_solution(
         const HybridCostSolution& sol,
         double hot_ratio = 0.85,
         uint32_t promote_threshold = 2u) const {
-        const uint32_t cap = sol.valid ? sol.optimal_h_vram : 0u;
-        return make_mira_hot_stage_cache(cap, hot_ratio, promote_threshold);
+        return make_mira_hot_stage_cache(sol.valid ? sol.optimal_h_vram : 0u, hot_ratio, promote_threshold);
     }
 
 private:
@@ -486,13 +440,10 @@ struct alignas(HybridHardwareSpec::kCacheLineBytes) MiniCpm5ZeroCopyMoeMailboxSl
                                          : 0u;
         layer_id = layer;
         n_cold_experts = clamped_cold;
-        for (uint32_t i = 0u; i < clamped_cold; ++i) {
-            cold_expert_ids[i] = (expert_ids != nullptr) ? expert_ids[i] : -1;
-            cold_expert_weights[i] = (expert_weights != nullptr) ? expert_weights[i] : 0.0f;
-        }
-        for (uint32_t i = clamped_cold; i < HybridHardwareSpec::kTopKExperts; ++i) {
-            cold_expert_ids[i] = -1;
-            cold_expert_weights[i] = 0.0f;
+        for (uint32_t i = 0u; i < HybridHardwareSpec::kTopKExperts; ++i) {
+            const bool active = (i < clamped_cold);
+            cold_expert_ids[i] = (active && expert_ids != nullptr) ? expert_ids[i] : -1;
+            cold_expert_weights[i] = (active && expert_weights != nullptr) ? expert_weights[i] : 0.0f;
         }
         if (copy_dim > 0u) {
             std::memcpy(hidden_in, hidden, copy_dim * sizeof(float));
@@ -513,7 +464,7 @@ struct alignas(HybridHardwareSpec::kCacheLineBytes) MiniCpm5ZeroCopyMoeMailboxSl
     void wait_completion(uint64_t expected_seq, uint32_t spin_before_yield = 256u) const noexcept {
         uint32_t spins = 0u;
         while (cpu_done_seq.load(std::memory_order_acquire) < expected_seq) {
-            spin_or_yield(spins, spin_before_yield);
+            detail::hybrid_spin_or_yield(spins, spin_before_yield);
         }
     }
 
@@ -528,16 +479,6 @@ struct alignas(HybridHardwareSpec::kCacheLineBytes) MiniCpm5ZeroCopyMoeMailboxSl
 
     void publish_completion(uint64_t completed_seq) noexcept {
         cpu_done_seq.store(completed_seq, std::memory_order_release);
-    }
-
-private:
-    static void spin_or_yield(uint32_t& spins, uint32_t spin_before_yield) noexcept {
-        if (spins < spin_before_yield) {
-            hybrid_cpu_relax();
-            ++spins;
-        } else {
-            std::this_thread::yield();
-        }
     }
 };
 
@@ -567,9 +508,7 @@ public:
         start();
     }
 
-    ~ColdWorkerPoolHarness() {
-        stop();
-    }
+    ~ColdWorkerPoolHarness() { stop(); }
 
     ColdWorkerPoolHarness(const ColdWorkerPoolHarness&) = delete;
     ColdWorkerPoolHarness& operator=(const ColdWorkerPoolHarness&) = delete;
@@ -587,14 +526,7 @@ public:
             return false;
         }
         std::lock_guard<std::mutex> lock(ring_mutex_);
-        if (count_ >= cfg_.ring_capacity) {
-            return false;
-        }
-        ring_[tail_] = std::move(task);
-        tail_ = (tail_ + 1u) & mask_;
-        ++count_;
-        pending_tasks_.fetch_add(1ull, std::memory_order_release);
-        return true;
+        return try_push_locked(task);
     }
 
     bool enqueue(TaskFn task) {
@@ -605,15 +537,11 @@ public:
         while (running_.load(std::memory_order_acquire)) {
             {
                 std::lock_guard<std::mutex> lock(ring_mutex_);
-                if (count_ < cfg_.ring_capacity) {
-                    ring_[tail_] = std::move(task);
-                    tail_ = (tail_ + 1u) & mask_;
-                    ++count_;
-                    pending_tasks_.fetch_add(1ull, std::memory_order_release);
+                if (try_push_locked(task)) {
                     return true;
                 }
             }
-            spin_or_yield(spins, cfg_.spin_before_yield);
+            detail::hybrid_spin_or_yield(spins, cfg_.spin_before_yield);
         }
         return false;
     }
@@ -621,45 +549,37 @@ public:
     void wait_idle() const noexcept {
         uint32_t spins = 0u;
         while (pending_tasks_.load(std::memory_order_acquire) > 0ull) {
-            spin_or_yield(spins, cfg_.spin_before_yield);
+            detail::hybrid_spin_or_yield(spins, cfg_.spin_before_yield);
         }
     }
 
     void stop() noexcept {
-        const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-        if (!was_running) {
+        if (!running_.exchange(false, std::memory_order_acq_rel)) {
             return;
         }
         for (auto& w : workers_) {
-            if (w.joinable()) {
-                w.join();
-            }
+            if (w.joinable()) w.join();
         }
         workers_.clear();
     }
 
 private:
     static ColdWorkerPoolConfig sanitize_config(ColdWorkerPoolConfig cfg) noexcept {
-        if (cfg.num_workers == 0u) {
-            cfg.num_workers = 1u;
-        }
-        uint32_t cap = (cfg.ring_capacity < 2u) ? 2u : cfg.ring_capacity;
-        // Round up to next power of 2
+        if (cfg.num_workers == 0u) cfg.num_workers = 1u;
+        const uint32_t cap = std::max(2u, cfg.ring_capacity);
         uint32_t pow2 = 2u;
-        while (pow2 < cap && pow2 < (1u << 20)) {
-            pow2 <<= 1u;
-        }
+        while (pow2 < cap && pow2 < (1u << 20)) pow2 <<= 1u;
         cfg.ring_capacity = pow2;
         return cfg;
     }
 
-    static void spin_or_yield(uint32_t& spins, uint32_t spin_before_yield) noexcept {
-        if (spins < spin_before_yield) {
-            hybrid_cpu_relax();
-            ++spins;
-        } else {
-            std::this_thread::yield();
-        }
+    bool try_push_locked(TaskFn& task) noexcept {
+        if (count_ >= cfg_.ring_capacity) return false;
+        ring_[tail_] = std::move(task);
+        tail_ = (tail_ + 1u) & mask_;
+        ++count_;
+        pending_tasks_.fetch_add(1ull, std::memory_order_release);
+        return true;
     }
 
     void start() {
@@ -690,10 +610,8 @@ private:
                 pending_tasks_.fetch_sub(1ull, std::memory_order_release);
                 continue;
             }
-            if (!running_.load(std::memory_order_acquire)) {
-                break;
-            }
-            spin_or_yield(spins, cfg_.spin_before_yield);
+            if (!running_.load(std::memory_order_acquire)) break;
+            detail::hybrid_spin_or_yield(spins, cfg_.spin_before_yield);
         }
     }
 
@@ -778,32 +696,22 @@ public:
     }
 
     void reset_mailboxes() noexcept {
-        for (auto& slot : mailboxes_) {
-            slot.reset();
-        }
+        for (auto& slot : mailboxes_) slot.reset();
         stats_ = DualStreamDispatchStats{};
     }
 
     const DualStreamDispatchStats& stats() const noexcept { return stats_; }
 
-    void attach_hot_stage_cache(strata::common::MiraHotStageCache* cache) noexcept {
-        hot_cache_ = cache;
-    }
-
-    strata::common::MiraHotStageCache* hot_stage_cache() const noexcept {
-        return hot_cache_;
-    }
+    void attach_hot_stage_cache(strata::common::MiraHotStageCache* cache) noexcept { hot_cache_ = cache; }
+    strata::common::MiraHotStageCache* hot_stage_cache() const noexcept { return hot_cache_; }
 
     static strata::common::MiraHotStageCache make_mira_hot_stage_cache(
         uint32_t layer_capacity = 0u,
         double hot_ratio = 0.85,
         uint32_t promote_threshold = 2u) {
         return strata::common::MiraHotStageCache(
-            HybridHardwareSpec::kNumMoeLayers,
-            HybridHardwareSpec::kNumRoutedExperts,
-            hot_ratio,
-            promote_threshold,
-            layer_capacity);
+            HybridHardwareSpec::kNumMoeLayers, HybridHardwareSpec::kNumRoutedExperts,
+            hot_ratio, promote_threshold, layer_capacity);
     }
 
     DualStreamLayerRequest partition_experts_with_cache(
@@ -829,9 +737,8 @@ public:
             bool is_hot = true;
             if (cache_active && eid >= 0) {
                 const auto outcome = hot_cache_->access(moe_layer_idx, static_cast<uint32_t>(eid));
-                is_hot = (outcome == strata::common::MiraHotStageCache::AccessOutcome::HitHot) ||
-                         (outcome == strata::common::MiraHotStageCache::AccessOutcome::HitStage) ||
-                         (outcome == strata::common::MiraHotStageCache::AccessOutcome::PromotedToHot);
+                is_hot = (outcome != strata::common::MiraHotStageCache::AccessOutcome::MissCold &&
+                          outcome != strata::common::MiraHotStageCache::AccessOutcome::Invalid);
             }
             if (is_hot) {
                 req.hot_expert_ids[req.n_hot] = eid;
@@ -848,8 +755,7 @@ public:
 
     strata::common::DualStreamLayerDispatcher make_common_dispatcher(
         strata::common::ColdWorkerPoolHarness* common_pool = nullptr) const noexcept {
-        return strata::common::DualStreamLayerDispatcher(
-            common_pool, guards_.to_common_zen5_guards());
+        return strata::common::DualStreamLayerDispatcher(common_pool, guards_.to_common_zen5_guards());
     }
 
     static void populate_common_mailbox_slot(
@@ -859,15 +765,11 @@ public:
         slot.reset();
         slot.layer_idx = req.moe_layer_idx;
         slot.token_idx = token_idx;
-        const std::size_t dim = std::min(
-            req.hidden_dim,
-            static_cast<std::size_t>(HybridHardwareSpec::kHiddenDim));
+        const std::size_t dim = std::min(req.hidden_dim, static_cast<std::size_t>(HybridHardwareSpec::kHiddenDim));
         slot.hidden_dim = static_cast<uint32_t>(dim);
 
         const uint32_t n_hot = std::min(req.n_hot, HybridHardwareSpec::kTopKExperts);
-        const uint32_t n_cold = std::min(
-            req.n_cold,
-            static_cast<uint32_t>(HybridHardwareSpec::kTopKExperts - n_hot));
+        const uint32_t n_cold = std::min(req.n_cold, static_cast<uint32_t>(HybridHardwareSpec::kTopKExperts - n_hot));
         slot.top_k = n_hot + n_cold;
         slot.num_cold_experts = n_cold;
 
@@ -902,53 +804,41 @@ public:
         }
         strata::common::ZeroCopyMoeMailboxSlot common_slot{};
         populate_common_mailbox_slot(req, common_slot, token_idx);
-        strata::common::DualStreamLayerDispatcher common_disp = make_common_dispatcher(common_pool);
-        const std::size_t dim = std::min(
-            req.hidden_dim,
-            static_cast<std::size_t>(HybridHardwareSpec::kHiddenDim));
-        auto wrapped_gpu_fn = [&req, &gpu_shared_and_hot_fn, dim](
-                                  strata::common::ZeroCopyMoeMailboxSlot& s) {
+        const std::size_t dim = std::min(req.hidden_dim, static_cast<std::size_t>(HybridHardwareSpec::kHiddenDim));
+        auto wrapped_gpu_fn = [&req, &gpu_shared_and_hot_fn, dim](strata::common::ZeroCopyMoeMailboxSlot& s) {
             if (req.shared_out != nullptr && dim > 0u) {
                 std::memcpy(s.shared_output.data(), req.shared_out, dim * sizeof(float));
             }
-            if (gpu_shared_and_hot_fn) {
-                gpu_shared_and_hot_fn(s);
-            }
+            if (gpu_shared_and_hot_fn) gpu_shared_and_hot_fn(s);
         };
-        const bool ok = common_disp.dispatch_layer(
-            common_slot, merged_out, wrapped_gpu_fn, cpu_cold_fallback_fn);
-        if (ok) {
-            ++stats_.layers_dispatched;
-            stats_.total_hot_experts += req.n_hot;
-            if (guards_.dual_stream_ready() && common_pool != nullptr && common_pool->is_running() && req.n_cold > 0u) {
-                ++stats_.dual_stream_layers;
-                stats_.total_cold_cpu_experts += req.n_cold;
-            } else {
-                ++stats_.baseline_layers;
-            }
-            stats_.delta_kld = 0.0;
+        if (!make_common_dispatcher(common_pool).dispatch_layer(
+                common_slot, merged_out, wrapped_gpu_fn, cpu_cold_fallback_fn)) {
+            return false;
         }
-        return ok;
+        ++stats_.layers_dispatched;
+        stats_.total_hot_experts += req.n_hot;
+        if (guards_.dual_stream_ready() && common_pool != nullptr && common_pool->is_running() && req.n_cold > 0u) {
+            ++stats_.dual_stream_layers;
+            stats_.total_cold_cpu_experts += req.n_cold;
+        } else {
+            ++stats_.baseline_layers;
+        }
+        stats_.delta_kld = 0.0;
+        return true;
     }
 
     MiniCpm5ZeroCopyMoeMailboxSlot& mailbox_slot(uint32_t moe_layer_idx) noexcept {
         return mailboxes_[moe_layer_idx % HybridHardwareSpec::kNumMoeLayers];
     }
 
-    /// Deterministic fixed-order reduction:
-    ///   merged[d] = ((shared_out[d] + gpu_hot_out[d]) + cpu_cold_out[d])
-    /// Accumulation order is strictly independent of GPU/CPU thread completion timing -> Delta-KLD = 0.0.
+    /// Deterministic fixed-order reduction: ((shared_out + gpu_hot_out) + cpu_cold_out) -> Delta-KLD = 0.0.
     static void merge_deterministic(
         const float* shared_out,
         const float* gpu_hot_out,
         const float* cpu_cold_out,
         float* merged_out,
         std::size_t hidden_dim = HybridHardwareSpec::kHiddenDim) noexcept {
-        if (merged_out == nullptr || hidden_dim == 0u) {
-            return;
-        }
-        strata::common::deterministic_reduce_layer_outputs(
-            shared_out, gpu_hot_out, cpu_cold_out, merged_out, hidden_dim);
+        strata::common::deterministic_reduce_layer_outputs(shared_out, gpu_hot_out, cpu_cold_out, merged_out, hidden_dim);
     }
 
     DualStreamLayerResult dispatch_layer(
@@ -971,14 +861,10 @@ public:
 
         if (hot_cache_ != nullptr && guards_.hotset_rebalance) {
             for (uint32_t i = 0u; i < n_hot; ++i) {
-                if (req.hot_expert_ids[i] >= 0) {
-                    hot_cache_->access(req.moe_layer_idx, static_cast<uint32_t>(req.hot_expert_ids[i]));
-                }
+                if (req.hot_expert_ids[i] >= 0) hot_cache_->access(req.moe_layer_idx, static_cast<uint32_t>(req.hot_expert_ids[i]));
             }
             for (uint32_t i = 0u; i < n_cold; ++i) {
-                if (req.cold_expert_ids[i] >= 0) {
-                    hot_cache_->access(req.moe_layer_idx, static_cast<uint32_t>(req.cold_expert_ids[i]));
-                }
+                if (req.cold_expert_ids[i] >= 0) hot_cache_->access(req.moe_layer_idx, static_cast<uint32_t>(req.cold_expert_ids[i]));
             }
         }
         const bool dual_active = guards_.dual_stream_ready() && (pool_ != nullptr) && (n_cold > 0u);
@@ -997,42 +883,24 @@ public:
         if (res.used_dual_stream) {
             std::memset(slot.cold_out, 0, dim * sizeof(float));
             expected_seq = slot.publish_request(
-                req.moe_layer_idx,
-                n_cold_cpu,
-                req.cold_expert_ids,
-                req.cold_expert_weights,
-                req.hidden_in,
-                dim);
+                req.moe_layer_idx, n_cold_cpu, req.cold_expert_ids, req.cold_expert_weights, req.hidden_in, dim);
             res.mailbox_seq = expected_seq;
 
-            const bool enqueued = pool_->enqueue([&slot, &cpu_cold_fn, dim, expected_seq]() {
-                if (cpu_cold_fn) {
-                    cpu_cold_fn(slot, dim);
-                }
+            auto run_cold = [&slot, &cpu_cold_fn, dim, expected_seq]() {
+                if (cpu_cold_fn) cpu_cold_fn(slot, dim);
                 slot.publish_completion(expected_seq);
-            });
-            if (!enqueued) {
-                if (cpu_cold_fn) {
-                    cpu_cold_fn(slot, dim);
-                }
-                slot.publish_completion(expected_seq);
+            };
+            if (!pool_->enqueue(run_cold)) {
+                run_cold();
             }
         }
 
-        // Core 7 GPU HIP dispatch (hot experts) overlaps with Cores 0..6 CPU cold workers
         if (gpu_hot_fn) {
-            gpu_hot_fn(req.moe_layer_idx,
-                       req.hot_expert_ids,
-                       req.hot_expert_weights,
-                       n_hot,
-                       req.hidden_in,
-                       gpu_hot_buf.data(),
-                       dim);
+            gpu_hot_fn(req.moe_layer_idx, req.hot_expert_ids, req.hot_expert_weights, n_hot,
+                       req.hidden_in, gpu_hot_buf.data(), dim);
         }
 
-        // Optional lookahead prefetch for layer l + 1
-        if (guards_.prefetch_route && prefetch_fn &&
-            (req.moe_layer_idx + 1u < HybridHardwareSpec::kNumMoeLayers)) {
+        if (guards_.prefetch_route && prefetch_fn && (req.moe_layer_idx + 1u < HybridHardwareSpec::kNumMoeLayers)) {
             prefetch_fn(req.moe_layer_idx + 1u);
             res.prefetch_triggered = true;
             ++stats_.prefetch_triggered_cnt;
@@ -1055,7 +923,6 @@ public:
             ++stats_.baseline_layers;
         }
 
-        // Deterministic fixed-order reduction -> Delta-KLD = 0.0
         merge_deterministic(req.shared_out, gpu_hot_buf.data(), cold_ptr, merged_out, dim);
 
         ++stats_.layers_dispatched;

@@ -19,10 +19,8 @@
 // Warning-clean under: g++ -std=c++17 -O2 -Wall -Wextra -Werror
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -41,24 +39,9 @@ inline constexpr const char* kEnvMiniCpm5NtMall    = "STRATA_MINICPM5_NT_MALL";
 
 namespace minicpm5_kv_detail {
 
-inline const char* read_env_cstr(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* val = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return val;
-}
-
 // Strict opt-in parser: ONLY exact "1" enables; unset, "", "0", or anything else -> false.
 inline bool parse_strict_opt_in(const char* name) noexcept {
-    const char* v = read_env_cstr(name);
+    const char* v = strata::common::detail::read_env_cstr(name);
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
@@ -84,9 +67,7 @@ struct MiniCpm5KvEnvFlags {
     }
 
     // When all opt-in flags are unset/OFF, Delta-KLD is strictly 0.0.
-    constexpr double baseline_delta_kld() const noexcept {
-        return any_enabled() ? 0.0 : 0.0;
-    }
+    constexpr double baseline_delta_kld() const noexcept { return 0.0; }
 };
 
 // =============================================================================
@@ -114,22 +95,29 @@ enum class OctavePolarMode : std::uint8_t {
     Polar3_5 = 1,  // 3.5-bit polar payload (14B) + 2B scale/angle meta per 32 elems -> 256 B / layer / token
 };
 
+inline constexpr strata::common::HostPlatform to_common_host_platform(
+    KvHostPlatform platform) noexcept {
+    return (platform == KvHostPlatform::Win11Wddm)
+               ? strata::common::HostPlatform::Windows11
+               : strata::common::HostPlatform::Linux;
+}
+
 struct MiniCpm5KvGeometry {
-    static constexpr std::uint32_t kTargetLayers     = 28u;
-    static constexpr std::uint32_t kDsparkLayers     = 5u;
-    static constexpr std::uint32_t kCombinedLayers   = kTargetLayers + kDsparkLayers;  // 33
-    static constexpr std::uint32_t kKvHeads          = 2u;
-    static constexpr std::uint32_t kHeadDim          = 128u;
-    static constexpr std::uint32_t kKvTensors        = 2u;  // K + V
-    static constexpr std::uint32_t kElemsPerLayerTok = kKvTensors * kKvHeads * kHeadDim;  // 512
-    static constexpr std::uint32_t kGroupSize        = 32u;
+    static constexpr std::uint32_t kTargetLayers      = 28u;
+    static constexpr std::uint32_t kDsparkLayers      = 5u;
+    static constexpr std::uint32_t kCombinedLayers    = kTargetLayers + kDsparkLayers;  // 33
+    static constexpr std::uint32_t kKvHeads           = 2u;
+    static constexpr std::uint32_t kHeadDim           = 128u;
+    static constexpr std::uint32_t kKvTensors         = 2u;  // K + V
+    static constexpr std::uint32_t kElemsPerLayerTok  = kKvTensors * kKvHeads * kHeadDim;  // 512
+    static constexpr std::uint32_t kGroupSize         = 32u;
     static constexpr std::uint32_t kGroupsPerLayerTok = kElemsPerLayerTok / kGroupSize;  // 16
 
-    static constexpr std::uint32_t kBlockSizeTokens  = 64u;
-    static constexpr std::uint32_t kSinkTokens       = 128u;
-    static constexpr std::uint32_t kRecentTokens     = 2048u;
-    static constexpr std::uint32_t kMaxContextTokens = 524288u;  // 512K
-    static constexpr std::uint32_t kMaxBlocks        = kMaxContextTokens / kBlockSizeTokens;  // 8192
+    static constexpr std::uint32_t kBlockSizeTokens   = 64u;
+    static constexpr std::uint32_t kSinkTokens        = strata::common::kTier0SinkTokens;    // 128
+    static constexpr std::uint32_t kRecentTokens      = strata::common::kTier0RecentTokens;  // 2048
+    static constexpr std::uint32_t kMaxContextTokens  = 524288u;  // 512K
+    static constexpr std::uint32_t kMaxBlocks         = kMaxContextTokens / kBlockSizeTokens;  // 8192
 
     // Byte sizes per layer per token
     static constexpr std::uint64_t kBytesPerLayerTokF16      = 1024ULL;  // 512 * 2
@@ -138,14 +126,14 @@ struct MiniCpm5KvGeometry {
     static constexpr std::uint64_t kBytesPerLayerTokPolar3_5 = 256ULL;   // 16 * 16
 
     // Hardware caps (exact binary GiB = 1024^3 bytes)
-    static constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-    static constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    static constexpr std::uint64_t kMiB = strata::common::kKvPagerMiB;
+    static constexpr std::uint64_t kGiB = 1024ULL * kMiB;
 
     static constexpr std::uint64_t kLinuxVramCapBytes = (15ULL * kGiB) + (512ULL * kMiB);  // 15.50 GiB
     static constexpr std::uint64_t kWin11VramCapBytes = (14ULL * kGiB) + (512ULL * kMiB);  // 14.50 GiB
 
-    static constexpr std::uint64_t kLinuxRamCapBytes  = (27ULL * kGiB) + (512ULL * kMiB);  // 27.50 GiB
-    static constexpr std::uint64_t kWin11RamCapBytes  = (25ULL * kGiB) + (512ULL * kMiB);  // 25.50 GiB
+    static constexpr std::uint64_t kLinuxRamCapBytes  = strata::common::kTier2CapLinuxBytes;  // 27.50 GiB
+    static constexpr std::uint64_t kWin11RamCapBytes  = strata::common::kTier2CapWin11Bytes;  // 25.50 GiB
 
     static constexpr std::uint64_t kRdna3MallBytes    = 64ULL * kMiB;  // 64 MiB Infinity Cache
 
@@ -154,19 +142,19 @@ struct MiniCpm5KvGeometry {
     }
 
     static constexpr std::uint64_t ram_cap_bytes(KvHostPlatform platform) noexcept {
-        return platform == KvHostPlatform::LinuxRocm ? kLinuxRamCapBytes : kWin11RamCapBytes;
+        return strata::common::TieredKvBudget::tier2_cap_for_platform(
+            to_common_host_platform(platform));
     }
 
     static constexpr std::uint64_t tier0_bytes_per_token(Tier0Precision prec) noexcept {
-        const std::uint64_t per_layer =
-            (prec == Tier0Precision::F16) ? kBytesPerLayerTokF16 : kBytesPerLayerTokQ8_0;
-        return per_layer * static_cast<std::uint64_t>(kCombinedLayers);
+        return ((prec == Tier0Precision::F16) ? kBytesPerLayerTokF16 : kBytesPerLayerTokQ8_0) *
+               static_cast<std::uint64_t>(kCombinedLayers);
     }
 
     static constexpr std::uint64_t tier1_bytes_per_token(OctavePolarMode mode) noexcept {
-        const std::uint64_t per_layer =
-            (mode == OctavePolarMode::Polar3_0) ? kBytesPerLayerTokPolar3_0 : kBytesPerLayerTokPolar3_5;
-        return per_layer * static_cast<std::uint64_t>(kCombinedLayers);
+        return ((mode == OctavePolarMode::Polar3_0) ? kBytesPerLayerTokPolar3_0
+                                                    : kBytesPerLayerTokPolar3_5) *
+               static_cast<std::uint64_t>(kCombinedLayers);
     }
 
     static constexpr std::uint64_t tier0_bytes_per_block(Tier0Precision prec) noexcept {
@@ -207,15 +195,13 @@ struct MiniCpm5KvPagerConfig {
     MiniCpm5KvEnvFlags flags = MiniCpm5KvEnvFlags::from_env();
 
     std::uint64_t effective_vram_cap() const noexcept {
-        return (vram_cap_override_bytes > 0ULL)
-                   ? vram_cap_override_bytes
-                   : MiniCpm5KvGeometry::vram_cap_bytes(platform);
+        return (vram_cap_override_bytes > 0ULL) ? vram_cap_override_bytes
+                                                : MiniCpm5KvGeometry::vram_cap_bytes(platform);
     }
 
     std::uint64_t effective_ram_cap() const noexcept {
-        return (ram_cap_override_bytes > 0ULL)
-                   ? ram_cap_override_bytes
-                   : MiniCpm5KvGeometry::ram_cap_bytes(platform);
+        return (ram_cap_override_bytes > 0ULL) ? ram_cap_override_bytes
+                                               : MiniCpm5KvGeometry::ram_cap_bytes(platform);
     }
 };
 
@@ -304,47 +290,34 @@ inline constexpr strata::common::ModelKvConstraintPolicy minicpm5_constraint_pol
         MiniCpm5KvGeometry::kKvHeads, MiniCpm5KvGeometry::kHeadDim);
 }
 
-inline constexpr strata::common::HostPlatform to_common_host_platform(
-    KvHostPlatform platform) noexcept {
-    return (platform == KvHostPlatform::Win11Wddm)
-               ? strata::common::HostPlatform::Windows11
-               : strata::common::HostPlatform::Linux;
-}
-
 inline constexpr strata::common::KvTier to_common_kv_tier(KvResidencyTier tier) noexcept {
-    switch (tier) {
-        case KvResidencyTier::Tier0VramProtected:
-            return strata::common::KvTier::Tier0_VramProtected;
-        case KvResidencyTier::Tier1VramOctave:
-            return strata::common::KvTier::Tier1_VramCompressed;
-        case KvResidencyTier::Tier2RamPinned:
-            return strata::common::KvTier::Tier2_HostPinned;
-    }
-    return strata::common::KvTier::Tier2_HostPinned;
+    return (tier == KvResidencyTier::Tier0VramProtected)
+               ? strata::common::KvTier::Tier0_VramProtected
+               : (tier == KvResidencyTier::Tier1VramOctave
+                      ? strata::common::KvTier::Tier1_VramCompressed
+                      : strata::common::KvTier::Tier2_HostPinned);
 }
 
 inline constexpr strata::common::KvPrecision to_common_tier0_precision(
     Tier0Precision prec) noexcept {
-    return (prec == Tier0Precision::Q8_0)
-               ? strata::common::KvPrecision::Q8_0
-               : strata::common::KvPrecision::F16;
+    return (prec == Tier0Precision::Q8_0) ? strata::common::KvPrecision::Q8_0
+                                          : strata::common::KvPrecision::F16;
 }
 
 inline constexpr strata::common::KvPrecision to_common_tier1_precision(
     OctavePolarMode mode) noexcept {
-    return (mode == OctavePolarMode::Polar3_0)
-               ? strata::common::KvPrecision::OctavePolar3_0
-               : strata::common::KvPrecision::OctavePolar3_5;
+    return (mode == OctavePolarMode::Polar3_0) ? strata::common::KvPrecision::OctavePolar3_0
+                                               : strata::common::KvPrecision::OctavePolar3_5;
 }
 
 inline constexpr strata::common::KvPrecision to_common_block_precision(
     const KvBlockMeta& blk,
     const MiniCpm5KvPagerConfig& cfg) noexcept {
-    const strata::common::ModelKvConstraintPolicy policy = minicpm5_constraint_policy();
-    if (blk.tier == KvResidencyTier::Tier0VramProtected || !blk.is_polar_compressed) {
-        return policy.sanitize_precision(to_common_tier0_precision(cfg.tier0_prec));
-    }
-    return policy.sanitize_precision(to_common_tier1_precision(cfg.polar_mode));
+    const auto policy = minicpm5_constraint_policy();
+    const auto req = (blk.tier == KvResidencyTier::Tier0VramProtected || !blk.is_polar_compressed)
+                         ? to_common_tier0_precision(cfg.tier0_prec)
+                         : to_common_tier1_precision(cfg.polar_mode);
+    return policy.sanitize_precision(req);
 }
 
 // =============================================================================
@@ -367,7 +340,7 @@ public:
     std::uint64_t current_step() const noexcept { return step_counter_; }
 
     strata::common::TieredKvBudget common_budget() const noexcept {
-        strata::common::TieredKvBudget budget = strata::common::TieredKvBudget::for_platform(
+        auto budget = strata::common::TieredKvBudget::for_platform(
             cfg_.effective_vram_cap(), to_common_host_platform(cfg_.platform));
         budget.page_tokens                 = cfg_.block_size;
         budget.tier0_sink_tokens           = cfg_.sink_tokens;
@@ -410,10 +383,8 @@ public:
             !strata::common::is_rx7800xt_kv_pager_enabled()) {
             return strata::common::WaterFillPlanResult{};
         }
-        const std::vector<strata::common::KvPageDescriptor> pages =
-            to_common_page_descriptors(layer_id);
         strata::common::DistributedQuotaWaterFiller filler(wf_cfg);
-        return filler.plan(pages,
+        return filler.plan(to_common_page_descriptors(layer_id),
                            vram_promotion_budget_bytes,
                            tier1_capacity_bytes,
                            vram_tier1_bytes_);
@@ -430,7 +401,7 @@ public:
         plan.non_temporal_mall_bypass = cfg_.flags.nt_mall || true;
         plan.async_pcie_h2d           = true;
 
-        const strata::common::WaterFillPlanResult wf = plan_water_fill_h2d_promotions(
+        const auto wf = plan_water_fill_h2d_promotions(
             vram_promotion_budget_bytes, tier1_capacity_bytes, wf_cfg, layer_id);
         if (wf.promoted_page_ids.empty()) {
             return plan;
@@ -440,19 +411,11 @@ public:
         plan.executed_with_eviction     = !wf.evicted_tier1_page_ids.empty();
         plan.ops.reserve(wf.promoted_page_ids.size());
         for (std::uint32_t bid : wf.promoted_page_ids) {
-            if (bid >= blocks_.size()) {
+            if (bid >= blocks_.size() || blocks_[bid].tier != KvResidencyTier::Tier2RamPinned) {
                 continue;
             }
-            const KvBlockMeta& blk = blocks_[bid];
-            if (blk.tier != KvResidencyTier::Tier2RamPinned) {
-                continue;
-            }
-            H2dPromotionOp op;
-            op.block_id                 = bid;
-            op.bytes                    = promo_bytes;
-            op.non_temporal_mall_bypass = plan.non_temporal_mall_bypass;
-            op.stream_id                = stream_id;
-            plan.ops.push_back(op);
+            plan.ops.push_back(
+                H2dPromotionOp{bid, promo_bytes, plan.non_temporal_mall_bypass, stream_id});
             plan.total_bytes += promo_bytes;
         }
         return plan;
@@ -473,13 +436,11 @@ public:
         const std::vector<std::vector<double>>& values,
         double start_position = 0.0,
         const strata::common::PhotonKvConfig& pcfg = strata::common::PhotonKvConfig{}) const {
-        if (!(cfg_.flags.photon_kv || pcfg.force_enable ||
-              strata::common::photon_kv_enabled())) {
+        if (!photon_guard_status(pcfg.force_enable).enabled) {
             return strata::common::DualSlotSplitResult{};
         }
         strata::common::DualSlotMinEntropySplit splitter(pcfg.chunk_size, pcfg.power_iters);
-        strata::common::DualSlotSplitResult res =
-            splitter.split_tokens(keys, values, start_position);
+        auto res = splitter.split_tokens(keys, values, start_position);
         if (res.valid) {
             strata::common::PostRoPeConvexZeroBreaker convex_guard(pcfg.convex_tol);
             (void)convex_guard.verify_and_enforce(res.slot1.key, keys);
@@ -496,8 +457,7 @@ public:
         std::size_t k_p,
         bool merge_promoted_into_parent = false,
         const strata::common::PhotonKvConfig& pcfg = strata::common::PhotonKvConfig{}) const {
-        if (!(cfg_.flags.photon_kv || pcfg.force_enable ||
-              strata::common::photon_kv_enabled())) {
+        if (!photon_guard_status(pcfg.force_enable).enabled) {
             return strata::common::RecomposeResult{};
         }
         strata::common::SemigroupParentCompactor compactor(
@@ -514,8 +474,7 @@ public:
         const strata::common::RopeDcParams& rope_params = strata::common::RopeDcParams{},
         const std::vector<double>& weights = {},
         const strata::common::PhotonKvConfig& pcfg = strata::common::PhotonKvConfig{}) const {
-        if (!(cfg_.flags.photon_kv || pcfg.force_enable ||
-              strata::common::photon_kv_enabled())) {
+        if (!photon_guard_status(pcfg.force_enable).enabled) {
             return strata::common::DcCorrectionReport{};
         }
         strata::common::SeparableRopeDcCorrector corrector(rope_params);
@@ -548,12 +507,12 @@ public:
             ++step_counter_;
             if (!blocks_.empty() && blocks_.back().token_count < cfg_.block_size) {
                 KvBlockMeta& tail = blocks_.back();
-                const std::uint32_t room = cfg_.block_size - tail.token_count;
-                const std::uint32_t add  = std::min(room, target_tokens - total_tokens_);
-                tail.token_count += add;
+                const std::uint32_t add =
+                    std::min(cfg_.block_size - tail.token_count, target_tokens - total_tokens_);
+                tail.token_count     += add;
                 tail.last_access_step = step_counter_;
                 tail.attention_score  = std::max(tail.attention_score, initial_attention);
-                total_tokens_ += add;
+                total_tokens_        += add;
             } else {
                 const std::uint32_t add = std::min(cfg_.block_size, target_tokens - total_tokens_);
                 KvBlockMeta blk;
@@ -587,7 +546,7 @@ public:
             return false;
         }
         ++step_counter_;
-        KvBlockMeta& blk = blocks_[block_id];
+        KvBlockMeta& blk     = blocks_[block_id];
         blk.last_access_step = step_counter_;
         blk.attention_score  = 0.5f * blk.attention_score + 0.5f * attention_score;
         return true;
@@ -602,10 +561,7 @@ public:
         std::uint32_t evicted = 0u;
         for (std::uint32_t i = 0u; i < count; ++i) {
             const std::int64_t victim_idx = select_tier1_victim();
-            if (victim_idx < 0) {
-                break;
-            }
-            if (!demote_block_t1_to_t2(static_cast<std::size_t>(victim_idx))) {
+            if (victim_idx < 0 || !demote_block_t1_to_t2(static_cast<std::size_t>(victim_idx))) {
                 break;
             }
             ++evicted;
@@ -627,11 +583,7 @@ public:
         const std::uint64_t promo_bytes   = tier1_or_tier0_middle_bytes();
 
         for (std::uint32_t bid : candidate_block_ids) {
-            if (bid >= blocks_.size()) {
-                continue;
-            }
-            const KvBlockMeta& blk = blocks_[bid];
-            if (blk.tier != KvResidencyTier::Tier2RamPinned) {
+            if (bid >= blocks_.size() || blocks_[bid].tier != KvResidencyTier::Tier2RamPinned) {
                 continue;
             }
             if (simulated_vram_used + promo_bytes > vram_cap) {
@@ -642,12 +594,8 @@ public:
             } else {
                 simulated_vram_used += promo_bytes;
             }
-            H2dPromotionOp op;
-            op.block_id                = bid;
-            op.bytes                   = promo_bytes;
-            op.non_temporal_mall_bypass = plan.non_temporal_mall_bypass;
-            op.stream_id               = stream_id;
-            plan.ops.push_back(op);
+            plan.ops.push_back(
+                H2dPromotionOp{bid, promo_bytes, plan.non_temporal_mall_bypass, stream_id});
             plan.total_bytes += promo_bytes;
         }
         return plan;
@@ -661,13 +609,12 @@ public:
                 continue;
             }
             KvBlockMeta& blk = blocks_[op.block_id];
-            if (blk.tier != KvResidencyTier::Tier2RamPinned) {
+            if (blk.tier != KvResidencyTier::Tier2RamPinned || !ensure_vram_headroom(op.bytes)) {
+                if (blk.tier == KvResidencyTier::Tier2RamPinned) {
+                    break;
+                }
                 continue;
             }
-            if (!ensure_vram_headroom(op.bytes)) {
-                break;
-            }
-            // Move Tier 2 -> Tier 1 (or Tier 0 if octave_kv is disabled)
             ram_tier2_bytes_ -= blk.ram_bytes;
             blk.ram_bytes     = 0ULL;
             if (cfg_.flags.octave_kv) {
@@ -681,8 +628,7 @@ public:
                 blk.vram_bytes          = tier0_block_bytes();
                 vram_tier0_bytes_      += blk.vram_bytes;
             }
-            ++step_counter_;
-            blk.last_access_step = step_counter_;
+            blk.last_access_step = ++step_counter_;
             ++promotions_t2_to_t1_;
             ++promoted;
         }
@@ -785,11 +731,7 @@ private:
         if (cfg_.max_tokens == 0u || cfg_.max_tokens > MiniCpm5KvGeometry::kMaxContextTokens) {
             cfg_.max_tokens = MiniCpm5KvGeometry::kMaxContextTokens;
         }
-        if (cfg_.attention_weight < 0.0f) {
-            cfg_.attention_weight = 0.0f;
-        } else if (cfg_.attention_weight > 1.0f) {
-            cfg_.attention_weight = 1.0f;
-        }
+        cfg_.attention_weight = std::clamp(cfg_.attention_weight, 0.0f, 1.0f);
     }
 
     std::uint64_t tier0_block_bytes() const noexcept {
@@ -821,10 +763,7 @@ private:
                 return false;
             }
             const std::int64_t victim = select_tier1_victim();
-            if (victim < 0) {
-                return false;
-            }
-            if (!demote_block_t1_to_t2(static_cast<std::size_t>(victim))) {
+            if (victim < 0 || !demote_block_t1_to_t2(static_cast<std::size_t>(victim))) {
                 return false;
             }
         }
@@ -837,51 +776,38 @@ private:
         const std::uint32_t recent_start =
             (total_tokens_ > cfg_.recent_tokens) ? (total_tokens_ - cfg_.recent_tokens) : 0u;
 
-        for (std::size_t i = 0; i < blocks_.size(); ++i) {
-            KvBlockMeta& blk = blocks_[i];
-            const std::uint32_t blk_end = blk.token_start + blk.token_count;
+        for (KvBlockMeta& blk : blocks_) {
+            blk.is_sink_protected   = (blk.token_start < cfg_.sink_tokens);
+            blk.is_recent_protected = ((blk.token_start + blk.token_count) > recent_start);
 
-            const bool is_sink   = (blk.token_start < cfg_.sink_tokens);
-            const bool is_recent = (blk_end > recent_start);
-
-            blk.is_sink_protected   = is_sink;
-            blk.is_recent_protected = is_recent;
-
-            if (is_sink || is_recent) {
-                // Must stay in Tier 0 (F16 / Q8_0), never 3-bit, never evicted.
-                if (blk.tier == KvResidencyTier::Tier1VramOctave) {
+            if (blk.is_sink_protected || blk.is_recent_protected) {
+                if (blk.tier != KvResidencyTier::Tier0VramProtected) {
                     const std::uint64_t t0_bytes = tier0_block_bytes();
-                    const std::uint64_t delta    = (t0_bytes > blk.vram_bytes) ? (t0_bytes - blk.vram_bytes) : 0ULL;
+                    const std::uint64_t delta =
+                        (blk.tier == KvResidencyTier::Tier1VramOctave)
+                            ? ((t0_bytes > blk.vram_bytes) ? (t0_bytes - blk.vram_bytes) : 0ULL)
+                            : t0_bytes;
                     if (!ensure_vram_headroom(delta)) {
                         return false;
                     }
-                    vram_tier1_bytes_ -= blk.vram_bytes;
-                    vram_tier0_bytes_ += t0_bytes;
-                    blk.vram_bytes     = t0_bytes;
-                    blk.tier           = KvResidencyTier::Tier0VramProtected;
-                    blk.is_polar_compressed = false;
-                } else if (blk.tier == KvResidencyTier::Tier2RamPinned) {
-                    const std::uint64_t t0_bytes = tier0_block_bytes();
-                    if (!ensure_vram_headroom(t0_bytes)) {
-                        return false;
+                    if (blk.tier == KvResidencyTier::Tier1VramOctave) {
+                        vram_tier1_bytes_ -= blk.vram_bytes;
+                    } else {
+                        ram_tier2_bytes_ -= blk.ram_bytes;
+                        blk.ram_bytes     = 0ULL;
                     }
-                    ram_tier2_bytes_  -= blk.ram_bytes;
-                    blk.ram_bytes      = 0ULL;
-                    vram_tier0_bytes_ += t0_bytes;
-                    blk.vram_bytes     = t0_bytes;
-                    blk.tier           = KvResidencyTier::Tier0VramProtected;
+                    vram_tier0_bytes_      += t0_bytes;
+                    blk.vram_bytes          = t0_bytes;
+                    blk.tier                = KvResidencyTier::Tier0VramProtected;
                     blk.is_polar_compressed = false;
                 }
-            } else {
-                // Middle block: eligible for Tier 1 Octave Polar compression if opt-in is ON.
-                if (cfg_.flags.octave_kv && blk.tier == KvResidencyTier::Tier0VramProtected) {
-                    const std::uint64_t t1_bytes = tier1_block_bytes();
-                    vram_tier0_bytes_      -= blk.vram_bytes;
-                    vram_tier1_bytes_      += t1_bytes;
-                    blk.vram_bytes          = t1_bytes;
-                    blk.tier                = KvResidencyTier::Tier1VramOctave;
-                    blk.is_polar_compressed = true;
-                }
+            } else if (cfg_.flags.octave_kv && blk.tier == KvResidencyTier::Tier0VramProtected) {
+                const std::uint64_t t1_bytes = tier1_block_bytes();
+                vram_tier0_bytes_      -= blk.vram_bytes;
+                vram_tier1_bytes_      += t1_bytes;
+                blk.vram_bytes          = t1_bytes;
+                blk.tier                = KvResidencyTier::Tier1VramOctave;
+                blk.is_polar_compressed = true;
             }
         }
         return true;
@@ -893,7 +819,7 @@ private:
         std::int64_t best_idx = -1;
         double best_priority  = std::numeric_limits<double>::max();
 
-        const double denom = (step_counter_ > 0ULL) ? static_cast<double>(step_counter_) : 1.0;
+        const double denom  = (step_counter_ > 0ULL) ? static_cast<double>(step_counter_) : 1.0;
         const double w_attn = static_cast<double>(cfg_.attention_weight);
         const double w_lru  = 1.0 - w_attn;
 
@@ -902,9 +828,9 @@ private:
             if (b.tier != KvResidencyTier::Tier1VramOctave || b.is_protected()) {
                 continue;
             }
-            const double norm_recency = static_cast<double>(b.last_access_step) / denom;
-            const double priority = w_attn * static_cast<double>(b.attention_score) +
-                                    w_lru * norm_recency;
+            const double priority =
+                w_attn * static_cast<double>(b.attention_score) +
+                w_lru * (static_cast<double>(b.last_access_step) / denom);
             if (best_idx < 0 || priority < best_priority) {
                 best_priority = priority;
                 best_idx      = static_cast<std::int64_t>(i);
@@ -920,8 +846,7 @@ private:
         }
         const std::uint64_t ram_needed = blk.vram_bytes;  // Keep compressed Polar layout in DDR5
         if (ram_used_bytes() + ram_needed > cfg_.effective_ram_cap()) {
-            // Strict 0-SSD invariant: never spill to swap/NVMe.
-            return false;
+            return false;  // Strict 0-SSD invariant: never spill to swap/NVMe.
         }
         vram_tier1_bytes_ -= blk.vram_bytes;
         blk.vram_bytes     = 0ULL;
