@@ -20,6 +20,9 @@
 #               STRATA_ATTN_PRE75, STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
 #               STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32 on candidate arms
 #               while preserving clean --baseline (all flags OFF, Delta-KLD = 0.0)
+#   - Wave AA:  WaveAAMatrix arm group (waa_qsa_nq16, waa_wmma_swizzle, waa_gdn_vgpr,
+#               waa_q4_vram_pack, waa_hybrid_overlap) tested cleanly against base_w9
+#               (all Wave AA opt-in vars forced 0 in base_w9 / --baseline)
 # ==============================================================================
 
 set -euo pipefail
@@ -119,7 +122,9 @@ Matrix & Long-Context Options:
                                qsa_host_dma,gdn_chunked,k8v4_dma_gdn,
                                256k_k8v4_rot,256k_k8_tq4,256k_gdn_mma,256k_subwarp_dh2,
                                256k_idx_i8_photon,512k_host_kv_offload,
-                               LongCtxMatrix,WaveSTMatrix,AllMatrix
+                               waa_qsa_nq16,waa_wmma_swizzle,waa_gdn_vgpr,
+                               waa_q4_vram_pack,waa_hybrid_overlap,
+                               LongCtxMatrix,WaveSTMatrix,WaveAAMatrix,AllMatrix
                                (default: LongCtxMatrix)
   --gen-tokens N               Tokens to generate per arm (default: 128)
   --spec-window N              MTP speculative window size (default: 3)
@@ -208,7 +213,7 @@ for w in "${WORKLOADS[@]}"; do
   esac
 done
 
-VALID_ARMS="base_w9 fp8_kv k8v4_kv turboquant_q4 qsa_host_dma gdn_chunked k8v4_dma_gdn 256k_k8v4_rot 256k_k8_tq4 256k_gdn_mma 256k_subwarp_dh2 256k_idx_i8_photon 512k_host_kv_offload LongCtxMatrix WaveSTMatrix AllMatrix"
+VALID_ARMS="base_w9 fp8_kv k8v4_kv turboquant_q4 qsa_host_dma gdn_chunked k8v4_dma_gdn 256k_k8v4_rot 256k_k8_tq4 256k_gdn_mma 256k_subwarp_dh2 256k_idx_i8_photon 512k_host_kv_offload waa_qsa_nq16 waa_wmma_swizzle waa_gdn_vgpr waa_q4_vram_pack waa_hybrid_overlap LongCtxMatrix WaveSTMatrix WaveAAMatrix AllMatrix"
 ACTIVE_ARMS=()
 MATRIX_MODE=""
 for a in "${ARMS[@]}"; do
@@ -217,7 +222,8 @@ for a in "${ARMS[@]}"; do
   fi
   case "${a}" in
     AllMatrix)     MATRIX_MODE="AllMatrix" ;;
-    WaveSTMatrix)  [[ "${MATRIX_MODE}" != "AllMatrix" ]] && MATRIX_MODE="WaveSTMatrix" ;;
+    WaveAAMatrix)  [[ "${MATRIX_MODE}" != "AllMatrix" ]] && MATRIX_MODE="WaveAAMatrix" ;;
+    WaveSTMatrix)  [[ "${MATRIX_MODE}" != "AllMatrix" && "${MATRIX_MODE}" != "WaveAAMatrix" ]] && MATRIX_MODE="WaveSTMatrix" ;;
     LongCtxMatrix) [[ -z "${MATRIX_MODE}" ]] && MATRIX_MODE="LongCtxMatrix" ;;
   esac
 done
@@ -226,6 +232,12 @@ case "${MATRIX_MODE}" in
     ACTIVE_ARMS=(
       base_w9 fp8_kv k8v4_kv turboquant_q4 qsa_host_dma gdn_chunked k8v4_dma_gdn
       256k_k8v4_rot 256k_k8_tq4 256k_gdn_mma 256k_subwarp_dh2 256k_idx_i8_photon 512k_host_kv_offload
+      waa_qsa_nq16 waa_wmma_swizzle waa_gdn_vgpr waa_q4_vram_pack waa_hybrid_overlap
+    )
+    ;;
+  WaveAAMatrix)
+    ACTIVE_ARMS=(
+      base_w9 waa_qsa_nq16 waa_wmma_swizzle waa_gdn_vgpr waa_q4_vram_pack waa_hybrid_overlap
     )
     ;;
   WaveSTMatrix)
@@ -319,13 +331,17 @@ ALL_OPT_IN_VARS=(
   STRATA_KV_ROT STRATA_KV_V_TQ4 STRATA_KV_HOST_REGISTER STRATA_KV_HOST_DMA
   STRATA_KV_RESIDENT_MIN STRATA_KV_1M_PLANNER STRATA_PF_VRAM_CAP_MIB
   STRATA_QWEN4_SUBWARP STRATA_QSA_INDEXER_INT8 STRATA_QSA_INDEXER_INT8_FP32_SCALE
-  STRATA_QSA_INDEXER_INT8_MARGIN STRATA_QSA_PHOTON
+  STRATA_QSA_INDEXER_INT8_MARGIN STRATA_QSA_PHOTON_HIP
   STRATA_PLE_RAM_NOPIN STRATA_STRICT_ZERO_SSD STRATA_PLE_CP2_PATH
   STRATA_COLD_DYNAMIC_TOPK STRATA_PF_HC_FUSE STRATA_RDNA3_BF16_FA
-  STRATA_WIN32_PVM_BLOB STRATA_WDDM_MARGIN_MIB STRATA_WDDM_ANTI_SAWTOOTH
+  STRATA_WIN32_PVM_BLOB STRATA_WDDM_ANTI_SAWTOOTH
   STRATA_ROUTE_WIN STRATA_QSA_ROWS STRATA_MTP_HIP_PRIO STRATA_ATTN_PRE75
   STRATA_VERIFY_QDEDUP STRATA_Q4_HC_WAVE32_FUSE STRATA_Q4_MIXERS_WAVE32
   STRATA_Q4_MTP_WAVE32
+  STRATA_SCORES_DX_NQ16 STRATA_QSA_PATTN_W32 STRATA_QSA_DECODE_PERMLANE
+  STRATA_RDNA3_WMMA_SWIZZLE STRATA_GDN_VGPR_VERIFY STRATA_GDN_REPLAY_SSM
+  STRATA_Q4_BF16_ROUTER STRATA_Q4_ELASTIC_MTP STRATA_SYSFS_VRAM_ACCOUNTING
+  STRATA_MOE_SHEXP_EARLY STRATA_PLE_PREFETCH_LOOKAHEAD
   STRATA_DUMP_FIRST_LOGITS
 )
 
@@ -369,6 +385,20 @@ apply_base_env() {
   export STRATA_Q4_HC_WAVE32_FUSE="0"
   export STRATA_Q4_MIXERS_WAVE32="0"
   export STRATA_Q4_MTP_WAVE32="0"
+
+  # Explicit OFF defaults for Wave AA opt-in vars in base_w9 / --baseline
+  export STRATA_SCORES_DX_NQ16="0"
+  export STRATA_QSA_PATTN_W32="0"
+  export STRATA_QSA_DECODE_PERMLANE="0"
+  export STRATA_RDNA3_WMMA_SWIZZLE="0"
+  export STRATA_GDN_VGPR_VERIFY="0"
+  export STRATA_GDN_REPLAY_SSM="0"
+  export STRATA_Q4_BF16_ROUTER="0"
+  export STRATA_Q4_ELASTIC_MTP="0"
+  export STRATA_SYSFS_VRAM_ACCOUNTING="0"
+  export STRATA_MOE_SHEXP_EARLY="0"
+  export STRATA_PLE_PREFETCH_OVERLAP="0"
+  export STRATA_PLE_PREFETCH_LOOKAHEAD="0"
 
   if [[ ${USE_FULL_RAM_PLE} -eq 1 ]]; then
     export STRATA_PLE_RAM_NOPIN="1"
@@ -702,8 +732,8 @@ run_arm() {
       use_kv_grow=1
       export STRATA_QSA_INDEXER_INT8="1"
       export STRATA_QSA_INDEXER_INT8_FP32_SCALE="1"
-      export STRATA_QSA_PHOTON="1"
-      extra_env_desc+=("STRATA_QSA_INDEXER_INT8=1" "STRATA_QSA_INDEXER_INT8_FP32_SCALE=1" "STRATA_QSA_PHOTON=1")
+      export STRATA_QSA_PHOTON_HIP="1"
+      extra_env_desc+=("STRATA_QSA_INDEXER_INT8=1" "STRATA_QSA_INDEXER_INT8_FP32_SCALE=1" "STRATA_QSA_PHOTON_HIP=1")
       ;;
     512k_host_kv_offload)
       kv_mode="k8v4"
@@ -716,6 +746,44 @@ run_arm() {
       export STRATA_KV_1M_PLANNER="1"
       export STRATA_PF_VRAM_CAP_MIB="2048"
       extra_env_desc+=("MAX_CTX=${max_ctx}" "KV=k8v4" "STRATA_KV_ROT=1" "KV_RESIDENT=${kv_resident}" "STRATA_KV_HOST_REGISTER=1" "STRATA_KV_HOST_DMA=1" "STRATA_KV_1M_PLANNER=1" "STRATA_PF_VRAM_CAP_MIB=2048")
+      ;;
+    # --- Wave AA Validation Arms (KLD-gated vs fixed base_w9: Gold <= 0.001, Silver <= 0.005) ---
+    waa_qsa_nq16)
+      kv_mode="int8"
+      use_kv_grow=1
+      export STRATA_SCORES_DX_NQ16="1"
+      export STRATA_QSA_PATTN_W32="1"
+      export STRATA_QSA_DECODE_PERMLANE="1"
+      extra_env_desc+=("STRATA_SCORES_DX_NQ16=1" "STRATA_QSA_PATTN_W32=1" "STRATA_QSA_DECODE_PERMLANE=1")
+      ;;
+    waa_wmma_swizzle)
+      kv_mode="int8"
+      use_kv_grow=1
+      export STRATA_RDNA3_WMMA_SWIZZLE="1"
+      extra_env_desc+=("STRATA_RDNA3_WMMA_SWIZZLE=1")
+      ;;
+    waa_gdn_vgpr)
+      kv_mode="int8"
+      use_kv_grow=1
+      export STRATA_GDN_VGPR_VERIFY="1"
+      export STRATA_GDN_REPLAY_SSM="1"
+      extra_env_desc+=("STRATA_GDN_VGPR_VERIFY=1" "STRATA_GDN_REPLAY_SSM=1")
+      ;;
+    waa_q4_vram_pack)
+      kv_mode="int8"
+      use_kv_grow=1
+      export STRATA_Q4_BF16_ROUTER="1"
+      export STRATA_Q4_ELASTIC_MTP="1"
+      export STRATA_SYSFS_VRAM_ACCOUNTING="1"
+      extra_env_desc+=("STRATA_Q4_BF16_ROUTER=1" "STRATA_Q4_ELASTIC_MTP=1" "STRATA_SYSFS_VRAM_ACCOUNTING=1")
+      ;;
+    waa_hybrid_overlap)
+      kv_mode="int8"
+      use_kv_grow=1
+      export STRATA_MOE_SHEXP_EARLY="1"
+      export STRATA_PLE_PREFETCH_OVERLAP="1"
+      export STRATA_PLE_PREFETCH_LOOKAHEAD="8"
+      extra_env_desc+=("STRATA_MOE_SHEXP_EARLY=1" "STRATA_PLE_PREFETCH_OVERLAP=1" "STRATA_PLE_PREFETCH_LOOKAHEAD=8")
       ;;
   esac
 
@@ -732,10 +800,13 @@ run_arm() {
 
   export STRATA_DUMP_FIRST_LOGITS="${logits_file}"
 
+  local ple_io_mode="direct"
+  [[ ${USE_FULL_RAM_PLE} -eq 1 ]] && ple_io_mode="ram"
+
   local args=(
     --native "${MODEL_SHARD1}"
     --ple-gguf "${PLE_PATH}"
-    --ple-io direct
+    --ple-io "${ple_io_mode}"
     --ple-row-cache "${PLE_ROW_CACHE}"
     --ple-inflight 256
     --kv "${kv_mode}"
@@ -896,16 +967,19 @@ except Exception:
 def compute_kld(ref_path: Path, cand_path: Path):
     if not ref_path.exists() or not cand_path.exists():
         return None, None, None
+    # Both baseline and candidate exist: empty, truncated, or vocab/format mismatch MUST REJECT
     if ref_path.stat().st_size == 0 or cand_path.stat().st_size == 0:
-        return None, None, None
+        return float("inf"), False, False
     a_raw = ref_path.read_bytes()
     b_raw = cand_path.read_bytes()
     if len(a_raw) != len(b_raw) or len(a_raw) % 4 != 0:
-        return None, None, None
+        return float("inf"), False, False
     exact = (a_raw == b_raw)
     if HAS_NUMPY:
         a = np.frombuffer(a_raw, dtype="<f4").astype(np.float64)
         b = np.frombuffer(b_raw, dtype="<f4").astype(np.float64)
+        if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+            return float("inf"), False, False
         la = a - a.max(); la -= np.log(np.exp(la).sum())
         lb = b - b.max(); lb -= np.log(np.exp(lb).sum())
         kl = float((np.exp(la) * (la - lb)).sum())
@@ -914,18 +988,24 @@ def compute_kld(ref_path: Path, cand_path: Path):
         n = len(a_raw) // 4
         a = struct.unpack(f"<{n}f", a_raw)
         b = struct.unpack(f"<{n}f", b_raw)
+        if not (all(math.isfinite(x) for x in a) and all(math.isfinite(x) for x in b)):
+            return float("inf"), False, False
         ma, mb = max(a), max(b)
         ea = [math.exp(x - ma) for x in a]
         eb = [math.exp(x - mb) for x in b]
         sa, sb = sum(ea), sum(eb)
         lsa, lsb = math.log(sa), math.log(sb)
-        kl = sum((ea[i] / sa) * ((a[i] - ma - lsa) - (b[i] - mb - lsb)) for i in range(n))
+        kl = math.fsum((ea[i] / sa) * ((a[i] - ma - lsa) - (b[i] - mb - lsb)) for i in range(n))
         top1 = (a.index(ma) == b.index(mb))
+    if not math.isfinite(kl):
+        return float("inf"), False, False
     return round(max(0.0, kl), 6), top1, exact
 
 def classify_tier(delta_kld):
     if delta_kld is None:
         return "NO_REF"
+    if not math.isfinite(delta_kld):
+        return "REJECT"
     if delta_kld <= GOLD_MAX_KLD:
         return "GOLD"
     if delta_kld <= SILVER_MAX_KLD:

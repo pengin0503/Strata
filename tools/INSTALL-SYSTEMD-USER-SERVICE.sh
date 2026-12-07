@@ -33,6 +33,8 @@ LORA_PATH=""
 SCRIPT_BAN_PATH=""
 HOST="127.0.0.1"
 PORT="8080"
+PYTHON_BIN=""
+TUNED=0
 
 DO_ENABLE=0
 DO_UNINSTALL=0
@@ -62,6 +64,8 @@ Serving Profile & Model Options (passed to SERVE-RX7800XT-LINUX.sh):
   --script-ban PATH     Optional token-ID script ban list path
   --host ADDR           Bind host address (default: 127.0.0.1)
   --port PORT           Bind TCP port 1..65535 (default: 8080)
+  --python PATH         Optional Python interpreter for SERVE-RX7800XT-LINUX.sh
+  --tuned               Pass --tuned (opt-in RDNA3/Wave X speed flags)
 
 Installer Actions:
   --enable              Reload user systemd and run `systemctl --user enable --now`
@@ -115,6 +119,11 @@ while [[ $# -gt 0 ]]; do
     --port)
       require_arg "$1" "${2:-}"
       PORT="$2"; shift 2 ;;
+    --python)
+      require_arg "$1" "${2:-}"
+      PYTHON_BIN="$2"; shift 2 ;;
+    --tuned)
+      TUNED=1; shift ;;
     --enable)
       DO_ENABLE=1; shift ;;
     --uninstall)
@@ -185,6 +194,7 @@ systemd_quote_arg() {
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   s="${s//%/%%}"
+  s="${s//\$/\$\$}"
   if [[ "${s}" =~ [[:space:]\"\'\$\`\\] ]]; then
     printf '"%s"' "${s}"
   else
@@ -209,6 +219,8 @@ SERVE_ARG_LIST=(
 [[ -n "${NATIVE_HEAD_PATH}" ]] && SERVE_ARG_LIST+=(--native-head "${NATIVE_HEAD_PATH}")
 [[ -n "${LORA_PATH}" ]]        && SERVE_ARG_LIST+=(--lora "${LORA_PATH}")
 [[ -n "${SCRIPT_BAN_PATH}" ]]  && SERVE_ARG_LIST+=(--script-ban "${SCRIPT_BAN_PATH}")
+[[ -n "${PYTHON_BIN}" ]]       && SERVE_ARG_LIST+=(--python "${PYTHON_BIN}")
+[[ ${TUNED} -eq 1 ]]           && SERVE_ARG_LIST+=(--tuned)
 
 SERVE_ARGS_RENDERED=""
 for arg in "${SERVE_ARG_LIST[@]}"; do
@@ -227,6 +239,7 @@ PROFILE_ESCAPED="$(systemd_escape_value "${PROFILE}")"
 
 # Render unit file from template without modifying ~/.config
 render_unit() {
+  shopt -u patsub_replacement 2>/dev/null || true
   local line
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line//@PROFILE@/${PROFILE_ESCAPED}}"

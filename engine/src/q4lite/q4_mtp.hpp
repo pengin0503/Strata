@@ -26,6 +26,8 @@
 
 namespace strata::q4lite {
 
+struct ChunkPool;   // q4_elastic.hpp
+
 struct SpecStats {
     int K = 0;
     long rounds = 0;
@@ -73,6 +75,9 @@ public:
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
     void set_subset_active(bool on);    // Phase H opt-in: runtime toggle for AdaptiveDraftVocabGuard (CJK/JA fallback to full vocab)
+    bool elastic_kv_enabled() const;    // Wave AA opt-in (STRATA_Q4_ELASTIC_MTP=1): true when drafter KV uses KvElastic VMM
+    bool ensure_kv(int need_cells, std::string& err);   // grows elastic MTP KV on demand (no-op when static)
+    void set_kv_chunk_source(ChunkPool* src);           // optional ChunkPool hook for elastic MTP KV
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;

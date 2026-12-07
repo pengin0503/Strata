@@ -3,6 +3,7 @@
 // ROCm 10.2 (gfx1101) 64-bit warp-mask portability without HIP Graphs.
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +26,12 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 // - kQ8Fp16MaxFinite = 515.5f so 127 * scale <= 65468.5 <= 65504.0f (max finite fp16 on dequantization)
 constexpr float kQ8Fp16MinSubnormal = 5.960464477539063e-8f;
 constexpr float kQ8Fp16MaxFinite    = 515.5f;    // 127 * 515.5 == 65468.5 <= 65504 (max finite fp16 on dequant)
+#if defined(STRATA_KV_FP8)
+// FP16 representable finite bounds for E4M3 group scale:
+// - kQ8Fp16MinSubnormal = 2^-24 (smallest positive fp16 subnormal)
+// - kFp8Fp16MaxFinite = 146.2f so 448 * scale <= 65497.6 <= 65504.0f (max finite fp16 on dequantization)
+constexpr float kFp8Fp16MaxFinite   = 146.2f;    // 448 * 146.2 == 65497.6 <= 65504 (max finite fp16 on dequant)
+#endif
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -51,6 +58,13 @@ __device__ __forceinline__ float clamp_q8_scale(float scale) {
     return scale > kQ8Fp16MaxFinite ? kQ8Fp16MaxFinite : scale;
 }
 
+#if defined(STRATA_KV_FP8)
+__device__ __forceinline__ float clamp_fp8_scale(float scale) {
+    if (!isfinite(scale) || scale < kQ8Fp16MinSubnormal) return 0.0f;
+    return scale > kFp8Fp16MaxFinite ? kFp8Fp16MaxFinite : scale;
+}
+#endif
+
 // One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads (2 Wave32s), one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's.
@@ -61,7 +75,7 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                     int head_dim, int page_size, KvHostPools host, int step_stride = 0,
-                    int cur_stride = 0) {
+                    int cur_stride = 0 STRATA_KVF8_PARAM(fp8)) {
     if constexpr (MULTI) {
         const int j = blockIdx.z >> 1;
         step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
@@ -81,24 +95,39 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(warp_max[0], warp_max[1]);
-    const float clamped_scale = clamp_q8_scale(amax / 127.0f);
-    const uint16_t sbits = f16_from_f32(clamped_scale);
-    const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
-    int q = 0;
-    if (sf > 0.0f && isfinite(sf)) {
-        q = __float2int_rn(xf / sf);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    uint16_t sbits;
+    int8_t code = 0;
+#if defined(STRATA_KV_FP8)
+    if (STRATA_KVF8_IS(fp8)) {
+        const float clamped_scale = clamp_fp8_scale(amax / kKvFp8Max);
+        sbits = f16_from_f32(clamped_scale);
+        const float sf = f32_from_f16(sbits);                      // quantize against the STORED scale
+        if (sf > 0.0f && isfinite(sf)) {
+            code = (int8_t) kv_fp8_from_f32(xf / sf);
+        }
+    } else
+#endif
+    {
+        const float clamped_scale = clamp_q8_scale(amax / 127.0f);
+        sbits = f16_from_f32(clamped_scale);
+        const float sf = f32_from_f16(sbits);                      // quantize against the STORED scale
+        int q = 0;
+        if (sf > 0.0f && isfinite(sf)) {
+            q = __float2int_rn(xf / sf);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        code = (int8_t) q;
     }
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) __ldg(table + (pos / page_size));
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = code;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = code;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
     }
 }
@@ -110,7 +139,8 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch
+                    STRATA_KVF8_PARAM(fp8)) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -136,10 +166,24 @@ kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v
     const char4 kc = reinterpret_cast<const char4*>(k_q + row * head_dim)[q4];
     const char4 vc = reinterpret_cast<const char4*>(v_q + row * head_dim)[q4];
     ushort4 ko, vo;
-    ko.x = f16_from_f32((float) kc.x * ks); ko.y = f16_from_f32((float) kc.y * ks);
-    ko.z = f16_from_f32((float) kc.z * ks); ko.w = f16_from_f32((float) kc.w * ks);
-    vo.x = f16_from_f32((float) vc.x * vs); vo.y = f16_from_f32((float) vc.y * vs);
-    vo.z = f16_from_f32((float) vc.z * vs); vo.w = f16_from_f32((float) vc.w * vs);
+#if defined(STRATA_KV_FP8)
+    if (STRATA_KVF8_IS(fp8)) {
+        ko.x = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.x) * ks);
+        ko.y = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.y) * ks);
+        ko.z = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.z) * ks);
+        ko.w = f16_from_f32(kv_fp8_to_f32((uint8_t) kc.w) * ks);
+        vo.x = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.x) * vs);
+        vo.y = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.y) * vs);
+        vo.z = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.z) * vs);
+        vo.w = f16_from_f32(kv_fp8_to_f32((uint8_t) vc.w) * vs);
+    } else
+#endif
+    {
+        ko.x = f16_from_f32((float) kc.x * ks); ko.y = f16_from_f32((float) kc.y * ks);
+        ko.z = f16_from_f32((float) kc.z * ks); ko.w = f16_from_f32((float) kc.w * ks);
+        vo.x = f16_from_f32((float) vc.x * vs); vo.y = f16_from_f32((float) vc.y * vs);
+        vo.z = f16_from_f32((float) vc.z * vs); vo.w = f16_from_f32((float) vc.w * vs);
+    }
     reinterpret_cast<ushort4*>(k_scratch)[dst] = ko;
     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
 }
@@ -155,12 +199,20 @@ __device__ __forceinline__ uint32_t q8_pair_to_f16x2(const int8_t* c, float s) {
     return (uint32_t) f16_from_f32((float) c[0] * s) | ((uint32_t) f16_from_f32((float) c[1] * s) << 16);
 }
 
+#if defined(STRATA_KV_FP8)
+__device__ __forceinline__ uint32_t fp8_pair_to_f16x2(const int8_t* c, float s) {
+    return (uint32_t) f16_from_f32(kv_fp8_to_f32((uint8_t) c[0]) * s) |
+           ((uint32_t) f16_from_f32(kv_fp8_to_f32((uint8_t) c[1]) * s) << 16);
+}
+#endif
+
 __global__ void __launch_bounds__(256)
 kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                          const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                         uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch
+                         STRATA_KVF8_PARAM(fp8)) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 8;
     const long long total = n_ids * kv_heads * per;
@@ -188,10 +240,20 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
     const int8_t* kc = reinterpret_cast<const int8_t*>(&kraw);
     const int8_t* vc = reinterpret_cast<const int8_t*>(&vraw);
     uint4 ko, vo;
-    ko.x = q8_pair_to_f16x2(kc + 0, ks); ko.y = q8_pair_to_f16x2(kc + 2, ks);
-    ko.z = q8_pair_to_f16x2(kc + 4, ks); ko.w = q8_pair_to_f16x2(kc + 6, ks);
-    vo.x = q8_pair_to_f16x2(vc + 0, vs); vo.y = q8_pair_to_f16x2(vc + 2, vs);
-    vo.z = q8_pair_to_f16x2(vc + 4, vs); vo.w = q8_pair_to_f16x2(vc + 6, vs);
+#if defined(STRATA_KV_FP8)
+    if (STRATA_KVF8_IS(fp8)) {
+        ko.x = fp8_pair_to_f16x2(kc + 0, ks); ko.y = fp8_pair_to_f16x2(kc + 2, ks);
+        ko.z = fp8_pair_to_f16x2(kc + 4, ks); ko.w = fp8_pair_to_f16x2(kc + 6, ks);
+        vo.x = fp8_pair_to_f16x2(vc + 0, vs); vo.y = fp8_pair_to_f16x2(vc + 2, vs);
+        vo.z = fp8_pair_to_f16x2(vc + 4, vs); vo.w = fp8_pair_to_f16x2(vc + 6, vs);
+    } else
+#endif
+    {
+        ko.x = q8_pair_to_f16x2(kc + 0, ks); ko.y = q8_pair_to_f16x2(kc + 2, ks);
+        ko.z = q8_pair_to_f16x2(kc + 4, ks); ko.w = q8_pair_to_f16x2(kc + 6, ks);
+        vo.x = q8_pair_to_f16x2(vc + 0, vs); vo.y = q8_pair_to_f16x2(vc + 2, vs);
+        vo.z = q8_pair_to_f16x2(vc + 4, vs); vo.w = q8_pair_to_f16x2(vc + 6, vs);
+    }
     reinterpret_cast<uint4*>(k_scratch)[dst] = ko;
     reinterpret_cast<uint4*>(v_scratch)[dst] = vo;
 }
@@ -230,7 +292,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+        (int) s.page_size, host ? *host : KvHostPools{} STRATA_KVF8_ARG3);
     check("kv_append_q8 launch");
 }
 
@@ -242,7 +304,7 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
     kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride);
+        (int) s.page_size, host ? *host : KvHostPools{}, step_stride, cur_stride STRATA_KVF8_ARG);
     check("kv_append_q8 (steps) launch");
 }
 
@@ -257,7 +319,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         const unsigned blocks = (unsigned) ((total + 255) / 256);
         kv_gather_q8_wide_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
-            (int) s.page_size, k_scratch, v_scratch);
+            (int) s.page_size, k_scratch, v_scratch STRATA_KVF8_ARG);
         check("kv_gather_q8 wide launch");
         return;
     }
@@ -266,7 +328,7 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     const unsigned blocks = (unsigned) ((total + 255) / 256);
     kv_gather_q8_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch);
+        k_scratch, v_scratch STRATA_KVF8_ARG);
     check("kv_gather_q8 launch");
 }
 

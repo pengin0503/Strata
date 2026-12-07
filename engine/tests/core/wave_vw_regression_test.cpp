@@ -12,6 +12,10 @@
 //   5. strata::core kv_grow_rules hold/hetero refill rules under 256K & 512K budgets
 //   6. strata::core::kv1m & strata::core::qsa_host_kv_offload 16 GB VRAM + 32 GB RAM 0-SSD invariants
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "strata/core/kv_1m_budget_planner.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/qsa_host_kv_offload.hpp"
@@ -74,10 +78,64 @@ struct XorShift32 {
     }
 };
 
+void set_env_var(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, val, 1);
+    }
+#endif
+}
+
+struct ScopedUnsetEnvList {
+    struct Entry {
+        std::string name;
+        bool had_orig = false;
+        std::string orig_val;
+    };
+    std::vector<Entry> entries;
+
+    explicit ScopedUnsetEnvList(std::initializer_list<const char*> names) {
+        entries.reserve(names.size());
+        for (const char* n : names) {
+            Entry e;
+            e.name = n;
+            const char* cur = std::getenv(n);
+            if (cur != nullptr) {
+                e.had_orig = true;
+                e.orig_val = cur;
+            }
+            entries.push_back(std::move(e));
+            set_env_var(n, nullptr);
+        }
+    }
+
+    ~ScopedUnsetEnvList() {
+        for (const auto& e : entries) {
+            set_env_var(e.name.c_str(), e.had_orig ? e.orig_val.c_str() : nullptr);
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------
 // 1. All opt-in env flags default to OFF (Delta-KLD = 0.0 invariant)
 // ---------------------------------------------------------------------------
 void test_opt_in_env_defaults_off_and_zero_delta_kld() {
+    ScopedUnsetEnvList env_guard({
+        "STRATA_LINUX_PLE_MLOCK",
+        "STRATA_QSA_PHOTON_HIP",
+        "STRATA_QSA_INDEXER_INT8",
+        "STRATA_QSA_INDEXER_INT8_FP32_SCALE",
+        "STRATA_QSA_INDEXER_INT8_MARGIN",
+        "STRATA_QSA_HOST_KV_OFFLOAD",
+        "STRATA_KV_GROW_REFILL_HETERO",
+        "STRATA_KV_GROW_HOLD",
+        "STRATA_KV_1M_PLANNER",
+        "STRATA_QSA_PHOTON",
+    });
     namespace lmt = strata::platform::linux_mem_tune;
     namespace ph  = strata::kernels::photon_hip;
     namespace ix  = strata::kernels::qsa_idx8;
@@ -727,6 +785,14 @@ void test_kv_grow_rules_256k_512k() {
         };
         CHECK(kv_ensure_pick_cold_victim(cold, 3, 6.0f, 400) == 1);
         CHECK(kv_ensure_pick_cold_victim(cold, 3, 1.5f, 400) == -1);
+    }
+
+    // Edge cases: step <= 0 in kv_grow_trim_target
+    {
+        const auto zero_step = kv_grow_trim_target(4096, k256K, 0, 20, 70, /*hold=*/true, 100000, 256, k256K);
+        CHECK(!zero_step.should_trim && zero_step.target_cells == k256K);
+        const auto neg_step = kv_grow_trim_target(4096, k256K, -16384, 20, 70, /*hold=*/true, 100000, 256, k256K);
+        CHECK(!neg_step.should_trim && neg_step.target_cells == k256K);
     }
 
     // Adaptive arming guards

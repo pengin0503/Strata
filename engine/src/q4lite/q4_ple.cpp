@@ -2,7 +2,6 @@
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <algorithm>
-#include <cmath>
 
 namespace strata::q4lite {
 

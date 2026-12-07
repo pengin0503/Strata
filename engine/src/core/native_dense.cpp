@@ -2,7 +2,6 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/qwen4_27b_dense_planner.hpp"
 #include "strata/core/run_manifest.hpp"
-#include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -22,8 +21,6 @@
 #include <set>
 #include <cmath>
 #include <cstring>
-#include <map>
-#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -57,7 +54,9 @@ bool qwen4_27b_dense_vram_guard_enabled() noexcept {
 }
 
 double qwen4_27b_safe_hip_cap_mib() noexcept {
-    if (const char* cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB"); cap_env != nullptr && cap_env[0] != '\0') {
+    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
+    if (cap_env != nullptr && cap_env[0] != '\0') {
         char* end = nullptr;
         const unsigned long long mib = std::strtoull(cap_env, &end, 10);
         if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {

@@ -18,6 +18,10 @@
 #include <thread>
 #include <unordered_map>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <xmmintrin.h>
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +30,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 namespace strata::ngram {
@@ -48,13 +54,63 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
+bool ple_prefetch_overlap_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_PREFETCH_OVERLAP");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+size_t ple_prefetch_lookahead() {
+    static const size_t kLookahead = [] {
+        size_t val = 8;
+        if (const char* v = std::getenv("STRATA_PLE_PREFETCH_LOOKAHEAD"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(v, &end, 10);
+            if (end != v && *end == '\0') {
+                if (parsed < 1) val = 1;
+                else if (parsed > 32) val = 32;
+                else val = static_cast<size_t>(parsed);
+            }
+        }
+        return val;
+    }();
+    return kLookahead;
+}
+
+inline void prefetch_row_lines(const uint8_t* p, uint32_t rb) noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    for (uint32_t off = 0; off < rb; off += 64)
+        _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T0);
+    if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+    for (uint32_t off = 0; off < rb; off += 64) __builtin_prefetch(p + off, 0, 3);
+    if (rb > 0) __builtin_prefetch(p + rb - 1, 0, 3);
+#else
+    (void) p; (void) rb;
+#endif
+}
+
 // Non-pinned RAM allocation (VirtualAlloc without VirtualLock on Windows to avoid
-// ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts; std::malloc on POSIX). Zero SSD wear.
+// ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts; 2 MiB-aligned + MADV_HUGEPAGE on Linux;
+// std::malloc on other POSIX). Zero SSD wear.
 uint8_t* alloc_nopin_ram(size_t bytes) noexcept {
     if (bytes == 0) return nullptr;
 #ifdef _WIN32
     return static_cast<uint8_t*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes),
                                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#elif defined(__linux__)
+    void* p = nullptr;
+    if (posix_memalign(&p, 2ULL << 20, bytes) != 0 || p == nullptr) {
+        p = std::malloc(bytes);
+    }
+#ifdef MADV_HUGEPAGE
+    if (p != nullptr) {
+        (void) ::madvise(p, bytes, MADV_HUGEPAGE);
+    }
+#endif
+    return static_cast<uint8_t*>(p);
 #else
     return static_cast<uint8_t*>(std::malloc(bytes));
 #endif
@@ -514,7 +570,59 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         const std::streamoff raw_sz = ifs.is_open() ? static_cast<std::streamoff>(ifs.tellg()) : static_cast<std::streamoff>(-1);
         const uint64_t file_sz = (raw_sz >= 0) ? static_cast<uint64_t>(raw_sz) : 0u;
         if (raw_sz >= 0 && table_offset <= file_sz && total_bytes <= file_sz - table_offset) {
-            uint8_t* buf = alloc_nopin_ram(static_cast<size_t>(total_bytes));
+            bool nopin_ram_ok = true;
+#if defined(_WIN32) || defined(__linux__)
+            uint64_t headroom_bytes = 2048ull * 1024ull * 1024ull;
+            if (const char* hr_env = std::getenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB");
+                hr_env != nullptr && hr_env[0] != '\0') {
+                const long long hr_mib = std::atoll(hr_env);
+                if (hr_mib >= 0) headroom_bytes = static_cast<uint64_t>(hr_mib) * 1024ull * 1024ull;
+            }
+#endif
+#ifdef _WIN32
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                const uint64_t avail_phys = static_cast<uint64_t>(ms.ullAvailPhys);
+                const uint64_t avail_commit = static_cast<uint64_t>(ms.ullAvailPageFile);
+                const bool phys_ok = total_bytes <= avail_phys && (avail_phys - total_bytes) >= headroom_bytes;
+                const bool commit_ok = total_bytes <= avail_commit && (avail_commit - total_bytes) >= headroom_bytes;
+                if (!phys_ok || !commit_ok) {
+                    nopin_ram_ok = false;
+                    std::fprintf(stderr,
+                                 "PleReader: STRATA_PLE_RAM_NOPIN=1 OOM guard refused %.2f GiB "
+                                 "(avail_phys=%.2f GiB, avail_commit=%.2f GiB, headroom=%.2f GiB); skipping RAM load\n",
+                                 static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                 static_cast<double>(avail_phys) / (1024.0 * 1024.0 * 1024.0),
+                                 static_cast<double>(avail_commit) / (1024.0 * 1024.0 * 1024.0),
+                                 static_cast<double>(headroom_bytes) / (1024.0 * 1024.0 * 1024.0));
+                }
+            }
+#elif defined(__linux__)
+            std::ifstream meminfo("/proc/meminfo");
+            if (meminfo.is_open()) {
+                std::string line;
+                while (std::getline(meminfo, line)) {
+                    if (line.rfind("MemAvailable:", 0) == 0) {
+                        unsigned long long avail_kib = 0;
+                        if (std::sscanf(line.c_str() + 13, "%llu", &avail_kib) == 1) {
+                            const uint64_t avail_bytes = static_cast<uint64_t>(avail_kib) * 1024ull;
+                            if (total_bytes > avail_bytes || (avail_bytes - total_bytes) < headroom_bytes) {
+                                nopin_ram_ok = false;
+                                std::fprintf(stderr,
+                                             "PleReader: STRATA_PLE_RAM_NOPIN=1 OOM guard refused %.2f GiB "
+                                             "(MemAvailable=%.2f GiB, headroom=%.2f GiB); skipping RAM load\n",
+                                             static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                             static_cast<double>(avail_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                             static_cast<double>(headroom_bytes) / (1024.0 * 1024.0 * 1024.0));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+#endif
+            uint8_t* buf = nopin_ram_ok ? alloc_nopin_ram(static_cast<size_t>(total_bytes)) : nullptr;
             if (buf != nullptr) {
                 if (stream_file_into_ram(ifs, table_offset, total_bytes, buf)) {
                     impl_->ram_table = buf;
@@ -531,11 +639,17 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
                 }
                 free_nopin_ram(buf);
                 std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 read failed; falling back to DirectFile\n");
-            } else {
+            } else if (nopin_ram_ok) {
                 std::fprintf(stderr, "PleReader: STRATA_PLE_RAM_NOPIN=1 alloc failed for %.2f GiB; falling back to DirectFile\n",
                              static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
             }
         }
+    }
+
+    if (const char* sz = std::getenv("STRATA_STRICT_ZERO_SSD"); sz != nullptr && sz[0] == '1' && sz[1] == '\0') {
+        err = "PleReader: STRATA_STRICT_ZERO_SSD=1 forbids DirectFile SSD reads (set STRATA_PLE_CP2_PATH or STRATA_PLE_RAM_NOPIN=1)";
+        close();
+        return false;
     }
 
     if (!impl_->file.open(path, err)) return false;
@@ -625,6 +739,12 @@ void PleReader::close() {
 bool PleReader::is_open() const {
     return impl_->cp2_table != nullptr || impl_->ram_table != nullptr || impl_->file.is_open();
 }
+bool PleReader::has_ram_table() const { return impl_->ram_table != nullptr; }
+const uint8_t* PleReader::ram_row_ptr(uint32_t row) const {
+    const Impl& m = *impl_;
+    if (m.ram_table == nullptr || row >= m.n_rows) return nullptr;
+    return m.ram_table + static_cast<size_t>(row) * m.row_bytes;
+}
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
@@ -666,18 +786,37 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
     if (m.ram_table != nullptr) {
+        const uint8_t* ram = m.ram_table;
+        const uint64_t n_rows = m.n_rows;
         const uint32_t rb = m.row_bytes;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            ++m.stats.requests;
-            if (rows[i] >= m.n_rows) {
-                std::memset(dst, 0, rb);
-            } else {
-                std::memcpy(dst, m.ram_table + (uint64_t) rows[i] * rb, rb);
-                ++m.stats.cache_hits;
+        ts.pending = 0;
+        const bool was_locked = lk.owns_lock();
+        if (was_locked) lk.unlock();
+        const bool pf = ple_prefetch_overlap_on();
+        const size_t lookahead = pf ? ple_prefetch_lookahead() : 0;
+        if (pf) {
+            const size_t pre = std::min(n, lookahead);
+            for (size_t i = 0; i < pre; ++i) {
+                if (rows[i] < n_rows)
+                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i]) * rb, rb);
             }
         }
-        ts.pending = 0;
+        uint64_t hits = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (pf && i + lookahead < n && rows[i + lookahead] < n_rows) {
+                prefetch_row_lines(ram + static_cast<uint64_t>(rows[i + lookahead]) * rb, rb);
+            }
+            uint8_t* dst = out_raw + i * rb;
+            if (rows[i] >= n_rows) {
+                std::memset(dst, 0, rb);
+            } else {
+                std::memcpy(dst, ram + static_cast<uint64_t>(rows[i]) * rb, rb);
+                ++hits;
+            }
+        }
+        if (was_locked) lk.lock();
+        m.stats.requests += static_cast<uint64_t>(n);
+        m.stats.cache_hits += hits;
         return Ticket{id};
     }
     // The common batches -- a decode step's 1..16 rows, the prefetch of PLE_N_HEADS = 16 -- are folded in a fixed stack
@@ -833,7 +972,9 @@ void PleReader::set_keepalive(double period_ms, double window_s) {
     Impl& m = *impl_;
     {
         std::lock_guard<std::mutex> lk(m.mu);
-        m.keep_us = m.threaded && period_ms > 0 ? period_ms * 1000.0 : 0.0;
+        const char* sz = std::getenv("STRATA_STRICT_ZERO_SSD");
+        const bool strict_zero_ssd = (sz != nullptr && sz[0] == '1' && sz[1] == '\0');
+        m.keep_us = (!strict_zero_ssd && m.threaded && period_ms > 0) ? period_ms * 1000.0 : 0.0;
         m.keep_window_us = window_s > 0 ? window_s * 1e6 : 0.0;
     }
     m.cv_work.notify_all();

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "q4_env.hpp"
+
 namespace strata::q4lite::gpu {
 
 namespace dk = strata::ling32::gpu::dev;
@@ -36,10 +38,17 @@ static __device__ __forceinline__ uint2 q4_hc_ldcg_u2(const uint2* p) {
 }
 inline bool hc_wave32_fuse_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q4_HC_WAVE32_FUSE");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (!env_is_one("STRATA_Q4_HC_WAVE32_FUSE")) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
+        return true;
     }();
     return on;
+}
+inline bool is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 #else
 static __device__ __forceinline__ float q4_hc_ldcg_f32(const float* p) { return __ldcg(p); }
@@ -940,7 +949,9 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    if (hc_wave32_fuse_enabled() && hc == 4 && D == 2048 && rank == 256) {
+    if (hc_wave32_fuse_enabled() && hc == 4 && D == 2048 && rank == 256 &&
+        is_aligned16(h) && is_aligned16(norm_w) && is_aligned16(t) && is_aligned16(x) &&
+        (N == 1 || (is_aligned16(hn) && is_aligned16(rot)))) {
         const float inv_hc = 1.0f / static_cast<float>(hc);
         if (N == 1) {   // 2-launch Wave32 fused path: low-VGPR k_hc_nd_w32 + bank-conflict-free k_hc_up_mix_r_w32<4>
             k_hc_nd_w32<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
@@ -1048,7 +1059,8 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
                      float* x, cudaStream_t s) {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    if (hc_wave32_fuse_enabled() && hc == 4 && D == 2048) {
+    if (hc_wave32_fuse_enabled() && hc == 4 && D == 2048 &&
+        is_aligned16(h) && is_aligned16(norm_w) && is_aligned16(hn) && is_aligned16(rot)) {
         k_hc_norm_rot_w32<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     } else
 #endif

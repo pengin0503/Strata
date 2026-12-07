@@ -2,15 +2,23 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
-#include <cstdlib>
-#include <cstring>
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#include "strata/kernels/qsa_indexer_int8_hip.cuh"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+#endif
 
 #include <cuda_runtime.h>
+#ifndef STRATA_HIP_LDS_BARRIER
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 
 #include <atomic>
 #include <cfloat>
@@ -20,6 +28,27 @@
 
 namespace strata::kernels {
 namespace {
+
+inline bool env_default_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v == nullptr || std::atoi(v) != 0;
+}
+inline int env_tristate(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+}
+inline bool env_is_1(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+inline bool qsa_rows_env() {
+    static const bool on = env_is_1("STRATA_QSA_ROWS");
+    return on;
+}
+inline bool topk_old_env() {
+    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    return old;
+}
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
 static_assert(IDX_DIM == strata::core::kCompiledGeometry.idx_key_dim && IDX_HEADS == strata::core::kCompiledGeometry.idx_q_heads && R == strata::core::kCompiledGeometry.idx_block,
@@ -88,7 +117,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     int above = 0;                                     // cells strictly above the digits fixed so far
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = t; i < 256; i += TOPK_T) hist[i] = 0;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         for (int64_t b = b0; b < b1; ++b) {
             const int w = weight(b);
@@ -96,7 +125,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
             const uint32_t k = order_key(sc[b]);
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], w);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
@@ -106,10 +135,10 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
             s_digit = d;
             s_above = cum;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;          // cells equal to thr that fit, lowest index first
@@ -124,7 +153,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     }
     s_a[t] = gt;
     s_b[t] = eq;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         int ag = 0, ae = 0;
         for (int i = 0; i < TOPK_T; ++i) {
@@ -133,20 +162,20 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
             ag += g; ae += e;
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int64_t eq_before = s_b[t];
     int64_t my_eq = eq_budget - eq_before;
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
     const int sel = gt + (int) my_eq;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     s_a[t] = sel;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         int a = 0;
         for (int i = 0; i < TOPK_T; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t wpos = s_a[t];
     int64_t eq_left = my_eq;
     for (int64_t b = b0; b < b1; ++b) {
@@ -220,7 +249,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
     }
     if (t < TC_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
     int lo_nbid = 0x7fffffff, hi_nbid = 0;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int i = 0; i < TC_QT; ++i) {
         if (q0 + i >= nq) break;
         lo_nbid = min(lo_nbid, s_nbid[i]);
@@ -229,14 +258,14 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
     for (int it = 0; it < TC_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.x * TC_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;      // blocks >= every query's n_bid: nothing to score
-        __syncthreads();                              // the previous tile's reads are done
+        STRATA_HIP_LDS_BARRIER();                              // the previous tile's reads are done
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
             *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         float acc[IDX_HEADS][4];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
@@ -378,7 +407,7 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
         *reinterpret_cast<uint2*>(&sq[2][h][qr][c * 4]) = make_uint2(pack_bf16x2(lb[0], lb[1]), pack_bf16x2(lb[2], lb[3]));
     }
     if (t < WQT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int hi_nbid = 0;
 #pragma unroll
     for (int i = 0; i < WQT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
@@ -547,7 +576,7 @@ __global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __r
             if (b0 + c < reach) v = *reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
             Ks[k4 * 4 + 0][c] = v.x; Ks[k4 * 4 + 1][c] = v.y; Ks[k4 * 4 + 2][c] = v.z; Ks[k4 * 4 + 3][c] = v.w;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
 #pragma unroll 8
         for (int k = 0; k < KC; ++k) {
             float qr[8], kr[TN];
@@ -561,7 +590,7 @@ __global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __r
 #pragma unroll
                 for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(qr[i], kr[j], acc[i][j]);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -654,7 +683,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
             const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
             Ks[k4 * 4 + 0][c] = kv[i].x; Ks[k4 * 4 + 1][c] = kv[i].y; Ks[k4 * 4 + 2][c] = kv[i].z; Ks[k4 * 4 + 3][c] = kv[i].w;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (kc + S2_KC < IDX_DIM) load(kc + S2_KC);   // in flight during this chunk's products
 #pragma unroll 4
         for (int k = 0; k < S2_KC; ++k) {
@@ -674,7 +703,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
 #pragma unroll
                 for (int j = 0; j < CJ; ++j) acc[i][j] = fmaf(qr[i], kr[j], acc[i][j]);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
 #pragma unroll
     for (int qi = 0; qi < RI / 4; ++qi) {
@@ -719,7 +748,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         int w = s_warp[lane];
         int z = w;
@@ -731,10 +760,10 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
         s_warp[lane] = z - w;               // exclusive per warp
         if (lane == 31) s_warp[32] = z;     // total
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int r = s_warp[warp] + x - v;
     total = s_warp[32];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     return r;
 }
 
@@ -776,13 +805,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
             if (w == 0) continue;
             if ((key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
             for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         // the digit: the first bin from the top where the count above reaches `width` (bin 0 when none of 255..1
         // does).  Threads 0-255 (warps 0-7) prefix-sum the 256 bins in descending order instead of one thread
         // walking them: the same digit and count above.
@@ -797,7 +826,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
             }
             if (lane == 31) s_warp[warp] = x;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t < 256) {
             int inc = x;
             for (int w2 = 0; w2 < warp; ++w2) inc += s_warp[w2];
@@ -807,10 +836,10 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
                 s_above = before;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;
@@ -889,13 +918,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
             const uint32_t k = order_key(sc[b]);
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int sum = 0;
             for (int w2 = 0; w2 < TK_T / 32; ++w2) sum += hist[w2][t];
             hist[0][t] = sum;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
@@ -905,10 +934,10 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
             s_digit = d;
             s_above = cum;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
@@ -927,7 +956,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         eq += __shfl_xor_sync(0xffffffffu, eq, o);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {                                     // per warp: the selected cells and the tied cells before it
         int eb = 0, sb = 0;
         for (int w2 = 0; w2 < TK_T / 32; ++w2) {
@@ -939,7 +968,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
             eb += e2;
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int run_sel = s_gt[warp], run_eq = s_eq[warp];
     for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
         const int64_t b = r0 + lane;
@@ -990,7 +1019,7 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t top = 0;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
     if (early_exit) {
@@ -999,15 +1028,15 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
         // Every thread of the CTA takes the same branch (top and blockIdx are CTA-uniform), so the barrier is safe.
         if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
         for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    const bool own = srow.n > 0;
+    const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
-        const bool own = srow.n > 0;
         const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
-        const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
@@ -1085,7 +1114,7 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t top = 0;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
     if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // the multi kernel's early exit (CTA-uniform)
@@ -1233,7 +1262,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
 #pragma unroll
             for (int m = 0; m < 8; ++m) qv[h][m] = src[h * (IDX_DIM / 4) + j4 + QG[m]];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t top = -1;   // the largest n_bid of the CTA's queries: blocks at or past it are never written here
     for (int i = 0; i < TS_Q; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
     const int64_t b_lo = (int64_t) blockIdx.x * TS_BR;
@@ -1243,10 +1272,10 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
     if (b_hi > max_blocks) b_hi = max_blocks;
     for (int64_t b0 = b_lo; b0 < b_hi; b0 += TS_KB) {
         const int nb = (int) (b_hi - b0 < TS_KB ? b_hi - b0 : TS_KB);
-        __syncthreads();   // the previous tile's reads of ks and so are done
+        STRATA_HIP_LDS_BARRIER();   // the previous tile's reads of ks and so are done
         for (int i = t; i < nb * (IDX_DIM / 4); i += blockDim.x)
             ks[i / (IDX_DIM / 4)][i % (IDX_DIM / 4)] = reinterpret_cast<const float4*>(pooled + (b0 + i / (IDX_DIM / 4)) * IDX_DIM)[i % (IDX_DIM / 4)];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int j = 0; j < nb; ++j) {
             float4 kk[8];
 #pragma unroll
@@ -1268,7 +1297,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
                 so[ql][j] = score;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = t; i < TS_Q * nb; i += blockDim.x) {
             const int q = i / nb, j = i % nb;
             if (b0 + j < s_nbid[q]) out[(q0 + q) * max_blocks + b0 + j] = so[q][j];
@@ -1338,7 +1367,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
 #pragma unroll
             for (int m = 0; m < 8; ++m) qv[h][m] = src[h * (IDX_DIM / 4) + j4 + QG[m]];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t top = -1;   // the largest n_bid of the CTA's queries: blocks at or past it are never written here
     for (int i = 0; i < TS_Q; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
     const int64_t b_lo = (int64_t) blockIdx.x * TS_BR;
@@ -1348,10 +1377,10 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
     if (b_hi > max_blocks) b_hi = max_blocks;
     for (int64_t b0 = b_lo; b0 < b_hi; b0 += TS_KB) {
         const int nb = (int) (b_hi - b0 < TS_KB ? b_hi - b0 : TS_KB);
-        __syncthreads();   // the previous tile's reads of ks and so are done
+        STRATA_HIP_LDS_BARRIER();   // the previous tile's reads of ks and so are done
         for (int i = t; i < nb * (IDX_DIM / 4); i += blockDim.x)
             ks[i / (IDX_DIM / 4)][i % (IDX_DIM / 4)] = reinterpret_cast<const float4*>(pooled + (b0 + i / (IDX_DIM / 4)) * IDX_DIM)[i % (IDX_DIM / 4)];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int j = 0; j < nb; ++j) {
             float4 kk[8];
 #pragma unroll
@@ -1373,7 +1402,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
                 so[ql][j] = score;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int i = t; i < TS_Q * nb; i += blockDim.x) {
             const int q = i / nb, j = i % nb;
             if (b0 + j < s_nbid[q]) out[(q0 + q) * max_blocks + b0 + j] = so[q][j];
@@ -1443,7 +1472,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (warp == 0) {
         const unsigned long long w = s_warp[lane];
         unsigned long long z = w;
@@ -1455,7 +1484,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
         s_warp[lane] = z - w;
         if (lane == 31) s_warp[32] = z;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     total = s_warp[32];
     return s_warp[warp] + x - v;
 }
@@ -1495,7 +1524,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const float* sc = scores + qi * max_blocks + lo;
     for (int i = t; i < n; i += CL_T) keys[i] = order_key(sc[i]);
     for (int i = t; i < 2 * 256; i += CL_T) (&hloc[0][0])[i] = 0;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     uint32_t prefix = 0;
     int above = 0;                                      // cells strictly above the digits fixed so far
     for (int pass = 0; pass < 4; ++pass) {
@@ -1514,7 +1543,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same) * R);
             if (bin >= 0 && i == tail_i) atomicAdd(&hl[bin], wtail - R);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (pass == 0) cl_wait();                       // phase 0 done: every CTA's shared memory is there
         for (int i = t; i < CL_N * 64; i += CL_T) {     // the histogram into slot `rank` of every CTA, as int4
             const int dst = i >> 6, c = i & 63;
@@ -1557,7 +1586,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 s_above = above + acc;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix = s_prefix;
         above = s_above;
     }
@@ -1605,17 +1634,17 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
 }
 #endif  // !__HIPCC__
 bool scores_multi_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_SCORES_MULTI"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool on = env_default_on("STRATA_SCORES_MULTI");
     return on;
 }
 // STRATA_QSA_EARLY_EXIT=0 keeps the old staging (every CTA loads the queries first); the scores are the same bits
 bool scores_early_exit() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool on = env_default_on("STRATA_QSA_EARLY_EXIT");
     return on;
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long.
+// STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long
+// (PR #8516: compiled on all CUDA builds and ported for ROCm/HIP Wave32 / gfx1101; opt-in default-OFF on HIP).
 // ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX, default on
 // 6.x, under STRATA_SELECT_LONG).  The multi kernel gives a block to a warp and pays 5 shuffles per head per (block, query) for 4 products per
 // lane: on GP100 a decode window's call costs ~88 us more per query at 300K cells.  Here lane i of warp h builds, for
@@ -1642,7 +1671,7 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
     __shared__ int64_t s_nbid[NQ];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5;
     if (t < NQ) s_nbid[t] = steps[t * kStepCount + kStepNBid];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t top = 0;
 #pragma unroll
     for (int q = 0; q < NQ; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
@@ -1670,7 +1699,7 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
             const int idx = t + i * DX_T, row = idx / (IDX_DIM / 4), c4 = idx % (IDX_DIM / 4);
             *reinterpret_cast<float4*>(Ks + row * DX_KS + c4 * 4) = pre[i];
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (b0 + stride < top) fetch(b0 + stride);
         float half0[NQ], half1[NQ];
 #pragma unroll 1
@@ -1700,7 +1729,7 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
         }
 #pragma unroll
         for (int q = 0; q < NQ; ++q) Ds[(q * IDX_HEADS + h) * DX_NB + lane] = half0[q] + half1[q];
-        __syncthreads();                                 // also: every warp is done reading Ks before the next tile
+        STRATA_HIP_LDS_BARRIER();                                 // also: every warp is done reading Ks before the next tile
         for (int q = h; q < NQ; q += IDX_HEADS) {
             const int64_t b = b0 + lane;
             if (b >= s_nbid[q]) continue;
@@ -1787,10 +1816,10 @@ template <typename V> __device__ __forceinline__ V mt_incl_scan(V v, V* s_w) {
         if (lane >= o) x += y;
     }
     if (lane == 31) s_w[warp] = x;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     V off = 0;
     for (int w = 0; w < warp; ++w) off += s_w[w];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     return x + off;
 }
 
@@ -1803,11 +1832,11 @@ __device__ __forceinline__ void mt_choose(int v, int64_t width, int shift, uint3
     s_ex[t] = incl - v;
     const int64_t need = width - above;
     if (t < 255 && incl >= need && incl - v < need) *s_i = t;   // the one t where the running count crosses `need`
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int i = *s_i;
     prefix |= (uint32_t) (255 - i) << shift;
     above += s_ex[i];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 }
 
 // pass PASS's histogram of the CTA's keys under the prefix so far (PASS >= 1 first takes digit PASS - 1)
@@ -1846,7 +1875,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
             qs[MT_STATE + 2 * PASS + 1] = above;
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int shift = 24 - 8 * PASS;
     const uint32_t hmask = PASS == 0 ? 0u : (0xffffffffu << (shift + 8));
 #pragma unroll 1
@@ -1857,6 +1886,11 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
         if (j0 + u >= m.rpw) break;
         const int64_t b = m.row0 + 32 * (j0 + u) + lane;
         const int bin = (b < m.hi && (key[u] & hmask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        // PR #8527: warp-aggregated histogram via __match_any_sync on sm_70+ (one atomicAdd per distinct bin per warp)
+        const unsigned same = __match_any_sync(0xffffffffu, bin);
+        if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&h[warp][bin], __popc(same) * R);
+#else
         // the scores share their top bits: the lanes on the first lane's bin in one atomic (no __match_any_sync on 6.x)
         const unsigned pend = __ballot_sync(0xffffffffu, bin >= 0);
         if (pend) {
@@ -1866,10 +1900,11 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
             if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
             else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
         }
+#endif
         if (bin >= 0 && b == m.n_bid) atomicAdd(&h[warp][bin], m.wtail - R);
       }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int sum = 0;
 #pragma unroll
     for (int w = 0; w < MT_W; ++w) sum += h[w][t];
@@ -1942,13 +1977,18 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
     const uint32_t thr = (uint32_t) qs[MT_STATE + 8];
     const int eq_budget = (int) (m.width - qs[MT_STATE + 9]);   // cells at thr that fit, lowest index first
     // the cells of the warps before this one: the earlier CTAs' (one warp count per thread), then this CTA's
-    unsigned long long c = 0;
-    if (t < (int) blockIdx.x * MT_W)
-        c = (unsigned long long) (unsigned) qs[MT_CNT + 2 * t] | ((unsigned long long) (unsigned) qs[MT_CNT + 2 * t + 1] << 32);
+    unsigned c_gt = 0, c_eq = 0;
+    if (t < (int) blockIdx.x * MT_W) {
+        c_gt = (unsigned) qs[MT_CNT + 2 * t];
+        c_eq = (unsigned) qs[MT_CNT + 2 * t + 1];
+    }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
-    if (lane == 0) s_w[warp] = c;
-    __syncthreads();
+    for (int o = 16; o > 0; o >>= 1) {
+        c_gt += __shfl_xor_sync(0xffffffffu, c_gt, o);
+        c_eq += __shfl_xor_sync(0xffffffffu, c_eq, o);
+    }
+    if (lane == 0) s_w[warp] = (unsigned long long) c_gt | ((unsigned long long) c_eq << 32);
+    STRATA_HIP_LDS_BARRIER();
     unsigned long long before = 0;
     for (int w = 0; w < MT_W; ++w) before += s_w[w];
     for (int w = 0; w < warp; ++w) {
@@ -1991,7 +2031,6 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
       }
     }
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
 }  // namespace
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -2028,10 +2067,7 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
         if (groups.ntok[g] < 1 || groups.ntok[g] > MQ || !groups.pooled[g] || !groups.dead[g]) return false;
         if (groups.ntok[g] > max_ntok) max_ntok = groups.ntok[g];
     }
-    static const bool rows_env = [] {
-        const char* v = std::getenv("STRATA_QSA_ROWS");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
+    const bool rows_env = qsa_rows_env();
     const dim3 grid(256u, (unsigned) groups.ng);
     const cudaStream_t st = (cudaStream_t) stream;
     if (rows_env && max_ntok <= 4) {
@@ -2076,13 +2112,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
         s_nkv[threadIdx.x] = threadIdx.x < nq ? steps[threadIdx.x * kStepCount + kStepNKv] : 0;
         s_nbid[threadIdx.x] = threadIdx.x < nq ? steps[threadIdx.x * kStepCount + kStepNBid] : -1;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int64_t top = 0;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
     if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // CTA-uniform (as block_scores_multi_kernel's early exit)
     for (int i = threadIdx.x; i < NQ * IDX_HEADS * IDX_DIM; i += blockDim.x)
         qs[i] = i < nq * IDX_HEADS * IDX_DIM ? q_idx[i] : 0.0f;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
@@ -2162,7 +2198,7 @@ static bool sm70_default_on(int major, int minor) {
 }
 
 bool scores_thread_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_SCORES_THREAD"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = env_tristate("STRATA_SCORES_THREAD");
     if (env >= 0) return env != 0;
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     int dev = 0;
@@ -2177,7 +2213,7 @@ bool scores_thread_on() {
 }
 
 bool scores_halve_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_SCORES_HALVE"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = env_tristate("STRATA_SCORES_HALVE");
     if (env >= 0) return env != 0;
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     int dev = 0;
@@ -2191,6 +2227,253 @@ bool scores_halve_on() {
     return ok[dev] == 1;
 }
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+namespace {
+
+// Opt-in default-OFF (`STRATA_QSA_INDEXER_INT8=1`) ROCm/HIP Wave32 INT8 pooled indexer
+// two-pass scoring hook (from `strata/kernels/qsa_indexer_int8_hip.cuh`).
+// When unset or != "1", `qsa_idx8_hip_config().enabled` is false and the default FP32 path runs unchanged.
+inline const qsa_idx8::QsaIndexerInt8Config& qsa_idx8_hip_config() noexcept {
+    static const qsa_idx8::QsaIndexerInt8Config cfg = qsa_idx8::qsa_indexer_int8_config_from_env();
+    return cfg;
+}
+
+#if defined(__HIPCC__)
+// Scatter rescored exact FP32 candidate scores back into a query's score row.
+__global__ void qsa_idx8_scatter_scores_kernel(const int32_t* __restrict__ candidate_ids,
+                                               const float* __restrict__ candidate_scores,
+                                               int64_t n_candidates,
+                                               int64_t n_blocks,
+                                               float* __restrict__ out_row) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t c = idx; c < n_candidates; c += stride) {
+        const int32_t blk_id = candidate_ids[c];
+        if (blk_id >= 0 && static_cast<int64_t>(blk_id) < n_blocks) {
+            out_row[blk_id] = candidate_scores[c];
+        }
+    }
+}
+
+static bool qsa_idx8_hip_device_ok(const qsa_idx8::QsaIndexerInt8Config& cfg) {
+    static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    if (ok[dev] == 0) {
+        cudaDeviceProp prop{};
+        ok[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.warpSize == 32 &&
+                   qsa_idx8::hip::qsa_indexer_int8_hip_should_run(cfg, prop.gcnArchName))
+                      ? 1
+                      : 2;
+        cudaGetLastError();
+    }
+    return ok[dev] == 1;
+}
+
+struct QsaIdx8HipWorkspace {
+    int device = -1;
+    int64_t cap_blocks = 0;
+    qsa_idx8::QsaIdxBlockInt8Fp16* d_pooled_int8 = nullptr;
+    qsa_idx8::hip::QsaIdxQueryInt8* d_q_int8 = nullptr;
+    float* d_eps = nullptr;
+    float* d_lower = nullptr;
+    float* d_upper = nullptr;
+    int32_t* d_cand_ids = nullptr;
+    int32_t* d_cand_count = nullptr;
+    float* d_cand_scores = nullptr;
+
+    void release() noexcept {
+        if (d_pooled_int8) { (void) cudaFree(d_pooled_int8); d_pooled_int8 = nullptr; }
+        if (d_q_int8)      { (void) cudaFree(d_q_int8);      d_q_int8 = nullptr; }
+        if (d_eps)         { (void) cudaFree(d_eps);         d_eps = nullptr; }
+        if (d_lower)       { (void) cudaFree(d_lower);       d_lower = nullptr; }
+        if (d_upper)       { (void) cudaFree(d_upper);       d_upper = nullptr; }
+        if (d_cand_ids)    { (void) cudaFree(d_cand_ids);    d_cand_ids = nullptr; }
+        if (d_cand_count)  { (void) cudaFree(d_cand_count);  d_cand_count = nullptr; }
+        if (d_cand_scores) { (void) cudaFree(d_cand_scores); d_cand_scores = nullptr; }
+        cap_blocks = 0;
+        device = -1;
+    }
+
+    ~QsaIdx8HipWorkspace() { release(); }
+
+    bool ensure(int dev, int64_t need_blocks) {
+        if (need_blocks <= 0) return false;
+        if (device == dev && cap_blocks >= need_blocks && d_pooled_int8 != nullptr && d_q_int8 != nullptr) {
+            return true;
+        }
+        release();
+        const size_t nb = static_cast<size_t>(need_blocks);
+        if (cudaMalloc(&d_pooled_int8, nb * sizeof(qsa_idx8::QsaIdxBlockInt8Fp16)) != cudaSuccess ||
+            cudaMalloc(&d_q_int8, sizeof(qsa_idx8::hip::QsaIdxQueryInt8)) != cudaSuccess ||
+            cudaMalloc(&d_eps, nb * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_lower, nb * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_upper, nb * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_cand_ids, nb * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_cand_count, sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&d_cand_scores, nb * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            release();
+            return false;
+        }
+        device = dev;
+        cap_blocks = need_blocks;
+        return true;
+    }
+};
+
+static bool qsa_block_scores_int8_hip(const float* pooled, const float* dead, const float* q_idx,
+                                      const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                      float* scores, void* stream, int64_t active_blocks) {
+    const qsa_idx8::QsaIndexerInt8Config& cfg = qsa_idx8_hip_config();
+    if (!cfg.enabled || !cfg.use_fp16_scale || nq <= 0 || max_blocks <= 0 ||
+        pooled == nullptr || dead == nullptr || q_idx == nullptr || steps == nullptr || scores == nullptr) {
+        return false;
+    }
+    if (!qsa_idx8_hip_device_ok(cfg)) return false;
+
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+        return false;   // HIP graph capture: fall back to capturable FP32 path
+    }
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+
+    static thread_local std::vector<int32_t> h_steps;
+    static thread_local std::vector<float> h_q_idx;
+    static thread_local std::vector<float> h_lower;
+    static thread_local QsaIdx8HipWorkspace ws;
+
+    h_steps.resize(static_cast<size_t>(nq) * static_cast<size_t>(kStepCount));
+    h_q_idx.resize(static_cast<size_t>(nq) * static_cast<size_t>(IDX_HEADS * IDX_DIM));
+    if (cudaMemcpyAsync(h_steps.data(), steps, h_steps.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaMemcpyAsync(h_q_idx.data(), q_idx, h_q_idx.size() * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+
+    int64_t max_nbid = 0;
+    for (int64_t qi = 0; qi < nq; ++qi) {
+        const int64_t n_bid = h_steps[static_cast<size_t>(qi) * kStepCount + kStepNBid];
+        if (n_bid > max_nbid) max_nbid = n_bid;
+    }
+    int64_t n_blocks = max_nbid < max_blocks ? max_nbid : max_blocks;
+    if (active_blocks > 0 && active_blocks < n_blocks) {
+        n_blocks = active_blocks;
+    }
+    if (n_blocks <= 0) return false;
+    if (!ws.ensure(dev, n_blocks)) return false;
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        std::fprintf(stderr, "qsa select: opt-in HIP Wave32 INT8 two-pass indexer active (STRATA_QSA_INDEXER_INT8=1)\n");
+    }
+
+    // Quantize pooled FP32 indexer keys -> QsaIdxBlockInt8Fp16 once for all queries in this call.
+    if (!qsa_idx8::hip::launch_qsa_idx8_quantize_blocks_fp16(cfg, pooled, n_blocks, ws.d_pooled_int8, st)) {
+        return false;
+    }
+
+    h_lower.resize(static_cast<size_t>(n_blocks));
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+
+    for (int64_t qi = 0; qi < nq; ++qi) {
+        const int32_t* step_q = h_steps.data() + static_cast<size_t>(qi) * kStepCount;
+        const int64_t n_kv = step_q[kStepNKv];
+        const int64_t n_bid = step_q[kStepNBid];
+        const int64_t width = step_q[kStepWidth];
+        const int64_t q_blocks = (n_bid < n_blocks) ? n_bid : n_blocks;
+        if (q_blocks <= 0 || n_kv <= width) continue;
+
+        int64_t top_k_blocks = (width + R - 1) / R;
+        if (top_k_blocks < 1) top_k_blocks = 1;
+        if (top_k_blocks > q_blocks) top_k_blocks = q_blocks;
+
+        qsa_idx8::hip::QsaIdxQueryInt8 h_q8{};
+        qsa_idx8::hip::prepare_query_int8_host(h_q_idx.data() + static_cast<size_t>(qi) * IDX_HEADS * IDX_DIM, h_q8);
+        if (cudaMemcpyAsync(ws.d_q_int8, &h_q8, sizeof(h_q8), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+
+        float* q_scores = scores + qi * max_blocks;
+        // Pass 1: Wave32 INT8 coarse scoring + rigorous error-bound enclosure [sc - eps, sc + eps].
+        if (!qsa_idx8::hip::launch_qsa_idx8_score_blocks(cfg, ws.d_pooled_int8, ws.d_q_int8, q_blocks,
+                                                         q_scores, ws.d_eps, ws.d_lower, ws.d_upper, nullptr, st)) {
+            return false;
+        }
+
+        if (cudaMemcpyAsync(h_lower.data(), ws.d_lower, static_cast<size_t>(q_blocks) * sizeof(float),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        for (int64_t b = 0; b < q_blocks; ++b) {
+            if (std::isnan(h_lower[static_cast<size_t>(b)])) h_lower[static_cast<size_t>(b)] = kNegInf;
+        }
+
+        auto kth_it = h_lower.begin() + static_cast<std::ptrdiff_t>(top_k_blocks - 1);
+        std::nth_element(h_lower.begin(), kth_it, h_lower.begin() + static_cast<std::ptrdiff_t>(q_blocks),
+                         [](float a, float b) { return a > b; });
+        const float t_lb = *kth_it;
+
+        if (cudaMemsetAsync(ws.d_cand_count, 0, sizeof(int32_t), st) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (!qsa_idx8::hip::launch_qsa_idx8_filter_candidates(cfg, ws.d_upper, q_blocks, t_lb, nullptr,
+                                                              ws.d_cand_ids, ws.d_cand_count,
+                                                              static_cast<int32_t>(q_blocks), st)) {
+            return false;
+        }
+
+        int32_t h_cand_count = 0;
+        if (cudaMemcpyAsync(&h_cand_count, ws.d_cand_count, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        const int64_t n_cand = (h_cand_count <= 0) ? 0
+                             : (static_cast<int64_t>(h_cand_count) > q_blocks ? q_blocks : static_cast<int64_t>(h_cand_count));
+
+        // Pass 2: Exact FP32 candidate rescore + scatter back into q_scores.
+        if (n_cand > 0) {
+            if (!qsa_idx8::hip::launch_qsa_idx8_rescore_candidates_fp32(
+                    cfg, pooled, q_idx + qi * IDX_HEADS * IDX_DIM, ws.d_cand_ids, n_cand, q_blocks,
+                    ws.d_cand_scores, nullptr, st)) {
+                return false;
+            }
+            constexpr uint32_t kScatterThreads = 256u;
+            const int64_t sblocks = (n_cand + kScatterThreads - 1) / kScatterThreads;
+            const uint32_t sgrid = (sblocks > 65535) ? 65535u : static_cast<uint32_t>(sblocks);
+            qsa_idx8_scatter_scores_kernel<<<dim3(sgrid), dim3(kScatterThreads), 0, st>>>(
+                ws.d_cand_ids, ws.d_cand_scores, n_cand, q_blocks, q_scores);
+        }
+    }
+
+    block_scores_tail_kernel<<<static_cast<unsigned>(nq), 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_block_scores (int8 hip): %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+#endif  // defined(__HIPCC__)
+
+}  // namespace
+#endif  // defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
@@ -2198,10 +2481,16 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }
+#if (defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)) && defined(__HIPCC__)
+    if (qsa_idx8_hip_config().enabled &&
+        qsa_block_scores_int8_hip(pooled, dead, q_idx, steps, nq, max_blocks, scores, stream, active_blocks)) {
+        return;
+    }
+#endif
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
-        static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
+        const bool rows_env = qsa_rows_env();
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
         if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
             const cudaStream_t st = (cudaStream_t) stream;
@@ -2299,7 +2588,7 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::fprintf(stderr, "qsa_block_scores_rows: unsupported geometry\n");
         std::exit(1);
     }
-    static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool early = scores_early_exit();
     block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,
                                                                                  max_blocks, scores, early, rows);
     const cudaError_t e = cudaGetLastError();
@@ -2567,24 +2856,24 @@ __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& d
     int e = h[255 - t];
     for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, e, o); if (lane >= o) e += y; }
     if (lane == 31) s_w[w] = e;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int add = 0;
     for (int i = 0; i < w; ++i) add += s_w[i];
     e += add;                                      // inclusive suffix sum of h from 255 down to r = 255 - t
     (void) x; (void) v;
     s_buf[255 - t] = e;                            // s_buf[r] = sum_{d >= r} h[d]
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     // the scan picks the largest d in 1..255 with above + sum_{d' >= d} h >= width, else 0
     __shared__ int s_best;
     if (t == 0) s_best = 0;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t >= 1 && above + s_buf[t] >= width) atomicMax(&s_best, t);
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int d = s_best;
     digit = d;
     above_out = above + (d == 255 ? 0 : s_buf[d + 1]);   // cells strictly above digit d (the scan's cum)
     if (d == 0) above_out = above + s_buf[1];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 }
 
 template <int P>
@@ -2622,7 +2911,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
         const uint32_t k = order_key(sc[b]);
         if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int s = 0;
     for (int w2 = 0; w2 < SP_W; ++w2) s += hist[w2][t];
     if (s) atomicAdd(&g_sp_hist[q][P][t], s);
@@ -2658,7 +2947,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __r
         eq += __shfl_xor_sync(0xffffffffu, eq, o);
     }
     if (lane == 0) { s_r[0][warp] = gt; s_r[1][warp] = eq; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         int g2 = 0, e2 = 0;
         for (int w2 = 0; w2 < SP_W; ++w2) { g2 += s_r[0][w2]; e2 += s_r[1][w2]; }
@@ -2716,7 +3005,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
         eq += __shfl_xor_sync(0xffffffffu, eq, o);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         int eb = s_eqb0, sb = s_sel0;
         for (int w2 = 0; w2 < SP_W; ++w2) {
@@ -2728,7 +3017,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
             eb += e2;
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int run_sel = s_gt[warp], run_eq = s_eq[warp];
     for (int64_t r0 = w0; r0 < w1; r0 += 32) {
         const int64_t b = r0 + lane;
@@ -2760,7 +3049,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
 
 bool topk_split_device() {
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
-    static const int env = [] { const char* v = std::getenv("STRATA_TOPK_SPLIT"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = env_tristate("STRATA_TOPK_SPLIT");
     if (env == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -2819,17 +3108,17 @@ __device__ __forceinline__ int ts_block_scan(int v, int* s_w) {   // exclusive s
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
     if (lane == 31) s_w[w] = x;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (w == 0) {
         int y = lane < TK_T / 32 ? s_w[lane] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) { const int z = __shfl_up_sync(0xffffffffu, y, o); if (lane >= o) y += z; }
         if (lane < TK_T / 32) s_w[lane] = y;   // inclusive warp totals
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int base = w > 0 ? s_w[w - 1] : 0;
     const int r = base + x - v;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     return r;
 }
 
@@ -2868,13 +3157,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     uint32_t prefix = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = t; i < 256; i += TK_T) hist[i] = 0;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         for (int i = t; i < ns; i += TK_T) {
             const uint32_t k = s_key[i];
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t == 0) {
             int cum = 0, d = 255;
             for (; d > 0; --d) {
@@ -2884,15 +3173,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
             s_digit = d;
             s_above = need - cum;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         need = s_above;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t lb = prefix;
     // 2. one read of every block: the candidates (key >= LB) and their cells
     if (t == 0) { s_cnt = 0; s_cells = 0; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int64_t b = t; b < nb; b += TK_T) {
         const int w = weight(b);
         if (w == 0) continue;
@@ -2903,7 +3192,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
             atomicAdd(&s_cells, w);
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int n = s_cnt;
     if (n > TS_CAP || s_cells < width) {   // the bound was too low or too high: the wide kernel takes this query
         if (t == 0) g_tk_fail[qi] = 1;
@@ -2915,13 +3204,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = t; i < 256; i += TK_T) hist[i] = 0;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         for (int i = t; i < n; i += TK_T) {
             const uint32_t k = s_key[i];
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], weight(s_idx[i]));
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
@@ -2931,10 +3220,10 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
             s_digit = d;
             s_above = cum;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t thr = prefix;
     const int eq_budget = (int) (width - above);
@@ -2942,7 +3231,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     int n2 = 1;
     while (n2 < n) n2 <<= 1;
     for (int i = n + t; i < n2; i += TK_T) { s_idx[i] = 0x7fffffff; s_key[i] = 0u; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int kk = 2; kk <= n2; kk <<= 1) {
         for (int j = kk >> 1; j > 0; j >>= 1) {
             for (int i = t; i < n2; i += TK_T) {
@@ -2956,7 +3245,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
                     }
                 }
             }
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
         }
     }
     // 5. the emit: cells above thr, and the first eq_budget cells at thr, in block order
@@ -2998,7 +3287,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
 // of the series (STRATA_SM75_PERF=1).  (As submitted in #2093 it was on for every CUDA card; same ids, but only measured
 // on an RTX 2080 Ti, so the other cards keep the wide kernel.)
 bool topk_sample_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_TOPK_SAMPLE"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = env_tristate("STRATA_TOPK_SAMPLE");
     if (env >= 0) return env != 0;
     static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
     int dev = 0;
@@ -3017,15 +3306,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    const bool old = topk_old_env();
     if (nq <= 0) return;
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
     // STRATA_QSA_CLUSTER=0: the one-CTA kernels below
-    static const bool cluster = [] {
-        const char* v = std::getenv("STRATA_QSA_CLUSTER");
-        return !v || std::atoi(v) != 0;
-    }();
+    static const bool cluster = env_default_on("STRATA_QSA_CLUSTER");
     if (cluster && !old && nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream))
         return;
 #endif
@@ -3105,14 +3391,30 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_SCORES_DX: 0 off, 1 on for any CUDA card; unset: on for compute capability 6.x (block_scores_dx_kernel).
-// `sms`: the device's multiprocessors (the grid: as many CTAs as fit on each).
+// STRATA_SCORES_DX: 0 off, 1 on for any CUDA or ROCm/HIP Wave32 card; unset: on for CUDA cc 6.x/7.0 only,
+// default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
+// `sms`: the device's multiprocessors / CUs (the grid: as many CTAs as fit on each).
 static bool scores_dx_device(int& sms) {
     static const int env = [] {
         const char* v = std::getenv("STRATA_SCORES_DX");
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (env <= 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    static thread_local int cached_device = -1, cached_sms = 0;
+    static thread_local bool wave32 = false;
+    if (dev != cached_device) {
+        cudaDeviceProp prop{};
+        wave32 = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.warpSize == 32;
+        cached_sms = wave32 ? prop.multiProcessorCount : 0;
+        cudaGetLastError();
+        cached_device = dev;
+    }
+    sms = cached_sms;
+    return wave32 && sms > 0;
+#else
     if (env == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -3129,56 +3431,107 @@ static bool scores_dx_device(int& sms) {
     }
     sms = cached_sms;
     return sms > 0 && (env > 0 || pascal);
+#endif
+}
+
+// Opt-in (default OFF, ΔKLD=0.0 when unset): PR #8527 NQ=16 single-pass block_scores_dx.
+static bool scores_dx_nq16_on() {
+    static const bool on = env_is_1("STRATA_SCORES_DX_NQ16");
+    return on;
 }
 
 template <int NQ>
-static void scores_dx_launch(const float* pooled, const float* q_idx, const int32_t* steps, int64_t max_blocks,
+static bool scores_dx_launch(const float* pooled, const float* q_idx, const int32_t* steps, int64_t max_blocks,
                              float* scores, int sms, cudaStream_t st) {
+    constexpr size_t kDxGfx1101MaxLdsBytes = 65536u;
     const size_t smem = (size_t) (DX_NB * DX_KS + NQ * IDX_HEADS * IDX_DIM + NQ * IDX_HEADS * DX_NB) * sizeof(float);
-    static thread_local int per_sm[64][9] = {};          // CTAs per multiprocessor, by device and NQ
+    const size_t total_lds = smem + sizeof(int64_t) * (size_t) NQ;   // dynamic dx_smem + static s_nbid[NQ]
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    // Explicit <= 64 KiB LDS guard for gfx1101 (NQ=16 uses 57,856 B dynamic + 128 B static = 57,984 B <= 65,536 B).
+    if (total_lds > kDxGfx1101MaxLdsBytes) return false;
+#endif
+    static thread_local int per_sm[64][17] = {};          // CTAs per multiprocessor, by device and NQ (1..8, 16)
     int dev = 0;
     cudaGetDevice(&dev);
     int& occ = per_sm[dev & 63][NQ];
-    if (occ == 0 && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, block_scores_dx_kernel<NQ>, DX_T, smem) !=
-                         cudaSuccess || occ < 1)) {
-        cudaGetLastError();
-        occ = 2;
+    if (occ == 0) {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.sharedMemPerBlock < total_lds) {
+            cudaGetLastError();
+            occ = -1;
+        }
+#else
+        if (smem > 49152) {
+            int max_smem = 0;
+            if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+                (size_t) max_smem < smem ||
+                cudaFuncSetAttribute(block_scores_dx_kernel<NQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+                cudaGetLastError();
+                occ = -1;
+            }
+        }
+#endif
+        if (occ == 0 && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, block_scores_dx_kernel<NQ>, DX_T, smem) !=
+                             cudaSuccess || occ < 1)) {
+            cudaGetLastError();
+            occ = 2;
+        }
     }
+    if (occ < 0) return false;
     const int64_t tiles = (max_blocks + DX_NB - 1) / DX_NB, want = (int64_t) occ * sms;
     const unsigned grid = (unsigned) (want < tiles ? want : tiles);
     block_scores_dx_kernel<NQ><<<grid, DX_T, smem, st>>>(pooled, q_idx, steps, max_blocks, scores);
+    return true;
 }
 
 static bool qsa_block_scores_dx(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                 int64_t nq, int64_t max_blocks, float* scores, void* stream) {
     int sms = 0;
-    if (nq < 1 || nq > MQ || !scores_dx_device(sms)) return false;
+    if (nq < 1 || (nq > MQ && !(nq == 2 * MQ && scores_dx_nq16_on())) || max_blocks <= 0 || !scores_dx_device(sms))
+        return false;
     const cudaStream_t st = (cudaStream_t) stream;
+    bool launched = false;
     switch (nq) {
-        case 1: scores_dx_launch<1>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 2: scores_dx_launch<2>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 3: scores_dx_launch<3>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 4: scores_dx_launch<4>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 5: scores_dx_launch<5>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 6: scores_dx_launch<6>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 7: scores_dx_launch<7>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        default: scores_dx_launch<8>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 1: launched = scores_dx_launch<1>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 2: launched = scores_dx_launch<2>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 3: launched = scores_dx_launch<3>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 4: launched = scores_dx_launch<4>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 5: launched = scores_dx_launch<5>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 6: launched = scores_dx_launch<6>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 7: launched = scores_dx_launch<7>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 8: launched = scores_dx_launch<8>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 16: launched = scores_dx_launch<16>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        default: return false;
     }
+    if (!launched) return false;
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (dx): %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
-#endif
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA card and capacity; unset: on for compute capability 6.x past the register
-// kernel's reach (GP100: 0.39 -> 0.04 ms per call at 300K cells; see block_topk_multi_hist_kernel)
+// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA or ROCm/HIP Wave32 card and capacity; unset: on for CUDA cc 6.x/7.0
+// past the register kernel's reach, default-OFF on ROCm/HIP (__HIP_PLATFORM_AMD__ / gfx1101) so default ΔKLD=0.0.
 static int topk_multi_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_TOPK_MULTI");
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    if (env <= 0) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return 0; }
+    static thread_local int cached_device = -1;
+    static thread_local int mode = 0;
+    if (dev != cached_device) {
+        cudaDeviceProp prop{};
+        mode = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.warpSize == 32) ? 1 : 0;
+        cudaGetLastError();
+        cached_device = dev;
+    }
+    return mode;
+#else
     if (env >= 0) return env != 0 ? 1 : 0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return 0; }
@@ -3193,6 +3546,7 @@ static int topk_multi_mode() {
         cached_device = dev;
     }
     return mode;
+#endif
 }
 
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -3214,24 +3568,17 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
-#endif
 
-// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  Outside the SM60 build (and on HIP)
-// these are the plain calls; the scratch is never asked for.
+// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells (PR #8516 + ROCm/HIP Wave32).
+// Opt-in default-OFF on ROCm/HIP (requires STRATA_TOPK_MULTI=1 / STRATA_SCORES_DX=1; ΔKLD=0.0 when off).
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
-#else
-    (void) nq;
-    return 0;
-#endif
 }
 
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    const bool old = topk_old_env();
     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s)) {
         const int mode = topk_multi_mode();
@@ -3239,20 +3586,15 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
             qsa_block_topk_multi(scores, steps, nq, max_blocks, cap, ids, stream, multi_scratch))
             return;
     }
-#else
-    (void) multi_scratch;
-#endif
     qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks);
 }
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R && scores_multi_on() &&
-        nq <= MQ && active_blocks <= 0 &&
+        (nq <= MQ || (nq == 2 * MQ && scores_dx_nq16_on())) && active_blocks <= 0 &&
         qsa_block_scores_dx(pooled, dead, q_idx, steps, nq, max_blocks, scores, stream))
         return;
-#endif
     qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
 }
 
@@ -3347,13 +3689,13 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
             a[s][3] = tf32_hi(r1 ? qb[8 * s + 4] : 0.f);
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int hi_nbid = 0;
     for (int i = 0; i < TC_QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
     for (int it = 0; it < TP1_ITER; ++it) {
         const int64_t b0 = ((int64_t) blockIdx.y * TP1_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
-        __syncthreads();                              // the previous tile's sK and red reads are done
+        STRATA_HIP_LDS_BARRIER();                              // the previous tile's sK and red reads are done
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -3361,7 +3703,7 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
             *reinterpret_cast<uint4*>(sK + r * TC_KS + c * 4) =
                 make_uint4(tf32_hi(v.x), tf32_hi(v.y), tf32_hi(v.z), tf32_hi(v.w));
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         float acc[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
@@ -3382,7 +3724,7 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
             red[h][gid + 8][c] = acc[n][2] > 0.0f ? acc[n][2] : 0.0f;
             red[h][gid + 8][c + 1] = acc[n][3] > 0.0f ? acc[n][3] : 0.0f;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         for (int e = t; e < TC_QT * TC_NB; e += 128) {
             const int r = e / TC_NB, c = e % TC_NB;
             const int64_t qi = q0 + r, b = b0 + c;
@@ -3406,7 +3748,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = t; i < 256; i += TPB_T) hist[i] = 0;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
         for (int i0 = 0; i0 < n; i0 += TPB_T) {       // the same trip count in every thread: whole warps match
             const int i = i0 + t;
@@ -3424,7 +3766,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
 #endif
             if (tail) atomicAdd(&hist[d], w_tail);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (warp == 0) {                              // the digit: lane l holds digits 8l .. 8l + 7
             int v[8], local = 0;
 #pragma unroll
@@ -3451,10 +3793,10 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
                 s_misc[1] = m ? csel : above + all - h0;   // digit 0: every cell of digits 1..255 is above it
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_misc[0] << shift;
         above = s_misc[1];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     return prefix;
 }
@@ -3502,7 +3844,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
         if (lane == 0) { s_hn[warp][0] = sh; s_hn[warp][1] = sl; }
         if (t == 0) { s_n = 0; s_bad = 0; }
         if (t < 8) s_cnt[t] = 0;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t == 0) {
             double a = 0.0, c = 0.0;
             for (int hh = 0; hh < IDX_HEADS; ++hh) {
@@ -3516,7 +3858,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
             s_P = __double2float_ru(P);
             s_Q = __double2float_ru(Q);
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     const float P = s_P, Q = s_Q;
     const int64_t nb = n_bid + 1;
@@ -3539,7 +3881,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
             }
             c_key[i] = k;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const int ks = (int) (2 * ((width + R * stride - 1) / (R * stride)) + 16);
         const uint32_t fk = tp_select(c_key, c_blk, ns, ks < ns ? ks : ns, true, n_bid, w_tail, hist, s_misc);
         if (fk != 0u) F = tp_key_float(fk);
@@ -3575,7 +3917,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
     }
     bad = __any_sync(0xffffffffu, bad);
     if (lane == 0) { s_wf[warp] = wf; s_e[warp] = emax; if (bad) s_bad = 1; }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         int W = 0;
         float E = 0.0f;
@@ -3583,7 +3925,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
         s_misc[0] = W;
         s_E = E;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const int n = s_n;
     full = full || s_bad != 0 || n > tp::kCandCap || s_misc[0] < width;
     if (!full) {
@@ -3602,7 +3944,7 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
                 if (p < tp::kResCap) ids[(qi * 8 + r) * tp::kResCap + p] = (int32_t) b;
             }
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
     }
     if (t == 0) {
         int tot = 0, mx = 0;
@@ -3645,7 +3987,7 @@ __global__ void __launch_bounds__(128) tp_rescore_kernel(const float* __restrict
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
     for (int i = t; i < IDX_HEADS * IDX_DIM; i += 128) sq[i] = q_idx[qi * IDX_HEADS * IDX_DIM + i];
     if (t < 8) s_cnt[t] = cnt[qi * 8 + t];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     int ntile = 0;
     for (int r = 0; r < 8; ++r) ntile = max(ntile, s_cnt[r]);
     const int row = (int) (qi % TC_QT);
@@ -3723,7 +4065,7 @@ __global__ void __launch_bounds__(128) tp_full_kernel(const float* __restrict__ 
     }
     if (t < TC_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
     int lo_nbid = 0x7fffffff, hi_nbid = 0;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     for (int i = 0; i < TC_QT; ++i) {
         if (q0 + i >= nq) break;
         lo_nbid = min(lo_nbid, s_nbid[i]);
@@ -3734,14 +4076,14 @@ __global__ void __launch_bounds__(128) tp_full_kernel(const float* __restrict__ 
         for (int it = 0; it < TC_ITER; ++it) {
             const int64_t b0 = (x * TC_ITER + it) * TC_NB;
             if (b0 >= reach || b0 >= hi_nbid) break;
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
             for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
                 const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
                 if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
                 *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
             }
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
             float acc[IDX_HEADS][4];
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
@@ -3819,7 +4161,7 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
     const int md = !sparse ? 0 : tiles[qi / TC_QT] != 0 ? 2 : mode[qi];   // a flagged tile: every block scored again
     const int64_t nb = n_bid + 1, words = (nb + 31) / 32;
     if (sparse) for (int64_t i = t; i < words; i += 256) tp_mark[i] = 0u;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     atomicAdd(&s_acc[0], dif);
     if (sparse && md == 1) {
         for (int r = 0; r < 8; ++r) {
@@ -3830,7 +4172,7 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
             }
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (sparse) {
         const float* s1 = scores + qi * max_blocks;
         const float* s3 = ref + qi * max_blocks;
@@ -3857,7 +4199,7 @@ __global__ void __launch_bounds__(256) tp_check_kernel(const float* __restrict__
         atomicAdd(&s_acc[4], kept_out);
         atomicMax(&s_ratio, __float_as_uint(ratio));
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         atomicAdd(&g_tp_stats[tp::kChkQueries], 1ull);
         if (s_acc[0]) atomicAdd(&g_tp_stats[tp::kChkIdQueries], 1ull);
@@ -3902,10 +4244,7 @@ bool qsa_two_pass_on() {
     return true;
 }
 bool qsa_two_pass_check_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SELECT_TWO_PASS_CHECK");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
+    static const bool on = env_is_1("STRATA_SELECT_TWO_PASS_CHECK");
     return on;
 }
 int64_t qsa_two_pass_min_blocks() {

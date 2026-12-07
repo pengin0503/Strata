@@ -12,7 +12,6 @@
 
 #include <cuda_runtime.h>
 
-#include <functional>
 #include <map>
 #include <memory>
 #include <string>

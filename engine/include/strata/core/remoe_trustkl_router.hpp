@@ -1,12 +1,10 @@
-#pragma once
+#ifndef STRATA_CORE_REMOE_TRUSTKL_ROUTER_HPP
+#define STRATA_CORE_REMOE_TRUSTKL_ROUTER_HPP
 
 // Wave O Package O2: ReMoE Trust-KL Router Adaptation & Temporal Locality Booster
 // Target repo path: engine/include/strata/core/remoe_trustkl_router.hpp
 // Target workload:  Qwen4-35B-A3B (40 layers x 128 experts, Top-8)
 // Target hardware:  AMD Radeon RX 7800 XT (gfx1101, Safe HIP Cap 14848 MiB) + Ryzen 7 9700X
-//
-// Reference: ReMoE (ICML 2026, arXiv:2605.27081) - Boosting Expert Reuse through
-// Router Fine-Tuning / Inference-Time Temporal Locality in Memory-Constrained MoE Inference.
 //
 // Safety invariants:
 //   1. Strictly opt-in, default OFF via env var STRATA_REMOE_TRUSTKL_ROUTER (only "1" enables).
@@ -16,15 +14,14 @@
 //        - Silver cap  : Delta-KLD <= 0.005 (SilverAcceptable)
 //        - Hard reject : Delta-KLD >  0.005 (Reject -> automatic backoff to 0.0)
 
+#include "strata/common/moe_hotset_and_trustkl.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
-#include <numeric>
 #include <string>
 #include <vector>
 
@@ -33,8 +30,8 @@ namespace core {
 
 inline constexpr const char* kRemoeTrustKlEnvVar = "STRATA_REMOE_TRUSTKL_ROUTER";
 inline constexpr double kRemoeGoldKldCap = 0.001;
-inline constexpr double kRemoeSilverKldCap = 0.005;
-inline constexpr double kRemoeHardRejectKld = 0.005;
+inline constexpr double kRemoeSilverKldCap = strata::common::TrustKlDynamicPruner::kDefaultKldCap;
+inline constexpr double kRemoeHardRejectKld = strata::common::TrustKlDynamicPruner::kDefaultKldCap;
 
 enum class TrustKlTier : uint8_t {
   Disabled = 0,
@@ -45,84 +42,49 @@ enum class TrustKlTier : uint8_t {
 
 inline const char* trust_kl_tier_name(TrustKlTier tier) noexcept {
   switch (tier) {
-    case TrustKlTier::Disabled:
-      return "Disabled";
-    case TrustKlTier::GoldAutoAccept:
-      return "GoldAutoAccept";
-    case TrustKlTier::SilverAcceptable:
-      return "SilverAcceptable";
-    case TrustKlTier::Reject:
-      return "Reject";
+    case TrustKlTier::Disabled: return "Disabled";
+    case TrustKlTier::GoldAutoAccept: return "GoldAutoAccept";
+    case TrustKlTier::SilverAcceptable: return "SilverAcceptable";
+    case TrustKlTier::Reject: return "Reject";
   }
   return "Unknown";
 }
 
 inline TrustKlTier classify_kld_tier(double delta_kld) noexcept {
-  if (!std::isfinite(delta_kld)) {
-    return TrustKlTier::Reject;
-  }
-  if (delta_kld < 0.0) {
-    return TrustKlTier::GoldAutoAccept;
-  }
-  if (delta_kld <= kRemoeGoldKldCap) {
-    return TrustKlTier::GoldAutoAccept;
-  }
-  if (delta_kld <= kRemoeSilverKldCap) {
-    return TrustKlTier::SilverAcceptable;
-  }
+  if (!std::isfinite(delta_kld)) return TrustKlTier::Reject;
+  if (delta_kld <= kRemoeGoldKldCap) return TrustKlTier::GoldAutoAccept;
+  if (delta_kld <= kRemoeSilverKldCap) return TrustKlTier::SilverAcceptable;
   return TrustKlTier::Reject;
 }
 
-// Strictly opt-in gate: only exact "1" enables. Unset, "0", or any other value -> disabled.
+// Strictly opt-in gate: only exact "1" enables (delegated to strata::common).
 inline bool is_remoe_trustkl_enabled_from_env() noexcept {
-  const char* val = std::getenv(kRemoeTrustKlEnvVar);
-  return (val != nullptr && std::strcmp(val, "1") == 0);
+  return strata::common::moe_env_flag_enabled(kRemoeTrustKlEnvVar);
 }
 
 struct RemoeTrustKlConfig {
   bool enabled = false;
   TrustKlTier target_tier = TrustKlTier::GoldAutoAccept;
-
-  // Raw temporal/VRAM-hotset bonus amplitude before Trust-KL damping.
   float raw_alpha_reuse = 0.18f;
-
-  // Trust-KL damping coefficient (lambda_kl) used to scale down alpha_reuse.
   double lambda_kl = 1.0;
-
-  // Dual-ascent learning rate for adaptive lambda_kl controller.
   double lambda_adapt_rate = 0.35;
-
-  // Hard cap on delta_kld; clamped strictly to <= kRemoeHardRejectKld (0.005).
   double kld_cap = kRemoeGoldKldCap;
-
-  // Safety margin below the tier cap to absorb floating-point rounding.
   double safety_margin = 0.98;
-
-  // Enable automatic Trust-KL damping; when false, violations hit Hard Reject Backoff.
   bool allow_damping = true;
-
-  // Maximum bisection steps when exact Trust-KL damping is needed.
   int max_bisect_iters = 24;
 
-  // Zero extra VRAM invariant: operates strictly in-place on router logits.
   static constexpr double extra_vram_mib() noexcept { return 0.0; }
 
   double effective_kld_cap() const noexcept {
-    double tier_cap = kRemoeGoldKldCap;
-    if (target_tier == TrustKlTier::Disabled) {
-      return 0.0;
-    } else if (target_tier == TrustKlTier::GoldAutoAccept) {
-      tier_cap = kRemoeGoldKldCap;
-    } else if (target_tier == TrustKlTier::SilverAcceptable) {
-      tier_cap = kRemoeSilverKldCap;
-    } else {
+    if (target_tier != TrustKlTier::GoldAutoAccept &&
+        target_tier != TrustKlTier::SilverAcceptable) {
       return 0.0;
     }
-    if (!std::isfinite(kld_cap) || kld_cap <= 0.0) {
-      return 0.0;
-    }
-    const double bounded = std::min(kld_cap, tier_cap);
-    return std::max(0.0, std::min(bounded, kRemoeHardRejectKld));
+    if (!std::isfinite(kld_cap) || kld_cap <= 0.0) return 0.0;
+    const double tier_cap = (target_tier == TrustKlTier::GoldAutoAccept)
+                                ? kRemoeGoldKldCap
+                                : kRemoeSilverKldCap;
+    return std::max(0.0, std::min({kld_cap, tier_cap, kRemoeHardRejectKld}));
   }
 
   static RemoeTrustKlConfig disabled() noexcept {
@@ -139,7 +101,6 @@ struct RemoeTrustKlConfig {
     cfg.enabled = enable;
     cfg.target_tier = TrustKlTier::GoldAutoAccept;
     cfg.raw_alpha_reuse = 0.16f;
-    cfg.lambda_kl = 1.0;
     cfg.kld_cap = kRemoeGoldKldCap;
     return cfg;
   }
@@ -149,20 +110,13 @@ struct RemoeTrustKlConfig {
     cfg.enabled = enable;
     cfg.target_tier = TrustKlTier::SilverAcceptable;
     cfg.raw_alpha_reuse = 0.38f;
-    cfg.lambda_kl = 1.0;
     cfg.kld_cap = kRemoeSilverKldCap;
     return cfg;
   }
 
   static RemoeTrustKlConfig from_env(TrustKlTier tier = TrustKlTier::GoldAutoAccept) noexcept {
-    const bool env_on = is_remoe_trustkl_enabled_from_env();
-    if (!env_on) {
-      return disabled();
-    }
-    if (tier == TrustKlTier::SilverAcceptable) {
-      return silver_preset(true);
-    }
-    return gold_preset(true);
+    if (!is_remoe_trustkl_enabled_from_env()) return disabled();
+    return (tier == TrustKlTier::SilverAcceptable) ? silver_preset(true) : gold_preset(true);
   }
 };
 
@@ -177,42 +131,28 @@ struct RouterStepResult {
 };
 
 inline bool has_non_finite_logits(const float* logits, std::size_t n) noexcept {
-  if (logits == nullptr) {
-    return n > 0;
-  }
+  if (logits == nullptr) return n > 0;
   for (std::size_t i = 0; i < n; ++i) {
-    if (!std::isfinite(logits[i])) {
-      return true;
-    }
+    if (!std::isfinite(logits[i])) return true;
   }
   return false;
 }
 
-// Numerically stable softmax log-probabilities in double precision.
 inline void compute_log_softmax(const float* logits, std::size_t n, std::vector<double>& log_probs) {
   log_probs.resize(n);
-  if (n == 0 || logits == nullptr) {
-    return;
-  }
+  if (n == 0 || logits == nullptr) return;
   double max_val = static_cast<double>(logits[0]);
   for (std::size_t i = 1; i < n; ++i) {
-    const double v = static_cast<double>(logits[i]);
-    if (v > max_val) {
-      max_val = v;
-    }
-  }
-  if (!std::isfinite(max_val)) {
-    const double uniform_lp = -std::log(static_cast<double>(n));
-    std::fill(log_probs.begin(), log_probs.end(), uniform_lp);
-    return;
+    max_val = std::max(max_val, static_cast<double>(logits[i]));
   }
   double sum_exp = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    sum_exp += std::exp(static_cast<double>(logits[i]) - max_val);
+  if (std::isfinite(max_val)) {
+    for (std::size_t i = 0; i < n; ++i) {
+      sum_exp += std::exp(static_cast<double>(logits[i]) - max_val);
+    }
   }
   if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) {
-    const double uniform_lp = -std::log(static_cast<double>(n));
-    std::fill(log_probs.begin(), log_probs.end(), uniform_lp);
+    std::fill(log_probs.begin(), log_probs.end(), -std::log(static_cast<double>(n)));
     return;
   }
   const double log_z = max_val + std::log(sum_exp);
@@ -221,13 +161,10 @@ inline void compute_log_softmax(const float* logits, std::size_t n, std::vector<
   }
 }
 
-// Exact KL divergence D_KL(P_base || Q_mod) = sum_e p_e * (log p_e - log q_e).
 inline double compute_exact_router_kld(const float* baseline_logits,
                                        const float* modified_logits,
                                        std::size_t num_experts) {
-  if (num_experts == 0 || baseline_logits == nullptr || modified_logits == nullptr) {
-    return 0.0;
-  }
+  if (num_experts == 0 || baseline_logits == nullptr || modified_logits == nullptr) return 0.0;
   if (has_non_finite_logits(baseline_logits, num_experts) ||
       has_non_finite_logits(modified_logits, num_experts)) {
     return std::numeric_limits<double>::infinity();
@@ -236,52 +173,32 @@ inline double compute_exact_router_kld(const float* baseline_logits,
   std::vector<double> log_q;
   compute_log_softmax(baseline_logits, num_experts, log_p);
   compute_log_softmax(modified_logits, num_experts, log_q);
-
   double kld = 0.0;
   for (std::size_t i = 0; i < num_experts; ++i) {
-    const double p = std::exp(log_p[i]);
-    kld += p * (log_p[i] - log_q[i]);
+    kld += std::exp(log_p[i]) * (log_p[i] - log_q[i]);
   }
-  if (!std::isfinite(kld)) {
-    return std::numeric_limits<double>::infinity();
-  }
-  return (kld < 0.0) ? 0.0 : kld;
+  return std::isfinite(kld) ? std::max(0.0, kld) : std::numeric_limits<double>::infinity();
 }
 
-// Exact KL divergence for additive bonus z_mod[e] = z_base[e] + alpha * bonus_mask[e].
-// Computed directly via log-probabilities p_base for O(E) evaluation during Trust-KL damping.
 inline double compute_exact_kld_for_alpha(const std::vector<double>& base_probs,
                                           const uint8_t* is_recent_or_vram_hot,
                                           std::size_t num_experts,
                                           double alpha) noexcept {
-  if (!std::isfinite(alpha)) {
-    return std::numeric_limits<double>::infinity();
-  }
+  if (!std::isfinite(alpha)) return std::numeric_limits<double>::infinity();
   if (alpha <= 0.0 || num_experts == 0 || is_recent_or_vram_hot == nullptr ||
       base_probs.size() < num_experts) {
     return 0.0;
   }
-  // D_KL(p || q(alpha)) = log(sum_e p_e * exp(alpha * m_e)) - alpha * sum_e p_e * m_e
-  // Since m_e in {0, 1}: let p_hot = sum_{m_e==1} p_e.
-  // Then sum_e p_e * exp(alpha * m_e) = (1 - p_hot) + p_hot * exp(alpha).
   double p_hot = 0.0;
   for (std::size_t e = 0; e < num_experts; ++e) {
-    if (is_recent_or_vram_hot[e] != 0) {
-      p_hot += base_probs[e];
-    }
+    if (is_recent_or_vram_hot[e] != 0) p_hot += base_probs[e];
   }
-  p_hot = std::max(0.0, std::min(1.0, p_hot));
-  if (p_hot <= 0.0 || p_hot >= 1.0) {
-    return 0.0;
-  }
-  // Numerically stable log((1 - p_hot) + p_hot * exp(alpha)) - alpha * p_hot
-  const double log_term =
-      alpha + std::log(p_hot + (1.0 - p_hot) * std::exp(-alpha));
-  const double kld = log_term - alpha * p_hot;
-  return (kld < 0.0) ? 0.0 : kld;
+  p_hot = std::clamp(p_hot, 0.0, 1.0);
+  if (p_hot <= 0.0 || p_hot >= 1.0) return 0.0;
+  const double log_term = alpha + std::log(p_hot + (1.0 - p_hot) * std::exp(-alpha));
+  return std::max(0.0, log_term - alpha * p_hot);
 }
 
-// Select top-k expert indices in descending logit order (deterministic tie-break by lower index).
 inline void select_topk_experts(const float* logits,
                                 std::size_t num_experts,
                                 std::size_t top_k,
@@ -301,10 +218,7 @@ inline void select_topk_experts(const float* logits,
                     out_indices.begin() + static_cast<std::ptrdiff_t>(k),
                     out_indices.end(),
                     [logits](uint16_t a, uint16_t b) {
-                      if (logits[a] != logits[b]) {
-                        return logits[a] > logits[b];
-                      }
-                      return a < b;
+                      return (logits[a] != logits[b]) ? (logits[a] > logits[b]) : (a < b);
                     });
   out_indices.resize(k);
 }
@@ -340,9 +254,6 @@ class RemoeTrustKlRouter {
     rejected_backoff_steps_ = 0;
   }
 
-  // Applies bounded temporal/VRAM-residency logit bonus IN-PLACE on `logits`:
-  //   bonus_e = alpha_eff * is_recent_or_vram_hot[e]
-  // Strictly enforces Fixed-Baseline Trust-KL tier caps and hard-reject backoff.
   RouterStepResult apply_in_place(float* logits,
                                   std::size_t num_experts,
                                   const uint8_t* is_recent_or_vram_hot,
@@ -353,17 +264,12 @@ class RemoeTrustKlRouter {
     if (!is_enabled() || logits == nullptr || is_recent_or_vram_hot == nullptr ||
         num_experts == 0 || !std::isfinite(config_.raw_alpha_reuse) ||
         config_.raw_alpha_reuse <= 0.0f) {
-      res.delta_kld_vs_fixed_baseline = 0.0;
-      res.applied_alpha = 0.0f;
       res.observed_tier = TrustKlTier::Disabled;
       ++total_steps_;
       return res;
     }
 
-    // Never perturb non-finite logits: back off cleanly with Delta-KLD = 0.0.
     if (has_non_finite_logits(logits, num_experts)) {
-      res.delta_kld_vs_fixed_baseline = 0.0;
-      res.applied_alpha = 0.0f;
       res.damped = true;
       res.rejected_and_backed_off = true;
       res.observed_tier = TrustKlTier::GoldAutoAccept;
@@ -377,11 +283,9 @@ class RemoeTrustKlRouter {
       lambda_kl_ = 1.0;
     }
 
-    // Snapshot unmodified fixed-baseline logits on host scratch (0 MiB VRAM).
     baseline_logits_.assign(logits, logits + num_experts);
     select_topk_experts(baseline_logits_.data(), num_experts, top_k, baseline_topk_);
 
-    // Compute exact fixed-baseline router probabilities.
     compute_log_softmax(baseline_logits_.data(), num_experts, base_log_probs_);
     base_probs_.resize(num_experts);
     for (std::size_t e = 0; e < num_experts; ++e) {
@@ -389,48 +293,40 @@ class RemoeTrustKlRouter {
     }
 
     const double hard_cap = std::min(config_.effective_kld_cap(), kRemoeHardRejectKld);
-    const double target_cap = hard_cap * std::max(0.5, std::min(1.0, config_.safety_margin));
+    const double target_cap = hard_cap * std::clamp(config_.safety_margin, 0.5, 1.0);
 
-    // Initial Trust-KL damped candidate alpha.
     double alpha = static_cast<double>(config_.raw_alpha_reuse);
     if (lambda_kl_ > 1.0) {
       alpha /= std::sqrt(lambda_kl_);
     }
 
-    double est_kld = compute_exact_kld_for_alpha(
+    const double est_kld = compute_exact_kld_for_alpha(
         base_probs_, is_recent_or_vram_hot, num_experts, alpha);
-
     const int bisect_iters = std::clamp(config_.max_bisect_iters, 1, 64);
     const double adapt_rate =
         (std::isfinite(config_.lambda_adapt_rate) && config_.lambda_adapt_rate >= 0.0)
             ? std::min(config_.lambda_adapt_rate, 10.0)
             : 0.35;
 
-    // If raw or initial damped alpha exceeds target_cap, bisect strictly into trust region.
     if (config_.allow_damping && est_kld > target_cap) {
       res.damped = true;
       double lo = 0.0;
       double hi = alpha;
       for (int iter = 0; iter < bisect_iters; ++iter) {
         const double mid = 0.5 * (lo + hi);
-        const double mid_kld = compute_exact_kld_for_alpha(
-            base_probs_, is_recent_or_vram_hot, num_experts, mid);
-        if (mid_kld <= target_cap) {
+        if (compute_exact_kld_for_alpha(base_probs_, is_recent_or_vram_hot, num_experts, mid) <= target_cap) {
           lo = mid;
         } else {
           hi = mid;
         }
       }
       alpha = lo;
-      // Adaptive dual ascent on lambda_kl to remember pressure across tokens.
       const double ratio = (target_cap > 0.0) ? std::min(10.0, est_kld / target_cap) : 10.0;
       lambda_kl_ = std::min(64.0, lambda_kl_ * (1.0 + adapt_rate * (ratio - 1.0)));
     } else if (lambda_kl_ > config_.lambda_kl) {
-      // Gentle relaxation back toward nominal lambda_kl when safely inside trust region.
       lambda_kl_ = std::max(config_.lambda_kl, lambda_kl_ * 0.96);
     }
 
-    // Apply in-place bonus to logits.
     const float applied_alpha_f = static_cast<float>(alpha);
     for (std::size_t e = 0; e < num_experts; ++e) {
       if (is_recent_or_vram_hot[e] != 0) {
@@ -438,13 +334,8 @@ class RemoeTrustKlRouter {
       }
     }
 
-    // Exact post-perturbation verification against unmodified fixed-baseline logits.
-    double exact_kld = compute_exact_router_kld(
-        baseline_logits_.data(), logits, num_experts);
-
-    // Hard Reject Guard: NEVER breach hard_cap or kRemoeHardRejectKld (0.005), or accept NaN/Inf.
+    double exact_kld = compute_exact_router_kld(baseline_logits_.data(), logits, num_experts);
     if (!std::isfinite(exact_kld) || exact_kld > hard_cap || exact_kld > kRemoeHardRejectKld) {
-      // Back off completely to unmodified baseline logits (Delta-KLD = 0.0).
       std::copy(baseline_logits_.begin(), baseline_logits_.end(), logits);
       exact_kld = 0.0;
       res.applied_alpha = 0.0f;
@@ -455,11 +346,8 @@ class RemoeTrustKlRouter {
       res.applied_alpha = applied_alpha_f;
     }
 
-    if (res.damped) {
-      ++damped_steps_;
-    }
+    if (res.damped) ++damped_steps_;
 
-    // Check if Top-K selection changed.
     select_topk_experts(logits, num_experts, top_k, modified_topk_);
     std::sort(baseline_topk_.begin(), baseline_topk_.end());
     std::sort(modified_topk_.begin(), modified_topk_.end());
@@ -470,9 +358,7 @@ class RemoeTrustKlRouter {
     res.observed_tier = classify_kld_tier(exact_kld);
 
     cumulative_kld_sum_ += exact_kld;
-    if (exact_kld > max_observed_kld_) {
-      max_observed_kld_ = exact_kld;
-    }
+    max_observed_kld_ = std::max(max_observed_kld_, exact_kld);
     ++total_steps_;
     return res;
   }
@@ -486,7 +372,6 @@ class RemoeTrustKlRouter {
   std::uint64_t damped_steps_ = 0;
   std::uint64_t rejected_backoff_steps_ = 0;
 
-  // Reusable host-only scratch buffers (0 MiB VRAM overhead).
   std::vector<float> baseline_logits_;
   std::vector<double> base_log_probs_;
   std::vector<double> base_probs_;
@@ -503,19 +388,10 @@ struct Qwen4SimParams {
   std::size_t num_experts = 128;
   std::size_t top_k = 8;
   std::size_t num_tokens = 128;
-
-  // RX 7800 XT (gfx1101) Safe HIP Cap = 14848 MiB.
-  // Out of 128 experts/layer (~3.6 MiB/expert Q4_K_M), ~72 experts/layer fit
-  // in the VRAM hotset LRU cache alongside attention, KV cache, and embeddings.
-  double safe_hip_cap_mib = 14848.0;
+  double safe_hip_cap_mib = static_cast<double>(strata::common::kWin11WddmVramCapMiB);
   std::size_t vram_hotset_per_layer = 72;
-
-  // MTP-off decode timing model (RX 7800 XT GDDR6 + PCIe 4.0 x16 DDR5 offload):
-  // Base GPU compute + VRAM-resident expert bandwidth per token (ms).
   double base_gpu_compute_ms_per_token = 14.5;
-  // Unhidden PCIe 4.0 H2D + DDR5 stall penalty per VRAM-miss expert (ms).
   double unhidden_miss_penalty_ms = 0.145;
-
   std::uint64_t seed = 20261206ULL;
 };
 
@@ -523,21 +399,16 @@ struct Qwen4SimMetrics {
   std::string mode_name;
   TrustKlTier observed_tier = TrustKlTier::Disabled;
   double extra_vram_mib = 0.0;
-
-  double step_expert_reuse_rate_pct = 0.0;   // Step-to-step overlap |E_t \cap E_{t-1}| / top_k
-  double reuse_uplift_pp = 0.0;              // +pp vs baseline
-  double reuse_uplift_rel_pct = 0.0;         // +% relative vs baseline
-
-  double vram_hit_rate_pct = 0.0;            // % of active experts already in VRAM hotset
-  double vram_hit_uplift_pp = 0.0;           // +pp vs baseline
-
-  double mean_delta_kld = 0.0;               // Mean exact Delta-KLD vs fixed baseline
-  double max_delta_kld = 0.0;                // Max per-token/layer Delta-KLD vs fixed baseline
-
-  double projected_tpot_ms = 0.0;            // Projected ms/token (MTP-off)
-  double projected_decode_tok_s = 0.0;       // Projected tok/s (MTP-off)
-  double projected_speedup_x = 1.0;          // Speedup multiple vs unmodified baseline
-
+  double step_expert_reuse_rate_pct = 0.0;
+  double reuse_uplift_pp = 0.0;
+  double reuse_uplift_rel_pct = 0.0;
+  double vram_hit_rate_pct = 0.0;
+  double vram_hit_uplift_pp = 0.0;
+  double mean_delta_kld = 0.0;
+  double max_delta_kld = 0.0;
+  double projected_tpot_ms = 0.0;
+  double projected_decode_tok_s = 0.0;
+  double projected_speedup_x = 1.0;
   std::uint64_t total_router_calls = 0;
   std::uint64_t damped_calls = 0;
   std::uint64_t rejected_backoffs = 0;
@@ -545,7 +416,6 @@ struct Qwen4SimMetrics {
 
 namespace detail {
 
-// Deterministic SplitMix64 PRNG for reproducible simulation across compilers/platforms.
 class SplitMix64 {
  public:
   explicit SplitMix64(std::uint64_t seed) noexcept : state_(seed) {}
@@ -561,7 +431,6 @@ class SplitMix64 {
     return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
   }
 
-  // Box-Muller standard normal N(0, 1).
   double next_normal() noexcept {
     const double u1 = std::max(1e-12, next_uniform01());
     const double u2 = next_uniform01();
@@ -572,72 +441,46 @@ class SplitMix64 {
   std::uint64_t state_;
 };
 
-// Simple per-layer LRU cache modeling the VRAM hotset (capacity = vram_hotset_per_layer).
+// Delegated to strata::common::MiraHotStageCache (100% HOT, threshold=1 => pure LRU).
 class LayerVramLruCache {
  public:
   LayerVramLruCache(std::size_t num_experts, std::size_t capacity)
-      : num_experts_(num_experts),
-        capacity_(std::min(capacity, num_experts)),
-        resident_(num_experts, 0),
-        last_used_(num_experts, 0) {
-    // Warm-start cache with experts [0 .. capacity - 1] (most popular static warmset).
-    for (std::size_t e = 0; e < capacity_; ++e) {
-      resident_[e] = 1;
-      last_used_[e] = static_cast<std::uint64_t>(capacity_ - e);
+      : cache_(1u,
+               static_cast<std::uint32_t>(num_experts),
+               1.0,
+               1u,
+               static_cast<std::uint32_t>(std::min(capacity, num_experts))) {
+    const std::size_t cap = std::min(capacity, num_experts);
+    for (std::size_t i = cap; i > 0; --i) {
+      cache_.seed_hot(0u, static_cast<std::uint32_t>(i - 1));
     }
-    tick_ = static_cast<std::uint64_t>(capacity_ + 1);
   }
 
   bool is_resident(std::size_t expert_id) const noexcept {
-    return expert_id < num_experts_ && resident_[expert_id] != 0;
+    if (expert_id >= cache_.n_experts()) return false;
+    return cache_.is_resident(0u, static_cast<std::uint32_t>(expert_id));
   }
 
-  // Touch an active expert; returns true if VRAM hit, false if miss (and inserts via LRU).
-  bool access(std::size_t expert_id) noexcept {
-    if (expert_id >= num_experts_ || capacity_ == 0) {
-      return false;
-    }
-    ++tick_;
-    if (resident_[expert_id] != 0) {
-      last_used_[expert_id] = tick_;
-      return true;
-    }
-    // Evict least-recently-used resident expert.
-    std::size_t victim = num_experts_;
-    std::uint64_t oldest_tick = std::numeric_limits<std::uint64_t>::max();
-    for (std::size_t e = 0; e < num_experts_; ++e) {
-      if (resident_[e] != 0 && last_used_[e] < oldest_tick) {
-        oldest_tick = last_used_[e];
-        victim = e;
-      }
-    }
-    if (victim < num_experts_) {
-      resident_[victim] = 0;
-    }
-    resident_[expert_id] = 1;
-    last_used_[expert_id] = tick_;
-    return false;
+  bool access(std::size_t expert_id) {
+    if (expert_id >= cache_.n_experts()) return false;
+    const auto out = cache_.access(0u, static_cast<std::uint32_t>(expert_id));
+    return out == strata::common::MiraHotStageCache::AccessOutcome::HitHot ||
+           out == strata::common::MiraHotStageCache::AccessOutcome::HitStage ||
+           out == strata::common::MiraHotStageCache::AccessOutcome::PromotedToHot;
   }
 
  private:
-  std::size_t num_experts_;
-  std::size_t capacity_;
-  std::vector<uint8_t> resident_;
-  std::vector<std::uint64_t> last_used_;
-  std::uint64_t tick_ = 0;
+  strata::common::MiraHotStageCache cache_;
 };
 
 }  // namespace detail
 
-// Runs a single mode (Baseline, Gold, or Silver) on identical deterministic Qwen4-35B-A3B
-// 40-layer x 128-expert x 128-token router logit trajectories.
 inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& params,
                                                        const RemoeTrustKlConfig& config,
                                                        const std::string& mode_name,
                                                        const Qwen4SimMetrics* baseline_ref = nullptr) {
   detail::SplitMix64 rng(params.seed);
 
-  // Per-layer static Zipfian popularity prior + AR(1) temporal topic state.
   std::vector<std::vector<float>> base_prior(
       params.num_layers, std::vector<float>(params.num_experts, 0.0f));
   std::vector<std::vector<float>> topic_state(
@@ -645,7 +488,6 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
 
   for (std::size_t l = 0; l < params.num_layers; ++l) {
     for (std::size_t e = 0; e < params.num_experts; ++e) {
-      // Mild power-law popularity skew typical of Qwen MoE routers.
       const double rank_bias = -0.35 * std::log(1.0 + static_cast<double>(e) / 16.0);
       base_prior[l][e] = static_cast<float>(rank_bias + 0.12 * rng.next_normal());
       topic_state[l][e] = static_cast<float>(0.45 * rng.next_normal());
@@ -658,12 +500,9 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
     vram_caches.emplace_back(params.num_experts, params.vram_hotset_per_layer);
   }
 
-  // Previous-token active experts per layer (lag-1 temporal locality).
   std::vector<std::vector<uint8_t>> prev_active(
       params.num_layers, std::vector<uint8_t>(params.num_experts, 0));
-
   RemoeTrustKlRouter router(config);
-
   std::vector<float> logits(params.num_experts, 0.0f);
   std::vector<uint8_t> hot_mask(params.num_experts, 0);
   std::vector<uint16_t> selected;
@@ -679,30 +518,21 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
 
   for (std::size_t t = 0; t < params.num_tokens; ++t) {
     for (std::size_t l = 0; l < params.num_layers; ++l) {
-      // Advance correlated hidden-state topic vector and synthesize router logits.
       for (std::size_t e = 0; e < params.num_experts; ++e) {
         topic_state[l][e] =
             kArRho * topic_state[l][e] + kInnovationStd * static_cast<float>(rng.next_normal());
         logits[e] = base_prior[l][e] + topic_state[l][e] +
                     kTokenNoiseStd * static_cast<float>(rng.next_normal());
-
-        // Indicator: 1 if expert was selected at t-1 OR is currently VRAM-resident.
         hot_mask[e] = (prev_active[l][e] != 0 || vram_caches[l].is_resident(e)) ? 1 : 0;
       }
 
-      // Apply ReMoE Trust-KL router bias in-place (no-op when disabled).
       (void)router.apply_in_place(logits.data(), params.num_experts, hot_mask.data(), params.top_k);
-
-      // Top-8 expert selection.
       select_topk_experts(logits.data(), params.num_experts, params.top_k, selected);
 
-      // Measure step-to-step expert reuse (for t >= 1) and VRAM cache hits.
       if (t > 0) {
         total_reuse_slots += params.top_k;
         for (uint16_t eid : selected) {
-          if (prev_active[l][eid] != 0) {
-            ++total_reused_experts;
-          }
+          if (prev_active[l][eid] != 0) ++total_reused_experts;
         }
       }
 
@@ -710,9 +540,7 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
       for (uint16_t eid : selected) {
         prev_active[l][eid] = 1;
         ++total_expert_slots;
-        if (vram_caches[l].access(eid)) {
-          ++total_vram_hits;
-        }
+        if (vram_caches[l].access(eid)) ++total_vram_hits;
       }
     }
   }
@@ -726,22 +554,18 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
   m.total_router_calls = router.total_steps();
   m.damped_calls = router.damped_steps();
   m.rejected_backoffs = router.rejected_backoff_steps();
-
   m.step_expert_reuse_rate_pct =
       (total_reuse_slots > 0)
-          ? (100.0 * static_cast<double>(total_reused_experts) /
-             static_cast<double>(total_reuse_slots))
+          ? (100.0 * static_cast<double>(total_reused_experts) / static_cast<double>(total_reuse_slots))
           : 0.0;
   m.vram_hit_rate_pct =
       (total_expert_slots > 0)
-          ? (100.0 * static_cast<double>(total_vram_hits) /
-             static_cast<double>(total_expert_slots))
+          ? (100.0 * static_cast<double>(total_vram_hits) / static_cast<double>(total_expert_slots))
           : 0.0;
 
   const double misses_per_token =
       (params.num_tokens > 0)
-          ? (static_cast<double>(total_expert_slots - total_vram_hits) /
-             static_cast<double>(params.num_tokens))
+          ? (static_cast<double>(total_expert_slots - total_vram_hits) / static_cast<double>(params.num_tokens))
           : 0.0;
   m.projected_tpot_ms =
       params.base_gpu_compute_ms_per_token + misses_per_token * params.unhidden_miss_penalty_ms;
@@ -755,11 +579,6 @@ inline Qwen4SimMetrics run_qwen4_remoe_simulation_mode(const Qwen4SimParams& par
             : 0.0;
     m.vram_hit_uplift_pp = m.vram_hit_rate_pct - baseline_ref->vram_hit_rate_pct;
     m.projected_speedup_x = m.projected_decode_tok_s / baseline_ref->projected_decode_tok_s;
-  } else {
-    m.reuse_uplift_pp = 0.0;
-    m.reuse_uplift_rel_pct = 0.0;
-    m.vram_hit_uplift_pp = 0.0;
-    m.projected_speedup_x = 1.0;
   }
 
   return m;
@@ -785,3 +604,5 @@ inline Qwen4SimComparison run_qwen4_remoe_comparison(
 
 }  // namespace core
 }  // namespace strata
+
+#endif  // STRATA_CORE_REMOE_TRUSTKL_ROUTER_HPP

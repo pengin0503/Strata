@@ -554,20 +554,8 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _file_words(exc: BaseException) -> str:
-    try:
-        from strata_control import longpath
-    except ImportError:
-        return f"local file operation failed ({type(exc).__name__})"
-    return longpath.file_words(exc)
-
-
-def _error(message: str, code: int, machine: bool = False) -> int:
-    if machine:
-        print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": message}}))
-    else:
-        print(f"strata: {message}", file=sys.stderr)
-    return code
+_file_words = monitor_commands.file_words
+_error = monitor_commands.cli_error
 
 
 def _success(payload: dict, *, machine: bool, human: str | None = None) -> int:

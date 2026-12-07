@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -314,6 +315,193 @@ int main() {
         run_hetero(110, 240);   // STRATA_KV_GROW_FLOOR > top_init multi-cycle
     }
 
+    // ---- Wave T3: opt-in default-OFF flags (STRATA_KV_GROW_REFILL_HETERO / STRATA_KV_GROW_HOLD) ----
+    {
+        CHECK(!kv_grow_parse_env_flag(nullptr));
+        CHECK(!kv_grow_parse_env_flag(""));
+        CHECK(!kv_grow_parse_env_flag("0"));
+        CHECK(!kv_grow_parse_env_flag("00"));
+        CHECK(!kv_grow_parse_env_flag("false"));
+        CHECK(kv_grow_parse_env_flag("1"));
+        CHECK(kv_grow_parse_env_flag("2"));
+        CHECK(kv_grow_parse_env_flag("-1"));
+
+        const KvGrowOptInConfig def;
+        CHECK(!def.refill_hetero && !def.hold);
+        const KvGrowOptInConfig env_cfg = kv_grow_opt_in_from_env();
+        CHECK(env_cfg.refill_hetero == kv_grow_parse_env_flag(std::getenv("STRATA_KV_GROW_REFILL_HETERO")));
+        CHECK(env_cfg.hold == kv_grow_parse_env_flag(std::getenv("STRATA_KV_GROW_HOLD")));
+        if (std::getenv("STRATA_KV_GROW_REFILL_HETERO") == nullptr) CHECK(!env_cfg.refill_hetero);
+        if (std::getenv("STRATA_KV_GROW_HOLD") == nullptr) CHECK(!env_cfg.hold);
+    }
+
+    // ---- Wave T3: STRATA_KV_GROW_HOLD=1 (issue #1128, commit 56ae98d) ----
+    {
+        // Issue #1128 repro: 127,557-token parked conversation + 204-token short request on 131,072-cell K/V
+        // Default OFF: trims 131072 -> 8192 cells
+        const KvTrimTargetDecision off_d = kv_grow_trim_target(204 + 256, 131072, 8192, 128, 933, false, 127557);
+        CHECK(off_d.want_cells == 460);
+        CHECK(off_d.target_cells == 8192);
+        CHECK(off_d.should_trim);
+
+        // Opt-in ON (STRATA_KV_GROW_HOLD=1): holds 127557 + 256 = 127813 -> target 131072 -> skips trim!
+        const KvTrimTargetDecision on_d = kv_grow_trim_target(204 + 256, 131072, 8192, 128, 933, true, 127557);
+        CHECK(on_d.want_cells == 127557 + 256);
+        CHECK(on_d.target_cells == 131072);
+        CHECK(!on_d.should_trim);
+
+        // Opt-in ON when K/V grew past parked length by >= 2 steps (e.g. 163840 vs 131072): trims down to 131072 only
+        const KvTrimTargetDecision on_partial = kv_grow_trim_target(204 + 256, 163840, 8192, 128, 933, true, 127557);
+        CHECK(on_partial.target_cells == 131072);
+        CHECK(on_partial.should_trim);
+
+        // Opt-in ON with longest_parked_tokens == 0 (e.g. RAM admission refused parking): trims normally to req_cells
+        const KvTrimTargetDecision no_park = kv_grow_trim_target(53 + 256, 131072, 8192, 128, 933, true, 0);
+        CHECK(no_park.want_cells == 309);
+        CHECK(no_park.target_cells == 8192);
+        CHECK(no_park.should_trim);
+
+        // Hysteresis boundary (target + 2 * step) and empty band (kv_lo >= kv_top) + max_context clamp
+        CHECK(!kv_grow_trim_target(100, 8192 + 2 * 8192 - 1, 8192, 128, 200, false).should_trim);
+        CHECK(kv_grow_trim_target(100, 8192 + 2 * 8192, 8192, 128, 200, false).should_trim);
+        CHECK(!kv_grow_trim_target(100, 131072, 8192, 200, 200, false).should_trim);
+        const KvTrimTargetDecision clamped = kv_grow_trim_target(100, 131072, 8192, 128, 200, true, 131000, 256, 131072);
+        CHECK(clamped.target_cells == 131072 && !clamped.should_trim);
+        const KvTrimTargetDecision bad_step = kv_grow_trim_target(100, 65536, 0, 128, 200, true, 10000);
+        CHECK(!bad_step.should_trim && bad_step.target_cells == 65536);
+    }
+
+    // ---- Wave T3: PR #8212 kvg_trim heterogeneous refill planning (STRATA_KV_GROW_REFILL_HETERO=1) ----
+    {
+        // Heterogeneous Qwen4-35B-A3B UD-IQ2_S style layout:
+        // Front slots [0..3]: small L00 (1,073,152 B = 1.023 MiB)
+        // Front slot  [4]:    mid   L24 (1,122,304 B = 1.070 MiB)
+        // Tail slots  [5..7]: large L39 (1,253,376 B = 1.195 MiB), kv_top = 5, total_slots = 8
+        constexpr uint64_t kSmall = 1073152;
+        constexpr uint64_t kMid = 1122304;
+        constexpr uint64_t kLarge = 1253376;
+        const std::vector<uint64_t> rooms = {kSmall, kSmall, kSmall, kSmall, kMid, kLarge, kLarge, kLarge};
+        // Experts:
+        // 0..3: L00 small (kSmall); 4: L00 adaptive-swap replacement (kSmall); 5: L24 mid (kMid);
+        // 6..8: L39 large (kLarge) evicted to RAM during post-64K kvg_ensure!
+        const std::vector<uint64_t> blobs = {kSmall, kSmall, kSmall, kSmall, kSmall, kMid, kLarge, kLarge, kLarge};
+        // Post-64K state after kvg_ensure reclaimed [1..4) and moved small experts into large tail slots [5..7]:
+        // - expert 0 still resident in front slot 0
+        // - expert 1 moved 1 -> 5 (still in slot 5)
+        // - expert 2 moved 2 -> 6, then adaptive tier swapped expert 4 (same-layer L00) into slot 6!
+        // - expert 3 moved 3 -> 7 (still in slot 7)
+        // - experts 2, 5, 6, 7, 8 are evicted (-1); profile ranks large L39 experts (6, 7, 8) hottest first!
+        const std::vector<int32_t> host_res = {0, 5, -1, 7, 6, -1, -1, -1, -1};
+        const std::vector<KvGrowMove> moves = {
+            {1, 1, 5},
+            {2, 2, 6},
+            {3, 3, 7},
+        };
+        const std::vector<int32_t> profile = {6, 7, 8, 5, 2};
+        auto slot_room = [&](int32_t s) -> uint64_t { return rooms[(size_t) s]; };
+        auto blob_bytes = [&](int32_t e) -> uint64_t { return blobs[(size_t) e]; };
+
+        // Default OFF (hetero_enabled=false): reproduces legacy behavior (0 undos, 0 large L39 refills!)
+        const KvTrimRefillPlan plan_off = kv_trim_plan_refill(1, 5, 5, 8, moves, host_res, profile,
+                                                              slot_room, blob_bytes, false);
+        CHECK(plan_off.undo_moves.empty());
+        CHECK(plan_off.kept_moves.size() == moves.size());
+        // Slot 1 (kSmall) skips 6,7,8,5 and picks expert 2 (advancing pi to end of profile!), so slots 2,3,4 get 0!
+        CHECK(plan_off.fills.size() == 1);
+        CHECK(plan_off.fills[0].expert == 2 && plan_off.fills[0].slot == 1);
+
+        // Opt-in ON (STRATA_KV_GROW_REFILL_HETERO=1): undoes all 3 moves (including adaptive replacement exp 4!),
+        // reopens all 3 large tail slots [5, 6, 7], sorts refill_slots ascending (slot 4 kMid, then 5,6,7 kLarge),
+        // and refills 100% of evicted upper-layer experts (5 -> slot 4; 6,7,8 -> slots 5,6,7)!
+        const KvTrimRefillPlan plan_on = kv_trim_plan_refill(1, 5, 5, 8, moves, host_res, profile,
+                                                             slot_room, blob_bytes, true);
+        CHECK(plan_on.undo_moves.size() == 3);
+        CHECK(plan_on.kept_moves.empty());
+        // Verify adaptive-tier replacement (expert 4 occupying slot 6) is restored to slot 2
+        bool found_adaptive_undo = false;
+        for (const KvGrowMove& u : plan_on.undo_moves) {
+            if (u.src == 2 && u.dst == 6 && u.expert == 4) found_adaptive_undo = true;
+        }
+        CHECK(found_adaptive_undo);
+        // refill_slots sorted by ascending byte capacity: slot 4 (kMid) before tail slots 5, 6, 7 (kLarge)
+        CHECK(plan_on.refill_slots.size() == 4);
+        CHECK(plan_on.refill_slots[0] == 4);
+        CHECK(slot_room(plan_on.refill_slots[0]) == kMid);
+        CHECK(slot_room(plan_on.refill_slots[1]) == kLarge);
+        CHECK(slot_room(plan_on.refill_slots[2]) == kLarge);
+        CHECK(slot_room(plan_on.refill_slots[3]) == kLarge);
+        // All 4 slots filled: expert 5 (kMid) in slot 4, and all 3 L39 experts (6, 7, 8) in tail slots!
+        CHECK(plan_on.fills.size() == 4);
+        CHECK(plan_on.fills[0].expert == 5 && plan_on.fills[0].slot == 4);
+        CHECK(plan_on.fills[1].expert == 6 && plan_on.fills[2].expert == 7 && plan_on.fills[3].expert == 8);
+
+        // Partial trim: reclaiming only [2..4) keeps move {1, 1, 5} intact in kept_moves
+        const KvTrimRefillPlan partial = kv_trim_plan_refill(2, 4, 5, 8, moves, host_res, profile,
+                                                             slot_room, blob_bytes, true);
+        CHECK(partial.undo_moves.size() == 2);
+        CHECK(partial.kept_moves.size() == 1 && partial.kept_moves[0].src == 1 && partial.kept_moves[0].dst == 5);
+        CHECK(partial.fills.size() == 2);
+        CHECK(partial.fills[0].expert == 6 && partial.fills[1].expert == 7);
+
+        // Uniform-layer model with hetero ON: dst_room == src_room -> 0 wasted D2D undo copies, still refills all slots
+        const std::vector<uint64_t> uni_rooms(6, kSmall);
+        const std::vector<uint64_t> uni_blobs(6, kSmall);
+        const std::vector<int32_t> uni_res = {0, -1, -1, 3, 4, 5};
+        const std::vector<KvGrowMove> uni_moves = {{4, 1, 4}, {5, 2, 5}};
+        const std::vector<int32_t> uni_prof = {1, 2};
+        const KvTrimRefillPlan uni_plan = kv_trim_plan_refill(
+            1, 3, 3, 6, uni_moves, uni_res, uni_prof,
+            [&](int32_t s) { return uni_rooms[(size_t) s]; },
+            [&](int32_t e) { return uni_blobs[(size_t) e]; }, true);
+        CHECK(uni_plan.undo_moves.empty());
+        CHECK(uni_plan.fills.size() == 2);
+        CHECK(uni_plan.fills[0].expert == 1 && uni_plan.fills[1].expert == 2);
+
+        // Two-phase trim with retreated tail [top1, top0) = [5, 7) reclaimed alongside front [1, 2):
+        // Tail slots 5 and 6 were unmapped (not occupied), so they enter refill_slots directly without duplicates.
+        const std::vector<int32_t> res_2phase = {0, -1, -1, 7, -1, -1, -1, -1, -1};
+        const KvTrimRefillPlan plan_2p = kv_trim_plan_refill(1, 2, 5, 8, {}, res_2phase, profile,
+                                                             slot_room, blob_bytes, true, 5, 7);
+        CHECK(plan_2p.refill_slots.size() == 3);
+        CHECK(plan_2p.refill_slots[0] == 1);  // kSmall first, then kLarge (5, 6)
+        CHECK(plan_2p.fills.size() == 3);
+        CHECK(plan_2p.fills[0].expert == 2 && plan_2p.fills[0].slot == 1);
+        CHECK(plan_2p.fills[1].expert == 6 && plan_2p.fills[2].expert == 7);
+    }
+
+    // ---- Wave T3: PR #8212 elastic adaptive tier arming & zero-overhead live residency gating ----
+    {
+        // Default OFF (hetero_enabled=false): never arms when all_experts_resident == true
+        CHECK(!kv_grow_may_evict_experts(true, true, true, false, false));
+        CHECK(!kv_grow_may_evict_experts(true, false, false, true, false));
+        CHECK(kv_grow_may_evict_experts(false, false, false, false, false));
+
+        // Opt-in ON (STRATA_KV_GROW_REFILL_HETERO=1): arms when kv_grow_from_cache or xcache_segmented
+        CHECK(kv_grow_may_evict_experts(true, true, true, false, true));
+        CHECK(kv_grow_may_evict_experts(true, false, false, true, true));
+        CHECK(!kv_grow_may_evict_experts(true, true, false, false, true));   // new-VRAM-only kv_grow cannot evict
+        CHECK(!kv_grow_may_evict_experts(true, false, false, false, true));  // static 100% resident
+
+        // Live residency check
+        const std::vector<int32_t> all_in = {0, 1, 2, 3};
+        const std::vector<int32_t> one_out = {0, -1, 2, 3};
+        CHECK(kv_grow_all_resident_now(nullptr, 0));
+        CHECK(kv_grow_all_resident_now(all_in.data(), all_in.size()));
+        CHECK(!kv_grow_all_resident_now(one_out.data(), one_out.size()));
+
+        // Zero-overhead gating when 100% resident, auto-engage on spill
+        CHECK(!kv_grow_should_run_adapt(true, true, true));   // armed + 100% resident -> 0% overhead
+        CHECK(kv_grow_should_run_adapt(true, false, true));   // armed + evicted -> adaptive tier active!
+        CHECK(!kv_grow_should_run_adapt(false, false, true)); // not armed -> off
+        CHECK(kv_grow_should_run_adapt(true, true, false));   // default OFF preserves legacy `armed` behavior
+
+        // --expert-profile-save guard: don't overwrite profile on short-context-only sessions with 0 heat
+        CHECK(!kv_grow_should_save_profile(true, true, false, true));  // 100% resident + 0 heat -> skip overwrite
+        CHECK(kv_grow_should_save_profile(true, true, true, true));    // had post-peak heat then trimmed -> save
+        CHECK(kv_grow_should_save_profile(true, false, false, true));  // currently evicted -> save
+        CHECK(!kv_grow_should_save_profile(false, false, true, true)); // heat not armed -> skip
+        CHECK(kv_grow_should_save_profile(true, true, false, false));  // default OFF preserves legacy behavior
+    }
 
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);

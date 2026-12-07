@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -29,7 +30,10 @@ inline bool win32_large_pages_env_enabled() noexcept {
 inline std::size_t align_up_large_page(std::size_t bytes, std::size_t granularity) noexcept {
     if (granularity == 0) return bytes;
     const std::size_t rem = bytes % granularity;
-    return rem == 0 ? bytes : (bytes + (granularity - rem));
+    if (rem == 0) return bytes;
+    const std::size_t add = granularity - rem;
+    if (bytes > std::numeric_limits<std::size_t>::max() - add) return 0;
+    return bytes + add;
 }
 
 struct LargePageAllocResult {
@@ -67,7 +71,9 @@ inline LargePageAllocResult alloc_expert_arena_win32(std::size_t bytes,
         const SIZE_T lp_min = GetLargePageMinimum();
         if (priv_ok && lp_min > 0) {
             const std::size_t aligned = align_up_large_page(bytes, static_cast<std::size_t>(lp_min));
-            void* p = VirtualAlloc(nullptr, aligned, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+            void* p = aligned > 0
+                          ? VirtualAlloc(nullptr, aligned, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE)
+                          : nullptr;
             if (p != nullptr) {
                 res.ptr = p;
                 res.allocated_bytes = aligned;

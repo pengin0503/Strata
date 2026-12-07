@@ -1,7 +1,9 @@
-#pragma once
-#include <cstdlib>
+#ifndef STRATA_CORE_RESIDENT_RAM_COPY_HPP
+#define STRATA_CORE_RESIDENT_RAM_COPY_HPP
 // The resident RAM copy of the experts: how STRATA_RESIDENT_PIN is read, the mode the automatic RAM copy takes when the
 // expert arena does not fit, and the line printed when a RAM budget is cut to the available memory.  Header-only, no GPU.
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,8 +22,9 @@ inline bool resident_pin_from_env(const char* value) {
 /// read the same way as for the flags.  `pin_env`: the variable's value, nullptr when unset.
 struct AutoRamCopyMode { bool resident_cpu_experts; bool pin; bool soft; };
 /// Opt-in STRATA_STRICT_ZERO_SSD=1 (default OFF): forbids silent fallback to SSD/DirectFile/partial-RAM.
-inline bool strict_zero_ssd_from_env(const char* value = std::getenv("STRATA_STRICT_ZERO_SSD")) noexcept {
-    return value != nullptr && value[0] == '1' && value[1] == '\0';
+inline bool strict_zero_ssd_from_env(
+    const char* value = strata::common::default_env_lookup("STRATA_STRICT_ZERO_SSD")) noexcept {
+    return strata::common::is_exact_one(value);
 }
 
 inline AutoRamCopyMode auto_ram_copy_mode(const char* pin_env, bool strict_zero_ssd = false) {
@@ -69,3 +72,5 @@ inline std::string resident_clamp_line(ResidentBudgetFrom from, uint64_t budget,
 }
 
 } // namespace strata::core
+
+#endif  // STRATA_CORE_RESIDENT_RAM_COPY_HPP

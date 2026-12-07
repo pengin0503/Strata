@@ -93,23 +93,32 @@ Output & Installation Options:
 EOF
 }
 
+require_arg() {
+  local flag="$1" remaining="$2"
+  if [[ "${remaining}" -lt 2 ]]; then
+    echo -e "${C_RED}Error: ${flag} requires a value.${C_RESET}" >&2
+    exit 2
+  fi
+}
+
+OUT_FILE_EXPLICIT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build)               DO_BUILD=1; shift ;;
     --rebuild)             DO_BUILD=1; DO_REBUILD=1; shift ;;
     --build-only)          DO_BUILD=1; BUILD_ONLY=1; shift ;;
-    --build-dir)           BUILD_DIR="$2"; shift 2 ;;
-    --rocm-path)           ROCM_PATH="$2"; shift 2 ;;
-    --jobs)                BUILD_JOBS="$2"; shift 2 ;;
-    --tune-bin)            TUNE_BIN="$2"; shift 2 ;;
-    --tokens)              TOKENS="$2"; shift 2 ;;
-    --workspace-mib)       WORKSPACE_MIB="$2"; shift 2 ;;
-    --mode)                RUN_MODE="$2"; shift 2 ;;
+    --build-dir)           require_arg "$1" "$#"; BUILD_DIR="$2"; shift 2 ;;
+    --rocm-path)           require_arg "$1" "$#"; ROCM_PATH="$2"; shift 2 ;;
+    --jobs)                require_arg "$1" "$#"; BUILD_JOBS="$2"; shift 2 ;;
+    --tune-bin)            require_arg "$1" "$#"; TUNE_BIN="$2"; shift 2 ;;
+    --tokens)              require_arg "$1" "$#"; TOKENS="$2"; shift 2 ;;
+    --workspace-mib)       require_arg "$1" "$#"; WORKSPACE_MIB="$2"; shift 2 ;;
+    --mode)                require_arg "$1" "$#"; RUN_MODE="$2"; shift 2 ;;
     --no-smoke-rows)       INCLUDE_SMOKE_ROWS=0; shift ;;
     --include-flash-next)  INCLUDE_FLASH_NEXT=1; shift ;;
-    --out-dir)             OUT_DIR="$2"; shift 2 ;;
-    --out-file)            OUT_FILE="$2"; shift 2 ;;
-    --log-dir)             LOG_DIR="$2"; shift 2 ;;
+    --out-dir)             require_arg "$1" "$#"; OUT_DIR="$2"; shift 2 ;;
+    --out-file)            require_arg "$1" "$#"; OUT_FILE="$2"; OUT_FILE_EXPLICIT=1; shift 2 ;;
+    --log-dir)             require_arg "$1" "$#"; LOG_DIR="$2"; shift 2 ;;
     --install-to-repo)     INSTALL_TO_REPO=1; shift ;;
     --stage-to-build)      STAGE_TO_BUILD=1; shift ;;
     --dry-run)             DRY_RUN=1; shift ;;
@@ -137,8 +146,34 @@ if ! [[ "${TOKENS}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
 fi
 
 [[ -n "${TUNE_BIN}" ]] || TUNE_BIN="${BUILD_DIR}/tune_hipblaslt"
-[[ -n "${OUT_FILE}" ]] || OUT_FILE="${OUT_DIR}/${TARGET_ARCH}-hipblaslt-${EXPECTED_HIPBLASLT_VER}.txt"
 [[ -n "${LOG_DIR}" ]]  || LOG_DIR="${OUT_DIR}/logs"
+
+detect_gfx1101_hip_device() {
+  if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    printf '%s' "${HIP_VISIBLE_DEVICES}"
+    return 0
+  fi
+  if command -v rocminfo >/dev/null 2>&1; then
+    local idx
+    idx="$(rocminfo 2>/dev/null | awk '
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
+        arch=$2
+        if (is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+          gpu_idx++
+        }
+      }
+    ' || true)"
+    if [[ "${idx}" =~ ^[0-9]+$ ]]; then
+      printf '%s' "${idx}"
+      return 0
+    fi
+  fi
+  printf '0'
+}
+
 
 DETECTED_HIPBLASLT_VER=""
 
@@ -169,6 +204,11 @@ preflight_check() {
   if [[ "$(uname -s)" != "Linux" ]]; then
     echo -e "${C_RED}Error: This script targets bare-metal Linux ROCm only (detected: $(uname -s)).${C_RESET}" >&2
     exit 1
+  fi
+
+  if [[ -d "${ROCM_PATH}" ]]; then
+    export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
+    export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   fi
 
   # 1. /dev/kfd kernel fusion driver check
@@ -246,7 +286,11 @@ preflight_check() {
     echo -e "  ${C_YELLOW}[WARN]${C_RESET} GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES} is set; unsetting (TheRock #9306 hazard)."
     unset GPU_MAX_HW_QUEUES
   fi
-  export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
+  if [[ ${OUT_FILE_EXPLICIT} -eq 0 ]]; then
+    local resolved_ver="${DETECTED_HIPBLASLT_VER:-${EXPECTED_HIPBLASLT_VER}}"
+    OUT_FILE="${OUT_DIR}/${TARGET_ARCH}-hipblaslt-${resolved_ver}.txt"
+  fi
+  export HIP_VISIBLE_DEVICES="$(detect_gfx1101_hip_device)"
   echo -e "  ${C_GRAY}[INFO]${C_RESET} HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}  WORKSPACE_MIB=${WORKSPACE_MIB}  TOKENS=${TOKENS}  MODE=${RUN_MODE}"
 }
 
@@ -275,6 +319,7 @@ build_tune_hipblaslt() {
   local cmake_args=(
     -S "${ENGINE_SRC}" -B "${BUILD_DIR}" "${generator_args[@]}"
     -DCMAKE_BUILD_TYPE=Release
+    -DSTRATA_GEOMETRY=q4_lite
     -DSTRATA_ENABLE_HIP=ON
     -DSTRATA_ENABLE_CUDA=OFF
     -DCMAKE_HIP_ARCHITECTURES="${TARGET_ARCH}"
@@ -292,7 +337,7 @@ build_tune_hipblaslt() {
 
   [[ ${DO_REBUILD} -eq 1 && -d "${BUILD_DIR}" ]] && rm -rf "${BUILD_DIR}"
   export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
   cmake "${cmake_args[@]}"
   cmake --build "${BUILD_DIR}" --target tune_hipblaslt -j "${BUILD_JOBS}"
@@ -390,11 +435,11 @@ run_batch_mode() {
 
   echo -e "\n${C_CYAN}=== [Tune:Batch] Running tune_hipblaslt (${#SHAPES[@]} shapes x tokens [${TOKENS}]) ===${C_RESET}"
   if [[ ${DRY_RUN} -eq 1 ]]; then
-    echo -e "  ${C_YELLOW}DRYRUN:${C_RESET} LD_LIBRARY_PATH=\"${ROCM_PATH}/lib:${ROCM_PATH}/lib64:\${LD_LIBRARY_PATH:-}\" ${cmd[*]}"
+    echo -e "  ${C_YELLOW}DRYRUN:${C_RESET} LD_LIBRARY_PATH=\"${ROCM_PATH}/lib:${ROCM_PATH}/lib64\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}\" ${cmd[*]}"
     return 0
   fi
 
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
   if "${cmd[@]}" 2>&1 | tee "${batch_log}"; then
     return 0
   else
@@ -422,7 +467,7 @@ run_isolated_mode() {
 
   mkdir -p "${iso_dir}"
   : > "${combined_log}"
-  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
   local header_line=""
   local passed=0 failed=0 idx=0
@@ -619,11 +664,11 @@ echo -e "\n${C_CYAN}=== [Next Step] A/B Verify Dense Prefill Speedup (+30-80%) &
 cat <<EOF
   # 1. Verify zero fallbacks and inspect selected solutions:
   STRATA_HIPBLASLT_TUNING="${OUT_FILE}" STRATA_HIPBLASLT_TABLE=on STRATA_HIPBLASLT_VERBOSE=1 \\
-    "${BUILD_DIR}/strata" --model <qwen4-35b-a3b.gguf> --prefill 4096 --prompt-tokens 4096 --gen 16
+    "${BUILD_DIR}/strata" --native <shard1.gguf> --prefill 4096 --tokens-file <tokens.txt> --max-new 16
 
   # 2. Compare against plain hipBLASEx baseline:
   STRATA_HIPBLASLT_TABLE=off \\
-    "${BUILD_DIR}/strata" --model <qwen4-35b-a3b.gguf> --prefill 4096 --prompt-tokens 4096 --gen 16
+    "${BUILD_DIR}/strata" --native <shard1.gguf> --prefill 4096 --tokens-file <tokens.txt> --max-new 16
 
   # 3. Auto-load in engine builds without setting STRATA_HIPBLASLT_TUNING:
   #    Re-run with --stage-to-build (copies to ${BUILD_DIR}/tuning/$(basename "${OUT_FILE}"))

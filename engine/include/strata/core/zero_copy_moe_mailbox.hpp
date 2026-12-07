@@ -8,14 +8,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <thread>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>
-#endif
-
+#include "strata/common/rx7800xt_env_guard.hpp"
 #include "strata/common/zen5_hybrid_scheduler.hpp"
 
 namespace strata::core {
@@ -36,18 +32,12 @@ inline constexpr Zen5CorePinningPlan default_mailbox_pinning_plan() noexcept {
 }
 
 inline bool is_zero_copy_moe_mailbox_enabled() noexcept {
-    const char* env_val = std::getenv(kZeroCopyMoeMailboxEnvVar);
-    return (env_val != nullptr) && (env_val[0] == '1') && (env_val[1] == '\0');
+    return strata::common::is_exact_one(
+        strata::common::default_env_lookup(kZeroCopyMoeMailboxEnvVar));
 }
 
 inline void mailbox_cpu_relax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    _mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#else
-    std::this_thread::yield();
-#endif
+    strata::common::cpu_relax_pause();
 }
 
 struct HipCoherentMailboxSpec {

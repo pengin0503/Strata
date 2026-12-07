@@ -6,6 +6,7 @@
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
 
 #include "strata/kernels/native_rope.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -113,7 +114,11 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     const int lane = tid & 31;
     if (lane == 0) sums[tid >> 5] = partial;
     __syncthreads();
-    partial = warp_sum(lane < (256 / 32) ? sums[lane] : 0.0f);
+    // Fixed-order 8-warp sum for deterministic HIP Wave32 / CUDA parity
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < (256 / 32); ++w) total += sums[w];
+    partial = total;
     const float denom = (isfinite(partial) && partial >= 0.0f) ? (partial / n_cols + epsilon) : epsilon;
     const float scale = denom > 0.0f ? rsqrtf(denom) : 0.0f;
     if (tid >= n_rot && tid < n_cols) {
@@ -191,8 +196,7 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
 #if defined(__HIPCC__)
-        const char* v = std::getenv("STRATA_NORM_ROPE");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return strata::core::resolve_fusion_flag("STRATA_NORM_ROPE", /*fallback_mega_fuse=*/true);
 #else
         return true;
 #endif

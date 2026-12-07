@@ -14,8 +14,9 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include "q4_env.hpp"
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -38,10 +39,18 @@ namespace {
 //  2) Extended gemv_f32_pair fusion up to N/B <= 16 in gdn / gdn_batch / gdn_seg.
 inline bool mixers_wave32_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q4_MIXERS_WAVE32");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        if (!env_is_one("STRATA_Q4_MIXERS_WAVE32")) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
+        return true;
     }();
     return on;
+}
+
+inline bool is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
 constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
@@ -74,7 +83,7 @@ fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n1
 }
 
 inline void mixer_fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
-    if (mixers_wave32_enabled() && (K & 127) == 0) {
+    if (mixers_wave32_enabled() && (K & 127) == 0 && is_aligned16(x) && is_aligned16(y)) {
         const int n128 = M * (K >> 7);
         if (n128 > 0 && n128 <= 256) {
             fwht128_wave32_kernel<<<n128, 32, 0, s>>>(x, y, n128);
@@ -463,7 +472,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        static const bool eager_verify_opt = [] { const char* e = std::getenv("STRATA_Q4_EAGER_VERIFY_OPT"); return e && e[0] == '1'; }();
+        static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
         if (N <= 4 || ((eager_verify_opt || mixers_wave32_enabled()) && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);

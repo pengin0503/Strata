@@ -64,6 +64,8 @@ public:
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    bool has_ram_table() const;
+    const uint8_t* ram_row_ptr(uint32_t row) const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).

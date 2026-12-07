@@ -993,7 +993,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
+    st.kv_rot = st.kv_q4 || ((st.kv_int8 || st.kv_hybrid) && g_kv_int8_rot);   // K8V4 rotates V always; K/Q opt-in via STRATA_KV_ROT=1
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -1402,10 +1402,13 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
 if (st.kv_hybrid) {
-    // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
-    // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
-    // unused half's lanes onto the used pool (a bit-identical duplicate write), so no kernel variants exist.
+    // K8V4: V is always rotated (kv_q4.hpp's H); with opt-in STRATA_KV_ROT=1 (default off, dKLD=0.0 when off),
+    // K and Q are also Hadamard-rotated (<Hq, Hk> = <q, k>) before INT8 K quantization, and the output - a mix
+    // of rotated values - is rotated back after attention. Each append/gather call folds the unused half's lanes
+    // onto the used pool (a bit-identical duplicate write), so no kernel variants exist.
     // Streamed (--kv-resident), each half also writes its part of the host copy (kv_hybrid_*_half).
+    if (st.kv_rot || g_kv_int8_rot)
+        strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
     const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
                                        hv = strata::kernels::kv_hybrid_v_half(st.host);
@@ -1457,7 +1460,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     }
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
-    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
+    if (st.kv_rot || (st.kv_hybrid && g_kv_int8_rot)) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);

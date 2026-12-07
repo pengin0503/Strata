@@ -173,6 +173,11 @@ chmod +x \
 必要に応じて以下を単独実行します。
 
 ```bash
+# 手動 CMake 構成時（Qwen4-35B-A3B では -DSTRATA_GEOMETRY=q4_lite が必須）
+cmake -S engine -B build-gfx1101-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DGPU_TARGETS=gfx1101 \
+  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON
+
 # (任意・初回推奨) gfx1101 hipBLASLt チューニングテーブル生成（プリフィル +30〜80%）
 ./tools/TUNE-HIPBLASLT-GFX1101-LINUX.sh --build --install-to-repo --stage-to-build
 
@@ -211,8 +216,8 @@ chmod +x \
 | **KLD Gold（推奨・採用基準）** | **`ΔKLD <= 0.001`** vs Fixed Baseline `base_w9` | `bench-results/opt_sweep_phase2/base_w9` 固定比較（**既存ベースラインの自動リベース・上書き厳禁**） |
 | **KLD Silver（許容上限）** | **`ΔKLD <= 0.005`**（`> 0.005` は即 **REJECT**） | `--fail-on-reject` 終了コード `0`、デフォルト OFF 時は `ΔKLD = 0.0000` |
 | **厳密 `0-SSD` ゲート** | **推論中の NVMe 読込 = `0 B/s`**（スワップ・ページフォールト退避ゼロ） | `STRATA_PLE_RAM_NOPIN=1` + `STRATA_STRICT_ZERO_SSD=1` + `--ple-io ram` 有効状態で `iostat -d -k 1` / `vmstat 1` の `si/so = 0` |
-| **`256k_vram_fast`（主ターゲット）** | **262,144 tok** 全量 `K8V4` KV VRAM 常駐 (`1.99 GiB`)、VRAM **`<= 15.50 GiB`** (`STRATA_HIP_SAFE_CAP_MIB=15872`)、Host RAM `~16.5–18.1 GiB / 32 GB`、OOM ゼロ | `STRATA_HIP_GRAPH=1`, `STRATA_KV_ROT=1`, `STRATA_PF_VRAM_CAP_MIB=2048`, `STRATA_GDN_MMA=1`, `STRATA_QWEN4_SUBWARP=1`, `STRATA_QWEN4_DRAFT_HEAD2=1`, `--think-temp 0.9 --answer-temp 0.6` |
-| **`512k_zero_ssd`（拡張ターゲット）** | **524,288 tok** (`--kv-resident 32768`, VRAM KV 窓 `0.25 GiB` + Host RAM KV `3.98 GiB`)、VRAM **`<= 15.50 GiB`**、Host RAM **`~20.30 GiB / 32 GB`**、厳密 0-SSD・OOM ゼロ | `--max-context 524288 --kv-resident 32768` でクラッシュ・VRAM 溢れ・SSD スワップなし |
+| **`256k_vram_fast`（主ターゲット）** | **262,144 tok** 全量 `K8V4` KV VRAM 常駐 (`1.99 GiB`)、VRAM **`<= 15.50 GiB`**（`STRATA_HIP_SAFE_CAP_MIB=15616` 既定保守値 `15.25 GiB` / `15872` 最大 `15.50 GiB`；`--native-head-gguf` 併用時は `+0.39 GiB` 分 Expert キャッシュ縮小）、Host RAM `~16.5–18.1 GiB / 32 GB`、OOM ゼロ | `STRATA_HIP_GRAPH=1`, `STRATA_KV_ROT=1`, `STRATA_PF_VRAM_CAP_MIB=2048`, `STRATA_GDN_MMA=1`, `STRATA_QWEN4_SUBWARP=1`, `STRATA_QWEN4_DRAFT_HEAD2=1`, `--think-temp 0.9 --answer-temp 0.6`（`STRATA_QSA_PHOTON_HIP=1` は `QsaAttnPools` 永続 atom bank 待ちのため標準マージへフォールバック・`ΔKLD=0.0`） |
+| **`512k_zero_ssd`（拡張ターゲット）** | **524,288 tok** (`--kv-resident 32768`, VRAM KV 窓 `0.25 GiB` + Host RAM KV `3.98 GiB`)、VRAM **`<= 15.50 GiB`**、Host RAM **`20.68 GiB / 32 GB`**（`14.31 + 3.98 + 2.39 GiB`、Spill `1.88` + DMA/RT `0.51`）、厳密 0-SSD・OOM ゼロ | `--max-context 524288 --kv-resident 32768` でクラッシュ・VRAM 溢れ・SSD スワップなし |
 | **日本語出力安定性 (`ja-kit`)** | `--stream-token --native-head-gguf` 適用時に簡体字/ハングル混入 **`0.00%`**、code KL **`<= 0.001`** | `presence_penalty=0.0` 必須、`top_k <= 40`（推奨 `20`）または `min_p >= 0.01`（推奨 `0.05`） |
 
 ### 0-SSD リアルタイム監視ワンライナー（別ターミナルで並走）
@@ -242,6 +247,6 @@ docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md の手順を上から順に実行
    - KLD: Gold <= 0.001 / Silver <= 0.005（既存 base_w9 の自動リベース厳禁）
    - 0-SSD: 推論中 NVMe 読込 = 0 B/s、swap si/so = 0
    - 256k_vram_fast: 262,144 tok, VRAM <= 15.50 GiB, OOM ゼロ
-   - 512k_zero_ssd: 524,288 tok, VRAM <= 15.50 GiB, Host RAM ~20.30 GiB / 32 GB, OOM ゼロ
+   - 512k_zero_ssd: 524,288 tok, VRAM <= 15.50 GiB, Host RAM ~20.68 GiB / 32 GB, OOM ゼロ
 4. 生成されたログ・JSON・Markdown レポートのパスと、失敗アームがあれば原因・エラー抜粋を添付してください。
 ```

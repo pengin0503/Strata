@@ -1,34 +1,7 @@
-#pragma once
-// engine/include/strata/core/pr18_runtime_hooks.hpp
-//
-// Wave N Package N2 + Wave P Package P1 (Wave O1/O2/O3 Unification) + PR #19 Lane 10 Hardening:
-// Super-Simple Unified Runtime Switchboard & Minimal Engine Hook for PR #18 / PR #19
-// Target: AMD Radeon RX 7800 XT (gfx1101, Safe HIP Cap 14848 MiB) + Ryzen 7 9700X
-//
-// Unified Opt-In Switch: STRATA_PR18_PACK
-//   - unset / "" / "off" (DEFAULT): ALL features OFF, Delta-KLD = 0.0, zero overhead fast path.
-//   - "zero_kld" : Lossless M1 (RDNA3 MALL pin) + M2 (Online EWMA Hotset Tracker)
-//                  + L1 (Elastic VRAM Rebalancer)
-//                  + O1 (DFlash-2 Parallel Block-Diffusion Speculative Decoding)
-//                  + O3 (Fused Gated DeltaNet gfx1101 Kernel Scheduler),
-//                  strictly Delta-KLD = 0.0 (remoe_trustkl_router = false).
-//   - "gold"     : zero_kld + K1 (Cold-Miss Dynamic Top-K) + K2/L2 Gold (IQ3_M)
-//                  + O2 (ReMoE Trust-KL Router, TrustKlTier::GoldAutoAccept),
-//                  strictly Delta-KLD <= 0.001 (GoldAutoAccept).
-//   - "silver"   : zero_kld + K1 (Cold-Miss Dynamic Top-K) + K2/L2 Silver (IQ3_S)
-//                  + O2 (ReMoE Trust-KL Router, TrustKlTier::SilverAcceptable),
-//                  strictly Delta-KLD <= 0.005 (SilverAcceptable).
-//
-// Individual env vars ALWAYS override the pack preset ("1" / "0"):
-//   STRATA_RDNA3_MALL_PIN=0/1
-//   STRATA_ONLINE_HOTSET_TRACKER=0/1
-//   STRATA_ELASTIC_VRAM_REBALANCE=0/1
-//   STRATA_COLD_DYNAMIC_TOPK=0/1
-//   STRATA_MIXED_COLD_QUANT=0/1
-//   STRATA_QWEN4_27B_DENSE_PLANNER=0/1
-//   STRATA_DFLASH2_BLOCK_DRAFT=0/1
-//   STRATA_FUSED_GDN_GFX1101=0/1
-//   STRATA_REMOE_TRUSTKL_ROUTER=0/1
+#ifndef STRATA_CORE_PR18_RUNTIME_HOOKS_HPP
+#define STRATA_CORE_PR18_RUNTIME_HOOKS_HPP
+// Unified runtime switchboard and minimal engine hook for PR #18 / PR #19.
+// Default STRATA_PR18_PACK is off (Delta-KLD = 0.0); individual env vars override pack presets.
 
 #include "strata/core/cold_dynamic_topk.hpp"
 #include "strata/core/mixed_cold_quant_planner.hpp"
@@ -40,17 +13,19 @@
 #include "strata/spec/dflash2_block_draft_planner.hpp"
 #include "strata/kernels/fused_gdn_gfx1101_planner.hpp"
 
+#include "strata/common/rx7800xt_env_guard.hpp"
+#include "strata/common/rx7800xt_os_mem_guard.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::core {
@@ -87,30 +62,14 @@ inline const char* pr18_pack_mode_name(Pr18PackMode mode) noexcept {
 
 namespace detail {
 
-inline bool ascii_iequals(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        const unsigned char ca = static_cast<unsigned char>(*a);
-        const unsigned char cb = static_cast<unsigned char>(*b);
-        if (std::tolower(ca) != std::tolower(cb)) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 inline bool apply_env_flag_override(const char* env_name,
                                     bool base_value,
                                     bool& override_applied) noexcept {
-    const char* raw = std::getenv(env_name);
+    const char* raw = strata::common::default_env_lookup(env_name);
     if (raw == nullptr || raw[0] == '\0') {
         return base_value;
     }
-    if (std::strcmp(raw, "1") == 0) {
+    if (strata::common::is_exact_one(raw)) {
         override_applied = true;
         return true;
     }
@@ -124,16 +83,17 @@ inline bool apply_env_flag_override(const char* env_name,
 }  // namespace detail
 
 inline Pr18PackMode parse_pr18_pack_mode(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0' || detail::ascii_iequals(raw, "off")) {
+    if (raw == nullptr || raw[0] == '\0' ||
+        strata::common::detail::ascii_iequals(raw, "off")) {
         return Pr18PackMode::Off;
     }
-    if (detail::ascii_iequals(raw, "zero_kld")) {
+    if (strata::common::detail::ascii_iequals(raw, "zero_kld")) {
         return Pr18PackMode::ZeroKld;
     }
-    if (detail::ascii_iequals(raw, "gold")) {
+    if (strata::common::detail::ascii_iequals(raw, "gold")) {
         return Pr18PackMode::Gold;
     }
-    if (detail::ascii_iequals(raw, "silver")) {
+    if (strata::common::detail::ascii_iequals(raw, "silver")) {
         return Pr18PackMode::Silver;
     }
     return Pr18PackMode::Off;
@@ -173,23 +133,10 @@ struct Pr18SwitchboardFlags {
 
     static Pr18SwitchboardFlags from_env() noexcept {
         Pr18SwitchboardFlags f{};
-        f.pack_mode = parse_pr18_pack_mode(std::getenv(kEnvPr18Pack));
+        f.pack_mode = parse_pr18_pack_mode(strata::common::default_env_lookup(kEnvPr18Pack));
 
         switch (f.pack_mode) {
             case Pr18PackMode::Off:
-                f.rdna3_mall_pin = false;
-                f.online_hotset_tracker = false;
-                f.elastic_vram_rebalance = false;
-                f.cold_dynamic_topk = false;
-                f.mixed_cold_quant = false;
-                f.qwen4_27b_dense_planner = false;
-                f.dflash2_block_draft = false;
-                f.fused_gdn_gfx1101 = false;
-                f.remoe_trustkl_router = false;
-                f.remoe_tier = TrustKlTier::Disabled;
-                f.cold_quant_format = ExpertQuantFormat::Q4_K_Full;
-                f.dense_mode = Qwen427BDenseMode::ZeroKldAsyncPcieStream;
-                f.kld_budget = 0.0;
                 break;
 
             case Pr18PackMode::ZeroKld:
@@ -629,50 +576,20 @@ public:
         LayerRouteOutcome outcome{};
         outcome.layer_id = layer_id;
 
-        // Zero-overhead fast path when pack == Off and no individual override is enabled.
         if (fast_path_off_) {
-            outcome.kept_experts = topk_candidates;
-            for (const auto& c : topk_candidates) {
-                if (c.is_vram_hot) {
-                    ++outcome.input_hot_count;
-                    ++outcome.kept_hot_count;
-                } else {
-                    ++outcome.input_cold_count;
-                    ++outcome.kept_cold_count;
-                }
-            }
-            outcome.dropped_cold_count = 0;
-            outcome.pruning_applied = false;
-            outcome.hotset_recorded = false;
-            outcome.hotset_activations_recorded = 0;
-            outcome.routing_kld_estimate = 0.0;
+            populate_unpruned_outcome(outcome, topk_candidates);
             return outcome;
         }
 
         route_hook_calls_.fetch_add(1, std::memory_order_relaxed);
 
-        // Fast path when both K1 and M2 are OFF (e.g. only MALL pin or O1/O3 enabled via env override).
         if (!flags_.cold_dynamic_topk && !flags_.online_hotset_tracker) {
-            outcome.kept_experts = topk_candidates;
-            for (const auto& c : topk_candidates) {
-                if (c.is_vram_hot) {
-                    ++outcome.input_hot_count;
-                    ++outcome.kept_hot_count;
-                } else {
-                    ++outcome.input_cold_count;
-                    ++outcome.kept_cold_count;
-                }
-            }
+            populate_unpruned_outcome(outcome, topk_candidates);
             if (flags_.rdna3_mall_pin && outcome.kept_hot_count > 0) {
                 mall_pin_hits_.fetch_add(
                     static_cast<std::uint64_t>(outcome.kept_hot_count),
                     std::memory_order_relaxed);
             }
-            outcome.dropped_cold_count = 0;
-            outcome.pruning_applied = false;
-            outcome.hotset_recorded = false;
-            outcome.hotset_activations_recorded = 0;
-            outcome.routing_kld_estimate = 0.0;
             return outcome;
         }
 
@@ -711,19 +628,7 @@ public:
                 fallback_triggers_.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            outcome.kept_experts = topk_candidates;
-            for (const auto& c : topk_candidates) {
-                if (c.is_vram_hot) {
-                    ++outcome.input_hot_count;
-                    ++outcome.kept_hot_count;
-                } else {
-                    ++outcome.input_cold_count;
-                    ++outcome.kept_cold_count;
-                }
-            }
-            outcome.dropped_cold_count = 0;
-            outcome.pruning_applied = false;
-            outcome.routing_kld_estimate = 0.0;
+            populate_unpruned_outcome(outcome, topk_candidates);
         }
 
         if (flags_.rdna3_mall_pin && outcome.kept_hot_count > 0) {
@@ -843,6 +748,24 @@ public:
     }
 
 private:
+    static void populate_unpruned_outcome(
+        LayerRouteOutcome& outcome,
+        const std::vector<RoutedExpertCandidate>& topk_candidates) {
+        outcome.kept_experts = topk_candidates;
+        for (const auto& c : topk_candidates) {
+            if (c.is_vram_hot) {
+                ++outcome.input_hot_count;
+                ++outcome.kept_hot_count;
+            } else {
+                ++outcome.input_cold_count;
+                ++outcome.kept_cold_count;
+            }
+        }
+        outcome.dropped_cold_count = 0;
+        outcome.pruning_applied = false;
+        outcome.routing_kld_estimate = 0.0;
+    }
+
     static ElasticVramConfig make_elastic_config(double safe_vram_cap_mib, bool enabled) noexcept {
         ElasticVramConfig cfg{};
         cfg.enabled = enabled;
@@ -913,3 +836,5 @@ private:
 };
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_PR18_RUNTIME_HOOKS_HPP

@@ -5,8 +5,6 @@
 
 #include <cuda_runtime.h>
 
-#include <cstddef>
-#include <cstdint>
 
 namespace strata::q4lite::gpu {
 
@@ -32,7 +30,7 @@ void moe_merge(const float* ye, const float* w, const float* sh, const float* sg
 void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cudaStream_t s);
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s);
 
-// N tokens (N >= 1): moe_merge and hc_inject in one launch (h[t][c][d] += y[t][d] * 2 * sigmoid(raw[t][c] / hc)); STRATA_Q4_D_MI (N=1) / STRATA_Q4_D_MI_N=1 (N=2..8, default off)
+// one token: moe_merge and hc_inject in one launch (h[c][d] += y[d] * 2 * sigmoid(raw[c] / hc), y as moe_merge builds it); STRATA_Q4_D_MI (default on, =0 off) in the decode graph
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s);
 
 // ---- PLE (Qwen4MoeTextPLELayer).  key_n / q_n: group-normed key projection / residual stream [N, hc*D]; value [N, D]

@@ -36,8 +36,6 @@ import contextlib
 import collections
 import base64
 import hashlib
-import hmac
-import codecs
 import json
 import math
 import os
@@ -45,23 +43,19 @@ import platform
 import queue
 import re
 import select
-import signal
 import socket
-import socketserver
-import struct
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import unicodedata
 import urllib.request
 import uuid
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterator, Protocol
+from typing import Iterator
 from urllib.parse import parse_qs, urlsplit, unquote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -830,8 +824,8 @@ class StrataEngine:
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
-        ctx_flag = "--max-context" if "--max-context" in args else "--context"
-        self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
+        from strata_control import run_context
+        self.max_context = run_context.context_tokens({"args": args}) or 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)

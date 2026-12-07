@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_SPEC_DFLASH2_BLOCK_DRAFT_PLANNER_HPP
+#define STRATA_SPEC_DFLASH2_BLOCK_DRAFT_PLANNER_HPP
 
 // =============================================================================
 // Strata Engine - Wave O Package O1 + PR19 Lane 06 Hardening
@@ -14,12 +15,12 @@
 //                   STRATA_SPEC_EWMA_THROTTLE="1"  (default OFF, Delta-KLD = 0)
 // =============================================================================
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -28,9 +29,9 @@ namespace strata::spec {
 
 // Hardware & drafter footprint constants for stock RX 7800 XT (gfx1101)
 inline constexpr double kRx7800XtTotalVramMiB = 16384.0;
-inline constexpr double kRx7800XtSafeHipCapMiB = 14848.0;
-inline constexpr double kRx7800XtMallMiB = 64.0;
-inline constexpr double kRx7800XtBandwidthGBs = 624.0;
+inline constexpr double kRx7800XtSafeHipCapMiB = static_cast<double>(strata::common::kWin11WddmVramCapMiB);
+inline constexpr double kRx7800XtMallMiB = static_cast<double>(strata::common::Gfx1101HardwareSpec::kMallBytes / (1024ULL * 1024ULL));
+inline constexpr double kRx7800XtBandwidthGBs = strata::common::Gfx1101HardwareSpec::kGddr6PeakBandwidthGBs;
 
 inline constexpr double kDFlash2DrafterQ4KMiB = 680.0;
 inline constexpr double kDFlash2ScratchMiB = 48.0;
@@ -178,19 +179,11 @@ struct DFlash2Plan {
 
 // Strictly opt-in: ONLY exact string "1" enables; unset / "0" / any other value => OFF.
 inline bool is_dflash2_env_enabled(const char* env_value_override = nullptr) noexcept {
-    const char* val = env_value_override ? env_value_override : std::getenv(kDFlash2EnvVar);
-    if (val == nullptr) {
-        return false;
-    }
-    return std::strcmp(val, "1") == 0;
+    return strata::common::is_exact_one(env_value_override ? env_value_override : strata::common::default_env_lookup(kDFlash2EnvVar));
 }
 
 inline bool is_spec_ewma_throttle_enabled(const char* env_value_override = nullptr) noexcept {
-    const char* val = env_value_override ? env_value_override : std::getenv(kSpecEwmaThrottleEnvVar);
-    if (val == nullptr) {
-        return false;
-    }
-    return std::strcmp(val, "1") == 0;
+    return strata::common::is_exact_one(env_value_override ? env_value_override : strata::common::default_env_lookup(kSpecEwmaThrottleEnvVar));
 }
 
 inline double compute_spec_speedup(double expected_accepted,
@@ -698,3 +691,5 @@ inline RejectionSamplingResult run_exact_rejection_sampling_sim(
 }
 
 } // namespace strata::spec
+
+#endif  // STRATA_SPEC_DFLASH2_BLOCK_DRAFT_PLANNER_HPP

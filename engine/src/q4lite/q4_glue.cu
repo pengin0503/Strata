@@ -1,8 +1,10 @@
 // src/q4lite/q4_glue.cu - see q4_glue.hpp
 #include "q4_glue.hpp"
 
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
+
+#include "q4_env.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -13,8 +15,7 @@ namespace {
 // ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q4_SPEC_WAVE32");
-        if (e == nullptr || e[0] != '1' || e[1] != '\0') return false;
+        if (!env_is_one("STRATA_Q4_SPEC_WAVE32")) return false;
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return false;
         cudaDeviceProp prop{};
@@ -296,6 +297,7 @@ __global__ void __launch_bounds__(MAX_THR) route_topk_w32_kernel(const float* __
         }
         __syncthreads();
         m = redv[0];
+        __syncthreads();
     }
 
     // softmax sum
@@ -760,7 +762,7 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
 }
 
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
-    static const bool par = [] { const char* e = std::getenv("STRATA_Q4_D_ARGMAX"); return !(e && e[0] == '0'); }();
+    static const bool par = env_default_on("STRATA_Q4_D_ARGMAX");
     if (par) argmax_rows_par(logits, N, V, out, slot, s);
     else strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
 }

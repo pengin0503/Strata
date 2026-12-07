@@ -2,7 +2,8 @@
 #include "q4_spec.hpp"
 
 #include <cstdint>
-#include <cstdlib>
+
+#include "q4_env.hpp"
 
 namespace strata::q4lite::gpu {
 
@@ -11,8 +12,7 @@ namespace {
 // ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q4_SPEC_WAVE32");
-        if (e == nullptr || e[0] != '1' || e[1] != '\0') return false;
+        if (!env_is_one("STRATA_Q4_SPEC_WAVE32")) return false;
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return false;
         cudaDeviceProp prop{};

@@ -1,6 +1,8 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
 #include "q4_elastic.hpp"
+#include "q4_env.hpp"
 
 #include "q4_glue.hpp"
 #include "q4_mixers.hpp"
@@ -53,7 +55,7 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
-    static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
+    static const bool use_fused = strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true);   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, m.d_slab_ptrs, s);
     } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
@@ -115,6 +117,9 @@ struct Q4Engine::Impl {
     int win_n = 0;
     int win_stateS[17] = {0}, win_stateCS[17] = {0};
     cudaGraphExec_t gwinS[17] = {nullptr}, gcomS[17] = {nullptr};
+    gpu::FilteredLogitsRow* d_filt = nullptr;
+    gpu::FilteredLogitsRow* h_filt = nullptr;
+    int* h_commit_stage = nullptr;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
@@ -157,7 +162,6 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     m_ = &model;
     opt = o;
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
-    auto env_int = [](const char* name, int dflt) { const char* e = std::getenv(name); return e && e[0] ? std::atoi(e) : dflt; };
 #if defined(STRATA_USE_HIP)
     constexpr int kTcDefault = 0;   // the HIP tensor-core paths are Ling's (gemv_sk g_tc_min_n), not these kernels
 #else
@@ -383,6 +387,9 @@ void Q4Engine::destroy() {
     if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
     if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
     if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
+    if (I.d_filt) { cudaFree(I.d_filt); I.d_filt = nullptr; }
+    if (I.h_filt) { cudaFreeHost(I.h_filt); I.h_filt = nullptr; }
+    if (I.h_commit_stage) { cudaFreeHost(I.h_commit_stage); I.h_commit_stage = nullptr; }
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
@@ -528,7 +535,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
-    static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
+    static const bool no_fuse = env_set("STRATA_Q4_NOFUSE");
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
         if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
@@ -564,9 +571,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
         const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
-        if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
-        else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        static const bool sh_fwht_fuse = env_starts_one("STRATA_Q4_D_SH_FWHT");
+        const bool no_fuse = env_set("STRATA_Q4_NOFUSE");
+        if (sh_tc) {
+            gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
+            L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        } else if (sh_fwht_fuse && !no_fuse && (c.I_shared & 127) == 0 && (D & 255) == 0 && N <= 16 &&
+                   ((c.I_shared >> 7) * ((N + 7) / 8)) <= 512) {
+            gpu::gemv2_swiglu_fwht128_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, I.sh_a, I.shr, c.I_shared, s2);
+        } else {
+            L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+            L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        }
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
         const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
@@ -583,7 +599,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
-        if (fuse_inject) gpu::moe_merge_inject(I.ye, I.rw, I.sh_y, I.sg, I.raw, c.top_k, D, c.hc, I.h, st);   // decode graph, one token: h += y * inject weights directly
+        if (fuse_inject) gpu::moe_merge_inject(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // decode graph, one token: h += y * inject weights directly
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     auto f_final = [&](cudaStream_t st) {
@@ -652,8 +668,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
-    static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
-    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
+    static const bool ple_overlap = env_default_on("STRATA_Q4_D_PLE");
+    const bool ple_eager_ok = I.graphs || strata::core::resolve_fusion_flag("STRATA_Q4_D_PLE_EAGER", /*fallback_mega_fuse=*/true);
+    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && ple_eager_ok && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
     bool ple_collected = !ple_split;
     if (I.ple && I.has_ple) {
         bool pok = true;
@@ -687,9 +704,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
-                f_moe(il, st);
+                static const bool mi_win = env_starts_one("STRATA_Q4_D_MI_N");
+                const bool fuse_mi_win = mi_win && N >= 2 && N <= 8 && Ly.hc_mlp.inject.p;
+                f_moe(il, st, fuse_mi_win);
                 if (!stage_err.empty()) { err = stage_err; return false; }
-                f_inject(st);
+                if (!fuse_mi_win) f_inject(st);
             }
             f_final(st);
             if (!I.win_sample) {   // greedy window: the argmax of every row and the accepted count on the device; a sampling window leaves the logits to the host
@@ -807,7 +826,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     }
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
-                    static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+                    static const bool mi = env_default_on("STRATA_Q4_D_MI");
                     if (mi && Ly.hc_mlp.inject.p) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
                     } else {
@@ -860,6 +879,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const Layer& Ly = m_->layers[il];
         if (opt.capture) capture(il, "h_in", I.h, HD);
         if (Ly.ple.present && I.ple) {
+            if (!ple_collected) {
+                const auto tg1 = std::chrono::steady_clock::now();
+                if (!I.ple->collect(I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
+                if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
+                g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
+                ple_collected = true;
+            }
             f_ple(il, s);
             capture(il, "after_ple", I.h, HD);
         }
@@ -880,7 +906,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_hc_read(Ly.hc_mlp, false, s);
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        f_moe(il, s);
+        static const bool mi_eager = strata::core::resolve_fusion_flag("STRATA_Q4_D_MI", /*fallback_mega_fuse=*/true);
+        static const bool mi_n = env_starts_one("STRATA_Q4_D_MI_N");
+        const bool fuse_mi = ((mi_eager && N == 1) || (mi_n && N >= 2 && N <= 8)) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
+        f_moe(il, s, fuse_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
@@ -894,7 +923,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
-        f_inject(s);
+        if (!fuse_mi) f_inject(s);
         capture(il, "h_out", I.h, HD);
         return true;
     };
@@ -1082,6 +1111,21 @@ bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
     return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
 }
 
+bool Q4Engine::spec_logits_filtered(gpu::FilteredLogitsRow* host, int N, float margin, std::string& err) {
+    Impl& I = *p_;
+    if (!m_ || !host || N < 1 || N > 16 || N > opt.logits_rows) { err = "spec_logits_filtered: invalid N"; return false; }
+    if (!I.d_filt && !dalloc(&I.d_filt, 16, "logits filter dev", err)) return false;
+    if (!I.h_filt && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_filt), 16 * sizeof(gpu::FilteredLogitsRow)), "logits filter pinned", err)) return false;
+    gpu::logits_filter_rows(I.lg, N, m_->cfg.V, margin, I.d_filt, I.s);
+    const size_t bytes = static_cast<size_t>(N) * sizeof(gpu::FilteredLogitsRow);
+    if (!cu_ok(cudaMemcpyAsync(I.h_filt, I.d_filt, bytes, cudaMemcpyDeviceToHost, I.s), "window filtered logits D2H", err) ||
+        !cu_ok(cudaStreamSynchronize(I.s), "window filtered logits", err)) {
+        return false;
+    }
+    std::memcpy(host, I.h_filt, bytes);
+    return true;
+}
+
 // the commit of a sampling window with the host's accepted count: d_keep and the token that follows the kept rows (the drafter's refresh reads it from the argmax slots) go in
 bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     Impl& I = *p_;
@@ -1089,8 +1133,11 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     const Q4Cfg& c = m_->cfg;
     if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
-    if (!cu_ok(cudaMemcpyAsync(I.d_keep, &keep, sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
-        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &next_tok, sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
+    if (!I.h_commit_stage && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_commit_stage), 2 * sizeof(int)), "commit stage pinned", err)) return false;
+    I.h_commit_stage[0] = keep;
+    I.h_commit_stage[1] = next_tok;
+    if (!cu_ok(cudaMemcpyAsync(I.d_keep, &I.h_commit_stage[0], sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &I.h_commit_stage[1], sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
         return false;
     auto body = [&](cudaStream_t st) -> bool {
         if (!I.mix->commit_window(N, I.d_keep, st, err)) return false;
@@ -1142,7 +1189,13 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
-    if (!forward(ids, N, N, nullptr, err, argmax_out)) return false;
+    // Opt-in STRATA_Q4_EAGER_VERIFY_OPT=1 (default OFF, Delta-KLD=0): enable fused window GEMV/HC/router
+    // paths on eager forward_spec (STRATA_HIP_GRAPH=0) for N=2..16, saving up to 514 launches at N=5..8.
+    static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
+    if (eager_verify_opt) { I.win_mode = true; g_win_gemv = true; }
+    const bool fwd_ok = forward(ids, N, N, nullptr, err, argmax_out);
+    if (eager_verify_opt) { I.win_mode = false; g_win_gemv = false; }
+    if (!fwd_ok) return false;
     I.spec_open = true;
     return true;
 }
@@ -1153,19 +1206,22 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
     if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
     I.spec_open = false;
-    if (!I.mix->rollback(I.spec_pos0, n_keep, err)) return false;
+    static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
+    const bool rb_ok = eager_verify_opt ? I.mix->rollback_async(I.spec_pos0, n_keep, I.s, err)
+                                        : I.mix->rollback(I.spec_pos0, n_keep, err);
+    if (!rb_ok) return false;
+    if ((n_keep < I.spec_n || eager_verify_opt) && I.ple_hist) {
+        // PLE: restore pre-window conv history (needed when n_keep < spec_n, and also on full-accept under STRATA_Q4_EAGER_VERIFY_OPT=1 where forward_spec ran ple_conv_only), then advance by n_keep
+        const size_t hist_bytes = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
+        if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
+        for (const Layer& Ly : m_->layers)
+            if (Ly.ple.present) {
+                gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
+                break;
+            }
+        if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
+    }
     if (n_keep < I.spec_n) {
-        // PLE: the conv history back to before the window, then advanced by the kept tokens' normed gates (still in ple_gvn from the window); the context = the last two tokens
-        if (I.ple_hist) {
-            const size_t hist_bytes = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
-            if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
-            for (const Layer& Ly : m_->layers)
-                if (Ly.ple.present) {
-                    gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
-                    break;
-                }
-            if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
-        }
         I.ple_ctx[0] = I.ple_ctx_save[0];
         I.ple_ctx[1] = I.ple_ctx_save[1];
         for (int i = 0; i < n_keep; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = I.spec_ids[i]; }

@@ -1,6 +1,8 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#include "strata/core/wddm_anti_sawtooth.hpp"
+#include "strata/core/mira_hot_stage_cache.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -8,8 +10,6 @@
 #define STRATA_EC_NO_VMM 1
 #endif
 
-#include <thread>
-#include <mutex>
 #include <cuda_runtime.h>
 #if !defined(STRATA_EC_NO_VMM)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
@@ -95,6 +95,7 @@ namespace {
     std::abort();
 }
 
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
 constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL * 1024ULL * 1024ULL;
 
 bool pr18_pack_active_env() noexcept {
@@ -109,21 +110,31 @@ bool pr18_pack_active_env() noexcept {
     };
     return !eq_ci(raw, "off");
 }
+#endif
 
 // Opt-in Safe HIP VRAM cap guard (default OFF => returns 0, zero behavior change).
-// Activates when STRATA_SAFE_HIP_CAP_MIB is set, or when PR18 / elastic VRAM rebalance is opted in.
+// Activates when STRATA_SAFE_HIP_CAP_MIB is set, or (on Windows HIP / WDDM only) when PR18 / elastic VRAM rebalance is opted in.
 uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
-    if (const char* cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB"); cap_env != nullptr && cap_env[0] != '\0') {
+    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
+    if (cap_env != nullptr && cap_env[0] != '\0') {
         char* end = nullptr;
         const unsigned long long mib = std::strtoull(cap_env, &end, 10);
         if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
-            return mib * 1024ULL * 1024ULL;
+            const uint64_t req = mib * 1024ULL * 1024ULL;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            return req < kRx7800XtSafeHipCapBytes ? req : kRx7800XtSafeHipCapBytes;
+#else
+            return req;
+#endif
         }
     }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
     const char* elastic = std::getenv("STRATA_ELASTIC_VRAM_REBALANCE");
     if ((elastic != nullptr && std::strcmp(elastic, "1") == 0) || pr18_pack_active_env()) {
         return kRx7800XtSafeHipCapBytes;
     }
+#endif
     return 0ULL;
 }
 
@@ -215,6 +226,33 @@ size_t device_free_bytes() {
                                      "VRAM stays CUDA's figure for this process\n");
         }
         if (got) free_b = std::min(free_b, nvml_b);
+    }
+#endif
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+    static const bool sysfs_vram = sysfs_vram_accounting_env_enabled();
+    if (sysfs_vram) {
+        const SysfsVramInfo sysfs = query_linux_amdgpu_sysfs_vram();
+        static std::atomic<bool> said_sysfs{false};
+        if (!said_sysfs.exchange(true)) {
+            if (sysfs.ok) {
+                std::fprintf(stderr,
+                             "strata: STRATA_SYSFS_VRAM_ACCOUNTING=1 (vLLM#70422): card%d sysfs free=%lld MiB "
+                             "(used=%lld MiB / total=%lld MiB; hipMemGetInfo free=%lld MiB)\n",
+                             sysfs.card_index,
+                             (long long) (sysfs.free_bytes() >> 20),
+                             (long long) (sysfs.used_bytes >> 20),
+                             (long long) (sysfs.total_bytes >> 20),
+                             (long long) (free_b >> 20));
+            } else {
+                std::fprintf(stderr,
+                             "strata: STRATA_SYSFS_VRAM_ACCOUNTING=1: no amdgpu sysfs dGPU (>= 8 GiB) found; "
+                             "falling back to cudaMemGetInfo/hipMemGetInfo (%lld MiB free)\n",
+                             (long long) (free_b >> 20));
+            }
+        }
+        if (sysfs.ok) {
+            free_b = (size_t) sysfs.free_bytes();
+        }
     }
 #endif
     return free_b;
@@ -693,7 +731,20 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (!wddm_anti_sawtooth_enabled()) free_b = device_free_bytes();
+#else
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (sysfs_vram_accounting_env_enabled()) {
+            const SysfsVramInfo sysfs = query_linux_amdgpu_sysfs_vram();
+            if (sysfs.ok) {
+                free_b = (size_t) sysfs.free_bytes();
+                total_b = (size_t) sysfs.total_bytes;
+            }
+        }
+#endif
+#endif
         if (safe_cap_b > 0) {
             const uint64_t used_b = (total_b >= free_b) ? (uint64_t) (total_b - free_b) : 0ULL;
             if (used_b > safe_cap_b || want > safe_cap_b - used_b) {
@@ -749,10 +800,18 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         err = buf;
         return false;
     }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (seg_req_ <= 0 && !vmm_ && wddm_anti_sawtooth_enabled()) {
+        WddmDxgiReclaimTracker::instance().on_alloc(want);
+    }
+#endif
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
     if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (seg_req_ <= 0 && !vmm_ && wddm_anti_sawtooth_enabled()) WddmDxgiReclaimTracker::instance().on_free(want);
+#endif
         close();
         return false;
     }
@@ -779,6 +838,13 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         int64_t lo = 0, hi = 0;
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
+    }
+    if (blob_bytes > 1 && expert_cache_per_layer_env_enabled()) {
+        std::fprintf(stderr,
+                     "strata: STRATA_EXPERT_CACHE_PER_LAYER=1 (#8415): uniform open (%lld layers, %lld slots x %lld B = %.2f GiB; "
+                     "use open_sized for non-uniform per-layer savings)\n",
+                     (long long) n_layers, (long long) n_slots, (long long) blob_bytes,
+                     (double) want / 1073741824.0);
     }
     return true;
 }
@@ -824,10 +890,27 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         layer_slot_range(l, lo, hi);
         layer_next_[(size_t) l] = (int32_t) lo;
     }
+    if (expert_cache_per_layer_env_enabled()) {
+        const PerLayerHeterogeneousBudget hb = compute_heterogeneous_slot_budget(
+            slot_bytes, n_layers, 256ULL, (uint64_t) (guard_ > 0 ? guard_ : 0));
+        std::fprintf(stderr,
+                     "strata: STRATA_EXPERT_CACHE_PER_LAYER=1 (#8415): %lld layers, %lld slots, "
+                     "exact=%.2f GiB vs uniform-max=%.2f GiB (recovered=%.2f MiB / %.2f GiB, %.1f%%; "
+                     "slot range %llu..%llu B)\n",
+                     (long long) hb.n_layers, (long long) hb.total_slots,
+                     (double) hb.exact_bytes / 1073741824.0,
+                     (double) hb.uniform_max_bytes / 1073741824.0,
+                     hb.saved_mib(), hb.saved_gib(), hb.savings_pct(),
+                     (unsigned long long) hb.min_slot_bytes,
+                     (unsigned long long) hb.max_slot_bytes);
+    }
     return true;
 }
 
 void ExpertCache::close() {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    const uint64_t freed_b = (segs_.empty() && !vmm_ && base_ != nullptr) ? (uint64_t) full_bytes() : 0ULL;
+#endif
 #if defined(STRATA_USE_HIP)
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = nullptr;
@@ -843,6 +926,11 @@ void ExpertCache::close() {
     } else if (base_ != nullptr) {
         cudaFree(base_);
         base_ = nullptr;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (freed_b > 0 && wddm_anti_sawtooth_enabled()) {
+            WddmDxgiReclaimTracker::instance().on_free(freed_b);
+        }
+#endif
     }
     residency_.clear();
     slots_ = 0;
@@ -864,8 +952,9 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
     const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+    const int64_t rem = slots_ % n_layers_;
+    lo = layer * q + (layer < rem ? layer : rem);
+    hi = lo + q + (layer < rem ? 1 : 0);
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {

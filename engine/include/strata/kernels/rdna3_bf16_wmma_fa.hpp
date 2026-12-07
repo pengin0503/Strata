@@ -15,13 +15,16 @@
 //   lanes 0..15 holding K=0..7 and lanes 16..31 holding K=8..15.
 // - BF16 shares FP32's 8-bit exponent range (~3.39e38), avoiding FP16's 65504 overflow
 //   ceiling on high-magnitude QK logits in long-context attention (e.g., Qwen4 head_dim=256).
-#pragma once
+#ifndef STRATA_KERNELS_RDNA3_BF16_WMMA_FA_HPP
+#define STRATA_KERNELS_RDNA3_BF16_WMMA_FA_HPP
+
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -44,7 +47,7 @@ namespace strata::kernels::rdna3_bf16_fa {
 inline constexpr int kWmmaM = 16;
 inline constexpr int kWmmaN = 16;
 inline constexpr int kWmmaK = 16;
-inline constexpr int kWaveSize = 32;
+inline constexpr int kWaveSize = static_cast<int>(strata::common::Gfx1101HardwareSpec::kWaveSize);
 
 // RDNA3 (gfx11): A and B fragments are duplicated across the two 16-lane half-waves.
 inline constexpr int kGfx11FragElems = 16;
@@ -55,7 +58,11 @@ inline constexpr int kAccElemsPerLane = 8;
 
 /// Row index in the 16x16 WMMA C/D output tile for lane [0..31] and element i [0..7].
 STRATA_BF16_FA_HD inline constexpr int wmma_d_row(int i, int lane) noexcept {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return (lane >> 4) * 8 + i;
+#else
     return 2 * i + (lane >> 4);
+#endif
 }
 
 /// Column index in the 16x16 WMMA C/D output tile for lane [0..31].
@@ -81,11 +88,19 @@ STRATA_BF16_FA_HD inline constexpr int wmma_gfx12_k_base(int lane) noexcept {
 /// visible across both CUs of an RDNA3 Workgroup Processor (WGP).
 STRATA_BF16_FA_HD inline void wgp_lds_barrier() noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // explicit lgkmcnt(0) before s_barrier (ROCm 10.2 clang guard)
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
     __syncthreads();
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
-    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
 #endif
 #endif
 }
@@ -149,11 +164,7 @@ inline bool arch_matches(const char* gcn_arch, const char* target) noexcept {
 /// Strictly opt-in environment gate: returns true ONLY when STRATA_RDNA3_BF16_FA=1.
 /// Default OFF guarantees 0 KLD change unless explicitly opted in.
 inline bool bf16_fa_env_enabled() noexcept {
-    const char* val = std::getenv("STRATA_RDNA3_BF16_FA");
-    if (val == nullptr) {
-        return false;
-    }
-    return std::strcmp(val, "1") == 0;
+    return strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_RDNA3_BF16_FA"));
 }
 
 /// Lightweight architecture and geometry eligibility selector.
@@ -259,7 +270,7 @@ flash_attn_bf16_wmma_w32_kernel(
     const int lane = static_cast<int>(threadIdx.x);
     const int q_block_start = static_cast<int>(blockIdx.x) * kWmmaM;
     const int q_head = static_cast<int>(blockIdx.y);
-    if (q_head >= n_q_heads || q_block_start >= seq_q) {
+    if (n_kv_heads <= 0 || n_q_heads < n_kv_heads || q_head >= n_q_heads || q_block_start >= seq_q) {
         return;
     }
 
@@ -579,3 +590,5 @@ inline bool flash_attn_bf16_cpu_ref(
 }
 
 }  // namespace strata::kernels::rdna3_bf16_fa
+
+#endif  // STRATA_KERNELS_RDNA3_BF16_WMMA_FA_HPP

@@ -10,11 +10,16 @@
 // experts from, and at least one donatable slot (below `top` above `floor`, or above `top` up to `top_cap`); without one
 // of those the K/V still grows, from new VRAM alone. (Before, the whole elastic K/V was switched off in that case while
 // its pools stayed at their first cells, and a longer prompt wrote past them: an illegal memory access.)
-#pragma once
+#ifndef STRATA_CORE_KV_GROW_RULES_HPP
+#define STRATA_CORE_KV_GROW_RULES_HPP
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <vector>
 
 namespace strata::core {
 
@@ -61,7 +66,11 @@ inline KvGrowStart kv_grow_start(bool pools_elastic, bool cache_vmm, bool reside
 
 /// The cells one grow maps for a request that needs `cells`: whole steps of `step` cells, at most the context.
 inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) {
-    return std::min<int64_t>(max_context, (cells + step - 1) / step * step);
+    if (max_context <= 0 || cells <= 0) return 0;
+    if (step <= 0) return std::min<int64_t>(max_context, cells);
+    const int64_t q = (cells - 1) / step;
+    if (q >= max_context / step) return max_context;
+    return std::min<int64_t>(max_context, (q + 1) * step);
 }
 
 /// Whether `kvg_trim` should move a tail slot's current occupant back into a reclaimed front slot (`m.src`):
@@ -197,4 +206,236 @@ inline KvGrowBand kv_grow_trim_bounds(int64_t lo, int64_t top, int64_t top_init,
     return b;
 }
 
+// ---- Opt-in default-OFF elastic K/V planning rules (PR #8212 + issue #1128, ΔKLD = 0.0 when off) ----
+
+/// Parses an integer opt-in environment variable string: unset, empty, or "0" is OFF (false); non-zero is ON.
+inline bool kv_grow_parse_env_flag(const char* v) {
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+/// Opt-in gate for PR #8212 heterogeneous `kvg_trim` refill + elastic adaptive tier arming (default OFF).
+inline bool kv_grow_refill_hetero_enabled() {
+    return kv_grow_parse_env_flag(strata::common::default_env_lookup("STRATA_KV_GROW_REFILL_HETERO"));
+}
+
+/// Opt-in gate for issue #1128 parked-conversation K/V hold during `kvg_trim` (default OFF).
+inline bool kv_grow_hold_enabled() {
+    return kv_grow_parse_env_flag(strata::common::default_env_lookup("STRATA_KV_GROW_HOLD"));
+}
+
+struct KvGrowOptInConfig {
+    bool refill_hetero = false;  ///< STRATA_KV_GROW_REFILL_HETERO=1 (PR #8212): default OFF (ΔKLD = 0.0)
+    bool hold = false;           ///< STRATA_KV_GROW_HOLD=1 (issue #1128): default OFF (ΔKLD = 0.0)
+};
+
+inline KvGrowOptInConfig kv_grow_opt_in_from_env() {
+    return {kv_grow_refill_hetero_enabled(), kv_grow_hold_enabled()};
+}
+
+struct KvTrimTargetDecision {
+    int64_t want_cells = 0;    ///< effective cell demand after optional STRATA_KV_GROW_HOLD
+    int64_t target_cells = 0;  ///< step-aligned target K/V cells
+    bool should_trim = false;  ///< true iff current_cells >= target_cells + 2 * step && kv_lo < kv_top
+};
+
+/// Plans the target cell count and trim eligibility for `kvg_trim` (issue #1128, commit 56ae98d).
+/// When `hold_enabled` is false (default OFF), ignores `longest_parked_tokens` and trims to `req_cells` alone.
+/// When `hold_enabled` is true (`STRATA_KV_GROW_HOLD=1`) and `longest_parked_tokens > 0`, holds at least
+/// `longest_parked_tokens + max(0, hold_pad)` cells so interleaved short requests do not shrink the K/V and
+/// force full re-reads or expert thrashing when the parked long conversation resumes.
+/// Only triggers a trim when `current_cells >= target_cells + 2 * step` and `kv_lo < kv_top`.
+inline KvTrimTargetDecision kv_grow_trim_target(int64_t req_cells, int64_t current_cells, int64_t step,
+                                                int64_t kv_lo, int64_t kv_top, bool hold_enabled,
+                                                int64_t longest_parked_tokens = 0, int64_t hold_pad = 256,
+                                                int64_t max_context = 0) {
+    KvTrimTargetDecision d;
+    if (step <= 0) {
+        d.target_cells = current_cells;
+        return d;
+    }
+    const int64_t base = std::max<int64_t>(0, req_cells);
+    const int64_t pad = std::max<int64_t>(0, hold_pad);
+    const int64_t hold_cells = (hold_enabled && longest_parked_tokens > 0) ? (longest_parked_tokens + pad) : 0;
+    d.want_cells = std::max<int64_t>(base, hold_cells);
+    int64_t target = std::max<int64_t>(step, ((d.want_cells + step - 1) / step) * step);
+    if (max_context > 0) target = std::min<int64_t>(max_context, target);
+    d.target_cells = target;
+    d.should_trim = (current_cells >= target + 2 * step) && (kv_lo < kv_top);
+    return d;
+}
+
+/// Recorded `kvg_ensure` expert relocation from a front slot into a tail slot (upstream PR #8212).
+struct KvGrowMove {
+    int32_t expert = -1;  ///< expert index moved from `src` to `dst`
+    int32_t src = -1;     ///< original front slot in `[kvg.lo, kvg.top)`
+    int32_t dst = -1;     ///< destination tail slot `>= kvg.top`
+};
+
+/// Planned H2D refill assignment in `kvg_trim` (upstream PR #8212).
+struct KvTrimRefillAssign {
+    int32_t expert = -1;  ///< non-resident profile expert to copy H2D
+    int32_t slot = -1;    ///< target slot (reclaimed front/tail slot or reopened larger tail slot)
+};
+
+/// Complete move-undo (D2D) and profile refill (H2D) plan for one `kvg_trim` step (upstream PR #8212).
+struct KvTrimRefillPlan {
+    std::vector<KvGrowMove> undo_moves;     ///< D2D restores: copy live occupant `expert` from `dst` -> `src`
+    std::vector<KvGrowMove> kept_moves;     ///< remaining un-reclaimed moves retained for subsequent trims
+    std::vector<int32_t> refill_slots;      ///< slots scheduled for H2D refill (ascending room when hetero ON)
+    std::vector<KvTrimRefillAssign> fills;  ///< ordered H2D refill assignments (`expert` -> `slot`)
+};
+
+/// Plans move-undo (D2D) and profile refill (H2D) for `kvg_trim` (upstream PR #8212).
+/// - When `hetero_enabled` is false (default OFF, `STRATA_KV_GROW_REFILL_HETERO=0`): preserves exact legacy
+///   behavior (`undo_moves` empty, `kept_moves` unchanged, raw slot-index order with monotonic `profile` cursor).
+/// - When `hetero_enabled` is true (`STRATA_KV_GROW_REFILL_HETERO=1`):
+///   1. Reverse-scans `moves`; for any move whose `src` is in `[lo0, lo1)`, inspects the live occupant of `dst`
+///      (handling both untouched `kvg_ensure` moves and adaptive-tier same-layer replacements) via
+///      `kv_trim_should_undo_move(...)`. Strictly larger tail slots (`dst_room > src_room`) whose occupant fits
+///      `src_room` are restored D2D to `src`, reopening `dst` for larger evicted upper-layer experts.
+///   2. Collects unused reclaimed front slots in `[lo0, lo1)`, optional retreated tail slots in `[top1, top0)`,
+///      and reopened `undo_moves[i].dst` slots, then stable-sorts them by ascending `slot_room(s)`.
+///   3. Matches each slot against `profile` using a `queued` bitmap (instead of a monotonic `pi` cursor),
+///      eliminating head-of-line refill stalls on heterogeneous-layer GGUFs.
+template <typename SlotRoomFn, typename BlobBytesFn>
+inline KvTrimRefillPlan kv_trim_plan_refill(int64_t lo0, int64_t lo1, int64_t kv_top, int64_t total_slots,
+                                            const std::vector<KvGrowMove>& moves,
+                                            const std::vector<int32_t>& host_res,
+                                            const std::vector<int32_t>& profile,
+                                            SlotRoomFn&& slot_room,
+                                            BlobBytesFn&& expert_blob_bytes,
+                                            bool hetero_enabled,
+                                            int64_t top1 = 0,
+                                            int64_t top0 = 0) {
+    KvTrimRefillPlan plan;
+    if (total_slots <= 0) {
+        plan.kept_moves = moves;
+        return plan;
+    }
+    const int64_t f0 = std::max<int64_t>(0, lo0);
+    const int64_t f1 = std::min<int64_t>(total_slots, std::max<int64_t>(f0, lo1));
+    const int64_t t1 = std::max<int64_t>(f1, top1);
+    const int64_t t0 = std::min<int64_t>(total_slots, std::max<int64_t>(t1, top0));
+
+    if (!hetero_enabled) {
+        plan.kept_moves = moves;
+        plan.refill_slots.reserve((size_t) ((f1 - f0) + (t0 - t1)));
+        for (int64_t s = f0; s < f1; ++s) plan.refill_slots.push_back((int32_t) s);
+        for (int64_t s = t1; s < t0; ++s) plan.refill_slots.push_back((int32_t) s);
+        size_t pi = 0;
+        for (const int32_t s : plan.refill_slots) {
+            const uint64_t room = slot_room(s);
+            for (; pi < profile.size(); ++pi) {
+                const int32_t exp = profile[pi];
+                if (exp < 0 || (size_t) exp >= host_res.size()) continue;
+                const uint64_t bytes = expert_blob_bytes(exp);
+                if (host_res[(size_t) exp] >= 0 || bytes == 0 || bytes > room) continue;
+                plan.fills.push_back({exp, s});
+                ++pi;
+                break;
+            }
+        }
+        return plan;
+    }
+
+    std::vector<int32_t> slot_owner((size_t) total_slots, -1);
+    for (size_t i = 0; i < host_res.size(); ++i) {
+        const int32_t sl = host_res[i];
+        if (sl >= 0 && (int64_t) sl < total_slots) slot_owner[(size_t) sl] = (int32_t) i;
+    }
+
+    std::vector<uint8_t> src_taken((size_t) (f1 - f0), 0);
+    std::vector<uint8_t> dst_freed((size_t) total_slots, 0);
+    plan.kept_moves.reserve(moves.size());
+    for (size_t k = moves.size(); k-- > 0;) {
+        const KvGrowMove& m = moves[k];
+        if (m.src >= f0 && m.src < f1) {
+            if (!src_taken[(size_t) (m.src - f0)] && m.dst >= kv_top && m.dst < total_slots &&
+                !dst_freed[(size_t) m.dst]) {
+                const int32_t cur = slot_owner[(size_t) m.dst];
+                if (cur >= 0) {
+                    const uint64_t src_room = slot_room(m.src);
+                    const uint64_t dst_room = slot_room(m.dst);
+                    const uint64_t cur_bytes = expert_blob_bytes(cur);
+                    if (kv_trim_should_undo_move(src_room, dst_room, cur_bytes)) {
+                        src_taken[(size_t) (m.src - f0)] = 1;
+                        dst_freed[(size_t) m.dst] = 1;
+                        plan.undo_moves.push_back({cur, m.src, m.dst});
+                    }
+                }
+            }
+        } else {
+            plan.kept_moves.push_back(m);
+        }
+    }
+    std::reverse(plan.kept_moves.begin(), plan.kept_moves.end());
+
+    plan.refill_slots.reserve((size_t) ((f1 - f0) + (t0 - t1)) + plan.undo_moves.size());
+    for (int64_t s = f0; s < f1; ++s) {
+        if (!src_taken[(size_t) (s - f0)]) plan.refill_slots.push_back((int32_t) s);
+    }
+    for (int64_t s = t1; s < t0; ++s) {
+        if (!dst_freed[(size_t) s]) plan.refill_slots.push_back((int32_t) s);
+    }
+    for (const KvGrowMove& m : plan.undo_moves) {
+        plan.refill_slots.push_back(m.dst);
+    }
+    std::stable_sort(plan.refill_slots.begin(), plan.refill_slots.end(), [&](int32_t a, int32_t b) {
+        return slot_room(a) < slot_room(b);
+    });
+
+    std::vector<uint8_t> queued(host_res.size(), 0);
+    for (const int32_t s : plan.refill_slots) {
+        const uint64_t room = slot_room(s);
+        for (size_t pi = 0; pi < profile.size(); ++pi) {
+            const int32_t exp = profile[pi];
+            if (exp < 0 || (size_t) exp >= host_res.size()) continue;
+            const uint64_t bytes = expert_blob_bytes(exp);
+            if (host_res[(size_t) exp] >= 0 || queued[(size_t) exp] || bytes == 0 || bytes > room) continue;
+            queued[(size_t) exp] = 1;
+            plan.fills.push_back({exp, s});
+            break;
+        }
+    }
+    return plan;
+}
+
+/// Whether elastic eviction (`--kv-grow` from cache or `--vram-elastic` segmented cache) should arm the adaptive
+/// tier (`usage`, `STRATA_ADAPT_FETCH`), `pcie_auto`, and `--expert-profile-save` even when startup fit 100% in VRAM
+/// (upstream PR #8212). When `hetero_enabled` is false (default OFF), returns `!all_experts_resident`.
+inline bool kv_grow_may_evict_experts(bool all_experts_resident, bool kv_grow_on, bool kv_grow_from_cache,
+                                      bool xcache_segmented, bool hetero_enabled) {
+    if (!hetero_enabled) return !all_experts_resident;
+    return !all_experts_resident || (kv_grow_on && kv_grow_from_cache) || xcache_segmented;
+}
+
+/// Cheap live check for 100% expert residency in `host_res` (`r >= 0` for all entries; empty table is trivially
+/// resident). Used by PR #8212 to keep 0% adaptive/PcieAuto/asw overhead during short-context 100%-resident decode.
+inline bool kv_grow_all_resident_now(const int32_t* host_res, size_t n) {
+    if (host_res == nullptr || n == 0) return true;
+    for (size_t i = 0; i < n; ++i) {
+        if (host_res[i] < 0) return false;
+    }
+    return true;
+}
+
+/// Whether an armed adaptive tier / `pcie_auto` / `asw` tick should execute on the current window (upstream PR #8212).
+/// When `hetero_enabled` is true, gates on `!all_resident_now` so short-context 100%-resident serving pays 0%
+/// overhead while post-64K evictions engage adaptation automatically. When false (default OFF), returns `armed`.
+inline bool kv_grow_should_run_adapt(bool armed, bool all_resident_now, bool hetero_enabled) {
+    if (!armed) return false;
+    return hetero_enabled ? !all_resident_now : true;
+}
+
+/// Guards `--expert-profile-save` under elastic adaptive arming (upstream PR #8212): short-context-only sessions
+/// with 100% live residency and zero recorded heat/usage must not overwrite an existing profile file.
+inline bool kv_grow_should_save_profile(bool heat_armed, bool all_resident_now, bool any_heat,
+                                        bool hetero_enabled) {
+    if (!heat_armed) return false;
+    if (!hetero_enabled) return true;
+    return !(all_resident_now && !any_heat);
+}
+
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_KV_GROW_RULES_HPP

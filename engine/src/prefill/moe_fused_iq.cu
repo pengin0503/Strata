@@ -3106,7 +3106,8 @@ bool gu_covered(int t) {
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
            || (t == T_Q8_0 && dev_info().w12 && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1 on gfx12
            || (t == T_Q6_K && dev_info().w12 && q6k_hip_requested())    // STRATA_PF_FUSED_Q6K=1 on gfx12
-           || (t == T_NVFP4 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4>
+           || ((t == T_NVFP4 || t == T_Q2_0 || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K) &&
+               dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2 / STRATA_PF_MOE_FUSED_DEQUANT=1)
 #endif
         ;
 }
@@ -3924,7 +3925,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_0) STRATA_NW_D(T_Q5_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
-        else STRATA_NW_D(T_IQ4_NL);
+        else if (g.d_type == T_IQ4_NL) STRATA_NW_D(T_IQ4_NL);
+        else {
+            std::fprintf(stderr, "prefill fused experts (native): unsupported down type %d on fallback path (refusing silent IQ4_NL decode)\n", g.d_type);
+            std::exit(1);
+        }
 #undef STRATA_NW_D
 #undef STRATA_F16_LAUNCH
         ck(cudaGetLastError(), "experts_native");

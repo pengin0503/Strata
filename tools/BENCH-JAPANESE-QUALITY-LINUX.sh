@@ -44,6 +44,9 @@ TEMP="0.6"
 TOP_P="0.95"
 TOP_K="20"
 PRESENCE_PENALTY="0.0"
+DRY_MULTIPLIER=""
+DRY_BASE="1.75"
+DRY_ALLOWED_LENGTH="2"
 
 if [[ -t 1 ]]; then
   C_CYAN='\033[0;36m'; C_GREEN='\033[0;32m'; C_YELLOW='\033[0;33m'
@@ -68,6 +71,8 @@ Options:
   --max-tokens N      Max completion tokens per prompt (default: 1024)
   --timeout S         Per-request HTTP timeout in seconds (default: 180)
   --api-key KEY       Optional Bearer token for Authorization header
+  --dry-multiplier [V] Optional DRY repetition penalty multiplier (default: 0.8 when flag
+                       is set; pairs with dry_base=1.75, dry_allowed_length=2)
   --dry-run           Print resolved config, sampling params, and 6 built-in
                       prompts without contacting the server
   --self-test         Run embedded Python3 analyzer unit tests on synthetic
@@ -117,6 +122,15 @@ while [[ $# -gt 0 ]]; do
       API_KEY="$2"
       shift 2
       ;;
+    --dry-multiplier)
+      if [[ $# -ge 2 && "$2" != --* ]]; then
+        DRY_MULTIPLIER="$2"
+        shift 2
+      else
+        DRY_MULTIPLIER="0.8"
+        shift
+      fi
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -162,7 +176,10 @@ exec "${PYTHON_BIN}" - \
   --temperature "${TEMP}" \
   --top-p "${TOP_P}" \
   --top-k "${TOP_K}" \
-  --presence-penalty "${PRESENCE_PENALTY}" <<'PYEOF'
+  --presence-penalty "${PRESENCE_PENALTY}" \
+  --dry-multiplier "${DRY_MULTIPLIER}" \
+  --dry-base "${DRY_BASE}" \
+  --dry-allowed-length "${DRY_ALLOWED_LENGTH}" <<'PYEOF'
 #!/usr/bin/env python3
 """
 Embedded zero-dependency Japanese + Coding dual-use quality benchmark runner
@@ -430,8 +447,8 @@ def parse_code_fences(text: str) -> Dict[str, Any]:
 
 
 def strip_thinking_tags(text: str) -> str:
-    """Strip optional <think>...</think> blocks if a reasoning trace is emitted."""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    """Strip optional <think>...</think> blocks (including unclosed trailing <think>...)."""
+    cleaned = re.sub(r"<think>.*?(?:</think>|\Z)", "", text, flags=re.DOTALL)
     return cleaned.strip()
 
 
@@ -602,6 +619,28 @@ def analyze_response(
 # ---------------------------------------------------------------------------
 # OpenAI-Compatible Client (Zero-Dependency urllib)
 # ---------------------------------------------------------------------------
+def extract_mtp_timings(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract timings.draft_n_accepted / timings.draft_n to catch PolyStrata #433 (0% MTP acceptance)."""
+    timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+    raw_draft_n = timings.get("draft_n")
+    raw_accepted = timings.get("draft_n_accepted")
+    draft_n = int(raw_draft_n) if isinstance(raw_draft_n, (int, float)) else None
+    draft_n_accepted = int(raw_accepted) if isinstance(raw_accepted, (int, float)) else None
+    accept_rate: Optional[float] = None
+    if draft_n is not None and draft_n > 0 and draft_n_accepted is not None:
+        accept_rate = round(draft_n_accepted / float(draft_n), 4)
+    zero_accept_warning = (
+        draft_n is not None and draft_n > 0 and (draft_n_accepted is None or draft_n_accepted == 0)
+    )
+    return {
+        "timings": timings,
+        "draft_n": draft_n,
+        "draft_n_accepted": draft_n_accepted,
+        "draft_accept_rate": accept_rate,
+        "mtp_zero_accept_warning": zero_accept_warning,
+    }
+
+
 def call_chat_completion(
     *,
     server_url: str,
@@ -613,11 +652,14 @@ def call_chat_completion(
     top_p: float,
     top_k: int,
     presence_penalty: float,
+    dry_multiplier: Optional[float],
+    dry_base: float,
+    dry_allowed_length: int,
     timeout_s: int,
     api_key: str = "",
 ) -> Dict[str, Any]:
     endpoint = server_url.rstrip("/") + "/chat/completions"
-    payload = {
+    payload: Dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -630,6 +672,10 @@ def call_chat_completion(
         "presence_penalty": presence_penalty,
         "stream": False,
     }
+    if dry_multiplier is not None:
+        payload["dry_multiplier"] = dry_multiplier
+        payload["dry_base"] = dry_base
+        payload["dry_allowed_length"] = dry_allowed_length
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -662,11 +708,17 @@ def call_chat_completion(
         else None
     )
 
+    mtp = extract_mtp_timings(data)
     return {
         "http_status": http_status,
         "elapsed_s": round(elapsed_s, 3),
         "finish_reason": finish_reason,
         "usage": usage,
+        "timings": mtp["timings"],
+        "draft_n": mtp["draft_n"],
+        "draft_n_accepted": mtp["draft_n_accepted"],
+        "draft_accept_rate": mtp["draft_accept_rate"],
+        "mtp_zero_accept_warning": mtp["mtp_zero_accept_warning"],
         "tok_per_s": tok_per_s,
         "content": content,
     }
@@ -694,16 +746,29 @@ def write_reports(report: Dict[str, Any], out_dir: Path) -> Tuple[Path, Path]:
         f"- **OS / Stack**: {STACK_METADATA['os_stack']}",
         f"- **Target Stack**: {STACK_METADATA['model_stack']}",
         f"- **Sampling**: `temperature={sampling['temperature']}`, `top_p={sampling['top_p']}`, "
-        f"`top_k={sampling['top_k']}`, `presence_penalty={sampling['presence_penalty']}`",
+        f"`top_k={sampling['top_k']}`, `presence_penalty={sampling['presence_penalty']}`"
+        + (
+            f", `dry_multiplier={sampling['dry_multiplier']}` (`dry_base={sampling.get('dry_base', 1.75)}`, `dry_allowed_length={sampling.get('dry_allowed_length', 2)}`)"
+            if sampling.get("dry_multiplier") is not None
+            else ""
+        ),
         f"- **Overall Verdict**: **{'PASS' if summary['all_passed'] else 'FAIL'}** "
         f"({summary['passed_prompts']}/{summary['total_prompts']} prompts passed)",
         f"- **Total Leakage Counts**: Simplified Chinese=`{summary['total_simplified_chinese']}`, "
         f"Cyrillic=`{summary['total_cyrillic']}`, Hangul=`{summary['total_hangul']}`",
+        f"- **MTP Draft Acceptance (`timings.draft_n_accepted / timings.draft_n`)**: "
+        + (
+            f"`{summary.get('total_draft_n_accepted', 0)}/{summary.get('total_draft_n', 0)}` "
+            f"({summary.get('overall_draft_accept_rate', 0.0) * 100.0:.1f}%)"
+            + (" — **WARNING: 0% MTP acceptance detected (PolyStrata #433)!**" if summary.get("mtp_zero_accept_detected") else "")
+            if summary.get("total_draft_n")
+            else "not reported by server"
+        ),
         "",
         "## Per-Prompt Results",
         "",
-        "| Prompt ID | Category | Status | SC Leak | Cyrillic | Hangul | Kana Ratio | Code OK | Latency (s) | tok/s |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Prompt ID | Category | Status | SC Leak | Cyrillic | Hangul | Kana Ratio | Code OK | MTP Accept | Latency (s) | tok/s |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for item in report["results"]:
@@ -715,6 +780,14 @@ def write_reports(report: Dict[str, Any], out_dir: Path) -> Tuple[Path, Path]:
         tok_s_str = f"{tok_s:.2f}" if isinstance(tok_s, (int, float)) else "-"
         elapsed = item.get("elapsed_s")
         elapsed_str = f"{elapsed:.2f}" if isinstance(elapsed, (int, float)) else "-"
+        dn = item.get("draft_n")
+        da = item.get("draft_n_accepted")
+        if isinstance(dn, (int, float)) and dn > 0 and isinstance(da, (int, float)):
+            mtp_str = f"{int(da)}/{int(dn)} ({100.0 * da / dn:.1f}%)"
+        elif isinstance(da, (int, float)):
+            mtp_str = f"{int(da)}/-"
+        else:
+            mtp_str = "-"
         lines.append(
             f"| `{item['id']}` | `{item['category']}` | **{status}** | "
             f"{leak.get('simplified_chinese_count', '-')} | "
@@ -722,6 +795,7 @@ def write_reports(report: Dict[str, Any], out_dir: Path) -> Tuple[Path, Path]:
             f"{leak.get('hangul_count', '-')} | "
             f"{jm.get('kana_ratio', '-')} | "
             f"{'Yes' if a.get('code_ok') else 'No'} | "
+            f"{mtp_str} | "
             f"{elapsed_str} | {tok_s_str} |"
         )
 
@@ -742,9 +816,14 @@ def run_dry_run(args: argparse.Namespace) -> int:
     print(f"Endpoint        : POST {endpoint}")
     print(f"Model Name      : {args.model}")
     print(f"Output Dir      : {args.out_dir}")
+    dry_str = (
+        f", dry_multiplier={args.dry_multiplier} (dry_base={args.dry_base}, dry_allowed_length={args.dry_allowed_length})"
+        if args.dry_multiplier is not None
+        else ", dry_multiplier=disabled (pass --dry-multiplier [0.8] to enable)"
+    )
     print(
         f"Sampling        : temperature={args.temperature}, top_p={args.top_p}, "
-        f"top_k={args.top_k}, presence_penalty={args.presence_penalty}, "
+        f"top_k={args.top_k}, presence_penalty={args.presence_penalty}{dry_str}, "
         f"max_tokens={args.max_tokens}"
     )
     print(f"Timeout         : {args.timeout}s")
@@ -774,6 +853,10 @@ def run_dry_run(args: argparse.Namespace) -> int:
         "presence_penalty": args.presence_penalty,
         "stream": False,
     }
+    if args.dry_multiplier is not None:
+        sample_payload["dry_multiplier"] = args.dry_multiplier
+        sample_payload["dry_base"] = args.dry_base
+        sample_payload["dry_allowed_length"] = args.dry_allowed_length
     print("\nSample Request Payload (Prompt 1):")
     print(json.dumps(sample_payload, ensure_ascii=False, indent=2))
     print("\n[DRY-RUN OK] No network requests sent.")
@@ -956,7 +1039,19 @@ def run_self_test() -> int:
         assert "Japanese + Coding Dual-Use Quality Benchmark Summary" in md_text
     print("  [PASS] fixture 8: JSON + Markdown report generation")
 
-    print("\n[SELF-TEST OK] All 8 assertions passed.")
+    # Fixture 9: MTP timings extraction & PolyStrata #433 0% acceptance detection
+    mtp_zero = extract_mtp_timings({"timings": {"draft_n": 64, "draft_n_accepted": 0}})
+    assert mtp_zero["draft_n"] == 64
+    assert mtp_zero["draft_n_accepted"] == 0
+    assert mtp_zero["draft_accept_rate"] == 0.0
+    assert mtp_zero["mtp_zero_accept_warning"] is True
+    mtp_ok = extract_mtp_timings({"timings": {"draft_n": 100, "draft_n_accepted": 62}})
+    assert mtp_ok["draft_n_accepted"] == 62
+    assert mtp_ok["draft_accept_rate"] == 0.62
+    assert mtp_ok["mtp_zero_accept_warning"] is False
+    print("  [PASS] fixture 9: timings.draft_n_accepted / timings.draft_n (PolyStrata #433 0% guard)")
+
+    print("\n[SELF-TEST OK] All 9 assertions passed.")
     return 0
 
 
@@ -968,6 +1063,9 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
     total_sc = 0
     total_cyr = 0
     total_han = 0
+    total_draft_n = 0
+    total_draft_n_accepted = 0
+    mtp_zero_accept_detected = False
     passed_count = 0
 
     for idx, prompt in enumerate(PROMPTS, 1):
@@ -983,6 +1081,11 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
             "tok_per_s": None,
             "finish_reason": None,
             "usage": {},
+            "timings": {},
+            "draft_n": None,
+            "draft_n_accepted": None,
+            "draft_accept_rate": None,
+            "mtp_zero_accept_warning": False,
             "response_text": "",
             "analysis": None,
         }
@@ -997,6 +1100,9 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
                 top_p=args.top_p,
                 top_k=args.top_k,
                 presence_penalty=args.presence_penalty,
+                dry_multiplier=args.dry_multiplier,
+                dry_base=args.dry_base,
+                dry_allowed_length=args.dry_allowed_length,
                 timeout_s=args.timeout,
                 api_key=args.api_key,
             )
@@ -1011,9 +1117,21 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
             entry["tok_per_s"] = resp["tok_per_s"]
             entry["finish_reason"] = resp["finish_reason"]
             entry["usage"] = resp["usage"]
+            entry["timings"] = resp["timings"]
+            entry["draft_n"] = resp["draft_n"]
+            entry["draft_n_accepted"] = resp["draft_n_accepted"]
+            entry["draft_accept_rate"] = resp["draft_accept_rate"]
+            entry["mtp_zero_accept_warning"] = resp["mtp_zero_accept_warning"]
             entry["response_text"] = resp["content"]
             entry["analysis"] = analysis
             entry["passed"] = bool(analysis["pass"])
+
+            if resp["draft_n"] is not None:
+                total_draft_n += resp["draft_n"]
+            if resp["draft_n_accepted"] is not None:
+                total_draft_n_accepted += resp["draft_n_accepted"]
+            if resp["mtp_zero_accept_warning"]:
+                mtp_zero_accept_detected = True
 
             leak = analysis["leakage"]
             total_sc += leak["simplified_chinese_count"]
@@ -1022,12 +1140,27 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
             if entry["passed"]:
                 passed_count += 1
             verdict = "PASS" if entry["passed"] else "FAIL"
+            mtp_log = ""
+            if resp["draft_n"] is not None or resp["draft_n_accepted"] is not None:
+                rate_s = (
+                    f" ({resp['draft_accept_rate'] * 100.0:.1f}%)"
+                    if resp["draft_accept_rate"] is not None
+                    else ""
+                )
+                mtp_log = f" | MTP={resp['draft_n_accepted']}/{resp['draft_n']}{rate_s}"
             print(
-                f"    -> {verdict} | {resp['elapsed_s']}s | tok/s={resp['tok_per_s']} | "
+                f"    -> {verdict} | {resp['elapsed_s']}s | tok/s={resp['tok_per_s']}{mtp_log} | "
                 f"SC={leak['simplified_chinese_count']} CYR={leak['cyrillic_count']} "
                 f"HAN={leak['hangul_count']} | code_ok={analysis['code_ok']}",
                 flush=True,
             )
+            if resp["mtp_zero_accept_warning"]:
+                print(
+                    f"    [WARN] PolyStrata #433: 0% MTP acceptance detected "
+                    f"(timings.draft_n_accepted={resp['draft_n_accepted']} / timings.draft_n={resp['draft_n']})!",
+                    file=sys.stderr,
+                    flush=True,
+                )
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             entry["error"] = f"{type(exc).__name__}: {exc}"
             print(f"    -> ERROR: {entry['error']}", file=sys.stderr, flush=True)
@@ -1045,6 +1178,9 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
             "top_p": args.top_p,
             "top_k": args.top_k,
             "presence_penalty": args.presence_penalty,
+            "dry_multiplier": args.dry_multiplier,
+            "dry_base": args.dry_base if args.dry_multiplier is not None else None,
+            "dry_allowed_length": args.dry_allowed_length if args.dry_multiplier is not None else None,
             "max_tokens": args.max_tokens,
         },
         "summary": {
@@ -1054,6 +1190,12 @@ def run_live_benchmark(args: argparse.Namespace) -> int:
             "total_simplified_chinese": total_sc,
             "total_cyrillic": total_cyr,
             "total_hangul": total_han,
+            "total_draft_n": total_draft_n,
+            "total_draft_n_accepted": total_draft_n_accepted,
+            "overall_draft_accept_rate": (
+                round(total_draft_n_accepted / float(total_draft_n), 4) if total_draft_n > 0 else None
+            ),
+            "mtp_zero_accept_detected": mtp_zero_accept_detected,
         },
         "results": results,
     }
@@ -1082,7 +1224,14 @@ def main() -> int:
     parser.add_argument("--top-p", type=float, required=True)
     parser.add_argument("--top-k", type=int, required=True)
     parser.add_argument("--presence-penalty", type=float, required=True)
+    parser.add_argument("--dry-multiplier", default="")
+    parser.add_argument("--dry-base", type=float, default=1.75)
+    parser.add_argument("--dry-allowed-length", type=int, default=2)
     args = parser.parse_args()
+    if args.dry_multiplier == "":
+        args.dry_multiplier = None
+    else:
+        args.dry_multiplier = float(args.dry_multiplier)
 
     if args.mode == "self-test":
         return run_self_test()

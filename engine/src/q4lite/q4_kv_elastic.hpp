@@ -9,7 +9,6 @@
 #include "q4_elastic.hpp"
 
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <vector>
 

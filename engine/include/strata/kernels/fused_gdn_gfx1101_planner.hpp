@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_KERNELS_FUSED_GDN_GFX1101_PLANNER_HPP
+#define STRATA_KERNELS_FUSED_GDN_GFX1101_PLANNER_HPP
 
 // =============================================================================
 // Strata Engine - Wave O Package O3
@@ -12,27 +13,28 @@
 // Opt-in Gate     : STRATA_FUSED_GDN_GFX1101="1" (default OFF, Delta-KLD = 0)
 // =============================================================================
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
 
 namespace strata::kernels {
 
 // AMD RDNA 3 gfx1101 (RX 7800 XT) hardware constants
-inline constexpr uint32_t kGfx1101WaveSize = 32U;
-inline constexpr uint32_t kGfx1101MaxLdsBytesPerCu = 65536U; // 64 KB LDS/CU
-inline constexpr uint32_t kGfx1101LdsBanks = 32U;            // 32-bank LDS (4 B/bank)
-inline constexpr uint32_t kGfx1101NumCus = 60U;
-inline constexpr uint32_t kGfx1101MaxWavesPerCu = 32U;       // 2 SIMDs/CU x 16 Wave32s
-inline constexpr uint32_t kGfx1101SafeHipCapMiB = 14848U;    // Safe HIP VRAM cap on 16 GB RX 7800 XT
-inline constexpr double kGfx1101MallMiB = 64.0;
-inline constexpr double kGfx1101BandwidthGBs = 624.0;
-inline constexpr const char* kHipGraphEnvVar = "STRATA_HIP_GRAPH";
+inline constexpr uint32_t kGfx1101WaveSize = strata::common::Gfx1101HardwareSpec::kWaveSize;
+inline constexpr uint32_t kGfx1101MaxLdsBytesPerCu = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu;
+inline constexpr uint32_t kGfx1101LdsBanks = strata::common::Gfx1101HardwareSpec::kLdsBanks;
+inline constexpr uint32_t kGfx1101NumCus = strata::common::Gfx1101HardwareSpec::kNumCus;
+inline constexpr uint32_t kGfx1101MaxWavesPerCu = strata::common::Gfx1101HardwareSpec::kMaxWavesPerCu;
+inline constexpr uint32_t kGfx1101SafeHipCapMiB = static_cast<uint32_t>(strata::common::kWin11WddmVramCapMiB);
+inline constexpr double kGfx1101MallMiB = static_cast<double>(strata::common::Gfx1101HardwareSpec::kMallBytes / (1024ULL * 1024ULL));
+inline constexpr double kGfx1101BandwidthGBs = strata::common::Gfx1101HardwareSpec::kGddr6PeakBandwidthGBs;
+inline constexpr const char* kHipGraphEnvVar = strata::common::kWin11HipGraphEnv;
 inline constexpr float kGdnHostSubnormalFloor = 1.17549435e-38f; // FLT_MIN
 
 // Qwen4-35B-A3B Gated DeltaNet architecture constants
@@ -44,11 +46,7 @@ inline constexpr const char* kFusedGdnEnvVar = "STRATA_FUSED_GDN_GFX1101";
 
 // Strictly opt-in: ONLY exact string "1" enables; unset / "0" / any other value => OFF.
 inline bool is_fused_gdn_env_enabled(const char* env_value_override = nullptr) noexcept {
-    const char* val = env_value_override ? env_value_override : std::getenv(kFusedGdnEnvVar);
-    if (val == nullptr) {
-        return false;
-    }
-    return std::strcmp(val, "1") == 0;
+    return strata::common::is_exact_one(env_value_override ? env_value_override : strata::common::default_env_lookup(kFusedGdnEnvVar));
 }
 
 struct GdnKernelConfig {
@@ -485,11 +483,11 @@ inline constexpr bool is_lds_stride_bank_conflict_free(uint32_t stride_dwords) n
 
 // Windows 11 ROCm 10.2 policy: STRATA_HIP_GRAPH must be unset or "0".
 inline bool is_hip_graph_policy_compliant(const char* hip_graph_env_override = nullptr) noexcept {
-    const char* val = hip_graph_env_override ? hip_graph_env_override : std::getenv(kHipGraphEnvVar);
+    const char* val = hip_graph_env_override ? hip_graph_env_override : strata::common::default_env_lookup(kHipGraphEnvVar);
     if (val == nullptr || val[0] == '\0') {
         return true;
     }
-    return std::strcmp(val, "0") == 0;
+    return val[0] == '0' && val[1] == '\0';
 }
 
 // Host-side mirror of device NaN/Inf/subnormal reduction guard (Delta-KLD == 0 on normal finite inputs).
@@ -590,3 +588,5 @@ inline GdnWave32DispatchPlan build_gdn_wave32_dispatch_plan(
 }
 
 } // namespace strata::kernels
+
+#endif  // STRATA_KERNELS_FUSED_GDN_GFX1101_PLANNER_HPP

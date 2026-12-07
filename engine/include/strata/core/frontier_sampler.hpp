@@ -21,7 +21,10 @@
 //        STRATA_SAMPLER_CCD_BETA=0.1      (default: 0.1, plausibility mask)
 //
 // Strictly no `ink_*` modifications. Win11 MSVC/Clang-CL + GCC/Clang portable.
-#pragma once
+#ifndef STRATA_CORE_FRONTIER_SAMPLER_HPP
+#define STRATA_CORE_FRONTIER_SAMPLER_HPP
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -29,7 +32,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -89,8 +91,8 @@ inline bool env_trailing_ok(const char* end, const char* start) noexcept {
 }
 
 inline bool parse_env_flag_1(const char* env_name, const char* override_val = nullptr) noexcept {
-    const char* env = (override_val != nullptr) ? override_val : std::getenv(env_name);
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return strata::common::is_exact_one(
+        (override_val != nullptr) ? override_val : strata::common::default_env_lookup(env_name));
 }
 
 inline float parse_env_float(const char* env_name,
@@ -98,7 +100,7 @@ inline float parse_env_float(const char* env_name,
                              float min_val,
                              float max_val,
                              const char* override_val = nullptr) noexcept {
-    const char* env = (override_val != nullptr) ? override_val : std::getenv(env_name);
+    const char* env = (override_val != nullptr) ? override_val : strata::common::default_env_lookup(env_name);
     if (env == nullptr || *env == '\0') return default_val;
     char* end = nullptr;
     const float parsed = std::strtof(env, &end);
@@ -113,7 +115,7 @@ inline size_t parse_env_size(const char* env_name,
                              size_t min_val,
                              size_t max_val,
                              const char* override_val = nullptr) noexcept {
-    const char* env = (override_val != nullptr) ? override_val : std::getenv(env_name);
+    const char* env = (override_val != nullptr) ? override_val : strata::common::default_env_lookup(env_name);
     if (env == nullptr || *env == '\0') return default_val;
     while (*env != '\0' && std::isspace(static_cast<unsigned char>(*env)) != 0) ++env;
     if (*env == '-' || *env == '\0') return default_val;
@@ -306,7 +308,6 @@ inline size_t apply_ccd_contrastive_pass(float* upper_logits,
     const bool track_heap = (rebuild_top_m != nullptr && top_m_cap > 0);
     const size_t cap = track_heap ? std::min(vocab_size, top_m_cap) : 0;
     size_t heap_size = 0;
-    bool heap_built = false;
     float heap_min = neg_inf;
     CandidateLogit* heap = nullptr;
     if (track_heap) {
@@ -328,7 +329,6 @@ inline size_t apply_ccd_contrastive_pass(float* upper_logits,
                     heap[heap_size++] = {safe_adj, static_cast<uint32_t>(i)};
                     if (heap_size == cap) {
                         for (size_t k = cap >> 1; k > 0; --k) sift_down_min_heap(heap, cap, k - 1);
-                        heap_built = true;
                         heap_min = heap[0].logit;
                     }
                 } else if (safe_adj > heap_min) {
@@ -343,7 +343,6 @@ inline size_t apply_ccd_contrastive_pass(float* upper_logits,
     }
 
     if (track_heap) {
-        (void) heap_built;
         rebuild_top_m->resize(heap_size);
         const size_t active = finalize_top_m_descending(heap, heap_size);
         if (active_m_out) *active_m_out = active;
@@ -594,3 +593,5 @@ inline FrontierSamplerResult apply_frontier_sampler(float* logits,
 }
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_FRONTIER_SAMPLER_HPP

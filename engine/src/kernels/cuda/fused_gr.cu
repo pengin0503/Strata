@@ -573,9 +573,16 @@ __global__ void __launch_bounds__(THREADS) gr_up_wide_kernel(GrMulti m) {
 // still sums its two dots in gr_up_multi_kernel's order.  Every row's lane sums, xor tree and epilogue are
 // gr_up_multi_kernel's: the same bits.  STRATA_GR_UP75=0 keeps gr_up_multi_kernel.
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
-__global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
+__global__ void
+#if defined(__HIPCC__)
+__launch_bounds__(THREADS, 2)
+#else
+__launch_bounds__(THREADS, 4)
+#endif
+gr_up75_kernel(GrMulti m) {
     constexpr int RPW = HC * UPM_COLS / WARPS;    // 8 rows per warp: row r = warp + WARPS i -> stream i / 2
-    static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4, "geometry");   // the tail of 8 chunks (LR == 320) is checked where the kernel is launched (up75_on)
+    constexpr bool HAS_TAIL = (LR == 320);        // LR == 256 (Qwen4-35B-A3B) has 32 uint4 chunks -> zero tail
+    static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4 && (LR == 256 || LR == 320), "geometry");
     __shared__ __align__(16) float lo[MAX_T][LR];
     __shared__ float g[MAX_T][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -587,13 +594,13 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
     for (int i = 0; i < RPW; ++i) mine[i] = 0.0f;
 #pragma unroll
     for (int bt = 0; bt < 2; ++bt) {               // two batches of 4 rows: 4 loads in flight, registers for 4 blocks
-        uint4 wa[4], wt;
+        uint4 wa[4], wt{};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int r = 4 * bt + i, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
             wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
         }
-        {
+        if constexpr (HAS_TAIL) {
             const int r = 4 * bt + ti, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
             wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
         }
@@ -604,15 +611,20 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 #pragma unroll 1
         for (int k = 0; k < T; ++k) {
             const float4* la = reinterpret_cast<const float4*>(lo[k] + lane * 8);
-            const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
-            const float tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            float tb = 0.0f;
+            if constexpr (HAS_TAIL) {
+                const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
+                tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            }
             const float4 x0 = la[0], x1 = la[1];
             float p[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);
                 float acc = dot8u(unpack8(wa[i]), x0, x1);
-                if (lane < 8) acc += b;
+                if constexpr (HAS_TAIL) {
+                    const float b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);
+                    if (lane < 8) acc += b;
+                }
                 p[i] = acc;
             }
 #pragma unroll
@@ -1559,11 +1571,11 @@ bool qfuse_hc_local() {
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
     if (LR != 320 && LR != 256) return false;   // 320 (Flash-Next) or 256 (q4_lite)
-#if defined(__HIPCC__)
-    return false;
-#else
     static const int env = [] { const char* v = std::getenv("STRATA_GR_UP75"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    return false;   // default OFF on HIP; STRATA_GR_UP75=1 opts in on gfx1101
+#else
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;

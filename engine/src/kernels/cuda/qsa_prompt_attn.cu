@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/rdna3_bf16_wmma_fa.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -1915,6 +1916,7 @@ constexpr int PA_KL = 8;
 #define PA_ROW(i, half) ((half) * 8 + (i))
 #endif
 typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
+typedef short wb8 __attribute__((ext_vector_type(PA_KL)));
 typedef float wf8 __attribute__((ext_vector_type(8)));
 constexpr int WCH = 32;          // cells per chunk (two 16-cell tiles)
 constexpr int WVS = 80;          // staged V row stride in bytes (64 codes, 16-byte aligned, banks spread)
@@ -1935,6 +1937,24 @@ struct alignas(16) SmemWT {
 };
 using SmemW = SmemWT<16>;
 
+// WGP-safe LDS-only barrier: prevents ROCm 10.2 clang from dropping lgkmcnt(0) / s_wait_dscnt
+// before s_barrier in WGP mode on gfx11/gfx12.
+__device__ __forceinline__ void hip_lds_barrier() {
+#if STRATA_PA_WMMA && STRATA_PA_GFX11
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#elif STRATA_PA_WMMA
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
 #if STRATA_PA_WMMA && STRATA_PA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
@@ -1953,6 +1973,28 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
     return h;
 }
 
+__device__ __forceinline__ wf8 wmma_bf16(wb8 a, wb8 b, wf8 c) {
+#if STRATA_PA_WMMA && STRATA_PA_GFX11
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#elif STRATA_PA_WMMA
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+    __builtin_trap();
+    return c;
+#endif
+}
+
+__device__ __forceinline__ short f32_to_bf16_s(float f) {
+    return static_cast<short>(strata::kernels::rdna3_bf16_fa::f32_to_bf16_rne(f));
+}
+
+__device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 codes -> exact BF16 (|code| <= 128)
+    wb8 b;
+#pragma unroll
+    for (int i = 0; i < PA_KL; ++i) b[i] = f32_to_bf16_s((float) (int) (int8_t) (x[i / 4] >> (8 * (i % 4))));
+    return b;
+}
+
 // SPLIT = true (default): q and p carried as FP16 hi + lo pairs (two WMMAs each: FP32-level). S23 (opt-in
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention as the
 // usual flash-attention kernels), quality-gated
@@ -1963,7 +2005,7 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
 // body is shared by prompt_attn_wmma_kernel and the VGPR-capped copies prompt_attn_wmma_nv<N> (STRATA_PA_NV, experiment:
 // amdgpu_num_vgpr(N) needs a literal, so one stamped kernel per cap).  They only move loads and registers around: the
 // arithmetic, its order and the output bits are the same.
-template <bool SPLIT, bool GATE, bool RPF, int TR>
+template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false>
 __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
@@ -1988,14 +2030,15 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
-    __syncthreads();
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
+    hip_lds_barrier();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
     // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + PA_KOFF(half) + i
     wh8 qh[4], ql[4];
+    wb8 qb[4];
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
         float x[PA_KL];
@@ -2013,9 +2056,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
         for (int i = 0; i < PA_KL; ++i) {
             const float v = x[i] * qup;
-            const _Float16 hi = (_Float16) v;
-            qh[kk][i] = hi;
-            ql[kk][i] = (_Float16) (v - (float) hi);
+            if constexpr (BF16) {
+                qb[kk][i] = f32_to_bf16_s(v);
+            } else {
+                const _Float16 hi = (_Float16) v;
+                qh[kk][i] = hi;
+                ql[kk][i] = (_Float16) (v - (float) hi);
+            }
         }
     }
 
@@ -2097,14 +2144,19 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const wh8 b = i8_to_h(cd.kx[nt][kk]);
-                s = wmma_f16(qh[kk], b, s);
-                if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
+                if constexpr (BF16) {
+                    const wb8 b = i8_to_b(cd.kx[nt][kk]);
+                    s = wmma_bf16(qb[kk], b, s);
+                } else {
+                    const wh8 b = i8_to_h(cd.kx[nt][kk]);
+                    s = wmma_f16(qh[kk], b, s);
+                    if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
+                }
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (!TR || PA_ROW(i, half) < G) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cd.ksc[nt];
         }
-        __syncthreads();
+        hip_lds_barrier();
         // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
         if (!TR || t < G * 8) {   // (TR: the 4th wave has only the padding rows 12..15 and skips: a whole wave, so the shuffles stay uniform)
             const int r = t >> 3, sub = t & 7;
@@ -2137,7 +2189,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 S.mrow[r] = m_new;
             }
         }
-        __syncthreads();
+        hip_lds_barrier();
         // p.v over this wave's 64 dims: 4 tiles of 16 dims, 2 k-steps of 16 cells
         {
             float vmax = S.vs[warp][lane];
@@ -2150,22 +2202,39 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
                 const int cb = ks * 16 + PA_KOFF(half);   // this lane's PA_KL cells
-                wh8 ah, al;
+                if constexpr (BF16) {
+                    wb8 ab;
 #pragma unroll
-                for (int i = 0; i < PA_KL; ++i) {
-                    const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup);
-                    const _Float16 hi = (_Float16) pv;
-                    ah[i] = hi;
-                    al[i] = (_Float16) (pv - (float) hi);
-                }
+                    for (int i = 0; i < PA_KL; ++i) {
+                        const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup);
+                        ab[i] = f32_to_bf16_s(pv);
+                    }
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int d = j * 16 + col;
-                    wh8 b;
+                    for (int j = 0; j < 4; ++j) {
+                        const int d = j * 16 + col;
+                        wb8 b;
 #pragma unroll
-                    for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
-                    tmp[j] = wmma_f16(ah, b, tmp[j]);
-                    if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
+                        for (int i = 0; i < PA_KL; ++i) b[i] = f32_to_bf16_s((float) (int) (int8_t) S.v[warp][cb + i][d]);
+                        tmp[j] = wmma_bf16(ab, b, tmp[j]);
+                    }
+                } else {
+                    wh8 ah, al;
+#pragma unroll
+                    for (int i = 0; i < PA_KL; ++i) {
+                        const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup);
+                        const _Float16 hi = (_Float16) pv;
+                        ah[i] = hi;
+                        al[i] = (_Float16) (pv - (float) hi);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int d = j * 16 + col;
+                        wh8 b;
+#pragma unroll
+                        for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
+                        tmp[j] = wmma_f16(ah, b, tmp[j]);
+                        if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
+                    }
                 }
             }
             float a[8];
@@ -2222,7 +2291,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     __builtin_trap();
 #endif
 }
-template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0>
+template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
@@ -2230,7 +2299,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                                                                    float* __restrict__ attn, int cap,
                                                                    const float* __restrict__ qf = nullptr,
                                                                    uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
-    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
+    prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
 }
 
 // gfx12 (RDNA4): on by default on Linux (148-amd; STRATA_HIP_WMMA=0 turns it off; Windows: opt-in with =1 until tested there).  gfx11 (RDNA3 / RDNA3.5): only on request
@@ -2281,6 +2350,11 @@ bool qsa_prefill_fuse_gfx11_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+// Phase B2 (opt-in STRATA_RDNA3_BF16_FA=1, default OFF): native RDNA3/RDNA4 BF16 Wave32 16x16x16 WMMA QSA Flash Attention.
+bool rdna3_bf16_fa_on() {
+    static const bool on = strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled();
+    return on;
+}
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
     if (arch != 2 && !(arch == 1 && qsa_prefill_fuse_gfx11_on())) return false;
     static const int64_t min_q = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_Q"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
@@ -2296,6 +2370,7 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     if (arch == 3) return false;
     if (mode == 1) return true;
     if (mode == 2) return hip_wmma_auto_pick(arch, n_q, cap);
+    if (rdna3_bf16_fa_on() && (arch == 1 || arch == 2)) return true;
     if (arch == 1 && qsa_prefill_fuse_gfx11_on()) return hip_wmma_auto_pick(arch, n_q, cap);
     return arch == 2 && strata::core::kGfx12PromptDefaultsOn;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
 }
@@ -2309,7 +2384,15 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
                int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
     static const int trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : PA_TRIM_DEFAULT; }();
     static const bool rpf = [] { const char* e = std::getenv("STRATA_PA_RPF"); return !(e != nullptr && e[0] == '0'); }();
-#define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<SPLIT, GATE, R, T><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
+    if (rdna3_bf16_fa_on()) {
+#define STRATA_PA_BF16(R, T) prompt_attn_wmma_kernel<false, GATE, R, T, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
+        if (trim >= 2) { if (rpf) STRATA_PA_BF16(true, 2); else STRATA_PA_BF16(false, 2); }
+        else if (trim == 1) { if (rpf) STRATA_PA_BF16(true, 1); else STRATA_PA_BF16(false, 1); }
+        else { if (rpf) STRATA_PA_BF16(true, 0); else STRATA_PA_BF16(false, 0); }
+#undef STRATA_PA_BF16
+        return;
+    }
+#define STRATA_PA_L(R, T) prompt_attn_wmma_kernel<SPLIT, GATE, R, T, false><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
     if (trim >= 2) { if (rpf) STRATA_PA_L(true, 2); else STRATA_PA_L(false, 2); }
     else if (trim == 1) { if (rpf) STRATA_PA_L(true, 1); else STRATA_PA_L(false, 1); }
     else { if (rpf) STRATA_PA_L(true, 0); else STRATA_PA_L(false, 0); }
@@ -2440,7 +2523,7 @@ bool qsa_prompt_attn_matrix_cores_requested() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
     const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
-    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) && (mode >= 1 || (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
+    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) && (mode >= 1 || rdna3_bf16_fa_on() || (arch == 1 && qsa_prefill_fuse_gfx11_on()) || (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
 #else
     return false;
 #endif

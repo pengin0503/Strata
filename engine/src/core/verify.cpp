@@ -10,6 +10,9 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
+#include "strata/core/cold_dynamic_topk.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
+#include "strata/core/zero_copy_moe_mailbox.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -58,6 +61,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#include "strata/kernels/lm_head_lora.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -190,7 +194,7 @@ RouteResidentCfg& route_resident_cfg() {
 }
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
-inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+inline bool g_qdedup() { static const bool on = strata::core::resolve_fusion_flag("STRATA_VERIFY_QDEDUP", /*fallback_mega_fuse=*/true); return on; }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
@@ -229,6 +233,7 @@ inline bool g_qfuse_hc() {
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (forced >= 0) return forced == 1;
+    if (strata::core::decode_mega_fuse_enabled()) return true;
     static strata::core::PerDeviceFlag<> gfx12_dev;   // per card (#4431): a gfx11 + gfx12 split must not share the first card's answer
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
@@ -320,7 +325,83 @@ inline bool route_window_on() {
     }();
     return on;
 }
-inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// Opt-in (default OFF): route 256-expert top-8 MoE models through the batched native router
+// (bf16_gemv_fp32_mmvf_multi + native_router_topk) in verify.cpp.
+inline bool native_router_256_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NATIVE_ROUTER_256");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+inline bool g_qfuse() { static const bool on = strata::core::resolve_fusion_flag("STRATA_QFUSE", /*fallback_mega_fuse=*/true); return on; }
+
+// Opt-in (default OFF): STRATA_LM_HEAD_LORA_PATH=<path.lhl> (+ STRATA_LM_HEAD_LORA_SCALE=1.0).
+// Applies low-rank output.weight LoRA (e.g. LPFchan Rank-37 converted via tools/convert_lmhead_lora.py)
+// to head_logits_ from head_mixed_ before sampling. Unset/empty => bit-exact no-op.
+struct LmHeadLoraRuntime {
+    strata::kernels::lm_head_lora::LmHeadLoraConfig cfg;
+    strata::kernels::lm_head_lora::LmHeadLora lora;
+    bool ready = false;
+};
+inline const LmHeadLoraRuntime& lm_head_lora_runtime() {
+    static const LmHeadLoraRuntime rt = [] {
+        LmHeadLoraRuntime r;
+        r.cfg = strata::kernels::lm_head_lora::config_from_env();
+        if (!r.cfg.enabled) return r;
+        std::string err;
+        if (!r.lora.load_from_file(r.cfg.path, &err)) {
+            std::fprintf(stderr, "strata verify: STRATA_LM_HEAD_LORA_PATH='%s' failed to load: %s (disabled)\n",
+                         r.cfg.path.c_str(), err.c_str());
+            return r;
+        }
+        r.ready = r.lora.is_active() && r.lora.effective_scale(r.cfg.scale) != 0.0f;
+        if (r.ready) {
+            const auto fp = r.lora.footprint();
+            std::fprintf(stderr,
+                         "strata verify: STRATA_LM_HEAD_LORA_PATH loaded '%s' (rank=%u, n_embd=%u, n_vocab=%u, "
+                         "alpha=%g, scale=%g, eff_scale=%g, payload=%.2f MiB)\n",
+                         r.cfg.path.c_str(), r.lora.rank, r.lora.n_embd, r.lora.n_vocab,
+                         r.lora.alpha, r.cfg.scale, r.lora.effective_scale(r.cfg.scale), fp.payload_mib);
+        }
+        return r;
+    }();
+    return rt;
+}
+inline bool lm_head_lora_apply_device(const LmHeadLoraRuntime& rt, const float* d_mixed, float* d_logits,
+                                      int T, int64_t n_embd, int64_t n_vocab, cudaStream_t cs,
+                                      bool& applied, std::string& err) {
+    applied = false;
+    if (!rt.ready || T <= 0 || d_mixed == nullptr || d_logits == nullptr) return true;
+    if ((int64_t) rt.lora.n_embd != n_embd || (int64_t) rt.lora.n_vocab != n_vocab) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "strata verify: lm_head_lora dim mismatch (lora %ux%u vs model %lldx%lld); skipped\n",
+                         rt.lora.n_embd, rt.lora.n_vocab, (long long) n_embd, (long long) n_vocab);
+        }
+        return true;
+    }
+    if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "verify: lm_head_lora stream sync failed"; return false; }
+    thread_local std::vector<float> h_mixed;
+    thread_local std::vector<float> h_logits;
+    h_mixed.resize((size_t) T * (size_t) n_embd);
+    h_logits.resize((size_t) T * (size_t) n_vocab);
+    if (cudaMemcpy(h_mixed.data(), d_mixed, h_mixed.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_logits.data(), d_logits, h_logits.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "verify: lm_head_lora D2H copy failed";
+        return false;
+    }
+    strata::kernels::lm_head_lora::apply_lm_head_lora_cpu_batch(
+        rt.lora, h_mixed.data(), h_logits.data(), (uint32_t) T, rt.cfg.scale);
+    if (cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "verify: lm_head_lora H2D copy failed";
+        return false;
+    }
+    applied = true;
+    return true;
+}
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -498,6 +579,7 @@ bool fuse_wait_on() {
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
+    if (strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled()) return true;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -528,7 +610,7 @@ bool fuse_rows_on() {
 // 143-amdk: STRATA_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
 bool fuse_convab_on() {
 #if defined(STRATA_USE_HIP)
-    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = strata::core::resolve_fusion_flag("STRATA_FUSE_CONVAB", /*fallback_mega_fuse=*/true);
     return on;
 #else
     return false;
@@ -540,6 +622,7 @@ bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
+    if (strata::core::decode_mega_fuse_enabled() || strata::core::is_zero_copy_moe_mailbox_enabled()) return true;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -571,7 +654,7 @@ bool one_token_self_commit() {
 
 bool mapped(size_t bytes, void** h, void** d) {
 #if defined(STRATA_USE_HIP)
-    if (g_coherent) {
+    if (g_coherent || strata::core::is_zero_copy_moe_mailbox_enabled()) {
         if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
                                         (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
             return false;
@@ -1429,7 +1512,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         device_hits_ = false;
 #else
         device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
+                       (device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) ||
+                        strata::core::is_zero_copy_moe_mailbox_enabled());
 #endif
         if (device_hits_) device_plan_ = false;
     }
@@ -1540,6 +1624,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     constexpr bool tail_renorm_env = false;
 #else
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
+    static const strata::core::ColdDynamicTopKConfig cold_topk_cfg = strata::core::ColdDynamicTopKConfig::from_env();
 #endif
     struct PdlScope {
         bool prev;
@@ -2641,7 +2726,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        const bool native_router_256 = native_router_256_on() && NE == 256 && K == 8 &&
+                                       w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
+                                       native_router_topk_supported((int) NE, (int) K);
+        const bool native_router_batched = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
+                                           ((NE == 512 && K == 10) || native_router_256);
+        if (native_router_batched) {
             try {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -2650,7 +2740,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                if (NE == 512 && K == 10)
+                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                else
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -2668,7 +2761,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) native_router_batched, (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
@@ -2690,6 +2783,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             strata::core::tail_skip_rank() > 0) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
+        }
+        // Phase C1 (standalone opt-in STRATA_COLD_DYNAMIC_TOPK=1, default OFF): prunes up to max_cold_drops low-weight
+        // CPU-offloaded cold tail experts per token while preserving 100% of VRAM-resident hot experts and renormalizing.
+        if (cold_topk_cfg.enabled && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr) {
+            route_cold_dynamic_topk(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K,
+                                    (int) g.n_expert, cold_topk_cfg.max_cold_drops, cold_topk_cfg.min_active_experts,
+                                    static_cast<float>(cold_topk_cfg.weight_threshold), cs);
         }
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -2785,10 +2885,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
 
     // ---------------------------------------------------------------- post(l, group): experts, combine
-    static const bool fuse_head_gr_env = [] {
-        const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
-        return e && e[0] == '1';
-    }();
+    static const bool fuse_head_gr_env =
+        strata::core::resolve_fusion_flag("STRATA_FUSE_HEAD_GR", /*fallback_mega_fuse=*/false) ||
+        strata::core::resolve_fusion_flag("STRATA_DECODE_HC_WRITE_NORM_FUSE", /*fallback_mega_fuse=*/true);
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
     auto post = [&](int64_t l, int grp, int64_t step_idx) -> bool {
@@ -3125,7 +3224,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump;
+                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !lm_head_lora_runtime().ready;
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
@@ -3139,7 +3238,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = fuse_head_gr;
+                if (fuse_head_gr) {
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
+                    a.inject_out = head_inj_;
+                }
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
@@ -4329,7 +4432,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    bool lora_applied = false;
+    if (lm_head_lora_runtime().ready) {
+        ensure_full_logits(T, false);
+        ensure_head_logits(T);
+        if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, T,
+                                       g.n_embd, n_vocab_, cs_, lora_applied, err))
+            return false;
+    }
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
@@ -5808,6 +5919,14 @@ bool Verifier::sample_rows(int S, std::string& err) {
     return false;
 #else
     bool any = false;
+    bool lora_applied = false;
+    if (lm_head_lora_runtime().ready) {
+        ensure_full_logits(S, false);
+        ensure_head_logits(S);
+        if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, S,
+                                       g_->n_embd, n_vocab_, cs_, lora_applied, err))
+            return false;
+    }
     std::vector<int32_t> hrows;
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp;
@@ -5815,7 +5934,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         int hlen = 0;
         const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
         if (r < 0) return false;
-        if (r == 0) continue;
+        if (r == 0 && !lora_applied) continue;
         ensure_full_logits(S, false);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
@@ -6307,7 +6426,15 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    bool lora_applied = false;
+    if (lm_head_lora_runtime().ready) {
+        ensure_full_logits(T, false);
+        ensure_head_logits(T);
+        if (!lm_head_lora_apply_device(lm_head_lora_runtime(), head_mixed_, head_logits_, T,
+                                       g.n_embd, n_vocab_, cs_, lora_applied, err))
+            return false;
+    }
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || lora_applied)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;

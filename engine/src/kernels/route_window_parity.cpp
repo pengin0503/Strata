@@ -23,10 +23,16 @@ uint16_t bf16(float f) { uint32_t i; std::memcpy(&i, &f, 4); return (uint16_t) (
 }  // namespace
 
 int main() {
-    const int N = 2560, E = 256, K = 10;
+    struct RouterCase { int n; int e; int k; };
+    const RouterCase cases[] = {
+        {2560, 256, 10},   // GSQ-RCO Coder
+        {2048, 256, 8},    // Qwen4-35B-A3B (q4_lite)
+    };
     int bad = 0;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const RouterCase& rc : cases) {
+        const int N = rc.n, E = rc.e, K = rc.k;
     for (int n_out : {E, 1}) {
         for (int T : {1, 2, 3, 4, 5, 6}) {
             std::vector<uint16_t> w((size_t) n_out * N);
@@ -46,7 +52,7 @@ int main() {
             ck(cudaMemcpy(y1.data(), dy1, y1.size() * 4, cudaMemcpyDeviceToHost), "down 1");
             ck(cudaMemcpy(yn.data(), dyn, yn.size() * 4, cudaMemcpyDeviceToHost), "down n");
             const bool same = std::memcmp(y1.data(), yn.data(), y1.size() * 4) == 0;
-            std::printf("  mmvf cols  n_out %3d  T %d  %s\n", n_out, T, same ? "bit-identical" : "*** DIFFERS ***");
+            std::printf("  mmvf cols  N %4d  n_out %3d  T %d  %s\n", N, n_out, T, same ? "bit-identical" : "*** DIFFERS ***");
             if (!same) ++bad;
             if (n_out == E) {
                 int *i1, *in_; float *w1, *wn;
@@ -63,12 +69,13 @@ int main() {
                 ck(cudaMemcpy(fa.data(), w1, fa.size() * 4, cudaMemcpyDeviceToHost), "w1");
                 ck(cudaMemcpy(fb.data(), wn, fb.size() * 4, cudaMemcpyDeviceToHost), "wn");
                 const bool s2 = a == b && std::memcmp(fa.data(), fb.data(), fa.size() * 4) == 0;
-                std::printf("  top10 n    T %d            %s\n", T, s2 ? "bit-identical" : "*** DIFFERS ***");
+                std::printf("  top%d n     N %4d  E %3d  T %d  %s\n", K, N, E, T, s2 ? "bit-identical" : "*** DIFFERS ***");
                 if (!s2) ++bad;
                 cudaFree(i1); cudaFree(in_); cudaFree(w1); cudaFree(wn);
             }
             cudaFree(dw); cudaFree(dx); cudaFree(dy1); cudaFree(dyn);
         }
+    }
     }
     std::printf(bad ? "route_window_parity: %d FAILURES\n" : "route_window_parity OK\n", bad);
     return bad ? 1 : 0;

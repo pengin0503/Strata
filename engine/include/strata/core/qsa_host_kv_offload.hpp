@@ -7,19 +7,32 @@
 // Strictly opt-in via STRATA_QSA_HOST_KV_OFFLOAD=1 (default OFF, Delta-KLD = 0.0 when off;
 // byte-exact block gather also preserves Delta-KLD = 0.0 when on).
 // Pure C++17 header-only implementation (no CUDA/HIP/OS headers required).
-#pragma once
+#ifndef STRATA_CORE_QSA_HOST_KV_OFFLOAD_HPP
+#define STRATA_CORE_QSA_HOST_KV_OFFLOAD_HPP
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <vector>
 
 namespace strata::core {
 
 /// q4_lite (Qwen4-35B-A3B) QSA geometry & Host-KV offload structural constants.
+inline constexpr uint64_t qsa_sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (a > kMax - b) ? kMax : (a + b);
+}
+
+inline constexpr uint64_t qsa_sat_mul_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    return (a > kMax / b) ? kMax : (a * b);
+}
+
 inline constexpr int kQsaHostKvQ4LiteQsaLayers   = 10;    ///< 10 QSA layers (30 GDN + 10 QSA)
 inline constexpr int kQsaHostKvQ4LiteKvHeads     = 2;     ///< 2 KV heads per QSA layer
 inline constexpr int kQsaHostKvQ4LiteHeadDim     = 256;   ///< 256 head dimension
@@ -43,7 +56,7 @@ inline constexpr uint64_t kQsaHostKvDefaultHostRamBytes = 32ULL * kQsaHostKvGiB;
 inline constexpr uint64_t kQsaHostKvDefaultOsReserve    = 6656ULL * kQsaHostKvMiB;    ///< 6.5 GiB OS reserve (25.5 GiB usable)
 inline constexpr uint64_t kQsaHostKvDefaultHostWeights  = 12ULL * kQsaHostKvGiB;      ///< 12 GiB cold MoE experts + runtime
 inline constexpr uint64_t kQsaHostKvWddmPinnedCapBytes  = 12ULL * kQsaHostKvGiB;      ///< 12 GiB WDDM pinned ceiling
-inline constexpr uint64_t kQsaHostKvRx7800XtSafeVram    = 14848ULL * kQsaHostKvMiB;   ///< 14.5 GiB RX 7800 XT safe cap
+inline constexpr uint64_t kQsaHostKvRx7800XtSafeVram    = strata::common::kWin11WddmVramCapMiB * kQsaHostKvMiB;   ///< 14.5 GiB RX 7800 XT safe cap
 inline constexpr int64_t  kQsaHostKvContext512K         = 524288;
 inline constexpr int64_t  kQsaHostKvContext1M           = 1048576;
 
@@ -87,19 +100,10 @@ inline constexpr uint64_t qsa_host_kv_bytes_per_cell(
 /// Pass an explicit env string in unit tests, or nullptr to read `STRATA_QSA_HOST_KV_OFFLOAD`.
 inline bool qsa_host_kv_offload_env_enabled(const char* env_override = nullptr) noexcept {
     if (env_override != nullptr) {
-        return env_override[0] == '1' && env_override[1] == '\0';
+        return strata::common::is_exact_one(env_override);
     }
-    static const bool on = [] {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-        const char* v = std::getenv("STRATA_QSA_HOST_KV_OFFLOAD");
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
+    static const bool on = strata::common::is_exact_one(
+        strata::common::default_env_lookup("STRATA_QSA_HOST_KV_OFFLOAD"));
     return on;
 }
 
@@ -134,7 +138,7 @@ inline QsaHostKvOffloadConfig qsa_host_kv_offload_resolve_config(
 /// Expected Delta-KLD for QSA Host-RAM KV offload.
 /// Both OFF (untouched stock VRAM path) and ON (bit-exact host-to-scratch block gather) have Delta-KLD = 0.0.
 inline constexpr double qsa_host_kv_offload_expected_delta_kld(const QsaHostKvOffloadConfig&) noexcept {
-    return 0.0;
+    return strata::common::kDefaultOptInDeltaKld;
 }
 
 // ============================================================================
@@ -190,11 +194,11 @@ inline QsaHostKvScratchEstimate estimate_qsa_host_kv_vram_scratch(
 
     est.max_blocks_per_buffer = blocks_per_buf;
     est.num_buffers = n_buf;
-    est.total_blocks = blocks_per_buf * n_buf;
+    est.total_blocks = qsa_sat_mul_u64(blocks_per_buf, n_buf);
     est.bytes_per_cell = bpc;
-    est.bytes_per_block = blk_tok * bpc;
-    est.per_buffer_bytes = blocks_per_buf * est.bytes_per_block;
-    est.total_bytes = n_buf * est.per_buffer_bytes;
+    est.bytes_per_block = qsa_sat_mul_u64(blk_tok, bpc);
+    est.per_buffer_bytes = qsa_sat_mul_u64(blocks_per_buf, est.bytes_per_block);
+    est.total_bytes = qsa_sat_mul_u64(n_buf, est.per_buffer_bytes);
     est.per_buffer_mib = static_cast<double>(est.per_buffer_bytes) / static_cast<double>(kQsaHostKvMiB);
     est.total_mib = static_cast<double>(est.total_bytes) / static_cast<double>(kQsaHostKvMiB);
     est.shared_across_layers = true;
@@ -507,8 +511,9 @@ inline QsaHostKvSafetyVerdict verify_qsa_host_kv_zero_ssd_safety(
     QsaHostKvSafetyVerdict v;
     if (!enabled) {
         // Offload disabled: 0 host KV allocated, 0 scratch allocated, stock VRAM path untouched.
-        v.host_ram_used_bytes = spec.os_reserve_bytes + spec.host_weights_and_runtime_bytes;
-        v.host_ram_fits = (v.host_ram_used_bytes <= spec.host_ram_total_bytes);
+        constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+        v.host_ram_used_bytes = qsa_sat_add_u64(spec.os_reserve_bytes, spec.host_weights_and_runtime_bytes);
+        v.host_ram_fits = (v.host_ram_used_bytes != kMaxU64) && (v.host_ram_used_bytes <= spec.host_ram_total_bytes);
         v.host_ram_headroom_bytes = v.host_ram_fits ? (spec.host_ram_total_bytes - v.host_ram_used_bytes) : 0ULL;
         v.ssd_spill_bytes = v.host_ram_fits ? 0ULL : (v.host_ram_used_bytes - spec.host_ram_total_bytes);
         v.vram_scratch_fits = true;
@@ -540,13 +545,18 @@ inline QsaHostKvSafetyVerdict verify_qsa_host_kv_zero_ssd_safety(
     scratch_spec.kv_format = spec.kv_format;
     scratch_spec.bytes_per_cell_override = spec.bytes_per_cell_override;
 
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
     const auto scratch = estimate_qsa_host_kv_vram_scratch(scratch_spec, true);
-    if (scratch.total_bytes == 0ULL) return v;
+    if (scratch.total_bytes == 0ULL || scratch.total_bytes == kMaxU64) return v;
 
-    v.host_kv_bytes = static_cast<uint64_t>(spec.context_tokens) *
-                      static_cast<uint64_t>(spec.n_qsa_layers) * bpc;
-    v.host_ram_used_bytes = spec.os_reserve_bytes + spec.host_weights_and_runtime_bytes + v.host_kv_bytes;
-    v.host_ram_fits = (v.host_ram_used_bytes <= spec.host_ram_total_bytes);
+    v.host_kv_bytes = qsa_sat_mul_u64(
+        qsa_sat_mul_u64(static_cast<uint64_t>(spec.context_tokens), static_cast<uint64_t>(spec.n_qsa_layers)),
+        bpc);
+    v.host_ram_used_bytes = qsa_sat_add_u64(
+        qsa_sat_add_u64(spec.os_reserve_bytes, spec.host_weights_and_runtime_bytes),
+        v.host_kv_bytes);
+    v.host_ram_fits = (v.host_kv_bytes != kMaxU64) && (v.host_ram_used_bytes != kMaxU64) &&
+                      (v.host_ram_used_bytes <= spec.host_ram_total_bytes);
     v.host_ram_headroom_bytes = v.host_ram_fits ? (spec.host_ram_total_bytes - v.host_ram_used_bytes) : 0ULL;
     v.ssd_spill_bytes = v.host_ram_fits ? 0ULL : (v.host_ram_used_bytes - spec.host_ram_total_bytes);
 
@@ -569,3 +579,5 @@ inline QsaHostKvSafetyVerdict verify_qsa_host_kv_zero_ssd_safety(
 }
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_QSA_HOST_KV_OFFLOAD_HPP

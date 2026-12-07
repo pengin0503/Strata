@@ -106,12 +106,7 @@ def _print(payload: dict[str, Any], machine: bool, human: str) -> int:
     return 0
 
 
-def _fail(message: str, code: int, machine: bool) -> int:
-    if machine:
-        print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": message}}))
-    else:
-        print(f"strata: {message}", file=sys.stderr)
-    return code
+from strata_cli.monitor_commands import cli_error as _fail
 
 
 def _load_target(target: str) -> tuple[Path, dict[str, Any]]:

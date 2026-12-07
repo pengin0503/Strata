@@ -1,9 +1,7 @@
 # Strata Engine - top-level build.
 #
-# One project builds the engine for every backend: CUDA (STRATA_ENABLE_CUDA), HIP (STRATA_ENABLE_HIP; the layer-split
-# engine is the STRATA_BUILD_SPLIT option), the CPU-only build, and the test
-# programs.  The Intel Arc (SYCL) engine is a separate project in sycl/ (STRATA_ENABLE_SYCL), and the Metal engine
-# one in metal/.  CMakePresets.json has the CPU check preset (`cmake --preset cpu-check`) and the compile-only
+# One project builds the engine for every backend: CUDA (STRATA_ENABLE_CUDA), HIP (STRATA_ENABLE_HIP), the CPU-only
+# build, and the test programs.  CMakePresets.json has the CPU check preset (`cmake --preset cpu-check`) and the compile-only
 # backend presets used by tools/check and the CI workflows; the release scripts in packaging/ pass their own flags.
 #
 # The CUDA kernels need sm_80 or newer (tf32 mma, bf16 math) and the guard below refuses anything older: silently
@@ -20,17 +18,6 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/quant.cmake)       # strata_q
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: toolchain, Strata's prompt kernels (strata_pf_own)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
-# EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
-# own project that takes the unported sources from src/; with this on, nothing below is configured.
-option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
-if(STRATA_ENABLE_SYCL)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    message(FATAL_ERROR "STRATA_ENABLE_SYCL is a separate backend; leave STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP off")
-  endif()
-  message(WARNING "STRATA_ENABLE_SYCL: the Intel Arc engine is experimental (community port, docs/INTEL_ARC.md)")
-  add_subdirectory(sycl)
-  return()
-endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code (release scripts keep the symbol files)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
@@ -58,6 +45,53 @@ if(STRATA_ISA_FLOOR AND STRATA_PORTABLE)
 endif()
 if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+# Opt-in Zen 5 host codegen, host ThinLTO, and sccache (strictly default-OFF)
+option(STRATA_HOST_ZEN5 "Opt-in: tune host C/C++ codegen for AMD Zen 5 (full-width AVX-512)" OFF)
+if(STRATA_HOST_ZEN5)
+  if(STRATA_PORTABLE OR STRATA_ISA_FLOOR)
+    message(FATAL_ERROR "STRATA_HOST_ZEN5 is incompatible with STRATA_PORTABLE and STRATA_ISA_FLOOR")
+  endif()
+  if(MSVC)
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C,CXX>:/arch:AVX512>"
+      "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-march=znver5>"
+      "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mtune=znver5>"
+      "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mprefer-vector-width=512>")
+  else()
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C,CXX>:-march=znver5;-mtune=znver5;-mprefer-vector-width=512>"
+      "$<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-march=znver5;-Xarch_host;-mtune=znver5;-Xarch_host;-mprefer-vector-width=512>")
+  endif()
+  message(STATUS "Strata: Zen 5 host codegen enabled (-march=znver5 -mprefer-vector-width=512)")
+endif()
+
+option(STRATA_ENABLE_THINLTO "Opt-in: enable host ThinLTO with lld (C/C++ TUs only; safe with HIP)" OFF)
+if(STRATA_ENABLE_THINLTO)
+  if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/GL>")
+    add_link_options("LINKER:/LTCG")
+  else()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
+    if(WIN32)
+      add_link_options("-fuse-ld=lld" "LINKER:/opt:lldltojobs=all" "LINKER:/OPT:REF" "LINKER:/OPT:ICF")
+    else()
+      add_link_options("-flto=thin" "-fuse-ld=lld" "-Wl,--thinlto-jobs=all")
+    endif()
+  endif()
+  message(STATUS "Strata: host ThinLTO enabled")
+endif()
+
+option(STRATA_ENABLE_SCCACHE "Opt-in: use sccache/ccache as compiler launcher for C/CXX/HIP" OFF)
+if(STRATA_ENABLE_SCCACHE)
+  find_program(_strata_cache NAMES sccache ccache)
+  if(_strata_cache)
+    set(CMAKE_C_COMPILER_LAUNCHER "${_strata_cache}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${_strata_cache}")
+    set(CMAKE_HIP_COMPILER_LAUNCHER "${_strata_cache}")
+    message(STATUS "Strata: compiler launcher -> ${_strata_cache}")
+  endif()
 endif()
 
 # #3202: Windows hands a program its command line in the system's ANSI code page (cp1251 / cp866 on a Russian Windows, cp1252 on an
@@ -114,7 +148,7 @@ if(NOT STRATA_AMD_COMMUNITY_TUNING)
 endif()
 # The rows one verify / batch window holds (include/strata/kernels/window_limits.hpp): 8, the 0.2.7 window, or 16 (four pipelined
 # groups of 16 slots = 64 slots on a four-card split, docs/BATCHING.md).  Only the CUDA and HIP engines are built from
-# these sources with a wide window; the SYCL and Metal builds never read this variable and keep 8.  A window of up to
+# these sources with a wide window.  A window of up to
 # 8 rows runs the kernels it always ran, whichever is chosen (the wide instantiations are extra code).  "auto" = 16 for
 # the HIP engines (a HIP code object loads on first use, so the extra kernels cost nothing until a wide window forms)
 # and 8 for CUDA, which loads every kernel at start (CUDA_MODULE_LOADING=EAGER: the wide kernels would take VRAM from
@@ -442,14 +476,6 @@ if(STRATA_BUILD_TESTS)
   add_executable(resident_ram_copy_test tests/core/resident_ram_copy_test.cpp)
   target_include_directories(resident_ram_copy_test PRIVATE include)
   add_test(NAME resident_ram_copy_test COMMAND resident_ram_copy_test)
-  # #6648: the one-pool arithmetic of Hy4-Flash's expert placement on unified memory (header-only, no GPU)
-  add_executable(hy4_uma_pool_test tests/hy4flash/hy4_uma_pool_test.cpp)
-  target_include_directories(hy4_uma_pool_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
-  add_test(NAME hy4_uma_pool_test COMMAND hy4_uma_pool_test)
-  # #6744: the Hy4-Flash work arena's context-sized score buffer, as the memory plan counts it (header-only, no GPU)
-  add_executable(hy4_plan_math_test tests/hy4flash/hy4_plan_math_test.cpp)
-  target_include_directories(hy4_plan_math_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
-  add_test(NAME hy4_plan_math_test COMMAND hy4_plan_math_test)
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
@@ -949,6 +975,9 @@ if(STRATA_BUILD_TESTS)
     pr19_lane06_spec_dflash2_test
     pr19_lane07_vram_startup_test
     pr19_lane10_full_engine_integration_test
+    # Breakthrough Phase B/C/E/F (tests/)
+    rx7800xt_breakthrough_phase_bc_test
+    rx7800xt_phase_ef_test
   )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_strata_pr_test}.cpp")
       add_executable(${_strata_pr_test} "tests/${_strata_pr_test}.cpp")
@@ -976,6 +1005,47 @@ if(STRATA_BUILD_TESTS)
       add_test(NAME ${_strata_pr_test} COMMAND ${_strata_pr_test})
     endif()
   endforeach()
+  # Breakthrough Phase B/C/E/F & Waves O-Y host C++17 tests in tests/core/
+  set(_strata_wave_core_tests
+    qsa_photon_residual_test
+    qsa_indexer_int8_test
+    qsa_host_kv_offload_test
+    qsa_photon_hip_wave32_test
+    wddm_anti_sawtooth_test
+    wave_vw_regression_test
+    wave_y_q4lite_wave32_test
+        wave_aa_breakthrough_test
+  )
+  if(UNIX AND NOT APPLE)
+    list(APPEND _strata_wave_core_tests linux_mem_tune_test)
+  endif()
+  foreach(_strata_core_test IN LISTS _strata_wave_core_tests)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/${_strata_core_test}.cpp" AND NOT TARGET ${_strata_core_test})
+      add_executable(${_strata_core_test} "tests/core/${_strata_core_test}.cpp")
+      target_include_directories(${_strata_core_test} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/core"
+      )
+      target_compile_features(${_strata_core_test} PRIVATE cxx_std_17)
+      set_target_properties(${_strata_core_test} PROPERTIES CXX_EXTENSIONS OFF)
+      target_compile_definitions(${_strata_core_test} PRIVATE
+        $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+      )
+      target_compile_options(${_strata_core_test} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+      )
+      if(STRATA_WERROR)
+        target_compile_options(${_strata_core_test} PRIVATE
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+        )
+      endif()
+      target_link_libraries(${_strata_core_test} PRIVATE Threads::Threads)
+      add_test(NAME ${_strata_core_test} COMMAND ${_strata_core_test})
+    endif()
+  endforeach()
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
@@ -985,82 +1055,11 @@ endif()
 # ---- HIP gfx906: every CUDA source of the tree is compiled as HIP ----
 strata_hip_gfx906_sources()
 
-# ---- strata-split: the opt-in engine that splits every layer across 2-4 NVIDIA cards (src/split, from sFNX, MIT, John Fink) ----
+# ---- strata-split: the opt-in engine that splits every layer across 2-4 cards (src/split, from sFNX, MIT, John Fink) ----
 # OFF by default, Linux + CUDA or HIP only, no other target depends on it; see src/split/CMakeLists.txt and docs/SPLIT_ENGINE.md.
 option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, host-memory exchange (Linux, CUDA or HIP gfx1201, 2-4 cards)" OFF)
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
-endif()
-
-# ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
-# OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
-option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)
-if(STRATA_BUILD_HY4)
-  if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
-    message(FATAL_ERROR "STRATA_BUILD_HY4 requires STRATA_ENABLE_CUDA=ON or STRATA_ENABLE_HIP=ON (Metal/SYCL have dedicated scripts in src/hy4flash/)")
-  endif()
-  find_path(STRATA_HY4_ZSTD_INCLUDE_DIR zstd.h)
-  find_library(STRATA_HY4_ZSTD_LIBRARY NAMES zstd libzstd zstd_static)
-  set(_strata_hy4_zstd_bundled OFF)
-  if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
-    set(_strata_hy4_reader src/artifact/strata_reader.cpp)
-  elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
-    enable_language(C)
-    set(_hy4_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
-    if(NOT TARGET strata_zstd_dec)
-      add_library(strata_zstd_dec STATIC
-        ${_hy4_zstd_dir}/common/debug.c
-        ${_hy4_zstd_dir}/common/entropy_common.c
-        ${_hy4_zstd_dir}/common/error_private.c
-        ${_hy4_zstd_dir}/common/fse_decompress.c
-        ${_hy4_zstd_dir}/common/xxhash.c
-        ${_hy4_zstd_dir}/common/zstd_common.c
-        ${_hy4_zstd_dir}/decompress/huf_decompress.c
-        ${_hy4_zstd_dir}/decompress/zstd_ddict.c
-        ${_hy4_zstd_dir}/decompress/zstd_decompress.c
-        ${_hy4_zstd_dir}/decompress/zstd_decompress_block.c
-      )
-      target_include_directories(strata_zstd_dec PUBLIC ${_hy4_zstd_dir} ${_hy4_zstd_dir}/common ${_hy4_zstd_dir}/decompress)
-      target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
-    endif()
-    set(_strata_hy4_reader src/artifact/strata_reader.cpp)
-    set(_strata_hy4_zstd_bundled ON)
-    message(STATUS "STRATA_BUILD_HY4: using bundled third_party/zstd-dec (strata_zstd_dec) for native .strata manifest decompression")
-  else()
-    message(WARNING "STRATA_BUILD_HY4: libzstd not found; building strata-hy4 with sidecar manifest reader (strata_reader_nozstd.cpp)")
-    set(_strata_hy4_reader src/hy4flash/metal/strata_reader_nozstd.cpp)
-  endif()
-  set(_strata_hy4_gpu_srcs src/hy4flash/run/hy4_main.hip.cpp src/hy4flash/run/mla_attn.hip.cpp)
-  if(STRATA_ENABLE_CUDA)
-    set_source_files_properties(${_strata_hy4_gpu_srcs} PROPERTIES LANGUAGE CUDA)
-  else()
-    set_source_files_properties(${_strata_hy4_gpu_srcs} PROPERTIES LANGUAGE HIP)
-  endif()
-  add_executable(strata-hy4 ${_strata_hy4_gpu_srcs}
-    src/hy4flash/run/hy4_engram.cpp src/hy4flash/run/hy4_cpu_experts.cpp src/hy4flash/run/hy4_cpu_k512.cpp ${_strata_hy4_reader})
-  strata_utf8_manifest(strata-hy4)
-  target_include_directories(strata-hy4 PRIVATE include src/hy4flash/run)
-  if(STRATA_CPU_X86)
-    if(MSVC)
-      set_source_files_properties(src/hy4flash/run/hy4_cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      set_source_files_properties(src/hy4flash/run/hy4_cpu_k512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-    else()
-      set_source_files_properties(src/hy4flash/run/hy4_cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    endif()
-  endif()
-  find_package(Threads REQUIRED)
-  if(STRATA_ENABLE_CUDA)
-    target_compile_options(strata-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-    target_link_libraries(strata-hy4 PRIVATE strata_quant CUDA::cudart CUDA::cublas Threads::Threads)
-  else()
-    target_link_libraries(strata-hy4 PRIVATE strata_quant strata_hip_runtime Threads::Threads)
-  endif()
-  if(STRATA_HY4_ZSTD_INCLUDE_DIR AND STRATA_HY4_ZSTD_LIBRARY)
-    target_include_directories(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_INCLUDE_DIR}")
-    target_link_libraries(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
-  elseif(_strata_hy4_zstd_bundled)
-    target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec)
-  endif()
 endif()
 
 # ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----

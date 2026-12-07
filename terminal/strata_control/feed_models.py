@@ -25,7 +25,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from strata_control import feed as feedmod, shape_engine
+from strata_control import feed as feedmod
 
 _log = logging.getLogger("strata.feed")
 

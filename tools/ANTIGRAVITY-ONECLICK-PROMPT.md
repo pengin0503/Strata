@@ -86,7 +86,7 @@ Strata の公式 RX 7800 XT ターゲットスタックを `tools/DOWNLOAD-QWEN4
 Strata リポジトリ（ブランチ `feat/rx7800xt-breakthrough-phase-abc`）で、RX 7800 XT (gfx1101) 向け 6 ステージ全自動ビルド＆検証を実行してください。
 
 【厳守事項】
-- `unset HSA_OVERRIDE_GFX_VERSION GPU_MAX_HW_QUEUES` を徹底すること。
+- `unset HSA_OVERRIDE_GFX_VERSION GPU_MAX_HW_QUEUES` を徹底すること（手動 CMake 構成時は必ず `-DSTRATA_GEOMETRY=q4_lite` を付与すること）。
 - KLD 固定ベースライン `bench-results/opt_sweep_phase2/base_w9` は**絶対に上書き・自動リベースしない**こと。
 - 判定基準: Gold `ΔKLD <= 0.001` / Silver `<= 0.005` / `> 0.005` は即 REJECT。推論中の NVMe 読込 `0 B/s`・swap `si/so = 0`（厳密 0-SSD）。
 
@@ -102,7 +102,7 @@ Strata リポジトリ（ブランチ `feat/rx7800xt-breakthrough-phase-abc`）�
    - `./tools/BENCH-JAPANESE-QUALITY-LINUX.sh --help` を確認の上、ビルド済みバイナリと `$STRATA_NATIVE_HEAD_GGUF` を指定して実行。
 5. 完了後にバックグラウンドの `ROCM-TELEMETRY-WATCH-LINUX.sh` を正常停止し、以下をサマリー表で報告してください:
    - Stage 1〜6 + Stage `05b_kld_gate` の PASS / FAIL と所要時間
-   - `256k_vram_fast`（262,144 tok, VRAM `<= 15.50 GiB`）および `512k_zero_ssd`（524,288 tok, Host RAM `~20.30 GiB / 32 GB`）の実測 tok/s・ピーク VRAM・ピーク RAM・NVMe 読込量
+   - `256k_vram_fast`（262,144 tok, VRAM `<= 15.50 GiB`；`--native-head-gguf` 併用時は `+0.39 GiB` 分 Expert キャッシュ縮小）および `512k_zero_ssd`（524,288 tok, Host RAM `~20.68 GiB / 32 GB` = `14.31 + 3.98 + 2.39 GiB`）の実測 tok/s・ピーク VRAM・ピーク RAM・NVMe 読込量
    - `ΔKLD` 実測値（vs `base_w9`）と Gold / Silver / REJECT 判定
    - 日本語品質ベンチ結果（混入率・出力安定性）
    - 生成された `agy_verify_report.md` / `agy_verify_summary.json` / テレメトリログのパス
@@ -135,7 +135,7 @@ Stage 1〜6 や KLD ゲート、hipBLASLt チューニングでエラーや REJE
 - **C. VRAM OOM / 0-SSD 違反（NVMe 読込 > 0 または `si/so > 0`）時**:
   1. `rocm-smi --showmeminfo vram` でディスプレイ占有の有無を確認（iGPU 優先出力かチェック）。
   2. `ulimit -l`（`unlimited`）、`cat /sys/kernel/mm/transparent_hugepage/enabled`（`[madvise]`）、`sysctl vm.swappiness`（`1`）を確認し、不足時は `./tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh --check-only` で差分を抽出。
-  3. `STRATA_HIP_SAFE_CAP_MIB=15616`（または `15872`）、`STRATA_PF_VRAM_CAP_MIB=2048`、`STRATA_PLE_RAM_NOPIN=1`、`STRATA_STRICT_ZERO_SSD=1` の設定漏れを確認。
+  3. `STRATA_HIP_SAFE_CAP_MIB=15616`（既定保守値 `15.25 GiB`；最大 `15872` = `15.50 GiB`）、`STRATA_PF_VRAM_CAP_MIB=2048`、`STRATA_PLE_RAM_NOPIN=1`、`STRATA_STRICT_ZERO_SSD=1` の設定漏れを確認（なお PHOTON 検証時の実環境変数は `STRATA_QSA_PHOTON_HIP=1`、`QsaAttnPools` 永続 atom bank 待ちのため現在は安全フォールバック・`ΔKLD=0.0`）。
 
 最後に「根本原因・実施した修復・再検証結果・未解決事項」を簡潔に報告し、コード変更が必要な場合は修正前に差分案を提示してください。
 ```
@@ -153,7 +153,7 @@ Stage 1〜6 や KLD ゲート、hipBLASLt チューニングでエラーや REJE
 - `256k-coding`（デフォルト・主ターゲット）: 256K VRAM-Fast (`K8V4`, `--spec 3`, `--think-temp 0.9 --answer-temp 0.6`, Wave S/T/U, 0-SSD)
 - `japanese-chat`: `256k-coding` ベース ＋ `--native-head`（`output-head-ja-cond-a20-q6_k.gguf`）＋ 任意 `--script-ban`
   （※サンプリングは `presence_penalty=0.0` 必須、`top_k <= 40` または `min_p >= 0.01` 維持）
-- `512k-zero-ssd`: 512K Host-RAM KV オフロード（`--kv-resident 32768`, 20.30 GiB / 32 GB RAM, 厳密 0-SSD）
+- `512k-zero-ssd`: 512K Host-RAM KV オフロード（`--kv-resident 32768`, 20.68 GiB / 32 GB RAM, 厳密 0-SSD）
 - `baseline`: 全 Opt-In OFF（`ΔKLD = 0.0` リファレンス比較用）
 
 【実行手順】

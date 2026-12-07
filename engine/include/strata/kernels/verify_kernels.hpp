@@ -150,6 +150,13 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 /// weights so their sum equals the row's original router weight sum.
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream);
+/// Phase C1 (opt-in STRATA_COLD_DYNAMIC_TOPK=1, default OFF, CUDA / HIP): preserves 100% of VRAM-resident hot experts
+/// (`res_layer[e] >= 0`) and prunes up to `max_cold_drops` CPU-offloaded cold tail experts (`res_layer[e] < 0`) with
+/// normalized weight `< weight_threshold` while keeping at least `min_active_experts` active per token. Pruned entries
+/// are marked `ids[i] = -1` and `weights[i] = 0.0f` (skipped automatically by host CPU miss dispatch), and remaining
+/// weights are rescaled to preserve each token's original router weight sum.
+void route_cold_dynamic_topk(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
+                             int max_cold_drops, int min_active_experts, float weight_threshold, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.
@@ -233,6 +240,13 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream);
 uint64_t row_top_prob_scratch_bytes(int n_rows);
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream);
+/// Opt-in STRATA_QWEN4_DRAFT_HEAD2=1 (Delta-KLD=0.0): zero-atomic 2-pass Wave32 fused argmax + top-1 softmax
+/// probability + optional `dvocab` id mapping (lowest-index tie-break, NaN never picked, 0 when no value > -inf).
+/// `scratch` holds `draft_head2_scratch_bytes(n_rows)` bytes (fits inside `argmax_rows_scratch_bytes(n_rows)`).
+/// Graph-capturable; zero atomicAdd, zero __threadfence().
+uint64_t draft_head2_scratch_bytes(int n_rows);
+void draft_head2_argmax_prob(const float* logits, int n_rows, int n_vocab, const int32_t* dvocab, void* scratch,
+                             int32_t* out_ids, float* out_probs, void* stream);
 /// #879 guard: flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t (n floats a row) holds a NaN or an infinity,
 /// else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between windows), so `flags` can
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.

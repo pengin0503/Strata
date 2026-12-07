@@ -65,14 +65,7 @@ def _lock(descriptor: int, *, initialize: bool = False) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _unlock(descriptor: int) -> None:
-    if os.name == "nt":
-        import msvcrt
-        os.lseek(descriptor, WINDOWS_LOCK_OFFSET, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
+from strata_control.calibration_jobs import unlock_lease as _unlock
 
 
 def _path_digest(path: Path) -> bytes:

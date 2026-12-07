@@ -1,8 +1,6 @@
 [Unit]
 Description=Strata OpenAI-Compatible Local Server (RX 7800 XT, profile=@PROFILE@)
 Documentation=file://@SERVE_SCRIPT@
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple

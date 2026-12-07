@@ -1252,7 +1252,17 @@ void FileExpertSource::warm_scored(int64_t layer, const int64_t* experts, const 
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         const uint64_t budget = io_budget_now();
-        for (int64_t j = 0; j < n; ++j) {
+        // PR #11 Wave 3 (opt-in, default OFF): STRATA_IO_PF_SORT_CONF=1 sorts candidates by
+        // descending router confidence so highest-value experts always win the NVMe I/O budget first.
+        static const bool sort_conf = []() { const char* v = std::getenv("STRATA_IO_PF_SORT_CONF"); return v && v[0] == '1'; }();
+        int ord[64];
+        const bool use_ord = sort_conf && conf != nullptr && n > 1 && n <= 64;
+        if (use_ord) {
+            for (int64_t k = 0; k < n; ++k) ord[k] = (int) k;
+            std::sort(ord, ord + n, [&](int a, int b) { return conf[a] > conf[b]; });
+        }
+        for (int64_t j_it = 0; j_it < n; ++j_it) {
+            const int64_t j = use_ord ? (int64_t) ord[j_it] : j_it;
             const int64_t e = experts[j];
             if (e < 0 || e >= n_expert_) continue;
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
@@ -5637,6 +5647,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
+        static const bool adapt_fetch_low_miss = [] {
+            const char* v = std::getenv("STRATA_ADAPT_FETCH_LOW_MISS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (adapt_fetch_low_miss && pcie_ok && m < 1 && nmiss >= 1 && d.fetch_can(d.layers)) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
@@ -5664,7 +5679,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
+            if (skip_d[q] || e < 0 || e >= d.n_expert) { // STRATA_ROUTE_TAIL_SKIP or STRATA_COLD_DYNAMIC_TOPK (-1): skipped
                 for (int64_t i = i0; i < n; ++i)
                     if (first_of[i] == i0) kind[i] = -2;
                 continue;

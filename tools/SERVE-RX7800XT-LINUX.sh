@@ -13,17 +13,20 @@
 #                               --think-temp 0.9 --answer-temp 0.6, Wave S/T/U)
 #   - 512k-zero-ssd           : 512K Host-RAM KV Offload (20.30 GiB / 32 GB RAM,
 #                               strict 0-SSD) + all safe Wave S/T/U flags
-#   - japanese-chat           : 256k-coding base + --stream-token
-#                               --native-head-gguf (if provided) +
-#                               --script-ban-file (if provided)
+#   - japanese-chat           : 256k-coding base + --spec 2 (avoids --spec 3
+#                               acceptance cliff on JA prose per @karminski3 /
+#                               Unsloth) + --top-k 20 (recommended: top_k=20,
+#                               presence_penalty=0.0, DRY 0.8/1.75/2) +
+#                               --stream-token --native-head-gguf / --script-ban-file
 #   - baseline                : Strict default OFF (Delta-KLD = 0.0)
 #
-# Opt-in RDNA3 / Wave X Speed Toggle:
-#   - --tuned / --fast        : Enable verified RDNA3/Wave X opt-in speed flags
-#                               (STRATA_ROUTE_WIN, STRATA_QSA_ROWS,
-#                               STRATA_MTP_HIP_PRIO, STRATA_ATTN_PRE75,
-#                               STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
-#                               STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32)
+# Opt-in RDNA3 / Wave X + Wave AA Speed Toggle:
+#   - --tuned / --fast        : Enable verified RDNA3/Wave X + Wave AA (Delta-KLD=0.0)
+#                               opt-in flags (Wave X + STRATA_MOE_SHEXP_EARLY,
+#                               STRATA_SCORES_DX_NQ16, STRATA_QSA_PATTN_W32,
+#                               STRATA_QSA_DECODE_PERMLANE, STRATA_RDNA3_WMMA_SWIZZLE,
+#                               STRATA_Q4_BF16_ROUTER, STRATA_Q4_ELASTIC_MTP,
+#                               STRATA_SYSFS_VRAM_ACCOUNTING, STRATA_EXPERT_CACHE_PER_LAYER)
 #   - --baseline              : Shorthand for baseline profile (all flags OFF,
 #                               Delta-KLD = 0.0) for clean A/B testing
 # ==============================================================================
@@ -51,6 +54,7 @@ CONFIG_OUT=""
 DRY_RUN=0
 ENABLE_WAVE_X=0
 BASELINE_FLAG=0
+PIN_ZEN5_CORES=0
 
 PLE_ROW_CACHE=4194304
 VRAM_RESERVE_MIB=512
@@ -78,18 +82,26 @@ Profiles:
                                         --think-temp 0.9 --answer-temp 0.6, Wave S/T/U)
                           512k-zero-ssd 512K Host-RAM KV Offload (20.30 GiB / 32 GB RAM,
                                         strict 0-SSD) + all safe Wave S/T/U flags
-                          japanese-chat 256k-coding base + --stream-token
-                                        --native-head-gguf (if provided) +
-                                        --script-ban-file (if provided)
+                          japanese-chat 256k-coding base + --spec 2 (JA prose
+                                        optimal) + --top-k 20 (recommended:
+                                        top_k=20, presence_penalty=0.0, DRY 0.8/1.75/2)
+                                        + --stream-token --native-head-gguf / --script-ban-file
                           baseline      Strict default OFF (Delta-KLD = 0.0)
 
 Speed / A/B Testing Toggles:
-  --tuned, --fast       Opt-in RDNA3/Wave X speed flags (sets STRATA_ROUTE_WIN=1,
-                        STRATA_QSA_ROWS=1, STRATA_MTP_HIP_PRIO=1, STRATA_ATTN_PRE75=1,
-                        STRATA_VERIFY_QDEDUP=1, STRATA_Q4_HC_WAVE32_FUSE=1,
-                        STRATA_Q4_MIXERS_WAVE32=1, STRATA_Q4_MTP_WAVE32=1)
+  --tuned, --fast       Opt-in RDNA3/Wave X + Wave AA (Delta-KLD=0.0) speed flags
+                        (Wave X: STRATA_ROUTE_WIN, STRATA_QSA_ROWS, STRATA_MTP_HIP_PRIO,
+                        STRATA_ATTN_PRE75, STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
+                        STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32;
+                        Wave AA: STRATA_MOE_SHEXP_EARLY, STRATA_SCORES_DX_NQ16,
+                        STRATA_QSA_PATTN_W32, STRATA_QSA_DECODE_PERMLANE,
+                        STRATA_RDNA3_WMMA_SWIZZLE, STRATA_Q4_BF16_ROUTER,
+                        STRATA_Q4_ELASTIC_MTP, STRATA_SYSFS_VRAM_ACCOUNTING,
+                        STRATA_EXPERT_CACHE_PER_LAYER; STRATA_GDN_VGPR_VERIFY stays 0)
   --wave-x              Alias for --tuned / --fast
   --baseline            Force clean baseline mode (all opt-in flags OFF, Delta-KLD = 0.0)
+  --pin-zen5-cores      Pin server/AVX-512 workers to Ryzen 7 9700X physical cores 0-6
+                        via `taskset -c 0-6` (eliminates SMT contention)
 
 Model & Artifact Paths:
   --model PATH          Model GGUF shard 1 path (default: $STRATA_MODEL_SHARD1 or
@@ -177,6 +189,8 @@ while [[ $# -gt 0 ]]; do
       ENABLE_WAVE_X=1; shift ;;
     --baseline)
       BASELINE_FLAG=1; PROFILE="baseline"; shift ;;
+    --pin-zen5-cores)
+      PIN_ZEN5_CORES=1; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -234,6 +248,10 @@ unset GPU_MAX_HW_QUEUES || true
 unset HSA_OVERRIDE_GFX_VERSION || true
 
 ALL_OPT_IN_VARS=(
+  STRATA_WMMA_SPLITK_HINTS STRATA_IQ3S_MT1 STRATA_PF_KQ_OCC
+  STRATA_DP4A_K_USE_DSY STRATA_Q8_WAVE STRATA_ATTN_RDNA3_DPP
+  STRATA_AVG_BLOB_SIZING STRATA_KV_GROW_COLD_VICTIM STRATA_SHADOW_SAM
+  STRATA_ZEN5_PHYS_CAP STRATA_ZEN5_6WORKERS
   STRATA_HIP_GRAPH STRATA_SH_STREAM STRATA_RDNA_Q6K_V2 STRATA_EXP8_DYN_LDS_NT
   STRATA_I8_IQ_DOWN STRATA_NATIVE_ROUTER_256 STRATA_GDN_MMA STRATA_GDN_CHUNKED
   STRATA_GDN_CHUNK STRATA_GDN_NAN_GUARD STRATA_PLE_Q5_1_SIMD
@@ -243,14 +261,18 @@ ALL_OPT_IN_VARS=(
   STRATA_KV_ROT STRATA_KV_V_TQ4 STRATA_KV_HOST_REGISTER STRATA_KV_HOST_DMA
   STRATA_KV_RESIDENT_MIN STRATA_KV_1M_PLANNER STRATA_PF_VRAM_CAP_MIB
   STRATA_QSA_INDEXER_INT8 STRATA_QSA_INDEXER_INT8_FP32_SCALE
-  STRATA_QSA_INDEXER_INT8_MARGIN STRATA_QSA_PHOTON
+  STRATA_QSA_INDEXER_INT8_MARGIN STRATA_QSA_PHOTON_HIP
   STRATA_PLE_RAM_NOPIN STRATA_STRICT_ZERO_SSD STRATA_PLE_CP2_PATH
   STRATA_LM_HEAD_LORA_PATH
   STRATA_COLD_DYNAMIC_TOPK STRATA_PF_HC_FUSE STRATA_RDNA3_BF16_FA
-  STRATA_WIN32_PVM_BLOB STRATA_WDDM_MARGIN_MIB STRATA_WDDM_ANTI_SAWTOOTH
+  STRATA_WIN32_PVM_BLOB STRATA_WDDM_ANTI_SAWTOOTH
   STRATA_ROUTE_WIN STRATA_QSA_ROWS STRATA_MTP_HIP_PRIO STRATA_ATTN_PRE75
   STRATA_VERIFY_QDEDUP STRATA_Q4_HC_WAVE32_FUSE STRATA_Q4_MIXERS_WAVE32
   STRATA_Q4_MTP_WAVE32
+  STRATA_MOE_SHEXP_EARLY STRATA_SCORES_DX_NQ16 STRATA_QSA_PATTN_W32
+  STRATA_QSA_DECODE_PERMLANE STRATA_RDNA3_WMMA_SWIZZLE STRATA_GDN_VGPR_VERIFY
+  STRATA_Q4_BF16_ROUTER STRATA_Q4_ELASTIC_MTP STRATA_SYSFS_VRAM_ACCOUNTING
+  STRATA_EXPERT_CACHE_PER_LAYER
 )
 for v in "${ALL_OPT_IN_VARS[@]}"; do
   unset "${v}" || true
@@ -268,8 +290,38 @@ ENGINE_ARGS=()
 PROFILE_DESC=""
 
 # --- Profile Configuration ---
+# Propagate ROCm PATH early so rocminfo is discoverable for dGPU ordinal detection
+export PATH="${ROCM_PATH}/bin:${PATH}"
+export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+detect_gfx1101_hip_device() {
+  if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    printf '%s' "${HIP_VISIBLE_DEVICES}"
+    return 0
+  fi
+  if command -v rocminfo >/dev/null 2>&1; then
+    local idx
+    idx="$(rocminfo 2>/dev/null | awk '
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
+        arch=$2
+        if (is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+          gpu_idx++
+        }
+      }
+    ' || true)"
+    if [[ "${idx}" =~ ^[0-9]+$ ]]; then
+      printf '%s' "${idx}"
+      return 0
+    fi
+  fi
+  printf '0'
+}
+
 # Common Linux ROCm base invariants (hardware-safe across all profiles)
-add_env "HIP_VISIBLE_DEVICES" "0"
+add_env "HIP_VISIBLE_DEVICES" "$(detect_gfx1101_hip_device)"
 add_env "STRATA_HIP_SAFE_CAP_MIB" "${HIP_SAFE_CAP_MIB}"
 add_env "STRATA_PREFILL_CPU_SHARE" "0"
 add_env "STRATA_PLE_AUTO_RAM" "0"
@@ -328,6 +380,18 @@ apply_wave_x_flags() {
   add_env "STRATA_Q4_HC_WAVE32_FUSE" "1"
   add_env "STRATA_Q4_MIXERS_WAVE32" "1"
   add_env "STRATA_Q4_MTP_WAVE32" "1"
+
+  # Wave AA Opt-In Speed/Runtime Flags (verified Delta-KLD=0.0; diagnostic VGPR_VERIFY stays 0)
+  add_env "STRATA_MOE_SHEXP_EARLY" "1"
+  add_env "STRATA_SCORES_DX_NQ16" "1"
+  add_env "STRATA_QSA_PATTN_W32" "1"
+  add_env "STRATA_QSA_DECODE_PERMLANE" "1"
+  add_env "STRATA_RDNA3_WMMA_SWIZZLE" "1"
+  add_env "STRATA_GDN_VGPR_VERIFY" "0"
+  add_env "STRATA_Q4_BF16_ROUTER" "1"
+  add_env "STRATA_Q4_ELASTIC_MTP" "1"
+  add_env "STRATA_SYSFS_VRAM_ACCOUNTING" "1"
+  add_env "STRATA_EXPERT_CACHE_PER_LAYER" "1"
 }
 
 case "${PROFILE}" in
@@ -393,11 +457,11 @@ case "${PROFILE}" in
     ;;
 
   japanese-chat)
-    PROFILE_DESC="256k-coding base + Japanese chat guard (--stream-token --native-head-gguf + --script-ban-file)"
+    PROFILE_DESC="256K Japanese chat optimal (--spec 2 avoiding JA prose cliff, --top-k 20, presence_penalty=0.0, DRY 0.8/1.75/2)"
     apply_wave_stu_flags
     if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
       apply_wave_x_flags
-      PROFILE_DESC="${PROFILE_DESC} + RDNA3/Wave X Fast"
+      PROFILE_DESC="${PROFILE_DESC} + RDNA3/Wave X+AA Fast"
     fi
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
@@ -412,7 +476,8 @@ case "${PROFILE}" in
       --vram-reserve-mib "${VRAM_RESERVE_MIB}"
       --max-context 262144
       --prefill 8192
-      --spec 3
+      --spec 2
+      --top-k 20
       --think-temp 0.9
       --answer-temp 0.6
     )
@@ -424,6 +489,17 @@ case "${PROFILE}" in
   baseline)
     PROFILE_DESC="Strict Default OFF (Delta-KLD = 0.0 reference baseline)"
     # Explicitly force all opt-in waves OFF for deterministic Delta-KLD = 0.0
+    add_env "STRATA_WMMA_SPLITK_HINTS" "0"
+    add_env "STRATA_IQ3S_MT1" "0"
+    add_env "STRATA_PF_KQ_OCC" "0"
+    add_env "STRATA_DP4A_K_USE_DSY" "0"
+    add_env "STRATA_Q8_WAVE" "0"
+    add_env "STRATA_ATTN_RDNA3_DPP" "0"
+    add_env "STRATA_AVG_BLOB_SIZING" "0"
+    add_env "STRATA_KV_GROW_COLD_VICTIM" "0"
+    add_env "STRATA_SHADOW_SAM" "0"
+    add_env "STRATA_ZEN5_PHYS_CAP" "0"
+    add_env "STRATA_ZEN5_6WORKERS" "0"
     add_env "STRATA_HIP_GRAPH" "0"
     add_env "STRATA_SH_STREAM" "0"
     add_env "STRATA_GDN_MMA" "0"
@@ -444,6 +520,16 @@ case "${PROFILE}" in
     add_env "STRATA_Q4_HC_WAVE32_FUSE" "0"
     add_env "STRATA_Q4_MIXERS_WAVE32" "0"
     add_env "STRATA_Q4_MTP_WAVE32" "0"
+    add_env "STRATA_MOE_SHEXP_EARLY" "0"
+    add_env "STRATA_SCORES_DX_NQ16" "0"
+    add_env "STRATA_QSA_PATTN_W32" "0"
+    add_env "STRATA_QSA_DECODE_PERMLANE" "0"
+    add_env "STRATA_RDNA3_WMMA_SWIZZLE" "0"
+    add_env "STRATA_GDN_VGPR_VERIFY" "0"
+    add_env "STRATA_Q4_BF16_ROUTER" "0"
+    add_env "STRATA_Q4_ELASTIC_MTP" "0"
+    add_env "STRATA_SYSFS_VRAM_ACCOUNTING" "0"
+    add_env "STRATA_EXPERT_CACHE_PER_LAYER" "0"
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
@@ -464,9 +550,6 @@ case "${PROFILE}" in
     ;;
 esac
 
-# Propagate ROCm library path
-export PATH="${ROCM_PATH}/bin:${PATH}"
-export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
 
 # --- Preflight Checks ---
 preflight_check() {
@@ -526,9 +609,14 @@ echo -e "  Profile     : ${C_GREEN}${PROFILE}${C_RESET} (${PROFILE_DESC})"
 if [[ "${PROFILE}" == "baseline" ]]; then
   echo -e "  Wave X Mode : ${C_GRAY}BASELINE (all opt-in flags OFF, Delta-KLD = 0.0)${C_RESET}"
 elif [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
-  echo -e "  Wave X Mode : ${C_GREEN}ON (--tuned/--fast: 8 RDNA3/Wave X flags active)${C_RESET}"
+  echo -e "  Wave X+AA   : ${C_GREEN}ON (--tuned/--fast: 8 Wave X + 9 Wave AA Delta-KLD=0.0 flags active)${C_RESET}"
 else
-  echo -e "  Wave X Mode : ${C_GRAY}OFF (opt-in via --tuned or --fast)${C_RESET}"
+  echo -e "  Wave X+AA   : ${C_GRAY}OFF (opt-in via --tuned or --fast)${C_RESET}"
+fi
+if [[ ${PIN_ZEN5_CORES} -eq 1 ]]; then
+  echo -e "  CPU Pinning : ${C_GREEN}ON (--pin-zen5-cores: taskset -c 0-6 physical Zen 5 cores)${C_RESET}"
+else
+  echo -e "  CPU Pinning : ${C_GRAY}OFF (opt-in via --pin-zen5-cores for taskset -c 0-6)${C_RESET}"
 fi
 echo -e "  Endpoint    : http://${HOST}:${PORT}/v1"
 echo -e "  Engine Bin  : ${STRATA_BIN}"
@@ -540,7 +628,7 @@ echo -e "  PLE / Ngram : ${NGRAM_PATH}"
 echo -e "  Env Hygiene : GPU_MAX_HW_QUEUES=<UNSET>, HSA_OVERRIDE_GFX_VERSION=<UNSET>"
 
 if [[ "${PROFILE}" == "japanese-chat" ]]; then
-  echo -e "  ${C_GRAY}Sampling tip: keep presence_penalty=0.0 and top_k<=40 (or min_p>=0.01) when using ja-kit native head.${C_RESET}"
+  echo -e "  ${C_GRAY}Sampling preset (JA optimal): --spec 2, top_k=20, presence_penalty=0.0, DRY (dry_multiplier=0.8, dry_base=1.75, dry_allowed_length=2).${C_RESET}"
 fi
 
 if [[ ${DRY_RUN} -eq 1 ]]; then
@@ -548,8 +636,13 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
   echo -e "\n${C_YELLOW}[DRY-RUN] Generated strata serve run-config (${CFG_PREVIEW_PATH}):${C_RESET}"
   printf '%s\n' "${CONFIG_JSON}"
   echo -e "\n${C_YELLOW}[DRY-RUN] Server command:${C_RESET}"
-  printf '  %q %q serve --config %q --host %q --port %q\n' \
-    "${PYTHON_BIN}" "${STRATA_PY}" "${CFG_PREVIEW_PATH}" "${HOST}" "${PORT}"
+  if [[ ${PIN_ZEN5_CORES} -eq 1 ]]; then
+    printf '  taskset -c 0-6 %q %q serve --config %q --host %q --port %q\n' \
+      "${PYTHON_BIN}" "${STRATA_PY}" "${CFG_PREVIEW_PATH}" "${HOST}" "${PORT}"
+  else
+    printf '  %q %q serve --config %q --host %q --port %q\n' \
+      "${PYTHON_BIN}" "${STRATA_PY}" "${CFG_PREVIEW_PATH}" "${HOST}" "${PORT}"
+  fi
   echo -e "\n${C_YELLOW}[DRY-RUN] Engine argv preview:${C_RESET}"
   printf '  %q --serve' "${STRATA_BIN}"
   for a in "${ENGINE_ARGS[@]}"; do
@@ -590,7 +683,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo -e "${C_GREEN}[Launch] Starting OpenAI-compatible server via terminal/strata.py serve ...${C_RESET}"
-"${PYTHON_BIN}" "${STRATA_PY}" serve \
+trap - EXIT INT TERM
+if [[ ${PIN_ZEN5_CORES} -eq 1 ]]; then
+  if command -v taskset >/dev/null 2>&1; then
+    exec taskset -c 0-6 "${PYTHON_BIN}" "${STRATA_PY}" serve \
+      --config "${CFG_FILE}" \
+      --host "${HOST}" \
+      --port "${PORT}"
+  else
+    echo -e "${C_YELLOW}Warning: --pin-zen5-cores requested but 'taskset' not found in PATH; launching unpinned.${C_RESET}" >&2
+  fi
+fi
+exec "${PYTHON_BIN}" "${STRATA_PY}" serve \
   --config "${CFG_FILE}" \
   --host "${HOST}" \
   --port "${PORT}"

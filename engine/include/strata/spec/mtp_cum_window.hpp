@@ -8,10 +8,14 @@
 // is strictly lossless (Delta-KLD = 0).
 //
 // Header-only, standard C++17, no device types.
-#pragma once
+#ifndef STRATA_SPEC_MTP_CUM_WINDOW_HPP
+#define STRATA_SPEC_MTP_CUM_WINDOW_HPP
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <vector>
@@ -31,7 +35,7 @@ inline double sanitize_draft_prob(float p) noexcept {
 /// Reads STRATA_MTP_CUM_P from the environment (default OFF = 0.0).
 /// Values <= 0 or non-finite disable the rule (returns 0.0); values > 1.0 are clamped to 1.0.
 inline double mtp_cum_p() noexcept {
-    const char* env = std::getenv("STRATA_MTP_CUM_P");
+    const char* env = strata::common::default_env_lookup("STRATA_MTP_CUM_P");
     if (env == nullptr || env[0] == '\0') return 0.0;
     char* end = nullptr;
     const double val = std::strtod(env, &end);
@@ -93,6 +97,14 @@ inline double expected_accepted_tokens(const float* dprob, int window) noexcept 
 }
 
 /// Lossless cumulative survival-probability + optional cost-aware MTP verify window selector.
+///
+/// - `dprob`: array of at least `cap - 1` draft probabilities (dprob[j] for verify row j + 1).
+/// - `cap`: maximum verify window width (>= 1; 1 base row + up to cap - 1 draft rows).
+/// - `min_cum_p`: cumulative survival probability threshold P (<= 0 disables pure threshold cutoff).
+/// - `row_cost_ms`: incremental verify cost per extra row in ms (<= 0 disables marginal-gain cutoff).
+/// - `base_step_ms`: baseline single-row verify latency in ms (used only when row_cost_ms > 0).
+///
+/// Returns verify window width T in [1, cap].
 inline int choose_cum_mtp_window(const float* dprob,
                                  int cap,
                                  double min_cum_p,
@@ -116,6 +128,7 @@ inline int choose_cum_mtp_window(const float* dprob,
         surv *= sanitize_draft_prob(dprob[j]);
         if (use_cum && surv < thresh) break;
         if (use_cost) {
+            // Marginal gain (surv / row_cost_ms) < current throughput (exp_tokens / total_ms)
             if (surv * total_ms < exp_tokens * row_cost_ms) break;
             exp_tokens += surv;
             total_ms += row_cost_ms;
@@ -126,6 +139,7 @@ inline int choose_cum_mtp_window(const float* dprob,
 }
 
 /// Convenience overload taking a std::vector<float> of draft probabilities.
+/// `cap` defaults to dprob.size() + 1 (1 base row + all drafts) when <= 0.
 inline int choose_cum_mtp_window(const std::vector<float>& dprob,
                                  int cap = 0,
                                  double min_cum_p = mtp_cum_p(),
@@ -142,6 +156,7 @@ inline int choose_cum_mtp_window(const std::vector<float>& dprob,
                                  base_step_ms);
 }
 
+
 /// Phase G (SmallTide-inspired, opt-in STRATA_ADAPTIVE_DRAFT_WIDTH=1, default OFF, Delta-KLD = 0):
 /// Tracks an EMA of accepted drafts (`al_ema = 0.85 * al_ema + 0.15 * accepted`) and returns a dynamic
 /// draft length in `[min_draft, max_draft]` (default `[3, 7]`), cutting wasted off-card MoE misses on
@@ -154,8 +169,8 @@ struct AdaptiveDraftWidth {
 
     static AdaptiveDraftWidth from_env(int min_d = 3, int max_d = 7) noexcept {
         AdaptiveDraftWidth w;
-        const char* v = std::getenv("STRATA_ADAPTIVE_DRAFT_WIDTH");
-        w.enabled = (v != nullptr && v[0] == '1' && v[1] == '\0');
+        w.enabled = strata::common::is_exact_one(
+            strata::common::default_env_lookup("STRATA_ADAPTIVE_DRAFT_WIDTH"));
         w.min_draft = std::max(1, min_d);
         w.max_draft = std::max(w.min_draft, max_d);
         w.al_ema = static_cast<double>(w.min_draft);
@@ -187,8 +202,8 @@ struct AdaptiveDraftVocabGuard {
 
     static AdaptiveDraftVocabGuard from_env(int32_t limit = 98304, int window = 32) noexcept {
         AdaptiveDraftVocabGuard g;
-        const char* v = std::getenv("STRATA_ADAPTIVE_DRAFT_VOCAB");
-        g.enabled = (v != nullptr && v[0] == '1' && v[1] == '\0');
+        g.enabled = strata::common::is_exact_one(
+            strata::common::default_env_lookup("STRATA_ADAPTIVE_DRAFT_VOCAB"));
         g.subset_limit = limit;
         g.window_len = std::max(1, window);
         return g;
@@ -213,3 +228,5 @@ struct AdaptiveDraftVocabGuard {
 };
 
 }  // namespace strata::spec
+
+#endif  // STRATA_SPEC_MTP_CUM_WINDOW_HPP

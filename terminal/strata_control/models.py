@@ -60,13 +60,6 @@ def remembered_installs() -> list[Path]:
     return discovery._installs_in(discovery._read_json(settings_path()))        # noqa: SLF001
 
 
-def _has_configs(directory: Path) -> bool:
-    try:
-        return directory.is_dir() and bool(_paths(directory))
-    except (ProfileError, OSError):
-        return False
-
-
 def resolve_install(override: str | None = None) -> tuple[Path, str]:
     """(the main install folder, how it was found): explicit (an argument or STRATA_INSTALL_DIR), here (this folder has run
     configs), remembered (an earlier install from the settings file), app (the desktop app's install folder, shared with the
@@ -164,9 +157,8 @@ def _missing_parts(report: dict) -> list[dict]:
 
 
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--max-context")
-    context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
-        context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
+    from . import run_context
+    context_tokens = run_context.context_tokens(cfg)
     backend = cfg.get("backend")
     row = {"id": model_id, "name": _short(cfg.get("model_name")) or model_id,
            "source_config": str(path), "source_sha256": hashlib.sha256(raw).hexdigest(),

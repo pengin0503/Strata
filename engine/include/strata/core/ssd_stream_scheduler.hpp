@@ -1,21 +1,7 @@
+#ifndef STRATA_CORE_SSD_STREAM_SCHEDULER_HPP
+#define STRATA_CORE_SSD_STREAM_SCHEDULER_HPP
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2023-2026 The ggml authors
-// Copyright (c) 2026 Harin Mani Karri
-// Copyright (c) 2026 Strata Contributors
-//
-// include/strata/core/ssd_stream_scheduler.hpp - 3-Tier NVMe Streaming Primitives:
-//   1. TwoPriorityExpertScheduler:
-//      - 2-priority queue (q_demand whole-expert preempts 512 KiB chunked q_prefetch)
-//      - Late slot binding (speculative prefetches do not pin/evict slots until dequeued)
-//      - drop_stale(current_layer, gen) and promote_to_demand(key) without duplicate disk I/O
-//      - Per-projection atomic readiness proj_ready[3] (gate=0, up=1, down=2), ALWAYS reset to 0 on
-//        enqueue/bind BEFORE pushing so compute threads overlap gate+up with down NVMe I/O safely
-//   2. VramCopybackQueue:
-//      - Bounded full-duplex reverse-PCIe D2H copyback of SSD-backed experts evicted from VRAM into RAM
-//   3. IdlePreloader:
-//      - 500 ms quiet-time background NVMe pre-population yielding in < 100 us on request arrival
-
-#pragma once
+// 3-tier NVMe streaming primitives: TwoPriorityExpertScheduler, VramCopybackQueue, IdlePreloader.
 
 #include <algorithm>
 #include <array>
@@ -26,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -878,3 +865,5 @@ private:
 };
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_SSD_STREAM_SCHEDULER_HPP

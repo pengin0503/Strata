@@ -26,7 +26,7 @@ Constraints: Model-format-agnostic (GGUF `strata.exe` + `.strata` `strata-q4-lit
 | **Adaptive Draft Width (`al_ema`, `[3..7]`)** | [raspy135/SmallTide](https://github.com/raspy135/SmallTide) (`al_ema = 0.85*ema + 0.15*acc`), [EVICT](https://arxiv.org/html/2605.00342v2) | `strata::spec::AdaptiveDraftWidth` in `mtp_cum_window.hpp` | `STRATA_ADAPTIVE_DRAFT_WIDTH=1` |
 | **Japanese/CJK-Safe Adaptive Draft Vocab Guard** | [eddoursul/Lamina@8d4a61c7](https://github.com/eddoursul/Lamina/commit/8d4a61c7d2611454954a3a3bc494f2c6b6060133) (+8.4–10% code, +20.8% multilingual) | `strata::spec::AdaptiveDraftVocabGuard` in `mtp_cum_window.hpp` | `STRATA_ADAPTIVE_DRAFT_VOCAB=1` |
 | **Win11 2 MiB Large-Page Expert Arena** | [Microsoft Learn Large-Page Support](https://learn.microsoft.com/ja-jp/windows/win32/memory/large-page-support), Zen 5 TLB analysis | `engine/include/strata/platform/large_pages_win32.hpp` | `STRATA_WIN32_LARGE_PAGES=1` |
-| **Win11 Runner Hardening** | [Strata#8387](https://github.com/Niko1221/Strata/issues/8387), [Strata#8283](https://github.com/Niko1221/Strata/pull/8283) | `STRATA_PREFILL_CPU_SHARE=0` enforced in `BENCH-PHASE-EF-RX7800XT-WIN11.ps1` | Always-safe invariant |
+| **Win11 Runner Hardening** | [Strata#8387](https://github.com/Niko1221/Strata/issues/8387), [Strata#8283](https://github.com/Niko1221/Strata/pull/8283) | `STRATA_PREFILL_CPU_SHARE=0` enforced + `STRATA_Q4_D_HC=0` A/B arm in `BENCH-PHASE-EF-RX7800XT-WIN11.ps1` | Always-safe invariant |
 
 ---
 

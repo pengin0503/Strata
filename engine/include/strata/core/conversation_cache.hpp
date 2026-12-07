@@ -1,6 +1,6 @@
-// CPU-only ownership and matching policy for --serve's parked conversations.
-// Token equality, image identity, and steering mode are all required for reuse.
-#pragma once
+#ifndef STRATA_CORE_CONVERSATION_CACHE_HPP
+#define STRATA_CORE_CONVERSATION_CACHE_HPP
+// CPU-only ownership and matching policy for parked conversations (token, image, and steering match required).
 
 #include "strata/core/conversation_buffer.hpp"
 
@@ -24,10 +24,7 @@
 
 namespace strata::core {
 
-/// #5697: hands the memory this process freed back to the system where the C library keeps it in its heap (glibc:
-/// malloc_trim, every arena; freed pages inside the heap are released, not only its top).  MemAvailable, which the
-/// RAM gates read, counts only what was handed back.  False where there is no such call (Windows, macOS, musl: their
-/// allocators return large blocks on free).  Costs a walk over the heap's free chunks: call it when RAM is short.
+/// Release free glibc heap pages back to the OS via malloc_trim(0); returns false on other allocators.
 inline bool release_free_heap() {
 #if defined(__GLIBC__)
     ::malloc_trim(0);
@@ -40,7 +37,9 @@ inline bool release_free_heap() {
 struct ConversationImageKey {
     int64_t start = 0;
     uint64_t hash = 0;
-    bool operator==(const ConversationImageKey&) const = default;
+    bool operator==(const ConversationImageKey& o) const noexcept {
+        return start == o.start && hash == o.hash;
+    }
 };
 
 struct ConversationCheckpoint {
@@ -193,11 +192,7 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
-/// #2518: the checkpoints a slot carries for `live` - every one whose tokens are a strict prefix of it, in the
-/// order given.  The retained checkpoints are a chain (each a prefix of the next), and a request that branches
-/// inside the conversation resumes from the point it shares, which is usually NOT the longest checkpoint: the
-/// deepest one diverges before it.  Keeping only the longest left the slot with nothing such a request could
-/// start from.  An image prompt is not matched again by tokens alone, so it carries none.
+/// Returns every checkpoint whose tokens are a strict prefix of `live` (empty for image prompts).
 inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
         const std::vector<ConversationCheckpoint>& checks, const std::vector<int32_t>& live, bool image) {
     std::vector<ConversationCheckpoint> out;
@@ -411,14 +406,7 @@ public:
         return out;
     }
 
-    // A checkpoint inside a parked conversation that a NEW conversation starts with - a sibling subagent sharing the
-    // system prompt and tool list, a compacted history - is borrowed: restored from the entry, which stays parked.
-    // take() would move the whole conversation into the session and the new request would overwrite everything after
-    // that checkpoint, so the other conversation's next turn would read its history again.  A match on the entry's
-    // live state or on its deepest checkpoint is the same conversation going on (the deepest one: its client
-    // re-rendered the last reply), whose tail is stale: that is still taken.  So is a match that reaches a pinned
-    // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
-    // conversation holding the pin, as pin=N expects.
+    // True when `m` matches an interior (non-deepest, non-pinned) checkpoint and should be borrowed rather than taken.
     bool borrows(const Match& m) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
@@ -484,14 +472,7 @@ public:
         return true;
     }
 
-    // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
-    // and read MemAvailable after each (the physical-RAM admission gate in generate.cpp, session_save_reclaim).
-    // #5697: a ConversationBuffer's segments are plain allocations of up to 16 MiB; once glibc's dynamic mmap
-    // threshold has risen (the first freed segment raises it), they come from the heap, and free() hands back only
-    // the heap's top - an entry below a newer one stayed resident and the gate read no change.  So the freed memory
-    // is handed back here (release_free_heap).  make_room() drops entries without it: its room is for the image
-    // that is allocated right after, which reuses that memory.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    // Evicts the oldest unpinned/unguarded entry and trims the heap; returns false if none can be evicted.
     bool evict_oldest() {
         if (!drop_oldest()) return false;
         release_free_heap();
@@ -527,18 +508,7 @@ public:
     // The slot count, so a caller that evicts in a loop has a bound it did not invent.
     size_t slots() const { return slots_; }
 
-    // #342: drop the parked entries an outgoing conversation (its live tokens and checkpoint chain) supersedes:
-    // the same conversation a turn back, whose DEEPEST checkpoint the outgoing chain still holds, so all it adds
-    // is the tail the client rewrote (the reply as it was generated, before the next request re-rendered it) and
-    // checkpoints older than that one.  A subagent's successive turns parked one such copy each, and make_room's
-    // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
-    // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
-    // shares the system prompt's root with it), is kept.  Returns how many were dropped.
-    // An entry whose LIVE tokens are a prefix of (or equal to) `ids` (same pictures, same steering, no pinned shared
-    // prefix) is superseded as well: the conversation only appends, so the longer snapshot serves every resume the older
-    // one could.  Without this the older snapshots of a long agent conversation (whose deepest checkpoint the new chain
-    // does not hold) were evicted oldest-first and spilled to the SSD tier, one whole snapshot per turn, for nothing.
-    // `dropped_tokens`, when given, receives the token count of each dropped entry.
+    // Drops parked entries superseded by an outgoing conversation's chain or live prefix; returns count dropped.
     bool live_extended_by(const SavedConversation& e, const std::vector<int32_t>& ids,
                           const std::vector<ConversationImageKey>& images) const {
         const size_t n = e.live.ids.size();
@@ -581,12 +551,7 @@ public:
         superseded_ += dropped;
         return dropped;
     }
-    // A batch slot's chain holds one checkpoint (the one its admission copied in), while the main session's parked copy of the same
-    // conversation keeps the whole chain - the root checkpoint at the end of an agent's system prompt and tools among them, the one its
-    // next conversations borrow (borrows()).  Parking the slot (#2526) would drop that copy as superseded (#342: the slot's chain holds its
-    // deepest checkpoint) and the root with it: every sibling then reads the shared prefix again (#4420, 0.2.6 -> 0.2.7: 323 ms -> 4130 ms
-    // for a 5 K-token prefix).  True when drop_superseded(ids, images, checkpoints, cvec) would drop an entry that has a checkpoint the
-    // given chain does not hold.  Nothing is changed.
+    // True when drop_superseded would drop a parked entry carrying a checkpoint absent from `checkpoints`.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         auto held = [&](const ConversationCheckpoint& c) {
@@ -705,3 +670,5 @@ private:
 };
 
 } // namespace strata::core
+
+#endif  // STRATA_CORE_CONVERSATION_CACHE_HPP

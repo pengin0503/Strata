@@ -68,6 +68,10 @@ constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NSC = HD / KV_Q8_GROUP;   // scales per row (4)
 
+__device__ __forceinline__ float safe_expf_fast(float diff) {
+    return isfinite(diff) ? __expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
+}
+
 __device__ __forceinline__ float warp_sum_x(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16); v += __shfl_xor_sync(0xffffffffu, v, 8);
     v += __shfl_xor_sync(0xffffffffu, v, 4); v += __shfl_xor_sync(0xffffffffu, v, 2);
@@ -138,7 +142,13 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // so every score is reduce12's bit for bit.  A pair with an absent / masked cell runs the same code on row 0's staged
 // codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
 // instead of 2 x (15 + 15 + ~30).
+// PR #7795: for G=8 under STRATA_QSA_PATTN_W32=1, P_L(i) = i ^ ((L >> 1) & 7) gives a branchless 32-lane
+// warp-butterfly reduction (XOR 16 swaps cells; XOR 8/4/2 halve slots; XOR 1 finishes the sum on even lanes).
+template <bool W32_BUTTERFLY = false>
 __device__ __forceinline__ int px_head(int i, int lane) {
+    if constexpr (W32_BUTTERFLY && G == 8) {
+        return i ^ ((lane >> 1) & 7);
+    }
     const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
     if constexpr (G == 8) {
         return i ^ (4 * b3 + 2 * b2 + ((lane >> 1) & 1));
@@ -148,10 +158,11 @@ __device__ __forceinline__ int px_head(int i, int lane) {
         return i;
     }
 }
+template <bool W32_BUTTERFLY = false>
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
     for (int i = 0; i < G; ++i) {
-        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) px_head(i, lane) * HD + lane * 8);
+        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) px_head<W32_BUTTERFLY>(i, lane) * HD + lane * 8);
         qa[i] = __ldg(p4);
         qb[i] = __ldg(p4 + 1);
     }
@@ -166,13 +177,11 @@ __device__ __forceinline__ float dot8(const float (&k8)[8], const float4& qa, co
     return k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w + k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z +
            k8[7] * qb.w;
 }
-template <int UNR = 1>
+template <int UNR = 1, bool W32_BUTTERFLY = false>
 __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float4 (&qb)[G], const int8_t (*sk)[HD],
                                               const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
                                               int n_here, float scale, int warp, int lane) {
-    const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
-    const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
-    const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
+    const bool h16 = (lane & 16) != 0, even = (lane & 1) == 0;
 #pragma unroll UNR
     for (int i = 0; i < CHUNK / WARPS; i += 2) {
         const int ca = warp + WARPS * i, cb = warp + WARPS * (i + 1);
@@ -193,48 +202,48 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
+        const bool vmine = h16 ? vb : va;
         if constexpr (G == 8) {
-            float r4[4];
+            float r4[4], r2[2];
 #pragma unroll
             for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
-            float r2[2];
 #pragma unroll
             for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
             const float x = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
-            const float o = x + __shfl_xor_sync(0xffffffffu, x, 1);
-            const bool vmine8 = h16 ? vb : va;
-            if (even && vmine8) sp[((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1)][c1] = o * scale;
-            if (lane < G) {
-                if (!va) sp[lane][ca] = -FLT_MAX;
-                if (!vb) sp[lane][cb] = -FLT_MAX;
+            const float score = x + __shfl_xor_sync(0xffffffffu, x, 1);
+            if constexpr (W32_BUTTERFLY) {
+                if (even && vmine) sp[px_head<true>(0, lane)][c1] = score * scale;
+            } else {
+                if (even && vmine) sp[((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1)][c1] = score * scale;
             }
-            continue;
         } else if constexpr (G == 12) {
-        float r6[6];
+            const bool h2 = (lane & 2) != 0;
+            const int hb = W32_BUTTERFLY ? px_head<true>(0, lane) : (6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1));
+            const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
+            float r6[6];
 #pragma unroll
-        for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
-        float r3[3];
+            for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
+            float r3[3];
 #pragma unroll
-        for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
-        const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
-        const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
-        const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
-        const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
-        const bool vmine = h16 ? vb : va;
-        if (even && vmine) {
-            sp[h0][c1] = o0 * scale;
-            if (!h2) sp[h1][c1] = o1 * scale;
+            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
+            const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
+            const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
+            const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
+            const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
+            if (even && vmine) {
+                sp[h0][c1] = o0 * scale;
+                if (!h2) sp[h1][c1] = o1 * scale;
+            }
         }
         if (lane < G) {
             if (!va) sp[lane][ca] = -FLT_MAX;
             if (!vb) sp[lane][cb] = -FLT_MAX;
         }
-        }
     }
 }
 
 // ps_score_kernel with score_chunk_x (q loaded in the permuted slot order)
-template <int UNR>
+template <int UNR, bool W32_BUTTERFLY = false>
 __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                 const int32_t* __restrict__ ids,
                                                                 const int32_t* __restrict__ step, int n_kv_heads,
@@ -263,31 +272,37 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
         reinterpret_cast<long long*>(blk + G * CHUNK)[t] = r;
     }
     float4 qa[G], qb[G];
-    load_q_perm(q + (size_t) (kvh * G) * HD, lane, qa, qb);
+    load_q_perm<W32_BUTTERFLY>(q + (size_t) (kvh * G) * HD, lane, qa, qb);
     STRATA_HIP_LDS_BARRIER();
     stage_rows(p.k_q, p.k_scale, srow, n_here, t, sk, sks);
     STRATA_HIP_LDS_BARRIER();
-    score_chunk_x<UNR>(qa, qb, sk, sks, srow, sp, n_here, scale, warp, lane);
+    score_chunk_x<UNR, W32_BUTTERFLY>(qa, qb, sk, sks, srow, sp, n_here, scale, warp, lane);
     STRATA_HIP_LDS_BARRIER();
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max_x(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        const float ea = (lane < n_here && srow[lane] >= 0) ? safe_expf_fast(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? safe_expf_fast(b - m) : 0.0f;
         blk[h * CHUNK + lane] = ea;
         blk[h * CHUNK + lane + 32] = eb;
         const float l = warp_sum_x(ea + eb);
-        if (lane == 0) { blk[G * CHUNK + 2 * CHUNK + h] = m; blk[G * CHUNK + 2 * CHUNK + G + h] = l; }
+        if (lane == 0) {
+            blk[G * CHUNK + 2 * CHUNK + h] = isfinite(m) ? m : -FLT_MAX;
+            blk[G * CHUNK + 2 * CHUNK + G + h] = isfinite(l) ? l : 0.0f;
+        }
     }
 }
 
 // ps_value_d4_kernel: the value kernel with four dims a thread (64 threads, one CTA per (KV head, query)): a cell's four
 // codes are one 32-bit load (a warp reads 128 contiguous bytes), its 12 weights three broadcast float4 reads for 48
 // fmaf.  V loads run four cells ahead.  Per (dim, head) the fold and the merge are ps_value_kernel's.
+template <bool W32_BUTTERFLY = false>
 __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
     constexpr int NT = 64;
+    static_assert(G % 4 == 0 && (G * CHUNK) % NT == 0, "aligned float4 weight rows and whole transpose passes");
+    static_assert(PS_BLK % 2 == 0 && (G * CHUNK) % 2 == 0, "aligned int64 row indices in every chunk");
     const int kvh = blockIdx.x, z = blockIdx.y;
     const int t = threadIdx.x;
     const float* const blk0 = blocks + ((size_t) z * n_kv_heads + kvh) * n_chunks * PS_BLK;
@@ -310,10 +325,10 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         float L = 0.0f;
         for (int c = 0; c < n_act; ++c) {
             const float m = sm_m[c][t];
-            const float w = __expf(m - M);
+            const float w = safe_expf_fast(m - M);
             sm_w[c][t] = w;
             const float L_next = fmaf(sm_l[c][t], w, L);
-            L = (m == -FLT_MAX) ? L : L_next;
+            L = (m == -FLT_MAX || !isfinite(m)) ? L : L_next;
         }
         sL[t] = L;
     }
@@ -327,19 +342,33 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const float* blk = blk0 + (size_t) c * PS_BLK;
         const int n_here = min(CHUNK, width - c * CHUNK);
         STRATA_HIP_LDS_BARRIER();
-        if (t == 0) s_masked = 0;
-        STRATA_HIP_LDS_BARRIER();
-        {
-            const long long r = __ldg(reinterpret_cast<const long long*>(blk + G * CHUNK) + t);
-            srow[t] = r;
-            if (t < n_here && r < 0) s_masked = 1;
-        }
+        bool masked = false;
+        if constexpr (W32_BUTTERFLY) {
+            const long long row = __ldg(reinterpret_cast<const long long*>(blk + G * CHUNK) + t);
+            srow[t] = row;
 #pragma unroll
-        for (int j = 0; j < G * CHUNK / NT; ++j) {
-            const int idx = t + NT * j, h = idx / CHUNK, cell = idx % CHUNK;
-            spt[cell][h] = __ldg(blk + idx);
+            for (int j = 0; j < G * CHUNK / NT; ++j) {
+                const int idx = t + NT * j, h = idx / CHUNK, cell = idx % CHUNK;
+                spt[cell][h] = __ldg(blk + idx);
+            }
+            STRATA_HIP_LDS_BARRIER();
+            masked = __syncthreads_or(t < n_here && row < 0) != 0;
+        } else {
+            if (t == 0) s_masked = 0;
+            STRATA_HIP_LDS_BARRIER();
+            {
+                const long long r = __ldg(reinterpret_cast<const long long*>(blk + G * CHUNK) + t);
+                srow[t] = r;
+                if (t < n_here && r < 0) s_masked = 1;
+            }
+#pragma unroll
+            for (int j = 0; j < G * CHUNK / NT; ++j) {
+                const int idx = t + NT * j, h = idx / CHUNK, cell = idx % CHUNK;
+                spt[cell][h] = __ldg(blk + idx);
+            }
+            STRATA_HIP_LDS_BARRIER();
+            masked = s_masked != 0;
         }
-        STRATA_HIP_LDS_BARRIER();
         float a[4][G];
 #pragma unroll
         for (int h = 0; h < G; ++h)
@@ -348,15 +377,31 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
-            float ww[G];
+            if constexpr (W32_BUTTERFLY) {
+                const float v[4] = {v0, v1, v2, v3};
+                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
 #pragma unroll
-            for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
+                for (int h = 0; h < G; h += 4) {
+                    const float4 w = w4[h / 4];
 #pragma unroll
-            for (int h = 0; h < G; ++h) {
-                a[0][h] = fmaf(ww[h], v0, a[0][h]);
-                a[1][h] = fmaf(ww[h], v1, a[1][h]);
-                a[2][h] = fmaf(ww[h], v2, a[2][h]);
-                a[3][h] = fmaf(ww[h], v3, a[3][h]);
+                    for (int d = 0; d < 4; ++d) {
+                        a[d][h]     = fmaf(w.x, v[d], a[d][h]);
+                        a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
+                        a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
+                        a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
+                    }
+                }
+            } else {
+                float ww[G];
+#pragma unroll
+                for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    a[0][h] = fmaf(ww[h], v0, a[0][h]);
+                    a[1][h] = fmaf(ww[h], v1, a[1][h]);
+                    a[2][h] = fmaf(ww[h], v2, a[2][h]);
+                    a[3][h] = fmaf(ww[h], v3, a[3][h]);
+                }
             }
         };
         const auto vld = [&](int cl, uint32_t& codes, float& sc) {
@@ -365,7 +410,7 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
             codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + rr * HD + d0));
             sc = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
         };
-        if (!s_masked) {
+        if (!masked) {
             int cl = 0;
             for (; cl + 4 <= n_here; cl += 4) {
                 uint32_t k0, k1, k2, k3;
@@ -407,9 +452,10 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 #pragma unroll
     for (int h = 0; h < G; ++h) {
         const float L = sL[h];
+        const bool ok_l = (L > 0.0f && isfinite(L));
         *reinterpret_cast<float4*>(out + (size_t) h * HD + d0) =
-            make_float4(L > 0.0f ? acc[0][h] / L : 0.0f, L > 0.0f ? acc[1][h] / L : 0.0f,
-                        L > 0.0f ? acc[2][h] / L : 0.0f, L > 0.0f ? acc[3][h] / L : 0.0f);
+            make_float4(ok_l ? acc[0][h] / L : 0.0f, ok_l ? acc[1][h] / L : 0.0f,
+                        ok_l ? acc[2][h] / L : 0.0f, ok_l ? acc[3][h] / L : 0.0f);
     }
 }
 
@@ -474,10 +520,21 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const float* qb = q + (size_t) t0 * s.n_head * HD;
         const int32_t* ib = ids + (size_t) t0 * cap;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
-        ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
-                                                     scratch, n_chunks, (int) cap);
-        ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
-                                              attn + (size_t) t0 * s.n_head * HD);
+        static const bool w32_butterfly = [] {
+            const char* v = std::getenv("STRATA_QSA_PATTN_W32");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (w32_butterfly) {
+            ps_score_x_kernel<1, true><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
+                                                               scratch, n_chunks, (int) cap);
+            ps_value_d4_kernel<true><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                        attn + (size_t) t0 * s.n_head * HD);
+        } else {
+            ps_score_x_kernel<1, false><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
+                                                                scratch, n_chunks, (int) cap);
+            ps_value_d4_kernel<false><<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                         attn + (size_t) t0 * s.n_head * HD);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

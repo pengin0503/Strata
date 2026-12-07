@@ -1,7 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
-#include "strata/core/geometry.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -9,14 +8,12 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <atomic>
@@ -34,8 +31,6 @@ bool mapped(size_t bytes, void** h, void** d) {
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
-
-constexpr int GGML_Q8_0 = 8;
 
 }  // namespace
 
@@ -64,6 +59,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : ev_hs_) if (e) cudaEventDestroy(e);
     if (ev_a_) cudaEventDestroy(ev_a_);
     if (ev_b_) cudaEventDestroy(ev_b_);
     free_ctx_batch();
@@ -628,8 +624,17 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     return true;
 }
 
+static bool df2_hip_graph_disabled() {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const char* v = std::getenv("STRATA_HIP_GRAPH");
+    return !(v != nullptr && v[0] == '1' && v[1] == '\0');
+#else
+    const char* v = std::getenv("STRATA_HIP_GRAPH");
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
+#endif
+}
 bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
-    if (exec_[n]) return true;
+    if (exec_[n] || df2_hip_graph_disabled()) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
@@ -761,7 +766,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
-    if (prof_ != nullptr) return true;   // the profile runs without graphs
+    if (prof_ != nullptr || df2_hip_graph_disabled()) { graph_taps_ = taps; return true; }   // no graphs on STRATA_HIP_GRAPH=0
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     for (int i = 0; i < 8; ++i) h_meta_[i] = i;
@@ -1188,8 +1193,8 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
-    if (!prof_ && !exec_[n_new]) {
+    if (!df2_hip_graph_disabled() && graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
+    if (!prof_ && !df2_hip_graph_disabled() && !exec_[n_new]) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
         if (!capture(n_new, taps, err)) return false;
@@ -1215,6 +1220,10 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         stamp("start");
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
         prof_collect();
+    } else if (df2_hip_graph_disabled()) {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);
+        if (!record_context(taps, n_new, cs_, err, false) || !record_block(cs_, err, false)) return false;
     } else
     if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (timing_) cudaEventRecord(ev_b_, cs_);

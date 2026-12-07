@@ -113,6 +113,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
+            if (spec) spec->reset();
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (s.fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             return 0;

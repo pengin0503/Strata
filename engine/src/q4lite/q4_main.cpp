@@ -23,6 +23,7 @@
 #include "q4_serve_batch.hpp"
 #include "q4_elastic.hpp"
 #include "strata/core/vmm.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
 #include "q4_kv_elastic.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -626,7 +627,10 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
-        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(8, std::max(1, o.spec)); sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = o.mtp_conf; if (o.mtp_conf > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1); }
+        if (use_mtp) {
+            const float eff_mtp_tau = o.mtp_conf > 0.0f ? o.mtp_conf : static_cast<float>(strata::core::FormatAgnosticOptConfig::from_env().mtp_cum_p);
+            sc.mtp = &mtp; sc.spec_k = std::min(8, std::max(1, o.spec)); sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = eff_mtp_tau; if (eff_mtp_tau > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
+        }
         sc.slots = eng.slots();
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;

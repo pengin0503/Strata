@@ -8,6 +8,9 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/memory.hpp"
+#if defined(__linux__)
+#include "strata/platform/linux_mem_tune.hpp"
+#endif
 
 #include <cerrno>
 #include <cmath>
@@ -27,7 +30,7 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX__) && !defined(__AVX2__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__)
 #include <immintrin.h>
 #endif
 
@@ -229,12 +232,85 @@ void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequ
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
 
+// Wave N2 (opt-in STRATA_PLE_Q5_1_SIMD=1, default OFF, bit-exact): AVX-512F / AVX2 Q5_1 PLE dequant for Zen 5.
+void q5_1_dequant_row_simd(const uint8_t* row, float* out160) {
+#if defined(__AVX512F__)
+    const __m512i mask_nibble = _mm512_set1_epi32(0x0F);
+    const __m512i bit4 = _mm512_set1_epi32(16);
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 24;
+        uint16_t dbits, mbits;
+        uint32_t h;
+        std::memcpy(&dbits, blk, 2);
+        std::memcpy(&mbits, blk + 2, 2);
+        std::memcpy(&h, blk + 4, 4);
+        const __m512 vd = _mm512_set1_ps(f32_from_f16(dbits));
+        const __m512 vm = _mm512_set1_ps(f32_from_f16(mbits));
+        const __m128i q_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8));
+        const __m512i q32 = _mm512_cvtepu8_epi32(q_bytes);
+        const __m512i lo4 = _mm512_and_si512(q32, mask_nibble);
+        const __m512i hi4 = _mm512_srli_epi32(q32, 4);
+        const __m512i x_lo = _mm512_mask_or_epi32(lo4, static_cast<__mmask16>(h & 0xFFFFu), lo4, bit4);
+        const __m512i x_hi = _mm512_mask_or_epi32(hi4, static_cast<__mmask16>(h >> 16), hi4, bit4);
+        float* dst = out160 + b * 32;
+        _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(x_lo), vd), vm));
+        _mm512_storeu_ps(dst + 16, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(x_hi), vd), vm));
+    }
+#elif defined(__AVX2__)
+    const __m256i mask_nibble = _mm256_set1_epi32(0x0F);
+    const __m256i bit_pos = _mm256_setr_epi32(1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7);
+    const __m256i bit4 = _mm256_set1_epi32(16);
+    const __m256i zero = _mm256_setzero_si256();
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 24;
+        uint16_t dbits, mbits;
+        uint32_t h;
+        std::memcpy(&dbits, blk, 2);
+        std::memcpy(&mbits, blk + 2, 2);
+        std::memcpy(&h, blk + 4, 4);
+        const __m256 vd = _mm256_set1_ps(f32_from_f16(dbits));
+        const __m256 vm = _mm256_set1_ps(f32_from_f16(mbits));
+        const __m128i q_lo8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8));
+        const __m128i q_hi8 = _mm_srli_si128(q_lo8, 8);
+        const __m256i q0 = _mm256_cvtepu8_epi32(q_lo8);
+        const __m256i q1 = _mm256_cvtepu8_epi32(q_hi8);
+        auto emit8 = [&](const __m256i nib, uint32_t hb, float* dst) {
+            const __m256i eq0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(static_cast<int>(hb)), bit_pos), zero);
+            const __m256i x = _mm256_or_si256(nib, _mm256_andnot_si256(eq0, bit4));
+            _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(x), vd), vm));
+        };
+        float* dst = out160 + b * 32;
+        emit8(_mm256_and_si256(q0, mask_nibble), h & 0xFFu, dst);
+        emit8(_mm256_and_si256(q1, mask_nibble), (h >> 8) & 0xFFu, dst + 8);
+        emit8(_mm256_srli_epi32(q0, 4), (h >> 16) & 0xFFu, dst + 16);
+        emit8(_mm256_srli_epi32(q1, 4), (h >> 24) & 0xFFu, dst + 24);
+    }
+#else
+    dequant_blocks<strata::dequantize_q5_1, 24>(row, 1.0f, out160);
+#endif
+}
+
+void dequant_q5_1(const uint8_t* row, float scale, float* out160) {
+    static const bool simd_on = [] {
+        const char* v = std::getenv("STRATA_PLE_Q5_1_SIMD");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (simd_on && scale == 1.0f) {
+        q5_1_dequant_row_simd(row, out160);
+        return;
+    }
+    dequant_blocks<strata::dequantize_q5_1, 24>(row, scale, out160);
+    if (scale != 1.0f) {
+        for (int j = 0; j < PLE_HEAD_DIM; ++j) out160[j] *= scale;
+    }
+}
+
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
     {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
     {PleFormat::F8_E4M3, "F8_E4M3", "I8", PLE_ROW_BYTES_FP8, true, dequant_fp8},
     // Ordinary GGUFs ship the table in other types: Unsloth's UD-Q6_K_XL and Swift-1.5 Q4_K_L as Q8_0, a Q5_K_M finetune as Q5_1
-    {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
+    {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_q5_1},
     {PleFormat::Q8_0, "Q8_0", "Q8_0", PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>},
     // Q4_0 (plain llama-quantize Q4_0 files, #599): 90-byte rows like IQ4_NL (18-byte blocks), a linear 4-bit grid
     {PleFormat::Q4_0, "Q4_0", "Q4_0", PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>},
@@ -290,6 +366,7 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+    bool locked_linux_tune = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
@@ -543,6 +620,32 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 #endif
         impl_->faulted = true;
     }
+#if defined(__linux__)
+    else if (io.mode == PleIo::Mmap && impl_->data != nullptr &&
+             strata::platform::linux_mem_tune::ple_mlock_env_enabled()) {
+        // Wave U8/Z: opt-in STRATA_LINUX_PLE_MLOCK=1 (default OFF). Reserve conservative headroom
+        // (default 8192 MiB, override via STRATA_LINUX_PLE_MLOCK_HEADROOM_MIB) for spillover experts
+        // and KV host pools allocated after PleTable::open() so 32 GB hosts never OOM-kill.
+        auto tune_cfg = strata::platform::linux_mem_tune::LinuxMemTuneConfig::from_env();
+        uint64_t headroom_mib = 8192ULL;
+        if (const char* hr = std::getenv("STRATA_LINUX_PLE_MLOCK_HEADROOM_MIB"); hr != nullptr && hr[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(hr, &end, 10);
+            if (end != hr && *end == '\0' && v <= 1048576ULL) headroom_mib = static_cast<uint64_t>(v);
+        }
+        tune_cfg.headroom_floor_bytes = headroom_mib * strata::platform::linux_mem_tune::kMiB;
+        const auto tune_res = strata::platform::linux_mem_tune::apply_ple_mem_tune(
+            const_cast<uint8_t*>(impl_->data), need, tune_cfg);
+        if (tune_res.mlock_ok) {
+            impl_->locked = true;
+            impl_->locked_linux_tune = true;
+            impl_->faulted = true;
+        }
+        std::fprintf(stderr, "strata: linux_mem_tune [%s]: %s\n",
+                     strata::platform::linux_mem_tune::tune_decision_name(tune_res.plan.decision),
+                     tune_res.note.c_str());
+    }
+#endif
     impl_->mode = io.mode;
     return true;
 }
@@ -567,7 +670,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -586,6 +689,7 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
+    impl_->locked_linux_tune = false;
     impl_->faulted = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
@@ -603,8 +707,17 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
-    strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
+#if defined(__linux__)
+    if (impl_->locked_linux_tune) {
+        (void) strata::platform::linux_mem_tune::unlock_ple_region(
+            (void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
+    } else
+#endif
+    {
+        strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
+    }
     impl_->locked = false;
+    impl_->locked_linux_tune = false;
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
@@ -647,7 +760,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -741,7 +854,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -830,6 +943,27 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
         return true;
     }
+    if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        uint64_t valid_rows = 0;
+        for (size_t i = 0; i < n; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 4 < n && rows[i + 4] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + 4] * rb, 0, 0);
+#endif
+            if (rows[i] >= n_rows) {
+                std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                continue;
+            }
+            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
+            ++valid_rows;
+        }
+        strata::core::progress_beat();
+        impl_->bytes_read += valid_rows * (uint64_t) rb;
+        return true;
+    }
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
@@ -905,7 +1039,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {

@@ -1,7 +1,6 @@
-// engine/include/strata/core/ja_soft_guard.hpp
-// PR #14 Package F1: Code-Block-Exempt Japanese Soft logit_bias Guard (XeStrata xe0.2.23-2 equivalent)
-// Refactored in PR #19 Wave 3 (W3-07) to reuse strata_opt_common.hpp (default OFF, delta-KLD = 0).
-#pragma once
+#ifndef STRATA_CORE_JA_SOFT_GUARD_HPP
+#define STRATA_CORE_JA_SOFT_GUARD_HPP
+// Code-block-exempt Japanese soft logit_bias guard (default OFF, Delta-KLD = 0.0).
 
 #include "strata/core/strata_opt_common.hpp"
 
@@ -706,3 +705,5 @@ private:
 };
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_JA_SOFT_GUARD_HPP

@@ -24,6 +24,8 @@ MTP_PACKED_PATH=""
 NATIVE_HEAD_GGUF=""
 FIXED_BASE_DIR="${REPO_ROOT}/bench-results/opt_sweep_phase2/base_w9"
 OUT_DIR="${REPO_ROOT}/bench-results/gsq_rco_iq3xxs_linux_q7"
+TOKENS_FILE_JA=""
+TOKENS_FILE_CODE=""
 
 PLE_MODE="Both"
 PRESETS=("Baseline")
@@ -82,7 +84,9 @@ Model & Benchmark Options:
   --hip-safe-cap-mib N         STRATA_HIP_SAFE_CAP_MIB cap (default: 15616)
   --vram-reserve-mib N         --vram-reserve-mib value (default: 512)
   --use-full-ram-ple           Enable STRATA_PLE_RAM_NOPIN=1 + STRATA_STRICT_ZERO_SSD=1 for Q5_1
-  --skip-kld-dump              Skip deterministic 1-token --dump-logits KLD arms
+  --tokens-file-ja PATH        Optional pre-tokenized JA prompt file (overrides built-in --tokens IDs)
+  --tokens-file-code PATH      Optional pre-tokenized Code prompt file (overrides built-in --tokens IDs)
+  --skip-kld-dump              Skip deterministic 1-token STRATA_DUMP_FIRST_LOGITS KLD arms
   --dry-run                    Print resolved commands and environment without executing
   -h, --help                   Show this help message
 EOF
@@ -114,6 +118,8 @@ while [[ $# -gt 0 ]]; do
     --hip-safe-cap-mib)     HIP_SAFE_CAP_MIB="$2"; shift 2 ;;
     --vram-reserve-mib)     VRAM_RESERVE_MIB="$2"; shift 2 ;;
     --use-full-ram-ple)     USE_FULL_RAM_PLE=1; shift ;;
+    --tokens-file-ja)       TOKENS_FILE_JA="$2"; shift 2 ;;
+    --tokens-file-code)     TOKENS_FILE_CODE="$2"; shift 2 ;;
     --skip-kld-dump)        SKIP_KLD_DUMP=1; shift ;;
     --dry-run)              DRY_RUN=1; shift ;;
     -h|--help)              usage; exit 0 ;;
@@ -218,7 +224,7 @@ apply_base_env() {
   export STRATA_SSD_KEEPALIVE="0"
   unset STRATA_PLE_RAM_NOPIN STRATA_STRICT_ZERO_SSD STRATA_PLE_CP2_PATH \
         STRATA_COLD_DYNAMIC_TOPK STRATA_PF_HC_FUSE STRATA_RDNA3_BF16_FA \
-        STRATA_WIN32_PVM_BLOB STRATA_WDDM_MARGIN_MIB STRATA_WDDM_ANTI_SAWTOOTH || true
+        STRATA_WIN32_PVM_BLOB STRATA_WDDM_ANTI_SAWTOOTH || true
 }
 
 OPT_IN_WAVE_VARS=(
@@ -351,13 +357,15 @@ apply_preset_env() {
 
 invoke_gsq_arm() {
   local arm_name="$1" preset_name="$2" ple_tag="$3" ple_path="$4"
-  local row_cache_rows="$5" ram_nopin="$6" prompt_text="$7" dump_logits_path="${8:-}"
+  local row_cache_rows="$5" ram_nopin="$6" token_spec="$7" dump_logits_path="${8:-}"
 
   apply_base_env
   apply_preset_env "${preset_name}"
+  unset STRATA_DUMP_FIRST_LOGITS || true
   if [[ "${ram_nopin}" == "1" || "${PRESET_RAM_NOPIN}" == "1" ]]; then
     export STRATA_PLE_RAM_NOPIN="1"
     export STRATA_STRICT_ZERO_SSD="1"
+    PRESET_PLE_IO="ram"
   fi
 
   local args=(
@@ -369,13 +377,23 @@ invoke_gsq_arm() {
   [[ -n "${PRESET_KV_RESIDENT}" ]] && args+=(--kv-resident "${PRESET_KV_RESIDENT}")
   [[ -n "${MTP_PACKED_PATH}" ]] && args+=(--mtp "${MTP_PACKED_PATH}" --spec "${SPEC_WINDOW}")
   [[ ${USE_NATIVE_HEAD} -eq 1 && -n "${NATIVE_HEAD_GGUF}" ]] && args+=(--stream-token --native-head-gguf "${NATIVE_HEAD_GGUF}")
+
+  local token_args=()
+  if [[ "${token_spec}" == file:* ]]; then
+    token_args=(--tokens-file "${token_spec#file:}")
+  else
+    token_args=(--tokens "${token_spec}")
+  fi
+
   if [[ -n "${dump_logits_path}" ]]; then
-    args+=(--max-new 1 --greedy --dump-logits "${dump_logits_path}" --prompt "${prompt_text}")
+    # Native packs never enter the per-token --dump-logits loop; use STRATA_DUMP_FIRST_LOGITS.
+    export STRATA_DUMP_FIRST_LOGITS="${dump_logits_path}"
+    args+=(--max-new 1 --greedy "${token_args[@]}")
   else
     if [[ ${PRESET_USE_GREEDY} -eq 1 ]]; then
-      args+=(--max-new "${GEN_TOKENS}" --greedy --prompt "${prompt_text}")
+      args+=(--max-new "${GEN_TOKENS}" --greedy "${token_args[@]}")
     else
-      args+=(--max-new "${GEN_TOKENS}" "${PRESET_EXTRA_ARGS[@]}" --prompt "${prompt_text}")
+      args+=(--max-new "${GEN_TOKENS}" "${PRESET_EXTRA_ARGS[@]}" "${token_args[@]}")
     fi
   fi
 
@@ -386,6 +404,7 @@ invoke_gsq_arm() {
     for v in "${OPT_IN_WAVE_VARS[@]}"; do
       [[ -n "${!v:-}" ]] && dry_env+=("${v}=${!v}")
     done
+    [[ -n "${STRATA_DUMP_FIRST_LOGITS:-}" ]] && dry_env+=("STRATA_DUMP_FIRST_LOGITS=${STRATA_DUMP_FIRST_LOGITS}")
     echo -e "  ${C_GRAY}DRYRUN_ENV: STRATA_HIP_SAFE_CAP_MIB=${STRATA_HIP_SAFE_CAP_MIB} ${dry_env[*]}${C_RESET}"
     echo -e "  ${C_YELLOW}DRYRUN: ${STRATA_BIN} ${args[*]}${C_RESET}"
     return 0
@@ -403,8 +422,11 @@ preflight_check
 [[ ${BUILD_ONLY} -eq 1 ]] && exit 0
 [[ ${DRY_RUN} -eq 0 ]] && mkdir -p "${OUT_DIR}"
 
-PROMPT_JA='日本語でAMD RDNA3アーキテクチャのWave32と64MiB Infinity CacheがLLM推論のメモリ帯域ボトルネックに与える影響を技術的に詳しく解説してください。'
-PROMPT_CODE='Write a high-performance C++17 lock-free single-producer single-consumer ring buffer with 64-byte cache-line alignment and unit tests.'
+# Valid Qwen4 token ID sequences (strata generate accepts --tokens / --tokens-file, not --prompt)
+TOKENS_JA_SPEC="151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,100644,16530,25951,431,32603,220,18,12553,1721,323,220,21,19,21575,33,28135,10397,151645,198,151644,77091,198"
+TOKENS_CODE_SPEC="151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,7985,264,1550,12,7292,272,1022,16,22,4225,12,9604,3175,12,67060,3175,12,24938,4489,8064,448,220,21,19,12,2014,6193,12,1350,16239,323,4176,7535,13,151645,198,151644,77091,198"
+[[ -n "${TOKENS_FILE_JA}" ]] && TOKENS_JA_SPEC="file:${TOKENS_FILE_JA}"
+[[ -n "${TOKENS_FILE_CODE}" ]] && TOKENS_CODE_SPEC="file:${TOKENS_FILE_CODE}"
 
 TARGETS=()
 [[ "${PLE_MODE}" == "Q5_1" || "${PLE_MODE}" == "Both" ]] && TARGETS+=("ple_q5_1|${PLE_Q51_PATH}|4194304|${USE_FULL_RAM_PLE}")
@@ -415,10 +437,10 @@ for p_name in "${ACTIVE_PRESETS[@]}"; do
   for t_spec in "${TARGETS[@]}"; do
     IFS='|' read -r t_tag t_path t_cache t_nopin <<< "${t_spec}"
     prefix="${t_tag}"; [[ "${p_name}" != "Baseline" ]] && prefix="${t_tag}_${p_lower}"
-    invoke_gsq_arm "${prefix}_ja"   "${p_name}" "${t_tag}" "${t_path}" "${t_cache}" "${t_nopin}" "${PROMPT_JA}"
-    invoke_gsq_arm "${prefix}_code" "${p_name}" "${t_tag}" "${t_path}" "${t_cache}" "${t_nopin}" "${PROMPT_CODE}"
+    invoke_gsq_arm "${prefix}_ja"   "${p_name}" "${t_tag}" "${t_path}" "${t_cache}" "${t_nopin}" "${TOKENS_JA_SPEC}"
+    invoke_gsq_arm "${prefix}_code" "${p_name}" "${t_tag}" "${t_path}" "${t_cache}" "${t_nopin}" "${TOKENS_CODE_SPEC}"
     if [[ ${SKIP_KLD_DUMP} -eq 0 ]]; then
-      invoke_gsq_arm "${prefix}_kld_dump" "${p_name}" "${t_tag}" "${t_path}" "${t_cache}" "${t_nopin}" "${PROMPT_JA}" "${OUT_DIR}/${prefix}_logits.bin"
+      invoke_gsq_arm "${prefix}_kld_dump" "${p_name}" "${t_tag}" "${t_path}" "${t_cache}" "${t_nopin}" "${TOKENS_JA_SPEC}" "${OUT_DIR}/${prefix}_logits.bin"
     fi
   done
 done

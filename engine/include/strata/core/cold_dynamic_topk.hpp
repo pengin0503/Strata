@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
 #include <vector>
 
@@ -37,7 +38,7 @@ struct ColdDynamicTopKConfig {
     int max_cold_drops = 2;
     int min_active_experts = 6;
     double weight_threshold = 0.025;
-    double delta_kld_when_disabled = 0.0;
+    double delta_kld_when_disabled = strata::common::kDefaultOptInDeltaKld;
 
     static ColdDynamicTopKConfig from_env() noexcept {
         const auto qwen_cfg =
@@ -47,15 +48,15 @@ struct ColdDynamicTopKConfig {
         cfg.base_top_k = static_cast<int>(qwen_cfg.top_k);
         cfg.max_cold_drops = static_cast<int>(qwen_cfg.max_drops);
         cfg.min_active_experts = static_cast<int>(qwen_cfg.min_active_experts);
-        if (const char* v = std::getenv("STRATA_COLD_TOPK_MAX_DROPS"); v != nullptr && v[0] != '\0') {
+        if (const char* v = strata::common::default_env_lookup("STRATA_COLD_TOPK_MAX_DROPS"); v != nullptr && v[0] != '\0') {
             const int parsed = std::atoi(v);
             if (parsed >= 0 && parsed <= 8) cfg.max_cold_drops = parsed;
         }
-        if (const char* v = std::getenv("STRATA_COLD_TOPK_MIN_ACTIVE"); v != nullptr && v[0] != '\0') {
+        if (const char* v = strata::common::default_env_lookup("STRATA_COLD_TOPK_MIN_ACTIVE"); v != nullptr && v[0] != '\0') {
             const int parsed = std::atoi(v);
             if (parsed >= 1 && parsed <= 32) cfg.min_active_experts = parsed;
         }
-        if (const char* v = std::getenv("STRATA_COLD_TOPK_MIN_WEIGHT"); v != nullptr && v[0] != '\0') {
+        if (const char* v = strata::common::default_env_lookup("STRATA_COLD_TOPK_MIN_WEIGHT"); v != nullptr && v[0] != '\0') {
             char* end = nullptr;
             const double parsed = std::strtod(v, &end);
             if (end != v && std::isfinite(parsed) && parsed > 0.0 && parsed < 1.0) cfg.weight_threshold = parsed;

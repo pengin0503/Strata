@@ -79,6 +79,7 @@ BENCH_SCRIPT_BAN_FILE=""
 BENCH_USE_FULL_RAM_PLE=0
 
 DO_REBUILD=0
+ENABLE_KV_FP8=0
 SKIP_BUILD=0
 SKIP_CTEST=0
 SKIP_TUNE=0
@@ -108,6 +109,8 @@ Build & Pipeline Options:
   --rocm-path DIR              ROCm 10.2.0 root (default: $ROCM_PATH or /opt/rocm)
   --jobs N                     Parallel build jobs (default: 8 for Ryzen 7 9700X)
   --rebuild                    Clean build directory before CMake configure
+  --enable-kv-fp8              Pass -DSTRATA_ENABLE_KV_FP8=ON in Stage 2 CMake
+                               (default: OFF to activate #8089 +11.7-25% & -690 MiB VRAM on gfx1101)
   --skip-build                 Skip Stage 2 (reuse existing build directory)
   --skip-ctest                 Skip Stage 3 (ctest --output-on-failure)
   --skip-tune                  Skip Stage 4 (TUNE-HIPBLASLT-GFX1101-LINUX.sh)
@@ -156,42 +159,51 @@ Output & Dry-Run Options:
 EOF
 }
 
+require_arg() {
+  local flag="$1" remaining="$2"
+  if [[ "${remaining}" -lt 2 ]]; then
+    echo -e "${C_RED}Error: ${flag} requires a value.${C_RESET}" >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build-dir)              BUILD_DIR="$2"; shift 2 ;;
-    --rocm-path)              ROCM_PATH="$2"; shift 2 ;;
-    --jobs)                   BUILD_JOBS="$2"; shift 2 ;;
+    --build-dir)              require_arg "$1" "$#"; BUILD_DIR="$2"; shift 2 ;;
+    --rocm-path)              require_arg "$1" "$#"; ROCM_PATH="$2"; shift 2 ;;
+    --jobs)                   require_arg "$1" "$#"; BUILD_JOBS="$2"; shift 2 ;;
     --rebuild)                DO_REBUILD=1; shift ;;
+    --enable-kv-fp8)          ENABLE_KV_FP8=1; shift ;;
     --skip-build)             SKIP_BUILD=1; shift ;;
     --skip-ctest)             SKIP_CTEST=1; shift ;;
     --skip-tune)              SKIP_TUNE=1; shift ;;
     --skip-bench)             SKIP_BENCH=1; shift ;;
     --skip-kld-gate)          SKIP_KLD_GATE=1; shift ;;
     --continue-on-error)      CONTINUE_ON_ERROR=1; shift ;;
-    --min-mem-avail-gib)      MIN_MEM_AVAIL_GIB="$2"; shift 2 ;;
-    --min-memlock-kib)        MIN_MEMLOCK_KIB="$2"; shift 2 ;;
+    --min-mem-avail-gib)      require_arg "$1" "$#"; MIN_MEM_AVAIL_GIB="$2"; shift 2 ;;
+    --min-memlock-kib)        require_arg "$1" "$#"; MIN_MEMLOCK_KIB="$2"; shift 2 ;;
     --strict-preflight)       STRICT_PREFLIGHT=1; shift ;;
-    --ctest-jobs)             CTEST_JOBS="$2"; shift 2 ;;
-    --ctest-timeout)          CTEST_TIMEOUT="$2"; shift 2 ;;
-    --ctest-regex)            CTEST_REGEX="$2"; shift 2 ;;
-    --tune-mode)              TUNE_MODE="$2"; shift 2 ;;
-    --tune-tokens)            TUNE_TOKENS="$2"; shift 2 ;;
+    --ctest-jobs)             require_arg "$1" "$#"; CTEST_JOBS="$2"; shift 2 ;;
+    --ctest-timeout)          require_arg "$1" "$#"; CTEST_TIMEOUT="$2"; shift 2 ;;
+    --ctest-regex)            require_arg "$1" "$#"; CTEST_REGEX="$2"; shift 2 ;;
+    --tune-mode)              require_arg "$1" "$#"; TUNE_MODE="$2"; shift 2 ;;
+    --tune-tokens)            require_arg "$1" "$#"; TUNE_TOKENS="$2"; shift 2 ;;
     --install-tuning-to-repo) INSTALL_TUNING_TO_REPO=1; shift ;;
-    --arms)                   BENCH_ARMS="$2"; shift 2 ;;
-    --contexts)               BENCH_CONTEXTS="$2"; shift 2 ;;
-    --workloads)              BENCH_WORKLOADS="$2"; shift 2 ;;
-    --model-shard1)           BENCH_MODEL_SHARD1="$2"; shift 2 ;;
-    --ple-path)               BENCH_PLE_PATH="$2"; shift 2 ;;
-    --fixed-base-dir)         BENCH_FIXED_BASE_DIR="$2"; shift 2 ;;
-    --kld-gold-threshold)     KLD_GOLD_THRESHOLD="$2"; shift 2 ;;
-    --kld-silver-threshold)   KLD_SILVER_THRESHOLD="$2"; shift 2 ;;
-    --gen-tokens)             BENCH_GEN_TOKENS="$2"; shift 2 ;;
-    --mtp)                    BENCH_MTP="$2"; shift 2 ;;
-    --expert-profile)         BENCH_EXPERT_PROFILE="$2"; shift 2 ;;
-    --native-head-gguf)       BENCH_NATIVE_HEAD_GGUF="$2"; shift 2 ;;
-    --script-ban-file)        BENCH_SCRIPT_BAN_FILE="$2"; shift 2 ;;
+    --arms)                   require_arg "$1" "$#"; BENCH_ARMS="$2"; shift 2 ;;
+    --contexts)               require_arg "$1" "$#"; BENCH_CONTEXTS="$2"; shift 2 ;;
+    --workloads)              require_arg "$1" "$#"; BENCH_WORKLOADS="$2"; shift 2 ;;
+    --model-shard1)           require_arg "$1" "$#"; BENCH_MODEL_SHARD1="$2"; shift 2 ;;
+    --ple-path)               require_arg "$1" "$#"; BENCH_PLE_PATH="$2"; shift 2 ;;
+    --fixed-base-dir)         require_arg "$1" "$#"; BENCH_FIXED_BASE_DIR="$2"; shift 2 ;;
+    --kld-gold-threshold)     require_arg "$1" "$#"; KLD_GOLD_THRESHOLD="$2"; shift 2 ;;
+    --kld-silver-threshold)   require_arg "$1" "$#"; KLD_SILVER_THRESHOLD="$2"; shift 2 ;;
+    --gen-tokens)             require_arg "$1" "$#"; BENCH_GEN_TOKENS="$2"; shift 2 ;;
+    --mtp)                    require_arg "$1" "$#"; BENCH_MTP="$2"; shift 2 ;;
+    --expert-profile)         require_arg "$1" "$#"; BENCH_EXPERT_PROFILE="$2"; shift 2 ;;
+    --native-head-gguf)       require_arg "$1" "$#"; BENCH_NATIVE_HEAD_GGUF="$2"; shift 2 ;;
+    --script-ban-file)        require_arg "$1" "$#"; BENCH_SCRIPT_BAN_FILE="$2"; shift 2 ;;
     --use-full-ram-ple)       BENCH_USE_FULL_RAM_PLE=1; shift ;;
-    --out-dir)                OUT_DIR="$2"; shift 2 ;;
+    --out-dir)                require_arg "$1" "$#"; OUT_DIR="$2"; shift 2 ;;
     --dry-run)                DRY_RUN=1; shift ;;
     --write-report)           WRITE_REPORT=1; shift ;;
     -h|--help)                usage; exit 0 ;;
@@ -311,6 +323,32 @@ detect_hip_compiler() {
   fi
 }
 
+detect_gfx1101_hip_device() {
+  if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    printf '%s' "${HIP_VISIBLE_DEVICES}"
+    return 0
+  fi
+  if command -v rocminfo >/dev/null 2>&1; then
+    local idx
+    idx="$(rocminfo 2>/dev/null | awk '
+      /^[[:space:]]*Agent[[:space:]]+[0-9]+/ { in_agent=1; is_gpu=0; arch="" }
+      in_agent && /^[[:space:]]*Device Type:[[:space:]]*GPU/ { is_gpu=1 }
+      in_agent && /^[[:space:]]*Name:[[:space:]]*gfx[0-9a-z]+/ {
+        arch=$2
+        if (is_gpu) {
+          if (arch == "gfx1101") { print gpu_idx; exit 0 }
+          gpu_idx++
+        }
+      }
+    ' || true)"
+    if [[ "${idx}" =~ ^[0-9]+$ ]]; then
+      printf '%s' "${idx}"
+      return 0
+    fi
+  fi
+  printf '0'
+}
+
 # ==============================================================================
 # Stage 1: Preflight (/dev/kfd, rocminfo, ulimit -l, THP madvise, MemAvailable)
 # ==============================================================================
@@ -318,6 +356,11 @@ stage_1_preflight() {
   local t0 t1 dur status rc
   t0="$(date +%s)"
   echo -e "${C_CYAN}=== [Stage 1/6] Preflight: Bare-Metal Ubuntu 24.04.5 LTS + ROCm 10.2.0 (${TARGET_ARCH}) ===${C_RESET}"
+
+  if [[ -d "${ROCM_PATH}" ]]; then
+    export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
+    export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  fi
 
   # 1a. OS & Kernel
   local os_pretty="unknown" kernel_rel
@@ -459,19 +502,27 @@ stage_1_preflight() {
   fi
 
   # 1h. Environment hygiene (gfx1101 native, avoid TheRock #9306 queue hazard)
+  local hygiene_cleared=0
   if [[ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]]; then
     unset HSA_OVERRIDE_GFX_VERSION
-    record_preflight "env_hygiene" "WARN" "unset HSA_OVERRIDE_GFX_VERSION" "Cleared override for native ${TARGET_ARCH}"
-  elif [[ -n "${GPU_MAX_HW_QUEUES:-}" ]]; then
-    unset GPU_MAX_HW_QUEUES
-    record_preflight "env_hygiene" "WARN" "unset GPU_MAX_HW_QUEUES" "Cleared TheRock #9306 queue hazard"
-  else
-    record_preflight "env_hygiene" "PASS" "clean" "HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}, no hazardous overrides"
+    hygiene_cleared=1
+    record_preflight "env_hygiene_hsa" "WARN" "unset HSA_OVERRIDE_GFX_VERSION" "Cleared override for native ${TARGET_ARCH}"
   fi
-  export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
-  if [[ -d "${ROCM_PATH}" ]]; then
-    export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/lib/llvm/bin:${PATH}"
-    export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${LD_LIBRARY_PATH:-}"
+  if [[ -n "${GPU_MAX_HW_QUEUES:-}" ]]; then
+    unset GPU_MAX_HW_QUEUES
+    hygiene_cleared=1
+    record_preflight "env_hygiene_queues" "WARN" "unset GPU_MAX_HW_QUEUES" "Cleared TheRock #9306 queue hazard"
+  fi
+  export HIP_VISIBLE_DEVICES="$(detect_gfx1101_hip_device)"
+  if [[ ${hygiene_cleared} -eq 0 ]]; then
+    record_preflight "env_hygiene" "PASS" "clean" "HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}, no hazardous overrides"
+  fi
+
+  # 1i. HIP_FORCE_DEV_KERNARG check (warn if explicitly set to 0)
+  if [[ "${HIP_FORCE_DEV_KERNARG:-}" == "0" ]]; then
+    record_preflight "hip_force_dev_kernarg" "WARN" "HIP_FORCE_DEV_KERNARG=0" "Explicitly disabled; leave unset or 1 on ROCm 10.2.0 gfx1101 to avoid kernel-arg dispatch overhead"
+  else
+    record_preflight "hip_force_dev_kernarg" "PASS" "${HIP_FORCE_DEV_KERNARG:-unset (default)}" "Not forced to 0 (safe for ROCm 10.2.0 gfx1101)"
   fi
 
   t1="$(date +%s)"; dur=$((t1 - t0))
@@ -518,6 +569,7 @@ stage_2_cmake_build() {
     -B "${BUILD_DIR}"
     "${generator_args[@]}"
     -DCMAKE_BUILD_TYPE=Release
+    -DSTRATA_GEOMETRY=q4_lite
     -DSTRATA_ENABLE_HIP=ON
     -DSTRATA_ENABLE_CUDA=OFF
     -DCMAKE_HIP_ARCHITECTURES="${TARGET_ARCH}"
@@ -528,6 +580,7 @@ stage_2_cmake_build() {
     -DSTRATA_NATIVE_EXPERTS=ON
     -DSTRATA_OWN_CPU_QUANT=ON
     -DSTRATA_Q6K_EXPERTS=ON
+    -DSTRATA_ENABLE_KV_FP8="$( [[ ${ENABLE_KV_FP8} -eq 1 ]] && echo ON || echo OFF )"
   )
   local cmake_bld=(cmake --build "${BUILD_DIR}" -j "${BUILD_JOBS}")
   local full_cmd="$(format_cmd "${cmake_cfg[@]}") && $(format_cmd "${cmake_bld[@]}")"
@@ -546,9 +599,9 @@ stage_2_cmake_build() {
 
   local rc=0
   {
-    echo ">>> $(format_cmd "${cmake_cfg[@]}")"
-    "${cmake_cfg[@]}"
-    echo ">>> $(format_cmd "${cmake_bld[@]}")"
+    echo ">>> $(format_cmd "${cmake_cfg[@]}")" &&
+    "${cmake_cfg[@]}" &&
+    echo ">>> $(format_cmd "${cmake_bld[@]}")" &&
     "${cmake_bld[@]}"
   } 2>&1 | tee "${log_file}" || rc=${PIPESTATUS[0]}
 
@@ -704,6 +757,8 @@ stage_5_bench_longctx() {
   [[ ${BENCH_USE_FULL_RAM_PLE} -eq 1 ]] && bench_cmd+=(--use-full-ram-ple)
   [[ ${DRY_RUN} -eq 1 ]]               && bench_cmd+=(--dry-run)
   local cmd_str="$(format_cmd "${bench_cmd[@]}")"
+
+  echo -e "  ${C_GRAY}[MTP Check] On gfx1101 with --mtp active, verify draft_n_accepted > 0 (PolyStrata #433 guard).${C_RESET}"
 
   if [[ ${DRY_RUN} -eq 1 ]]; then
     echo -e "  ${C_YELLOW}DRYRUN:${C_RESET} ${cmd_str}"
@@ -1116,6 +1171,30 @@ if kld_gate_summary["overall_grade"]:
 else:
     kld_gate_verdict = kld_gate_summary["status"]
 
+# Inspect Stage 5 records for MTP draft_n_accepted > 0 (PolyStrata #433 guard)
+mtp_acceptance_check = {
+    "policy": "Verify draft_n_accepted > 0 on gfx1101 when MTP is enabled (PolyStrata #433)",
+    "status": "REMINDER",
+    "draft_n_total": 0,
+    "draft_n_accepted_total": 0,
+    "zero_accept_runs": [],
+}
+if bench_summary and "records" in bench_summary:
+    for rec in bench_summary["records"]:
+        dn = rec.get("draft_n")
+        da = rec.get("draft_n_accepted")
+        if isinstance(dn, (int, float)) and dn > 0:
+            mtp_acceptance_check["draft_n_total"] += int(dn)
+            da_i = int(da) if isinstance(da, (int, float)) else 0
+            mtp_acceptance_check["draft_n_accepted_total"] += da_i
+            if da_i <= 0:
+                mtp_acceptance_check["zero_accept_runs"].append(rec.get("run_id") or rec.get("arm") or "unknown")
+    if mtp_acceptance_check["draft_n_total"] > 0:
+        if mtp_acceptance_check["zero_accept_runs"] or mtp_acceptance_check["draft_n_accepted_total"] <= 0:
+            mtp_acceptance_check["status"] = "WARN_ZERO_ACCEPT"
+        else:
+            mtp_acceptance_check["status"] = "PASS" 
+
 if overall_failed:
     verdict = "FAIL"
 elif dry_run:
@@ -1150,6 +1229,7 @@ summary_obj = {
     "hipblaslt_tuning": tuning_summary,
     "longctx_benchmark": bench_summary,
     "kld_gate": kld_gate_summary,
+    "mtp_acceptance_check": mtp_acceptance_check,
 }
 
 Path(report_json_s).write_text(json.dumps(summary_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1254,6 +1334,22 @@ elif kld_gate_summary["status"] == "DRY_RUN":
     md.append("- **Dry-Run Check**: `python3 tools/verify_kld_gate.py --self-test` passed; live gate executes automatically after Stage 5 on bare-metal Linux.")
 else:
     md.append(f"- **Report**: no `kld_gate_report.json` generated at `{kld_gate_summary['report_json']}` (status: `{kld_gate_summary['status']}`).")
+
+md += [
+    "",
+    "### MTP Acceptance Guard (`gfx1101`, `PolyStrata #433`)",
+    "",
+    f"- **Status**: **{mtp_acceptance_check['status']}** — {mtp_acceptance_check['policy']}",
+]
+if mtp_acceptance_check["draft_n_total"] > 0:
+    rate = (100.0 * mtp_acceptance_check["draft_n_accepted_total"] / mtp_acceptance_check["draft_n_total"])
+    md.append(
+        f"- **Observed Draft Acceptance**: `{mtp_acceptance_check['draft_n_accepted_total']}/{mtp_acceptance_check['draft_n_total']}` ({rate:.1f}%)"
+    )
+    if mtp_acceptance_check["zero_accept_runs"]:
+        md.append(f"- **WARNING (`PolyStrata #433`)**: 0% MTP acceptance detected in run(s): `{', '.join(mtp_acceptance_check['zero_accept_runs'])}`")
+else:
+    md.append("- **Reminder**: When running with `--mtp` or `/v1/chat/completions`, verify `timings.draft_n_accepted > 0` (also logged automatically by `tools/BENCH-JAPANESE-QUALITY-LINUX.sh`).")
 
 Path(report_md_s).write_text("\n".join(md) + "\n", encoding="utf-8")
 PYEOF

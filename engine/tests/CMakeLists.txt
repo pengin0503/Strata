@@ -64,7 +64,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_session_verify_test.cpp" AND NOT 
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_reader_ple_test.cpp" AND NOT TARGET pr19_w2_reader_ple_test)
-  if(TARGET strata_zstd_dec OR (STRATA_HY4_ZSTD_LIBRARY))
+  if(TARGET strata_zstd_dec)
     add_executable(pr19_w2_reader_ple_test
       "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_reader_ple_test.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/../src/ngram/ple_reader.cpp"
@@ -72,11 +72,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pr19_w2_reader_ple_test.cpp" AND NOT TARG
       "${CMAKE_CURRENT_SOURCE_DIR}/../src/artifact/strata_reader.cpp"
     )
     _strata_configure_cpp17_test(pr19_w2_reader_ple_test)
-    if(TARGET strata_zstd_dec)
-      target_link_libraries(pr19_w2_reader_ple_test PRIVATE strata_zstd_dec)
-    elseif(STRATA_HY4_ZSTD_LIBRARY)
-      target_link_libraries(pr19_w2_reader_ple_test PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
-    endif()
+    target_link_libraries(pr19_w2_reader_ple_test PRIVATE strata_zstd_dec)
   endif()
 endif()
 

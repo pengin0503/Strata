@@ -97,10 +97,6 @@ __global__ void gamma_kernel(const float* __restrict__ w, float* __restrict__ ou
     if (i < n) out[i] = 1.0f + w[i];
 }
 
-__global__ void fill_ones_kernel(int32_t* p, int n, int v) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) p[i] = v;
-}
 
 // step records {pos, n_kv, n_bid, width} of N queries, written on the device (no host copy: nothing synchronises the stream).
 // HF width: 512 complete groups + the unfinished group's tokens (NOT the GGUF engine's min(n_kv, budget + r - 1) cells).

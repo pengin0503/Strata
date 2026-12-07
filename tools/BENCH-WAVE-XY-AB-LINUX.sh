@@ -12,7 +12,9 @@
 #                STRATA_MTP_HIP_PRIO=1, STRATA_ATTN_PRE75=1
 #   - Wave Y   : STRATA_Q4_HC_WAVE32_FUSE=1, STRATA_Q4_MIXERS_WAVE32=1,
 #                STRATA_Q4_MTP_WAVE32=1, STRATA_RDNA3_Q6K_HEAD_W32=1
-#   - Combined : wave_x_all, wave_y_all, wave_xy_all
+#   - Wave AA  : waa_qsa_nq16, waa_wmma_swizzle, waa_gdn_vgpr,
+#                waa_q4_vram_pack, waa_hybrid_overlap
+#   - Combined : wave_x_all, wave_y_all, wave_xy_all, wave_aa_all
 #   - Protocol : Interleaved A/B/A/B (configurable --pairs N, default 2)
 #   - Metrics  : decode tok/s, prefill tok/s, peak VRAM MiB,
 #                SwapUsed == 0 (/proc/meminfo), NVMe read == 0 (/proc/diskstats)
@@ -39,7 +41,8 @@ PLE_PATH="${STRATA_PLE_Q51:-/models/Qwen4-35B-A3B-GSQ-RCO/ngram/Qwen4-35B-A3B-en
 PLE_ROW_CACHE=4194304
 MTP_PACKED_PATH=""
 TOKENS_FILE=""
-PROMPT_TEXT="Explain the key architectural differences between RDNA 3 wave32 and wave64 execution on AMD RX 7800 XT."
+# Valid Qwen4 token IDs (strata generate accepts --tokens / --tokens-file, never --prompt)
+PROMPT_TOKENS="151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,74435,279,1376,34886,10845,1948,431,32603,220,18,12553,1721,323,12553,2131,11528,389,25951,14862,220,22,23,15,15,21311,13,151645,198,151644,77091,198"
 
 FIXED_BASE_DIR="${REPO_ROOT}/bench-results/opt_sweep_phase2/base_w9"
 OUT_DIR="${REPO_ROOT}/bench-results/wave_xy_ab_linux"
@@ -65,6 +68,7 @@ USE_FULL_RAM_PLE=0
 RECORD_BASELINE=0
 FAIL_ON_REJECT=1
 FAIL_ON_ZERO_SSD=1
+STRICT_NVME_ZERO=0
 DRY_RUN=0
 SELF_TEST=0
 
@@ -96,6 +100,21 @@ WAVE_Y_FLAGS=(
   STRATA_RDNA3_Q6K_HEAD_W32
 )
 
+WAVE_AA_FLAGS=(
+  STRATA_SCORES_DX_NQ16
+  STRATA_QSA_PATTN_W32
+  STRATA_QSA_DECODE_PERMLANE
+  STRATA_RDNA3_WMMA_SWIZZLE
+  STRATA_GDN_VGPR_VERIFY
+  STRATA_GDN_REPLAY_SSM
+  STRATA_Q4_BF16_ROUTER
+  STRATA_Q4_ELASTIC_MTP
+  STRATA_SYSFS_VRAM_ACCOUNTING
+  STRATA_MOE_SHEXP_EARLY
+  STRATA_PLE_PREFETCH_OVERLAP
+  STRATA_PLE_PREFETCH_LOOKAHEAD
+)
+
 ALL_WAVE_XY_FLAGS=(
   "${WAVE_X_FLAGS[@]}"
   "${WAVE_Y_FLAGS[@]}"
@@ -124,7 +143,7 @@ OTHER_OPT_IN_FLAGS=(
   STRATA_KV_GROW_HOLD
   STRATA_LINUX_PLE_MLOCK
   STRATA_QSA_INDEXER_INT8
-  STRATA_QSA_PHOTON
+  STRATA_QSA_PHOTON_HIP
 )
 
 INDIVIDUAL_WAVE_X_ARMS=(
@@ -141,15 +160,25 @@ INDIVIDUAL_WAVE_Y_ARMS=(
   wy_rdna3_q6k_head_w32
 )
 
+INDIVIDUAL_WAVE_AA_ARMS=(
+  waa_qsa_nq16
+  waa_wmma_swizzle
+  waa_gdn_vgpr
+  waa_q4_vram_pack
+  waa_hybrid_overlap
+)
+
 COMBINED_ARMS=(
   wave_x_all
   wave_y_all
   wave_xy_all
+  wave_aa_all
 )
 
 ALL_CANDIDATE_ARMS=(
   "${INDIVIDUAL_WAVE_X_ARMS[@]}"
   "${INDIVIDUAL_WAVE_Y_ARMS[@]}"
+  "${INDIVIDUAL_WAVE_AA_ARMS[@]}"
   "${COMBINED_ARMS[@]}"
 )
 
@@ -163,7 +192,8 @@ bare-metal Ubuntu 24.04.5 + ROCm 10.2.0 + AMD Radeon RX 7800 XT (gfx1101).
 Compares base_w9 (all opt-in flags OFF) against individual and combined arms:
   Wave X individual : wx_route_win, wx_qsa_rows, wx_mtp_hip_prio, wx_attn_pre75
   Wave Y individual : wy_q4_hc_w32_fuse, wy_q4_mixers_w32, wy_q4_mtp_w32, wy_rdna3_q6k_head_w32
-  Combined          : wave_x_all, wave_y_all, wave_xy_all
+  Wave AA arms      : waa_qsa_nq16, waa_wmma_swizzle, waa_gdn_vgpr, waa_q4_vram_pack, waa_hybrid_overlap
+  Combined          : wave_x_all, wave_y_all, wave_xy_all, wave_aa_all
 
 Model & Stack Options:
   --strata-bin PATH            Explicit path to strata binary (default: <build-dir>/strata)
@@ -173,12 +203,12 @@ Model & Stack Options:
   --ple-path PATH              Path to PLE/engram table (default: Q5_1)
   --ple-row-cache N            PLE row cache rows (default: 4194304)
   --mtp PATH                   Optional packed MTP drafter path
-  --tokens-file PATH           Optional pre-tokenized prompt file (overrides --prompt)
-  --prompt TEXT                Prompt text when --tokens-file is not set
+  --tokens-file PATH           Optional pre-tokenized prompt file (preferred; overrides --tokens)
+  --tokens IDS                 Comma/space-separated token IDs when --tokens-file is not set
   --use-full-ram-ple           Enable STRATA_PLE_RAM_NOPIN=1 + STRATA_STRICT_ZERO_SSD=1
 
 Benchmark & Matrix Options:
-  --arms LIST                  Group (All, Individual, Combined, WaveX, WaveY) or
+  --arms LIST                  Group (All, Individual, Combined, WaveX, WaveY, WaveAA) or
                                comma-separated arm names (default: All)
   --pairs N                    Interleaved A/B pairs per arm (default: 2 => A/B/A/B)
   --max-ctx N                  Max context length (default: 32768)
@@ -199,7 +229,10 @@ KLD Gate & Output Options:
   --out-dir DIR                Output directory for logs, telemetry, logits, JSON & MD
   --fail-on-reject             Exit non-zero if any arm grades REJECT > 0.005 (default: on)
   --no-fail-on-reject          Do not exit non-zero on KLD REJECT (report only)
-  --no-fail-on-zero-ssd        Do not exit non-zero if SwapUsed > 0 or NVMe read > 0
+  --strict-nvme-zero           Fail zero-SSD gate if full-process NVMe read delta > 0
+                               (default OFF: full-process /proc/diskstats includes cold startup
+                               model/PLE loading on 32 GB RAM hosts; always logged in reports)
+  --no-fail-on-zero-ssd        Do not exit non-zero if SwapUsed delta > 0 (or strict NVMe read > 0)
 
 Verification Modes:
   --dry-run                    Print resolved environment, A/B/A/B schedule, strata commands,
@@ -232,7 +265,7 @@ while [[ $# -gt 0 ]]; do
     --ple-row-cache)      require_arg "$1" "${2:-}"; PLE_ROW_CACHE="$2"; shift 2 ;;
     --mtp)                require_arg "$1" "${2:-}"; MTP_PACKED_PATH="$2"; shift 2 ;;
     --tokens-file)        require_arg "$1" "${2:-}"; TOKENS_FILE="$2"; shift 2 ;;
-    --prompt)             require_arg "$1" "${2:-}"; PROMPT_TEXT="$2"; shift 2 ;;
+    --tokens)             require_arg "$1" "${2:-}"; PROMPT_TOKENS="$2"; shift 2 ;;
     --use-full-ram-ple)   USE_FULL_RAM_PLE=1; shift ;;
     --arms)               require_arg "$1" "${2:-}"; ARMS_ARG="$2"; shift 2 ;;
     --pairs)              require_arg "$1" "${2:-}"; PAIRS="$2"; shift 2 ;;
@@ -251,6 +284,7 @@ while [[ $# -gt 0 ]]; do
     --out-dir)            require_arg "$1" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
     --fail-on-reject)     FAIL_ON_REJECT=1; shift ;;
     --no-fail-on-reject)  FAIL_ON_REJECT=0; shift ;;
+    --strict-nvme-zero)   STRICT_NVME_ZERO=1; shift ;;
     --no-fail-on-zero-ssd) FAIL_ON_ZERO_SSD=0; shift ;;
     --dry-run)            DRY_RUN=1; shift ;;
     --self-test)          SELF_TEST=1; shift ;;
@@ -278,7 +312,7 @@ resolve_arms() {
         for a in "${ALL_CANDIDATE_ARMS[@]}"; do add_arm_unique "${a}"; done
         ;;
       Individual)
-        for a in "${INDIVIDUAL_WAVE_X_ARMS[@]}" "${INDIVIDUAL_WAVE_Y_ARMS[@]}"; do add_arm_unique "${a}"; done
+        for a in "${INDIVIDUAL_WAVE_X_ARMS[@]}" "${INDIVIDUAL_WAVE_Y_ARMS[@]}" "${INDIVIDUAL_WAVE_AA_ARMS[@]}"; do add_arm_unique "${a}"; done
         ;;
       Combined)
         for a in "${COMBINED_ARMS[@]}"; do add_arm_unique "${a}"; done
@@ -289,13 +323,17 @@ resolve_arms() {
       WaveY)
         for a in "${INDIVIDUAL_WAVE_Y_ARMS[@]}" wave_y_all; do add_arm_unique "${a}"; done
         ;;
+      WaveAA)
+        for a in "${INDIVIDUAL_WAVE_AA_ARMS[@]}" wave_aa_all; do add_arm_unique "${a}"; done
+        ;;
       wx_route_win|wx_qsa_rows|wx_mtp_hip_prio|wx_attn_pre75|\
       wy_q4_hc_w32_fuse|wy_q4_mixers_w32|wy_q4_mtp_w32|wy_rdna3_q6k_head_w32|\
-      wave_x_all|wave_y_all|wave_xy_all)
+      waa_qsa_nq16|waa_wmma_swizzle|waa_gdn_vgpr|waa_q4_vram_pack|waa_hybrid_overlap|\
+      wave_x_all|wave_y_all|wave_xy_all|wave_aa_all)
         add_arm_unique "${item}"
         ;;
       *)
-        die "Invalid arm '${item}'. Valid groups: All, Individual, Combined, WaveX, WaveY; valid arms: ${ALL_CANDIDATE_ARMS[*]}"
+        die "Invalid arm '${item}'. Valid groups: All, Individual, Combined, WaveX, WaveY, WaveAA; valid arms: ${ALL_CANDIDATE_ARMS[*]}"
         ;;
     esac
   done
@@ -322,6 +360,24 @@ arm_enabled_flags() {
       ;;
     wave_xy_all)
       echo "STRATA_ROUTE_WIN=1 STRATA_QSA_ROWS=1 STRATA_MTP_HIP_PRIO=1 STRATA_ATTN_PRE75=1 STRATA_Q4_HC_WAVE32_FUSE=1 STRATA_Q4_MIXERS_WAVE32=1 STRATA_Q4_MTP_WAVE32=1 STRATA_RDNA3_Q6K_HEAD_W32=1"
+      ;;
+    waa_qsa_nq16)
+      echo "STRATA_SCORES_DX_NQ16=1 STRATA_QSA_PATTN_W32=1 STRATA_QSA_DECODE_PERMLANE=1"
+      ;;
+    waa_wmma_swizzle)
+      echo "STRATA_RDNA3_WMMA_SWIZZLE=1"
+      ;;
+    waa_gdn_vgpr)
+      echo "STRATA_GDN_VGPR_VERIFY=1 STRATA_GDN_REPLAY_SSM=1"
+      ;;
+    waa_q4_vram_pack)
+      echo "STRATA_Q4_BF16_ROUTER=1 STRATA_Q4_ELASTIC_MTP=1 STRATA_SYSFS_VRAM_ACCOUNTING=1"
+      ;;
+    waa_hybrid_overlap)
+      echo "STRATA_MOE_SHEXP_EARLY=1 STRATA_PLE_PREFETCH_OVERLAP=1 STRATA_PLE_PREFETCH_LOOKAHEAD=8"
+      ;;
+    wave_aa_all)
+      echo "STRATA_SCORES_DX_NQ16=1 STRATA_QSA_PATTN_W32=1 STRATA_QSA_DECODE_PERMLANE=1 STRATA_RDNA3_WMMA_SWIZZLE=1 STRATA_GDN_VGPR_VERIFY=1 STRATA_GDN_REPLAY_SSM=1 STRATA_Q4_BF16_ROUTER=1 STRATA_Q4_ELASTIC_MTP=1 STRATA_SYSFS_VRAM_ACCOUNTING=1 STRATA_MOE_SHEXP_EARLY=1 STRATA_PLE_PREFETCH_OVERLAP=1 STRATA_PLE_PREFETCH_LOOKAHEAD=8"
       ;;
     *)
       die "Unknown arm '${arm}'"
@@ -466,6 +522,9 @@ apply_base_w9_env() {
   for v in "${ALL_WAVE_XY_FLAGS[@]}"; do
     export "${v}=0"
   done
+  for v in "${WAVE_AA_FLAGS[@]}"; do
+    export "${v}=0"
+  done
 }
 
 apply_arm_env() {
@@ -483,10 +542,13 @@ apply_arm_env() {
 }
 
 build_strata_args() {
+  local ple_io_mode="direct"
+  [[ ${USE_FULL_RAM_PLE} -eq 1 ]] && ple_io_mode="ram"
+
   STRATA_ARGS=(
     --native "${MODEL_SHARD1}"
     --ple-gguf "${PLE_PATH}"
-    --ple-io direct
+    --ple-io "${ple_io_mode}"
     --ple-row-cache "${PLE_ROW_CACHE}"
     --ple-inflight 256
     --kv "${KV_MODE}"
@@ -506,7 +568,7 @@ build_strata_args() {
   if [[ -n "${TOKENS_FILE}" ]]; then
     STRATA_ARGS+=(--tokens-file "${TOKENS_FILE}")
   else
-    STRATA_ARGS+=(--prompt "${PROMPT_TEXT}")
+    STRATA_ARGS+=(--tokens "${PROMPT_TOKENS}")
   fi
 }
 
@@ -617,10 +679,12 @@ run_single_trial() {
     peak_vram_mib="$(awk -v b="${peak_vram_bytes}" 'BEGIN { printf "%.1f", b / 1048576.0 }')"
   fi
 
-  local peak_swap_mib="null" swap_zero_ok="false"
-  if [[ "${peak_swap_kib}" =~ ^[0-9]+$ ]]; then
+  local peak_swap_mib="null" swap_delta_kib=-1 swap_zero_ok="false"
+  if [[ "${peak_swap_kib}" =~ ^[0-9]+$ && "${swap_before}" =~ ^[0-9]+$ ]]; then
     peak_swap_mib="$(awk -v k="${peak_swap_kib}" 'BEGIN { printf "%.2f", k / 1024.0 }')"
-    if (( peak_swap_kib == 0 )); then
+    swap_delta_kib=$(( peak_swap_kib - swap_before ))
+    (( swap_delta_kib < 0 )) && swap_delta_kib=0
+    if (( swap_delta_kib == 0 )); then
       swap_zero_ok="true"
     fi
   fi
@@ -644,17 +708,17 @@ run_single_trial() {
 
   python3 - "${telem_file}" "${trial_id}" "${candidate_arm}" "${slot}" "${pair_idx}" \
     "${effective_arm}" "${flags_str}" "${status_str}" "${rc}" "${wall_s}" \
-    "${peak_vram_mib}" "${peak_swap_kib}" "${peak_swap_mib}" "${swap_zero_ok}" \
+    "${peak_vram_mib}" "${peak_swap_kib}" "${peak_swap_mib}" "${swap_delta_kib}" "${swap_zero_ok}" \
     "${nvme_delta_sectors}" "${nvme_delta_bytes}" "${nvme_zero_ok}" \
     "${log_file}" "${actual_logits}" <<'PYEOF'
 import json, sys
 (
     telem_file, trial_id, candidate_arm, slot, pair_idx,
     effective_arm, flags_str, status_str, rc, wall_s,
-    peak_vram_mib, peak_swap_kib, peak_swap_mib, swap_zero_ok,
+    peak_vram_mib, peak_swap_kib, peak_swap_mib, swap_delta_kib, swap_zero_ok,
     nvme_delta_sectors, nvme_delta_bytes, nvme_zero_ok,
     log_file, actual_logits,
-) = sys.argv[1:20]
+) = sys.argv[1:21]
 
 rec = {
     "trial_id": trial_id,
@@ -669,6 +733,7 @@ rec = {
     "peak_vram_mib": None if peak_vram_mib == "null" else float(peak_vram_mib),
     "peak_swap_used_kib": int(peak_swap_kib),
     "peak_swap_used_mib": None if peak_swap_mib == "null" else float(peak_swap_mib),
+    "swap_delta_kib": int(swap_delta_kib),
     "swap_zero_ok": (swap_zero_ok == "true"),
     "nvme_read_sectors": int(nvme_delta_sectors),
     "nvme_read_bytes": int(nvme_delta_bytes),
@@ -738,7 +803,7 @@ run_kld_gate() {
 # --- Aggregate Interleaved A/B/A/B Results + KLD Gate into JSON & Markdown ---
 summarize_ab_results() {
   local kld_rc="$1"
-  python3 - "${OUT_DIR}" "${KLD_GOLD_THRESHOLD}" "${KLD_SILVER_THRESHOLD}" "${kld_rc}" "${ACTIVE_ARMS[*]}" <<'PYEOF'
+  python3 - "${OUT_DIR}" "${KLD_GOLD_THRESHOLD}" "${KLD_SILVER_THRESHOLD}" "${kld_rc}" "${STRICT_NVME_ZERO}" "${ACTIVE_ARMS[*]}" <<'PYEOF'
 import datetime as dt
 import json
 import re
@@ -750,7 +815,8 @@ out_dir = Path(sys.argv[1])
 gold_max = float(sys.argv[2])
 silver_max = float(sys.argv[3])
 kld_rc = int(sys.argv[4])
-active_arms = sys.argv[5].split()
+strict_nvme_zero = (sys.argv[5] == "1")
+active_arms = sys.argv[6].split()
 
 def parse_strata_log(txt: str):
     m_pf = re.search(
@@ -834,9 +900,10 @@ for arm in active_arms:
     top1_agree = round(float(kinfo["top1_agreement"]), 4) if kinfo is not None else None
     kld_grade = kinfo["grade"] if kinfo is not None else "MISSING"
 
+    nvme_gate_fail = (strict_nvme_zero and not nvme_zero_ok)
     if kld_grade == "REJECT":
         any_kld_reject = True
-    if not swap_zero_ok or not nvme_zero_ok:
+    if not swap_zero_ok or nvme_gate_fail:
         any_zero_ssd_fail = True
     if not exec_ok:
         any_exec_fail = True
@@ -845,7 +912,7 @@ for arm in active_arms:
         verdict = "FAIL_EXEC"
     elif kld_grade == "REJECT":
         verdict = "REJECT_KLD"
-    elif not swap_zero_ok or not nvme_zero_ok:
+    elif not swap_zero_ok or nvme_gate_fail:
         verdict = "FAIL_ZERO_SSD"
     elif kld_grade in ("GOLD", "SILVER"):
         verdict = f"PASS_{kld_grade}"
@@ -883,8 +950,9 @@ summary = {
     "thresholds": {
         "kld_gold_max": gold_max,
         "kld_silver_max": silver_max,
-        "swap_used_kib_max": 0,
-        "nvme_read_bytes_max": 0,
+        "swap_delta_kib_max": 0,
+        "strict_nvme_zero": strict_nvme_zero,
+        "nvme_read_bytes_max": 0 if strict_nvme_zero else None,
     },
     "gate": {
         "kld_gate_rc": kld_rc,
@@ -916,7 +984,7 @@ lines = [
     "",
     f"- **Generated (UTC)**: `{summary['generated_at_utc']}`",
     f"- **KLD Gate**: `GOLD <= {gold_max}` | `SILVER <= {silver_max}` | `REJECT > {silver_max}` (via `tools/verify_kld_gate.py`)",
-    f"- **Zero-SSD Invariants**: `SwapUsed == 0`, `NVMe read == 0`",
+    f"- **Zero-SSD Invariants**: `SwapUsed delta == 0` (strict NVMe read == 0 gate: `{'ON' if strict_nvme_zero else 'OFF (logged only; full-process /proc/diskstats includes startup model/PLE load)'}`)",
     "",
     "| Arm | Base Dec (tok/s) | Cand Dec (tok/s) | Dec Δ | Base PF (tok/s) | Cand PF (tok/s) | PF Δ | Peak VRAM (MiB) | SwapUsed==0 | NVMeRead==0 | KLD Mean | KLD Grade | Verdict |",
     "|---|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|---:|:---:|:---:|",
@@ -1041,11 +1109,31 @@ FLAGS = [
     "STRATA_RDNA3_Q6K_HEAD_W32",
 ]
 
+AA_FLAGS = [
+    "STRATA_SCORES_DX_NQ16",
+    "STRATA_QSA_PATTN_W32",
+    "STRATA_QSA_DECODE_PERMLANE",
+    "STRATA_RDNA3_WMMA_SWIZZLE",
+    "STRATA_GDN_VGPR_VERIFY",
+    "STRATA_GDN_REPLAY_SSM",
+    "STRATA_Q4_BF16_ROUTER",
+    "STRATA_Q4_ELASTIC_MTP",
+    "STRATA_SYSFS_VRAM_ACCOUNTING",
+    "STRATA_MOE_SHEXP_EARLY",
+    "STRATA_PLE_PREFETCH_OVERLAP",
+    "STRATA_PLE_PREFETCH_LOOKAHEAD",
+]
+
 env_state = {k: os.environ.get(k, "<UNSET>") for k in FLAGS}
+aa_env_state = {k: os.environ.get(k, "<UNSET>") for k in AA_FLAGS}
 trace_path = os.environ.get("MOCK_ENV_TRACE")
 if trace_path:
     with open(trace_path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(env_state) + "\n")
+aa_trace_path = os.environ.get("MOCK_AA_ENV_TRACE")
+if aa_trace_path:
+    with open(aa_trace_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(aa_env_state) + "\n")
 
 nvme_bump_file = os.environ.get("MOCK_BUMP_DISKSTATS")
 if nvme_bump_file and os.environ.get("STRATA_ROUTE_WIN") == "1":
@@ -1053,7 +1141,14 @@ if nvme_bump_file and os.environ.get("STRATA_ROUTE_WIN") == "1":
         fh.write(" 259       0 nvme0n1 108 0 1064 55 20 0 400 10 0 22 65\n")
         fh.write(" 259       1 nvme0n1p1 108 0 1064 55 20 0 400 10 0 22 65\n")
 
-active_count = sum(1 for k in FLAGS if env_state[k] == "1")
+swap_bump_file = os.environ.get("MOCK_BUMP_MEMINFO")
+if swap_bump_file and os.environ.get("STRATA_ROUTE_WIN") == "1":
+    with open(swap_bump_file, "w", encoding="utf-8") as fh:
+        fh.write("MemTotal:       32874496 kB\nMemFree:        12000000 kB\nMemAvailable:   24000000 kB\nSwapTotal:       8388608 kB\nSwapFree:        8380416 kB\n")
+
+xy_active = sum(1 for k in FLAGS if env_state[k] == "1")
+aa_active = sum(1 for k in AA_FLAGS if aa_env_state[k] not in ("0", "<UNSET>", ""))
+active_count = xy_active + aa_active
 decode_tps = 40.0 + active_count * 1.5
 prefill_tps = 650.0 + active_count * 12.0
 print(f"prefill 512 tokens in {512000.0/prefill_tps:.2f} ms -> {prefill_tps:.2f} tok/s (time to first token {512000.0/prefill_tps:.2f} ms)")
@@ -1187,9 +1282,11 @@ PYEOF
   ok=0; [[ ${rej_rc} -ne 0 && "${rej_grade}" == "REJECT" ]] && ok=1
   record_check "kld_reject_gate_enforced" "${ok}" "rc=${rej_rc}, grade=${rej_grade}"
 
-  # 6. Negative Test 2: SwapUsed > 0 must fail Zero-SSD gate
+  # 6. Negative Test 2: SwapUsed delta > 0 during trial must fail Zero-SSD gate
+  cp "${mock_meminfo}" "${mock_meminfo_swap}"
   local out_swap="${tmp_root}/out_swap"
   local swap_rc=0
+  MOCK_BUMP_MEMINFO="${mock_meminfo_swap}" \
   WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
   WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo_swap}" \
   WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats}" \
@@ -1208,7 +1305,7 @@ PYEOF
   ok=0; [[ ${swap_rc} -ne 0 && "${swap_ok}" == "False" ]] && ok=1
   record_check "swap_nonzero_detected" "${ok}" "rc=${swap_rc}, swap_zero_ok=${swap_ok}"
 
-  # 7. Negative Test 3: NVMe read > 0 must fail Zero-SSD gate
+  # 7. Negative Test 3: NVMe read > 0 must fail Zero-SSD gate under --strict-nvme-zero
   local out_nvme="${tmp_root}/out_nvme"
   local nvme_rc=0
   MOCK_BUMP_DISKSTATS="${mock_diskstats_nvme}" \
@@ -1223,6 +1320,7 @@ PYEOF
       --pairs 1 \
       --cooldown 0 \
       --sample-interval 0.02 \
+      --strict-nvme-zero \
       --fixed-base-dir "${tmp_root}/empty_base" \
       --out-dir "${out_nvme}" >/dev/null 2>&1 || nvme_rc=$?
   local nvme_ok="" nvme_bytes=""
@@ -1230,6 +1328,54 @@ PYEOF
   nvme_bytes="$(python3 -c "import json; d=json.load(open('${out_nvme}/wave_xy_ab_summary.json')); print(d['arms'][0]['nvme_read_bytes_max'])" 2>/dev/null || echo "-1")"
   ok=0; [[ ${nvme_rc} -ne 0 && "${nvme_ok}" == "False" && "${nvme_bytes}" == "32768" ]] && ok=1
   record_check "nvme_read_nonzero_detected" "${ok}" "rc=${nvme_rc}, nvme_zero_ok=${nvme_ok}, nvme_read_bytes=${nvme_bytes}"
+
+  # 8. Wave AA Arms: verify all 5 Wave AA arms + strict base_w9 Wave AA=0 isolation
+  local out_waa="${tmp_root}/out_waa"
+  local aa_trace="${tmp_root}/aa_env_trace.jsonl"
+  local waa_rc=0
+  MOCK_AA_ENV_TRACE="${aa_trace}" \
+  WAVE_XY_VRAM_SYSFS_OVERRIDE="${mock_vram}" \
+  WAVE_XY_MEMINFO_OVERRIDE="${mock_meminfo}" \
+  WAVE_XY_DISKSTATS_OVERRIDE="${mock_diskstats}" \
+    "${SCRIPT_PATH}" \
+      --strata-bin "${mock_bin}" \
+      --model-shard1 "${mock_model}" \
+      --ple-path "${mock_ple}" \
+      --arms "waa_qsa_nq16,waa_wmma_swizzle,waa_gdn_vgpr,waa_q4_vram_pack,waa_hybrid_overlap" \
+      --pairs 1 \
+      --cooldown 0 \
+      --sample-interval 0.02 \
+      --fixed-base-dir "${tmp_root}/empty_base" \
+      --out-dir "${out_waa}" >/dev/null 2>&1 || waa_rc=$?
+  local waa_audit="" waa_audit_rc=0
+  waa_audit="$(python3 - "${out_waa}" "${aa_trace}" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+aa_trace = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines() if line.strip()]
+summary = json.loads((out_dir / "wave_xy_ab_summary.json").read_text())
+assert len(aa_trace) == 10, f"expected 10 trials, got {len(aa_trace)}"
+for idx in (0, 2, 4, 6, 8):
+    assert all(v == "0" for v in aa_trace[idx].values()), f"base_w9 Wave AA dirty at {idx}: {aa_trace[idx]}"
+expected_b = [
+    {"STRATA_SCORES_DX_NQ16": "1", "STRATA_QSA_PATTN_W32": "1", "STRATA_QSA_DECODE_PERMLANE": "1"},
+    {"STRATA_RDNA3_WMMA_SWIZZLE": "1"},
+    {"STRATA_GDN_VGPR_VERIFY": "1", "STRATA_GDN_REPLAY_SSM": "1"},
+    {"STRATA_Q4_BF16_ROUTER": "1", "STRATA_Q4_ELASTIC_MTP": "1", "STRATA_SYSFS_VRAM_ACCOUNTING": "1"},
+    {"STRATA_MOE_SHEXP_EARLY": "1", "STRATA_PLE_PREFETCH_OVERLAP": "1", "STRATA_PLE_PREFETCH_LOOKAHEAD": "8"},
+]
+for i, exp in enumerate(expected_b):
+    st = aa_trace[2 * i + 1]
+    for k, v in st.items():
+        want = exp.get(k, "0")
+        assert v == want, f"arm {i} key {k}: got {v}, want {want}"
+assert summary["gate"]["all_passed"] is True
+print("5 Wave AA arms, base_w9 all-0 isolation, KLD=GOLD")
+PYEOF
+  )" || waa_audit_rc=$?
+  ok=0; [[ ${waa_rc} -eq 0 && ${waa_audit_rc} -eq 0 ]] && ok=1
+  record_check "wave_aa_arms_isolation_and_kld" "${ok}" "rc=${waa_rc}, ${waa_audit:-audit failed}"
 
   echo -e "\n[self-test] Summary: ${checks_passed}/${checks_total} checks passed."
   if [[ ${checks_passed} -eq ${checks_total} ]]; then

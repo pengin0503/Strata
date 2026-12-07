@@ -5,8 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
+#include "q4_env.hpp"
 
 #if !defined(__HIPCC__)
 #include <cuda_fp16.h>
@@ -74,7 +73,7 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
         return false;
     }
     if (major < 8 || dev < 0 || dev >= 64 || static_cast<size_t>(smem) < kTcScanSmemSplit) return false;   // the split plan (single-buffered v / T / P) runs on every sm_80+ card
-    static const int forced = [] { const char* v = std::getenv("STRATA_Q4_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
+    static const int forced = env_int("STRATA_Q4_GDN_TC_TILES", 0);
     // value tiles a head: as many as keep the blocks in one wave on this card (a block of a tile has GTC_CW / NTL warps)
     int ntl = forced == 1 || forced == 2 || forced == 4 ? forced : (sms >= 2 * HV ? 2 : 1);   // measured on a 4090 (128 SMs, 16K prompt): 1 tile 5129 tok/s, 2 tiles 5245, 4 tiles 5159
     const GtcScratch sc = gdn_tc_scratch();

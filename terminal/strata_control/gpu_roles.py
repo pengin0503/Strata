@@ -14,7 +14,7 @@ Pure functions, no I/O.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
 from strata_control import gpu_fit
 

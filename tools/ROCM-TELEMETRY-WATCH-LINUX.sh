@@ -343,7 +343,7 @@ def read_gpu_rocm_smi(rocm_smi_bin):
         total_b = None
         for k, v in info.items():
             kl = k.lower()
-            if "vram" in kl and "total" in kl:
+            if "vram" in kl and "total" in kl and "used" not in kl:
                 total_b = _extract_float(v)
                 break
         if total_b is not None and total_b >= DGPU_MIN_VRAM_BYTES and total_b > best_total:
@@ -365,7 +365,7 @@ def read_gpu_rocm_smi(rocm_smi_bin):
 
     for k, v in info.items():
         kl = k.lower()
-        if "vram" in kl and "used" in kl and "total" not in kl:
+        if "vram" in kl and "used" in kl:
             val = _extract_float(v)
             if val is not None:
                 vram_used_mib = round(val / BYTES_PER_MIB, 1)
@@ -644,10 +644,14 @@ def main():
 
     out_fh = None
     if out_file:
-        parent = os.path.dirname(os.path.abspath(out_file))
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
-        out_fh = open(out_file, "w", encoding="utf-8")
+        try:
+            parent = os.path.dirname(os.path.abspath(out_file))
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            out_fh = open(out_file, "w", encoding="utf-8")
+        except OSError as exc:
+            print(f"ERROR: Cannot open --out '{out_file}': {exc}", file=sys.stderr)
+            return 1
 
     def emit(line):
         print(line, flush=True)

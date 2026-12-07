@@ -338,7 +338,7 @@ download_hf_file() {
         ;;
       curl)
         echo "  [DRY-RUN] mkdir -p \"$(dirname "${dest_path}")\""
-        echo "  [DRY-RUN] curl -fL -C - --retry 3 --retry-delay 5 -o \"${dest_path}\" \"${hf_url}\""
+        echo "  [DRY-RUN] curl -fL -C - --retry 3 --retry-delay 5 -o \"${dest_path}.part\" \"${hf_url}\" && mv -f \"${dest_path}.part\" \"${dest_path}\""
         ;;
     esac
     return 0
@@ -370,11 +370,14 @@ download_hf_file() {
       log_err "Download failed and 'curl' is not available for fallback."
       exit 1
     fi
+    local part_path="${dest_path}.part"
     local -a curl_args=(-fL -C - --retry 3 --retry-delay 5 --progress-bar)
     if [[ -n "${token}" ]]; then
-      curl_args+=(-H "Authorization: Bearer ${token}")
+      curl "${curl_args[@]}" -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") -o "${part_path}" "${hf_url}"
+    else
+      curl "${curl_args[@]}" -o "${part_path}" "${hf_url}"
     fi
-    curl "${curl_args[@]}" -o "${dest_path}" "${hf_url}"
+    mv -f "${part_path}" "${dest_path}"
   else
     # hf / huggingface-cli places nested files at ${local_dir}/${repo_file}.
     # If dest_path differs (e.g. flattened PLE filename), move/link cleanly.
@@ -536,7 +539,7 @@ if [[ ${WITH_JA_LORA} -eq 1 ]]; then
 
 # Optional: convert LPFchan PEFT LoRA to Strata .lhl format:
 python3 "${REPO_ROOT}/tools/convert_lmhead_lora.py" \\
-  --input-dir "${JA_LORA_PEFT_DIR}" \\
+  "${JA_LORA_PEFT_DIR}" \\
   --output "${JA_LORA_LOCAL_DIR}/multilingual-fix.lhl"
 EOF
 fi

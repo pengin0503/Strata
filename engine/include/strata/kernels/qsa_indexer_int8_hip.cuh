@@ -33,6 +33,10 @@
 #include <cuda_runtime.h>
 #endif
 
+#ifndef STRATA_HIP_LDS_BARRIER
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
+
 namespace strata {
 namespace kernels {
 namespace qsa_idx8 {
@@ -146,27 +150,43 @@ namespace device {
 __device__ __forceinline__ float pos_inf_f32() noexcept {
     const uint32_t bits = 0x7f800000u;
     float f = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&f, &bits, sizeof(float));
+#else
     std::memcpy(&f, &bits, sizeof(float));
+#endif
     return f;
 }
 
 __device__ __forceinline__ float neg_inf_f32() noexcept {
     const uint32_t bits = 0xff800000u;
     float f = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&f, &bits, sizeof(float));
+#else
     std::memcpy(&f, &bits, sizeof(float));
+#endif
     return f;
 }
 
 __device__ __forceinline__ bool is_finite_f32(float x) noexcept {
     uint32_t bits = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&bits, &x, sizeof(float));
+#else
     std::memcpy(&bits, &x, sizeof(float));
+#endif
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
 // Align-2-safe packed 4-byte INT8 load (required because `QsaIdxBlockInt8Fp16` is 130 bytes).
 __device__ __forceinline__ int32_t load_i8x4_unaligned(const int8_t* ptr) noexcept {
     int32_t v = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&v, ptr, sizeof(int32_t));
+#else
     std::memcpy(&v, ptr, sizeof(int32_t));
+#endif
     return v;
 }
 
@@ -278,7 +298,7 @@ __device__ __forceinline__ uint32_t wave32_or_u32(uint32_t v) noexcept {
 //           into packed `QsaIdxBlockInt8Fp16` (130 B/block, ceiling-rounded FP16 scale).
 //           1 Wave32 per block (lane `l` processes elements `4*l .. 4*l+3`).
 // ============================================================================
-__global__ void qsa_idx8_quantize_blocks_fp16_kernel(const float* __restrict__ pooled_fp32,
+static __global__ void qsa_idx8_quantize_blocks_fp16_kernel(const float* __restrict__ pooled_fp32,
                                                      int64_t n_blocks,
                                                      QsaIdxBlockInt8Fp16* __restrict__ dst_blocks) {
     const int lane = static_cast<int>(threadIdx.x) & (kWave32Size - 1);
@@ -357,7 +377,7 @@ __global__ void qsa_idx8_quantize_blocks_fp16_kernel(const float* __restrict__ p
 //   - Computes rigorous error enclosure `[sc - eps, sc + eps]` with FP16-scale / non-finite handling.
 // ============================================================================
 template <typename Int8BlockT>
-__global__ void qsa_idx8_score_blocks_kernel(const Int8BlockT* __restrict__ pooled_int8,
+static __global__ void qsa_idx8_score_blocks_kernel(const Int8BlockT* __restrict__ pooled_int8,
                                              const QsaIdxQueryInt8* __restrict__ q_int8,
                                              int64_t n_blocks,
                                              float* __restrict__ out_scores,
@@ -374,7 +394,7 @@ __global__ void qsa_idx8_score_blocks_kernel(const Int8BlockT* __restrict__ pool
     for (int i = static_cast<int>(threadIdx.x); i < kQueryWords; i += static_cast<int>(blockDim.x)) {
         dst_words[i] = src_words[i];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     const int lane = static_cast<int>(threadIdx.x) & (kWave32Size - 1);
     const int wave_in_blk = static_cast<int>(threadIdx.x) >> 5;
@@ -470,7 +490,7 @@ __global__ void qsa_idx8_score_blocks_kernel(const Int8BlockT* __restrict__ pool
 //   Emits all blocks `b` whose upper bound `ub = sc[b] + eps[b]` satisfies `!isfinite(ub) || ub >= t_lb`
 //   (where `t_lb` is the K-th largest lower bound `sc - eps`).
 // ============================================================================
-__global__ void qsa_idx8_filter_candidates_kernel(const float* __restrict__ upper_bounds,
+static __global__ void qsa_idx8_filter_candidates_kernel(const float* __restrict__ upper_bounds,
                                                   int64_t n_blocks,
                                                   float t_lb,
                                                   const uint8_t* __restrict__ already_selected,
@@ -499,7 +519,7 @@ __global__ void qsa_idx8_filter_candidates_kernel(const float* __restrict__ uppe
 //   - 1 Wave32 per candidate; each lane accumulates 4 elements (`d = lane*4 .. lane*4+3`)
 //     for all 4 heads and reduces via Wave32 `__shfl_xor_sync(0xffffffffu, ...)`.
 // ============================================================================
-__global__ void qsa_idx8_rescore_candidates_fp32_kernel(const float* __restrict__ pooled_fp32_exact,
+static __global__ void qsa_idx8_rescore_candidates_fp32_kernel(const float* __restrict__ pooled_fp32_exact,
                                                         const float* __restrict__ q_idx,
                                                         const int32_t* __restrict__ candidate_ids,
                                                         int64_t n_candidates,
@@ -513,7 +533,7 @@ __global__ void qsa_idx8_rescore_candidates_fp32_kernel(const float* __restrict_
     for (int i = static_cast<int>(threadIdx.x); i < total_q; i += static_cast<int>(blockDim.x)) {
         s_q[i >> 7][i & (kIdxDim - 1)] = q_idx[i];
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     const int lane = static_cast<int>(threadIdx.x) & (kWave32Size - 1);
     const int wave_in_blk = static_cast<int>(threadIdx.x) >> 5;

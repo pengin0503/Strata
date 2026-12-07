@@ -16,7 +16,8 @@
 //   set_numeric(d0)   a numeric progression drafter (counting, ids, table columns that are polynomials of the row) over
 //                     the digit tokens d0 .. d0+9; wins over the lookup when it proposes at least as many tokens.
 // Environment (read once by the GGUF engine's constructors): STRATA_SUFFIX_CONS=N, STRATA_SUFFIX_DIGIT0=id.
-#pragma once
+#ifndef STRATA_SPEC_SUFFIX_DRAFTER_HPP
+#define STRATA_SPEC_SUFFIX_DRAFTER_HPP
 
 #include <cstddef>
 #include <cstdint>
@@ -88,3 +89,5 @@ private:
 };
 
 }  // namespace strata::spec
+
+#endif  // STRATA_SPEC_SUFFIX_DRAFTER_HPP

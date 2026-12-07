@@ -113,7 +113,7 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _file_words(exc: BaseException) -> str:
+def file_words(exc: BaseException) -> str:
     try:
         from strata_control import longpath
     except ImportError:                                 # the standalone monitor bundle does not carry strata_control
@@ -121,12 +121,16 @@ def _file_words(exc: BaseException) -> str:
     return longpath.file_words(exc)
 
 
-def _error(message: str, code: int, machine: bool) -> int:
+def cli_error(message: str, code: int, machine: bool = False) -> int:
     if machine:
         print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": code, "message": message}}))
     else:
         print(f"strata: {message}", file=sys.stderr)
     return code
+
+
+_file_words = file_words
+_error = cli_error
 
 
 def _local_command(a: argparse.Namespace, machine: bool) -> int:

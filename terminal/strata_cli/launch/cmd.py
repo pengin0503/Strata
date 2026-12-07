@@ -790,14 +790,8 @@ def running_launches() -> list[dict]:
 
 
 def _cfg_context(cfg: dict) -> int | None:
-    args = [str(x) for x in cfg.get("args") or []]
-    flag = "--context" if cfg.get("arch") == "hy4-flash" else "--max-context"
-    if flag in args and args.index(flag) + 1 < len(args):
-        try:
-            return int(args[args.index(flag) + 1])
-        except ValueError:
-            return None
-    return None
+    from strata_control import run_context
+    return run_context.context_tokens(cfg)
 
 
 def launch_info(name: str | None = None) -> dict | None:

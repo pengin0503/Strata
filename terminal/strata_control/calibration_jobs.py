@@ -60,7 +60,7 @@ def _try_lock(descriptor: int) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _unlock(descriptor: int) -> None:
+def unlock_lease(descriptor: int) -> None:
     if os.name == "nt":
         import msvcrt
         os.lseek(descriptor, WINDOWS_LOCK_OFFSET, os.SEEK_SET)
@@ -68,6 +68,9 @@ def _unlock(descriptor: int) -> None:
     else:
         import fcntl
         fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+_unlock = unlock_lease
 
 
 @contextmanager

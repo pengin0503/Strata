@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_CORE_MIXED_COLD_QUANT_PLANNER_HPP
+#define STRATA_CORE_MIXED_COLD_QUANT_PLANNER_HPP
 // engine/include/strata/core/mixed_cold_quant_planner.hpp
 //
 // PR #18 Package K2 + PR #19 Lane 03 Overhaul:
@@ -16,17 +17,16 @@
 //   - NEVER permits IQ2 quantization (IQ2_Forbidden, IQ2_XXS, IQ2_XS, IQ2_S hard-blocked).
 
 #include "cold_dynamic_topk.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 
 namespace strata::core {
 
-constexpr double kRx7800XtSafeHipCapMiB = 14848.0;
+constexpr double kRx7800XtSafeHipCapMiB = static_cast<double>(strata::common::kWin11WddmVramCapMiB);
 constexpr double kFullPrecisionQ4KBpw = 4.85;
 constexpr double kFullPrecisionQ80Bpw = 8.50;
 constexpr double kColdQuantIq3MBpw = 3.70;
@@ -156,11 +156,7 @@ inline KldGateDecision evaluate_kld_gate(double delta_kld,
 }
 
 inline bool mixed_cold_quant_enabled() noexcept {
-    const char* raw = std::getenv("STRATA_MIXED_COLD_QUANT");
-    if (raw == nullptr) {
-        return false;
-    }
-    return std::strcmp(raw, "1") == 0;
+    return strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_MIXED_COLD_QUANT"));
 }
 
 struct MixedColdQuantConfig {
@@ -551,3 +547,5 @@ inline MixedColdQuantPlan select_best_kld_safe_cold_plan(
 }
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_MIXED_COLD_QUANT_PLANNER_HPP

@@ -10,10 +10,12 @@
 //                                           acc = p . V  ->  partials
 //     grid (n_head):                        merge the chunks with the usual log-sum-exp rescale
 //
-// FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`).  The grid is sized by the capacity;
-// the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
+// FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`, or E4M3 FP8 when built with
+// STRATA_KV_FP8 via `kv_fp8.hpp`).  The grid is sized by the capacity; the real count comes from `step[kStepWidth]`
+// as for every other capturable QSA kernel.
 #pragma once
 
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -23,13 +25,16 @@ namespace strata::kernels {
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
     const uint16_t* v_pool = nullptr;
-    const int8_t* k_q = nullptr;        ///< int8 codes, same layout
+    const int8_t* k_q = nullptr;        ///< int8 codes (or E4M3 when fp8), same layout
     const int8_t* v_q = nullptr;
     const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]
     const uint16_t* v_scale = nullptr;
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
+#if defined(STRATA_KV_FP8)
+    bool fp8 = kv_fp8_enabled();        ///< codes in k_q / v_q are E4M3 (`kv_fp8.hpp`), not int8
+#endif
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.

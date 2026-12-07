@@ -5,7 +5,6 @@ Built from the result the tuner already holds (``autotune.TuneResult.to_dict()``
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 

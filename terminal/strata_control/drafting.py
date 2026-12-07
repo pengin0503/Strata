@@ -1322,13 +1322,6 @@ def vocab_for_languages(ui: Any = (), region: Any = (), keyboards: Any = ()) -> 
     return "cjk", ""
 
 
-def _windows_names(call) -> list[str]:
-    try:
-        return [x for x in call() if x]
-    except Exception:                        # noqa: BLE001 - a signal that cannot be read says nothing
-        return []
-
-
 def os_language_signals(env: Any = None, system: str | None = None) -> dict[str, list[str]]:
     """Every language signal this computer gives cheaply and locally: ``ui``, ``region``, ``keyboards`` (lists of tags). Linux and anywhere an environment is set: LANGUAGE, LC_ALL, LC_MESSAGES, LANG (display) and
     LC_CTYPE, LC_TIME, LC_NUMERIC, LC_MONETARY (regional); Windows: the preferred UI languages, the user locale and the installed keyboard layouts (kernel32 / user32 through ctypes); the Mac: the preferred

@@ -21,12 +21,13 @@
 #pragma once
 
 #include "q4_engine.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
+#include "strata/core/phase_sampling.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -145,6 +146,8 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    float think_temp = -1.0f, answer_temp = -1.0f;
+    int think_start_id = 248068, think_end_id = 248069;
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -205,6 +208,10 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "think_temp") r.think_temp = static_cast<float>(d);
+        else if (key == "answer_temp") r.answer_temp = static_cast<float>(d);
+        else if (key == "think_start_id") r.think_start_id = static_cast<int>(d);
+        else if (key == "think_end_id") r.think_end_id = static_cast<int>(d);
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -254,8 +261,9 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
 }
 
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
-inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
-    if (q.temperature <= 0.0f) {
+inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, float eff_temp_override = -1.0f) {
+    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
+    if (eff_temp <= 0.0f) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
         return best;
@@ -273,7 +281,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
         idx[p] = i;
     }
     double pr[64], z = 0;
-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
+    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += pr[i]; }
     int cut = n;
     if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
         int c2 = 1;
@@ -445,6 +453,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
+            if (spec) spec->reset();
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             continue;
@@ -455,13 +464,27 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         long spec_offered = 0, spec_accepted = 0;
         SpecStats sstats;   // this request's rounds: DONE reports offered / accepted drafts, SPEC the window statistics
         bool have_stats = false;
+        strata::core::PhaseSamplingState phase = (q.think_temp >= 0.0f || q.answer_temp >= 0.0f)
+            ? strata::core::PhaseSamplingState::from_params(q.think_temp, q.answer_temp, q.temperature, q.think_start_id, q.think_end_id)
+            : strata::core::PhaseSamplingState::from_env();
+        if (phase.enabled) phase.init_from_prompt(tok);
+        const bool dev_greedy = strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true) &&
+                                !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
+        int dev_next = -1;
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
-            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
-            apply_penalties(lg.data(), V, q, tok, cnt);
-            const int next = pick(lg.data(), V, q, rng);
+            int next = -1;
+            if (dev_greedy && dev_next >= 0) {
+                next = dev_next;
+                dev_next = -1;
+            } else {
+                if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                apply_penalties(lg.data(), V, q, tok, cnt);
+                next = pick(lg.data(), V, q, rng, phase.effective_temp(q.temperature));
+            }
             tok.push_back(next);
+            if (phase.enabled) phase.observe_token(next);
             ++made;
             proto("T %d", next);
             if (is_eos(next)) { finish = "stop"; break; }
@@ -472,6 +495,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 SpecSampling sp;
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                sp.think_temp = q.think_temp; sp.answer_temp = q.answer_temp; sp.think_start_id = q.think_start_id; sp.think_end_id = q.think_end_id;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
@@ -479,7 +503,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                   [&](int t) {
                                       proto("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
-                                      if (in.stop.load()) { finish = "cancel"; return false; }
+                                      // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
+                                      if (in.stop.load()) finish = "cancel";
                                       return true;
                                   },
                                   [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
@@ -498,10 +523,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 fed = E.pos();
                 continue;
             }
-            if (!E.forward(&next, 1, 1, &lg, err)) {
+            int nxt_am = -1;
+            if (!E.forward(&next, 1, 1, dev_greedy ? nullptr : &lg, err, dev_greedy ? &nxt_am : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
+            dev_next = nxt_am;
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;

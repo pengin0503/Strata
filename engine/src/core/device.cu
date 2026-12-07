@@ -145,6 +145,7 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 #include "strata/core/kfd_quiet.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/wddm_anti_sawtooth.hpp"
 
 namespace strata::hip_compat {
 namespace {
@@ -290,8 +291,23 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     IDXGIAdapter3* adapter = budget_adapter(device);
     DXGI_QUERY_VIDEO_MEMORY_INFO local{};
     if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
-        local.Budget == 0 || local.Budget >= *total_bytes)
+        local.Budget == 0)
         return e;
+    if (strata::core::wddm_anti_sawtooth_enabled()) {
+        const uint64_t dxgi_free = strata::core::WddmDxgiReclaimTracker::instance().observe_dxgi_free(
+            (uint64_t) local.Budget, (uint64_t) local.CurrentUsage, (uint64_t) *total_bytes);
+        static std::atomic<bool> said_as{false};
+        if (!said_as.exchange(true)) {
+            std::fprintf(stderr,
+                         "strata: STRATA_WDDM_ANTI_SAWTOOTH=1: single-reading DXGI counter "
+                         "(budget %llu MiB, usage %llu MiB, free %llu MiB of %llu MiB)\n",
+                         (unsigned long long) (local.Budget >> 20), (unsigned long long) (local.CurrentUsage >> 20),
+                         (unsigned long long) (dxgi_free >> 20), (unsigned long long) (*total_bytes >> 20));
+        }
+        *free_bytes = (size_t) dxgi_free;
+        return e;
+    }
+    if (local.Budget >= *total_bytes) return e;
     const size_t withheld = *total_bytes - (size_t) local.Budget;   // the desktop's and other programs' share
     static std::atomic<bool> said{false};
     if (!said.exchange(true)) {

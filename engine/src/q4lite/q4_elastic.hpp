@@ -16,7 +16,9 @@
 
 #include "q4_model.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -92,5 +94,26 @@ private:
     int64_t mapped_ = 0, total_chunks_ = 0;
     uint64_t evicted_ = 0, promoted_ = 0;
 };
+
+
+// Wave AA (AA-9, upstream PR #8285): opt-in elastic MTP initial-KV sizing helper (STRATA_Q4_ELASTIC_MTP=1, default OFF, ΔKLD = 0.0).
+// Sizes upfront MTP drafter KV cells to min(max_ctx, max(256, kv_init_cells)) so 16 GB GPUs save ~240 MiB (128K) to ~496 MiB (256K) upfront VRAM.
+inline bool q4_elastic_mtp_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_ELASTIC_MTP");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+inline int64_t q4_elastic_mtp_init_cells(int64_t max_ctx, int64_t kv_init_cells) {
+    if (max_ctx <= 0) return 0;
+    return std::min<int64_t>(max_ctx, std::max<int64_t>(256, kv_init_cells));
+}
+
+inline uint64_t q4_elastic_mtp_saved_bytes(int64_t max_ctx, int64_t kv_init_cells, uint64_t bytes_per_cell = 2048u) {
+    const int64_t init_c = q4_elastic_mtp_init_cells(max_ctx, kv_init_cells);
+    return max_ctx > init_c ? static_cast<uint64_t>(max_ctx - init_c) * bytes_per_cell : 0u;
+}
 
 }  // namespace strata::q4lite

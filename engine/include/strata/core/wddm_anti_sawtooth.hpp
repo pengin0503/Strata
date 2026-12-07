@@ -63,6 +63,7 @@ public:
     void on_free(uint64_t freed_bytes) noexcept {
         if (freed_bytes == 0) return;
         std::lock_guard<std::mutex> lk(mu_);
+        if (!has_last_usage_) return;
         const uint64_t max_u64 = ~uint64_t{0};
         pending_reclaim_bytes_ = (freed_bytes > max_u64 - pending_reclaim_bytes_)
                                      ? max_u64

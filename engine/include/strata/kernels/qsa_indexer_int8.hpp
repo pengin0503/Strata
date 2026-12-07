@@ -27,7 +27,10 @@
 //     * Therefore, the selected Top-K block set and ordering are 100% identical to full FP32.
 //
 // Strictly header-only, opt-in default OFF (`STRATA_QSA_INDEXER_INT8=1`), zero `ink_*` changes.
-#pragma once
+#ifndef STRATA_KERNELS_QSA_INDEXER_INT8_HPP
+#define STRATA_KERNELS_QSA_INDEXER_INT8_HPP
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -68,11 +71,11 @@ inline constexpr float    kFp32MinNormalScale = 1.1754943508222875e-38f; // FLT_
 
 // Opt-in runtime toggle (default OFF)
 inline bool qsa_indexer_int8_env_enabled(const char* env_val) noexcept {
-    return env_val != nullptr && std::strcmp(env_val, "1") == 0;
+    return strata::common::is_exact_one(env_val);
 }
 
 inline bool qsa_indexer_int8_enabled() noexcept {
-    return qsa_indexer_int8_env_enabled(std::getenv("STRATA_QSA_INDEXER_INT8"));
+    return qsa_indexer_int8_env_enabled(strata::common::default_env_lookup("STRATA_QSA_INDEXER_INT8"));
 }
 
 struct QsaIndexerInt8Config {
@@ -85,10 +88,10 @@ struct QsaIndexerInt8Config {
 inline QsaIndexerInt8Config qsa_indexer_int8_config_from_env() noexcept {
     QsaIndexerInt8Config cfg;
     cfg.enabled = qsa_indexer_int8_enabled();
-    if (const char* v = std::getenv("STRATA_QSA_INDEXER_INT8_FP32_SCALE"); v != nullptr && std::strcmp(v, "1") == 0) {
+    if (strata::common::is_exact_one(strata::common::default_env_lookup("STRATA_QSA_INDEXER_INT8_FP32_SCALE"))) {
         cfg.use_fp16_scale = false;
     }
-    if (const char* v = std::getenv("STRATA_QSA_INDEXER_INT8_MARGIN"); v != nullptr && v[0] != '\0') {
+    if (const char* v = strata::common::default_env_lookup("STRATA_QSA_INDEXER_INT8_MARGIN"); v != nullptr && v[0] != '\0') {
         const long long m = std::strtoll(v, nullptr, 10);
         if (m >= 0 && m <= 65536) {
             cfg.coarse_margin = static_cast<int64_t>(m);
@@ -143,6 +146,42 @@ inline constexpr uint64_t idx_pooled_vram_saved_bytes(int64_t n_qsa_layers,
            idx_pooled_int8_bytes(n_qsa_layers, n_blocks, fp16_scale);
 }
 
+namespace detail {
+
+STRATA_IDX8_HD inline uint32_t f32_to_u32(float f) noexcept {
+    uint32_t bits = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&bits, &f, sizeof(uint32_t));
+#else
+    std::memcpy(&bits, &f, sizeof(uint32_t));
+#endif
+    return bits;
+}
+
+STRATA_IDX8_HD inline float u32_to_f32(uint32_t bits) noexcept {
+    float f = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(&f, &bits, sizeof(float));
+#else
+    std::memcpy(&f, &bits, sizeof(float));
+#endif
+    return f;
+}
+
+STRATA_IDX8_HD inline bool is_finite_f32(float x) noexcept {
+    return (f32_to_u32(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+STRATA_IDX8_HD inline float fabs_f32(float x) noexcept {
+    return u32_to_f32(f32_to_u32(x) & 0x7FFFFFFFu);
+}
+
+STRATA_IDX8_HD inline float pos_inf_f32() noexcept {
+    return u32_to_f32(0x7F800000u);
+}
+
+}  // namespace detail
+
 // Portable IEEE-754 FP16 <-> FP32 conversion (zero external dependencies)
 STRATA_IDX8_HD inline float fp16_to_fp32(uint16_t h) noexcept {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
@@ -169,15 +208,12 @@ STRATA_IDX8_HD inline float fp16_to_fp32(uint16_t h) noexcept {
         bits = sign | ((exp + 112u) << 23) | (mant << 13);
     }
 
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(float));
-    return f;
+    return detail::u32_to_f32(bits);
 }
 
 // Round-to-nearest-even FP32 -> FP16
 STRATA_IDX8_HD inline uint16_t fp32_to_fp16_rne(float f) noexcept {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &f, sizeof(float));
+    const uint32_t bits = detail::f32_to_u32(f);
     const uint32_t sign = (bits >> 16) & 0x8000u;
     const uint32_t exp  = (bits >> 23) & 0xFFu;
     const uint32_t mant = bits & 0x007FFFFFu;
@@ -230,7 +266,7 @@ STRATA_IDX8_HD inline uint16_t fp32_to_fp16_rne(float f) noexcept {
 //     preventing GPU FTZ flush-to-zero while preserving fp16_to_fp32(result) >= x.
 //   - Normal range -> ceiling-rounded so fp16_to_fp32(result) >= x always holds.
 STRATA_IDX8_HD inline uint16_t fp32_to_fp16_ceil_nonneg(float x) noexcept {
-    if (!std::isfinite(x) || x > kFp16MaxFiniteValue) return kFp16PosInfBits;
+    if (!detail::is_finite_f32(x) || x > kFp16MaxFiniteValue) return kFp16PosInfBits;
     if (!(x > 0.0f)) return 0u;
     if (x <= kFp16MinNormalValue) return kFp16MinNormalBits;
     uint16_t h = fp32_to_fp16_rne(x);
@@ -245,8 +281,7 @@ STRATA_IDX8_HD inline uint16_t fp32_to_fp16_ceil_nonneg(float x) noexcept {
 STRATA_IDX8_HD inline uint32_t order_key_f32(float s) noexcept {
     const float v = s + 0.0f;
     if (!(v == v)) return 0u;
-    uint32_t b = 0;
-    std::memcpy(&b, &v, sizeof(uint32_t));
+    const uint32_t b = detail::f32_to_u32(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
@@ -258,9 +293,9 @@ STRATA_IDX8_HD inline float scan_max_abs_128(const float* src_128, bool& has_non
     bool nonfin = false;
     for (int d = 0; d < kIdxDim; ++d) {
         const float v = src_128[d];
-        const bool fin = std::isfinite(v);
+        const bool fin = is_finite_f32(v);
         nonfin = nonfin || !fin;
-        const float a = fin ? std::fabs(v) : 0.0f;
+        const float a = fin ? fabs_f32(v) : 0.0f;
         max_abs = (a > max_abs) ? a : max_abs;
     }
     has_nonfinite = nonfin;
@@ -301,7 +336,7 @@ STRATA_IDX8_HD inline void quantize_idx_block_int8_fp16(const float* src_128,
     const float raw_scale = max_abs / 127.0f;
     dst.scale_fp16 = fp32_to_fp16_ceil_nonneg(raw_scale);
     const float scale = fp16_to_fp32(dst.scale_fp16);
-    if (!std::isfinite(scale) || !(scale > 0.0f)) {
+    if (!detail::is_finite_f32(scale) || !(scale > 0.0f)) {
         detail::zero_q_128(dst.q);
         return;
     }
@@ -314,7 +349,7 @@ STRATA_IDX8_HD inline void quantize_idx_block_int8_fp32(const float* src_128,
     bool has_nonfinite = false;
     const float max_abs = detail::scan_max_abs_128(src_128, has_nonfinite);
     if (has_nonfinite) {
-        dst.scale_fp32 = std::numeric_limits<float>::infinity();
+        dst.scale_fp32 = detail::pos_inf_f32();
         detail::zero_q_128(dst.q);
         return;
     }
@@ -326,8 +361,8 @@ STRATA_IDX8_HD inline void quantize_idx_block_int8_fp32(const float* src_128,
     // Slight upward nudge (1 + 1e-6) guarantees |src_128[d] / scale| <= 127.0f without clipping;
     // clamp positive subnormal scales up to FLT_MIN so 1.0f / scale never overflows to +Inf.
     float scale = (max_abs / 127.0f) * (1.0f + 1e-6f);
-    if (!std::isfinite(scale)) {
-        dst.scale_fp32 = std::numeric_limits<float>::infinity();
+    if (!detail::is_finite_f32(scale)) {
+        dst.scale_fp32 = detail::pos_inf_f32();
         detail::zero_q_128(dst.q);
         return;
     }
@@ -399,7 +434,7 @@ template <typename Int8BlockT>
 STRATA_IDX8_HD inline float score_idx_block_int8(const float* q_idx, const Int8BlockT& blk) noexcept {
     static_assert(kIdxHeads == 4, "score_idx_block_int8 expects 4 indexer heads");
     const float s = block_scale(blk);
-    if (!(s > 0.0f) || !std::isfinite(s)) return 0.0f;
+    if (!(s > 0.0f) || !detail::is_finite_f32(s)) return 0.0f;
     const float* q0 = q_idx;
     const float* q1 = q_idx + kIdxDim;
     const float* q2 = q_idx + 2 * kIdxDim;
@@ -670,3 +705,5 @@ inline TwoPassSelectResult select_topk_blocks_with_config(const QsaIndexerInt8Co
 }  // namespace qsa_idx8
 }  // namespace kernels
 }  // namespace strata
+
+#endif  // STRATA_KERNELS_QSA_INDEXER_INT8_HPP

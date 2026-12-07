@@ -279,7 +279,15 @@ copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* sr
     __shared__ int hit;
     if (threadIdx.x == 0) {
         if (wait_flag != nullptr) {
+#if defined(__HIPCC__) && defined(_WIN32)
+            uint32_t tdr_spins = 0;
+            while (*wait_flag < wait_value) {
+                strata_spin_pause();
+                if (++tdr_spins > 60000000u) break;  // Win11 WDDM TDR safety guard (< 2s TdrDelay)
+            }
+#else
             while (*wait_flag < wait_value) strata_spin_pause();
+#endif
             __threadfence_system();
         }
         int h = 0;

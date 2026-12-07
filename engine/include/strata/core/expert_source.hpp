@@ -198,8 +198,6 @@ int split_lend_reserve_percent(const char* env, std::string* why = nullptr);
 
 }  // namespace detail
 
-
-
 /// Where one routed expert's bytes come from.
 ///
 /// Phase 2 has NO cache (`phase-2-correct-engine.md`: hit rate `h = 0`), so the only implementation is a
@@ -518,7 +516,6 @@ struct PcieModel {
 };
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
-struct ForesightSwap;
 
 struct ExpertDispatch {
     ForesightSwap* fs = nullptr;   ///< Foresight swap space (STRATA_FS_SLOTS; null = off)
@@ -737,7 +734,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 /// It must run AFTER the host has copied the misses into `parts_dev` (it writes into the same buffer, on rows
 /// the CPU zeroed) and BEFORE `post[l]` (which reads it).  Both are stream-ordered on the loop's own stream.
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k);
-/// The pool half of the same decision; see `ExpertDispatch::is_hit`.
 
 /// **PHASE 2'S ONLY SOURCE: `experts.bin`, memory-mapped, no cache.**
 ///

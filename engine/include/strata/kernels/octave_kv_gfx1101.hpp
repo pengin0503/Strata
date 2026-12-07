@@ -3,12 +3,15 @@
 // Wave32/RDNA 3 (gfx1101, 60 CUs, 64 MiB MALL) split planning, and 4K-1M context budget helpers
 // for both Qwen4-35B-A3B (10 QSA x 2 KV heads) and Qwen4-27B Dense (16 QSA x 4 KV heads).
 // Strictly opt-in default OFF (`STRATA_OCTAVE_KV_GFX1101=1`), zero `ink_*` changes.
-#pragma once
+#ifndef STRATA_KERNELS_OCTAVE_KV_GFX1101_HPP
+#define STRATA_KERNELS_OCTAVE_KV_GFX1101_HPP
+
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -23,8 +26,8 @@ namespace octave_gfx1101 {
 
 // Opt-in runtime toggle (default OFF)
 inline bool octave_kv_gfx1101_enabled() {
-    const char* env = std::getenv("STRATA_OCTAVE_KV_GFX1101");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return strata::common::is_exact_one(
+        strata::common::default_env_lookup("STRATA_OCTAVE_KV_GFX1101"));
 }
 
 // Verified AMD ROCM_OCTAVE constants (vLLM PR #59774 / Dec 4, 2026 ROCm Blog)
@@ -42,9 +45,9 @@ constexpr float kScaleFp16MaxFinite    = 65504.0f;               // max finite f
 
 // RX 7800 XT (gfx1101) has 60 CUs (vs 96 CUs on gfx1100 -> 192 splits).
 // 120 splits = 2 splits/CU (exact load balance on gfx1101).
-constexpr int kGfx1101ComputeUnits = 60;
-constexpr int kGfx1101WaveSize     = 32;
-constexpr int kGfx1101WmmaSplits   = 120;
+constexpr int kGfx1101ComputeUnits = static_cast<int>(strata::common::Gfx1101HardwareSpec::kNumCus);
+constexpr int kGfx1101WaveSize     = static_cast<int>(strata::common::Gfx1101HardwareSpec::kWaveSize);
+constexpr int kGfx1101WmmaSplits   = kGfx1101ComputeUnits * 2;
 
 // Slot sizes in bytes per (token * kv_head) at head_dim = 256
 constexpr int kSlotBytesK3V3Compact = 196;
@@ -135,7 +138,7 @@ inline constexpr int gfx1101_wmma_splits_for_ctx(int64_t ctx_tokens) noexcept {
 inline bool is_octave_rdna3_arch_supported(const char* gcn_arch_name) {
     if (gcn_arch_name == nullptr) return false;
     return std::strncmp(gcn_arch_name, "gfx1100", 7) == 0 ||
-           std::strncmp(gcn_arch_name, "gfx1101", 7) == 0;
+           std::strncmp(gcn_arch_name, strata::common::kTargetGpuArch, 7) == 0;
 }
 
 // Single-instruction v_perm_b32 on AMDGCN device with bit-exact host/CUDA emulation
@@ -309,3 +312,5 @@ inline void dequantize_block(
 }  // namespace octave_gfx1101
 }  // namespace kernels
 }  // namespace strata
+
+#endif  // STRATA_KERNELS_OCTAVE_KV_GFX1101_HPP

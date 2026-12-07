@@ -64,7 +64,6 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
         const int r = row0 + 16 * t + l16;
         ap[t] = qp + static_cast<size_t>(r < rows ? r : rows - 1) * K + boff;
     }
-    const ptrdiff_t x2_delta = NS >= 2 ? (x2 - x1) : 0;
     float tot[2][NQ][8];
 #pragma unroll
     for (int t = 0; t < 2; ++t)
@@ -111,7 +110,7 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
                     cg0 = cg0 * 254;
                     cg1 = cg1 * 254;
                     uint4 vb[kDirNV];
-                    const int8_t* b2 = b1 + x2_delta;
+                    const int8_t* b2 = x2 + static_cast<size_t>(tk) * K + boff + g * 64;
 #pragma unroll
                     for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(b2 + v * 16);
 #pragma unroll

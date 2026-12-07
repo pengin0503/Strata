@@ -29,10 +29,35 @@
 namespace strata::kernels {
 namespace {
 
+inline bool env_eq1(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+inline int env_tristate(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+}
+inline bool gdn_split_env() {
+    static const bool on = env_eq1("STRATA_GDN_SPLIT");
+    return on;
+}
+inline bool gdn_commit_split_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        return !e || e[0] != '0';
+    }();
+    return on;
+}
+inline bool gdn_dbg_env() {
+    static const bool on = env_eq1("STRATA_DBG_GDN");
+    return on;
+}
+
 constexpr int S = 128;          // GDN state size
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "verify_kernels is compiled for core/geometry.hpp");
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
+constexpr int kGdnLdsStride = S + 1;  // +1 float padding (129 dwords, gcd(129, 32) == 1) for bank-conflict-free LDS
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -362,9 +387,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         n_keep = grp.keep[gi];
     }
     __shared__ float sk[2][S], sq[2][S];
-    __shared__ float red_kv[RG][S];
-    __shared__ float red_o[RG][S];
+    __shared__ float red_kv[RG][kGdnLdsStride];
+    __shared__ float red_o[RG][kGdnLdsStride];
     __shared__ float wsum[S / 32];
+    static_assert(sizeof(sk) + sizeof(sq) + sizeof(red_kv) + sizeof(red_o) + sizeof(wsum) <= 65536u,
+                  "gdn_step_norm_multi_kernel LDS exceeds 64 KiB");
     const int head = blockIdx.x;
     const int col = threadIdx.x;
     const int rg = threadIdx.y;
@@ -608,6 +635,34 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
         } else {
             y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
         }
+    }
+}
+
+// Opt-in STRATA_GDN_VERIFY_RDNA3=1 (Delta-KLD=0): 128-thread (4 Wave32) gdn_out_norm eliminating 75% idle waves.
+template<bool Q>
+__global__ void __launch_bounds__(S, 4) gdn_out_norm_128_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                                float eps, float* __restrict__ y, int h_v, int T,
+                                                                const int32_t* __restrict__ n_keep, int t_out_begin,
+                                                                GdnQ81* __restrict__ xq) {
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x, t = blockIdx.y + t_out_begin, col = threadIdx.x;
+    const int n = n_keep ? *n_keep : T;
+    if (t >= n) return;
+    const int value_dim = S * h_v;
+    const size_t idx = (size_t) t * value_dim + head * S + col;
+    const float oc = y[idx];
+    float sq_part = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
+#pragma unroll
+    for (int o2 = 8; o2 > 0; o2 >>= 1) sq_part = __fadd_rn(sq_part, __shfl_xor_sync(0xffffffffu, sq_part, o2));
+    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float scale = rsqrtf(ss / (float) S + eps);
+    const float zz = z[idx];
+    const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    y[idx] = yv;
+    if constexpr (Q) {
+        gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
     }
 }
 
@@ -1002,6 +1057,141 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     rows[row].counter = 0;
 }
 
+// Wave S2 (STRATA_QWEN4_DRAFT_HEAD2=1, opt-in, default OFF, Delta-KLD=0.0):
+// Zero-atomic 2-pass Wave32 fused argmax + top-1 softmax probability + optional dvocab id mapping.
+// Uses __shfl_xor_sync(0xffffffffu, ...) with lowest-index tie-break, zero atomicAdd, zero __threadfence().
+constexpr int kDraftHead2MaxBlocks = 64;
+constexpr int kDraftHead2Threads = 256;   // 8 Wave32 warps
+
+struct DraftHead2Row {
+    float max_val[kDraftHead2MaxBlocks];
+    int32_t max_idx[kDraftHead2MaxBlocks];
+    float sum_exp[kDraftHead2MaxBlocks];
+};
+static_assert(sizeof(DraftHead2Row) <= sizeof(ArgRow),
+              "DraftHead2Row must fit inside argmax_rows scratch per row");
+
+__device__ __forceinline__ void draft_head2_combine(float& bv, int32_t& bi, float& bs,
+                                                    float ov, int32_t oi, float os, int32_t none) {
+    if (oi >= none) return;
+    if (bi >= none) {
+        bv = ov;
+        bi = oi;
+        bs = os;
+        return;
+    }
+    if (ov > bv) {
+        bs = bs * __expf(bv - ov) + os;
+        bv = ov;
+        bi = oi;
+    } else if (bv > ov) {
+        bs = bs + os * __expf(ov - bv);
+    } else {
+        // Equal maxima (both > -inf): lowest-index tie-break, add rescaled sums without inf - inf
+        bs = bs + os;
+        if (oi < bi) bi = oi;
+    }
+}
+
+template <int kMaxOff = 16>
+__device__ __forceinline__ void draft_head2_warp_reduce(float& bv, int32_t& bi, float& bs, int32_t none) {
+#pragma unroll
+    for (int off = kMaxOff; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+        draft_head2_combine(bv, bi, bs, ov, oi, os, none);
+    }
+}
+
+__global__ void __launch_bounds__(kDraftHead2Threads)
+draft_head2_pass1_kernel(const float* __restrict__ logits, int n_vocab, int per_block,
+                         DraftHead2Row* __restrict__ rows) {
+    constexpr int kWarps = kDraftHead2Threads / 32;
+    __shared__ float sm[kWarps];
+    __shared__ int32_t si[kWarps];
+    __shared__ float ss[kWarps];
+
+    const int row = (int) blockIdx.y;
+    const int b = (int) blockIdx.x;
+    const float* l = logits + (size_t) row * (size_t) n_vocab;
+    const int lo = b * per_block;
+    const int hi = min(n_vocab, lo + per_block);
+
+    float bv = __int_as_float(0xff800000);   // -inf
+    int32_t bi = n_vocab;
+    float bs = 0.0f;
+
+    for (int v = lo + (int) threadIdx.x; v < hi; v += kDraftHead2Threads) {
+        const float x = l[v];
+        if (x > bv) {
+            bs = (bi < n_vocab) ? (bs * __expf(bv - x) + 1.0f) : 1.0f;
+            bv = x;
+            bi = v;
+        } else if (x < bv) {
+            bs += __expf(x - bv);
+        } else if (x == bv && bi < n_vocab) {
+            if (v < bi) bi = v;
+            bs += 1.0f;
+        }
+    }
+
+    draft_head2_warp_reduce<16>(bv, bi, bs, n_vocab);
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    if (lane == 0) {
+        sm[warp] = bv;
+        si[warp] = bi;
+        ss[warp] = bs;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        if (lane < kWarps) {
+            bv = sm[lane];
+            bi = si[lane];
+            bs = ss[lane];
+        } else {
+            bv = __int_as_float(0xff800000);
+            bi = n_vocab;
+            bs = 0.0f;
+        }
+        draft_head2_warp_reduce<kWarps / 2>(bv, bi, bs, n_vocab);
+        if (lane == 0) {
+            rows[row].max_val[b] = bv;
+            rows[row].max_idx[b] = bi;
+            rows[row].sum_exp[b] = bs;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32)
+draft_head2_pass2_kernel(const DraftHead2Row* __restrict__ rows, int n_blocks, int n_vocab,
+                         const int32_t* __restrict__ dvocab, int32_t* __restrict__ out_ids,
+                         float* __restrict__ out_probs) {
+    const int row = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const DraftHead2Row& r = rows[row];
+
+    float bv = __int_as_float(0xff800000);
+    int32_t bi = n_vocab;
+    float bs = 0.0f;
+
+    for (int b = lane; b < n_blocks; b += 32) {
+        draft_head2_combine(bv, bi, bs, r.max_val[b], r.max_idx[b], r.sum_exp[b], n_vocab);
+    }
+
+    draft_head2_warp_reduce<16>(bv, bi, bs, n_vocab);
+
+    if (lane == 0) {
+        const int32_t idx = bi < n_vocab ? bi : 0;
+        out_ids[row] = dvocab != nullptr ? dvocab[idx] : idx;
+        if (out_probs != nullptr) {
+            out_probs[row] = (bi < n_vocab && bs > 0.0f) ? (1.0f / bs) : 0.0f;
+        }
+    }
+}
+
 }  // namespace
 
 uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
@@ -1043,6 +1233,22 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
 }
+
+uint64_t draft_head2_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(DraftHead2Row); }
+
+void draft_head2_argmax_prob(const float* logits, int n_rows, int n_vocab, const int32_t* dvocab, void* scratch,
+                             int32_t* out_ids, float* out_probs, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    const int nb = std::min(kDraftHead2MaxBlocks, std::max(1, (n_vocab + 1023) / 1024));
+    const int per_block = (n_vocab + nb - 1) / nb;
+    cudaStream_t st = (cudaStream_t) stream;
+    draft_head2_pass1_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kDraftHead2Threads, 0, st>>>(
+        logits, n_vocab, per_block, (DraftHead2Row*) scratch);
+    check("draft_head2_pass1");
+    draft_head2_pass2_kernel<<<(unsigned) n_rows, 32, 0, st>>>(
+        (const DraftHead2Row*) scratch, nb, n_vocab, dvocab, out_ids, out_probs);
+    check("draft_head2_pass2");
+}
 #else
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
@@ -1061,6 +1267,11 @@ uint64_t row_top_prob_scratch_bytes(int) { return 0; }
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
                         void* stream) {
     row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+}
+uint64_t draft_head2_scratch_bytes(int) { return 0; }
+void draft_head2_argmax_prob(const float*, int, int, const int32_t*, void*, int32_t*, float*, void*) {
+    std::fprintf(stderr, "draft_head2_argmax_prob: not built for this backend\n");
+    std::exit(1);
 }
 #endif
 
@@ -1105,10 +1316,7 @@ bool multi_block_head_ops() {
 #if defined(STRATA_HIP_GFX906)
     return false;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
-        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
+    static const int env = env_tristate("STRATA_MULTI_BLOCK_ARGMAX");
     if (env == 0) return false;
 #if defined(__HIPCC__)
     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4: the only HIP target #3264 was run on), 2 other
@@ -1129,10 +1337,7 @@ bool argmax_rows_wanted() {
 #if defined(STRATA_HIP_GFX906)
     return false;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_ARGMAX_ROWS");
-        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
+    static const int env = env_tristate("STRATA_ARGMAX_ROWS");
     if (env >= 0) return env != 0 && multi_block_head_ops();
 #if defined(__HIPCC__)
     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4), 2 other
@@ -1256,12 +1461,7 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
-    static const bool per_layer = [] {
-        const char* sp = std::getenv("STRATA_GDN_SPLIT");
-        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
-        const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
-    }();
+    const bool per_layer = gdn_split_env() || !gdn_commit_split_env() || gdn_dbg_env();
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||
         h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
@@ -1347,7 +1547,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
-    static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+    const bool split = gdn_split_env();
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > (split ? kVerifyMaxT : kVerifyLongT)) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
@@ -1368,18 +1568,20 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             gdn_step_split_kernel<true><<<grid, block, 0, (cudaStream_t) stream>>>(
                 state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
-            if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
-            else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            static const bool gdn_verify_rdna3 = env_eq1("STRATA_GDN_VERIFY_RDNA3");
+            if (gdn_verify_rdna3) {
+                if (xq) gdn_out_norm_128_kernel<true><<<ng, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+                else gdn_out_norm_128_kernel<false><<<ng, S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            } else {
+                if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
+                else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
+            }
         }
         check("gdn_step_norm_multi (split)");
         return;
     }
-    static const bool commit_split = [] {
-        const char* e = std::getenv("STRATA_GDN_COMMIT_SPLIT");
-        return !e || e[0] != '0';
-    }();
-    if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
-        static const bool dbg = [] { const char* e = std::getenv("STRATA_DBG_GDN"); return e && e[0] == '1'; }();
+    if (gdn_commit_split_env() && n_keep != nullptr && t_out_begin >= n_tok) {
+        const bool dbg = gdn_dbg_env();
         if (dbg) gdn_step_commit_kernel<true><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
         else gdn_step_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
@@ -1772,70 +1974,71 @@ __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __
         }
     }
 }
-// The same plan in one block of 128 threads (n <= 128): thread i owns entry i. Groups are the distinct experts in
-// order of first occurrence; group g's entries are its occurrences in increasing i - exactly the loop above
-// (S26: the one-thread loop took ~44 us per call on gfx1151, 48 per window).
-__global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
-                                         int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
-                                         long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                         uint32_t ring) {
-    __shared__ int32_t s_id[128];
-    __shared__ int s_first[128], s_size[128];
-    __shared__ int s_bad;
-    const int i = threadIdx.x;
-    if (i == 0) s_bad = 0;
-    __syncthreads();
-    int32_t e = -1;
-    if (i < n) {
-        e = ids[i];
-        s_id[i] = e;
-        if (e < 0 || e >= n_expert || res[e] < 0) s_bad = 1;
-    }
-    __syncthreads();
-    if (s_bad) { if (i == 0) *skip = 0; return; }
-    int first = i, rank = 0, size = 0;
-    if (i < n) {
-        for (int j = 0; j < n; ++j) {
-            const bool same = s_id[j] == e;
-            if (same && j < first) first = j;
-            if (same && j < i) ++rank;
-            size += same;
+
+// Phase C1 (STRATA_COLD_DYNAMIC_TOPK=1): per-token cold-miss-only tail pruning + weight renormalization.
+// One thread per token in the verify window (n_tok <= 32, k <= 32); VRAM-resident experts (res[eid] >= 0) are untouched.
+__global__ void __launch_bounds__(32) route_cold_dynamic_topk_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
+                                                                     const int32_t* __restrict__ res, int n_tok, int k,
+                                                                     int n_expert, int max_cold_drops,
+                                                                     int min_active_experts, float weight_threshold) {
+    const int t = threadIdx.x;
+    if (t >= n_tok || k <= 0 || k > 32 || max_cold_drops <= 0) return;
+    int32_t* row_ids = ids + t * k;
+    float* row_w = w + t * k;
+    float orig_sum = 0.0f;
+    int active = 0;
+    for (int r = 0; r < k; ++r) {
+        const int32_t eid = row_ids[r];
+        const float wr = row_w[r];
+        if (eid >= 0 && eid < n_expert && wr > 0.0f) {
+            orig_sum += wr;
+            ++active;
         }
     }
-    if (i < n) { s_first[i] = first; s_size[i] = size; }
-    __syncthreads();
-    int32_t* counts = pl;
-    int32_t* start = pl + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
-    int32_t* start2 = pl + ptr_off + 4 * capx;
-    if (i < n) {
-        // group of entry i = the number of first occurrences before `first`; its start = their sizes' sum
-        int group = 0, gstart = 0;
-        for (int j = 0; j < first; ++j)
-            if (s_first[j] == j) { ++group; gstart += s_size[j]; }
-        if (i == first) {
-            const int32_t slot = res[e];
-            ptr[group] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-            start[group] = gstart;
+    if (orig_sum <= 0.0f || active <= min_active_experts) return;
+    const int allowed = (active - min_active_experts) < max_cold_drops ? (active - min_active_experts) : max_cold_drops;
+    const float thresh_abs = weight_threshold * orig_sum;
+    uint32_t dropped_mask = 0u;
+    int drops = 0;
+    for (int step = 0; step < allowed; ++step) {
+        int best_r = -1;
+        float best_w = 0.0f;
+        int32_t best_id = 0;
+        for (int r = 0; r < k; ++r) {
+            if ((dropped_mask >> r) & 1u) continue;
+            const int32_t eid = row_ids[r];
+            if (eid < 0 || eid >= n_expert) continue;
+            if (res[eid] >= 0) continue;   // VRAM-resident hot expert: NEVER prune
+            const float wr = row_w[r];
+            if (wr <= 0.0f || wr >= thresh_abs) continue;
+            if (best_r < 0 || wr < best_w || (wr == best_w && eid < best_id)) {
+                best_r = r;
+                best_w = wr;
+                best_id = eid;
+            }
         }
-        dst[gstart + rank] = i;
-        tok[gstart + rank] = i / k;
-        if (i == 0) {
-            int groups = 0;
-            for (int j = 0; j < n; ++j) groups += s_first[j] == j;
-            start[groups] = n;
-            start2[0] = n;
-            counts[0] = groups;
-            counts[1] = n;
-            counts[2] = 0;
+        if (best_r < 0) break;
+        dropped_mask |= (1u << best_r);
+        ++drops;
+    }
+    if (drops == 0) return;
+    float kept_sum = 0.0f;
+    for (int r = 0; r < k; ++r) {
+        if ((dropped_mask >> r) & 1u) {
+            row_ids[r] = -1;
+            row_w[r] = 0.0f;
+        } else if (row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+            kept_sum += row_w[r];
         }
     }
-    __threadfence();
-    __syncthreads();
-    if (i == 0) *skip = ring;
+    if (kept_sum > 0.0f) {
+        const float scale = orig_sum / kept_sum;
+        for (int r = 0; r < k; ++r) {
+            if (!((dropped_mask >> r) & 1u) && row_ids[r] >= 0 && row_ids[r] < n_expert && row_w[r] > 0.0f) {
+                row_w[r] *= scale;
+            }
+        }
+    }
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
@@ -1907,6 +2110,14 @@ void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_la
     }
     check("route_tail_renorm");
 }
+
+void route_cold_dynamic_topk(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
+                             int max_cold_drops, int min_active_experts, float weight_threshold, void* stream) {
+    if (n_tok <= 0 || k <= 0 || k > 32 || max_cold_drops <= 0 || n_tok > 32) return;
+    route_cold_dynamic_topk_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        ids, weights, res_layer, n_tok, k, n_expert, max_cold_drops, min_active_experts, weight_threshold);
+    check("route_cold_dynamic_topk");
+}
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
     check("wait_flag_ge_or");
@@ -1931,7 +2142,17 @@ namespace {
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) {
+#if defined(__HIPCC__) && defined(_WIN32)
+        constexpr unsigned long long kWddmTdrEscapeNs = 1200000000ull;
+        const unsigned long long t0 = strata_now_ns();
+        uint32_t tdr_iter = 0;
+        while (*flag < value) {
+            strata_spin_pause();
+            if ((++tdr_iter & 255u) == 0u && (strata_now_ns() - t0) > kWddmTdrEscapeNs) break;
+        }
+#else
         while (*flag < value) strata_spin_pause();
+#endif
         __threadfence_system();
     }
     __syncthreads();
@@ -2146,7 +2367,7 @@ bool pdl_supported() {
         // STRATA_DF_PDL: 1 / 2 = on for every window graph, 0 = off; unset = on for a compute capability 12.0 card (STRATA_SM120_PERF=0 turns
         // that off), where the verifier asks for it for the all-resident graph only (BW-MEASURE, E21: +0.3..+0.5% decode there, bit-identical;
         // -1.6% .. -4.5% in the doorbell graph of a partly resident cache)
-        static const int env_mode = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
+        static const int env_mode = env_tristate("STRATA_DF_PDL");
         int major = 0, minor = 0;
         cudaFuncAttributes fa{};
         const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

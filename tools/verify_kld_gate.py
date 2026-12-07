@@ -382,8 +382,9 @@ def compare_dumps(
     kl_max = max(kls)
     top1_agree = top1_hits / float(rows)
     top5_agree = top5_sum / float(rows)
-    # Fixed-baseline gate grades on worst-row / mean KL; for 1-row dumps kl_mean == kl_max.
-    grade = grade_kld(kl_mean, gold_max=gold_max, silver_max=silver_max)
+    # Fixed-baseline gate grades on worst-row KL (kl_max) so a single-token blowup
+    # cannot hide behind kl_mean; for 1-row dumps kl_mean == kl_max.
+    grade = grade_kld(kl_max, gold_max=gold_max, silver_max=silver_max)
 
     return CaseResult(
         arm=arm_name,
@@ -771,7 +772,7 @@ def run_self_test() -> int:
             f"kl_pos={kl_pos:.3e}, kl_neg={kl_neg:.3e}",
         )
 
-        # 4. Exact threshold boundary checks
+        # 4. Exact threshold boundary checks (including NaN / +Inf / -Inf -> REJECT)
         _record(
             "threshold_boundaries",
             grade_kld(0.0) == GRADE_GOLD
@@ -779,8 +780,28 @@ def run_self_test() -> int:
             and grade_kld(0.0010001) == GRADE_SILVER
             and grade_kld(0.005) == GRADE_SILVER
             and grade_kld(0.0050001) == GRADE_REJECT
-            and grade_kld(float("nan")) == GRADE_REJECT,
-            "GOLD<=0.001, SILVER<=0.005, REJECT>0.005",
+            and grade_kld(float("nan")) == GRADE_REJECT
+            and grade_kld(float("inf")) == GRADE_REJECT
+            and grade_kld(float("-inf")) == GRADE_REJECT,
+            "GOLD<=0.001, SILVER<=0.005, REJECT>0.005|NaN|Inf",
+        )
+
+        # 4b. Multi-row worst-row blowup must grade REJECT even when kl_mean <= 0.001
+        many_rows = 600
+        many_base = row0 * many_rows
+        many_blowup = list(many_base)
+        many_blowup[0], many_blowup[1] = row0[1], row0[0] + 0.35
+        p_many_base = root / "many_base.logits"
+        p_many_blow = root / "many_blowup.logits"
+        _write_headered_f32(p_many_base, many_rows, 8, many_base)
+        _write_headered_f32(p_many_blow, many_rows, 8, many_blowup)
+        res_blow = compare_dumps("blowup", "multi", load_logit_dump(p_many_base), load_logit_dump(p_many_blow))
+        _record(
+            "worst_row_kl_max_enforced",
+            res_blow.kl_mean <= DEFAULT_GOLD_MAX_KL
+            and res_blow.kl_max > DEFAULT_SILVER_MAX_KL
+            and res_blow.grade == GRADE_REJECT,
+            f"kl_mean={res_blow.kl_mean:.6f}, kl_max={res_blow.kl_max:.6f}, grade={res_blow.grade}",
         )
 
         # 5. Non-finite rejection

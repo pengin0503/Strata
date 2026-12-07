@@ -26,7 +26,10 @@
 //       Step 1: z[r] = dot(A[r], h)                                (rank=29, D=2048 -> 59,392 MAC)
 //       Step 2: logits[v] += (scale * alpha / rank) * dot(B[v], z) (V=248,320, R=29 -> ~7.20M MAC)
 //     At R=29, D=2048, V=248320, FP16: payload = 14,521,344 B = 13.85 MiB (< 0.05 ms on RX 7800 XT).
-#pragma once
+#ifndef STRATA_KERNELS_LM_HEAD_LORA_HPP
+#define STRATA_KERNELS_LM_HEAD_LORA_HPP
+
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -34,7 +37,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -93,14 +95,14 @@ inline LmHeadLoraConfig config_from_env(const char* path_override = nullptr,
                                         const char* scale_override = nullptr) {
     LmHeadLoraConfig cfg;
     const char* path_env =
-        (path_override != nullptr) ? path_override : std::getenv("STRATA_LM_HEAD_LORA_PATH");
+        (path_override != nullptr) ? path_override : strata::common::default_env_lookup("STRATA_LM_HEAD_LORA_PATH");
     if (path_env != nullptr && path_env[0] != '\0') {
         cfg.enabled = true;
         cfg.path = path_env;
     }
 
     const char* scale_env =
-        (scale_override != nullptr) ? scale_override : std::getenv("STRATA_LM_HEAD_LORA_SCALE");
+        (scale_override != nullptr) ? scale_override : strata::common::default_env_lookup("STRATA_LM_HEAD_LORA_SCALE");
     if (scale_env != nullptr && scale_env[0] != '\0') {
         char* endptr = nullptr;
         const float parsed = std::strtof(scale_env, &endptr);
@@ -549,3 +551,5 @@ __global__ void lm_head_lora_proj_b_add_kernel(const void* __restrict__ B,
 }  // namespace lm_head_lora
 }  // namespace kernels
 }  // namespace strata
+
+#endif  // STRATA_KERNELS_LM_HEAD_LORA_HPP

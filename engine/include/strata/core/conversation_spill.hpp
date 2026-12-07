@@ -1,23 +1,13 @@
-#pragma once
-// include/strata/core/conversation_spill.hpp - the SSD tier of the conversation cache (phase P2 of the admission design,
-// RESULTS-ENG-1116.md): where a parked conversation is written when RAM refuses it, and how much may go there.
-//
-// Ownership: every engine process writes into a folder of its own, `<root>/<pid>-<16 hex nonce>`, and holds a lock on
-// `<that folder>/.lock` for its whole life (POSIX flock on an open file; Windows: the file opened with no sharing).  At start a
-// process removes the folders under `<root>` whose lock nobody holds - and nothing else: only folders named exactly that way,
-// never a link, never a file of the root, never another process's live folder.  Two engines on one data folder therefore
-// never delete or overwrite each other's files (#6034 wiped every .conv file of a shared folder at start), and a crashed
-// engine's files go at the next start.  The files themselves are session files (conversation_file.hpp: a temporary name,
-// then a rename; bounded reads), so an entry exists only once it is complete.
-//
-// Budget: min(32 GiB, 25% of the free space), never below the free-space floor; a write reserves its estimate first and
-// the reservation counts until the write ends (temporary files included).
+#ifndef STRATA_CORE_CONVERSATION_SPILL_HPP
+#define STRATA_CORE_CONVERSATION_SPILL_HPP
+// SSD tier of the conversation cache: per-process/persistent spill namespace, budget, cost model, and background writer.
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <cstdint>
 #include <deque>
@@ -137,13 +127,7 @@ inline void lower_thread_priority() {
 }
 }  // namespace spill_detail
 
-/// Whether a conversation is worth writing to the SSD tier: reading it back (and writing it first) must cost less than reading its
-/// prompt again.  A parked image has a fixed-size running state (about 236 MB on Qwen3.8-Flash-Next) whatever its length, so a short
-/// conversation is cheaper to re-read than to round-trip through the disk, and a long one is not (l620, RTX PRO 5000: a 51-token
-/// conversation re-read in about 220 ms against 120 ms written + 220 ms read back; an 8K one 1.6 s against about 0.5 s).  The speeds
-/// are this engine's own, measured as it runs (moving averages; defaults until the first measurement: 2 tokens per ms - a mid-range
-/// card's prompt speed - and 1 GB/s each way).  The prompt speed is learned only from passes of at least kMinTokens fresh tokens, so
-/// a request's fixed costs do not make re-reading look slow.
+/// Cost model: spill to SSD only when re-reading the prompt costs more than writing + reading back.
 struct SpillCost {
     static constexpr int64_t kMinTokens = 512;
     static constexpr double kAlpha = 0.3, kMargin = 1.25;
@@ -261,14 +245,7 @@ private:
     bool persistent_ = false;
 };
 
-/// The SSD tier's entries: parked conversations written as session files into this process's namespace, oldest first.
-/// What stays in RAM per entry is only what matching needs: the token ids and picture keys of its live state and of each
-/// checkpoint (no running state, no K/V).  put() deletes the oldest entries when the budget needs the room, and never
-/// leaves a partial file behind; take() reads an entry back under the caller's read limits and removes it either way (a
-/// file that does not read back is not tried again).
-/// Thread-safe (P2 step 2c: a background writer puts while the serve loop matches and takes): the entry list and the budget are
-/// under one lock, a file is written and read outside it, and an entry is reached by its serial (an index can shift when the
-/// writer drops the oldest).  An entry is listed only once its file is complete.
+/// Thread-safe SSD tier of parked conversation session files, keeping only matching stubs in RAM.
 class ConversationSpill {
 public:
     struct Entry {
@@ -643,11 +620,7 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
     return m;
 }
 
-/// P2 step 2c: writes parked conversations to the SSD tier on its own thread, so a request's park does not wait for the disk.
-/// At most one image is written at a time and one waits behind it (push() blocks past that): what the writer holds in RAM is at
-/// most two images over the RAM tier's budget, and the physical-RAM gate sees it (it is still allocated).  A written image is not
-/// freed on the writer thread: it is handed back (take_done) to be freed - or reused, it is still in RAM - on the caller's
-/// thread, the one that owns the cache's allocators.  `write` runs on the writer thread and returns the SSD serial (0: failed).
+/// Single-worker background writer for SSD spill; hands completed items back via take_done() for caller-thread cleanup.
 template <class Item>
 class BackgroundWriter {
 public:
@@ -740,3 +713,5 @@ private:
 };
 
 }  // namespace strata::core
+
+#endif  // STRATA_CORE_CONVERSATION_SPILL_HPP

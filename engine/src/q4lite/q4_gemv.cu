@@ -15,7 +15,7 @@ static __device__ __forceinline__ float q4_ldcg(const float* p) { return __ldcg(
 #include <cuda_fp16.h>
 
 #include <cstdint>
-#include <cstdlib>
+#include "q4_env.hpp"
 
 namespace strata::q4lite::gpu {
 
@@ -24,8 +24,7 @@ namespace {
 #if defined(STRATA_USE_HIP)
 inline bool gemv_nt_hip_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q4_GEMV_NT_HIP");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        return env_is_one("STRATA_Q4_GEMV_NT_HIP");
     }();
     return on;
 }

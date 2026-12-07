@@ -443,10 +443,14 @@ def add_installer(folder: Path, source: Path = ROOT) -> dict:
         (folder / "tools" / f"{name}.py").parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / "tools" / f"{name}.py", folder / "tools" / f"{name}.py")
         copied.append(f"tools/{name}.py")
-    (folder / "metal" / "tools").mkdir(parents=True, exist_ok=True)
-    for name in INSTALLER_METAL_TOOLS:
-        shutil.copy2(engine_part(source) / "metal" / "tools" / f"{name}.py", folder / "metal" / "tools" / f"{name}.py")
-        copied.append(f"metal/tools/{name}.py")
+    metal_src = engine_part(source) / "metal" / "tools"
+    if metal_src.is_dir():
+        (folder / "metal" / "tools").mkdir(parents=True, exist_ok=True)
+        for name in INSTALLER_METAL_TOOLS:
+            src = metal_src / f"{name}.py"
+            if src.is_file():
+                shutil.copy2(src, folder / "metal" / "tools" / f"{name}.py")
+                copied.append(f"metal/tools/{name}.py")
     if (folder / INSTALLER_DATA).exists():
         shutil.rmtree(folder / INSTALLER_DATA)
     shutil.copytree(source / INSTALLER_DATA, folder / INSTALLER_DATA, ignore=shutil.ignore_patterns("__pycache__"))

@@ -25,7 +25,6 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
-#include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"

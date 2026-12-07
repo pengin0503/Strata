@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -361,6 +362,21 @@ void test_q4_mixers_fwht128_wave32() {
         CHECK(max_ip_err < 5e-6);
     }
 
+    // 2d. Edge cases: 0-length block count no-op & NaN propagation parity
+    {
+        float dummy = 42.0f;
+        fwht128_wave32_sim(nullptr, &dummy, 0);
+        CHECK(dummy == 42.0f);
+
+        std::vector<float> nan_in(128, 0.5f), nan_w32(128, 0.0f), nan_ref(128, 0.0f);
+        nan_in[13] = std::numeric_limits<float>::quiet_NaN();
+        fwht128_wave32_sim(nan_in.data(), nan_w32.data(), 1);
+        fwht128_reference(nan_in.data(), nan_ref.data(), 1);
+        for (size_t i = 0; i < 128; ++i) {
+            CHECK(std::isnan(nan_w32[i]) && std::isnan(nan_ref[i]));
+        }
+    }
+
     std::printf("[PASS] 2. q4_mixers_fn.cu Wave32 FWHT-128 orthogonality & exact parity\n");
 }
 
@@ -424,6 +440,9 @@ void hc_up_mix_separate_ref(
 void hc_up_mix_fused_w32_sim(
     const float* w_up, const float* t_in, const float* hn,
     int n, int hc, int D, int hc_rank, float* xout) {
+    if (n <= 0 || D <= 0) return;
+    CHECK(hc > 0 && hc_rank > 0 && hc_rank <= 256);
+    if (hc <= 0 || hc_rank <= 0 || hc_rank > 256) return;
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const int blocks_x = (D + 7) / 8;
     for (int tok = 0; tok < n; ++tok) {
@@ -530,6 +549,14 @@ void test_q4_mtp_fused_hc_up_mix() {
         CHECK(max_abs_err < 1e-5);
     }
 
+    // 0-length edge case: n == 0 and D == 0 must be safe no-ops
+    {
+        float sentinel = -123.0f;
+        hc_up_mix_fused_w32_sim(nullptr, nullptr, nullptr, 0, 4, 2048, 256, &sentinel);
+        hc_up_mix_fused_w32_sim(nullptr, nullptr, nullptr, 1, 4, 0, 256, &sentinel);
+        CHECK(sentinel == -123.0f);
+    }
+
     std::printf("[PASS] 3. q4_mtp.cu fused hc_up_mix equivalence (max_abs_err=%.3e < 1e-5)\n",
                 global_max_err);
 }
@@ -586,10 +613,7 @@ void test_wave32_env_flags_default_off() {
         const bool had_orig = (orig_ptr != nullptr);
         const std::string orig_val = had_orig ? std::string(orig_ptr) : std::string();
 
-        // In default process environment, opt-in flag must be OFF.
-        CHECK(!wave32_env_enabled(flag));
-
-        // Explicitly unset -> OFF.
+        // Always unset before asserting default-OFF so running inside a --tuned shell never flakes.
         set_env_var(flag, nullptr);
         CHECK(!wave32_env_enabled(flag));
 
@@ -607,9 +631,10 @@ void test_wave32_env_flags_default_off() {
         set_env_var(flag, "1");
         CHECK(wave32_env_enabled(flag));
 
-        // Restore original environment.
+        // Restore original environment and verify restoration matches original state.
         set_env_var(flag, had_orig ? orig_val.c_str() : nullptr);
-        CHECK(!wave32_env_enabled(flag));
+        const bool expected_restored = had_orig && wave32_opt_in_parse(orig_val.c_str());
+        CHECK(wave32_env_enabled(flag) == expected_restored);
     }
 
     std::printf("[PASS] 4. Default-OFF env flag checks (all 5 Wave X8/X9/X10 flags)\n");

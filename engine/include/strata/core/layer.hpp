@@ -40,11 +40,9 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
-#include <cstdio>
 #include <functional>
 
 #include "strata/core/vmm.hpp"
-#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <string>

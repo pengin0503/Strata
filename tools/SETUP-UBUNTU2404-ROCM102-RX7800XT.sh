@@ -9,9 +9,10 @@
 #                 + AMD Ryzen 7 9700X (8C/16T Zen 5) + 32 GB DDR5-5600
 #
 # Modes:
-#   --check-only  (default) Safe read-only audit of OS, kernel, groups, /dev/kfd,
-#                           /dev/dri, ROCm 10.2.0, memlock, THP, swappiness,
-#                           GPU DPM level, and CPU governor.
+#   --check-only  (default) Safe read-only audit of OS, kernel, GRUB params,
+#                           groups, /dev/kfd, /dev/dri, ROCm 10.2.0, memlock,
+#                           THP, swappiness, strict 0-SSD swap/zram, GPU DPM &
+#                           amd-smi AMPP/COMPUTE profile, and CPU governor.
 #   --dry-run               Run all checks and print exact commands/file writes
 #                           that --apply would perform without modifying the OS.
 #   --apply                 Apply system tuning with clear sudo prompts:
@@ -36,8 +37,16 @@ PLE_MLOCK_GIB="14.31"
 MIN_MEMLOCK_KIB=16777216          # 16 GiB (>= 14.31 GiB Q5_1 PLE table)
 TARGET_THP_MODE="madvise"
 TARGET_SWAPPINESS="1"
+RECOMMENDED_GRUB_PARAMS=(
+  "amd_iommu=on"
+  "iommu=pt"
+  "pcie_aspm=off"
+  "amd_pstate=active"
+  "transparent_hugepage=madvise"
+)
 
 LIMITS_FILE="/etc/security/limits.d/99-strata-memlock.conf"
+SYSTEMD_USER_MEMLOCK_FILE="/etc/systemd/user.conf.d/99-strata-memlock.conf"
 SYSCTL_FILE="/etc/sysctl.d/99-strata-vm.conf"
 TMPFILES_THP_FILE="/etc/tmpfiles.d/99-strata-thp.conf"
 THP_SYSFS="/sys/kernel/mm/transparent_hugepage/enabled"
@@ -237,6 +246,7 @@ ensure_sudo() {
     printf "  Planned target files/settings (only changed if not already configured):\n"
     printf "    - User groups    : usermod -aG video,render %s\n" "$TARGET_USER"
     printf "    - Memlock limits : %s\n" "$LIMITS_FILE"
+    printf "    - User systemd   : %s\n" "$SYSTEMD_USER_MEMLOCK_FILE"
     printf "    - THP madvise    : %s + %s\n" "$THP_SYSFS" "$TMPFILES_THP_FILE"
     printf "    - Swappiness=1   : vm.swappiness=1 + %s\n" "$SYSCTL_FILE"
     [[ -n "$GPU_DPM_TARGET" ]] && printf "    - RX 7800 XT DPM : power_dpm_force_performance_level=%s\n" "$GPU_DPM_TARGET"
@@ -394,6 +404,27 @@ check_os_and_kernel() {
   log_info "CPU: ${cpu_model} | RAM: ${mem_total_gib} GiB total, ${mem_avail_gib} GiB available"
   if (( mem_total_kib < 28000000 )); then
     log_warn "System RAM (${mem_total_gib} GiB) is below 32 GB class; locking ${PLE_MLOCK_GIB} GiB PLE table may cause memory pressure."
+  fi
+
+  # Verified Bare-Metal Zen 5 + RX 7800 XT GRUB kernel cmdline parameters
+  if [[ -r /proc/cmdline ]]; then
+    local cmdline_raw missing_grub=() param
+    cmdline_raw=" $(cat /proc/cmdline 2>/dev/null || true) "
+    for param in "${RECOMMENDED_GRUB_PARAMS[@]}"; do
+      if [[ "$cmdline_raw" != *" ${param} "* ]]; then
+        missing_grub+=("$param")
+      fi
+    done
+    if (( ${#missing_grub[@]} == 0 )); then
+      log_pass "GRUB /proc/cmdline includes all verified Zen 5 + RX 7800 XT params (${RECOMMENDED_GRUB_PARAMS[*]})."
+    else
+      log_warn "GRUB /proc/cmdline is missing recommended param(s): ${missing_grub[*]}"
+      log_info "Recommended /etc/default/grub entry:"
+      log_info "  GRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash ${RECOMMENDED_GRUB_PARAMS[*]}\""
+      log_info "  Then apply: sudo update-grub && sudo reboot"
+    fi
+  else
+    log_info "/proc/cmdline unreadable; unable to audit GRUB kernel parameters."
   fi
 }
 
@@ -610,6 +641,27 @@ check_and_configure_memlock() {
       log_info "Remediation: re-run with --apply to create ${LIMITS_FILE}"
     fi
   fi
+
+  local sd_memlock_ok=0
+  if [[ -r "$SYSTEMD_USER_MEMLOCK_FILE" ]]; then
+    grep -qE '^[[:space:]]*DefaultLimitMEMLOCK[[:space:]]*=[[:space:]]*infinity([[:space:]]*#.*)?$' "$SYSTEMD_USER_MEMLOCK_FILE" && sd_memlock_ok=1 || true
+  fi
+  if [[ "$sd_memlock_ok" -eq 1 ]]; then
+    log_pass "${SYSTEMD_USER_MEMLOCK_FILE} already configures DefaultLimitMEMLOCK=infinity."
+  else
+    log_info "systemd --user memlock drop-in not yet configured (${SYSTEMD_USER_MEMLOCK_FILE})."
+    local sd_memlock_content
+    sd_memlock_content="[Manager]
+DefaultLimitMEMLOCK=infinity"
+    if [[ "$MODE" == "dry-run" ]]; then
+      write_root_file "$SYSTEMD_USER_MEMLOCK_FILE" "$sd_memlock_content"
+    elif [[ "$MODE" == "apply" ]]; then
+      if write_root_file "$SYSTEMD_USER_MEMLOCK_FILE" "$sd_memlock_content"; then
+        log_applied "Wrote ${SYSTEMD_USER_MEMLOCK_FILE} (DefaultLimitMEMLOCK=infinity for systemd --user)"
+        NEEDS_RELOGIN=1
+      fi
+    fi
+  fi
 }
 
 # ==============================================================================
@@ -708,6 +760,36 @@ vm.swappiness = ${TARGET_SWAPPINESS}"
       fi
     fi
   fi
+
+  # --- Strict 0-SSD Swap & ZRAM Check (swapon --show) ---
+  local active_swaps=""
+  if command -v swapon >/dev/null 2>&1; then
+    active_swaps="$(swapon --show --noheadings 2>/dev/null || true)"
+  elif [[ -r /proc/swaps ]]; then
+    active_swaps="$(awk 'NR>1 {print $0}' /proc/swaps 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$active_swaps" ]]; then
+    log_pass "Strict 0-SSD swap/zram check: no active swap or zram devices (swapon --show empty)."
+  else
+    local swap_lines zram_active=0
+    swap_lines="$(printf "%s" "$active_swaps" | tr '
+' ';' | sed 's/;*$//')"
+    if printf "%s
+" "$active_swaps" | grep -qi "zram"; then
+      zram_active=1
+      log_warn "Active swap/zram detected (zram ENABLED — competes with 14.31 GiB mlocked PLE & Host-DMA): ${swap_lines}"
+    else
+      log_warn "Active swap detected (strict 0-SSD recommends swapoff -a): ${swap_lines}"
+    fi
+    if [[ "$MODE" == "dry-run" ]]; then
+      log_dryrun "Strict 0-SSD recommendation: sudo swapoff -a (and comment swap entries in /etc/fstab)"
+      [[ "$zram_active" -eq 1 ]] && log_dryrun "Disable zram service: sudo systemctl disable --now zramswap.service zram-config.service 2>/dev/null || true"
+    else
+      log_info "Remediation (strict 0-SSD): sudo swapoff -a  # and comment swap lines in /etc/fstab"
+      [[ "$zram_active" -eq 1 ]] && log_info "Disable zram: sudo systemctl disable --now zramswap.service zram-config.service"
+    fi
+  fi
 }
 
 # ==============================================================================
@@ -715,7 +797,6 @@ vm.swappiness = ${TARGET_SWAPPINESS}"
 # ==============================================================================
 detect_rx7800xt_dpm_path() {
   local card dev_dir vendor device_id vram_bytes dpm_file
-  local fallback_dpm=""
 
   for card in /sys/class/drm/card[0-9]*; do
     [[ -d "$card/device" ]] || continue
@@ -732,19 +813,14 @@ detect_rx7800xt_dpm_path() {
       vram_bytes="$(tr -d '[:space:]' < "$dev_dir/mem_info_vram_total" 2>/dev/null || echo 0)"
     fi
 
-    # Prefer Navi 32 / RX 7800 XT (PCI 0x747e) or discrete AMD GPU with >= 12 GiB VRAM
-    # (avoids accidentally selecting the Ryzen 7 9700X integrated RDNA 2 iGPU)
+    # Select only Navi 32 / RX 7800 XT (PCI 0x747e) or discrete AMD GPU with >= 12 GiB VRAM;
+    # never fall back to the Ryzen 7 9700X integrated RDNA 2 iGPU.
     if [[ "$device_id" == "0x747e" ]] || { [[ "$vram_bytes" =~ ^[0-9]+$ ]] && (( vram_bytes >= 12884901888 )); }; then
       printf "%s" "$dpm_file"
       return 0
     fi
-    [[ -z "$fallback_dpm" ]] && fallback_dpm="$dpm_file"
   done
 
-  if [[ -n "$fallback_dpm" ]]; then
-    printf "%s" "$fallback_dpm"
-    return 0
-  fi
   return 1
 }
 
@@ -782,11 +858,41 @@ check_and_configure_perf_helpers() {
     fi
   fi
 
+  # --- ROCm 10.2 amd-smi AMPP / COMPUTE Power Profile Detection ---
+  local amdsmi_bin=""
+  if amdsmi_bin="$(find_rocm_tool amd-smi)"; then
+    log_pass "amd-smi found: ${amdsmi_bin}"
+    local ampp_out="" profile_out=""
+    ampp_out="$("$amdsmi_bin" static --ampp 2>/dev/null || true)"
+    profile_out="$("$amdsmi_bin" static --profile 2>/dev/null || true)"
+    if [[ -n "$ampp_out" ]]; then
+      if printf "%s
+" "$ampp_out" | grep -qiE "COMPUTE.*(active|enabled|true)|active.*COMPUTE"; then
+        log_pass "ROCm 10.2 amd-smi AMPP: COMPUTE power profile is active (amd-smi static --ampp)."
+      else
+        log_warn "ROCm 10.2 amd-smi AMPP detected, but COMPUTE profile is not confirmed active."
+        log_info "Inspect/activate: ${amdsmi_bin} static --ampp && sudo ${amdsmi_bin} set --profile COMPUTE"
+      fi
+    elif [[ -n "$profile_out" ]]; then
+      if printf "%s
+" "$profile_out" | grep -qiE "COMPUTE.*\*|current.*COMPUTE|active.*COMPUTE"; then
+        log_pass "ROCm 10.2 amd-smi power profile: COMPUTE is active (amd-smi static --profile)."
+      else
+        log_warn "ROCm 10.2 amd-smi power profile is not set to COMPUTE."
+        log_info "Recommended: sudo ${amdsmi_bin} set --profile COMPUTE"
+      fi
+    else
+      log_info "amd-smi present, but 'amd-smi static --ampp' / '--profile' returned no data (non-GPU host or driver unsupported)."
+    fi
+  else
+    log_info "amd-smi not found in ${ROCM_PATH}/bin or PATH (on ROCm 10.2.0 bare-metal, check 'amd-smi static --ampp' and 'amd-smi set --profile COMPUTE')."
+  fi
+
   # --- CPU Governor ---
   local gov_files=(/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor)
   if [[ -e "${gov_files[0]}" ]]; then
     local cur_govs avail_govs drv="unknown"
-    cur_govs="$(cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    cur_govs="$((cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor 2>/dev/null || true) | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
     avail_govs="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null || echo unknown)"
     [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver ]] && drv="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || echo unknown)"
 
@@ -808,7 +914,11 @@ check_and_configure_perf_helpers() {
         log_info "To change CPU governor, re-run with: --apply --cpu-governor ${CPU_GOV_TARGET}"
       fi
     else
-      log_info "CPU governor helper idle (pass --apply --cpu-governor performance|schedutil to switch)."
+      if [[ "$cur_govs" == "performance" ]]; then
+        log_pass "CPU cpufreq governor is already 'performance' (optimal for Zen 5 AVX-512 low-jitter inference)."
+      else
+        log_warn "CPU cpufreq governor is '${cur_govs}' (recommend 'performance' for Zen 5 AVX-512; run --apply --cpu-governor performance or --apply --perf-profile)."
+      fi
     fi
   else
     if [[ -n "$CPU_GOV_TARGET" ]]; then

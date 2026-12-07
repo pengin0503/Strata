@@ -111,6 +111,26 @@ option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on 
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
 endif()
+# Opt-in ROCm 10.1/10.2 gfx1101/RDNA3 HIP compiler tuning knobs (strictly default OFF).
+option(STRATA_HIP_NO_OFFLOAD_LTO "Pass -fno-offload-lto to hipcc (mitigates ROCm 10.1/10.2 Full LTO VGPR bloat on gfx11)" OFF)
+option(STRATA_HIP_CU_MODE "Pass -mcumode to hipcc for RDNA3 CU-mode scheduling" OFF)
+option(STRATA_HIP_EARLY_INLINE_LDS "Pass -mllvm -amdgpu-early-inline-all=true -mllvm -amdgpu-function-calls=false to prevent LDS ABI call spills" OFF)
+if(STRATA_HIP_NO_OFFLOAD_LTO)
+  target_compile_options(strata_hip_runtime INTERFACE
+    "$<$<COMPILE_LANGUAGE:HIP>:-fno-offload-lto>")
+  message(STATUS "Strata HIP: STRATA_HIP_NO_OFFLOAD_LTO=ON (-fno-offload-lto)")
+endif()
+if(STRATA_HIP_CU_MODE)
+  target_compile_options(strata_hip_runtime INTERFACE
+    "$<$<COMPILE_LANGUAGE:HIP>:-mcumode>")
+  message(STATUS "Strata HIP: STRATA_HIP_CU_MODE=ON (-mcumode)")
+endif()
+if(STRATA_HIP_EARLY_INLINE_LDS)
+  target_compile_options(strata_hip_runtime INTERFACE
+    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-early-inline-all=true>"
+    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-mllvm -amdgpu-function-calls=false>")
+  message(STATUS "Strata HIP: STRATA_HIP_EARLY_INLINE_LDS=ON (-mllvm -amdgpu-early-inline-all=true -mllvm -amdgpu-function-calls=false)")
+endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
@@ -130,6 +150,20 @@ else()
 endif()
 target_compile_options(strata_hip_runtime INTERFACE
   "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_strata_hip_force}>")
+
+option(STRATA_HIP_GFX1101_FAST_CODEGEN "Opt-in: aggressive RDNA3 (gfx1101) AMDGPU LLVM codegen flags" OFF)
+if(STRATA_HIP_GFX1101_FAST_CODEGEN)
+  target_compile_options(strata_hip_runtime INTERFACE
+    "$<$<COMPILE_LANGUAGE:HIP>:-mno-wavefrontsize64>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-munsafe-fp-atomics>"
+    "$<$<COMPILE_LANGUAGE:HIP>:--offload-compress>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-early-inline-all=true>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-function-calls=false>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-kernarg-preload-count=16>"
+    "$<$<COMPILE_LANGUAGE:HIP>:-mllvm;-amdgpu-dpp-combine=true>")
+  message(STATUS "Strata HIP: RDNA3 (gfx1101) fast codegen enabled")
+endif()
 
 # CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.
 file(GLOB_RECURSE _strata_hip_sources CONFIGURE_DEPENDS
