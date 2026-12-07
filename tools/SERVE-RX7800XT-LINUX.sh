@@ -17,6 +17,15 @@
 #                               --native-head-gguf (if provided) +
 #                               --script-ban-file (if provided)
 #   - baseline                : Strict default OFF (Delta-KLD = 0.0)
+#
+# Opt-in RDNA3 / Wave X Speed Toggle:
+#   - --tuned / --fast        : Enable verified RDNA3/Wave X opt-in speed flags
+#                               (STRATA_ROUTE_WIN, STRATA_QSA_ROWS,
+#                               STRATA_MTP_HIP_PRIO, STRATA_ATTN_PRE75,
+#                               STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
+#                               STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32)
+#   - --baseline              : Shorthand for baseline profile (all flags OFF,
+#                               Delta-KLD = 0.0) for clean A/B testing
 # ==============================================================================
 
 set -euo pipefail
@@ -40,6 +49,8 @@ HOST="127.0.0.1"
 PORT="8080"
 CONFIG_OUT=""
 DRY_RUN=0
+ENABLE_WAVE_X=0
+BASELINE_FLAG=0
 
 PLE_ROW_CACHE=4194304
 VRAM_RESERVE_MIB=512
@@ -72,6 +83,14 @@ Profiles:
                                         --script-ban-file (if provided)
                           baseline      Strict default OFF (Delta-KLD = 0.0)
 
+Speed / A/B Testing Toggles:
+  --tuned, --fast       Opt-in RDNA3/Wave X speed flags (sets STRATA_ROUTE_WIN=1,
+                        STRATA_QSA_ROWS=1, STRATA_MTP_HIP_PRIO=1, STRATA_ATTN_PRE75=1,
+                        STRATA_VERIFY_QDEDUP=1, STRATA_Q4_HC_WAVE32_FUSE=1,
+                        STRATA_Q4_MIXERS_WAVE32=1, STRATA_Q4_MTP_WAVE32=1)
+  --wave-x              Alias for --tuned / --fast
+  --baseline            Force clean baseline mode (all opt-in flags OFF, Delta-KLD = 0.0)
+
 Model & Artifact Paths:
   --model PATH          Model GGUF shard 1 path (default: $STRATA_MODEL_SHARD1 or
                         /models/Qwen4-35B-A3B-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf)
@@ -94,11 +113,12 @@ Server & Runtime Options:
 
 Examples:
   ./tools/SERVE-RX7800XT-LINUX.sh --profile 256k-coding --dry-run
-  ./tools/SERVE-RX7800XT-LINUX.sh --profile 512k-zero-ssd --host 127.0.0.1 --port 8080
+  ./tools/SERVE-RX7800XT-LINUX.sh --profile 256k-coding --tuned --dry-run
+  ./tools/SERVE-RX7800XT-LINUX.sh --profile 512k-zero-ssd --fast --host 127.0.0.1 --port 8080
   ./tools/SERVE-RX7800XT-LINUX.sh --profile japanese-chat \
       --native-head /models/Qwen4-35B-A3B-ja-kit/strata/output-head-ja-cond-a20-q6_k.gguf \
       --script-ban /models/Qwen4-35B-A3B-ja-kit/script_ban.txt
-  ./tools/SERVE-RX7800XT-LINUX.sh --profile baseline --dry-run
+  ./tools/SERVE-RX7800XT-LINUX.sh --baseline --dry-run
 EOF
 }
 
@@ -153,6 +173,10 @@ while [[ $# -gt 0 ]]; do
     --config-out)
       require_arg "$1" "${2:-}"
       CONFIG_OUT="$2"; shift 2 ;;
+    --tuned|--fast|--wave-x)
+      ENABLE_WAVE_X=1; shift ;;
+    --baseline)
+      BASELINE_FLAG=1; PROFILE="baseline"; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -177,6 +201,14 @@ case "${PROFILE}" in
     echo -e "${C_RED}Error: invalid --profile '${PROFILE}' (expected: 256k-coding | 512k-zero-ssd | japanese-chat | baseline).${C_RESET}" >&2
     exit 2 ;;
 esac
+
+if [[ ${BASELINE_FLAG} -eq 1 || "${PROFILE}" == "baseline" ]]; then
+  if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+    echo -e "${C_YELLOW}Warning: --tuned/--fast/--wave-x ignored in baseline mode to preserve strict default-OFF (Delta-KLD = 0.0).${C_RESET}" >&2
+  fi
+  PROFILE="baseline"
+  ENABLE_WAVE_X=0
+fi
 
 if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   echo -e "${C_RED}Error: invalid --port '${PORT}' (must be integer 1..65535).${C_RESET}" >&2
@@ -216,6 +248,9 @@ ALL_OPT_IN_VARS=(
   STRATA_LM_HEAD_LORA_PATH
   STRATA_COLD_DYNAMIC_TOPK STRATA_PF_HC_FUSE STRATA_RDNA3_BF16_FA
   STRATA_WIN32_PVM_BLOB STRATA_WDDM_MARGIN_MIB STRATA_WDDM_ANTI_SAWTOOTH
+  STRATA_ROUTE_WIN STRATA_QSA_ROWS STRATA_MTP_HIP_PRIO STRATA_ATTN_PRE75
+  STRATA_VERIFY_QDEDUP STRATA_Q4_HC_WAVE32_FUSE STRATA_Q4_MIXERS_WAVE32
+  STRATA_Q4_MTP_WAVE32
 )
 for v in "${ALL_OPT_IN_VARS[@]}"; do
   unset "${v}" || true
@@ -283,10 +318,26 @@ apply_wave_stu_flags() {
   add_env "STRATA_STRICT_ZERO_SSD" "1"
 }
 
+apply_wave_x_flags() {
+  # Verified RDNA3 / Wave X Opt-In Speed Flags (--tuned / --fast / --wave-x)
+  add_env "STRATA_ROUTE_WIN" "1"
+  add_env "STRATA_QSA_ROWS" "1"
+  add_env "STRATA_MTP_HIP_PRIO" "1"
+  add_env "STRATA_ATTN_PRE75" "1"
+  add_env "STRATA_VERIFY_QDEDUP" "1"
+  add_env "STRATA_Q4_HC_WAVE32_FUSE" "1"
+  add_env "STRATA_Q4_MIXERS_WAVE32" "1"
+  add_env "STRATA_Q4_MTP_WAVE32" "1"
+}
+
 case "${PROFILE}" in
   256k-coding)
     PROFILE_DESC="256K VRAM-Fast (K8V4, --spec 3, --think-temp 0.9 --answer-temp 0.6, Wave S/T/U, 0-SSD)"
     apply_wave_stu_flags
+    if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+      apply_wave_x_flags
+      PROFILE_DESC="${PROFILE_DESC} + RDNA3/Wave X Fast"
+    fi
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
@@ -312,6 +363,10 @@ case "${PROFILE}" in
   512k-zero-ssd)
     PROFILE_DESC="512K Host-RAM KV Offload (20.30 GiB / 32 GB RAM, strict 0-SSD) + all safe Wave S/T/U flags"
     apply_wave_stu_flags
+    if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+      apply_wave_x_flags
+      PROFILE_DESC="${PROFILE_DESC} + RDNA3/Wave X Fast"
+    fi
     add_env "STRATA_KV_HOST_REGISTER" "1"
     add_env "STRATA_KV_HOST_DMA" "1"
     add_env "STRATA_KV_1M_PLANNER" "1"
@@ -340,6 +395,10 @@ case "${PROFILE}" in
   japanese-chat)
     PROFILE_DESC="256k-coding base + Japanese chat guard (--stream-token --native-head-gguf + --script-ban-file)"
     apply_wave_stu_flags
+    if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+      apply_wave_x_flags
+      PROFILE_DESC="${PROFILE_DESC} + RDNA3/Wave X Fast"
+    fi
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
@@ -377,6 +436,14 @@ case "${PROFILE}" in
     add_env "STRATA_SCORES_DX" "0"
     add_env "STRATA_KV_GROW_HOLD" "0"
     add_env "STRATA_LINUX_PLE_MLOCK" "0"
+    add_env "STRATA_ROUTE_WIN" "0"
+    add_env "STRATA_QSA_ROWS" "0"
+    add_env "STRATA_MTP_HIP_PRIO" "0"
+    add_env "STRATA_ATTN_PRE75" "0"
+    add_env "STRATA_VERIFY_QDEDUP" "0"
+    add_env "STRATA_Q4_HC_WAVE32_FUSE" "0"
+    add_env "STRATA_Q4_MIXERS_WAVE32" "0"
+    add_env "STRATA_Q4_MTP_WAVE32" "0"
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
@@ -456,6 +523,13 @@ CONFIG_JSON="$(render_config_json)"
 
 echo -e "${C_CYAN}=== Strata OpenAI-Compatible Server | RX 7800 XT (gfx1101) Linux ROCm 10.2.0 ===${C_RESET}"
 echo -e "  Profile     : ${C_GREEN}${PROFILE}${C_RESET} (${PROFILE_DESC})"
+if [[ "${PROFILE}" == "baseline" ]]; then
+  echo -e "  Wave X Mode : ${C_GRAY}BASELINE (all opt-in flags OFF, Delta-KLD = 0.0)${C_RESET}"
+elif [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+  echo -e "  Wave X Mode : ${C_GREEN}ON (--tuned/--fast: 8 RDNA3/Wave X flags active)${C_RESET}"
+else
+  echo -e "  Wave X Mode : ${C_GRAY}OFF (opt-in via --tuned or --fast)${C_RESET}"
+fi
 echo -e "  Endpoint    : http://${HOST}:${PORT}/v1"
 echo -e "  Engine Bin  : ${STRATA_BIN}"
 echo -e "  Model GGUF  : ${MODEL_PATH}"

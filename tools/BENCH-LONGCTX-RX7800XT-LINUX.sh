@@ -15,6 +15,11 @@
 #               Combined Long-Context Hero Stack (k8v4_dma_gdn), and Wave S & T
 #               Validation Arms (256k_k8v4_rot, 256k_k8_tq4, 256k_gdn_mma,
 #               256k_subwarp_dh2, 256k_idx_i8_photon, 512k_host_kv_offload)
+#   - Wave X:   Opt-in RDNA3/Wave X speed toggle (--tuned / --fast / --wave-x)
+#               wiring STRATA_ROUTE_WIN, STRATA_QSA_ROWS, STRATA_MTP_HIP_PRIO,
+#               STRATA_ATTN_PRE75, STRATA_VERIFY_QDEDUP, STRATA_Q4_HC_WAVE32_FUSE,
+#               STRATA_Q4_MIXERS_WAVE32, STRATA_Q4_MTP_WAVE32 on candidate arms
+#               while preserving clean --baseline (all flags OFF, Delta-KLD = 0.0)
 # ==============================================================================
 
 set -euo pipefail
@@ -64,6 +69,9 @@ USE_FULL_RAM_PLE=0
 RECORD_BASELINE=0
 FAIL_ON_REJECT=0
 DRY_RUN=0
+ENABLE_WAVE_X=0
+BASELINE_MODE=0
+ARMS_EXPLICIT=0
 
 if [[ -t 1 ]]; then
   C_CYAN='\033[0;36m'; C_GREEN='\033[0;32m'; C_YELLOW='\033[0;33m'
@@ -96,6 +104,13 @@ Model & Stack Options:
   --native-head-gguf PATH      Optional JA native output head GGUF (adds --stream-token on ja_long)
   --script-ban-file PATH       Optional static -inf script ban list for ja_long
   --use-full-ram-ple           Enable STRATA_PLE_RAM_NOPIN=1 + STRATA_STRICT_ZERO_SSD=1
+  --tuned, --fast, --wave-x    Opt-in RDNA3/Wave X speed flags on non-baseline arms
+                               (STRATA_ROUTE_WIN=1, STRATA_QSA_ROWS=1,
+                               STRATA_MTP_HIP_PRIO=1, STRATA_ATTN_PRE75=1,
+                               STRATA_VERIFY_QDEDUP=1, STRATA_Q4_HC_WAVE32_FUSE=1,
+                               STRATA_Q4_MIXERS_WAVE32=1, STRATA_Q4_MTP_WAVE32=1)
+  --baseline                   Clean A/B baseline mode (all opt-in flags OFF, Delta-KLD=0.0;
+                               defaults --arms to base_w9 unless --arms is explicitly set)
 
 Matrix & Long-Context Options:
   --contexts LIST              Comma-separated: 32k,64k,128k,256k,512k (default: 32k,64k,128k,256k)
@@ -145,9 +160,11 @@ while [[ $# -gt 0 ]]; do
     --native-head-gguf)   NATIVE_HEAD_GGUF="$2"; shift 2 ;;
     --script-ban-file)    SCRIPT_BAN_FILE="$2"; shift 2 ;;
     --use-full-ram-ple)   USE_FULL_RAM_PLE=1; shift ;;
+    --tuned|--fast|--wave-x) ENABLE_WAVE_X=1; shift ;;
+    --baseline)           BASELINE_MODE=1; shift ;;
     --contexts)           IFS=',' read -r -a CONTEXTS <<< "$2"; shift 2 ;;
     --workloads)          IFS=',' read -r -a WORKLOADS <<< "$2"; shift 2 ;;
-    --arms)               IFS=',' read -r -a ARMS <<< "$2"; shift 2 ;;
+    --arms)               IFS=',' read -r -a ARMS <<< "$2"; ARMS_EXPLICIT=1; shift 2 ;;
     --gen-tokens)         GEN_TOKENS="$2"; shift 2 ;;
     --spec-window)        SPEC_WINDOW="$2"; shift 2 ;;
     --prefill-chunk)      PREFILL_CHUNK="$2"; shift 2 ;;
@@ -165,6 +182,16 @@ while [[ $# -gt 0 ]]; do
     *) echo -e "${C_RED}Unknown option: $1${C_RESET}" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ ${BASELINE_MODE} -eq 1 ]]; then
+  if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+    echo -e "${C_YELLOW}Warning: --tuned/--fast/--wave-x ignored in --baseline mode to preserve strict default-OFF (Delta-KLD = 0.0).${C_RESET}" >&2
+  fi
+  ENABLE_WAVE_X=0
+  if [[ ${ARMS_EXPLICIT} -eq 0 ]]; then
+    ARMS=("base_w9")
+  fi
+fi
 
 # --- Validate Matrix Inputs ---
 for c in "${CONTEXTS[@]}"; do
@@ -229,6 +256,13 @@ fi
 # --- Preflight & Build ---
 preflight_check() {
   echo -e "${C_CYAN}=== [Preflight] Long-Context Suite | RX 7800 XT (gfx1101) Linux ROCm ===${C_RESET}"
+  if [[ ${BASELINE_MODE} -eq 1 ]]; then
+    echo -e "  Mode: ${C_GRAY}BASELINE (--baseline: all opt-in flags OFF, Delta-KLD = 0.0)${C_RESET}"
+  elif [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
+    echo -e "  Mode: ${C_GREEN}TUNED/FAST (--tuned/--fast: 8 RDNA3/Wave X flags ON for non-baseline arms)${C_RESET}"
+  else
+    echo -e "  Mode: ${C_GRAY}STANDARD (RDNA3/Wave X flags OFF; opt-in via --tuned / --fast)${C_RESET}"
+  fi
   [[ "$(uname -s)" == "Linux" ]] || { echo -e "${C_RED}Linux ROCm only.${C_RESET}" >&2; exit 1; }
   command -v python3 >/dev/null 2>&1 || { echo -e "${C_RED}python3 is required for prompt generation & KLD gating.${C_RESET}" >&2; exit 1; }
   [[ -r /dev/kfd ]] || echo -e "${C_YELLOW}Warning: /dev/kfd not readable (add user to render & video groups).${C_RESET}"
@@ -289,6 +323,9 @@ ALL_OPT_IN_VARS=(
   STRATA_PLE_RAM_NOPIN STRATA_STRICT_ZERO_SSD STRATA_PLE_CP2_PATH
   STRATA_COLD_DYNAMIC_TOPK STRATA_PF_HC_FUSE STRATA_RDNA3_BF16_FA
   STRATA_WIN32_PVM_BLOB STRATA_WDDM_MARGIN_MIB STRATA_WDDM_ANTI_SAWTOOTH
+  STRATA_ROUTE_WIN STRATA_QSA_ROWS STRATA_MTP_HIP_PRIO STRATA_ATTN_PRE75
+  STRATA_VERIFY_QDEDUP STRATA_Q4_HC_WAVE32_FUSE STRATA_Q4_MIXERS_WAVE32
+  STRATA_Q4_MTP_WAVE32
   STRATA_DUMP_FIRST_LOGITS
 )
 
@@ -319,16 +356,58 @@ apply_base_env() {
   export STRATA_ARENA_RAM_FALLBACK="0"
   export STRATA_SSD_KEEPALIVE="0"
 
-  # Explicit OFF defaults for opt-in waves in base_w9
+  # Explicit OFF defaults for opt-in waves (including RDNA3/Wave X) in base_w9 / --baseline
   export STRATA_HIP_GRAPH="0"
   export STRATA_SH_STREAM="0"
   export STRATA_GDN_MMA="0"
   export STRATA_GDN_CHUNKED="0"
+  export STRATA_ROUTE_WIN="0"
+  export STRATA_QSA_ROWS="0"
+  export STRATA_MTP_HIP_PRIO="0"
+  export STRATA_ATTN_PRE75="0"
+  export STRATA_VERIFY_QDEDUP="0"
+  export STRATA_Q4_HC_WAVE32_FUSE="0"
+  export STRATA_Q4_MIXERS_WAVE32="0"
+  export STRATA_Q4_MTP_WAVE32="0"
 
   if [[ ${USE_FULL_RAM_PLE} -eq 1 ]]; then
     export STRATA_PLE_RAM_NOPIN="1"
     export STRATA_STRICT_ZERO_SSD="1"
   fi
+}
+
+WAVE_X_ENV_PAIRS=(
+  "STRATA_ROUTE_WIN=1"
+  "STRATA_QSA_ROWS=1"
+  "STRATA_MTP_HIP_PRIO=1"
+  "STRATA_ATTN_PRE75=1"
+  "STRATA_VERIFY_QDEDUP=1"
+  "STRATA_Q4_HC_WAVE32_FUSE=1"
+  "STRATA_Q4_MIXERS_WAVE32=1"
+  "STRATA_Q4_MTP_WAVE32=1"
+)
+
+WAVE_X_OFF_PAIRS=(
+  "STRATA_ROUTE_WIN=0"
+  "STRATA_QSA_ROWS=0"
+  "STRATA_MTP_HIP_PRIO=0"
+  "STRATA_ATTN_PRE75=0"
+  "STRATA_VERIFY_QDEDUP=0"
+  "STRATA_Q4_HC_WAVE32_FUSE=0"
+  "STRATA_Q4_MIXERS_WAVE32=0"
+  "STRATA_Q4_MTP_WAVE32=0"
+)
+
+apply_wave_x_env() {
+  # Verified RDNA3 / Wave X Opt-In Speed Flags (--tuned / --fast / --wave-x)
+  export STRATA_ROUTE_WIN="1"
+  export STRATA_QSA_ROWS="1"
+  export STRATA_MTP_HIP_PRIO="1"
+  export STRATA_ATTN_PRE75="1"
+  export STRATA_VERIFY_QDEDUP="1"
+  export STRATA_Q4_HC_WAVE32_FUSE="1"
+  export STRATA_Q4_MIXERS_WAVE32="1"
+  export STRATA_Q4_MTP_WAVE32="1"
 }
 
 # --- Context Geometry Mapping ---
@@ -640,6 +719,17 @@ run_arm() {
       ;;
   esac
 
+  local wave_x_active=0
+  if [[ ${ENABLE_WAVE_X} -eq 1 && ${BASELINE_MODE} -eq 0 && "${arm_name}" != "base_w9" ]]; then
+    apply_wave_x_env
+    wave_x_active=1
+    extra_env_desc+=("WAVE_X=ON" "${WAVE_X_ENV_PAIRS[@]}")
+  elif [[ "${arm_name}" == "base_w9" ]]; then
+    extra_env_desc+=("BASELINE=ALL_OPT_IN_OFF(Delta-KLD=0.0)")
+  elif [[ ${BASELINE_MODE} -eq 1 ]]; then
+    extra_env_desc+=("WAVE_X=OFF")
+  fi
+
   export STRATA_DUMP_FIRST_LOGITS="${logits_file}"
 
   local args=(
@@ -674,7 +764,11 @@ run_arm() {
   [[ ${#extra_env_desc[@]} -gt 0 ]] && echo -e "  ${C_GRAY}Config: ${extra_env_desc[*]}${C_RESET}"
 
   if [[ ${DRY_RUN} -eq 1 ]]; then
-    echo -e "  ${C_YELLOW}DRYRUN: STRATA_DUMP_FIRST_LOGITS=\"${logits_file}\" \"${target_bin}\" ${args[*]}${C_RESET}"
+    if [[ ${wave_x_active} -eq 1 ]]; then
+      echo -e "  ${C_YELLOW}DRYRUN: ${WAVE_X_ENV_PAIRS[*]} STRATA_DUMP_FIRST_LOGITS=\"${logits_file}\" \"${target_bin}\" ${args[*]}${C_RESET}"
+    else
+      echo -e "  ${C_YELLOW}DRYRUN: ${WAVE_X_OFF_PAIRS[*]} STRATA_DUMP_FIRST_LOGITS=\"${logits_file}\" \"${target_bin}\" ${args[*]}${C_RESET}"
+    fi
     return 0
   fi
 
