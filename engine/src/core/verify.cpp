@@ -342,13 +342,21 @@ inline bool g_qfuse() { static const bool on = strata::core::resolve_fusion_flag
 struct LmHeadLoraRuntime {
     strata::kernels::lm_head_lora::LmHeadLoraConfig cfg;
     strata::kernels::lm_head_lora::LmHeadLora lora;
+    void* d_a = nullptr;
+    void* d_b = nullptr;
+    float* d_z = nullptr;
+    int d_z_cap_t = 0;
+    bool gpu_ready = false;
+    bool force_cpu = false;
     bool ready = false;
 };
-inline const LmHeadLoraRuntime& lm_head_lora_runtime() {
-    static const LmHeadLoraRuntime rt = [] {
+inline LmHeadLoraRuntime& lm_head_lora_runtime() {
+    static LmHeadLoraRuntime rt = [] {
         LmHeadLoraRuntime r;
         r.cfg = strata::kernels::lm_head_lora::config_from_env();
         if (!r.cfg.enabled) return r;
+        const char* cpu_env = std::getenv("STRATA_LM_HEAD_LORA_CPU");
+        r.force_cpu = (cpu_env != nullptr && cpu_env[0] == '1');
         std::string err;
         if (!r.lora.load_from_file(r.cfg.path, &err)) {
             std::fprintf(stderr, "strata verify: STRATA_LM_HEAD_LORA_PATH='%s' failed to load: %s (disabled)\n",
@@ -358,17 +366,37 @@ inline const LmHeadLoraRuntime& lm_head_lora_runtime() {
         r.ready = r.lora.is_active() && r.lora.effective_scale(r.cfg.scale) != 0.0f;
         if (r.ready) {
             const auto fp = r.lora.footprint();
+            if (!r.force_cpu) {
+                const bool is_f16 = (r.lora.dtype == strata::kernels::lm_head_lora::LhlDtype::F16);
+                const size_t a_bytes = is_f16 ? r.lora.a_f16.size() * sizeof(uint16_t)
+                                              : r.lora.a_f32.size() * sizeof(float);
+                const size_t b_bytes = is_f16 ? r.lora.b_f16.size() * sizeof(uint16_t)
+                                              : r.lora.b_f32.size() * sizeof(float);
+                const void* h_a = is_f16 ? (const void*) r.lora.a_f16.data() : (const void*) r.lora.a_f32.data();
+                const void* h_b = is_f16 ? (const void*) r.lora.b_f16.data() : (const void*) r.lora.b_f32.data();
+                if (cudaMalloc(&r.d_a, a_bytes) == cudaSuccess &&
+                    cudaMalloc(&r.d_b, b_bytes) == cudaSuccess &&
+                    cudaMemcpy(r.d_a, h_a, a_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaMemcpy(r.d_b, h_b, b_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    r.gpu_ready = true;
+                } else {
+                    if (r.d_a) { cudaFree(r.d_a); r.d_a = nullptr; }
+                    if (r.d_b) { cudaFree(r.d_b); r.d_b = nullptr; }
+                    (void) cudaGetLastError();
+                }
+            }
             std::fprintf(stderr,
                          "strata verify: STRATA_LM_HEAD_LORA_PATH loaded '%s' (rank=%u, n_embd=%u, n_vocab=%u, "
-                         "alpha=%g, scale=%g, eff_scale=%g, payload=%.2f MiB)\n",
+                         "alpha=%g, scale=%g, eff_scale=%g, payload=%.2f MiB, backend=%s)\n",
                          r.cfg.path.c_str(), r.lora.rank, r.lora.n_embd, r.lora.n_vocab,
-                         r.lora.alpha, r.cfg.scale, r.lora.effective_scale(r.cfg.scale), fp.payload_mib);
+                         r.lora.alpha, r.cfg.scale, r.lora.effective_scale(r.cfg.scale), fp.payload_mib,
+                         r.gpu_ready ? "GPU" : "CPU");
         }
         return r;
     }();
     return rt;
 }
-inline bool lm_head_lora_apply_device(const LmHeadLoraRuntime& rt, const float* d_mixed, float* d_logits,
+inline bool lm_head_lora_apply_device(LmHeadLoraRuntime& rt, const float* d_mixed, float* d_logits,
                                       int T, int64_t n_embd, int64_t n_vocab, cudaStream_t cs,
                                       bool& applied, std::string& err) {
     applied = false;
@@ -381,6 +409,23 @@ inline bool lm_head_lora_apply_device(const LmHeadLoraRuntime& rt, const float* 
                          "strata verify: lm_head_lora dim mismatch (lora %ux%u vs model %lldx%lld); skipped\n",
                          rt.lora.n_embd, rt.lora.n_vocab, (long long) n_embd, (long long) n_vocab);
         }
+        return true;
+    }
+    if (rt.gpu_ready) {
+        if (T > rt.d_z_cap_t) {
+            if (rt.d_z) { cudaFree(rt.d_z); rt.d_z = nullptr; }
+            const int cap = std::max(T, 16);
+            if (cudaMalloc(&rt.d_z, (size_t) cap * (size_t) rt.lora.rank * sizeof(float)) != cudaSuccess) {
+                err = "verify: lm_head_lora GPU scratch alloc failed";
+                return false;
+            }
+            rt.d_z_cap_t = cap;
+        }
+        const bool is_f16 = (rt.lora.dtype == strata::kernels::lm_head_lora::LhlDtype::F16);
+        strata::kernels::lm_head_lora_apply_gpu(
+            d_mixed, d_logits, rt.d_a, rt.d_b, rt.d_z, T, (int) rt.lora.rank, (int) n_embd, (int) n_vocab,
+            rt.lora.effective_scale(rt.cfg.scale), is_f16, cs);
+        applied = true;
         return true;
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "verify: lm_head_lora stream sync failed"; return false; }

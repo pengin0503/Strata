@@ -269,4 +269,12 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
 
+/// Native GPU rank-R LM-head LoRA accumulation:
+///   logits[t, v] += eff_scale * sum_r B[v, r] * sum_d A[r, d] * mixed[t, d]
+/// `d_a` is [rank, n_embd], `d_b` is [n_vocab, rank] (both FP16 if `is_f16` else FP32),
+/// `d_z` is scratch of at least `T * rank` floats. Zero host sync; graph-capturable.
+void lm_head_lora_apply_gpu(const float* d_mixed, float* d_logits, const void* d_a, const void* d_b,
+                            float* d_z, int T, int rank, int n_embd, int n_vocab, float eff_scale,
+                            bool is_f16, void* stream);
+
 }  // namespace strata::kernels

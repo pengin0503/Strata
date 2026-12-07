@@ -2438,4 +2438,86 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 }
 #endif
 
+namespace {
+
+template <bool IsF16>
+__global__ void __launch_bounds__(256)
+lm_head_lora_proj_a_kernel(const float* __restrict__ mixed, const void* __restrict__ a_ptr,
+                           float* __restrict__ z, int rank, int n_embd) {
+    const int r = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    const float* x = mixed + (size_t) t * (size_t) n_embd;
+    float acc = 0.0f;
+    if constexpr (IsF16) {
+        const __half* a = reinterpret_cast<const __half*>(a_ptr) + (size_t) r * (size_t) n_embd;
+        for (int d = (int) threadIdx.x; d < n_embd; d += 256) {
+            acc += __half2float(a[d]) * x[d];
+        }
+    } else {
+        const float* a = reinterpret_cast<const float*>(a_ptr) + (size_t) r * (size_t) n_embd;
+        for (int d = (int) threadIdx.x; d < n_embd; d += 256) {
+            acc += a[d] * x[d];
+        }
+    }
+    __shared__ float smem[256];
+    smem[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if ((int) threadIdx.x < stride) {
+            smem[threadIdx.x] += smem[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        z[(size_t) t * (size_t) rank + (size_t) r] = smem[0];
+    }
+}
+
+template <bool IsF16>
+__global__ void __launch_bounds__(256)
+lm_head_lora_proj_b_kernel(float* __restrict__ logits, const void* __restrict__ b_ptr,
+                           const float* __restrict__ z, int rank, int n_vocab, float eff_scale) {
+    extern __shared__ float s_z[];
+    const int t = (int) blockIdx.y;
+    const float* zt = z + (size_t) t * (size_t) rank;
+    for (int r = (int) threadIdx.x; r < rank; r += 256) {
+        s_z[r] = zt[r];
+    }
+    __syncthreads();
+    const int v = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (v >= n_vocab) return;
+    float acc = 0.0f;
+    if constexpr (IsF16) {
+        const __half* b = reinterpret_cast<const __half*>(b_ptr) + (size_t) v * (size_t) rank;
+        for (int r = 0; r < rank; ++r) {
+            acc += __half2float(b[r]) * s_z[r];
+        }
+    } else {
+        const float* b = reinterpret_cast<const float*>(b_ptr) + (size_t) v * (size_t) rank;
+        for (int r = 0; r < rank; ++r) {
+            acc += b[r] * s_z[r];
+        }
+    }
+    logits[(size_t) t * (size_t) n_vocab + (size_t) v] += eff_scale * acc;
+}
+
+}  // namespace
+
+void lm_head_lora_apply_gpu(const float* d_mixed, float* d_logits, const void* d_a, const void* d_b,
+                            float* d_z, int T, int rank, int n_embd, int n_vocab, float eff_scale,
+                            bool is_f16, void* stream) {
+    if (T <= 0 || rank <= 0 || n_embd <= 0 || n_vocab <= 0) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const dim3 grid_a((unsigned) rank, (unsigned) T);
+    const dim3 grid_b((unsigned) ((n_vocab + 255) / 256), (unsigned) T);
+    const size_t shmem_b = (size_t) rank * sizeof(float);
+    if (is_f16) {
+        lm_head_lora_proj_a_kernel<true><<<grid_a, 256, 0, cs>>>(d_mixed, d_a, d_z, rank, n_embd);
+        lm_head_lora_proj_b_kernel<true><<<grid_b, 256, shmem_b, cs>>>(d_logits, d_b, d_z, rank, n_vocab, eff_scale);
+    } else {
+        lm_head_lora_proj_a_kernel<false><<<grid_a, 256, 0, cs>>>(d_mixed, d_a, d_z, rank, n_embd);
+        lm_head_lora_proj_b_kernel<false><<<grid_b, 256, shmem_b, cs>>>(d_logits, d_b, d_z, rank, n_vocab, eff_scale);
+    }
+}
+
 }  // namespace strata::kernels

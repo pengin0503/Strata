@@ -1639,13 +1639,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 
 namespace {
 bool mtp_hip_graph_disabled() {
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-    const char* v = std::getenv("STRATA_HIP_GRAPH");
-    return !(v != nullptr && v[0] == '1' && v[1] == '\0');
-#else
-    const char* v = std::getenv("STRATA_HIP_GRAPH");
+    // MTP's 1-layer graph is safe and fast on Windows 11 ROCm 10.2 (Step 17: 3.13 ms/round).
+    // Only disable via explicit opt-in STRATA_MTP_HIP_GRAPH=0 (do not inherit STRATA_HIP_GRAPH=0).
+    const char* v = std::getenv("STRATA_MTP_HIP_GRAPH");
     return v != nullptr && v[0] == '0' && v[1] == '\0';
-#endif
 }
 thread_local bool g_mtp_eager_run = false;
 struct ScopedMtpEager {

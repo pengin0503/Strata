@@ -162,3 +162,66 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
   1. `wait for rings` (GPU 40-layer compute): **11.31 ms (70.7%)**
   2. `mtp` (draft 1-layer × 2): **3.13 ms (19.6%)**
   3. `pool` (CPU MoE): **1.44 ms (9.0%)**
+
+---
+
+## 8. PR #20 + PR #23 (`strata/common`) Build & Sanity Benchmark (2026-12-07)
+
+- **Branch:** `feat/rx7800xt-breakthrough-phase-abc` merged with `origin/rx7800xt-opt` (PR #23 `strata/common`).
+- **Build fix:** Fixed HIP host-pass visibility in `engine/include/strata/kernels/qsa_photon_hip_wave32.hpp` (`#if defined(__HIP_DEVICE_COMPILE__)` → `#if defined(__HIPCC__)` for `wave32_butterfly_*`), and linked with Windows SDK `mt.exe` in `PATH` (`build-gfx1101-verify\strata.exe` built cleanly).
+- **Measured runs (Qwen4-35B-A3B `UD-IQ3_S`, `GPU_MAX_HW_QUEUES` UNSET, `STRATA_HIP_GRAPH=0`, `STRATA_HIP_SAFE_CAP_MIB=14848`, `STRATA_WMMA_SPLITK_HINTS=1`, `STRATA_IQ3S_MT1=1`, `STRATA_WIN32_PVM_BLOB=1`, `STRATA_PF_MOE_FUSED_DEQUANT=1`, `STRATA_PF_KQ_OCC=1`):**
+  - Default reserve (`2560 MiB` WDDM auto): `5,313 slots` → `ja` **87.73 tok/s**, `p16k` (`--prefill 16384`) **2,494.08 tok/s** (`K:\Strata\bench-results\pr20_ja_kvgrow.log`, `pr20_p16k_kvgrow.log`).
+  - Step 17-matched (`--vram-reserve-mib 512`, `STRATA_PREFILL_CPU_SHARE=auto`): `5,737 slots` (system had only `2.6 GiB` free RAM / `22.1 GiB` commit left, causing 1-step cache shrink from `6,809` → `5,737 slots`), `pre-filled` bandwidth healthy at **8,026–8,051 MB/s** → `ja` **95.21 tok/s**, `p16k` (`--prefill 16384`) **2,811.09 tok/s** (`K:\Strata\bench-results\pr20_ja_matched.log`, `pr20_p16k_matched.log`).
+- **Verdict:** Build & runtime parity confirmed (no WDDM SDMA degradation; `8,051 MB/s` healthy). For a clean 1-var A/B against Step 17 (`6,809 slots`, `118.00 / 4,152 tok/s`), free up host RAM so `6,809 slots` allocate without commit-charge fallback, and test PR #20/#21/#22 target derivative models (`Qwen4-Balanced-Abliterated`, `Qwen4-SC117-UD-IQ4_XS`, `gemma-4-*`, `MiniCPM5-15B-A2.5B`).
+
+### PR #20 New Opt-In Switches — 1-Var A/B & Combo Sweep (`UD-IQ3_S`, `slots=5,737`, 2026-12-07)
+- **Batch 1** (`STRATA_PREFILL_CPU_SHARE=auto`, `K:\Strata\bench-results\pr20_ab_batch1\`, 14/14 `rc=0`, all `p16k` output bit-exact):
+  - `base`: `ja 85.56` / `p16k 2,743.26 tok/s`
+  - **`STRATA_PF_HC_FUSE=1` (ADOPT opt-in):** `p16k` **`3,527.82 tok/s` (+28.6%, `exact=True`)**, `ja 77.50` (-9.4%)
+  - **`STRATA_RDNA_Q6K_V2=1` (ADOPT opt-in):** `ja` **`94.34 tok/s` (+10.3%)**, `p16k 2,770.83` (+1.0%, `exact=True`)
+  - **`STRATA_ZEN5_FAST_POOL=1` (ADOPT opt-in):** `ja` **`91.11 tok/s` (+6.5%)**, `p16k 2,754.88` (+0.4%, `exact=True`)
+  - **`STRATA_QSA_PATTN_W32=1` (ADOPT opt-in):** `ja` **`90.53 tok/s` (+5.8%)**, `p16k 2,788.02` (+1.6%, `exact=True`)
+  - `STRATA_RDNA3_WMMA_SWIZZLE=1` (**REJECT**): `p16k 2,468.01` (**-10.0%**), `ja 88.77`
+  - `STRATA_QWEN4_DRAFT_HEAD2=1` (neutral/slight regression): `ja 84.54` (-1.2%), `p16k 2,751.64`
+- **Batch 2** (`STRATA_PREFILL_CPU_SHARE=0` deterministic, `K:\Strata\bench-results\pr20_ab_batch2\`, 12/12 `rc=0`, all `p16k` output bit-exact):
+  - `base_det`: `ja 80.77` (`exact=True`) / `p16k 2,763.70 tok/s` (`exact=True`)
+  - **`win4_combo` (`STRATA_PF_HC_FUSE=1 STRATA_RDNA_Q6K_V2=1 STRATA_ZEN5_FAST_POOL=1 STRATA_QSA_PATTN_W32=1`) (ADOPT opt-in combo):** `ja` **`93.39 tok/s` (+15.6%)**, `p16k` **`3,649.10 tok/s` (+32.0%, `exact=True`)**
+  - **`STRATA_RDNA_KQ_ALL=1` (ADOPT opt-in):** `ja` **`86.23 tok/s` (+6.8%)**, `p16k 2,797.46` (+1.2%, `exact=True`)
+  - `STRATA_GDN_MMA=1` (prefill-only opt-in): `p16k` **`2,887.41` (+4.5%, `exact=True`)**, `ja 74.28` (-8.0%, `exact=True`)
+  - `STRATA_NATIVE_ROUTER_256=1` (**REJECT**): `ja 74.95` (-7.2%), `p16k 2,709.65` (-2.0%)
+  - `STRATA_HIP_DEQUANT_WIDE=1` (**REJECT**): `ja 78.18` (-3.2%, `exact=True`), `p16k 2,696.83` (-2.4%, `exact=True`)
+
+### PR #20 Windows 11 Regression Root-Cause & `mtp.cpp` Fix (`UD-IQ3_S`, `slots=6,937`, 2026-12-07)
+- **Absolute Benchmark Target (Step 17 `rx7800xt-opt`):** `ja` 32K decode **`118.00 tok/s`** (`wait for rings 11.310 ms`, `mtp 3.134 ms`), `p16k` (`--prefill 16384`) **`4,152.44 tok/s`** (`p16k_16k_occ`: `4,117.59 tok/s`, `p16k_timing`: `GPU timeline 4,060 ms`).
+- **Root Causes Found (Linux-migration assumptions regressing Windows 11 WDDM):**
+  1. **`engine/src/core/mtp.cpp` (`mtp_hip_graph_disabled()`) — FIXED:** PR #20 inherited `STRATA_HIP_GRAPH=0` on `_WIN32` and forced MTP's 1-layer HIP Graph into eager launch (`mtp 3.36 ms → 5.40–6.07 ms/round` and bloated `verify window wait for rings` to `21.43 ms/round`). Changed to explicit opt-in `STRATA_MTP_HIP_GRAPH=0` only (default ON, matching Step 17).
+  2. **Prefill default path (`STRATA_PF_HC_FUSE=0`, `GDN_CHUNKED=0`):** Without `STRATA_PF_HC_FUSE=1` + `STRATA_GDN_CHUNKED=1` + `STRATA_GDN_FUSE_GFX11=1`, `p16k` dropped to `2,720.49 tok/s` (`hc read: down+silu 850 ms`, `inject 691 ms`, `gdn recurrence 423 ms`; `K:\Strata\bench-results\pr20_p16k_timing.log`).
+- **Measured After `mtp.cpp` Fix (`UD-IQ3_S`, `--expert-cache 6150` → `6,937 slots`, 2026-12-07):**
+  - **`p16k` (`--prefill 16384`):**
+    - `pr20_mtpfix_p16k.log` (`Step 17 env + PF_HC_FUSE + GDN_CHUNKED + GDN_FUSE_GFX11 + win4_combo`): **`3,952.89 tok/s`** (chunk-only **`4,116.2 tok/s`**, `mtp 3.593 ms/round`, `p16k` 16-tok decode **`77.38 tok/s`**). Remaining gap vs Step 17 `p16k_16k_occ` (`4,117.59 tok/s`, chunk `3,812.6 ms` = `4,297.1 tok/s`) is **+166.4 ms** inside the 1-chunk prefill (`gdn` +98 ms, `ple` +96 ms, `router+shared` +64 ms, `qsa indexer` +57 ms).
+    - `pr20_p16k_hcfuse_only.log` (`PF_HC_FUSE=1` without `GDN_CHUNKED`/`GDN_FUSE_GFX11`): `3,639.67 tok/s` (chunk `4,333.5 ms`) → confirms `GDN_CHUNKED=1 + GDN_FUSE_GFX11=1` saves **354 ms**.
+    - `pr20_p16k_gdn_mma.log` (`+ STRATA_GDN_MMA=1` on top of `GDN_CHUNKED + GDN_FUSE_GFX11`): `3,822.64 tok/s` (chunk `4,118.1 ms`) → **regresses** vs `3,952.89 tok/s`; do not combine `GDN_MMA` with `GDN_CHUNKED`.
+    - `pr20_p16k_bf16fa.log` (`+ STRATA_RDNA3_BF16_FA=1`): `3,375.91 tok/s` (chunk `4,687.1 ms`, bit-exact) → **REJECT** (-14.6%, keep default OFF).
+    - `pr20_p16k_clean_win.log` (`PF_HC_FUSE + GDN_CHUNKED + GDN_FUSE_GFX11 + DECODE_MEGA_FUSE + QSA_DECODE_PERMLANE + Q8_WAVE + DP4A_K_USE_DSY`): prefill **`3,942.59 tok/s`** (chunk `3,988.4 ms` = `4,106.4 tok/s`, bit-exact), 16-tok decode **`80.60 tok/s`** (beats Step 17 `p16k_timing` `79.98 tok/s`).
+    - `pr20_p16k_clean_nodl.log` (post-download, `5.9 GiB` free RAM, `8,133 MB/s` pre-filled): prefill **`3,966.11 tok/s`** (chunk **`4,130.2 tok/s`**), 16-tok decode **`85.84 tok/s`** (bit-exact). `STRATA_PF_GEMM=0` dropped to `1,629.30 tok/s` (`pr20_p16k_pfgemm0.log`).
+    - `hip_lds_barrier()` → `__syncthreads()` A/B (`pr20_syncthreads_p16k.log` / `pr20_syncthreads_ja.log`): `p16k 3,956.53 tok/s`, `ja 104.38 tok/s` (`wait for rings 13.014 ms`) — **neutral** (reverted; WGP-safe `hip_lds_barrier()` kept).
+  - **`ja` (32K, 256 tokens, `--prefill 8192`):**
+    - `pr20_mtpfix_ja_base.log` (Step 17 env): **`99.35 tok/s`** (`wait for rings 14.013 ms/round`, **`mtp 2.962 ms/round`** [faster than Step 17's `3.134 ms`], **`pool 1.104 ms/round`** [faster than Step 17's `1.441 ms`]).
+    - `pr20_mtpfix_ja_vdh.log` (`+ STRATA_VERIFY_DEVICE_HITS=1`): **`100.87 tok/s`** (`wait for rings 13.496 ms/round`, `mtp 2.999 ms/round`, `pool 1.230 ms/round`).
+    - `pr20_mtpfix_ja_step16.log` (`+ Q8_WAVE=1 + DP4A_K_USE_DSY=1`): **`101.08 tok/s`** (`wait for rings 13.395 ms/round`, `mtp 3.042 ms`, `pool 1.053 ms`).
+    - `pr20_mtpfix_ja_megafuse.log` (`+ STRATA_DECODE_MEGA_FUSE=1`): `99.05 tok/s` (lower acceptance 0.438), **`wait for rings 12.949 ms/round`** (**-0.45 ms/round**), `MTP prompt 38.4 ms`.
+    - `pr20_mtpfix_ja_phase_d.log` (`+ GDN_VERIFY_RDNA3=1 + ZERO_SYNC_DECODE=1 + ZERO_COPY_MOE_MAILBOX=1`): `98.53 tok/s` (`wait for rings 12.965 ms/round`, neutral vs `MEGA_FUSE` alone).
+    - **`pr20_mtpfix_ja_permlane.log` (`+ STRATA_DECODE_MEGA_FUSE=1 + STRATA_QSA_DECODE_PERMLANE=1`) — ADOPT opt-in:** **`106.85 tok/s`** (`2,395.8 ms`, matches Step 17 `ja_r1` `107.29 tok/s`!), `wait for rings 13.016 ms/round`, **`pool 1.009 ms/round`** (-30% vs Step 17), **`mtp 3.095 ms/round`**, **`MTP prompt 38.2 ms`**.
+    - `pr20_mtpfix_ja_opt.log` (`+ RDNA_Q6K_V2 + ZEN5_FAST_POOL + QSA_PATTN_W32 + RDNA_KQ_ALL`): `93.02 tok/s` (`wait for rings 14.178 ms/round`, acceptance `0.450` vs `0.502`).
+  - **PR #20 Derived Model Stack (`D:\Models\Qwen4-35B-A3B-PR20`, `SC117 GSQ-RCO IQ3_XXS + PLE Q5_1 + LPFchan LoRA`, 2026-12-07):**
+    - Converted `qwen4-35b-a3b-multilingual-fix.gguf` → `.lhl` (`rank=37, 17.67 MiB`), split `trunk40` GGUF, and built `pack-iq3xxs` (`0.63 GiB` compat-bf16, experts/PLE native).
+    - **Head-to-head vs `UD-IQ3_S` (same `strata.exe` binary & winning env, default `2560 MiB` reserve → `7,047–7,082 slots` in only `7.72–7.76 GiB` VRAM, `pre-filled 8,484 MB/s`):**
+      - `pr20_iq3xxs_pleq5_ja_nolora.log` (**NO LoRA**): `ja` 32K decode **`109.40 tok/s`** (`2,340.0 ms` — **beats `UD-IQ3_S` `104.38–106.85 tok/s` and Step 17 `ja_r1` `107.29 tok/s`!**), `pool` **`0.765 ms/round`**, `mtp` `3.099 ms/round`, `wait for rings` `13.287 ms/round`.
+      - `pr20_iq3xxs_pleq5_ja_lora.log` (**WITH LPFchan LoRA, old CPU path**): `ja` 32K decode dropped to `44.46 tok/s` (`5,757.9 ms`, **+25.8 ms/round** PCIe+CPU overhead).
+      - **`pr20_iq3xxs_gpulora_ja.log` / `pr20_iq3xxs_gpulora_512_ja.log` / `pr20_iq3xxs_gpulora_512_p16k.log` (NEW Native GPU LoRA kernel in `verify_kernels.cu` + `verify.cpp`, `backend=GPU`) — ADOPTED:**
+        - `ja` 32K decode (default reserve, `7,053 slots`): `44.46` → **`88.89 tok/s`** (**+2.00x**)
+        - `ja` 32K decode (`--vram-reserve-mib 512`, `7,223 slots`): **`95.58 tok/s`** (**+2.15x**, `pool` **`0.694 ms/round`**, `mtp` **`2.973 ms/round`**)
+        - **`pr20_iq3xxs_7650_*` (`--expert-cache 7650` → `8,768 slots` / `9.63 GiB` VRAM = 85.6% resident, safely under `14,848 MiB` cap):**
+          - `ja` 32K decode (NO LoRA): **`108.02 tok/s`** (`pool` **`0.275 ms/round`**, 0.10 CPU experts/layer)
+          - `ja` 32K decode (**WITH GPU LoRA**): **`103.85 tok/s`** (**+2.34x** vs 44.46 CPU LoRA, `pool` **`0.325 ms/round`**, `mtp` **`2.999 ms/round`**)
+          - `p16k` (`--prefill 16384`, **WITH GPU LoRA**): prefill **`3,904.19 tok/s`** (chunk **`4,092.4 tok/s`**), 16-tok decode **`85.49 tok/s`** (`pool` `4.60 → 2.22 ms/round`).

@@ -299,7 +299,7 @@ struct Wave32ArgMax {
     int   idx = 0;
 };
 
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIPCC__)
 STRATA_PHOTON_HIP_DEV __forceinline__ float wave32_butterfly_sum_f32(
         float val, uint32_t active_mask = kWave32FullMask) noexcept {
     (void)active_mask;
