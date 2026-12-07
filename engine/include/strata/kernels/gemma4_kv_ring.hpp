@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_KERNELS_GEMMA4_KV_RING_HPP
+#define STRATA_KERNELS_GEMMA4_KV_RING_HPP
 
 // Opt-in Gemma 4 (26B-A4B MoE, 12B Unified, E4B, E2B) KV Ring, Compact Global K=V Cache,
 // and E4B/E2B Cross-Layer KV Sharing.
@@ -17,6 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#include "strata/common/rx7800xt_kv_tiered_pager.hpp"
+#include "strata/common/photon_r_kv_cleanroom.hpp"
 
 namespace strata {
 namespace kernels {
@@ -246,6 +250,104 @@ struct Rdna3Head512TileConfig {
     }
 };
 
+// ---------------------------------------------------------------------------
+// RX 7800 XT 3-Tier KV Pager & PHOTON-R Cleanroom Wiring (Opt-in, Default OFF)
+// ---------------------------------------------------------------------------
+// Enforces ModelKvConstraintPolicy::for_gemma4_global_d512() (strictly
+// disallowing Q4_0 and K8V4 on D=512 global layers) and gates tiered paging
+// behind is_rx7800xt_kv_pager_enabled() so default-OFF paths have Delta-KLD = 0.0.
+
+static_assert(
+    !strata::common::ModelKvConstraintPolicy::for_gemma4_global_d512().is_precision_allowed(
+        strata::common::KvPrecision::Q4_0),
+    "Gemma 4 Global D=512 must strictly disallow Q4_0");
+static_assert(
+    !strata::common::ModelKvConstraintPolicy::for_gemma4_global_d512().is_precision_allowed(
+        strata::common::KvPrecision::K8V4),
+    "Gemma 4 Global D=512 must strictly disallow K8V4");
+
+inline bool is_gemma4_tiered_pager_enabled() noexcept {
+    return strata::common::is_rx7800xt_kv_pager_enabled();
+}
+
+constexpr strata::common::ModelKvConstraintPolicy make_gemma4_global_d512_kv_policy(
+    const Gemma4Geometry& g) noexcept {
+    const uint32_t owned_global = CrossLayerKvShareMap::owned_global_layers(g);
+    const uint32_t compact_stride =
+        g.k_eq_v_global ? CompactGlobalKVRow::kCompactStride : (2u * g.head_dim_global);
+    return strata::common::ModelKvConstraintPolicy::for_gemma4_global_d512(
+        owned_global, g.n_head_kv_global, compact_stride);
+}
+
+constexpr strata::common::ModelKvConstraintPolicy make_gemma4_swa_kv_policy(
+    const Gemma4Geometry& g) noexcept {
+    const uint32_t owned_swa = CrossLayerKvShareMap::owned_swa_layers(g);
+    return strata::common::ModelKvConstraintPolicy::for_gemma4_swa(
+        owned_swa, g.n_head_kv_swa, g.head_dim_swa, g.swa_window);
+}
+
+constexpr bool is_gemma4_global_d512_precision_allowed(
+    strata::common::KvPrecision precision,
+    const Gemma4Geometry& g = make_gemma4_26b_a4b_geometry()) noexcept {
+    return make_gemma4_global_d512_kv_policy(g).is_precision_allowed(precision);
+}
+
+constexpr strata::common::KvPrecision sanitize_gemma4_global_d512_precision(
+    strata::common::KvPrecision requested,
+    const Gemma4Geometry& g = make_gemma4_26b_a4b_geometry()) noexcept {
+    return make_gemma4_global_d512_kv_policy(g).sanitize_precision(requested);
+}
+
+struct Gemma4TieredKvRuntime {
+    static bool is_pager_active() noexcept {
+        return strata::common::is_rx7800xt_kv_pager_enabled();
+    }
+
+    static bool is_photon_active() noexcept {
+        return strata::common::photon_kv_enabled();
+    }
+
+    static strata::common::PhotonKvGuardStatus check_cleanroom_guard(
+        const strata::common::PhotonKvConfig& cfg = {}) noexcept {
+        if (!is_pager_active() && !cfg.force_enable) {
+            return strata::common::PhotonKvGuardStatus{false, 0.0, 0};
+        }
+        return strata::common::check_photon_kv_guard(cfg);
+    }
+
+    static constexpr strata::common::RopeDcParams make_global_prope_dc_params(
+        const Gemma4Geometry& g) noexcept {
+        strata::common::RopeDcParams params{};
+        params.head_dim = g.head_dim_global;
+        params.rope_dim = g.global_rot_dim;
+        params.theta_base = static_cast<double>(g.rope_theta_global);
+        params.yarn_scale = 1.0;
+        params.yarn_mscale = 1.0;
+        params.mode = strata::common::RopeMode::Partial;
+        return params;
+    }
+
+    static strata::common::TieredKvPageTable make_global_d512_page_table(
+        const Gemma4Geometry& g,
+        uint64_t tier1_vram_bytes = 0ULL,
+        strata::common::HostPlatform plat = strata::common::default_host_platform()) noexcept {
+        return strata::common::TieredKvPageTable(
+            make_gemma4_global_d512_kv_policy(g),
+            strata::common::TieredKvBudget::for_platform(tier1_vram_bytes, plat));
+    }
+
+    static strata::common::TieredKvPageTable make_swa_page_table(
+        const Gemma4Geometry& g,
+        uint64_t tier1_vram_bytes = 0ULL,
+        strata::common::HostPlatform plat = strata::common::default_host_platform()) noexcept {
+        return strata::common::TieredKvPageTable(
+            make_gemma4_swa_kv_policy(g),
+            strata::common::TieredKvBudget::for_platform(tier1_vram_bytes, plat));
+    }
+};
+
 }  // namespace gemma4
 }  // namespace kernels
 }  // namespace strata
+
+#endif  // STRATA_KERNELS_GEMMA4_KV_RING_HPP

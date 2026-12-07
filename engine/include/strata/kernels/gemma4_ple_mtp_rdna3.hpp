@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_KERNELS_GEMMA4_PLE_MTP_RDNA3_HPP
+#define STRATA_KERNELS_GEMMA4_PLE_MTP_RDNA3_HPP
 
 // Opt-in RDNA3 (gfx1101) Per-Layer Embeddings (PLE) Fusion & 4-Layer G-MTP Speculative
 // Decoding Contracts for Gemma 4 (26B-A4B, 12B Unified, E4B, E2B).
@@ -7,25 +8,47 @@
 //   - STRATA_GEMMA4_PLE_FUSE=1 : Single-launch per-layer PLE megakernel (E4B/E2B)
 //   - STRATA_GEMMA4_MTP_OPT=1  : 4-layer G-MTP clustered vocab + adaptive draft length guard
 
+#include "strata/common/adaptive_spec_controller.hpp"
+#include "strata/common/rx7800xt_os_mem_guard.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace strata {
 namespace kernels {
 namespace gemma4 {
 
-inline bool is_gemma4_ple_fuse_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GEMMA4_PLE_FUSE");
+inline bool gemma4_env_flag_is_one(const char* name) noexcept {
+#if defined(_WIN32) && defined(_MSC_VER)
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
+    const bool on = (buf[0] == '1' && buf[1] == '\0');
+    std::free(buf);
+    return on;
+#else
+    const char* env = std::getenv(name);
     return env != nullptr && env[0] == '1' && env[1] == '\0';
+#endif
+}
+
+inline bool is_gemma4_ple_fuse_enabled() noexcept {
+    return gemma4_env_flag_is_one("STRATA_GEMMA4_PLE_FUSE");
 }
 
 inline bool is_gemma4_mtp_opt_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GEMMA4_MTP_OPT");
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    return gemma4_env_flag_is_one("STRATA_GEMMA4_MTP_OPT");
 }
+
+enum class GemmaNextSpecKind : uint8_t {
+    kGemma4Mtp = 0,
+    kGemmaNextEagle3 = 1,
+    kGemmaNextMultiHeadMtp = 2,
+};
 
 enum class Gemma4Variant : uint8_t {
     k26BA4B = 0,
@@ -183,8 +206,155 @@ struct Gemma4MtpPolicy {
         const bool graph_ok = !rocwmma_fa_enabled && !(variant == Gemma4Variant::k26BA4B && cpu_moe_offload);
         return Gemma4MtpPolicy{variant, 4u, d_draft, true, is_edge, n_draft, graph_ok};
     }
+
+    static constexpr int resolve_spec_window(
+        Gemma4Variant variant,
+        bool cpu_moe_offload,
+        bool rocwmma_fa_enabled,
+        int64_t max_output_tokens,
+        int requested_spec,
+        GemmaNextSpecKind kind = GemmaNextSpecKind::kGemma4Mtp) noexcept {
+        if (max_output_tokens >= 0 && max_output_tokens <= 16) return 1;
+        const uint32_t cap_u32 = resolve(
+            variant, cpu_moe_offload, rocwmma_fa_enabled,
+            max_output_tokens > 0 ? static_cast<uint32_t>(max_output_tokens) : 512u).recommended_draft_n;
+        const int base_cap = static_cast<int>(cap_u32);
+        const int cap = (kind == GemmaNextSpecKind::kGemmaNextEagle3 && !cpu_moe_offload)
+                            ? ((base_cap > 4) ? base_cap : 4)
+                            : base_cap;
+        if (cap <= 0) return 1;
+        const int hi = (cap > 2) ? cap : 2;
+        if (requested_spec < 1) return 1;
+        return (requested_spec > hi) ? hi : requested_spec;
+    }
+};
+
+// 3. Common Adaptive Speculative & OS Memory Guard Bridges (Default-OFF)
+inline strata::common::AdaptiveDraftWidthController make_gemma4_adaptive_draft_controller(
+    bool cpu_moe_offload = false) noexcept {
+    auto ctrl = strata::common::AdaptiveDraftWidthController::for_family(
+        strata::common::SpecModelFamily::Gemma4GMtp);
+    if (cpu_moe_offload) {
+        ctrl.set_ram_spill(true, false);
+    }
+    return ctrl;
+}
+
+inline strata::common::PhaseAwareTempController make_gemma4_phase_temp_controller(
+    strata::common::PhaseTempConfig cfg = {}) noexcept {
+    return strata::common::PhaseAwareTempController(cfg);
+}
+
+inline strata::common::LinuxColdRegionAdviceResult advise_gemma4_ple_cold_region(
+    void* addr,
+    size_t len,
+    PleResidencyMode residency = PleResidencyMode::kHostRam2MiBThp,
+    bool try_mlock = false,
+    bool force_enable = false) noexcept {
+    if (residency != PleResidencyMode::kHostRam2MiBThp) {
+        return strata::common::LinuxColdRegionAdviceResult{};
+    }
+    if (!force_enable && !is_gemma4_ple_fuse_enabled() &&
+        !strata::common::is_rx7800xt_os_tune_enabled()) {
+        return strata::common::LinuxColdRegionAdviceResult{};
+    }
+    if (strata::common::is_strict_zero_ssd_enabled() &&
+        !strata::common::verify_swap_used_zero()) {
+        return strata::common::LinuxColdRegionAdviceResult{};
+    }
+    return strata::common::advise_linux_cold_region(addr, len, try_mlock);
+}
+
+inline int bound_gemma4_mtp_accepted(
+    const strata::common::PhaseAwareTempController& temp_ctrl,
+    int proposed_accepted,
+    bool phase_transition_occurred,
+    int transition_index,
+    bool force_enable = false) noexcept {
+    if (!force_enable && !is_gemma4_mtp_opt_enabled() &&
+        !strata::common::is_phase_aware_sampling_enabled()) {
+        return std::max(0, proposed_accepted);
+    }
+    return temp_ctrl.bound_accepted(
+        proposed_accepted, phase_transition_occurred, transition_index);
+}
+
+inline int bound_gemma4_mtp_accepted(
+    const strata::common::PhaseAwareTempController& temp_ctrl,
+    int proposed_accepted,
+    const std::vector<int32_t>& draft_tokens,
+    bool force_enable = false) noexcept {
+    if (!force_enable && !is_gemma4_mtp_opt_enabled() &&
+        !strata::common::is_phase_aware_sampling_enabled()) {
+        return std::min(std::max(0, proposed_accepted),
+                        static_cast<int>(draft_tokens.size()));
+    }
+    return temp_ctrl.bound_accepted(proposed_accepted, draft_tokens);
+}
+
+struct Gemma4MtpRuntimeController {
+    strata::common::AdaptiveDraftWidthController draft_ctrl =
+        make_gemma4_adaptive_draft_controller(false);
+    strata::common::PhaseAwareTempController temp_ctrl{};
+
+    static Gemma4MtpRuntimeController create(
+        bool cpu_moe_offload = false,
+        strata::common::PhaseTempConfig temp_cfg = {}) noexcept {
+        Gemma4MtpRuntimeController out;
+        out.draft_ctrl = make_gemma4_adaptive_draft_controller(cpu_moe_offload);
+        out.temp_ctrl = make_gemma4_phase_temp_controller(temp_cfg);
+        return out;
+    }
+
+    bool is_enabled() const noexcept {
+        return is_gemma4_mtp_opt_enabled() ||
+               strata::common::is_adaptive_spec_enabled();
+    }
+
+    int select_draft_width(
+        Gemma4Variant variant,
+        bool cpu_moe_offload,
+        bool rocwmma_fa_enabled,
+        int64_t max_output_tokens,
+        int remaining_tokens = -1,
+        GemmaNextSpecKind kind = GemmaNextSpecKind::kGemma4Mtp,
+        bool force_enable = false) const noexcept {
+        if (!force_enable && !is_enabled()) {
+            return 0;
+        }
+        const int max_new_int =
+            (max_output_tokens < 0)
+                ? 512
+                : static_cast<int>(std::min<int64_t>(
+                      max_output_tokens,
+                      static_cast<int64_t>(std::numeric_limits<int>::max())));
+        const int adaptive_n = draft_ctrl.select_draft_width(max_new_int, remaining_tokens);
+        if (adaptive_n <= 0) {
+            return 0;
+        }
+        const int policy_cap = Gemma4MtpPolicy::resolve_spec_window(
+            variant, cpu_moe_offload, rocwmma_fa_enabled, max_output_tokens, adaptive_n, kind);
+        return std::min(adaptive_n, policy_cap);
+    }
+
+    int observe_and_bound(
+        int proposed_accepted,
+        int drafted,
+        const std::vector<int32_t>& draft_tokens,
+        bool force_enable = false) noexcept {
+        if (!force_enable && !is_enabled()) {
+            return std::min(std::max(0, proposed_accepted),
+                            static_cast<int>(draft_tokens.size()));
+        }
+        const int bounded = bound_gemma4_mtp_accepted(
+            temp_ctrl, proposed_accepted, draft_tokens, force_enable);
+        draft_ctrl.observe(bounded, drafted);
+        return bounded;
+    }
 };
 
 }  // namespace gemma4
 }  // namespace kernels
 }  // namespace strata
+
+#endif  // STRATA_KERNELS_GEMMA4_PLE_MTP_RDNA3_HPP

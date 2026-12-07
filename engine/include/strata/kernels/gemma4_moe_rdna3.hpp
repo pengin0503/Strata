@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_KERNELS_GEMMA4_MOE_RDNA3_HPP
+#define STRATA_KERNELS_GEMMA4_MOE_RDNA3_HPP
 
 // Opt-in RDNA3 (RX 7800 XT, gfx1101, 60 CUs, 64 MiB MALL, 16 GB VRAM) MoE optimization
 // contracts, planners, and host-verifiable references for Gemma 4 26B-A4B MoE.
@@ -19,23 +20,38 @@
 #include <numeric>
 #include <vector>
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/zen5_hybrid_scheduler.hpp"
+
 namespace strata {
 namespace kernels {
 namespace gemma4 {
 
-inline bool is_gemma4_moe_rdna3_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GEMMA4_MOE_RDNA3");
+inline bool gemma4_moe_env_flag_is_one(const char* name) noexcept {
+#if defined(_WIN32) && defined(_MSC_VER)
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
+    const bool on = (buf[0] == '1' && buf[1] == '\0');
+    std::free(buf);
+    return on;
+#else
+    const char* env = std::getenv(name);
     return env != nullptr && env[0] == '1' && env[1] == '\0';
+#endif
+}
+
+inline bool is_gemma4_moe_rdna3_enabled() noexcept {
+    return gemma4_moe_env_flag_is_one("STRATA_GEMMA4_MOE_RDNA3");
 }
 
 inline bool is_gemma4_moe_dual_stream_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GEMMA4_MOE_DUAL_STREAM");
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    return gemma4_moe_env_flag_is_one("STRATA_GEMMA4_MOE_DUAL_STREAM") ||
+           strata::common::is_dual_stream_enabled();
 }
 
 inline bool is_gemma4_moe_nt_mall_enabled() noexcept {
-    const char* env = std::getenv("STRATA_GEMMA4_MOE_NT_MALL");
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    return strata::common::is_nt_mall_enabled(strata::common::Rdna3ModelFamily::Gemma4);
 }
 
 struct Gemma4Moe26BGeometry {
@@ -45,10 +61,12 @@ struct Gemma4Moe26BGeometry {
     static constexpr uint32_t kTopK = 8u;
     static constexpr uint32_t kFfExp = 704u;         // 22 * 32 (exact Wave32 multiple, zero tail)
     static constexpr uint32_t kFfDense = 2112u;      // 66 * 32 parallel dense FFN
-    static constexpr uint32_t kGfx1101Cus = 60u;
-    static constexpr uint32_t kGfx1101WaveSize = 32u;
-    static constexpr uint32_t kGfx1101MallMiB = 64u;
-    static constexpr uint32_t kMaxVgprPerThread = 64u;  // Guardrail against #32229 80-VGPR cliff
+    static constexpr uint32_t kGfx1101Cus = strata::common::Gfx1101HardwareSpec::kNumCus;
+    static constexpr uint32_t kGfx1101WaveSize = strata::common::Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t kGfx1101MallMiB =
+        static_cast<uint32_t>(strata::common::Gfx1101HardwareSpec::kMallBytes / (1024ULL * 1024ULL));
+    static constexpr uint32_t kMaxVgprPerThread =
+        strata::common::Gfx1101HardwareSpec::kMaxVgprsPerThreadGuardrail;  // Guardrail against #32229 80-VGPR cliff
 
     static constexpr bool is_wave32_tail_free() noexcept {
         return (kEmbd % kGfx1101WaveSize == 0u) &&
@@ -98,10 +116,43 @@ struct MallLoadModifiers {
 };
 
 constexpr MallLoadModifiers resolve_gfx1101_mall_policy(MallCacheRole role, bool nt_mall_enabled) noexcept {
-    if (nt_mall_enabled && role == MallCacheRole::kRoutedExpertWeights) {
-        return MallLoadModifiers{true, true};
+    strata::common::MallTensorClass tensor_class = strata::common::MallTensorClass::KvCache;
+    switch (role) {
+        case MallCacheRole::kRoutedExpertWeights:
+            tensor_class = strata::common::MallTensorClass::ColdRoutedMoeExpert;
+            break;
+        case MallCacheRole::kRouterFp32Weights:
+            tensor_class = strata::common::MallTensorClass::RouterWeight;
+            break;
+        case MallCacheRole::kParallelDenseFfn:
+            tensor_class = strata::common::MallTensorClass::DenseWeight;
+            break;
+        case MallCacheRole::kActivationsAndKv:
+        default:
+            tensor_class = strata::common::MallTensorClass::KvCache;
+            break;
     }
-    return MallLoadModifiers{false, false};
+    const strata::common::MallCachePolicy policy =
+        strata::common::MallWorkingSetPlan::classify_tensor_policy(tensor_class, 0u, nt_mall_enabled);
+    const strata::common::MallCacheHint hint = strata::common::cache_hint_for(policy);
+    return MallLoadModifiers{hint.slc != 0u, hint.dlc != 0u};
+}
+
+inline constexpr strata::common::MallWorkingSetPlan build_gemma4_mall_working_set_plan(
+    uint64_t dense_bytes,
+    uint64_t cold_routed_expert_bytes,
+    uint64_t kv_bytes,
+    uint32_t seq_kv_len,
+    bool nt_mall_enabled) noexcept {
+    return strata::common::MallWorkingSetPlan::build(
+        dense_bytes,
+        0ULL,
+        Gemma4Moe26BGeometry::router_fp32_total_bytes(),
+        0ULL,
+        cold_routed_expert_bytes,
+        kv_bytes,
+        seq_kv_len,
+        nt_mall_enabled);
 }
 
 // 3. Fused Top-8 Wave32 Router + GeGLU Host Reference & Occupancy Plan
@@ -215,3 +266,5 @@ struct Gemma4MoeCacheBudget {
 }  // namespace gemma4
 }  // namespace kernels
 }  // namespace strata
+
+#endif // STRATA_KERNELS_GEMMA4_MOE_RDNA3_HPP
