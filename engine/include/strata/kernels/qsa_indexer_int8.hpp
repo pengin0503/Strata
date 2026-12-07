@@ -1,23 +1,30 @@
-// engine/include/strata/kernels/qsa_indexer_int8.hpp (PR #14 Package C, hardened in PR #19 Wave 2)
+// engine/include/strata/kernels/qsa_indexer_int8.hpp (PR #14 Package C, hardened in PR #19 Wave 2 & Wave T1)
 // QSA Indexer INT8 Quantization (per-block FP16/FP32 scale) + Two-Pass Exact Top-K Rescore.
 //
-// Motivation (1M context on RX 7800 XT, Safe HIP Cap = 14848 MiB / 14.50 GiB):
-//   - Qwen4-35B-A3B has 10 QSA layers, idx_dim = 128, idx_block = 4 (262,144 blocks/layer at 1M).
-//   - FP32 idx_pooled: 10 * 262,144 * 512 B = 1,280.0 MiB (1.25 GiB).
-//   - INT8 + per-block FP16 scale (130 B/block): 10 * 262,144 * 130 B = 325.0 MiB (-955.0 MiB).
-//   - INT8 + per-block FP32 scale (132 B/block): 10 * 262,144 * 132 B = 330.0 MiB (-950.0 MiB).
+// Motivation (RX 7800 XT, Safe HIP Cap = 14848 MiB / 14.50 GiB, Qwen4-35B-A3B 10 QSA layers):
+//   - idx_dim = 128, idx_block = 4.
+//   - 256K context (65,536 blocks/layer):
+//       * FP32 idx_pooled (512 B/block):          10 * 65,536 * 512 B = 320.00 MiB
+//       * INT8 + FP16 scale (130 B/block):        10 * 65,536 * 130 B =  81.25 MiB (-238.75 MiB VRAM freed)
+//       * INT8 + FP32 scale (132 B/block):        10 * 65,536 * 132 B =  82.50 MiB (-237.50 MiB VRAM freed)
+//   - 1M context (262,144 blocks/layer):
+//       * FP32 idx_pooled (512 B/block):          10 * 262,144 * 512 B = 1,280.0 MiB (1.25 GiB)
+//       * INT8 + FP16 scale (130 B/block):        10 * 262,144 * 130 B =   325.0 MiB (-955.0 MiB VRAM freed)
+//       * INT8 + FP32 scale (132 B/block):        10 * 262,144 * 132 B =   330.0 MiB (-950.0 MiB VRAM freed)
 //
 // Exactness guarantee (Delta-KLD = 0):
-//   - Pass 1 scores all blocks in INT8 and computes a rigorous per-block error bound `eps[b]`
-//     using ceiling-rounded per-block scale (eliminating clipping error) and Cauchy-Schwarz / L1
-//     enclosure: |S_fp32(b) - S_int8(b)| <= eps[b].
-//   - Any block with non-finite values (NaN/Inf) or scale exceeding FP16 finite range receives
-//     +Inf scale/error bound, forcing inclusion in Pass 2 exact FP32 rescore.
-//   - Candidate set takes top-(K + margin) coarse blocks plus any block whose upper bound
-//     `S_int8(b) + eps[b]` reaches or exceeds the K-th largest lower bound `S_int8 - eps`.
-//   - Pass 2 rescores ONLY the candidate blocks in exact FP32 (matching `qsa_select.cu`
-//     `sum_h relu(dot(q_h, k))` and `order_key` tie-breaking by lowest block index).
-//   - Therefore, the selected Top-K block set and ordering are 100% identical to full FP32.
+//   - When OFF (default): caller uses FP32 path directly (Delta-KLD = 0.0).
+//   - When ON (`STRATA_QSA_INDEXER_INT8=1`):
+//     * Pass 1 scores all blocks in INT8 and computes a rigorous per-block error bound `eps[b]`
+//       using ceiling-rounded, subnormal-clamped per-block scale (eliminating clipping error and
+//       GPU FTZ/DAZ flush-to-zero) and Cauchy-Schwarz / L1 enclosure: |S_fp32(b) - S_int8(b)| <= eps[b].
+//     * Any block with non-finite values (NaN/Inf), negative scale, or scale exceeding FP16 finite
+//       range receives +Inf scale/error bound, forcing inclusion in Pass 2 exact FP32 rescore.
+//     * Candidate set takes top-(K + margin) coarse blocks plus any block whose upper bound
+//       `S_int8(b) + eps[b]` reaches or exceeds the K-th largest lower bound `S_int8 - eps`.
+//     * Pass 2 rescores ONLY the candidate blocks in exact FP32 (matching `qsa_select.cu`
+//       `sum_h relu(dot(q_h, k))` and `order_key` tie-breaking by lowest block index).
+//     * Therefore, the selected Top-K block set and ordering are 100% identical to full FP32.
 //
 // Strictly header-only, opt-in default OFF (`STRATA_QSA_INDEXER_INT8=1`), zero `ink_*` changes.
 #pragma once
@@ -51,15 +58,26 @@ inline constexpr uint64_t kBlockBytesFp32     = static_cast<uint64_t>(kIdxDim) *
 inline constexpr uint64_t kBlockBytesInt8Fp16 = static_cast<uint64_t>(kIdxDim) + 2u;             // 130 B
 inline constexpr uint64_t kBlockBytesInt8Fp32 = static_cast<uint64_t>(kIdxDim) + 4u;             // 132 B
 
+// IEEE-754 normal-range scale bounds (subnormal floor prevents GPU FTZ flush-to-zero and 1/scale overflow)
+inline constexpr uint16_t kFp16PosInfBits     = 0x7C00u;
+inline constexpr uint16_t kFp16MaxFiniteBits  = 0x7BFFu;  // 65504.0f
+inline constexpr uint16_t kFp16MinNormalBits  = 0x0400u;  // 2^-14 = 6.103515625e-5f
+inline constexpr float    kFp16MaxFiniteValue = 65504.0f;
+inline constexpr float    kFp16MinNormalValue = 6.103515625e-5f;         // 2^-14
+inline constexpr float    kFp32MinNormalScale = 1.1754943508222875e-38f; // FLT_MIN (2^-126)
+
 // Opt-in runtime toggle (default OFF)
+inline bool qsa_indexer_int8_env_enabled(const char* env_val) noexcept {
+    return env_val != nullptr && std::strcmp(env_val, "1") == 0;
+}
+
 inline bool qsa_indexer_int8_enabled() noexcept {
-    const char* env = std::getenv("STRATA_QSA_INDEXER_INT8");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return qsa_indexer_int8_env_enabled(std::getenv("STRATA_QSA_INDEXER_INT8"));
 }
 
 struct QsaIndexerInt8Config {
-    bool enabled          = false;  // Opt-in default OFF
-    bool use_fp16_scale   = true;   // true: 130 B/block (-955 MiB @ 1M/10L); false: 132 B/block (-950 MiB)
+    bool enabled          = false;  // Opt-in default OFF (Delta-KLD = 0.0 when off)
+    bool use_fp16_scale   = true;   // true: 130 B/block (-238.75 MiB @ 256K / -955 MiB @ 1M); false: 132 B/block
     bool exact_two_pass   = true;   // Enforce rigorous error-bound closure for 100% FP32 Top-K parity
     int64_t coarse_margin = 128;    // Minimum extra candidates beyond top_k for Pass 2 FP32 rescore
 };
@@ -83,12 +101,12 @@ inline QsaIndexerInt8Config qsa_indexer_int8_config_from_env() noexcept {
 #pragma pack(push, 1)
 struct QsaIdxBlockInt8Fp16 {
     int8_t   q[kIdxDim];
-    uint16_t scale_fp16;  // IEEE-754 binary16 scale (rounded up so |k_i| <= 127 * scale)
+    uint16_t scale_fp16;  // IEEE-754 binary16 scale (ceiling-rounded normal, or 0, or +Inf sentinel)
 };
 
 struct QsaIdxBlockInt8Fp32 {
     int8_t q[kIdxDim];
-    float  scale_fp32;    // IEEE-754 binary32 scale
+    float  scale_fp32;    // IEEE-754 binary32 scale (normal >= FLT_MIN, or 0.0f, or +Inf sentinel)
 };
 #pragma pack(pop)
 
@@ -116,6 +134,13 @@ inline constexpr uint64_t idx_pooled_int8_bytes(int64_t n_qsa_layers,
                ? static_cast<uint64_t>(n_qsa_layers) * static_cast<uint64_t>(n_blocks) *
                      (fp16_scale ? kBlockBytesInt8Fp16 : kBlockBytesInt8Fp32)
                : 0u;
+}
+
+inline constexpr uint64_t idx_pooled_vram_saved_bytes(int64_t n_qsa_layers,
+                                                      int64_t n_blocks,
+                                                      bool fp16_scale = true) noexcept {
+    return idx_pooled_fp32_bytes(n_qsa_layers, n_blocks) -
+           idx_pooled_int8_bytes(n_qsa_layers, n_blocks, fp16_scale);
 }
 
 // Portable IEEE-754 FP16 <-> FP32 conversion (zero external dependencies)
@@ -198,13 +223,19 @@ STRATA_IDX8_HD inline uint16_t fp32_to_fp16_rne(float f) noexcept {
     return static_cast<uint16_t>(sign | (h_exp << 10) | q);
 }
 
-// Ceiling-rounded non-negative FP32 -> FP16: guarantees fp16_to_fp32(result) >= x (for finite x >= 0).
-// Returns +Inf (0x7C00u) when x is non-finite or exceeds max finite FP16 (65504.0f) so Pass 2 exact rescore runs.
+// Ceiling-rounded non-negative FP32 -> FP16 with subnormal/NaN/Inf clamping:
+//   - Non-finite (NaN / +-Inf) or > 65504.0f -> +Inf (0x7C00u) sentinel so Pass 2 exact rescore runs.
+//   - <= 0.0f -> 0x0000u.
+//   - Positive subnormal range (0 < x <= 2^-14) -> clamped up to min normal FP16 (0x0400u = 2^-14),
+//     preventing GPU FTZ flush-to-zero while preserving fp16_to_fp32(result) >= x.
+//   - Normal range -> ceiling-rounded so fp16_to_fp32(result) >= x always holds.
 STRATA_IDX8_HD inline uint16_t fp32_to_fp16_ceil_nonneg(float x) noexcept {
-    if (!std::isfinite(x) || x > 65504.0f) return 0x7C00u;
+    if (!std::isfinite(x) || x > kFp16MaxFiniteValue) return kFp16PosInfBits;
     if (!(x > 0.0f)) return 0u;
+    if (x <= kFp16MinNormalValue) return kFp16MinNormalBits;
     uint16_t h = fp32_to_fp16_rne(x);
-    if (h < 0x7BFFu && fp16_to_fp32(h) < x) {
+    if (h < kFp16MinNormalBits) h = kFp16MinNormalBits;
+    if (h < kFp16MaxFiniteBits && fp16_to_fp32(h) < x) {
         ++h;
     }
     return h;
@@ -258,11 +289,11 @@ STRATA_IDX8_HD inline void quantize_idx_block_int8_fp16(const float* src_128,
     bool has_nonfinite = false;
     const float max_abs = detail::scan_max_abs_128(src_128, has_nonfinite);
     if (has_nonfinite) {
-        dst.scale_fp16 = 0x7C00u;  // +Inf sentinel -> forces Pass 2 exact FP32 rescore
+        dst.scale_fp16 = kFp16PosInfBits;  // +Inf sentinel -> forces Pass 2 exact FP32 rescore
         detail::zero_q_128(dst.q);
         return;
     }
-    if (max_abs <= 0.0f) {
+    if (!(max_abs > 0.0f)) {
         dst.scale_fp16 = 0u;
         detail::zero_q_128(dst.q);
         return;
@@ -287,18 +318,23 @@ STRATA_IDX8_HD inline void quantize_idx_block_int8_fp32(const float* src_128,
         detail::zero_q_128(dst.q);
         return;
     }
-    if (max_abs <= 0.0f) {
+    if (!(max_abs > 0.0f)) {
         dst.scale_fp32 = 0.0f;
         detail::zero_q_128(dst.q);
         return;
     }
-    // Slight upward nudge (1 + 1e-6) guarantees |src_128[d] / scale| <= 127.0f without clipping
-    const float scale = (max_abs / 127.0f) * (1.0f + 1e-6f);
-    dst.scale_fp32 = scale;
-    if (!std::isfinite(scale) || !(scale > 0.0f)) {
+    // Slight upward nudge (1 + 1e-6) guarantees |src_128[d] / scale| <= 127.0f without clipping;
+    // clamp positive subnormal scales up to FLT_MIN so 1.0f / scale never overflows to +Inf.
+    float scale = (max_abs / 127.0f) * (1.0f + 1e-6f);
+    if (!std::isfinite(scale)) {
+        dst.scale_fp32 = std::numeric_limits<float>::infinity();
         detail::zero_q_128(dst.q);
         return;
     }
+    if (scale < kFp32MinNormalScale) {
+        scale = kFp32MinNormalScale;
+    }
+    dst.scale_fp32 = scale;
     detail::quantize_values_128(src_128, 1.0f / scale, dst.q);
 }
 
@@ -513,7 +549,7 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
     // Pass 1: INT8 coarse scoring + rigorous per-block error bound
     for (int64_t b = 0; b < n_blocks; ++b) {
         const float s = block_scale(pooled_int8[b]);
-        if (!std::isfinite(s)) {
+        if (!std::isfinite(s) || s < 0.0f) {
             coarse[static_cast<size_t>(b)] = {0u, 0.0f, kInf};
             lower_bounds[static_cast<size_t>(b)] = -kInf;
             continue;
@@ -604,6 +640,31 @@ inline TwoPassSelectResult select_topk_blocks_two_pass_int8(const Int8BlockT* po
         res.scores[static_cast<size_t>(i)] = exact[static_cast<size_t>(i)].score;
     }
     return res;
+}
+
+// Config-gated dispatcher: when cfg.enabled == false (default), executes FP32 reference directly (Delta-KLD = 0.0).
+template <typename Int8BlockT>
+inline TwoPassSelectResult select_topk_blocks_with_config(const QsaIndexerInt8Config& cfg,
+                                                          const Int8BlockT* pooled_int8,
+                                                          const float* pooled_fp32_exact,
+                                                          const float* q_idx,
+                                                          int64_t n_blocks,
+                                                          int64_t top_k) {
+    if (!cfg.enabled) {
+        TwoPassSelectResult res;
+        res.stats.n_blocks = (n_blocks > 0) ? n_blocks : 0;
+        res.stats.top_k = (n_blocks > 0 && top_k > 0) ? std::min(top_k, n_blocks) : 0;
+        if (res.stats.top_k > 0 && pooled_fp32_exact != nullptr && q_idx != nullptr) {
+            res.stats.coarse_candidates = n_blocks;
+            res.stats.candidates_rescored = n_blocks;
+            res.stats.rescore_ratio = 1.0;
+            select_topk_blocks_fp32_ref(pooled_fp32_exact, q_idx, n_blocks, res.stats.top_k,
+                                        res.block_ids, &res.scores);
+        }
+        return res;
+    }
+    return select_topk_blocks_two_pass_int8(
+        pooled_int8, pooled_fp32_exact, q_idx, n_blocks, top_k, cfg.coarse_margin, cfg.exact_two_pass);
 }
 
 }  // namespace qsa_idx8
