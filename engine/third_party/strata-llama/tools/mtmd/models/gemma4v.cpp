@@ -122,11 +122,14 @@ ggml_tensor * clip_graph_gemma4v::build_mm(ggml_tensor * w, ggml_tensor * x) con
 
     auto it = model.clamp_info_map.find(w->name);
     if (it == model.clamp_info_map.end()) {
-        return ggml_mul_mat(ctx0, w, x);
+        ggml_tensor * out = ggml_mul_mat(ctx0, w, x);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
     } else {
         const auto & clamp_info = it->second;
         ggml_tensor * clamped = ggml_clamp(ctx0, x, clamp_info.inp_min, clamp_info.inp_max);
         ggml_tensor * out = ggml_mul_mat(ctx0, w, clamped);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
         out = ggml_clamp(ctx0, out, clamp_info.out_min, clamp_info.out_max);
         return out;
     }

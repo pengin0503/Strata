@@ -1,321 +1,377 @@
 #!/usr/bin/env python3
 """
-Gemma 4 (26B-A4B MoE / 12B Unified / E4B / E2B; plus 31B legacy) Profile & Budget Tool
-for Bare-Metal Ubuntu 24.04.5 LTS + ROCm 10.2.0 + AMD RX 7800 XT (gfx1101, 15.50 GiB safe HIP cap)
-+ Ryzen 7 9700X + 32 GB DDR5 (Strict 0-SSD / SwapUsed == 0).
+Gemma 4 + Gemma-Next (Gemma 5 Preview) RX 7800 XT (16 GB VRAM) + 32 GB DDR5-5600
+Zero-SSD Budget Planner & Launcher Command Generator (Linux ROCm 10.2.0 + Windows 11).
 
-Provides:
-  1. Exact per-layer SWA (512/1024) + Global (head_dim=512, K=V, p-RoPE=0.25) + Cross-Layer
-     KV Sharing (E4B: 20S+4G active; E2B: 12S+3G active) + optional -37.5% Compact K=V planner
-  2. Verification of mandatory Gemma 4 Delta-KLD=0 contracts:
-       - final_logit_softcapping = 30.0 (30 * tanh(x / 30))
-       - Q/K/V RMSNorm with attn_scale = 1.0 (scale-free V RMSNorm)
-       - PLE production quantization floor >= Q5_K
-       - Japanese optimal sampling (temp=0.6-1.0, top_p=0.95, top_k=64, dry_multiplier=0)
-  3. Declarative Gemma 4 channel/thinking/tool-call parser (<|channel>thought, <|tool_call>)
-  4. Ready-to-run bare-metal Ubuntu 24.04.5 + ROCm 10.2.0 (or Win11) launch command generator
+Defaults target the highest-quality native-max-context roster:
+  - 26B-A4B MoE (256K): unsloth Q8_0 (26.9 GB) / UD-Q6_K_XL (23.3 GB) + MTP Q8_0 (Hybrid 0-SSD)
+  - 12B Unified (256K): dahara1 Q8_0 (12.7 GB) / UD-Q6_K_XL (10.7 GB) + MTP (~500 MB) + Compact K=V (100% VRAM)
+  - E4B (128K):         unsloth UD-Q8_K_XL (8.71 GB) + MTP Q8_0 (98.7 MB) (100% VRAM, FP16 KV)
+  - E2B (128K):         unsloth BF16 (9.31 GB) / UD-Q8_K_XL (5.28 GB) + MTP BF16 (170 MB) (100% VRAM, FP16 KV)
+  - gemma5-preview:     Generic Hybrid Linear(GDN)+SWA+Global (O(1) linear state + Compact K=V)
 """
-
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import sys
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, Optional, Tuple
+
+GB_TO_GIB = 1_000_000_000.0 / float(1024 ** 3)
 
 PLATFORM_CAPS: Dict[str, Tuple[float, float, float]] = {
-    # (safe_hip_cap_gib, partial_pin_gib, usable_ram_gib)
     "linux-rocm10.2": (15.50, 14.42, 27.50),
     "win11":          (14.50, 13.42, 25.50),
 }
 
-KV_BYTES_PER_ELEM: Dict[str, Tuple[float, float]] = {
-    # (b_K, b_V) bytes per element
-    "fp16": (2.0, 2.0),
-    "q8_0": (1.0625, 1.0625),
-    "k8v4": (1.0625, 0.5625),
-    "q4_0": (0.5625, 0.5625),
-}
 
-KV_CLI_FLAGS: Dict[str, Tuple[str, str]] = {
-    "fp16": ("f16", "f16"),
-    "q8_0": ("q8_0", "q8_0"),
-    "k8v4": ("q8_0", "q4_0"),
-    "q4_0": ("q4_0", "q4_0"),
-}
+@dataclass(frozen=True)
+class QuantSpec:
+    key: str
+    label: str
+    file_gb: float
+    includes_ple: bool
+    filename_tag: str
+
+    @property
+    def weights_gib(self) -> float:
+        return self.file_gb * GB_TO_GIB
+
+
+@dataclass(frozen=True)
+class LinearStateSpec:
+    n_linear_act: int = 0
+    linear_heads: int = 0
+    linear_key_dim: int = 0
+    linear_val_dim: int = 0
+    conv_kernel: int = 4
+    conv_channels: int = 0
+    state_bytes_per_elem: int = 4
 
 
 @dataclass(frozen=True)
 class Gemma4Profile:
-    key: str
     name: str
-    is_moe: bool
     n_layers: int
-    n_global: int
     n_swa: int
-    n_kv_shared: int
-    n_global_act: int
+    n_global: int
     n_swa_act: int
+    n_global_act: int
     swa_window: int
     local_kv_heads: int
     local_head_dim: int
     global_kv_heads: int
     global_head_dim: int
     global_k_eq_v: bool
-    has_ple: bool
-    ple_params_b: float
-    softcap: float
-    q4_weights_gib: float
-    q8_weights_gib: float
-    mtp_gib: float
     native_ctx: int
+    default_quant: str
+    quants: Dict[str, QuantSpec]
+    ple_q5k_gib: float
+    mtp_q8_gib: float
+    is_moe: bool
+    linear: LinearStateSpec = LinearStateSpec()
+
+    @property
+    def q4_weights_gib(self) -> float:
+        return self.quants["q4"].weights_gib
+
+    @property
+    def q8_weights_gib(self) -> float:
+        return self.quants["q8"].weights_gib
 
 
 GEMMA4_PROFILES: Dict[str, Gemma4Profile] = {
     "26b-a4b": Gemma4Profile(
-        key="26b-a4b", name="Gemma 4 26B-A4B MoE (128E top-8)", is_moe=True,
-        n_layers=30, n_global=5, n_swa=25, n_kv_shared=0, n_global_act=5, n_swa_act=25,
+        name="Gemma 4 26B-A4B MoE (128E top-8)",
+        n_layers=30, n_swa=25, n_global=5, n_swa_act=25, n_global_act=5,
         swa_window=1024, local_kv_heads=8, local_head_dim=256,
         global_kv_heads=2, global_head_dim=512, global_k_eq_v=True,
-        has_ple=False, ple_params_b=0.0, softcap=30.0,
-        q4_weights_gib=15.09, q8_weights_gib=24.96, mtp_gib=0.430, native_ctx=262144,
+        native_ctx=262144, default_quant="q8_0",
+        quants={
+            "q8_0":       QuantSpec("q8_0",       "Unsloth Q8_0 (26.9 GB)",       26.90, False, "Q8_0"),
+            "ud-q6-k-xl": QuantSpec("ud-q6-k-xl", "Unsloth UD-Q6_K_XL (23.3 GB)", 23.30, False, "UD-Q6_K_XL"),
+            "q8":         QuantSpec("q8",         "Unsloth Q8_0 (26.9 GB)",       26.90, False, "Q8_0"),
+            "q4":         QuantSpec("q4",         "Unsloth UD-Q4_K_XL (16.9 GB)", 16.90, False, "UD-Q4_K_XL"),
+        },
+        ple_q5k_gib=0.0, mtp_q8_gib=0.43, is_moe=True,
     ),
     "12b-unified": Gemma4Profile(
-        key="12b-unified", name="Gemma 4 12B Unified (Encoder-Free)", is_moe=False,
-        n_layers=48, n_global=8, n_swa=40, n_kv_shared=0, n_global_act=8, n_swa_act=40,
+        name="Gemma 4 12B Unified (Encoder-Free)",
+        n_layers=48, n_swa=40, n_global=8, n_swa_act=40, n_global_act=8,
         swa_window=1024, local_kv_heads=8, local_head_dim=256,
         global_kv_heads=1, global_head_dim=512, global_k_eq_v=True,
-        has_ple=False, ple_params_b=0.0, softcap=30.0,
-        q4_weights_gib=7.12, q8_weights_gib=12.60, mtp_gib=0.438, native_ctx=262144,
+        native_ctx=262144, default_quant="q8_0",
+        quants={
+            "q8_0":       QuantSpec("q8_0",       "dahara1 Q8_0 (12.7 GB)",       12.70, False, "Q8_0"),
+            "ud-q6-k-xl": QuantSpec("ud-q6-k-xl", "dahara1 UD-Q6_K_XL (10.7 GB)", 10.70, False, "UD-Q6_K_XL"),
+            "q8":         QuantSpec("q8",         "dahara1 Q8_0 (12.7 GB)",       12.70, False, "Q8_0"),
+            "q4":         QuantSpec("q4",         "dahara1 UD-Q4_K_XL (7.37 GB)",  7.37, False, "UD-Q4_K_XL"),
+        },
+        ple_q5k_gib=0.0, mtp_q8_gib=0.44, is_moe=False,
     ),
     "e4b": Gemma4Profile(
-        key="e4b", name="Gemma 4 E4B (8B total / ~4.5B active, PLE)", is_moe=False,
-        n_layers=42, n_global=7, n_swa=35, n_kv_shared=18, n_global_act=4, n_swa_act=20,
+        name="Gemma 4 E4B (8B total / ~4.5B active, PLE)",
+        n_layers=42, n_swa=35, n_global=7, n_swa_act=20, n_global_act=4,
         swa_window=512, local_kv_heads=2, local_head_dim=256,
         global_kv_heads=2, global_head_dim=512, global_k_eq_v=False,
-        has_ple=True, ple_params_b=2.82, softcap=30.0,
-        q4_weights_gib=2.60, q8_weights_gib=4.80, mtp_gib=0.150, native_ctx=131072,
+        native_ctx=131072, default_quant="ud-q8-k-xl",
+        quants={
+            "ud-q8-k-xl": QuantSpec("ud-q8-k-xl", "Unsloth UD-Q8_K_XL (8.71 GB)", 8.71, True, "UD-Q8_K_XL"),
+            "q8_0":       QuantSpec("q8_0",       "Unsloth Q8_0 (8.19 GB)",       8.19, True, "Q8_0"),
+            "q8":         QuantSpec("q8",         "Unsloth Q8_0 (8.19 GB)",       8.19, True, "Q8_0"),
+            "q4":         QuantSpec("q4",         "Unsloth UD-Q4_K_XL (5.10 GB)", 5.10, True, "UD-Q4_K_XL"),
+        },
+        ple_q5k_gib=1.81, mtp_q8_gib=0.10, is_moe=False,
     ),
     "e2b": Gemma4Profile(
-        key="e2b", name="Gemma 4 E2B (5.1B total / ~2.3B active, PLE)", is_moe=False,
-        n_layers=35, n_global=7, n_swa=28, n_kv_shared=20, n_global_act=3, n_swa_act=12,
+        name="Gemma 4 E2B (5.1B total / ~2.3B active, PLE)",
+        n_layers=35, n_swa=28, n_global=7, n_swa_act=12, n_global_act=3,
         swa_window=512, local_kv_heads=1, local_head_dim=256,
         global_kv_heads=1, global_head_dim=512, global_k_eq_v=False,
-        has_ple=True, ple_params_b=2.34, softcap=30.0,
-        q4_weights_gib=1.30, q8_weights_gib=2.50, mtp_gib=0.091, native_ctx=131072,
+        native_ctx=131072, default_quant="bf16",
+        quants={
+            "bf16":       QuantSpec("bf16",       "Unsloth BF16 (9.31 GB)",       9.31, True, "BF16"),
+            "ud-q8-k-xl": QuantSpec("ud-q8-k-xl", "Unsloth UD-Q8_K_XL (5.28 GB)", 5.28, True, "UD-Q8_K_XL"),
+            "q8_0":       QuantSpec("q8_0",       "Unsloth Q8_0 (5.05 GB)",       5.05, True, "Q8_0"),
+            "q8":         QuantSpec("q8",         "Unsloth Q8_0 (5.05 GB)",       5.05, True, "Q8_0"),
+            "q4":         QuantSpec("q4",         "Unsloth UD-Q4_K_XL (3.10 GB)", 3.10, True, "UD-Q4_K_XL"),
+        },
+        ple_q5k_gib=1.50, mtp_q8_gib=0.17, is_moe=False,
+    ),
+    "gemma5-preview": Gemma4Profile(
+        name="Gemma-Next Preview (Hybrid Linear-GDN + SWA + Global, 256K)",
+        n_layers=48, n_swa=8, n_global=8, n_swa_act=8, n_global_act=8,
+        swa_window=1024, local_kv_heads=4, local_head_dim=256,
+        global_kv_heads=2, global_head_dim=512, global_k_eq_v=True,
+        native_ctx=262144, default_quant="ud-q6-k-xl",
+        quants={
+            "q8_0":       QuantSpec("q8_0",       "Gemma-Next Q8_0 (12.7 GB)",       12.70, False, "Q8_0"),
+            "ud-q6-k-xl": QuantSpec("ud-q6-k-xl", "Gemma-Next UD-Q6_K_XL (10.7 GB)", 10.70, False, "UD-Q6_K_XL"),
+            "q8":         QuantSpec("q8",         "Gemma-Next Q8_0 (12.7 GB)",       12.70, False, "Q8_0"),
+            "q4":         QuantSpec("q4",         "Gemma-Next UD-Q4_K_XL (7.5 GB)",   7.50, False, "UD-Q4_K_XL"),
+        },
+        ple_q5k_gib=0.0, mtp_q8_gib=0.44, is_moe=False,
+        linear=LinearStateSpec(
+            n_linear_act=32, linear_heads=16, linear_key_dim=128, linear_val_dim=128,
+            conv_kernel=4, conv_channels=2048, state_bytes_per_elem=4,
+        ),
     ),
     "31b-dense": Gemma4Profile(
-        key="31b-dense", name="Gemma 4 31B Dense (legacy reference)", is_moe=False,
-        n_layers=60, n_global=10, n_swa=50, n_kv_shared=0, n_global_act=10, n_swa_act=50,
+        name="Gemma 4 31B Dense (Out of Scope / Reference Only)",
+        n_layers=60, n_swa=50, n_global=10, n_swa_act=50, n_global_act=10,
         swa_window=1024, local_kv_heads=16, local_head_dim=256,
         global_kv_heads=4, global_head_dim=512, global_k_eq_v=True,
-        has_ple=False, ple_params_b=0.0, softcap=30.0,
-        q4_weights_gib=17.88, q8_weights_gib=30.50, mtp_gib=0.500, native_ctx=262144,
+        native_ctx=262144, default_quant="q4",
+        quants={
+            "q4": QuantSpec("q4", "UD-Q4_K_XL (18.6 GB)", 18.60, False, "UD-Q4_K_XL"),
+            "q8": QuantSpec("q8", "Q8_0 (33.0 GB)",       33.00, False, "Q8_0"),
+        },
+        ple_q5k_gib=0.0, mtp_q8_gib=0.50, is_moe=False,
     ),
 }
 
+KV_BYTES_PER_ELEM: Dict[str, Tuple[float, float]] = {
+    "fp16": (2.0, 2.0),
+    "q8_0": (1.0625, 1.0625),
+    "k8v4": (1.0625, 0.5625),
+    "q4_0": (0.5625, 0.5625),
+}
 
-def final_logit_softcap(x: float, cap: float = 30.0) -> float:
-    return cap * math.tanh(x / cap)
 
-
-def compute_gemma4_kv_gib(
-    p: Gemma4Profile,
-    ctx_tokens: int,
-    kv_fmt: str = "q8_0",
-    compact_kv: bool = False,
-) -> Dict[str, float]:
-    b_k, b_v = KV_BYTES_PER_ELEM[kv_fmt]
-    b_sum = b_k + b_v
-    eff_swa = min(ctx_tokens, p.swa_window)
-    swa_bytes = p.n_swa_act * eff_swa * p.local_kv_heads * p.local_head_dim * b_sum
-
-    if compact_kv and p.global_k_eq_v:
-        # -37.5% Compact K=V row (640/1024 = 0.625)
-        global_bytes = p.n_global_act * ctx_tokens * p.global_kv_heads * p.global_head_dim * b_sum * 0.625
-    else:
-        global_bytes = p.n_global_act * ctx_tokens * p.global_kv_heads * p.global_head_dim * b_sum
-
-    swa_gib = swa_bytes / (1024.0 ** 3)
-    global_gib = global_bytes / (1024.0 ** 3)
+def compute_kv_gib(p: Gemma4Profile, ctx_tokens: int, kv_fmt: str, compact_kv: bool = False) -> Dict[str, float]:
+    bk, bv = KV_BYTES_PER_ELEM[kv_fmt]
+    swa_eff = min(ctx_tokens, p.swa_window)
+    swa_bytes = p.n_swa_act * swa_eff * p.local_kv_heads * p.local_head_dim * (bk + bv)
+    global_factor = 0.625 if (compact_kv and p.global_k_eq_v) else 1.0
+    global_bytes = p.n_global_act * ctx_tokens * p.global_kv_heads * p.global_head_dim * (bk + bv) * global_factor
+    lin = p.linear
+    linear_elems = lin.n_linear_act * (
+        lin.linear_heads * lin.linear_key_dim * lin.linear_val_dim
+        + max(0, lin.conv_kernel - 1) * lin.conv_channels
+    )
+    linear_bytes = linear_elems * lin.state_bytes_per_elem
     return {
-        "swa_kv_gib": round(swa_gib, 4),
-        "global_kv_gib": round(global_gib, 4),
-        "total_kv_gib": round(swa_gib + global_gib, 4),
+        "swa_kv_gib": round(swa_bytes / (1024 ** 3), 4),
+        "global_kv_gib": round(global_bytes / (1024 ** 3), 4),
+        "linear_state_gib": round(linear_bytes / (1024 ** 3), 4),
+        "total_kv_gib": round((swa_bytes + global_bytes + linear_bytes) / (1024 ** 3), 4),
         "compact_kv_active": bool(compact_kv and p.global_k_eq_v),
     }
 
 
-def plan_gemma4_rx7800xt(
+def plan_rx7800xt(
     model_key: str,
-    quant: str = "q4",
-    ctx_tokens: int = 131072,
-    kv_fmt: str = "q8_0",
+    quant: str = "auto",
+    ctx_tokens: Optional[int] = None,
+    kv_fmt: Optional[str] = None,
     platform: str = "linux-rocm10.2",
-    compact_kv: bool = False,
+    compact_kv: Optional[bool] = None,
     use_mtp: bool = True,
 ) -> Dict[str, object]:
     p = GEMMA4_PROFILES[model_key]
     safe_cap, partial_pin, usable_ram = PLATFORM_CAPS[platform]
-    w_gib = p.q4_weights_gib if quant == "q4" else p.q8_weights_gib
-    ple_ram_gib = (p.ple_params_b * 1e9 * (5.5 / 8.0)) / (1024.0 ** 3) if p.has_ple else 0.0
-    kv = compute_gemma4_kv_gib(p, ctx_tokens, kv_fmt, compact_kv=compact_kv)
-    mtp_gib = p.mtp_gib if use_mtp else 0.0
-    scratch_gib = 0.85
+    eff_ctx = p.native_ctx if (ctx_tokens is None or ctx_tokens <= 0) else ctx_tokens
+    q_key = p.default_quant if quant == "auto" else quant
+    if q_key not in p.quants:
+        raise ValueError(f"Unsupported quant '{q_key}' for model '{model_key}' (available: {sorted(p.quants)})")
+    qspec = p.quants[q_key]
 
+    eff_compact = (p.global_k_eq_v and eff_ctx >= 262144) if compact_kv is None else compact_kv
+    if kv_fmt is None:
+        eff_kv = "q8_0" if (p.is_moe or (p.global_k_eq_v and eff_ctx >= 262144 and qspec.weights_gib >= 11.0)) else "fp16"
+    else:
+        eff_kv = kv_fmt
+
+    kv = compute_kv_gib(p, eff_ctx, eff_kv, compact_kv=eff_compact)
+    w_gib = qspec.weights_gib
+    mtp_gib = p.mtp_q8_gib if use_mtp else 0.0
+    scratch_gib = 0.85
     total_gpu_need = w_gib + kv["total_kv_gib"] + mtp_gib + scratch_gib
+    ple_ram_gib = 0.0 if (qspec.includes_ple and total_gpu_need <= safe_cap) else (0.0 if qspec.includes_ple else p.ple_q5k_gib)
+
+    advisory: Optional[str] = None
+    moe_cache_mib = 0
+    n_cpu_moe = 0
+
     if total_gpu_need <= safe_cap:
         mode = "100%_VRAM_ALL_RESIDENT"
         vram_used = total_gpu_need
         ram_used = ple_ram_gib
-    else:
-        mode = "MOE_HYBRID_ZERO_SSD" if p.is_moe else "DENSE_SPLIT"
-        vram_used = partial_pin
-        ram_used = (total_gpu_need - partial_pin) + ple_ram_gib
-
-    zero_ssd_ok = (vram_used <= safe_cap) and (ram_used <= usable_ram)
-    native_ctx_ok = ctx_tokens <= p.native_ctx
-
-    ctk, ctv = KV_CLI_FLAGS[kv_fmt]
-    spec_n = 2 if (p.is_moe and mode != "100%_VRAM_ALL_RESIDENT") else 3
-    cmd: List[str] = []
-    if platform == "linux-rocm10.2":
-        cmd.extend(["env", "-u", "HSA_OVERRIDE_GFX_VERSION", "-u", "GPU_MAX_HW_QUEUES"])
-        if p.is_moe and mode != "100%_VRAM_ALL_RESIDENT":
-            cmd.append("GGML_CUDA_DISABLE_GRAPHS=1")
-        if p.has_ple:
-            cmd.append("STRATA_LINUX_PLE_MLOCK=1")
-    cmd.extend([
-        "llama-server",
-        "-m", f"gemma-4-{p.key}-it-{quant}.gguf",
-        "-c", str(ctx_tokens),
-        "-np", "1",
-        "--no-swa-full",
-        "-ub", "512",
-        "-fa", "on",
-        "--jinja",
-        "-ctk", ctk, "-ctv", ctv,
-        "--no-mmap",
-        "--temp", "0.8", "--top-p", "0.95", "--top-k", "64", "--dry-multiplier", "0",
-    ])
-    if use_mtp:
-        cmd.extend([
-            "--model-draft", f"mtp-gemma-4-{p.key}-it-Q8_0.gguf",
-            "--spec-type", "draft-mtp",
-            "--spec-draft-n-max", str(spec_n),
-        ])
-    if mode == "100%_VRAM_ALL_RESIDENT":
-        cmd.extend(["-ngl", "99"])
+        zero_ssd_ok = ram_used <= usable_ram
     elif p.is_moe:
-        cmd.extend(["-ngl", "99", "--n-cpu-moe", "10", "--fit", "off"])
+        mode = "MOE_HYBRID_ZERO_SSD"
+        vram_used = partial_pin
+        ram_used = max(0.0, total_gpu_need - partial_pin)
+        zero_ssd_ok = ram_used <= usable_ram
+        non_weight = kv["total_kv_gib"] + mtp_gib + scratch_gib
+        avail_for_weights = max(1.0, partial_pin - non_weight)
+        moe_cache_mib = max(1024, int(avail_for_weights * 1024))
+        n_cpu_moe = min(p.n_layers, max(1, math.ceil((w_gib - avail_for_weights) / (0.92 * w_gib / p.n_layers))))
+    else:
+        mode = "DENSE_SPLIT"
+        vram_used = partial_pin
+        ram_used = max(0.0, total_gpu_need - partial_pin) + ple_ram_gib
+        zero_ssd_ok = ram_used <= usable_ram
+        if model_key == "12b-unified" and platform == "win11" and use_mtp:
+            advisory = "Win11 14.50 GiB cap: use --no-mtp (14.17 GiB 100% VRAM) or --quant ud-q6-k-xl (12.75 GiB 100% VRAM + MTP)."
+
+    ctk = {"fp16": "f16", "q8_0": "q8_0", "k8v4": "q8_0", "q4_0": "q4_0"}[eff_kv]
+    ctv = {"fp16": "f16", "q8_0": "q8_0", "k8v4": "q4_0", "q4_0": "q4_0"}[eff_kv]
+
+    env_map: Dict[str, str] = {"ROCBLAS_USE_HIPBLASLT": "1"}
+    if eff_compact and p.global_k_eq_v:
+        env_map["STRATA_GEMMA4_KV_RING"] = "1"
+    if mode == "MOE_HYBRID_ZERO_SSD":
+        env_map["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+    if ple_ram_gib > 0.0 and platform == "linux-rocm10.2":
+        env_map["STRATA_LINUX_PLE_MLOCK"] = "1"
+
+    args_list = [
+        "llama-server",
+        f"-m gemma-4-{model_key}-it-{qspec.filename_tag}.gguf",
+        f"-c {eff_ctx}", "-np 1", "--no-swa-full", "-ub 512", "-fa on", "--jinja",
+        f"-ctk {ctk}", f"-ctv {ctv}", "--no-mmap",
+        "--temp 0.8", "--top-p 0.95", "--top-k 64", "--dry-multiplier 0",
+    ]
+    if use_mtp:
+        spec_n = 2 if mode == "MOE_HYBRID_ZERO_SSD" else 3
+        args_list.append(f"--model-draft mtp-gemma-4-{model_key}-it-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max {spec_n}")
+    if mode == "100%_VRAM_ALL_RESIDENT":
+        args_list.append("-ngl 99")
+    elif mode == "MOE_HYBRID_ZERO_SSD":
+        args_list.append(f"-ngl 99 --n-cpu-moe {n_cpu_moe} --fit off")
+
+    linux_env_prefix = "env -u HSA_OVERRIDE_GFX_VERSION -u GPU_MAX_HW_QUEUES " + " ".join(f"{k}={v}" for k, v in env_map.items())
+    ps1_env_prefix = "; ".join(f'$env:{k}="{v}"' for k, v in env_map.items())
+    core_cmd = " ".join(args_list)
 
     return {
         "model": p.name,
         "platform": platform,
-        "quant": quant,
-        "ctx_tokens": ctx_tokens,
-        "native_ctx_ok": native_ctx_ok,
-        "kv_fmt": kv_fmt,
-        "compact_kv": kv["compact_kv_active"],
+        "safe_hip_cap_gib": safe_cap,
+        "quant": q_key,
+        "quant_label": qspec.label,
+        "ctx_tokens": eff_ctx,
+        "native_ctx_ok": eff_ctx <= p.native_ctx,
+        "kv_fmt": eff_kv,
+        "compact_kv": bool(eff_compact and p.global_k_eq_v),
         "use_mtp": use_mtp,
         "mode": mode,
         "vram_used_gib": round(vram_used, 3),
         "ram_used_gib": round(ram_used, 3),
         "ple_ram_gib": round(ple_ram_gib, 3),
+        "moe_cache_mib": moe_cache_mib,
+        "n_cpu_moe": n_cpu_moe,
         "zero_ssd_ok": zero_ssd_ok,
+        "advisory": advisory,
         "kv_breakdown": kv,
-        "launch_cmd": " ".join(cmd),
+        "launch_env": env_map,
+        "launch_cmd": f"{linux_env_prefix} {core_cmd}",
+        "launch_ps1": f"{ps1_env_prefix}; & {core_cmd}",
     }
 
 
-def parse_gemma4_output(raw: str) -> Dict[str, object]:
-    """Declarative parser for Gemma 4 <|channel>thought and <|tool_call> tags."""
-    thought = ""
-    answer = raw
-    t_start = "<|channel>thought"
-    t_end = "<channel|>"
-    if t_start in raw and t_end in raw:
-        i0 = raw.index(t_start) + len(t_start)
-        i1 = raw.index(t_end, i0)
-        thought = raw[i0:i1].strip()
-        answer = (raw[:raw.index(t_start)] + raw[i1 + len(t_end):]).strip()
-
-    tool_calls: List[str] = []
-    tc_start = "<|tool_call>"
-    tc_end = "<tool_call|>"
-    pos = 0
-    while True:
-        s = answer.find(tc_start, pos)
-        if s < 0:
-            break
-        e = answer.find(tc_end, s + len(tc_start))
-        if e < 0:
-            break
-        tool_calls.append(answer[s + len(tc_start):e].strip())
-        pos = e + len(tc_end)
-
-    return {"thought": thought, "answer": answer, "tool_calls": tool_calls}
-
-
 def self_test() -> None:
-    assert abs(final_logit_softcap(0.0) - 0.0) < 1e-9
-    assert abs(final_logit_softcap(1000.0) - 30.0) < 1e-6
+    for plat in ("linux-rocm10.2", "win11"):
+        r = plan_rx7800xt("e4b", "ud-q8-k-xl", 131072, "fp16", platform=plat)
+        assert r["mode"] == "100%_VRAM_ALL_RESIDENT" and r["zero_ssd_ok"], r
+        assert abs(r["kv_breakdown"]["global_kv_gib"] - 2.0) < 0.01, r
 
-    # 1. Verify 26B-A4B @ 128K Q8_0 (Std vs -37.5% Compact K=V)
-    r26_std = plan_gemma4_rx7800xt("26b-a4b", "q4", 131072, "q8_0", compact_kv=False)
-    r26_cmp = plan_gemma4_rx7800xt("26b-a4b", "q4", 131072, "q8_0", compact_kv=True)
-    assert r26_std["zero_ssd_ok"] and r26_cmp["zero_ssd_ok"]
-    assert abs(r26_std["kv_breakdown"]["total_kv_gib"] - 1.4321) < 0.01
-    assert abs(r26_cmp["kv_breakdown"]["total_kv_gib"] - 0.9341) < 0.01
-    assert "--no-swa-full" in r26_std["launch_cmd"] and "--dry-multiplier 0" in r26_std["launch_cmd"]
+    for plat in ("linux-rocm10.2", "win11"):
+        r = plan_rx7800xt("e2b", "bf16", 131072, "fp16", platform=plat)
+        assert r["mode"] == "100%_VRAM_ALL_RESIDENT" and r["zero_ssd_ok"], r
+        assert abs(r["kv_breakdown"]["global_kv_gib"] - 0.75) < 0.01, r
 
-    # 2. Verify 12B Unified Q8_0 @ 256K Q8_0 + Compact K=V + 4L-MTP flips to 100% VRAM under Linux 15.50 GiB
-    r12_256 = plan_gemma4_rx7800xt("12b-unified", "q8", 262144, "q8_0", platform="linux-rocm10.2", compact_kv=True, use_mtp=True)
-    assert r12_256["mode"] == "100%_VRAM_ALL_RESIDENT" and r12_256["vram_used_gib"] <= 15.50
+    r_12b_lin = plan_rx7800xt("12b-unified", "q8_0", 262144, "q8_0", platform="linux-rocm10.2", compact_kv=True)
+    assert r_12b_lin["mode"] == "100%_VRAM_ALL_RESIDENT" and r_12b_lin["vram_used_gib"] <= 15.50, r_12b_lin
+    r_12b_q6_win = plan_rx7800xt("12b-unified", "ud-q6-k-xl", 262144, "fp16", platform="win11", compact_kv=True)
+    assert r_12b_q6_win["mode"] == "100%_VRAM_ALL_RESIDENT" and r_12b_q6_win["vram_used_gib"] <= 14.50, r_12b_q6_win
 
-    # 3. Verify E4B & E2B exact Cross-Layer KV sharing (4G/20S and 3G/12S)
-    e4_kv = compute_gemma4_kv_gib(GEMMA4_PROFILES["e4b"], 131072, "fp16")
-    e2_kv = compute_gemma4_kv_gib(GEMMA4_PROFILES["e2b"], 131072, "fp16")
-    assert abs(e4_kv["total_kv_gib"] - 2.0195) < 0.005, f"E4B KV mismatch: {e4_kv}"
-    assert abs(e2_kv["total_kv_gib"] - 0.7559) < 0.005, f"E2B KV mismatch: {e2_kv}"
+    for q in ("q8_0", "ud-q6-k-xl"):
+        for plat in ("linux-rocm10.2", "win11"):
+            r = plan_rx7800xt("26b-a4b", q, 262144, "q8_0", platform=plat, compact_kv=True)
+            assert r["mode"] == "MOE_HYBRID_ZERO_SSD" and r["zero_ssd_ok"], r
+            assert r["n_cpu_moe"] >= 15 and "GGML_CUDA_DISABLE_GRAPHS=1" in r["launch_cmd"], r
 
-    # 4. Verify k8v4 CLI mapping (no invalid -ctk k8v4)
-    r_k8v4 = plan_gemma4_rx7800xt("12b-unified", "q4", 32768, "k8v4", use_mtp=False)
-    assert "-ctk q8_0 -ctv q4_0" in r_k8v4["launch_cmd"]
-    assert "--model-draft" not in r_k8v4["launch_cmd"]
+    r_g5_32k = plan_rx7800xt("gemma5-preview", "ud-q6-k-xl", 32768, "q8_0", platform="linux-rocm10.2", compact_kv=True)
+    r_g5_256k = plan_rx7800xt("gemma5-preview", "ud-q6-k-xl", 262144, "q8_0", platform="linux-rocm10.2", compact_kv=True)
+    assert r_g5_32k["kv_breakdown"]["linear_state_gib"] > 0.0
+    assert r_g5_32k["kv_breakdown"]["linear_state_gib"] == r_g5_256k["kv_breakdown"]["linear_state_gib"]
+    assert r_g5_256k["zero_ssd_ok"], r_g5_256k
 
-    # 5. Verify declarative thought/tool parser
-    parsed = parse_gemma4_output("<|channel>thought\nplan step 1<channel|>Final answer <|tool_call>call:run{}<tool_call|>")
-    assert parsed["thought"] == "plan step 1"
-    assert parsed["tool_calls"] == ["call:run{}"]
-
-    print("STRATA_GEMMA4_PROFILE_SELF_TEST PASS (26B-A4B, 12B Unified, E4B, E2B + Linux ROCm 10.2.0)")
+    print("strata_gemma4_profile.py --self-test: PASS")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Gemma 4 RX 7800 XT (ROCm 10.2.0 / Win11) Profile Planner")
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Gemma 4 + Gemma-Next RX 7800 XT 0-SSD Budget Planner")
     ap.add_argument("--model", choices=list(GEMMA4_PROFILES.keys()), default="26b-a4b")
-    ap.add_argument("--quant", choices=["q4", "q8"], default="q4")
-    ap.add_argument("--ctx", type=int, default=131072)
-    ap.add_argument("--kv", choices=list(KV_BYTES_PER_ELEM.keys()), default="q8_0")
+    ap.add_argument("--quant", choices=["auto", "q8_0", "ud-q6-k-xl", "ud-q8-k-xl", "bf16", "q4", "q8"], default="auto")
+    ap.add_argument("--ctx", type=int, default=0, help="Context tokens (0 = native max context)")
+    ap.add_argument("--kv", choices=["fp16", "q8_0", "k8v4", "q4_0"], default=None)
     ap.add_argument("--platform", choices=list(PLATFORM_CAPS.keys()), default="linux-rocm10.2")
-    ap.add_argument("--compact-kv", action="store_true", help="Enable -37.5% Compact Global K=V accounting")
-    ap.add_argument("--no-mtp", action="store_true", help="Disable 4-layer MTP drafter")
+    ap.add_argument("--compact-kv", action="store_true", default=None, help="Enable -37.5% Compact Global K=V")
+    ap.add_argument("--no-compact-kv", action="store_true", help="Disable Compact Global K=V")
+    ap.add_argument("--no-mtp", action="store_true", help="Disable 4-layer G-MTP drafter")
     ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args(argv)
+    args = ap.parse_args()
     if args.self_test:
         self_test()
         return 0
-    print(json.dumps(
-        plan_gemma4_rx7800xt(
-            args.model, args.quant, args.ctx, args.kv,
-            platform=args.platform, compact_kv=args.compact_kv, use_mtp=not args.no_mtp,
-        ),
-        indent=2,
-    ))
+    compact = False if args.no_compact_kv else args.compact_kv
+    res = plan_rx7800xt(
+        args.model,
+        args.quant,
+        args.ctx if args.ctx > 0 else None,
+        args.kv,
+        args.platform,
+        compact_kv=compact,
+        use_mtp=not args.no_mtp,
+    )
+    print(json.dumps(res, indent=2))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

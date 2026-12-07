@@ -2,8 +2,8 @@
 # ==============================================================================
 # SERVE-GEMMA4-RX7800XT-LINUX.sh
 # Turnkey Bare-Metal Ubuntu 24.04.5 LTS + ROCm 10.2.0 OpenAI-Compatible Server
-# Launcher for Gemma 4 (26B-A4B, 12B Unified, E4B, E2B) on AMD RX 7800 XT 16 GB
-# (gfx1101, 15.50 GiB safe HIP cap) + Ryzen 7 9700X (Zen 5) + 32 GB DDR5 (0-SSD).
+# Launcher for Gemma 4 (26B-A4B, 12B Unified, E4B, E2B) & Gemma-Next Preview
+# on AMD RX 7800 XT 16 GB (gfx1101, 15.50 GiB safe HIP cap) + 32 GB DDR5 (0-SSD).
 # ==============================================================================
 set -euo pipefail
 
@@ -31,20 +31,20 @@ usage() {
   cat <<'EOF'
 Usage: SERVE-GEMMA4-RX7800XT-LINUX.sh [OPTIONS]
 
-Gemma 4 Turnkey Server Launcher for Ubuntu 24.04.5 + ROCm 10.2.0 + RX 7800 XT (16 GB):
-  --variant NAME           26b-a4b | 12b-unified | e4b | e2b (default: 26b-a4b)
+Gemma 4 / Gemma-Next Server Launcher for Ubuntu 24.04.5 + ROCm 10.2.0 + RX 7800 XT (16 GB):
+  --variant NAME           26b-a4b | 12b-unified | e4b | e2b | gemma5-preview (default: 26b-a4b)
   --preset NAME            ja-chat | coding | 256k-vram | baseline (default: ja-chat)
   --model PATH             Path to Gemma 4 GGUF model (required unless --dry-run)
-  --draft-model PATH       Optional 4-layer G-MTP drafter GGUF (mtp-gemma-4-*-Q8_0.gguf)
-  --mmproj PATH            Optional multimodal projector (e.g. mmproj-gemma-4-12b-it-qat-q4_0.gguf)
-  --no-mmproj-offload      Keep gemma4uv/mmproj on CPU (avoids #24251 F16 NaN if seen)
-  --ctx N                  Context length override (default: 32768/131072/262144 by variant/preset)
-  --kv f16|q8_0            KV cache type (default: f16 for e4b/e2b/12b<=128K, q8_0 for 256K)
+  --draft-model PATH       Optional 4-layer G-MTP drafter GGUF
+  --mmproj PATH            Optional multimodal projector
+  --no-mmproj-offload      Keep gemma4uv/mmproj on CPU
+  --ctx N                  Context length override (default: native max 262144 / 131072)
+  --kv f16|q8_0            KV cache type (default: f16 for e4b/e2b, q8_0 for 256K)
   --force-unsafe-kv        Allow q4_0/fp8 KV (NOT recommended on gfx1101 Gemma 4)
   --spec N                 MTP draft length (--spec-draft-n-max; auto: 2 hybrid 26B, 3 VRAM)
   --no-mtp                 Disable MTP speculative decoding
   --moe-cache-mib N        Explicit MoE VRAM cache budget (MiB) for 26B-A4B hybrid mode
-  --n-cpu-moe N            Explicit MoE layers offloaded to CPU RAM for 26B-A4B hybrid mode
+  --n-cpu-moe N            Explicit MoE layers offloaded to CPU RAM (default: 18 for 26B Q8_0 @ 256K)
   --hipblaslt-override F   Path to gemma4_gfx1101_rocm102.txt tuning table
   --pin-zen5-cores         Pin server to Ryzen 7 9700X physical cores 0-6 (taskset -c 0-6)
   --host ADDR              Bind host (default: 127.0.0.1)
@@ -82,12 +82,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${VARIANT}" in
-  26b-a4b|12b-unified|e4b|e2b) ;;
-  *) echo "Error: invalid --variant '${VARIANT}' (expected 26b-a4b|12b-unified|e4b|e2b)" >&2; exit 2 ;;
+  26b-a4b|12b-unified|e4b|e2b|gemma5-preview) ;;
+  *) echo "Error: invalid --variant '${VARIANT}'" >&2; exit 2 ;;
 esac
 case "${PRESET}" in
   ja-chat|coding|256k-vram|baseline) ;;
-  *) echo "Error: invalid --preset '${PRESET}' (expected ja-chat|coding|256k-vram|baseline)" >&2; exit 2 ;;
+  *) echo "Error: invalid --preset '${PRESET}'" >&2; exit 2 ;;
 esac
 
 if [[ -z "${MODEL_PATH}" ]]; then
@@ -99,32 +99,26 @@ if [[ -z "${MODEL_PATH}" ]]; then
   fi
 fi
 
-# Variant-aware defaults
 if [[ -z "${CTX_LEN}" ]]; then
   case "${VARIANT}:${PRESET}" in
-    26b-a4b:256k-vram|12b-unified:256k-vram) CTX_LEN="262144" ;;
-    26b-a4b:*)      CTX_LEN="32768" ;;
-    12b-unified:*)  CTX_LEN="131072" ;;
-    e4b:*|e2b:*)    CTX_LEN="131072" ;;
+    26b-a4b:*|12b-unified:*|gemma5-preview:*) CTX_LEN="262144" ;;
+    e4b:*|e2b:*)                              CTX_LEN="131072" ;;
   esac
 fi
 
 if [[ -z "${KV_TYPE}" ]]; then
-  if [[ "${CTX_LEN}" -ge 262144 ]]; then
-    KV_TYPE="q8_0"
-  elif [[ "${VARIANT}" == "26b-a4b" ]]; then
+  if [[ "${CTX_LEN}" -ge 262144 || "${VARIANT}" == "26b-a4b" ]]; then
     KV_TYPE="q8_0"
   else
-    KV_TYPE="f16"  # F16 KV beats Q8_0 by +8.5% on RX 7800 XT HIP when VRAM permits
+    KV_TYPE="f16"
   fi
 fi
 
 if [[ "${KV_TYPE}" != "f16" && "${KV_TYPE}" != "q8_0" && ${FORCE_UNSAFE_KV} -eq 0 ]]; then
-  echo "Error: KV type '${KV_TYPE}' is rejected on RX 7800 XT Gemma 4 (no native FP8; Q4_0 causes KL=1.088). Use f16 or q8_0, or pass --force-unsafe-kv." >&2
+  echo "Error: KV type '${KV_TYPE}' is rejected on RX 7800 XT Gemma 4. Use f16 or q8_0, or --force-unsafe-kv." >&2
   exit 2
 fi
 
-# Auto MTP draft length: 2 for 26B-A4B hybrid, 3 for full-VRAM 12B/E4B/E2B
 HYBRID_MOE=0
 if [[ "${VARIANT}" == "26b-a4b" && ( -n "${N_CPU_MOE}" || -n "${MOE_CACHE_MIB}" || "${CTX_LEN}" -ge 65536 ) ]]; then
   HYBRID_MOE=1
@@ -137,7 +131,6 @@ if [[ -z "${SPEC_N}" ]]; then
   fi
 fi
 
-# Sampling preset (Gemma 4 Japanese optimal: DRY=0, temp=0.6..1.0, top_p=0.95, top_k=64)
 TEMP="0.8"; TOP_P="0.95"; TOP_K="64"; MIN_P="0.05"; REPEAT_PEN="1.0"
 case "${PRESET}" in
   ja-chat)   TEMP="0.8"; TOP_P="0.95"; TOP_K="64"; MIN_P="0.05"; REPEAT_PEN="1.0" ;;
@@ -146,7 +139,6 @@ case "${PRESET}" in
   baseline)  TEMP="1.0"; TOP_P="0.95"; TOP_K="64"; MIN_P="0.0";  REPEAT_PEN="1.0" ;;
 esac
 
-# ROCm 10.2.0 environment hygiene
 ENV_ARGS=(
   -u HSA_OVERRIDE_GFX_VERSION
   -u GPU_MAX_HW_QUEUES
@@ -158,15 +150,19 @@ if [[ "${PRESET}" == "baseline" ]]; then
     "STRATA_GEMMA4_KV_RING=0"
     "STRATA_GEMMA4_RDNA3_FA=0"
     "STRATA_GEMMA4_MOE_RDNA3=0"
+    "STRATA_GEMMA4_MOE_DUAL_STREAM=0"
+    "STRATA_GEMMA4_MOE_NT_MALL=0"
     "STRATA_GEMMA4_PLE_FUSE=0"
     "STRATA_GEMMA4_MTP_OPT=0"
   )
 else
   ENV_ARGS+=("ROCBLAS_USE_HIPBLASLT=1")
+  if [[ "${CTX_LEN}" -ge 262144 ]]; then
+    ENV_ARGS+=("STRATA_GEMMA4_KV_RING=1")
+  fi
   if [[ -n "${HIPBLASLT_OVERRIDE}" ]]; then
     ENV_ARGS+=("HIPBLASLT_TUNING_OVERRIDE_FILE=${HIPBLASLT_OVERRIDE}")
   fi
-  # Avoid #26738 page fault when 26B-A4B offloads MoE experts to CPU
   if [[ "${VARIANT}" == "26b-a4b" && ${HYBRID_MOE} -eq 1 ]]; then
     ENV_ARGS+=("GGML_CUDA_DISABLE_GRAPHS=1")
   fi
@@ -213,7 +209,7 @@ if [[ "${VARIANT}" == "26b-a4b" && ${HYBRID_MOE} -eq 1 ]]; then
   elif [[ -n "${N_CPU_MOE}" ]]; then
     ARGV+=(--n-cpu-moe "${N_CPU_MOE}")
   else
-    ARGV+=(--n-cpu-moe 10)
+    ARGV+=(--n-cpu-moe 18)
   fi
 fi
 

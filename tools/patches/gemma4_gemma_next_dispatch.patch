@@ -1,0 +1,452 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 61ab779..0d39f13 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -710,6 +710,14 @@ if(STRATA_BUILD_TESTS)
+   add_executable(win_hip_risky_test tests/core/win_hip_risky_test.cpp)
+   target_include_directories(win_hip_risky_test PRIVATE include)
+   add_test(NAME win_hip_risky_test COMMAND win_hip_risky_test)
++
++  add_executable(gemma4_rx7800xt_opt_test tests/core/gemma4_rx7800xt_opt_test.cpp)
++  target_include_directories(gemma4_rx7800xt_opt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  add_test(NAME gemma4_rx7800xt_opt_test COMMAND gemma4_rx7800xt_opt_test)
++  add_executable(gemma_next_abi_test tests/core/gemma_next_abi_test.cpp)
++  target_include_directories(gemma_next_abi_test PRIVATE include)
++  target_link_libraries(gemma_next_abi_test PRIVATE strata_warnings)
++  add_test(NAME gemma_next_abi_test COMMAND gemma_next_abi_test)
+   # #4733: an engine started at Low I/O priority goes back to Normal (Windows; else skips)
+   add_executable(io_priority_test tests/platform/io_priority_test.cpp src/platform/io_priority.cpp)
+   target_include_directories(io_priority_test PRIVATE include)
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index c41037c..f2c0feb 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -88,6 +88,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+                           src/kernels/cuda/fused_gr.cu
+                           src/kernels/cuda/cvec.cu
+                           src/kernels/cuda/qsa_decode_attn.cu
++    src/kernels/cuda/gemma4_rdna3_attn.cu
+                           src/kernels/cuda/qsa_prompt_attn.cu
+                           src/kernels/cuda/fused_gdn.cu
+                           src/kernels/cuda/dequant_bf16.cu
+diff --git a/engine/third_party/strata-llama/ggml/CMakeLists.txt b/engine/third_party/strata-llama/ggml/CMakeLists.txt
+index 7f8a1f7..7ad12ab 100644
+--- a/engine/third_party/strata-llama/ggml/CMakeLists.txt
++++ b/engine/third_party/strata-llama/ggml/CMakeLists.txt
+@@ -220,6 +220,7 @@ option(GGML_HIP_MMQ_MFMA                    "ggml: enable MFMA MMA for CDNA in M
+ option(GGML_HIP_EXPORT_METRICS              "ggml: enable kernel perf metrics output"         OFF)
+ option(GGML_MUSA_GRAPHS                     "ggml: use MUSA graph, experimental, unstable"    OFF)
+ option(GGML_MUSA_MUDNN_COPY                 "ggml: enable muDNN for accelerated copy"         OFF)
++option(GGML_HIP_ROCWMMA_FATTN "ggml: use rocWMMA for FlashAttention (keep OFF on RDNA3/gfx1101)" OFF)
+ option(GGML_VULKAN                          "ggml: use Vulkan"                                OFF)
+ option(GGML_VULKAN_CHECK_RESULTS            "ggml: run Vulkan op checks"                      OFF)
+ option(GGML_VULKAN_DEBUG                    "ggml: enable Vulkan debug output"                OFF)
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/common.cuh b/engine/third_party/strata-llama/ggml/src/ggml-cuda/common.cuh
+index 2e78ae4..6b65425 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/common.cuh
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/common.cuh
+@@ -1715,3 +1715,20 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// GFX11 (RDNA3) nontemporal MALL bypass opt-in guard (STRATA_GEMMA4_MOE_NT_MALL=1, default OFF).
++static inline bool strata_gemma4_moe_nt_mall_enabled() noexcept {
++    static const bool enabled = []() noexcept -> bool {
++#if defined(_WIN32) && defined(_MSC_VER)
++        char* buf = nullptr; size_t len = 0;
++        if (_dupenv_s(&buf, &len, "STRATA_GEMMA4_MOE_NT_MALL") != 0 || buf == nullptr) return false;
++        const bool on = (buf[0] == '1' && buf[1] == '\0');
++        std::free(buf);
++        return on;
++#else
++        const char* env = std::getenv("STRATA_GEMMA4_MOE_NT_MALL");
++        return env != nullptr && env[0] == '1' && env[1] == '\0';
++#endif
++    }();
++    return enabled;
++}
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-common.cuh b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-common.cuh
+index b527b1c..3539d6e 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -60,7 +60,14 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
+-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
++    const bool V_same_base = V->view_src && (V->view_src == K || V->view_src == K->view_src);
++    const bool V_is_K_view = V_same_base && (V->view_src == K || V->view_offs == K->view_offs);
++    // Gemma 4 Compact K=V 640-value row: V shares backing buffer at +128 elems with identical row stride
++    const size_t k_v_elem_delta = (V_same_base && V->view_offs > K->view_offs && K->nb[1] == V->nb[1])
++        ? ((V->view_offs - K->view_offs) / ggml_type_size(K->type)) * ggml_blck_size(K->type) : 0;
++    const bool V_is_compact_K_slice = (k_v_elem_delta > 0) &&
++        (k_v_elem_delta + size_t(V->ne[0]) <= size_t(K->nb[1] / ggml_type_size(K->type)) * ggml_blck_size(K->type));
++    (void) V_is_compact_K_slice;
+ 
+     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
+     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu
+index f78e652..a024131 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/fattn.cu
+@@ -4,6 +4,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include "fattn-gemma4-rdna3.cuh"
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ // one list per group of ncols1 queries: a column is selected if any query of the group can see it
+@@ -507,6 +508,7 @@ enum best_fattn_kernel {
+     BEST_FATTN_KERNEL_TILE    = 200,
+     BEST_FATTN_KERNEL_VEC     = 100,
+     BEST_FATTN_KERNEL_MMA_F16 = 400,
++    BEST_FATTN_KERNEL_GEMMA4_RDNA3 = 500,
+ };
+ 
+ // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
+@@ -561,6 +563,24 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+     const int cc = ggml_cuda_info().devices[device].cc;
+ 
++    // Opt-in RDNA3/RDNA4 dual-chunked decode FA for Gemma 4 (256/512) & Gemma-Next (128/256/512/1024).
++    // Default OFF (STRATA_GEMMA4_RDNA3_FA=1 to enable; Delta-KLD = 0.0 when unset).
++    if (ggml_cuda_gemma4_rdna3_fa_enabled() &&
++        (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
++        const ggml_tensor * sinks = dst->src[4];
++        float logit_softcap = 0.0f;
++        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
++        const bool dim_ok = (K->ne[0] == V->ne[0]) &&
++            (K->ne[0] == 128 || K->ne[0] == 256 || K->ne[0] == 512 || K->ne[0] == 1024);
++        if (dim_ok && Q->type == GGML_TYPE_F32 &&
++            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
++            Q->ne[1] == 1 && Q->ne[3] == 1 &&
++            sinks == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
++            (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[2] == 1))) {
++            return BEST_FATTN_KERNEL_GEMMA4_RDNA3;
++        }
++    }
++
+     switch (K->ne[0]) {
+         case  40:
+         case  64:
+@@ -719,6 +739,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     bool need_f16_V = false;
+ 
+     switch (kernel) {
++        case BEST_FATTN_KERNEL_GEMMA4_RDNA3:
++            break;
+         case BEST_FATTN_KERNEL_TILE:
+         case BEST_FATTN_KERNEL_MMA_F16:
+             need_f16_K = true;
+@@ -753,6 +775,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         case BEST_FATTN_KERNEL_MMA_F16:
+             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+             break;
++        case BEST_FATTN_KERNEL_GEMMA4_RDNA3:
++            ggml_cuda_flash_attn_ext_gemma4_rdna3(ctx, dst);
++            break;
+     }
+ }
+ 
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/ggml-cuda.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/ggml-cuda.cu
+index a9038f1..e0c0115 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -61,6 +61,7 @@
+ #include "ggml-cuda/gla.cuh"
+ #include "ggml-cuda/gated_delta_net.cuh"
+ #include "ggml-cuda/dsv4-hc.cuh"
++#include "ggml-cuda/gemma4-ple.cuh"
+ #include "ggml-cuda/set.cuh"
+ #include "ggml-cuda/set-rows.cuh"
+ #include "ggml-cuda/pad_reflect_1d.cuh"
+@@ -1509,7 +1510,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     bool prefer_f32_output = false;
+     if (compute_type == GGML_TYPE_F16) {
+-        prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
++        prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+     } else if (compute_type == GGML_TYPE_BF16) {
+         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+     }
+@@ -1670,6 +1671,23 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     }
+ }
+ 
++// Opt-in Gemma 4 26B-A4B RDNA3 flags (ALL default OFF; Delta-KLD = 0.0 when unset)
++static bool strata_gemma4_moe_rdna3_enabled() noexcept {
++    static const bool enabled = []() noexcept -> bool {
++        const char * env = std::getenv("STRATA_GEMMA4_MOE_RDNA3");
++        return env != nullptr && env[0] == '1' && env[1] == '\0';
++    }();
++    return enabled;
++}
++
++static bool strata_gemma4_moe_dual_stream_enabled() noexcept {
++    static const bool enabled = []() noexcept -> bool {
++        const char * env = std::getenv("STRATA_GEMMA4_MOE_DUAL_STREAM");
++        return env != nullptr && env[0] == '1' && env[1] == '\0';
++    }();
++    return enabled;
++}
++
+ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+                                           const ggml_tensor * ffn_gate,
+                                           const ggml_tensor * glu,
+@@ -1861,7 +1879,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+         return;
+     }
+-    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
++    if (!(src0->type == GGML_TYPE_F16 && dst->op_params[0] == GGML_PREC_F32) &&
++            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return;
+     }
+@@ -2569,6 +2588,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+ 
+         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+         if (node->op == GGML_OP_MUL_MAT_ID) {
++            if (strata_gemma4_moe_dual_stream_enabled() && node->src[0] && node->src[0]->buffer &&
++                (ggml_backend_buft_is_host(node->src[0]->buffer->buft) ||
++                 ggml_backend_buft_is_cuda_host(node->src[0]->buffer->buft))) {
++                use_cuda_graph = false;
++                break;
++            }
+             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
+                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
+@@ -4164,7 +4189,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ 
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
+         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
+-        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
++        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS }) ||
++        (ggml_cuda_gemma4_ple_fuse_enabled() && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_GELU }))) {
+         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+         return 1;
+     }
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu
+index 6305230..08b3337 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/mmvq.cu
+@@ -832,7 +832,13 @@ static __global__ void mul_mat_vec_q(
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+ // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+ // No shared memory reduction needed since each warp works alone.
++#if defined(__HIPCC__) && defined(__GFX11__)
++#define STRATA_GFX11_MOE_OCCUPANCY __attribute__((amdgpu_waves_per_eu(2, 4)))
++#else
++#define STRATA_GFX11_MOE_OCCUPANCY
++#endif
+ template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
++STRATA_GFX11_MOE_OCCUPANCY
+ __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q_moe(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/norm.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/norm.cu
+index c3758cd..d23869d 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/norm.cu
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/norm.cu
+@@ -31,7 +31,7 @@ static __global__ void norm_f32(
+ 
+     const float mean = mean_var.x / ncols;
+     const float var = mean_var.y / ncols - mean * mean;
+-    const float inv_std = rsqrtf(var + eps);
++    const float inv_std = rsqrtf(fmaxf(var, 0.0f) + eps);
+ 
+     for (int col = tid; col < ncols; col += block_size) {
+         dst[col] = (x[col] - mean) * inv_std;
+diff --git a/engine/third_party/strata-llama/ggml/src/ggml-cuda/unary.cu b/engine/third_party/strata-llama/ggml/src/ggml-cuda/unary.cu
+index d3e5948..552d83a 100644
+--- a/engine/third_party/strata-llama/ggml/src/ggml-cuda/unary.cu
++++ b/engine/third_party/strata-llama/ggml/src/ggml-cuda/unary.cu
+@@ -697,6 +697,9 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
+         case GGML_UNARY_OP_SOFTPLUS:
+             ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+             break;
++        case GGML_UNARY_OP_GELU:
++            ggml_cuda_op_unary_mul_impl<op_gelu>(ctx, unary_node, mul_node);
++            break;
+         default:
+             GGML_ABORT("Unsupported unary op for fused unary+mul");
+     }
+diff --git a/engine/third_party/strata-llama/src/llama-kv-cache.cpp b/engine/third_party/strata-llama/src/llama-kv-cache.cpp
+index a342ee1..f4e5b12 100644
+--- a/engine/third_party/strata-llama/src/llama-kv-cache.cpp
++++ b/engine/third_party/strata-llama/src/llama-kv-cache.cpp
+@@ -228,9 +228,16 @@ llama_kv_cache::llama_kv_cache(
+         }
+ 
+         const bool has_k = true;
+-        const bool has_v = !is_mla;
+-
+-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
++        const bool use_compact_kv =
++            !v_trans && !is_mla && type_k == type_v &&
++            hparams.is_k_eq_v_compact(il) &&
++            hparams.n_embd_head_k(il) == 512 && hparams.n_rot(il) == 128;
++        const bool has_v = !is_mla && !use_compact_kv;
++        const uint32_t compact_rot_dim     = use_compact_kv ? hparams.n_rot(il) : 0;
++        const uint32_t compact_head_stride = use_compact_kv ? (hparams.n_embd_head_k(il) + compact_rot_dim) : 0;
++        const uint32_t k_row_elems         = use_compact_kv ? (compact_head_stride * hparams.n_head_kv(il)) : n_embd_k_gqa;
++
++        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, k_row_elems, kv_size, n_stream) : nullptr;
+         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+ 
+         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+@@ -240,13 +247,13 @@ llama_kv_cache::llama_kv_cache(
+         std::vector<ggml_tensor *> v_stream;
+ 
+         for (uint32_t s = 0; s < n_stream; ++s) {
+-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
++            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, k_row_elems, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+         }
+ 
+         map_layer_ids[il] = layers.size();
+ 
+-        layers.push_back({ il, k, v, k_stream, v_stream, });
++        layers.push_back({ il, use_compact_kv, compact_rot_dim, compact_head_stride, k, v, k_stream, v_stream, });
+     }
+ 
+     if (reuse) {
+@@ -1221,7 +1228,7 @@ ggml_type llama_kv_cache::type_k() const {
+ }
+ 
+ ggml_type llama_kv_cache::type_v() const {
+-    return layers[0].v->type;
++    return layers[0].v ? layers[0].v->type : layers[0].k->type;
+ }
+ 
+ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
+@@ -1265,19 +1272,21 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+ 
+ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+     const int32_t ikv = map_layer_ids.at(il);
++    const auto & layer = layers[ikv];
+ 
+-    auto * k = layers[ikv].k;
++    auto * k = layer.k;
+ 
+     const uint64_t kv_size      = get_size();
+     const uint64_t n_embd_k_gqa = k->ne[0];
++    const uint32_t head_stride  = layer.k_eq_v_compact ? layer.compact_head_stride : hparams.n_embd_head_k(il);
+ 
+-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
++    assert(n_embd_k_gqa == (uint64_t) head_stride * hparams.n_head_kv(il));
+ 
+     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+ 
+     return ggml_view_4d(ctx, k,
+             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
+-            ggml_row_size(k->type, hparams.n_embd_head_k(il)),
++            ggml_row_size(k->type, head_stride),
+             ggml_row_size(k->type, n_embd_k_gqa),
+             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
+             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+@@ -1285,6 +1294,21 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
+ 
+ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+     const int32_t ikv = map_layer_ids.at(il);
++    const auto & layer = layers[ikv];
++    if (layer.k_eq_v_compact) {
++        auto * k = layer.k;
++        const uint64_t kv_size = get_size();
++        const uint64_t row_elems = k->ne[0];
++        const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
++        const size_t base_off = ggml_row_size(k->type, row_elems*kv_size)*sinfo.s0
++                              + ggml_row_size(k->type, layer.compact_rot_dim);
++        return ggml_view_4d(ctx, k,
++                hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
++                ggml_row_size(k->type, layer.compact_head_stride),
++                ggml_row_size(k->type, row_elems),
++                ggml_row_size(k->type, row_elems*kv_size),
++                base_off);
++    }
+ 
+     auto * v = layers[ikv].v;
+ 
+diff --git a/engine/third_party/strata-llama/src/llama-model-loader.cpp b/engine/third_party/strata-llama/src/llama-model-loader.cpp
+index 43c396f..0ae1cb0 100644
+--- a/engine/third_party/strata-llama/src/llama-model-loader.cpp
++++ b/engine/third_party/strata-llama/src/llama-model-loader.cpp
+@@ -1658,7 +1658,10 @@ bool llama_model_loader::load_all_data(
+                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+ 
+                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
+-                if (lmlocks && !lazy.has(cur)) {
++                const char * pin_ple_env = std::getenv("STRATA_GEMMA4_PLE_PIN");
++                const bool pin_ple = pin_ple_env && pin_ple_env[0] == '1' && pin_ple_env[1] == '\0' &&
++                                     std::strcmp(ggml_get_name(cur), "per_layer_token_embd.weight") == 0;
++                if (lmlocks && (!lazy.has(cur) || pin_ple)) {
+                     const auto & lmlock = lmlocks->at(weight->idx);
+                     lmlock->grow_to(weight->offs + n_size);
+                 }
+diff --git a/engine/third_party/strata-llama/src/llama-model.cpp b/engine/third_party/strata-llama/src/llama-model.cpp
+index e195f50..c142524 100644
+--- a/engine/third_party/strata-llama/src/llama-model.cpp
++++ b/engine/third_party/strata-llama/src/llama-model.cpp
+@@ -2660,7 +2660,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             GGML_ASSERT(hparams.n_layer_kv_from_start >= 2);
+ 
+                             if (il >= (uint32_t)hparams.n_layer_kv_from_start) {
+-                                return hparams.n_layer_kv_from_start - (hparams.is_swa(il) ? 2 : 1);
++                                const bool want_swa = hparams.is_swa(il);
++                                for (int32_t j = hparams.n_layer_kv_from_start - 1; j >= 0; --j) {
++                                    if (!hparams.is_recr(j) && hparams.is_swa(j) == want_swa) {
++                                        return j;
++                                    }
++                                }
+                             }
+ 
+                             return -1;
+@@ -2686,15 +2691,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+ 
+                         if (arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+                             llama_memory_t mem_other = llama_get_memory(cparams.ctx_other);
++                            const llama_model * model_other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
++                            const int32_t n_layer_other = model_other ? llama_model_n_layer(model_other) : 0;
++                            if (!mem_other || n_layer_other < 2) {
++                                throw std::runtime_error("Gemma4Assistant zero-KV contract requires ctx_other with >=2 target layers");
++                            }
+ 
+                             share = [&](int32_t il) {
+-                                const llama_model * model_other = llama_get_model(cparams.ctx_other);
+-
+                                 if (hparams.is_swa(il)) {
+-                                    return llama_model_n_layer(model_other) - 2;
++                                    return n_layer_other - 2;
+                                 }
+ 
+-                                return llama_model_n_layer(model_other) - 1;
++                                return n_layer_other - 1;
+                             };
+ 
+                             res = new llama_kv_cache_iswa(
+diff --git a/terminal/strata_control/drafting.py b/terminal/strata_control/drafting.py
+index 74fe8a5..72d1e74 100644
+--- a/terminal/strata_control/drafting.py
++++ b/terminal/strata_control/drafting.py
+@@ -296,7 +296,18 @@ VRAM_GB = DRAFTER_GB["dflash2"]   # graphics memory with the MTP layer not loade
+ FOLDER = "dflash2"           # under the model data folder, next to ``mtp``
+ SPEC_WINDOW = 6              # --spec with DFlash2: the widest window of drafted words per round (measured best on Blackwell; the engine caps it per card)
+ WIDE_WINDOW = 8              # --spec on the two card classes whose engine cap (include/strata/core/draft_cap.hpp dflash2_auto_cap) is 8: Strix Halo and Blackwell cc 12.0 with >= 48 GB (window_for). The engine only ever lowers --spec to its cap, so every other card keeps SPEC_WINDOW
+-MTP_WINDOW = 4               # the MTP's usual --spec: the window it runs when DFlash2 falls back to it, unless the config names another
++MTP_WINDOW = 4
++GEMMA4_MTP_HYBRID_WINDOW = 2
++GEMMA4_MTP_VRAM_WINDOW = 3
++
++def gemma4_mtp_opt_window(model_name: str | None, *, streaming: bool) -> int | None:
++    """Opt-in (STRATA_GEMMA4_MTP_OPT=1, default OFF): adaptive Gemma 4 MTP --spec window."""
++    if os.environ.get("STRATA_GEMMA4_MTP_OPT", "").strip() != "1":
++        return None
++    name = (model_name or "").lower()
++    if "gemma-4" not in name and "gemma4" not in name:
++        return None
++    return GEMMA4_MTP_HYBRID_WINDOW if streaming else GEMMA4_MTP_VRAM_WINDOW               # the MTP's usual --spec: the window it runs when DFlash2 falls back to it, unless the config names another
+ DRAFT_CONF = 0.35            # --draft-conf with DFlash2: the window ends where the chance that every draft so far holds falls below this (the card holds most experts)
+ 
+ # --draft-conf by how many expert slots the card holds once the drafter is on.  THE UNIT IS THE ENGINE'S SLOT (the "expert cache N slots" line of its log, one slot

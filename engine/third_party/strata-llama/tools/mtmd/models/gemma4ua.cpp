@@ -11,6 +11,7 @@ ggml_cgraph * clip_graph_gemma4ua::build() {
         // embedding_pre_projection_norm
         cur = ggml_rms_norm(ctx0, cur, hparams.eps);
         cur = build_mm(model.mm_input_proj_w, cur);
+        ggml_prec_set_acc(cur, GGML_PREC_F32);
         cb(cur, "projected", -1);
     }
 
