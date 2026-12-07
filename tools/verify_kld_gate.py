@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Fixed-Baseline KLD Gate Verifier for Strata float32 logit dumps (--dump-logits).
+
+Zero-dependency Python 3 (standard library only) tool that compares candidate arm
+float32 logit dumps against a fixed baseline (`base_w9`), computes numerically
+stable softmax KL(P_base || P_cand), top-1 / top-5 agreement, and max absolute
+logit difference, and grades each case/arm:
+
+  - GOLD   : KL <= 0.001
+  - SILVER : 0.001 < KL <= 0.005
+  - REJECT : KL > 0.005
+
+Supported binary float32 dump formats (auto-detected by default):
+  1. Strata `--dump-logits` headered format:
+       little-endian int32 header [n_vocab, n_rows] (8 bytes)
+       followed by n_rows * n_vocab little-endian float32 values.
+  2. Raw headerless float32 format (e.g. STRATA_DUMP_FIRST_LOGITS `.logits` / `.f32`):
+       n_rows * n_vocab little-endian float32 values (1 row if --vocab-size omitted).
+
+Examples:
+  python3 tools/verify_kld_gate.py --self-test
+  python3 tools/verify_kld_gate.py --baseline base_w9/ja.logits --candidate arm1=cand/ja.logits
+  python3 tools/verify_kld_gate.py --baseline bench/base_w9 --candidates-dir bench --fail-on-reject
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import datetime as dt
+import heapq
+import json
+import math
+import os
+import re
+import struct
+import sys
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# ---------------------------------------------------------------------------
+# Policy & Grading Constants
+# ---------------------------------------------------------------------------
+
+SCHEMA_VERSION = "1.0.0"
+DEFAULT_GOLD_MAX_KL = 0.001
+DEFAULT_SILVER_MAX_KL = 0.005
+
+GRADE_GOLD = "GOLD"
+GRADE_SILVER = "SILVER"
+GRADE_REJECT = "REJECT"
+
+GRADE_RANK = {
+    GRADE_GOLD: 0,
+    GRADE_SILVER: 1,
+    GRADE_REJECT: 2,
+}
+
+LOGIT_EXTENSIONS = (".logits", ".bin", ".f32")
+
+
+# ---------------------------------------------------------------------------
+# Data Structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LogitDump:
+    path: str
+    fmt: str  # "headered" or "raw"
+    rows: int
+    vocab_size: int
+    values: array.array  # float32 ('f')
+    raw_bytes: bytes
+
+
+@dataclass(frozen=True)
+class CaseResult:
+    arm: str
+    case: str
+    baseline_file: str
+    candidate_file: str
+    format: str
+    rows: int
+    vocab_size: int
+    kl_mean: float
+    kl_max: float
+    top1_matches: int
+    top1_agreement: float
+    top5_agreement: float
+    max_abs_logit_diff: float
+    byte_exact: bool
+    grade: str
+
+
+@dataclass(frozen=True)
+class ArmResult:
+    arm: str
+    cases: List[CaseResult]
+    kl_mean: float
+    kl_max: float
+    top1_agreement: float
+    top5_agreement: float
+    max_abs_logit_diff: float
+    all_byte_exact: bool
+    grade: str
+
+
+# ---------------------------------------------------------------------------
+# Binary Logit Dump Loader
+# ---------------------------------------------------------------------------
+
+
+def load_logit_dump(
+    path: Path,
+    fmt: str = "auto",
+    vocab_size: Optional[int] = None,
+) -> LogitDump:
+    """Load a Strata --dump-logits (headered) or raw float32 logit dump."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Logit dump not found: {path}")
+
+    raw = path.read_bytes()
+    nbytes = len(raw)
+    if nbytes == 0:
+        raise ValueError(f"Logit dump is empty: {path}")
+
+    detected_fmt: str
+    n_vocab: int
+    n_rows: int
+    payload: memoryview
+
+    def _try_headered() -> Optional[Tuple[int, int]]:
+        if nbytes < 8:
+            return None
+        h_vocab, h_rows = struct.unpack_from("<ii", raw, 0)
+        if h_vocab > 0 and h_rows > 0 and 8 + 4 * h_vocab * h_rows == nbytes:
+            return h_vocab, h_rows
+        return None
+
+    if fmt == "headered":
+        hdr = _try_headered()
+        if hdr is None:
+            raise ValueError(
+                f"{path}: invalid headered --dump-logits file (size={nbytes} bytes)"
+            )
+        n_vocab, n_rows = hdr
+        detected_fmt = "headered"
+        payload = memoryview(raw)[8:]
+    elif fmt == "raw":
+        if nbytes % 4 != 0:
+            raise ValueError(
+                f"{path}: raw float32 file size {nbytes} is not a multiple of 4"
+            )
+        total_floats = nbytes // 4
+        if vocab_size is not None:
+            if vocab_size <= 0 or total_floats % vocab_size != 0:
+                raise ValueError(
+                    f"{path}: {total_floats} floats not divisible by --vocab-size {vocab_size}"
+                )
+            n_vocab = vocab_size
+            n_rows = total_floats // vocab_size
+        else:
+            n_vocab = total_floats
+            n_rows = 1
+        detected_fmt = "raw"
+        payload = memoryview(raw)
+    elif fmt == "auto":
+        hdr = _try_headered()
+        if hdr is not None:
+            n_vocab, n_rows = hdr
+            detected_fmt = "headered"
+            payload = memoryview(raw)[8:]
+        else:
+            if nbytes % 4 != 0:
+                raise ValueError(
+                    f"{path}: file size {nbytes} is neither headered --dump-logits nor raw float32"
+                )
+            total_floats = nbytes // 4
+            if vocab_size is not None:
+                if vocab_size <= 0 or total_floats % vocab_size != 0:
+                    raise ValueError(
+                        f"{path}: {total_floats} floats not divisible by --vocab-size {vocab_size}"
+                    )
+                n_vocab = vocab_size
+                n_rows = total_floats // vocab_size
+            else:
+                n_vocab = total_floats
+                n_rows = 1
+            detected_fmt = "raw"
+            payload = memoryview(raw)
+    else:
+        raise ValueError(f"Unsupported format: {fmt}")
+
+    vals = array.array("f")
+    vals.frombytes(payload)
+    if sys.byteorder != "little":
+        vals.byteswap()
+
+    return LogitDump(
+        path=str(path),
+        fmt=detected_fmt,
+        rows=n_rows,
+        vocab_size=n_vocab,
+        values=vals,
+        raw_bytes=raw,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Numerically Stable Softmax, KLD & Agreement Metrics
+# ---------------------------------------------------------------------------
+
+
+def _log_sum_exp(row: Sequence[float]) -> Tuple[float, int]:
+    """Compute (log_sum_exp, argmax_index) in a numerically stable way.
+
+    Validates finiteness of every logit and shifts by max(row) before exp().
+    """
+    if not row:
+        raise ValueError("Empty logit row")
+
+    max_val = row[0]
+    if not math.isfinite(max_val):
+        raise ValueError("Non-finite logit encountered")
+    max_idx = 0
+
+    for idx in range(1, len(row)):
+        v = row[idx]
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite logit at index {idx}")
+        if v > max_val:
+            max_val = v
+            max_idx = idx
+
+    exp_sum = math.fsum(math.exp(v - max_val) for v in row)
+    return max_val + math.log(exp_sum), max_idx
+
+
+def _topk_indices(row: Sequence[float], k: int) -> List[int]:
+    """Return top-k indices sorted by descending logit (ties broken by smaller index)."""
+    n = len(row)
+    k = min(k, n)
+    if k <= 0:
+        return []
+    # Negate index so smaller index wins ties when values are equal
+    return heapq.nlargest(k, range(n), key=lambda i: (row[i], -i))
+
+
+def compute_row_metrics(
+    base_row: Sequence[float],
+    cand_row: Sequence[float],
+) -> Tuple[float, bool, float, float]:
+    """Compute (kl, top1_match, top5_overlap, max_abs_diff) for one vocab row.
+
+    KL(P_base || P_cand) = sum_i P_base(i) * (log P_base(i) - log P_cand(i))
+    computed directly in log-probability space to avoid log(0) or exp overflow.
+    """
+    n = len(base_row)
+    if n != len(cand_row):
+        raise ValueError(f"Vocab size mismatch: baseline={n}, candidate={len(cand_row)}")
+    if n == 0:
+        raise ValueError("Logit vector is empty")
+
+    lse_base, top1_base = _log_sum_exp(base_row)
+    lse_cand, top1_cand = _log_sum_exp(cand_row)
+
+    kl_terms: List[float] = []
+    max_abs_diff = 0.0
+
+    for i in range(n):
+        a = base_row[i]
+        b = cand_row[i]
+        diff = abs(a - b)
+        if diff > max_abs_diff:
+            max_abs_diff = diff
+
+        log_pa = a - lse_base
+        log_pb = b - lse_cand
+        pa = math.exp(log_pa)
+        if pa > 0.0:
+            kl_terms.append(pa * (log_pa - log_pb))
+
+    kl = max(0.0, math.fsum(kl_terms))
+    top1_match = top1_base == top1_cand
+
+    k = min(5, n)
+    top5_base = set(_topk_indices(base_row, k))
+    top5_cand = set(_topk_indices(cand_row, k))
+    top5_overlap = len(top5_base & top5_cand) / float(k)
+
+    return kl, top1_match, top5_overlap, max_abs_diff
+
+
+def grade_kld(
+    kl: float,
+    gold_max: float = DEFAULT_GOLD_MAX_KL,
+    silver_max: float = DEFAULT_SILVER_MAX_KL,
+) -> str:
+    """Grade a KL divergence value against Fixed-Baseline thresholds."""
+    if not math.isfinite(kl):
+        return GRADE_REJECT
+    if kl <= gold_max:
+        return GRADE_GOLD
+    if kl <= silver_max:
+        return GRADE_SILVER
+    return GRADE_REJECT
+
+
+def worst_grade(grades: Sequence[str]) -> str:
+    if not grades:
+        return GRADE_REJECT
+    return max(grades, key=lambda g: GRADE_RANK.get(g, 99))
+
+
+def compare_dumps(
+    arm_name: str,
+    case_name: str,
+    base_dump: LogitDump,
+    cand_dump: LogitDump,
+    gold_max: float = DEFAULT_GOLD_MAX_KL,
+    silver_max: float = DEFAULT_SILVER_MAX_KL,
+) -> CaseResult:
+    """Compare two loaded LogitDump objects row-by-row."""
+    if base_dump.rows != cand_dump.rows or base_dump.vocab_size != cand_dump.vocab_size:
+        raise ValueError(
+            f"Shape mismatch for {arm_name}/{case_name}: "
+            f"baseline=({base_dump.rows}, {base_dump.vocab_size}) vs "
+            f"candidate=({cand_dump.rows}, {cand_dump.vocab_size})"
+        )
+
+    rows = base_dump.rows
+    vocab = base_dump.vocab_size
+    byte_exact = base_dump.raw_bytes == cand_dump.raw_bytes
+
+    if byte_exact:
+        # Validate finiteness even for byte-exact dumps
+        for r in range(rows):
+            start = r * vocab
+            row_slice = base_dump.values[start : start + vocab]
+            _log_sum_exp(row_slice)
+        return CaseResult(
+            arm=arm_name,
+            case=case_name,
+            baseline_file=base_dump.path,
+            candidate_file=cand_dump.path,
+            format=base_dump.fmt,
+            rows=rows,
+            vocab_size=vocab,
+            kl_mean=0.0,
+            kl_max=0.0,
+            top1_matches=rows,
+            top1_agreement=1.0,
+            top5_agreement=1.0,
+            max_abs_logit_diff=0.0,
+            byte_exact=True,
+            grade=GRADE_GOLD,
+        )
+
+    kls: List[float] = []
+    top1_hits = 0
+    top5_sum = 0.0
+    max_abs = 0.0
+
+    for r in range(rows):
+        start = r * vocab
+        end = start + vocab
+        kl, top1_ok, top5_ov, row_max_abs = compute_row_metrics(
+            base_dump.values[start:end],
+            cand_dump.values[start:end],
+        )
+        kls.append(kl)
+        if top1_ok:
+            top1_hits += 1
+        top5_sum += top5_ov
+        if row_max_abs > max_abs:
+            max_abs = row_max_abs
+
+    kl_mean = math.fsum(kls) / float(rows)
+    kl_max = max(kls)
+    top1_agree = top1_hits / float(rows)
+    top5_agree = top5_sum / float(rows)
+    # Fixed-baseline gate grades on worst-row / mean KL; for 1-row dumps kl_mean == kl_max.
+    grade = grade_kld(kl_mean, gold_max=gold_max, silver_max=silver_max)
+
+    return CaseResult(
+        arm=arm_name,
+        case=case_name,
+        baseline_file=base_dump.path,
+        candidate_file=cand_dump.path,
+        format=f"{base_dump.fmt}/{cand_dump.fmt}"
+        if base_dump.fmt != cand_dump.fmt
+        else base_dump.fmt,
+        rows=rows,
+        vocab_size=vocab,
+        kl_mean=kl_mean,
+        kl_max=kl_max,
+        top1_matches=top1_hits,
+        top1_agreement=top1_agree,
+        top5_agreement=top5_agree,
+        max_abs_logit_diff=max_abs,
+        byte_exact=False,
+        grade=grade,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Discovery & Matching (File or Directory)
+# ---------------------------------------------------------------------------
+
+
+def _list_logit_files(directory: Path) -> List[Path]:
+    files = [
+        p
+        for p in sorted(directory.iterdir())
+        if p.is_file() and p.suffix.lower() in LOGIT_EXTENSIONS
+    ]
+    return files
+
+
+def _case_stem_without_run(stem: str) -> str:
+    """Normalize `ja_r2` -> `ja` for run-indexed fallback matching against `base_w9`."""
+    return re.sub(r"_r\d+$", "", stem)
+
+
+def _match_candidate_to_baseline(
+    cand_file: Path,
+    base_by_name: Dict[str, Path],
+    base_by_stem: Dict[str, Path],
+    base_by_prefix: Dict[str, Path],
+) -> Optional[Path]:
+    if cand_file.name in base_by_name:
+        return base_by_name[cand_file.name]
+    if cand_file.stem in base_by_stem:
+        return base_by_stem[cand_file.stem]
+    prefix = _case_stem_without_run(cand_file.stem)
+    if prefix in base_by_prefix:
+        return base_by_prefix[prefix]
+    return None
+
+
+def parse_candidate_spec(spec: str) -> Tuple[str, Path]:
+    """Parse `[arm_name=]path` into (arm_name, Path)."""
+    if "=" in spec:
+        name, raw_path = spec.split("=", 1)
+        p = Path(raw_path)
+        return name.strip() or p.stem, p
+    p = Path(spec)
+    arm_name = p.name if p.is_dir() else p.stem
+    return arm_name, p
+
+
+def evaluate_arms(
+    baseline: Path,
+    candidate_specs: Sequence[Tuple[str, Path]],
+    fmt: str = "auto",
+    vocab_size: Optional[int] = None,
+    gold_max: float = DEFAULT_GOLD_MAX_KL,
+    silver_max: float = DEFAULT_SILVER_MAX_KL,
+) -> List[ArmResult]:
+    """Evaluate one or more candidate arms against a fixed baseline file or directory."""
+    if not baseline.exists():
+        raise FileNotFoundError(f"Baseline path not found: {baseline}")
+
+    arm_results: List[ArmResult] = []
+    base_cache: Dict[Path, LogitDump] = {}
+
+    def _get_base(p: Path) -> LogitDump:
+        if p not in base_cache:
+            base_cache[p] = load_logit_dump(p, fmt=fmt, vocab_size=vocab_size)
+        return base_cache[p]
+
+    if baseline.is_file():
+        base_dump = _get_base(baseline)
+        for arm_name, cand_path in candidate_specs:
+            if cand_path.is_dir():
+                cand_files = _list_logit_files(cand_path)
+                if not cand_files:
+                    raise ValueError(f"No logit dump files found in {cand_path}")
+                cases = [
+                    compare_dumps(
+                        arm_name=arm_name,
+                        case_name=cf.stem,
+                        base_dump=base_dump,
+                        cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
+                        gold_max=gold_max,
+                        silver_max=silver_max,
+                    )
+                    for cf in cand_files
+                ]
+            else:
+                cases = [
+                    compare_dumps(
+                        arm_name=arm_name,
+                        case_name=cand_path.stem,
+                        base_dump=base_dump,
+                        cand_dump=load_logit_dump(
+                            cand_path, fmt=fmt, vocab_size=vocab_size
+                        ),
+                        gold_max=gold_max,
+                        silver_max=silver_max,
+                    )
+                ]
+            arm_results.append(_aggregate_arm(arm_name, cases))
+    else:
+        base_files = _list_logit_files(baseline)
+        if not base_files:
+            raise ValueError(f"No logit dump files found in baseline directory: {baseline}")
+        base_by_name = {p.name: p for p in base_files}
+        base_by_stem = {p.stem: p for p in base_files}
+        base_by_prefix: Dict[str, Path] = {}
+        for p in base_files:
+            pref = _case_stem_without_run(p.stem)
+            base_by_prefix.setdefault(pref, p)
+
+        for arm_name, cand_path in candidate_specs:
+            cand_files = (
+                _list_logit_files(cand_path) if cand_path.is_dir() else [cand_path]
+            )
+            if not cand_files:
+                raise ValueError(f"No logit dump files found for arm '{arm_name}': {cand_path}")
+
+            cases: List[CaseResult] = []
+            for cf in cand_files:
+                bf = _match_candidate_to_baseline(
+                    cf, base_by_name, base_by_stem, base_by_prefix
+                )
+                if bf is None:
+                    raise FileNotFoundError(
+                        f"No matching baseline file in {baseline} for candidate {cf.name}"
+                    )
+                cases.append(
+                    compare_dumps(
+                        arm_name=arm_name,
+                        case_name=cf.stem,
+                        base_dump=_get_base(bf),
+                        cand_dump=load_logit_dump(cf, fmt=fmt, vocab_size=vocab_size),
+                        gold_max=gold_max,
+                        silver_max=silver_max,
+                    )
+                )
+            arm_results.append(_aggregate_arm(arm_name, cases))
+
+    return arm_results
+
+
+def _aggregate_arm(arm_name: str, cases: List[CaseResult]) -> ArmResult:
+    n = len(cases)
+    kl_mean = math.fsum(c.kl_mean for c in cases) / float(n)
+    kl_max = max(c.kl_max for c in cases)
+    top1_agree = math.fsum(c.top1_agreement for c in cases) / float(n)
+    top5_agree = math.fsum(c.top5_agreement for c in cases) / float(n)
+    max_abs = max(c.max_abs_logit_diff for c in cases)
+    all_exact = all(c.byte_exact for c in cases)
+    arm_grade = worst_grade([c.grade for c in cases])
+    return ArmResult(
+        arm=arm_name,
+        cases=cases,
+        kl_mean=kl_mean,
+        kl_max=kl_max,
+        top1_agreement=top1_agree,
+        top5_agreement=top5_agree,
+        max_abs_logit_diff=max_abs,
+        all_byte_exact=all_exact,
+        grade=arm_grade,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Report Builders (JSON & Markdown)
+# ---------------------------------------------------------------------------
+
+
+def build_report(
+    baseline: Path,
+    arms: Sequence[ArmResult],
+    gold_max: float = DEFAULT_GOLD_MAX_KL,
+    silver_max: float = DEFAULT_SILVER_MAX_KL,
+) -> Dict[str, object]:
+    all_cases = [c for a in arms for c in a.cases]
+    counts = {GRADE_GOLD: 0, GRADE_SILVER: 0, GRADE_REJECT: 0}
+    for a in arms:
+        counts[a.grade] = counts.get(a.grade, 0) + 1
+
+    overall = worst_grade([a.grade for a in arms]) if arms else GRADE_GOLD
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "baseline": str(baseline),
+        "thresholds": {
+            "gold_max_kl": gold_max,
+            "silver_max_kl": silver_max,
+        },
+        "summary": {
+            "total_arms": len(arms),
+            "total_cases": len(all_cases),
+            "gold_arms": counts[GRADE_GOLD],
+            "silver_arms": counts[GRADE_SILVER],
+            "reject_arms": counts[GRADE_REJECT],
+            "overall_grade": overall,
+            "gate_passed": counts[GRADE_REJECT] == 0,
+        },
+        "arms": [asdict(a) for a in arms],
+    }
+
+
+def render_markdown(report: Dict[str, object]) -> str:
+    thresholds = report["thresholds"]
+    summary = report["summary"]
+    arms = report["arms"]
+
+    lines = [
+        "# Fixed-Baseline KLD Gate Verification Report",
+        "",
+        f"- **Baseline**: `{report['baseline']}`",
+        f"- **Thresholds**: `GOLD <= {thresholds['gold_max_kl']}`, "
+        f"`SILVER <= {thresholds['silver_max_kl']}`, `REJECT > {thresholds['silver_max_kl']}`",
+        f"- **Overall**: **{summary['overall_grade']}** "
+        f"(Arms: {summary['total_arms']} | GOLD: {summary['gold_arms']}, "
+        f"SILVER: {summary['silver_arms']}, REJECT: {summary['reject_arms']})",
+        "",
+        "| Arm | Case | Shape (Rows x Vocab) | KL(base\\|\\|cand) | Max KL | Top-1 Agree | Top-5 Agree | Max \\|ΔLogit\\| | Exact | Grade |",
+        "|---|---|---|---:|---:|---:|---:|---:|:---:|:---:|",
+    ]
+
+    for arm in arms:
+        for c in arm["cases"]:
+            shape = f"{c['rows']}x{c['vocab_size']}"
+            exact_str = "YES" if c["byte_exact"] else "NO"
+            lines.append(
+                f"| `{c['arm']}` | `{c['case']}` | `{shape}` | "
+                f"{c['kl_mean']:.6f} | {c['kl_max']:.6f} | "
+                f"{c['top1_agreement'] * 100.0:.2f}% | {c['top5_agreement'] * 100.0:.2f}% | "
+                f"{c['max_abs_logit_diff']:.6f} | {exact_str} | **{c['grade']}** |"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Built-in Self-Test Suite
+# ---------------------------------------------------------------------------
+
+
+def _write_raw_f32(path: Path, values: Sequence[float]) -> None:
+    arr = array.array("f", values)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    path.write_bytes(arr.tobytes())
+
+
+def _write_headered_f32(path: Path, rows: int, vocab: int, values: Sequence[float]) -> None:
+    assert len(values) == rows * vocab
+    hdr = struct.pack("<ii", vocab, rows)
+    arr = array.array("f", values)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    path.write_bytes(hdr + arr.tobytes())
+
+
+def run_self_test() -> int:
+    """Run comprehensive self-tests covering math, formats, grading, and CLI exit codes."""
+    checks: List[Tuple[str, bool, str]] = []
+
+    def _record(name: str, cond: bool, detail: str = "") -> None:
+        checks.append((name, cond, detail))
+        status = "PASS" if cond else "FAIL"
+        suffix = f" ({detail})" if detail else ""
+        print(f"[self-test] {status}: {name}{suffix}")
+
+    with tempfile.TemporaryDirectory(prefix="verify_kld_gate_") as tmp:
+        root = Path(tmp)
+
+        # 1. Exact identical raw float32 dump -> KL == 0, GOLD
+        base_logits = [4.2, 3.1, 2.5, 1.8, 1.2, 0.4, -0.5, -1.7, -2.9, -4.0]
+        p_base_raw = root / "base_raw.logits"
+        p_exact_raw = root / "cand_exact.logits"
+        _write_raw_f32(p_base_raw, base_logits)
+        _write_raw_f32(p_exact_raw, base_logits)
+
+        d_base = load_logit_dump(p_base_raw)
+        d_exact = load_logit_dump(p_exact_raw)
+        res_exact = compare_dumps("exact", "case1", d_base, d_exact)
+        _record(
+            "exact_raw_f32_gold",
+            res_exact.kl_mean == 0.0
+            and res_exact.top1_agreement == 1.0
+            and res_exact.top5_agreement == 1.0
+            and res_exact.max_abs_logit_diff == 0.0
+            and res_exact.byte_exact
+            and res_exact.grade == GRADE_GOLD,
+            f"kl={res_exact.kl_mean:.6f}, grade={res_exact.grade}",
+        )
+
+        # 2. Headered multi-row --dump-logits format (GOLD, SILVER, REJECT)
+        row0 = [5.0, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0]
+        row1 = [-1.5, 0.5, 6.0, 4.8, 3.2, 2.1, 1.0, -0.4]
+        base_multi = row0 + row1
+
+        # Tiny perturbation -> GOLD (<= 0.001)
+        gold_multi = [x + (0.015 if i % 2 == 0 else -0.010) for i, x in enumerate(base_multi)]
+        # Moderate perturbation -> SILVER (0.001 < KL <= 0.005)
+        silver_multi = [x + (0.08 if i % 2 == 0 else -0.06) for i, x in enumerate(base_multi)]
+        # Large perturbation flipping top-1 -> REJECT (> 0.005)
+        reject_multi = list(base_multi)
+        reject_multi[0], reject_multi[1] = row0[1], row0[0] + 1.5
+        reject_multi[8 + 2], reject_multi[8 + 3] = row1[3], row1[2] + 1.5
+
+        base_dir = root / "base_w9"
+        arm_gold_dir = root / "arm_gold"
+        arm_silver_dir = root / "arm_silver"
+        arm_reject_dir = root / "arm_reject"
+        for d in (base_dir, arm_gold_dir, arm_silver_dir, arm_reject_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        _write_headered_f32(base_dir / "ja_r1.logits", 2, 8, base_multi)
+        _write_headered_f32(arm_gold_dir / "ja_r1.logits", 2, 8, gold_multi)
+        _write_headered_f32(arm_silver_dir / "ja_r1.logits", 2, 8, silver_multi)
+        _write_headered_f32(arm_reject_dir / "ja_r2.logits", 2, 8, reject_multi)
+
+        arm_results = evaluate_arms(
+            baseline=base_dir,
+            candidate_specs=[
+                ("arm_gold", arm_gold_dir),
+                ("arm_silver", arm_silver_dir),
+                ("arm_reject", arm_reject_dir),
+            ],
+        )
+        by_arm = {a.arm: a for a in arm_results}
+
+        _record(
+            "headered_gold_grade",
+            by_arm["arm_gold"].grade == GRADE_GOLD
+            and 0.0 < by_arm["arm_gold"].kl_mean <= DEFAULT_GOLD_MAX_KL
+            and by_arm["arm_gold"].cases[0].format == "headered"
+            and by_arm["arm_gold"].cases[0].rows == 2
+            and by_arm["arm_gold"].cases[0].vocab_size == 8,
+            f"kl={by_arm['arm_gold'].kl_mean:.6f}, grade={by_arm['arm_gold'].grade}",
+        )
+        _record(
+            "headered_silver_grade",
+            by_arm["arm_silver"].grade == GRADE_SILVER
+            and DEFAULT_GOLD_MAX_KL < by_arm["arm_silver"].kl_mean <= DEFAULT_SILVER_MAX_KL,
+            f"kl={by_arm['arm_silver'].kl_mean:.6f}, grade={by_arm['arm_silver'].grade}",
+        )
+        _record(
+            "headered_reject_grade_and_run_fallback",
+            by_arm["arm_reject"].grade == GRADE_REJECT
+            and by_arm["arm_reject"].kl_mean > DEFAULT_SILVER_MAX_KL
+            and by_arm["arm_reject"].top1_agreement == 0.0,
+            f"kl={by_arm['arm_reject'].kl_mean:.6f}, top1={by_arm['arm_reject'].top1_agreement:.2f}",
+        )
+
+        # 3. Numerical stability: extreme logit shift (+10000 and -10000)
+        shifted_pos = [x + 10000.0 for x in base_logits]
+        shifted_neg = [x - 10000.0 for x in base_logits]
+        kl_pos, top1_pos, top5_pos, _ = compute_row_metrics(shifted_pos, base_logits)
+        kl_neg, top1_neg, top5_neg, _ = compute_row_metrics(shifted_neg, base_logits)
+        _record(
+            "numerical_stability_extreme_shift",
+            math.isfinite(kl_pos)
+            and math.isfinite(kl_neg)
+            and kl_pos < 1e-12
+            and kl_neg < 1e-12
+            and top1_pos
+            and top1_neg
+            and top5_pos == 1.0
+            and top5_neg == 1.0,
+            f"kl_pos={kl_pos:.3e}, kl_neg={kl_neg:.3e}",
+        )
+
+        # 4. Exact threshold boundary checks
+        _record(
+            "threshold_boundaries",
+            grade_kld(0.0) == GRADE_GOLD
+            and grade_kld(0.001) == GRADE_GOLD
+            and grade_kld(0.0010001) == GRADE_SILVER
+            and grade_kld(0.005) == GRADE_SILVER
+            and grade_kld(0.0050001) == GRADE_REJECT
+            and grade_kld(float("nan")) == GRADE_REJECT,
+            "GOLD<=0.001, SILVER<=0.005, REJECT>0.005",
+        )
+
+        # 5. Non-finite rejection
+        nan_caught = False
+        try:
+            compute_row_metrics([1.0, float("nan")], [1.0, 2.0])
+        except ValueError:
+            nan_caught = True
+        _record("non_finite_rejected", nan_caught)
+
+        # 6. JSON + Markdown report generation & CLI --fail-on-reject exit codes
+        out_json = root / "report.json"
+        out_md = root / "report.md"
+        rc_reject = main(
+            [
+                "--baseline",
+                str(base_dir),
+                "--candidates-dir",
+                str(root),
+                "--out-json",
+                str(out_json),
+                "--out-md",
+                str(out_md),
+                "--fail-on-reject",
+                "--quiet",
+            ]
+        )
+        parsed = json.loads(out_json.read_text(encoding="utf-8"))
+        md_text = out_md.read_text(encoding="utf-8")
+        _record(
+            "cli_fail_on_reject_and_outputs",
+            rc_reject == 1
+            and parsed["summary"]["gate_passed"] is False
+            and parsed["summary"]["reject_arms"] == 1
+            and "| Arm | Case |" in md_text
+            and "**REJECT**" in md_text,
+            f"rc={rc_reject}, arms={parsed['summary']['total_arms']}",
+        )
+
+        rc_pass = main(
+            [
+                "--baseline",
+                str(base_dir),
+                "--candidate",
+                f"gold={arm_gold_dir}",
+                "--candidate",
+                f"silver={arm_silver_dir}",
+                "--fail-on-reject",
+                "--quiet",
+            ]
+        )
+        _record("cli_pass_without_reject", rc_pass == 0, f"rc={rc_pass}")
+
+    passed = sum(1 for _, ok, _ in checks if ok)
+    total = len(checks)
+    print(f"[self-test] Summary: {passed}/{total} checks passed.")
+    return 0 if passed == total else 1
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="verify_kld_gate.py",
+        description=(
+            "Zero-dependency Fixed-Baseline KLD Gate verifier for Strata float32 "
+            "logit dumps (--dump-logits) comparing candidate arms against base_w9."
+        ),
+    )
+    p.add_argument(
+        "--baseline",
+        type=Path,
+        help="Path to fixed baseline (base_w9) logit dump file or directory.",
+    )
+    p.add_argument(
+        "--candidate",
+        action="append",
+        default=[],
+        metavar="[NAME=]PATH",
+        help="Candidate arm logit dump file or directory (repeatable).",
+    )
+    p.add_argument(
+        "--candidates-dir",
+        type=Path,
+        help="Directory containing candidate arm subdirectories (baseline dir is skipped).",
+    )
+    p.add_argument(
+        "--format",
+        choices=("auto", "headered", "raw"),
+        default="auto",
+        help="Logit dump binary format (default: auto).",
+    )
+    p.add_argument(
+        "--vocab-size",
+        type=int,
+        default=None,
+        help="Vocab size for multi-row raw float32 dumps without an 8-byte header.",
+    )
+    p.add_argument(
+        "--gold-threshold",
+        type=float,
+        default=DEFAULT_GOLD_MAX_KL,
+        help=f"Maximum KL for GOLD grade (default: {DEFAULT_GOLD_MAX_KL}).",
+    )
+    p.add_argument(
+        "--silver-threshold",
+        type=float,
+        default=DEFAULT_SILVER_MAX_KL,
+        help=f"Maximum KL for SILVER grade (default: {DEFAULT_SILVER_MAX_KL}).",
+    )
+    p.add_argument(
+        "--fail-on-reject",
+        action="store_true",
+        help="Exit with code 1 if any evaluated arm grades REJECT.",
+    )
+    p.add_argument(
+        "--out-json",
+        type=Path,
+        help="Write full JSON report to this path.",
+    )
+    p.add_argument(
+        "--out-md",
+        type=Path,
+        help="Write Markdown table report to this path.",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print JSON report to stdout instead of Markdown table.",
+    )
+    p.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress stdout report output.",
+    )
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in verification self-test suite and exit.",
+    )
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.baseline is None:
+        parser.error("--baseline is required unless --self-test is specified.")
+
+    if args.gold_threshold < 0 or args.silver_threshold < args.gold_threshold:
+        parser.error("Thresholds must satisfy 0 <= --gold-threshold <= --silver-threshold.")
+
+    candidate_specs: List[Tuple[str, Path]] = [
+        parse_candidate_spec(spec) for spec in args.candidate
+    ]
+
+    if args.candidates_dir is not None:
+        if not args.candidates_dir.is_dir():
+            print(
+                f"error: --candidates-dir is not a directory: {args.candidates_dir}",
+                file=sys.stderr,
+            )
+            return 2
+        baseline_resolved = args.baseline.resolve()
+        for entry in sorted(args.candidates_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            if entry.resolve() == baseline_resolved or entry.name == "base_w9":
+                continue
+            if _list_logit_files(entry):
+                candidate_specs.append((entry.name, entry))
+
+    if not candidate_specs:
+        parser.error("Provide at least one --candidate or --candidates-dir with logit dumps.")
+
+    try:
+        arms = evaluate_arms(
+            baseline=args.baseline,
+            candidate_specs=candidate_specs,
+            fmt=args.format,
+            vocab_size=args.vocab_size,
+            gold_max=args.gold_threshold,
+            silver_max=args.silver_threshold,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    report = build_report(
+        baseline=args.baseline,
+        arms=arms,
+        gold_max=args.gold_threshold,
+        silver_max=args.silver_threshold,
+    )
+    md_text = render_markdown(report)
+    json_text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json_text, encoding="utf-8")
+
+    if args.out_md is not None:
+        args.out_md.parent.mkdir(parents=True, exist_ok=True)
+        args.out_md.write_text(md_text, encoding="utf-8")
+
+    if not args.quiet:
+        sys.stdout.write(json_text if args.json else md_text)
+
+    if args.fail_on_reject and not report["summary"]["gate_passed"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
