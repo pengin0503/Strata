@@ -1,25 +1,7 @@
 #include "common.cuh"
 #include "mmid.cuh"
 
-#include <cstdlib>
-#include <cstring>
-
 namespace {
-
-inline bool strata_env_flag_enabled(const char * name) noexcept {
-    const char * val = std::getenv(name);
-    return val != nullptr && std::strcmp(val, "1") == 0;
-}
-
-inline bool strata_minicpm5_monomoe_enabled() noexcept {
-    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_MONOMOE");
-    return enabled;
-}
-
-inline bool strata_minicpm5_moe_rdna3_enabled() noexcept {
-    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_MOE_RDNA3");
-    return enabled;
-}
 
 inline bool strata_is_rdna3_wave32(int cc, int warp_size, int nsm) noexcept {
     return GGML_CUDA_CC_IS_RDNA3(cc) && warp_size == 32 && nsm > 0;

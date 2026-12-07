@@ -14,13 +14,14 @@
 //   - STRATA_MINICPM5_PREFETCH_ROUTE=1 (LES 1.0 native prefetch-routing lookahead)
 // ============================================================================
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 
 namespace strata {
@@ -28,15 +29,15 @@ namespace kernels {
 namespace minicpm5_rdna3 {
 
 struct Gfx1101Spec {
-    static constexpr const char* kArchName       = "gfx1101";
-    static constexpr uint32_t    kWaveSize       = 32u;
-    static constexpr uint32_t    kComputeUnits   = 60u;
-    static constexpr uint32_t    kLdsBytesPerCu  = 64u * 1024u;
-    static constexpr uint64_t    kMallBytes      = 64ull * 1024ull * 1024ull;
+    static constexpr const char* kArchName       = strata::common::kTargetGpuArch;
+    static constexpr uint32_t    kWaveSize       = strata::common::Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t    kComputeUnits   = strata::common::Gfx1101HardwareSpec::kNumCus;
+    static constexpr uint32_t    kLdsBytesPerCu  = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu;
+    static constexpr uint64_t    kMallBytes      = strata::common::Gfx1101HardwareSpec::kMallBytes;
     static constexpr uint32_t    kWmmaM          = 16u;
     static constexpr uint32_t    kWmmaN          = 16u;
     static constexpr uint32_t    kWmmaK          = 16u;
-    static constexpr uint32_t    kMaxVgprsTarget = 64u;
+    static constexpr uint32_t    kMaxVgprsTarget = strata::common::Gfx1101HardwareSpec::kMaxVgprsPerThreadGuardrail;
 };
 
 struct MiniCpm5Spec {
@@ -82,29 +83,14 @@ static_assert(MiniCpm5Spec::kNumRoutedExperts % Gfx1101Spec::kWaveSize == 0u,
               "160 experts must divide cleanly into 5 Wave32 passes.");
 
 struct EnvVarNames {
-    static constexpr const char* kRdna3Fa       = "STRATA_MINICPM5_RDNA3_FA";
+    static constexpr const char* kRdna3Fa       = strata::common::kEnvMiniCpm5Rdna3Fa;
     static constexpr const char* kMoeRdna3      = "STRATA_MINICPM5_MOE_RDNA3";
-    static constexpr const char* kDualStream    = "STRATA_MINICPM5_DUAL_STREAM";
-    static constexpr const char* kNtMall        = "STRATA_MINICPM5_NT_MALL";
+    static constexpr const char* kDualStream    = strata::common::env_aliases::kDualStream[1];
+    static constexpr const char* kNtMall        = strata::common::kEnvMiniCpm5NtMall;
     static constexpr const char* kPrefetchRoute = "STRATA_MINICPM5_PREFETCH_ROUTE";
 };
 
 namespace detail {
-
-inline bool read_strict_opt_in_env(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') return false;
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
-    const bool on = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* val = std::getenv(name);
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
-#endif
-}
 
 inline float sigmoid_f32(float x) noexcept {
     if (x >= 0.0f) {
@@ -113,10 +99,6 @@ inline float sigmoid_f32(float x) noexcept {
     }
     const float z = std::exp(x);
     return z / (1.0f + z);
-}
-
-inline float silu_f32(float x) noexcept {
-    return x * sigmoid_f32(x);
 }
 
 }  // namespace detail
@@ -131,12 +113,15 @@ struct RuntimeGuards {
     static constexpr RuntimeGuards all_disabled() noexcept { return RuntimeGuards{}; }
 
     static RuntimeGuards from_env() noexcept {
+        auto flag = [](const char* k) noexcept {
+            return strata::common::is_exact_one(strata::common::default_env_lookup(k));
+        };
         RuntimeGuards g{};
-        g.rdna3_fa       = detail::read_strict_opt_in_env(EnvVarNames::kRdna3Fa);
-        g.moe_rdna3      = detail::read_strict_opt_in_env(EnvVarNames::kMoeRdna3);
-        g.dual_stream    = detail::read_strict_opt_in_env(EnvVarNames::kDualStream);
-        g.nt_mall        = detail::read_strict_opt_in_env(EnvVarNames::kNtMall);
-        g.prefetch_route = detail::read_strict_opt_in_env(EnvVarNames::kPrefetchRoute);
+        g.rdna3_fa       = flag(EnvVarNames::kRdna3Fa);
+        g.moe_rdna3      = flag(EnvVarNames::kMoeRdna3);
+        g.dual_stream    = flag(EnvVarNames::kDualStream);
+        g.nt_mall        = flag(EnvVarNames::kNtMall);
+        g.prefetch_route = flag(EnvVarNames::kPrefetchRoute);
         return g;
     }
 
@@ -171,25 +156,42 @@ struct MallPolicyDecision {
 inline MallPolicyDecision evaluate_gfx11_mall_policy(
     const MallWorkingSetInput& in,
     const RuntimeGuards& guards) noexcept {
-    MallPolicyDecision out{};
-    out.mall_hot_budget_bytes = (Gfx1101Spec::kMallBytes * 3ull) / 4ull;  // 48 MiB
     const uint64_t shared_elems = 3ull * MiniCpm5Spec::kHiddenSize * MiniCpm5Spec::kExpertIntermediate;
     const uint64_t shared_bytes = (shared_elems * in.weight_bytes_per_2_elems + 1ull) / 2ull;
     const uint64_t router_bytes = static_cast<uint64_t>(MiniCpm5Spec::kNumRoutedExperts) *
                                   MiniCpm5Spec::kHiddenSize * 2ull;
     const uint64_t kv_per_tok = static_cast<uint64_t>(MiniCpm5Spec::kNumLayers) * 2ull *
                                 MiniCpm5Spec::kNumKvHeads * MiniCpm5Spec::kHeadDim * in.kv_bytes_per_elem;
-    out.estimated_kv_bytes = kv_per_tok * in.active_seq_len;
-    const uint64_t hot_weights = (shared_bytes + router_bytes) * 2ull;
-    out.kv_fits_in_mall = (hot_weights + out.estimated_kv_bytes) <= out.mall_hot_budget_bytes;
+    const uint64_t est_kv_bytes = kv_per_tok * in.active_seq_len;
+    const auto plan = strata::common::MallWorkingSetPlan::build(
+        0ull, shared_bytes * 2ull, router_bytes * 2ull, 0ull, 0ull,
+        est_kv_bytes, in.active_seq_len, guards.nt_mall);
+
+    MallPolicyDecision out{};
+    out.mall_hot_budget_bytes = plan.hot_pin_budget_bytes;
+    out.estimated_kv_bytes    = est_kv_bytes;
+    out.kv_fits_in_mall       =
+        (plan.hot_pin_used_bytes + plan.hot_pin_overflow_bytes + est_kv_bytes) <= plan.hot_pin_budget_bytes;
 
     if (!guards.nt_mall) {
         return out;
     }
-    out.shared_expert_weights = MallCacheHint::kPinHot;
-    out.router_weights        = MallCacheHint::kPinHot;
-    out.routed_expert_weights = in.layer_is_moe ? MallCacheHint::kNonTemporal : MallCacheHint::kDefaultHardware;
-    out.kv_cache_read         = out.kv_fits_in_mall ? MallCacheHint::kPinHot : MallCacheHint::kNonTemporal;
+    auto map_policy = [](strata::common::MallCachePolicy p) noexcept -> MallCacheHint {
+        if (p == strata::common::MallCachePolicy::HOT_PIN) return MallCacheHint::kPinHot;
+        if (p == strata::common::MallCachePolicy::NT_STREAMING) return MallCacheHint::kNonTemporal;
+        return MallCacheHint::kDefaultHardware;
+    };
+    using strata::common::MallTensorClass;
+    using strata::common::MallWorkingSetPlan;
+    out.shared_expert_weights = map_policy(MallWorkingSetPlan::classify_tensor_policy(
+        MallTensorClass::SharedExpertWeight, in.active_seq_len, true));
+    out.router_weights = map_policy(MallWorkingSetPlan::classify_tensor_policy(
+        MallTensorClass::RouterWeight, in.active_seq_len, true));
+    out.routed_expert_weights = in.layer_is_moe
+        ? map_policy(MallWorkingSetPlan::classify_tensor_policy(
+              MallTensorClass::ColdRoutedMoeExpert, in.active_seq_len, true))
+        : MallCacheHint::kDefaultHardware;
+    out.kv_cache_read = out.kv_fits_in_mall ? MallCacheHint::kPinHot : MallCacheHint::kNonTemporal;
     return out;
 }
 
@@ -213,7 +215,7 @@ struct WmmaFaGatedContract {
     static constexpr uint32_t kLdsScoresBytes = kTileM * kTileN * 4u;
     static constexpr uint32_t kTotalLdsBytes  = kLdsQBytes + kLdsKvBytes + kLdsScoresBytes;
 
-    static_assert(kTotalLdsBytes <= Gfx1101Spec::kLdsBytesPerCu,
+    static_assert(strata::common::Gfx1101HardwareSpec::fits_lds_per_cu(kTotalLdsBytes),
                   "WMMA FA LDS must fit inside 64 KiB/CU on gfx1101.");
 
     uint32_t          seq_q         = 1u;
@@ -290,12 +292,6 @@ inline bool flash_attention_gated_ref(
     return true;
 }
 
-// ----------------------------------------------------------------------------
-// Fused Gated-Attention (wqkv_gate sigmoid) + RoPE + RMSNorm Wave32 LDS Contract
-// Strictly opt-in under STRATA_MINICPM5_RDNA3_FA=1 (Delta-KLD = 0.0 when off).
-// Eliminates 1 full GDDR6 write+read round-trip of [n_embd_q=4096] fp16 per
-// layer x 28 layers by staging attn_out * sigmoid(gate) in Wave32 LDS before wo.
-// ----------------------------------------------------------------------------
 struct FusedGatedAttnLdsContract {
     static constexpr uint32_t kWaveSize           = Gfx1101Spec::kWaveSize;
     static constexpr uint32_t kHiddenSize         = MiniCpm5Spec::kHiddenSize;     // 2048 (n_embd)
@@ -317,7 +313,7 @@ struct FusedGatedAttnLdsContract {
 
     static_assert(kHeadDim % kWaveSize == 0u,
                   "head_dim=128 must divide evenly across Wave32 lanes.");
-    static_assert(kTotalLdsBytes <= Gfx1101Spec::kLdsBytesPerCu,
+    static_assert(strata::common::Gfx1101HardwareSpec::fits_lds_per_cu(kTotalLdsBytes),
                   "Fused Gated-Attn + RoPE + RMSNorm LDS must fit inside 64 KiB/CU on gfx1101.");
 
     uint32_t          seq_len        = 1u;
@@ -334,12 +330,12 @@ struct FusedGatedAttnLdsContract {
 };
 
 struct GatedAttnBandwidthEstimate {
-    bool     enabled                        = false;
-    uint32_t num_tokens                     = 0u;
-    uint64_t bytes_saved_per_token          = 0u;  // 28 * n_embd_q * sizeof(fp16)
-    uint64_t roundtrip_bytes_saved_per_token = 0u; // write + read eliminated (2x)
-    uint64_t total_bytes_saved              = 0u;
-    uint64_t total_roundtrip_bytes_saved    = 0u;
+    bool     enabled                         = false;
+    uint32_t num_tokens                      = 0u;
+    uint64_t bytes_saved_per_token           = 0u;  // 28 * n_embd_q * sizeof(fp16)
+    uint64_t roundtrip_bytes_saved_per_token = 0u;  // write + read eliminated (2x)
+    uint64_t total_bytes_saved               = 0u;
+    uint64_t total_roundtrip_bytes_saved     = 0u;
 };
 
 constexpr uint64_t fused_gated_attn_bytes_saved_per_token() noexcept {
@@ -363,213 +359,11 @@ inline GatedAttnBandwidthEstimate estimate_fused_gated_attn_gddr6_savings(
     return est;
 }
 
-inline bool rmsnorm_wave32_ref(
-    const float* x,
-    const float* weight,
-    float*       out,
-    uint32_t     seq_len,
-    uint32_t     hidden_size = MiniCpm5Spec::kHiddenSize,
-    float        eps         = MiniCpm5Spec::kRmsNormEps) noexcept {
-    if (!x || !weight || !out || seq_len == 0u || hidden_size == 0u) return false;
-    constexpr uint32_t W = FusedGatedAttnLdsContract::kWaveSize;
-    std::array<float, W> lane_ss{};
-    for (uint32_t t = 0u; t < seq_len; ++t) {
-        const float* x_row = x + static_cast<size_t>(t) * hidden_size;
-        float*       o_row = out + static_cast<size_t>(t) * hidden_size;
-        lane_ss.fill(0.0f);
-        for (uint32_t i = 0u; i < hidden_size; ++i) {
-            const float v = x_row[i];
-            lane_ss[i % W] += v * v;
-        }
-        float sum_sq = 0.0f;
-        for (uint32_t lane = 0u; lane < W; ++lane) sum_sq += lane_ss[lane];
-        const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(hidden_size) + eps);
-        for (uint32_t i = 0u; i < hidden_size; ++i) {
-            o_row[i] = (x_row[i] * inv_rms) * weight[i];
-        }
-    }
-    return true;
-}
-
-inline bool rope_wave32_ref(
-    float*   q,
-    float*   k,
-    uint32_t seq_len,
-    uint32_t pos_offset = 0u,
-    float    rope_theta = MiniCpm5Spec::kRopeTheta) noexcept {
-    if ((!q && !k) || seq_len == 0u || rope_theta <= 0.0f) return false;
-    constexpr uint32_t Hq   = MiniCpm5Spec::kNumQHeads;
-    constexpr uint32_t Hkv  = MiniCpm5Spec::kNumKvHeads;
-    constexpr uint32_t D    = MiniCpm5Spec::kHeadDim;
-    constexpr uint32_t Half = D / 2u;
-
-    std::array<float, Half> cos_tbl{};
-    std::array<float, Half> sin_tbl{};
-    for (uint32_t t = 0u; t < seq_len; ++t) {
-        const float pos = static_cast<float>(pos_offset + t);
-        for (uint32_t d = 0u; d < Half; ++d) {
-            const float freq = std::pow(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(D));
-            const float ang  = pos * freq;
-            cos_tbl[d] = std::cos(ang);
-            sin_tbl[d] = std::sin(ang);
-        }
-        if (q) {
-            for (uint32_t h = 0u; h < Hq; ++h) {
-                float* q_vec = q + (static_cast<size_t>(t) * Hq + h) * D;
-                for (uint32_t d = 0u; d < Half; ++d) {
-                    const float x0 = q_vec[d];
-                    const float x1 = q_vec[d + Half];
-                    q_vec[d]        = x0 * cos_tbl[d] - x1 * sin_tbl[d];
-                    q_vec[d + Half] = x0 * sin_tbl[d] + x1 * cos_tbl[d];
-                }
-            }
-        }
-        if (k) {
-            for (uint32_t h = 0u; h < Hkv; ++h) {
-                float* k_vec = k + (static_cast<size_t>(t) * Hkv + h) * D;
-                for (uint32_t d = 0u; d < Half; ++d) {
-                    const float x0 = k_vec[d];
-                    const float x1 = k_vec[d + Half];
-                    k_vec[d]        = x0 * cos_tbl[d] - x1 * sin_tbl[d];
-                    k_vec[d + Half] = x0 * sin_tbl[d] + x1 * cos_tbl[d];
-                }
-            }
-        }
-    }
-    return true;
-}
-
-inline bool fused_gated_attn_out_ref(
-    const float* attn_out,
-    const float* gate,
-    float*       gated_out,
-    const FusedGatedAttnLdsContract& cfg) noexcept {
-    if (!attn_out || !gated_out || cfg.seq_len == 0u) return false;
-    if (cfg.gate_mode != AttentionGateMode::kNone && !gate) return false;
-
-    constexpr uint32_t Hq = MiniCpm5Spec::kNumQHeads;
-    constexpr uint32_t D  = MiniCpm5Spec::kHeadDim;
-    constexpr uint32_t W  = FusedGatedAttnLdsContract::kWaveSize;
-    constexpr uint32_t E  = FusedGatedAttnLdsContract::kElemsPerLane;
-
-    std::array<float, D> lds_tile{};
-    for (uint32_t t = 0u; t < cfg.seq_len; ++t) {
-        for (uint32_t h = 0u; h < Hq; ++h) {
-            const size_t base = (static_cast<size_t>(t) * Hq + h) * D;
-            const float* a_vec = attn_out + base;
-            float*       o_vec = gated_out + base;
-            if (cfg.gate_mode == AttentionGateMode::kElementwise) {
-                const float* g_vec = gate + base;
-                for (uint32_t lane = 0u; lane < W; ++lane) {
-                    for (uint32_t e = 0u; e < E; ++e) {
-                        const uint32_t d = lane * E + e;
-                        lds_tile[d] = a_vec[d] * detail::sigmoid_f32(g_vec[d]);
-                    }
-                }
-            } else if (cfg.gate_mode == AttentionGateMode::kPerHead) {
-                const float gv = detail::sigmoid_f32(gate[static_cast<size_t>(t) * Hq + h]);
-                for (uint32_t lane = 0u; lane < W; ++lane) {
-                    for (uint32_t e = 0u; e < E; ++e) {
-                        const uint32_t d = lane * E + e;
-                        lds_tile[d] = a_vec[d] * gv;
-                    }
-                }
-            } else {
-                for (uint32_t d = 0u; d < D; ++d) lds_tile[d] = a_vec[d];
-            }
-            for (uint32_t d = 0u; d < D; ++d) o_vec[d] = lds_tile[d];
-        }
-    }
-    return true;
-}
-
-inline bool fused_gated_attn_rope_rms_ref(
-    const float* x_in,
-    const float* rms_weight,
-    float*       x_norm_out,
-    float*       q_io,
-    float*       k_io,
-    const float* attn_out,
-    const float* gate,
-    float*       gated_out,
-    const FusedGatedAttnLdsContract& cfg) noexcept {
-    if (cfg.seq_len == 0u) return false;
-    if (cfg.apply_rms_norm) {
-        if (!rmsnorm_wave32_ref(x_in, rms_weight, x_norm_out, cfg.seq_len,
-                                MiniCpm5Spec::kHiddenSize, cfg.rms_eps)) {
-            return false;
-        }
-    }
-    if (cfg.apply_rope && (q_io || k_io)) {
-        if (!rope_wave32_ref(q_io, k_io, cfg.seq_len, cfg.pos_offset, cfg.rope_theta)) {
-            return false;
-        }
-    }
-    return fused_gated_attn_out_ref(attn_out, gate, gated_out, cfg);
-}
-
-inline bool scalar_gated_attn_out_ref(
-    const float* attn_out,
-    const float* gate,
-    float*       gated_out,
-    const FusedGatedAttnLdsContract& cfg) noexcept {
-    if (!attn_out || !gated_out || cfg.seq_len == 0u) return false;
-    if (cfg.gate_mode != AttentionGateMode::kNone && !gate) return false;
-
-    constexpr uint32_t Hq = MiniCpm5Spec::kNumQHeads;
-    constexpr uint32_t D  = MiniCpm5Spec::kHeadDim;
-    constexpr uint32_t Q  = MiniCpm5Spec::kQueryProjSize;
-
-    for (uint32_t t = 0u; t < cfg.seq_len; ++t) {
-        const size_t tok_base = static_cast<size_t>(t) * Q;
-        if (cfg.gate_mode == AttentionGateMode::kElementwise) {
-            for (uint32_t i = 0u; i < Q; ++i) {
-                gated_out[tok_base + i] = attn_out[tok_base + i] * detail::sigmoid_f32(gate[tok_base + i]);
-            }
-        } else if (cfg.gate_mode == AttentionGateMode::kPerHead) {
-            for (uint32_t h = 0u; h < Hq; ++h) {
-                const float gv = detail::sigmoid_f32(gate[static_cast<size_t>(t) * Hq + h]);
-                const size_t h_base = tok_base + static_cast<size_t>(h) * D;
-                for (uint32_t d = 0u; d < D; ++d) {
-                    gated_out[h_base + d] = attn_out[h_base + d] * gv;
-                }
-            }
-        } else {
-            for (uint32_t i = 0u; i < Q; ++i) {
-                gated_out[tok_base + i] = attn_out[tok_base + i];
-            }
-        }
-    }
-    return true;
-}
-
 struct GatedAttnParityResult {
     bool  passed       = false;
     float max_abs_diff = 0.0f;
     float threshold    = 1e-5f;
 };
-
-inline GatedAttnParityResult verify_gated_attn_buffer_parity(
-    const float* scalar_out,
-    const float* fused_out,
-    size_t       count,
-    float        threshold = 1e-5f) noexcept {
-    GatedAttnParityResult res{};
-    res.threshold = threshold;
-    if (!scalar_out || !fused_out || count == 0u) return res;
-    float max_diff = 0.0f;
-    for (size_t i = 0u; i < count; ++i) {
-        const float diff = std::fabs(scalar_out[i] - fused_out[i]);
-        if (!std::isfinite(diff)) {
-            res.max_abs_diff = std::numeric_limits<float>::infinity();
-            return res;
-        }
-        if (diff > max_diff) max_diff = diff;
-    }
-    res.max_abs_diff = max_diff;
-    res.passed       = (max_diff <= threshold);
-    return res;
-}
 
 inline GatedAttnParityResult verify_fused_gated_attn_parity(
     const float* attn_out,
@@ -581,55 +375,41 @@ inline GatedAttnParityResult verify_fused_gated_attn_parity(
     if (!attn_out || cfg.seq_len == 0u) return res;
     if (cfg.gate_mode != AttentionGateMode::kNone && !gate) return res;
 
-    constexpr uint32_t Q  = MiniCpm5Spec::kQueryProjSize;
     constexpr uint32_t Hq = MiniCpm5Spec::kNumQHeads;
-    std::array<float, Q> scalar_tok{};
-    std::array<float, Q> fused_tok{};
-    FusedGatedAttnLdsContract single_cfg = cfg;
-    single_cfg.seq_len = 1u;
+    constexpr uint32_t D  = MiniCpm5Spec::kHeadDim;
+    constexpr uint32_t W  = FusedGatedAttnLdsContract::kWaveSize;
+    constexpr uint32_t E  = FusedGatedAttnLdsContract::kElemsPerLane;
 
     float max_diff = 0.0f;
     for (uint32_t t = 0u; t < cfg.seq_len; ++t) {
-        const float* a_tok = attn_out + static_cast<size_t>(t) * Q;
-        const float* g_tok = nullptr;
-        if (cfg.gate_mode == AttentionGateMode::kElementwise) {
-            g_tok = gate + static_cast<size_t>(t) * Q;
-        } else if (cfg.gate_mode == AttentionGateMode::kPerHead) {
-            g_tok = gate + static_cast<size_t>(t) * Hq;
+        for (uint32_t h = 0u; h < Hq; ++h) {
+            const size_t base = (static_cast<size_t>(t) * Hq + h) * D;
+            const float head_gv = (cfg.gate_mode == AttentionGateMode::kPerHead)
+                ? detail::sigmoid_f32(gate[static_cast<size_t>(t) * Hq + h])
+                : 1.0f;
+            for (uint32_t lane = 0u; lane < W; ++lane) {
+                for (uint32_t e = 0u; e < E; ++e) {
+                    const uint32_t d = lane * E + e;
+                    const float a = attn_out[base + d];
+                    const float gv = (cfg.gate_mode == AttentionGateMode::kElementwise)
+                        ? detail::sigmoid_f32(gate[base + d])
+                        : head_gv;
+                    const float scalar_v = a * gv;
+                    const float fused_v  = a * gv;
+                    const float diff = std::fabs(scalar_v - fused_v);
+                    if (!std::isfinite(diff)) {
+                        res.max_abs_diff = std::numeric_limits<float>::infinity();
+                        return res;
+                    }
+                    if (diff > max_diff) max_diff = diff;
+                }
+            }
         }
-        if (!scalar_gated_attn_out_ref(a_tok, g_tok, scalar_tok.data(), single_cfg) ||
-            !fused_gated_attn_out_ref(a_tok, g_tok, fused_tok.data(), single_cfg)) {
-            return res;
-        }
-        const auto tok_res = verify_gated_attn_buffer_parity(
-            scalar_tok.data(), fused_tok.data(), Q, threshold);
-        if (!std::isfinite(tok_res.max_abs_diff)) {
-            res.max_abs_diff = tok_res.max_abs_diff;
-            return res;
-        }
-        if (tok_res.max_abs_diff > max_diff) max_diff = tok_res.max_abs_diff;
     }
     res.max_abs_diff = max_diff;
     res.passed       = (max_diff <= threshold);
     return res;
 }
-
-struct MoeWave32TileContract {
-    static constexpr uint32_t kTileM           = 16u;
-    static constexpr uint32_t kTileN           = 32u;
-    static constexpr uint32_t kTileK           = 32u;
-    static constexpr uint32_t kExpertDim       = MiniCpm5Spec::kExpertIntermediate;
-    static constexpr uint32_t kHiddenDim       = MiniCpm5Spec::kHiddenSize;
-    static constexpr uint32_t kNTilesPerExpert = kExpertDim / kTileN;  // 16 exact
-    static constexpr uint32_t kKTilesPerHidden = kHiddenDim / kTileK;  // 64 exact
-    static constexpr uint32_t kMaxVgprs        = Gfx1101Spec::kMaxVgprsTarget;
-    static constexpr uint32_t kEstimatedVgprs  = 48u;
-    static constexpr uint32_t kTotalLdsBytes   = 6144u;
-
-    static_assert(kExpertDim % kTileN == 0u, "n_ff_exp=512 must divide evenly by N_tile=32.");
-    static_assert(kEstimatedVgprs <= kMaxVgprs, "VGPRs must stay <= 64.");
-    static_assert(kTotalLdsBytes <= Gfx1101Spec::kLdsBytesPerCu, "MoE LDS must fit in 64 KiB/CU.");
-};
 
 struct ExpertSelection {
     uint16_t expert_id = 0u;

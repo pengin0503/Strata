@@ -8,25 +8,28 @@
 #include <cmath>
 #include <cstdlib>
 
+#if defined(__has_include)
+#  if __has_include("strata/core/minicpm5_runtime_flags.hpp")
+#    include "strata/core/minicpm5_runtime_flags.hpp"
+#  else
+#    include "../../../../include/strata/core/minicpm5_runtime_flags.hpp"
+#  endif
+#else
+#  include "../../../../include/strata/core/minicpm5_runtime_flags.hpp"
+#endif
+
 // Opt-in RX 7800 XT (gfx1101) DSpark controls: strictly default-OFF unless STRATA_MINICPM5_DSPARK=1
 static bool strata_minicpm5_dspark_enabled() {
-    const char * v = std::getenv("STRATA_MINICPM5_DSPARK");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return strata::minicpm5::detail::parse_opt_in_flag(strata::minicpm5::kEnvDspark);
 }
 
 static bool strata_minicpm5_dspark_quant_is_q4km() {
-    const char * raw = std::getenv("STRATA_MINICPM5_DSPARK_QUANT");
-    if (raw == nullptr) {
-        return false;
-    }
-    return (raw[0] == 'q' || raw[0] == 'Q') && raw[1] == '4' && raw[2] == '_' &&
-           (raw[3] == 'k' || raw[3] == 'K') && raw[4] == '_' &&
-           (raw[5] == 'm' || raw[5] == 'M') && raw[6] == '\0';
+    return strata::minicpm5::detail::parse_dspark_quant_mode() == strata::minicpm5::DSparkQuantMode::Q4_K_M;
 }
 
 static float strata_minicpm5_dspark_conf_thres() {
     float thres = 0.45f;
-    const char * raw = std::getenv("STRATA_MINICPM5_DSPARK_CONF_THRES");
+    const char * raw = strata::minicpm5::detail::read_env_cstr("STRATA_MINICPM5_DSPARK_CONF_THRES");
     if (raw != nullptr && raw[0] != '\0') {
         char * end = nullptr;
         const float v = std::strtof(raw, &end);
@@ -39,15 +42,10 @@ static float strata_minicpm5_dspark_conf_thres() {
 
 static int64_t strata_minicpm5_dspark_adaptive_block_limit(int64_t n_ctx) {
     // 256K (100% VRAM) -> block=7; 512K RAM-hybrid pressure -> step down to block=5
-    bool hybrid_pressure = n_ctx > 262144;
+    bool hybrid_pressure = n_ctx > 262144 ||
+                           strata::minicpm5::detail::parse_opt_in_flag("STRATA_MINICPM5_DSPARK_HYBRID");
     if (!hybrid_pressure) {
-        const char * hyb = std::getenv("STRATA_MINICPM5_DSPARK_HYBRID");
-        if (hyb != nullptr && hyb[0] == '1' && hyb[1] == '\0') {
-            hybrid_pressure = true;
-        }
-    }
-    if (!hybrid_pressure) {
-        const char * spill = std::getenv("STRATA_MINICPM5_HOST_SPILL");
+        const char * spill = strata::minicpm5::detail::read_env_cstr("STRATA_MINICPM5_HOST_SPILL");
         if (spill != nullptr && spill[0] != '\0') {
             char * end = nullptr;
             const float s = std::strtof(spill, &end);

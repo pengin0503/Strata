@@ -5,15 +5,7 @@
 // Strata Engine - MiniCPM5-15B-A2.5B RDNA 3 (gfx1101 / RX 7800 XT)
 // MonoMoE Fused Dispatch, Format-Agnostic Dequant Tile Selector & Waste-Cut
 //
-// File: engine/include/strata/kernels/minicpm5_monomoe_gfx1101.hpp
 // Standard: C++17 (GCC / Clang / MSVC warning-clean)
-//
-// Ported from Qwen4 RDNA 3 contracts:
-//   - rdna3_monomoe_contract.hpp (60-CU persistent grid + self-reset parity)
-//   - format_agnostic_opt.hpp    (format-agnostic opt + RX 7800 XT safety audit)
-//   - rx7800xt_waste_cut.hpp     (redundant sync & zero-work launch elimination)
-//   - gfx11_gddr6_tile_planner.hpp (256-bit GDDR6 dwordx4 + 64 KiB LDS planner)
-//
 // Strictly opt-in default-OFF env guard:
 //   STRATA_MINICPM5_MONOMOE=1  (Delta-KLD = 0.0 when unset or enabled)
 // ============================================================================
@@ -26,6 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRATA_MINICPM5_MONOMOE_HD __host__ __device__
@@ -42,40 +37,40 @@ namespace minicpm5_monomoe {
 // ============================================================================
 
 struct Gfx1101HardwareSpec {
-    static constexpr const char* kArchName               = "gfx1101";
-    static constexpr uint32_t    kComputeUnits           = 60u;
-    static constexpr uint32_t    kWorkgroupProcessors    = 30u;
-    static constexpr uint32_t    kWaveSize               = 32u;
-    static constexpr uint32_t    kMaxWavesPerWgp         = 32u;
-    static constexpr uint32_t    kLdsBytesPerCu          = 64u * 1024u;  // 65,536 B
-    static constexpr uint32_t    kLdsBanks               = 32u;
-    static constexpr uint32_t    kLdsBankWidthBytes      = 4u;           // 32-bit dword
+    static constexpr const char* kArchName               = strata::common::kTargetGpuArch;
+    static constexpr uint32_t    kComputeUnits           = strata::common::Gfx1101HardwareSpec::kNumCus;
+    static constexpr uint32_t    kWorkgroupProcessors    = strata::common::Gfx1101HardwareSpec::kNumWgps;
+    static constexpr uint32_t    kWaveSize               = strata::common::Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t    kMaxWavesPerWgp         = strata::common::Gfx1101HardwareSpec::kMaxWavesPerCu;
+    static constexpr uint32_t    kLdsBytesPerCu          = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu;
+    static constexpr uint32_t    kLdsBanks               = strata::common::Gfx1101HardwareSpec::kLdsBanks;
+    static constexpr uint32_t    kLdsBankWidthBytes      = strata::common::Gfx1101HardwareSpec::kLdsBankWidthBytes;
     static constexpr uint32_t    kLdsFullBankStripeBytes = kLdsBanks * kLdsBankWidthBytes;  // 128 B
-    static constexpr uint32_t    kMaxVgprsTarget         = 64u;
-    static constexpr uint32_t    kGddr6BusWidthBits      = 256u;
-    static constexpr uint32_t    kGddr6Channels          = 8u;           // 8 x 32-bit channels
+    static constexpr uint32_t    kMaxVgprsTarget         = strata::common::Gfx1101HardwareSpec::kMaxVgprsPerThreadGuardrail;
+    static constexpr uint32_t    kGddr6BusWidthBits      = strata::common::Gfx1101HardwareSpec::kGddr6BusWidthBits;
+    static constexpr uint32_t    kGddr6Channels          = 8u;
     static constexpr uint32_t    kGddr6ChannelStrideBytes = 256u;
     static constexpr uint32_t    kDwordx4Bytes           = 16u;
     static constexpr uint32_t    kWave32Dwordx4Bytes     = kWaveSize * kDwordx4Bytes;       // 512 B
-    static constexpr uint64_t    kMallBytes              = 64ull * 1024ull * 1024ull;       // 64 MiB
-    static constexpr double      kGddr6PeakBandwidthGBs  = 624.0;
-    static constexpr int32_t     kWin11SafeVramCapMib    = 14848;
+    static constexpr uint64_t    kMallBytes              = strata::common::Gfx1101HardwareSpec::kMallBytes;
+    static constexpr double      kGddr6PeakBandwidthGBs  = strata::common::Gfx1101HardwareSpec::kGddr6PeakBandwidthGBs;
+    static constexpr int32_t     kWin11SafeVramCapMib    = static_cast<int32_t>(strata::common::kWin11WddmVramCapMiB);
 };
 
 struct MiniCpm5MoeSpec {
-    static constexpr uint32_t kNumLayers           = 28u;
-    static constexpr uint32_t kDenseLayerIndex     = 0u;
-    static constexpr uint32_t kMoeFirstLayer       = 1u;
-    static constexpr uint32_t kMoeLastLayer        = 27u;
-    static constexpr uint32_t kNumMoeLayers        = 27u;
-    static constexpr uint32_t kHiddenSize          = 2048u;
-    static constexpr uint32_t kNumRoutedExperts    = 160u;
-    static constexpr uint32_t kTopKExperts         = 16u;
-    static constexpr uint32_t kNumSharedExperts    = 1u;
-    static constexpr uint32_t kExpertIntermediate  = 512u;  // n_ff_exp = 512
-    static constexpr double   kActiveParamsB       = 2.5;
-    static constexpr double   kTotalParamsB        = 15.0;
-    static constexpr float    kRoutedScaleFactor   = 3.66f;
+    static constexpr uint32_t kNumLayers          = 28u;
+    static constexpr uint32_t kDenseLayerIndex    = 0u;
+    static constexpr uint32_t kMoeFirstLayer      = 1u;
+    static constexpr uint32_t kMoeLastLayer       = 27u;
+    static constexpr uint32_t kNumMoeLayers       = 27u;
+    static constexpr uint32_t kHiddenSize         = 2048u;
+    static constexpr uint32_t kNumRoutedExperts   = 160u;
+    static constexpr uint32_t kTopKExperts        = 16u;
+    static constexpr uint32_t kNumSharedExperts   = 1u;
+    static constexpr uint32_t kExpertIntermediate = 512u;  // n_ff_exp = 512
+    static constexpr double   kActiveParamsB      = 2.5;
+    static constexpr double   kTotalParamsB       = 15.0;
+    static constexpr float    kRoutedScaleFactor  = 3.66f;
 
     STRATA_MINICPM5_MONOMOE_HD static constexpr bool is_moe_layer(uint32_t layer_idx) noexcept {
         return layer_idx >= kMoeFirstLayer && layer_idx <= kMoeLastLayer;
@@ -88,100 +83,32 @@ static_assert(MiniCpm5MoeSpec::kHiddenSize % Gfx1101HardwareSpec::kWaveSize == 0
               "MiniCPM5 hidden_size=2048 must be a clean multiple of Wave32.");
 static_assert(MiniCpm5MoeSpec::kNumRoutedExperts % Gfx1101HardwareSpec::kWaveSize == 0u,
               "MiniCPM5 160 routed experts must divide evenly into Wave32 passes.");
-static_assert(Gfx1101HardwareSpec::kComputeUnits == 60u &&
-                  Gfx1101HardwareSpec::kLdsBytesPerCu == 65536u &&
-                  Gfx1101HardwareSpec::kMaxVgprsTarget == 64u,
-              "RX 7800 XT (gfx1101) hardware invariants violated.");
 
 // ============================================================================
-// 2. Strictly Opt-In Default-OFF Environment Guard (Delta-KLD = 0.0 when unset)
+// 2. Strictly Opt-In Default-OFF Environment Guard (delegated to strata::common)
 // ============================================================================
 
 struct EnvGuardNames {
-    static constexpr const char* kMonoMoeEnable     = "STRATA_MINICPM5_MONOMOE";
-    static constexpr const char* kGpuMaxHwQueues    = "GPU_MAX_HW_QUEUES";
-    static constexpr const char* kHipGraph          = "STRATA_HIP_GRAPH";
-    static constexpr const char* kHipSafeCapMib     = "STRATA_HIP_SAFE_CAP_MIB";
+    static constexpr const char* kMonoMoeEnable  = "STRATA_MINICPM5_MONOMOE";
+    static constexpr const char* kGpuMaxHwQueues = strata::common::kForbiddenEnvGpuMaxHwQueues;
+    static constexpr const char* kHipGraph       = strata::common::kWin11HipGraphEnv;
+    static constexpr const char* kHipSafeCapMib  = "STRATA_HIP_SAFE_CAP_MIB";
 };
 
 namespace detail {
 
-inline bool read_env_exact_one(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') return false;
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0u;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
-    const bool on = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* val = std::getenv(name);
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
-#endif
-}
-
-inline bool read_env_unset_or_empty(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') return true;
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0u;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return true;
-    const bool empty = (buf[0] == '\0');
-    std::free(buf);
-    return empty;
-#else
-    const char* val = std::getenv(name);
-    return val == nullptr || val[0] == '\0';
-#endif
-}
-
-inline bool read_env_disabled_or_unset(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') return true;
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0u;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return true;
-    const bool off = (buf[0] == '\0' || std::strcmp(buf, "0") == 0);
-    std::free(buf);
-    return off;
-#else
-    const char* val = std::getenv(name);
-    return val == nullptr || val[0] == '\0' || std::strcmp(val, "0") == 0;
-#endif
-}
-
-inline int32_t read_env_int_or(const char* name, int32_t fallback) noexcept {
-    if (name == nullptr || name[0] == '\0') return fallback;
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0u;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr || buf[0] == '\0') {
-        if (buf != nullptr) std::free(buf);
-        return fallback;
-    }
-    const int32_t parsed = std::atoi(buf);
-    std::free(buf);
-    return parsed;
-#else
-    const char* val = std::getenv(name);
-    if (val == nullptr || val[0] == '\0') return fallback;
-    return std::atoi(val);
-#endif
-}
-
 STRATA_MINICPM5_MONOMOE_HD inline constexpr uint32_t align_up_u32(
-    uint32_t value,
-    uint32_t alignment) noexcept {
+    uint32_t value, uint32_t alignment) noexcept {
     return (alignment == 0u) ? value : (((value + alignment - 1u) / alignment) * alignment);
 }
 
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (size_t i = 0u; i < a.size(); ++i) {
-        const unsigned char ca = static_cast<unsigned char>(a[i]);
-        const unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (std::tolower(ca) != std::tolower(cb)) return false;
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
     }
     return true;
 }
@@ -189,16 +116,16 @@ inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
 }  // namespace detail
 
 /// Strictly opt-in default-OFF guard: true ONLY when STRATA_MINICPM5_MONOMOE=1.
-/// Delta-KLD = 0.0 when unset (and lossless 0.0 when enabled).
 inline bool minicpm5_monomoe_enabled() noexcept {
-    return detail::read_env_exact_one(EnvGuardNames::kMonoMoeEnable);
+    return strata::common::is_exact_one(
+        strata::common::default_env_lookup(EnvGuardNames::kMonoMoeEnable));
 }
 
 /// True for gfx1101 (RX 7800 XT), tolerating target feature suffixes such as "gfx1101:xnack-".
 inline bool is_gfx1101_arch(std::string_view arch) noexcept {
-    if (arch.size() < 7u) return false;
-    if (!detail::iequals_ascii(arch.substr(0u, 7u), "gfx1101")) return false;
-    return arch.size() == 7u || arch[7u] == ':';
+    return arch.size() >= 7u &&
+           detail::iequals_ascii(arch.substr(0u, 7u), strata::common::kTargetGpuArch) &&
+           (arch.size() == 7u || arch[7u] == ':');
 }
 
 /// True only when opt-in env guard is explicitly set AND arch is gfx1101.
@@ -206,7 +133,6 @@ inline bool is_minicpm5_monomoe_active(std::string_view arch) noexcept {
     return minicpm5_monomoe_enabled() && is_gfx1101_arch(arch);
 }
 
-/// RX 7800 XT safety invariant audit (ported from format_agnostic_opt.hpp & rx7800xt_waste_cut.hpp).
 struct Rx7800XtSafetyAudit {
     bool    gpu_max_hw_queues_unset = true;
     bool    hip_graph_disabled      = true;
@@ -220,11 +146,13 @@ struct Rx7800XtSafetyAudit {
 
 inline Rx7800XtSafetyAudit audit_rx7800xt_safety() noexcept {
     Rx7800XtSafetyAudit st{};
-    st.gpu_max_hw_queues_unset = detail::read_env_unset_or_empty(EnvGuardNames::kGpuMaxHwQueues);
-    st.hip_graph_disabled      = detail::read_env_disabled_or_unset(EnvGuardNames::kHipGraph);
-    if (!detail::read_env_unset_or_empty(EnvGuardNames::kHipSafeCapMib)) {
-        st.safe_cap_mib = detail::read_env_int_or(
-            EnvGuardNames::kHipSafeCapMib, Gfx1101HardwareSpec::kWin11SafeVramCapMib);
+    const char* hwq = strata::common::default_env_lookup(EnvGuardNames::kGpuMaxHwQueues);
+    st.gpu_max_hw_queues_unset = (hwq == nullptr || hwq[0] == '\0');
+    const char* hg = strata::common::default_env_lookup(EnvGuardNames::kHipGraph);
+    st.hip_graph_disabled = (hg == nullptr || hg[0] == '\0' || std::strcmp(hg, "0") == 0);
+    if (const char* cap = strata::common::default_env_lookup(EnvGuardNames::kHipSafeCapMib);
+        cap != nullptr && cap[0] != '\0') {
+        st.safe_cap_mib = std::atoi(cap);
         st.safe_cap_within_limit =
             (st.safe_cap_mib > 0 && st.safe_cap_mib <= Gfx1101HardwareSpec::kWin11SafeVramCapMib);
     }
@@ -235,35 +163,25 @@ inline Rx7800XtSafetyAudit audit_rx7800xt_safety() noexcept {
 // 3. Wave32 MonoMoE Fused Dispatch Contract (160E top-16, n_ff_exp=512)
 // ============================================================================
 
-/// Bank-conflict-free LDS & 256-bit GDDR6 stride helpers for gfx1101.
 struct Gfx1101BankStride {
-    /// Computes an LDS row stride (in bytes) padded to avoid 32-bank (128 B)
-    /// conflicts while preserving 16-byte `ds_read_b128`/`ds_write_b128` alignment.
     STRATA_MINICPM5_MONOMOE_HD static constexpr uint32_t lds_conflict_free_stride_bytes(
         uint32_t raw_row_bytes) noexcept {
         const uint32_t aligned = detail::align_up_u32(raw_row_bytes, Gfx1101HardwareSpec::kDwordx4Bytes);
         if (aligned == 0u) return 0u;
-        // Multiple of 128 B hits the same 32-bank group across rows; pad by +16 B (4 dwords).
         return (aligned % Gfx1101HardwareSpec::kLdsFullBankStripeBytes == 0u)
                    ? (aligned + Gfx1101HardwareSpec::kDwordx4Bytes)
                    : aligned;
     }
 
-    /// XOR bank-swizzle coordinate for 128-bit LDS vector accesses (zero extra LDS overhead).
     STRATA_MINICPM5_MONOMOE_HD static constexpr uint32_t lds_xor_swizzle_col(
-        uint32_t row,
-        uint32_t vec16_col,
-        uint32_t vec16_cols_per_row) noexcept {
+        uint32_t row, uint32_t vec16_col, uint32_t vec16_cols_per_row) noexcept {
         return (vec16_cols_per_row > 0u) ? (vec16_col ^ (row % vec16_cols_per_row)) : vec16_col;
     }
 
-    /// Computes a 256-bit GDDR6 (8-channel) bank-conflict-free and 16B dwordx4-aligned
-    /// row stride in bytes, avoiding exact power-of-two channel-camping strides.
     STRATA_MINICPM5_MONOMOE_HD static constexpr uint32_t gddr6_conflict_free_stride_bytes(
         uint32_t raw_row_bytes) noexcept {
         const uint32_t aligned = detail::align_up_u32(raw_row_bytes, Gfx1101HardwareSpec::kDwordx4Bytes);
         if (aligned == 0u) return 0u;
-        // 8 channels x 256 B = 2048 B camping stride; shift by +16 B (one dwordx4) to spread banks.
         constexpr uint32_t kGddr6CampPeriod =
             Gfx1101HardwareSpec::kGddr6Channels * Gfx1101HardwareSpec::kGddr6ChannelStrideBytes;
         return (aligned % kGddr6CampPeriod == 0u)
@@ -272,23 +190,18 @@ struct Gfx1101BankStride {
     }
 };
 
-/// Two-parity tile completion counter (`done[2 * tile + parity]`) that self-resets
-/// the opposite parity slot on final producer arrival, eliminating per-launch
-/// `hipMemsetAsync` and host barriers (ported from rdna3_monomoe_contract.hpp).
 struct SelfResetParityCounter {
     STRATA_MINICPM5_MONOMOE_HD static constexpr size_t storage_elements(size_t num_tiles) noexcept {
         return num_tiles * 2u;
     }
 
     STRATA_MINICPM5_MONOMOE_HD static constexpr size_t slot_index(
-        size_t tile,
-        uint32_t parity) noexcept {
+        size_t tile, uint32_t parity) noexcept {
         return (tile << 1u) | static_cast<size_t>(parity & 1u);
     }
 
     STRATA_MINICPM5_MONOMOE_HD static constexpr size_t opposite_slot_index(
-        size_t tile,
-        uint32_t parity) noexcept {
+        size_t tile, uint32_t parity) noexcept {
         return (tile << 1u) | static_cast<size_t>((parity ^ 1u) & 1u);
     }
 
@@ -299,10 +212,7 @@ struct SelfResetParityCounter {
     }
 
     STRATA_MINICPM5_MONOMOE_HD static inline bool arrive(
-        uint32_t* done,
-        size_t tile,
-        uint32_t expected_producers,
-        uint32_t parity) noexcept {
+        uint32_t* done, size_t tile, uint32_t expected_producers, uint32_t parity) noexcept {
         if (done == nullptr || expected_producers == 0u) return false;
         const size_t cur = slot_index(tile, parity);
         const size_t opp = opposite_slot_index(tile, parity);
@@ -319,40 +229,28 @@ struct SelfResetParityCounter {
         const uint32_t prev = done[cur];
         done[cur] = prev + 1u;
         const bool is_last = (prev + 1u == expected_producers);
-        if (is_last) {
-            done[opp] = 0u;
-        }
+        if (is_last) done[opp] = 0u;
         return is_last;
 #endif
     }
 
     STRATA_MINICPM5_MONOMOE_HD static inline bool is_ready(
-        const uint32_t* done,
-        size_t tile,
-        uint32_t expected_producers,
-        uint32_t parity) noexcept {
-        if (done == nullptr) return false;
-        return done[slot_index(tile, parity)] >= expected_producers;
+        const uint32_t* done, size_t tile, uint32_t expected_producers, uint32_t parity) noexcept {
+        return (done != nullptr) && (done[slot_index(tile, parity)] >= expected_producers);
     }
 };
 
-/// Persistent 60-CU Wave32 MonoMoE fused dispatch plan for MiniCPM5-15B-A2.5B
-/// (160E top-16, n_ff_exp=512, hidden=2048, <=64 VGPRs, <=64 KiB LDS/CU).
 struct MiniCpm5MonoMoeDispatchPlan {
-    static constexpr uint32_t kWaveSize           = Gfx1101HardwareSpec::kWaveSize;          // 32
-    static constexpr uint32_t kTileN              = 32u;                                     // Wave32 N-tile
-    static constexpr uint32_t kWavesPerWg         = 4u;                                      // 128 threads/WG
-    static constexpr uint32_t kThreadsPerWg       = kWavesPerWg * kWaveSize;                 // 128
-    static constexpr uint32_t kDefaultWgPerCu     = 2u;                                      // 120 CTAs max
-    static constexpr uint32_t kMaxVgprsBudget     = Gfx1101HardwareSpec::kMaxVgprsTarget;    // 64
-    static constexpr uint32_t kEstimatedVgprs     = 56u;                                     // <= 64 VGPRs
-    static constexpr uint32_t kGateUpNTilesPerExp = MiniCpm5MoeSpec::kExpertIntermediate / kTileN;  // 16
-    static constexpr uint32_t kDownNTilesPerExp   = MiniCpm5MoeSpec::kHiddenSize / kTileN;          // 64
+    static constexpr uint32_t kWaveSize           = Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t kTileN              = 32u;
+    static constexpr uint32_t kWavesPerWg         = 4u;
+    static constexpr uint32_t kThreadsPerWg       = kWavesPerWg * kWaveSize;
+    static constexpr uint32_t kDefaultWgPerCu     = 2u;
+    static constexpr uint32_t kMaxVgprsBudget     = Gfx1101HardwareSpec::kMaxVgprsTarget;
+    static constexpr uint32_t kEstimatedVgprs     = 56u;
+    static constexpr uint32_t kGateUpNTilesPerExp = MiniCpm5MoeSpec::kExpertIntermediate / kTileN;
+    static constexpr uint32_t kDownNTilesPerExp   = MiniCpm5MoeSpec::kHiddenSize / kTileN;
 
-    // LDS layout per workgroup:
-    //   - Quantized/FP32 activation cache for hidden=2048 (padded bank-conflict-free)
-    //   - Fused gate/up SiLU intermediate tile (n_ff_exp=512 FP32, bank-conflict-free)
-    //   - Wave32 cross-wave reduction scratch (4 waves x 32 lanes x 4 B, padded)
     static constexpr uint32_t kLdsActStrideBytes =
         Gfx1101BankStride::lds_conflict_free_stride_bytes(MiniCpm5MoeSpec::kHiddenSize * 4u);
     static constexpr uint32_t kLdsIntermStrideBytes =
@@ -362,9 +260,9 @@ struct MiniCpm5MonoMoeDispatchPlan {
     static constexpr uint32_t kLdsBytesPerWg =
         detail::align_up_u32(kLdsActStrideBytes + kLdsIntermStrideBytes + kLdsReduceBytes, 256u);
 
-    static_assert(kEstimatedVgprs <= kMaxVgprsBudget,
+    static_assert(strata::common::Gfx1101HardwareSpec::vgpr_within_guardrail(kEstimatedVgprs),
                   "MonoMoE Wave32 kernel must stay <= 64 VGPRs.");
-    static_assert(kLdsBytesPerWg * kDefaultWgPerCu <= Gfx1101HardwareSpec::kLdsBytesPerCu,
+    static_assert(strata::common::Gfx1101HardwareSpec::fits_lds_per_cu(kLdsBytesPerWg * kDefaultWgPerCu),
                   "2 WGs/CU MonoMoE LDS working set must fit within 64 KiB LDS/CU.");
 
     bool     env_enabled        = false;
@@ -372,7 +270,7 @@ struct MiniCpm5MonoMoeDispatchPlan {
     bool     active             = false;
     uint32_t layer_index        = 0u;
     uint32_t num_tokens         = 0u;
-    uint32_t active_experts     = 0u;  // <= 160; typically <= min(160, num_tokens * 16)
+    uint32_t active_experts     = 0u;
     uint32_t cu_count           = Gfx1101HardwareSpec::kComputeUnits;
     uint32_t wg_per_cu          = kDefaultWgPerCu;
     uint32_t max_ctas           = Gfx1101HardwareSpec::kComputeUnits * kDefaultWgPerCu;
@@ -382,7 +280,7 @@ struct MiniCpm5MonoMoeDispatchPlan {
     uint32_t lds_bytes_per_wg   = kLdsBytesPerWg;
     uint32_t lds_bytes_per_cu   = kLdsBytesPerWg * kDefaultWgPerCu;
     uint32_t vgprs_per_thread   = kEstimatedVgprs;
-    double   delta_kld          = 0.0;
+    double   delta_kld          = strata::common::kDefaultOptInDeltaKld;
 
     STRATA_MINICPM5_MONOMOE_HD constexpr bool is_deadlock_safe() const noexcept {
         return cu_count > 0u &&
@@ -390,14 +288,13 @@ struct MiniCpm5MonoMoeDispatchPlan {
                wg_per_cu > 0u &&
                max_ctas <= cu_count * wg_per_cu &&
                launched_ctas <= max_ctas &&
-               lds_bytes_per_cu <= Gfx1101HardwareSpec::kLdsBytesPerCu &&
-               vgprs_per_thread <= kMaxVgprsBudget &&
+               strata::common::Gfx1101HardwareSpec::fits_lds_per_cu(lds_bytes_per_cu) &&
+               strata::common::Gfx1101HardwareSpec::vgpr_within_guardrail(vgprs_per_thread) &&
                (total_fused_tiles == 0u || launched_ctas > 0u);
     }
 
     STRATA_MINICPM5_MONOMOE_HD constexpr uint32_t next_tile(
-        uint32_t cta_id,
-        uint32_t iter) const noexcept {
+        uint32_t cta_id, uint32_t iter) const noexcept {
         return cta_id + iter * launched_ctas;
     }
 
@@ -418,15 +315,14 @@ inline MiniCpm5MonoMoeDispatchPlan build_monomoe_dispatch_plan(
     plan.arch_supported = is_gfx1101_arch(arch);
     plan.layer_index    = layer_index;
     plan.num_tokens     = num_tokens;
-    plan.delta_kld      = 0.0;
+    plan.delta_kld      = strata::common::kDefaultOptInDeltaKld;
 
     const uint32_t safe_cu = (cu_count_in > 0u && cu_count_in <= Gfx1101HardwareSpec::kComputeUnits)
                                  ? cu_count_in
                                  : Gfx1101HardwareSpec::kComputeUnits;
-    const uint32_t max_wg_by_lds =
-        Gfx1101HardwareSpec::kLdsBytesPerCu / MiniCpm5MonoMoeDispatchPlan::kLdsBytesPerWg;
-    const uint32_t req_wg = (wg_per_cu_in > 0u) ? wg_per_cu_in : 1u;
-    const uint32_t safe_wg = std::min(req_wg, std::max(1u, max_wg_by_lds));
+    const uint32_t max_wg_by_lds = strata::common::Gfx1101HardwareSpec::max_ctas_per_cu_by_lds(
+        MiniCpm5MonoMoeDispatchPlan::kLdsBytesPerWg);
+    const uint32_t safe_wg = std::min(std::max(1u, wg_per_cu_in), std::max(1u, max_wg_by_lds));
 
     plan.cu_count         = safe_cu;
     plan.wg_per_cu        = safe_wg;
@@ -437,23 +333,15 @@ inline MiniCpm5MonoMoeDispatchPlan build_monomoe_dispatch_plan(
 
     if (!MiniCpm5MoeSpec::is_moe_layer(layer_index) || num_tokens == 0u ||
         active_expert_assignments == 0u) {
-        plan.active_experts     = 0u;
-        plan.total_fused_tiles  = 0u;
-        plan.launched_ctas      = 0u;
-        plan.tiles_per_cta_ceil = 0u;
-        plan.active             = false;
         return plan;
     }
 
     const uint32_t max_assignments = num_tokens * MiniCpm5MoeSpec::kTopKExperts;
     plan.active_experts    = std::min(active_expert_assignments, max_assignments);
-    // Each active (token, expert) assignment fuses gate+up (n_ff_exp=512 -> 16 Wave32 N-tiles)
-    // and streams SiLU-GLU directly into down-projection without intermediate global round-trips.
     plan.total_fused_tiles = plan.active_experts * MiniCpm5MonoMoeDispatchPlan::kGateUpNTilesPerExp;
     plan.launched_ctas     = std::min(plan.total_fused_tiles, plan.max_ctas);
     plan.tiles_per_cta_ceil =
         (plan.total_fused_tiles + plan.launched_ctas - 1u) / plan.launched_ctas;
-
     plan.active = plan.env_enabled && plan.arch_supported && plan.is_deadlock_safe();
     return plan;
 }
@@ -473,8 +361,6 @@ enum class QuantFormatKind : uint8_t {
     kIQ4_XS       = 6,
 };
 
-/// Format-agnostic block geometry descriptor. All tile planning derives purely
-/// from `(block_elems, block_bytes)` without format-specific kernel assumptions.
 struct FormatAgnosticQuantDescriptor {
     QuantFormatKind kind                = QuantFormatKind::kGenericBlock;
     const char*     name                = "GENERIC";
@@ -494,29 +380,20 @@ struct FormatAgnosticQuantDescriptor {
     }
 };
 
-/// Returns the block geometry descriptor for all 6 bartowski MiniCPM5 GGUF presets.
 STRATA_MINICPM5_MONOMOE_HD inline constexpr FormatAgnosticQuantDescriptor
 describe_bartowski_quant(QuantFormatKind kind) noexcept {
     switch (kind) {
-        case QuantFormatKind::kQ5_K_M:
-            return {QuantFormatKind::kQ5_K_M, "Q5_K_M", 256u, 176u, 5.68, false, 0u};
-        case QuantFormatKind::kQ4_K_L:
-            return {QuantFormatKind::kQ4_K_L, "Q4_K_L", 256u, 144u, 5.52, false, 0u};
-        case QuantFormatKind::kQ4_K_M:
-            return {QuantFormatKind::kQ4_K_M, "Q4_K_M", 256u, 144u, 5.07, false, 0u};
-        case QuantFormatKind::kIQ4_NL:
-            return {QuantFormatKind::kIQ4_NL, "IQ4_NL", 32u, 18u, 5.07, true, 16u};
-        case QuantFormatKind::kQ4_K_S:
-            return {QuantFormatKind::kQ4_K_S, "Q4_K_S", 256u, 144u, 4.80, false, 0u};
-        case QuantFormatKind::kIQ4_XS:
-            return {QuantFormatKind::kIQ4_XS, "IQ4_XS", 256u, 136u, 4.50, true, 16u};
-        case QuantFormatKind::kGenericBlock:
-            break;
+        case QuantFormatKind::kQ5_K_M:  return {kind, "Q5_K_M",  256u, 176u, 5.68, false, 0u};
+        case QuantFormatKind::kQ4_K_L:  return {kind, "Q4_K_L",  256u, 144u, 5.52, false, 0u};
+        case QuantFormatKind::kQ4_K_M:  return {kind, "Q4_K_M",  256u, 144u, 5.07, false, 0u};
+        case QuantFormatKind::kIQ4_NL:  return {kind, "IQ4_NL",   32u,  18u, 5.07, true,  16u};
+        case QuantFormatKind::kQ4_K_S:  return {kind, "Q4_K_S",  256u, 144u, 4.80, false, 0u};
+        case QuantFormatKind::kIQ4_XS:  return {kind, "IQ4_XS",  256u, 136u, 4.50, true,  16u};
+        case QuantFormatKind::kGenericBlock: break;
     }
     return {QuantFormatKind::kGenericBlock, "GENERIC", 32u, 18u, 4.50, false, 0u};
 }
 
-/// Parses a bartowski GGUF quant tag (case-insensitive) into QuantFormatKind.
 inline QuantFormatKind parse_bartowski_quant(std::string_view tag) noexcept {
     if (detail::iequals_ascii(tag, "Q5_K_M")) return QuantFormatKind::kQ5_K_M;
     if (detail::iequals_ascii(tag, "Q4_K_L")) return QuantFormatKind::kQ4_K_L;
@@ -540,18 +417,16 @@ struct FormatAgnosticDequantTilePlan {
     bool     valid                        = false;
     bool     active                       = false;
     QuantFormatKind format_kind           = QuantFormatKind::kGenericBlock;
-
     uint32_t n_in                         = 0u;
     uint32_t n_out                        = 0u;
     uint32_t block_elems                  = 0u;
     uint32_t block_bytes                  = 0u;
     uint32_t raw_bytes_per_row            = 0u;
-    uint32_t aligned_bytes_per_row        = 0u;  // 16B dwordx4 aligned
-    uint32_t gddr6_stride_bytes           = 0u;  // 256-bit GDDR6 bank-conflict-free stride
+    uint32_t aligned_bytes_per_row        = 0u;
+    uint32_t gddr6_stride_bytes           = 0u;
     uint32_t dwordx4_loads_per_row        = 0u;
     uint32_t dwordx4_tx_per_wave32        = 0u;
-
-    uint32_t k_tile_elems                 = 0u;  // Exact multiple of block_elems & Wave32
+    uint32_t k_tile_elems                 = 0u;
     uint32_t rows_per_wg                  = 0u;
     uint32_t waves_per_wg                 = 0u;
     uint32_t grid_wgs                     = 0u;
@@ -560,14 +435,11 @@ struct FormatAgnosticDequantTilePlan {
     uint32_t lds_bytes_per_cu             = 0u;
     uint32_t vgprs_per_thread             = 0u;
     uint32_t dual_issue_interleave        = 0u;
-
     uint64_t matrix_footprint_bytes       = 0ull;
     bool     fits_mall_64mib              = false;
-    double   delta_kld                    = 0.0;
+    double   delta_kld                    = strata::common::kDefaultOptInDeltaKld;
 };
 
-/// Selects a Wave32 dequant + GEMV/MoE tile plan purely from generic block
-/// geometry `(block_elems, block_bytes)` with zero format-specific assumptions.
 inline FormatAgnosticDequantTilePlan select_format_agnostic_dequant_tile(
     std::string_view arch,
     uint32_t n_in,
@@ -575,7 +447,7 @@ inline FormatAgnosticDequantTilePlan select_format_agnostic_dequant_tile(
     const FormatAgnosticQuantDescriptor& desc) noexcept {
     FormatAgnosticDequantTilePlan plan{};
     plan.format_kind = desc.kind;
-    plan.delta_kld   = 0.0;
+    plan.delta_kld   = strata::common::kDefaultOptInDeltaKld;
 
     if (!is_gfx1101_arch(arch) || n_in == 0u || n_out == 0u || !desc.valid()) {
         return plan;
@@ -595,21 +467,17 @@ inline FormatAgnosticDequantTilePlan select_format_agnostic_dequant_tile(
         (plan.aligned_bytes_per_row + Gfx1101HardwareSpec::kWave32Dwordx4Bytes - 1u) /
         Gfx1101HardwareSpec::kWave32Dwordx4Bytes;
 
-    // Choose K-tile as an exact multiple of block_elems that fits cleanly in LDS.
-    const uint32_t target_k = std::min(n_in, 2048u);
-    const uint32_t rounded_k = detail::align_up_u32(target_k, desc.block_elems);
+    const uint32_t rounded_k = detail::align_up_u32(std::min(n_in, 2048u), desc.block_elems);
     plan.k_tile_elems = (rounded_k <= n_in) ? rounded_k : desc.block_elems;
 
-    plan.waves_per_wg = 4u;  // 128 threads = 4 x Wave32
+    plan.waves_per_wg = 4u;
     uint32_t rows_wg = 4u;
     if (n_out < Gfx1101HardwareSpec::kComputeUnits * rows_wg) {
-        const uint32_t scaled = n_out / Gfx1101HardwareSpec::kComputeUnits;
-        rows_wg = (scaled >= 1u) ? scaled : 1u;
+        rows_wg = std::max(1u, n_out / Gfx1101HardwareSpec::kComputeUnits);
     }
     plan.rows_per_wg = rows_wg;
     plan.grid_wgs    = (n_out + rows_wg - 1u) / rows_wg;
 
-    // Bank-conflict-free LDS sizing: activation tile + optional small LUT + reduction scratch.
     const uint32_t act_lds =
         Gfx1101BankStride::lds_conflict_free_stride_bytes(plan.k_tile_elems * 4u);
     const uint32_t lut_lds =
@@ -619,16 +487,13 @@ inline FormatAgnosticDequantTilePlan select_format_agnostic_dequant_tile(
     plan.lds_bytes_per_wg = detail::align_up_u32(act_lds + lut_lds + red_lds, 256u);
 
     const uint32_t max_wgs_lds =
-        (plan.lds_bytes_per_wg > 0u)
-            ? (Gfx1101HardwareSpec::kLdsBytesPerCu / plan.lds_bytes_per_wg)
-            : 1u;
+        strata::common::Gfx1101HardwareSpec::max_ctas_per_cu_by_lds(plan.lds_bytes_per_wg);
     const uint32_t wgs_needed_per_cu =
         (plan.grid_wgs + Gfx1101HardwareSpec::kComputeUnits - 1u) /
         Gfx1101HardwareSpec::kComputeUnits;
     plan.active_wgs_per_cu = std::max(1u, std::min({2u, max_wgs_lds, wgs_needed_per_cu}));
     plan.lds_bytes_per_cu  = plan.active_wgs_per_cu * plan.lds_bytes_per_wg;
 
-    // VGPR budget stays <= 64 across both standard and LUT-indexed dequant paths.
     plan.vgprs_per_thread      = desc.uses_lookup_table ? 56u : 48u;
     plan.dual_issue_interleave = (plan.dwordx4_tx_per_wave32 >= 2u) ? 4u : 2u;
 
@@ -636,30 +501,25 @@ inline FormatAgnosticDequantTilePlan select_format_agnostic_dequant_tile(
         static_cast<uint64_t>(n_out) * static_cast<uint64_t>(plan.gddr6_stride_bytes);
     plan.fits_mall_64mib = (plan.matrix_footprint_bytes <= Gfx1101HardwareSpec::kMallBytes);
 
-    plan.valid = (plan.lds_bytes_per_cu <= Gfx1101HardwareSpec::kLdsBytesPerCu) &&
-                 (plan.vgprs_per_thread <= Gfx1101HardwareSpec::kMaxVgprsTarget) &&
+    plan.valid = strata::common::Gfx1101HardwareSpec::fits_lds_per_cu(plan.lds_bytes_per_cu) &&
+                 strata::common::Gfx1101HardwareSpec::vgpr_within_guardrail(plan.vgprs_per_thread) &&
                  ((plan.aligned_bytes_per_row % Gfx1101HardwareSpec::kDwordx4Bytes) == 0u) &&
                  ((plan.gddr6_stride_bytes % Gfx1101HardwareSpec::kDwordx4Bytes) == 0u);
     plan.active = plan.valid && minicpm5_monomoe_enabled();
     return plan;
 }
 
-/// Convenience overload accepting a bartowski preset enum directly.
 inline FormatAgnosticDequantTilePlan select_bartowski_dequant_tile(
-    std::string_view arch,
-    uint32_t n_in,
-    uint32_t n_out,
-    QuantFormatKind kind) noexcept {
+    std::string_view arch, uint32_t n_in, uint32_t n_out, QuantFormatKind kind) noexcept {
     return select_format_agnostic_dequant_tile(arch, n_in, n_out, describe_bartowski_quant(kind));
 }
 
-/// Roofline bandwidth estimator for MiniCPM5-15B-A2.5B on RX 7800 XT (624 GB/s).
 struct MiniCpm5RooflineEstimate {
     double active_weight_gb_per_tok = 0.0;
     double baseline_tok_per_s       = 0.0;
     double monomoe_tok_per_s        = 0.0;
     double speedup_ratio            = 1.0;
-    double delta_kld                = 0.0;
+    double delta_kld                = strata::common::kDefaultOptInDeltaKld;
 };
 
 inline MiniCpm5RooflineEstimate estimate_minicpm5_gddr6_roofline(
@@ -668,7 +528,6 @@ inline MiniCpm5RooflineEstimate estimate_minicpm5_gddr6_roofline(
     double monomoe_bw_util = 0.92,
     double kv_gb_per_tok = 0.0) noexcept {
     MiniCpm5RooflineEstimate out{};
-    out.delta_kld = 0.0;
     if (!desc.valid()) return out;
     out.active_weight_gb_per_tok =
         (MiniCpm5MoeSpec::kActiveParamsB * desc.avg_bits_per_weight / 8.0) + kv_gb_per_tok;
@@ -690,50 +549,44 @@ inline MiniCpm5RooflineEstimate estimate_minicpm5_gddr6_roofline(
 // ============================================================================
 
 struct WasteCutInput {
-    uint32_t layer_index              = 1u;
-    uint32_t num_tokens               = 1u;
-    uint32_t active_routed_experts    = MiniCpm5MoeSpec::kTopKExperts;  // out of 160
-    uint32_t offloaded_pcie_experts   = 0u;
-    bool     uses_self_reset_parity   = true;
-    bool     fused_monomoe_dispatch   = true;
-    bool     host_readback_requested  = false;
+    uint32_t layer_index             = 1u;
+    uint32_t num_tokens              = 1u;
+    uint32_t active_routed_experts   = MiniCpm5MoeSpec::kTopKExperts;
+    uint32_t offloaded_pcie_experts  = 0u;
+    bool     uses_self_reset_parity  = true;
+    bool     fused_monomoe_dispatch  = true;
+    bool     host_readback_requested = false;
 };
 
 struct WasteCutDecision {
-    bool     active                      = false;
-    bool     skip_zero_work_experts      = false;
-    bool     skip_empty_pcie_launches    = false;
-    bool     skip_per_launch_memset      = false;
-    bool     skip_redundant_stage_sync   = false;
-    bool     skip_redundant_host_sync    = false;
-    bool     trim_zero_work_waves        = false;
-    uint32_t zero_work_experts_skipped   = 0u;
-    uint32_t saved_launches_per_layer    = 0u;
-    uint32_t saved_syncs_per_layer       = 0u;
+    bool     active                    = false;
+    bool     skip_zero_work_experts    = false;
+    bool     skip_empty_pcie_launches  = false;
+    bool     skip_per_launch_memset    = false;
+    bool     skip_redundant_stage_sync = false;
+    bool     skip_redundant_host_sync  = false;
+    bool     trim_zero_work_waves      = false;
+    uint32_t zero_work_experts_skipped = 0u;
+    uint32_t saved_launches_per_layer  = 0u;
+    uint32_t saved_syncs_per_layer     = 0u;
     Rx7800XtSafetyAudit safety_audit{};
-    double   delta_kld                   = 0.0;
+    double   delta_kld                 = strata::common::kDefaultOptInDeltaKld;
 };
 
-/// Evaluates bit-exact (Delta-KLD = 0.0) waste-cut decisions for a MiniCPM5 MoE
-/// layer on RX 7800 XT. Strictly gated behind STRATA_MINICPM5_MONOMOE=1 & gfx1101.
 inline WasteCutDecision evaluate_waste_cut_guard(
-    std::string_view arch,
-    const WasteCutInput& in) noexcept {
+    std::string_view arch, const WasteCutInput& in) noexcept {
     WasteCutDecision d{};
     d.safety_audit = audit_rx7800xt_safety();
-    d.delta_kld    = 0.0;
 
     if (!is_minicpm5_monomoe_active(arch) || !MiniCpm5MoeSpec::is_moe_layer(in.layer_index)) {
         return d;
     }
 
     d.active = true;
-
     const uint32_t clamped_active =
         std::min(in.active_routed_experts, MiniCpm5MoeSpec::kNumRoutedExperts);
     const uint32_t inactive_experts = MiniCpm5MoeSpec::kNumRoutedExperts - clamped_active;
 
-    // 1. Eliminate zero-work expert wave launches (e.g. 144 inactive experts at decode T=1).
     if (in.num_tokens == 0u || inactive_experts > 0u) {
         d.skip_zero_work_experts    = true;
         d.trim_zero_work_waves      = true;
@@ -742,39 +595,28 @@ inline WasteCutDecision evaluate_waste_cut_guard(
                                           : inactive_experts;
         d.saved_launches_per_layer += d.zero_work_experts_skipped;
     }
-
-    // 2. Eliminate empty PCIe share/offload launches when all routed experts are VRAM-resident.
     if (in.offloaded_pcie_experts == 0u) {
         d.skip_empty_pcie_launches = true;
-        d.saved_launches_per_layer += 5u;  // Matches RX 7800 XT waste-cut 5 empty PCIe launches/layer
+        d.saved_launches_per_layer += 5u;
     }
-
-    // 3. Eliminate per-launch hipMemsetAsync via SelfResetParityCounter.
     if (in.uses_self_reset_parity) {
         d.skip_per_launch_memset = true;
         d.saved_launches_per_layer += 1u;
         d.saved_syncs_per_layer += 1u;
     }
-
-    // 4. Eliminate redundant inter-stage barriers when gate/up/SiLU/down run in one MonoMoE launch.
     if (in.fused_monomoe_dispatch && clamped_active > 0u && in.num_tokens > 0u) {
         d.skip_redundant_stage_sync = true;
-        d.saved_syncs_per_layer += 2u;  // Eliminates route->gate/up and gate/up->down host/stream syncs
+        d.saved_syncs_per_layer += 2u;
     }
-
-    // 5. Eliminate redundant host-device sync when no host readback is requested.
     if (!in.host_readback_requested) {
         d.skip_redundant_host_sync = true;
         d.saved_syncs_per_layer += 1u;
     }
-
     return d;
 }
 
-/// Predicate helper for kernel launch sites: returns true if a wave/CTA has non-zero work.
 STRATA_MINICPM5_MONOMOE_HD inline constexpr bool should_launch_wave(
-    uint32_t work_items,
-    uint32_t wave_idx) noexcept {
+    uint32_t work_items, uint32_t wave_idx) noexcept {
     return work_items > 0u && (wave_idx * Gfx1101HardwareSpec::kWaveSize) < work_items;
 }
 

@@ -18,12 +18,14 @@
 //   - STRATA_MINICPM5_MOE_RDNA3=1
 // ============================================================================
 
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -48,18 +50,18 @@ struct MiniCpm5MoeContract {
     static constexpr float    kRoutedScaleFactor  = 3.66f;
     static constexpr uint32_t kQ8_1GroupSize      = 32u;
     static constexpr uint32_t kQ8_1BlocksPerRow   = kExpertIntermediate / kQ8_1GroupSize;  // 16
-    static constexpr double   kDefaultDeltaKld    = 0.0;
+    static constexpr double   kDefaultDeltaKld    = strata::common::kDefaultOptInDeltaKld;
 };
 
 struct Gfx1101Wave32Spec {
-    static constexpr const char* kArchName             = "gfx1101";
-    static constexpr uint32_t    kWaveSize             = 32u;
-    static constexpr uint32_t    kComputeUnits         = 60u;
-    static constexpr uint32_t    kLdsBytesPerCu        = 64u * 1024u;
+    static constexpr const char* kArchName             = strata::common::kTargetGpuArch;
+    static constexpr uint32_t    kWaveSize             = strata::common::Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t    kComputeUnits         = strata::common::Gfx1101HardwareSpec::kNumCus;
+    static constexpr uint32_t    kLdsBytesPerCu        = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu;
     static constexpr uint32_t    kMmqTileM             = 16u;
     static constexpr uint32_t    kMmqTileN             = 16u;
     static constexpr uint32_t    kMmqTileK             = 32u;
-    static constexpr double      kGddr6PeakBandwidthGBs = 624.0;
+    static constexpr double      kGddr6PeakBandwidthGBs = strata::common::Gfx1101HardwareSpec::kGddr6PeakBandwidthGBs;
 };
 
 static_assert(MiniCpm5MoeContract::kHiddenSize % Gfx1101Wave32Spec::kWaveSize == 0u,
@@ -81,22 +83,8 @@ struct EnvGuardNames {
 namespace detail {
 
 inline bool read_env_exact_one(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return false;
-    }
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0u;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) {
-        return false;
-    }
-    const bool enabled = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return enabled;
-#else
-    const char* val = std::getenv(name);
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
-#endif
+    return (name != nullptr && name[0] != '\0') &&
+           strata::common::is_exact_one(strata::common::default_env_lookup(name));
 }
 
 inline float sigmoid_f32(float x) noexcept {
@@ -475,6 +463,30 @@ struct Wave32MoePackingEfficiency {
     double   epilogue_bw_reduction_ratio  = 0.0;  // gddr6_bytes_saved_fused / unfused_epilogue
 };
 
+namespace detail {
+
+inline void populate_gddr6_savings(Wave32MoePackingEfficiency& eff, uint64_t slots) noexcept {
+    constexpr uint64_t kFp32RowBytes =
+        static_cast<uint64_t>(MiniCpm5MoeContract::kExpertIntermediate) * sizeof(float);  // 2048 B
+    constexpr uint64_t kQ8_1RowBytes =
+        static_cast<uint64_t>(MiniCpm5MoeContract::kQ8_1BlocksPerRow) * sizeof(BlockQ8_1);  // 576 B
+    constexpr uint64_t kEmptyExpertDescriptorAndTileBytes = 64u + kQ8_1RowBytes;            // 640 B
+
+    eff.unfused_epilogue_gddr6_bytes = slots * (2u * kFp32RowBytes + kQ8_1RowBytes);
+    eff.fused_epilogue_gddr6_bytes   = slots * kQ8_1RowBytes;
+    eff.gddr6_bytes_saved_fused      = slots * (2u * kFp32RowBytes);
+    eff.gddr6_bytes_saved_waste_cut  =
+        static_cast<uint64_t>(eff.skipped_expert_count) * kEmptyExpertDescriptorAndTileBytes;
+    eff.total_gddr6_bytes_saved      = eff.gddr6_bytes_saved_fused + eff.gddr6_bytes_saved_waste_cut;
+    if (eff.unfused_epilogue_gddr6_bytes > 0u) {
+        eff.epilogue_bw_reduction_ratio =
+            static_cast<double>(eff.gddr6_bytes_saved_fused) /
+            static_cast<double>(eff.unfused_epilogue_gddr6_bytes);
+    }
+}
+
+}  // namespace detail
+
 /// Estimates Wave32 MMQ tile utilization and GDDR6 bandwidth saved from an actual ExpertBucketPlan.
 inline Wave32MoePackingEfficiency estimate_wave32_moe_packing_efficiency(
     const ExpertBucketPlan& plan,
@@ -509,32 +521,7 @@ inline Wave32MoePackingEfficiency estimate_wave32_moe_packing_efficiency(
             static_cast<double>(plan.valid_assignments) / static_cast<double>(padded_tile_slots);
     }
 
-    // Per-slot GDDR6 epilogue traffic for n_ff_exp = 512:
-    //   Unfused: write FP32 SwiGLU (2048 B) + read FP32 SwiGLU (2048 B) + write Q8_1 (576 B) = 4672 B
-    //   Fused:   write Q8_1 (576 B) directly from registers
-    constexpr uint64_t kFp32RowBytes =
-        static_cast<uint64_t>(MiniCpm5MoeContract::kExpertIntermediate) * sizeof(float);  // 2048 B
-    constexpr uint64_t kQ8_1RowBytes =
-        static_cast<uint64_t>(MiniCpm5MoeContract::kQ8_1BlocksPerRow) * sizeof(BlockQ8_1);  // 576 B
-
-    const uint64_t slots = plan.valid_assignments;
-    eff.unfused_epilogue_gddr6_bytes = slots * (2u * kFp32RowBytes + kQ8_1RowBytes);
-    eff.fused_epilogue_gddr6_bytes   = slots * kQ8_1RowBytes;
-    eff.gddr6_bytes_saved_fused      = slots * (2u * kFp32RowBytes);
-
-    // Waste-cut dispatch savings:
-    // Skipping each 0-token expert avoids 1 empty M-tile descriptor/launch + zero-padded Q8_1 row touch.
-    constexpr uint64_t kEmptyExpertDescriptorAndTileBytes = 64u + kQ8_1RowBytes;  // 640 B per skipped expert
-    eff.gddr6_bytes_saved_waste_cut =
-        static_cast<uint64_t>(plan.skipped_expert_count) * kEmptyExpertDescriptorAndTileBytes;
-
-    eff.total_gddr6_bytes_saved = eff.gddr6_bytes_saved_fused + eff.gddr6_bytes_saved_waste_cut;
-    if (eff.unfused_epilogue_gddr6_bytes > 0u) {
-        eff.epilogue_bw_reduction_ratio =
-            static_cast<double>(eff.gddr6_bytes_saved_fused) /
-            static_cast<double>(eff.unfused_epilogue_gddr6_bytes);
-    }
-
+    detail::populate_gddr6_savings(eff, plan.valid_assignments);
     return eff;
 }
 
@@ -577,27 +564,7 @@ inline Wave32MoePackingEfficiency estimate_wave32_moe_packing_efficiency(
             ? std::min(1.0, static_cast<double>(eff.total_assignments) / static_cast<double>(padded_slots))
             : 0.0;
 
-    constexpr uint64_t kFp32RowBytes =
-        static_cast<uint64_t>(MiniCpm5MoeContract::kExpertIntermediate) * sizeof(float);
-    constexpr uint64_t kQ8_1RowBytes =
-        static_cast<uint64_t>(MiniCpm5MoeContract::kQ8_1BlocksPerRow) * sizeof(BlockQ8_1);
-
-    const uint64_t slots = eff.total_assignments;
-    eff.unfused_epilogue_gddr6_bytes = slots * (2u * kFp32RowBytes + kQ8_1RowBytes);
-    eff.fused_epilogue_gddr6_bytes   = slots * kQ8_1RowBytes;
-    eff.gddr6_bytes_saved_fused      = slots * (2u * kFp32RowBytes);
-
-    constexpr uint64_t kEmptyExpertDescriptorAndTileBytes = 64u + kQ8_1RowBytes;
-    eff.gddr6_bytes_saved_waste_cut =
-        static_cast<uint64_t>(eff.skipped_expert_count) * kEmptyExpertDescriptorAndTileBytes;
-    eff.total_gddr6_bytes_saved = eff.gddr6_bytes_saved_fused + eff.gddr6_bytes_saved_waste_cut;
-
-    if (eff.unfused_epilogue_gddr6_bytes > 0u) {
-        eff.epilogue_bw_reduction_ratio =
-            static_cast<double>(eff.gddr6_bytes_saved_fused) /
-            static_cast<double>(eff.unfused_epilogue_gddr6_bytes);
-    }
-
+    detail::populate_gddr6_savings(eff, eff.total_assignments);
     return eff;
 }
 

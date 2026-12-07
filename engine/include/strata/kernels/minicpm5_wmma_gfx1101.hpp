@@ -13,14 +13,14 @@
 //   - STRATA_MINICPM5_MOE_RDNA3=1  (160E top-16 + 1 shared expert, n_ff_exp=512)
 // ============================================================================
 
-#include <algorithm>
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
+
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <vector>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -38,24 +38,24 @@ namespace minicpm5_wmma_gfx1101 {
 // ============================================================================
 
 struct Gfx1101WmmaHardware {
-    static constexpr const char* kArchName           = "gfx1101";
-    static constexpr uint32_t    kComputeUnits       = 60u;
-    static constexpr uint32_t    kWorkgroupProcs     = 30u;
-    static constexpr uint32_t    kSimdsPerCu         = 2u;
-    static constexpr uint32_t    kWaveSize           = 32u;
-    static constexpr uint32_t    kMaxWavesPerCu      = 32u;
-    static constexpr uint32_t    kLdsBytesPerCu      = 64u * 1024u;           // 65,536 B
-    static constexpr uint32_t    kLdsBanks           = 32u;
-    static constexpr uint32_t    kLdsBankWidthBytes  = 4u;                    // 32-bit dword
-    static constexpr uint32_t    kLdsStripeBytes     = kLdsBanks * kLdsBankWidthBytes; // 128 B
-    static constexpr uint32_t    kVgprsPerSimd       = 256u;
+    static constexpr const char* kArchName            = strata::common::kTargetGpuArch;
+    static constexpr uint32_t    kComputeUnits        = strata::common::Gfx1101HardwareSpec::kNumCus;
+    static constexpr uint32_t    kWorkgroupProcs      = strata::common::Gfx1101HardwareSpec::kNumWgps;
+    static constexpr uint32_t    kSimdsPerCu          = strata::common::Gfx1101HardwareSpec::kSimdsPerCu;
+    static constexpr uint32_t    kWaveSize            = strata::common::Gfx1101HardwareSpec::kWaveSize;
+    static constexpr uint32_t    kMaxWavesPerCu       = strata::common::Gfx1101HardwareSpec::kMaxWavesPerCu;
+    static constexpr uint32_t    kLdsBytesPerCu       = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu;
+    static constexpr uint32_t    kLdsBanks            = strata::common::Gfx1101HardwareSpec::kLdsBanks;
+    static constexpr uint32_t    kLdsBankWidthBytes   = strata::common::Gfx1101HardwareSpec::kLdsBankWidthBytes;
+    static constexpr uint32_t    kLdsStripeBytes      = kLdsBanks * kLdsBankWidthBytes; // 128 B
+    static constexpr uint32_t    kVgprsPerSimd        = 256u;
     static constexpr uint32_t    kTargetMinWavesPerCu = 4u;
     static constexpr uint32_t    kTargetMaxWavesPerCu = 8u;
-    static constexpr uint64_t    kMallBytes          = 64ull * 1024ull * 1024ull; // 64 MiB
-    static constexpr double      kGddr6PeakGBs       = 624.0;                 // GB/s
-    static constexpr double      kWmmaPeakFp16Tflops = 61.3;                  // TFLOPS
-    static constexpr double      kRidgePointFlopPerB =
-        (kWmmaPeakFp16Tflops * 1e12) / (kGddr6PeakGBs * 1e9);                 // ~98.24 FLOP/B
+    static constexpr uint64_t    kMallBytes           = strata::common::Gfx1101HardwareSpec::kMallBytes;
+    static constexpr double      kGddr6PeakGBs        = strata::common::Gfx1101HardwareSpec::kGddr6PeakBandwidthGBs;
+    static constexpr double      kWmmaPeakFp16Tflops  = strata::common::Gfx1101HardwareSpec::kFp16WmmaTflops;
+    static constexpr double      kRidgePointFlopPerB  =
+        (kWmmaPeakFp16Tflops * 1e12) / (kGddr6PeakGBs * 1e9); // ~98.24 FLOP/B
 };
 
 struct MiniCpm5Geometry {
@@ -109,47 +109,30 @@ static_assert(MiniCpm5Geometry::kDenseIntermediate % 16u == 0u &&
 // ============================================================================
 
 struct WmmaEnvGuardNames {
-    static constexpr const char* kRdna3Fa  = "STRATA_MINICPM5_RDNA3_FA";
+    static constexpr const char* kRdna3Fa  = strata::common::kEnvMiniCpm5Rdna3Fa;
     static constexpr const char* kMoeRdna3 = "STRATA_MINICPM5_MOE_RDNA3";
 };
 
-namespace detail {
-
-inline bool read_strict_opt_in_env(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') return false;
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return false;
-    const bool on = (buf[0] == '1' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* val = std::getenv(name);
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
-#endif
-}
-
-}  // namespace detail
-
 inline bool is_rdna3_fa_enabled() noexcept {
-    return detail::read_strict_opt_in_env(WmmaEnvGuardNames::kRdna3Fa);
+    return strata::common::is_exact_one(
+        strata::common::default_env_lookup(WmmaEnvGuardNames::kRdna3Fa));
 }
 
 inline bool is_moe_rdna3_enabled() noexcept {
-    return detail::read_strict_opt_in_env(WmmaEnvGuardNames::kMoeRdna3);
+    return strata::common::is_exact_one(
+        strata::common::default_env_lookup(WmmaEnvGuardNames::kMoeRdna3));
 }
 
 struct WmmaEnvConfig {
     bool   rdna3_fa_enabled  = false;
     bool   moe_rdna3_enabled = false;
-    double delta_kld_unset   = 0.0;
+    double delta_kld_unset   = strata::common::kDefaultOptInDeltaKld;
 
     static WmmaEnvConfig from_env() noexcept {
         WmmaEnvConfig cfg;
         cfg.rdna3_fa_enabled  = is_rdna3_fa_enabled();
         cfg.moe_rdna3_enabled = is_moe_rdna3_enabled();
-        cfg.delta_kld_unset   = 0.0;
+        cfg.delta_kld_unset   = strata::common::kDefaultOptInDeltaKld;
         return cfg;
     }
 
@@ -158,7 +141,7 @@ struct WmmaEnvConfig {
     }
 
     constexpr double expected_delta_kld() const noexcept {
-        return 0.0;
+        return strata::common::kDefaultOptInDeltaKld;
     }
 };
 
@@ -167,19 +150,18 @@ struct WmmaEnvConfig {
 // ============================================================================
 
 struct WmmaTileShape {
-    static constexpr uint32_t kM                = 16u;
-    static constexpr uint32_t kN                = 16u;
-    static constexpr uint32_t kK                = 16u;
-    static constexpr uint32_t kWaveSize         = Gfx1101WmmaHardware::kWaveSize; // 32
+    static constexpr uint32_t kM                 = 16u;
+    static constexpr uint32_t kN                 = 16u;
+    static constexpr uint32_t kK                 = 16u;
+    static constexpr uint32_t kWaveSize          = Gfx1101WmmaHardware::kWaveSize; // 32
     static constexpr uint32_t kFragAElemsPerLane = 16u; // gfx11 half-wave duplicated
     static constexpr uint32_t kFragBElemsPerLane = 16u; // gfx11 half-wave duplicated
-    static constexpr uint32_t kAccElemsPerLane  = 8u;   // 32 * 8 = 256 FP32 elements
-    static constexpr uint32_t kTileElements     = kM * kN; // 256
-    static constexpr uint32_t kLdsBanks         = Gfx1101WmmaHardware::kLdsBanks; // 32
-    static constexpr uint32_t kFp16PerDword     = 2u;
-    static constexpr uint32_t kLdsStripeFp16    = kLdsBanks * kFp16PerDword; // 64 FP16 = 128 B
+    static constexpr uint32_t kAccElemsPerLane   = 8u;  // 32 * 8 = 256 FP32 elements
+    static constexpr uint32_t kTileElements      = kM * kN; // 256
+    static constexpr uint32_t kLdsBanks          = Gfx1101WmmaHardware::kLdsBanks; // 32
+    static constexpr uint32_t kFp16PerDword      = 2u;
+    static constexpr uint32_t kLdsStripeFp16     = kLdsBanks * kFp16PerDword; // 64 FP16 = 128 B
 
-    // RDNA3 (gfx11) Wave32 WMMA fragment lane mappings (lane in [0..31], i in [0..7]).
     STRATA_MINICPM5_WMMA_HD static constexpr uint32_t frag_a_row(uint32_t lane) noexcept {
         return lane & 15u;
     }
@@ -204,9 +186,7 @@ struct WmmaTileShape {
         return (row >> 1u) & 7u;
     }
 
-    // 32-bank LDS XOR swizzle on 32-bit dword column coordinates (1 dword = 2 FP16).
-    // Preserves 8-byte (b64 / 4-FP16) alignment while mapping every 16-row WMMA slice
-    // and every 32-dword (64-FP16) row stripe to distinct LDS banks without conflicts.
+    // 32-bank LDS XOR swizzle on 32-bit dword column coordinates (preserves b64 alignment).
     STRATA_MINICPM5_WMMA_HD static constexpr uint32_t lds_swizzle_col_dw(
         uint32_t row, uint32_t col_dw) noexcept {
         return col_dw ^ ((row & 15u) << 1u);
@@ -214,7 +194,7 @@ struct WmmaTileShape {
 
     STRATA_MINICPM5_WMMA_HD static constexpr uint32_t lds_unswizzle_col_dw(
         uint32_t row, uint32_t swizzled_col_dw) noexcept {
-        return swizzled_col_dw ^ ((row & 15u) << 1u);
+        return lds_swizzle_col_dw(row, swizzled_col_dw);
     }
 
     STRATA_MINICPM5_WMMA_HD static constexpr uint32_t lds_swizzle_fp16_col(
@@ -229,7 +209,7 @@ struct WmmaTileShape {
 
     STRATA_MINICPM5_WMMA_HD static constexpr uint32_t lds_bank_for_fp16(
         uint32_t row, uint32_t col_fp16) noexcept {
-        return lds_swizzle_col_dw(row, col_fp16 >> 1u) & (kLdsBanks - 1u);
+        return strata::common::lds_bank_for_dw(lds_swizzle_col_dw(row, col_fp16 >> 1u));
     }
 
     static constexpr bool is_supported_stride(uint32_t cols_fp16) noexcept {
@@ -307,7 +287,8 @@ struct OccupancyEstimate {
 constexpr OccupancyEstimate estimate_occupancy(const DoubleBufferPipelineDesc& desc) noexcept {
     OccupancyEstimate out{};
     const uint32_t lds_total = desc.lds_bytes_total();
-    out.lds_fits = (lds_total > 0u) && (lds_total <= Gfx1101WmmaHardware::kLdsBytesPerCu);
+    out.lds_fits = (lds_total > 0u) &&
+                   strata::common::Gfx1101HardwareSpec::fits_lds_per_cu(lds_total);
     out.vgprs_fit =
         (desc.vgprs_per_wave > 0u) && (desc.vgprs_per_wave <= Gfx1101WmmaHardware::kVgprsPerSimd);
     if (!out.lds_fits || !out.vgprs_fit || desc.waves_per_wg == 0u) {
@@ -343,42 +324,13 @@ constexpr OccupancyEstimate estimate_occupancy(const DoubleBufferPipelineDesc& d
 }
 
 constexpr DoubleBufferPipelineDesc plan_pipeline_for_workload(WmmaWorkloadKind kind) noexcept {
-    DoubleBufferPipelineDesc desc{};
     switch (kind) {
-        case WmmaWorkloadKind::DenseL0:
-            desc.tile_m         = 64u;
-            desc.tile_n         = 128u;
-            desc.tile_k         = 32u;
-            desc.stages         = 2u;
-            desc.waves_per_wg   = 4u;
-            desc.vgprs_per_wave = 64u;
-            break;
-        case WmmaWorkloadKind::Attention:
-            desc.tile_m         = 64u;
-            desc.tile_n         = 64u;
-            desc.tile_k         = 64u;
-            desc.stages         = 2u;
-            desc.waves_per_wg   = 4u;
-            desc.vgprs_per_wave = 56u;
-            break;
-        case WmmaWorkloadKind::MoE:
-            desc.tile_m         = 64u;
-            desc.tile_n         = 64u;
-            desc.tile_k         = 64u;
-            desc.stages         = 2u;
-            desc.waves_per_wg   = 4u;
-            desc.vgprs_per_wave = 60u;
-            break;
-        case WmmaWorkloadKind::DSpark5L:
-            desc.tile_m         = 128u;
-            desc.tile_n         = 64u;
-            desc.tile_k         = 64u;
-            desc.stages         = 2u;
-            desc.waves_per_wg   = 4u;
-            desc.vgprs_per_wave = 64u;
-            break;
+        case WmmaWorkloadKind::DenseL0:   return {64u, 128u, 32u, 2u, 4u, 64u, 0u};
+        case WmmaWorkloadKind::Attention: return {64u,  64u, 64u, 2u, 4u, 56u, 0u};
+        case WmmaWorkloadKind::MoE:       return {64u,  64u, 64u, 2u, 4u, 60u, 0u};
+        case WmmaWorkloadKind::DSpark5L:  return {128u, 64u, 64u, 2u, 4u, 64u, 0u};
     }
-    return desc;
+    return {};
 }
 
 static_assert(estimate_occupancy(plan_pipeline_for_workload(WmmaWorkloadKind::DenseL0)).meets_target_4_to_8,
@@ -410,8 +362,7 @@ inline float f16_to_f32(uint16_t h) noexcept {
                 m <<= 1u;
                 --e;
             }
-            m &= 0x03FFu;
-            bits = sign | (e << 23u) | (m << 13u);
+            bits = sign | (e << 23u) | ((m & 0x03FFu) << 13u);
         }
     } else if (exp == 31u) {
         bits = sign | 0x7F800000u | (mant << 13u);
@@ -422,39 +373,6 @@ inline float f16_to_f32(uint16_t h) noexcept {
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof(out));
     return out;
-}
-
-inline uint16_t f32_to_f16_rne(float f) noexcept {
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const uint32_t sign = (bits >> 16u) & 0x8000u;
-    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
-
-    if (abs_bits > 0x7F800000u) {
-        return static_cast<uint16_t>(sign | 0x7E00u | ((bits >> 13u) & 0x01FFu));
-    }
-    if (abs_bits >= 0x47800000u) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    if (abs_bits < 0x38800000u) {
-        if (abs_bits < 0x33000000u) {
-            return static_cast<uint16_t>(sign);
-        }
-        const uint32_t shift = 126u - (abs_bits >> 23u);
-        const uint32_t mant = (abs_bits & 0x007FFFFFu) | 0x00800000u;
-        const uint32_t round_bit = 1u << (shift - 1u);
-        uint32_t rounded = mant >> shift;
-        const uint32_t rem = mant & ((1u << shift) - 1u);
-        if (rem > round_bit || (rem == round_bit && (rounded & 1u) != 0u)) {
-            ++rounded;
-        }
-        return static_cast<uint16_t>(sign | rounded);
-    }
-
-    const uint32_t exp_mant = abs_bits - 0x38000000u;
-    const uint32_t lsb = (exp_mant >> 13u) & 1u;
-    const uint32_t rounded = exp_mant + 0x00000FFFu + lsb;
-    return static_cast<uint16_t>(sign | (rounded >> 13u));
 }
 
 struct WmmaRefVerifyResult {
@@ -492,11 +410,9 @@ inline WmmaRefVerifyResult eval_wmma_16x16x16_ref(
         const uint32_t c = WmmaTileShape::acc_col(lane);
         for (uint32_t i = 0u; i < WmmaTileShape::kAccElemsPerLane; ++i) {
             const uint32_t r = WmmaTileShape::acc_row(i, lane);
-            const uint32_t src_a_lane = r; // lane & 15 == r
-            const uint32_t src_b_lane = c; // lane & 15 == c
             float sum = acc[lane][i];
             for (uint32_t k = 0u; k < WmmaTileShape::kK; ++k) {
-                sum += f16_to_f32(frag_a[src_a_lane][k]) * f16_to_f32(frag_b[src_b_lane][k]);
+                sum += f16_to_f32(frag_a[r][k]) * f16_to_f32(frag_b[c][k]);
             }
             acc[lane][i] = sum;
             d_out_f32[r * WmmaTileShape::kN + c] = sum;
@@ -516,11 +432,7 @@ inline WmmaRefVerifyResult eval_wmma_16x16x16_ref(
         }
     }
 
-    WmmaRefVerifyResult res{};
-    res.max_abs_diff   = max_diff;
-    res.lanes_verified = WmmaTileShape::kWaveSize;
-    res.passed         = (max_diff == 0.0f);
-    return res;
+    return WmmaRefVerifyResult{max_diff == 0.0f, max_diff, WmmaTileShape::kWaveSize};
 }
 
 struct LdsSwizzleVerifyResult {
@@ -556,17 +468,11 @@ inline LdsSwizzleVerifyResult verify_lds_swizzle_bank_free(
                 return res;
             }
             const size_t idx = static_cast<size_t>(r) * cols_dw + sw;
-            if (seen[idx] != 0u) {
-                res.bijective = false;
-            }
+            if (seen[idx] != 0u) res.bijective = false;
             seen[idx] = 1u;
 
-            if (WmmaTileShape::lds_unswizzle_col_dw(r, sw) != cd) {
-                res.involution_ok = false;
-            }
-            if ((sw & 1u) != (cd & 1u)) {
-                res.b64_aligned = false;
-            }
+            if (WmmaTileShape::lds_unswizzle_col_dw(r, sw) != cd) res.involution_ok = false;
+            if ((sw & 1u) != (cd & 1u)) res.b64_aligned = false;
         }
     }
 
@@ -575,10 +481,9 @@ inline LdsSwizzleVerifyResult verify_lds_swizzle_bank_free(
         for (uint32_t stripe = 0u; stripe < cols_dw; stripe += WmmaTileShape::kLdsBanks) {
             std::array<uint32_t, WmmaTileShape::kLdsBanks> bank_hits{};
             for (uint32_t c = 0u; c < WmmaTileShape::kLdsBanks; ++c) {
-                const uint32_t sw = WmmaTileShape::lds_swizzle_col_dw(r, stripe + c);
-                const uint32_t bank = sw & (WmmaTileShape::kLdsBanks - 1u);
-                ++bank_hits[bank];
-                if (bank_hits[bank] > worst_row) worst_row = bank_hits[bank];
+                const uint32_t bank = strata::common::lds_bank_for_dw(
+                    WmmaTileShape::lds_swizzle_col_dw(r, stripe + c));
+                if (++bank_hits[bank] > worst_row) worst_row = bank_hits[bank];
             }
         }
     }
@@ -590,10 +495,9 @@ inline LdsSwizzleVerifyResult verify_lds_swizzle_bank_free(
         for (uint32_t cd = 0u; cd < cols_dw; ++cd) {
             std::array<uint32_t, WmmaTileShape::kLdsBanks> bank_hits{};
             for (uint32_t dr = 0u; dr < 16u; ++dr) {
-                const uint32_t sw = WmmaTileShape::lds_swizzle_col_dw(r0 + dr, cd);
-                const uint32_t bank = sw & (WmmaTileShape::kLdsBanks - 1u);
-                ++bank_hits[bank];
-                if (bank_hits[bank] > worst_col) worst_col = bank_hits[bank];
+                const uint32_t bank = strata::common::lds_bank_for_dw(
+                    WmmaTileShape::lds_swizzle_col_dw(r0 + dr, cd));
+                if (++bank_hits[bank] > worst_col) worst_col = bank_hits[bank];
             }
         }
     }
@@ -620,14 +524,14 @@ struct RooflineComponentEstimate {
 };
 
 struct PrefillTtftRooflineReport {
-    uint32_t                  m_tokens         = 0u;
-    uint32_t                  weight_bits      = 4u;
+    uint32_t                  m_tokens       = 0u;
+    uint32_t                  weight_bits    = 4u;
     RooflineComponentEstimate dense_l0{};
     RooflineComponentEstimate attention{};
     RooflineComponentEstimate moe{};
     RooflineComponentEstimate dspark_5l{};
-    double                    target_ttft_ms   = 0.0; // dense_l0 + attention + moe
-    double                    with_dspark_ms   = 0.0; // target_ttft_ms + dspark_5l
+    double                    target_ttft_ms = 0.0; // dense_l0 + attention + moe
+    double                    with_dspark_ms = 0.0; // target_ttft_ms + dspark_5l
 };
 
 namespace detail {
@@ -640,18 +544,18 @@ inline RooflineComponentEstimate make_roofline_estimate(
     double           compute_eff,
     double           bw_eff) noexcept {
     RooflineComponentEstimate out{};
-    out.kind     = kind;
-    out.m_tokens = m_tokens;
-    out.flops    = flops;
-    out.bytes    = bytes;
+    out.kind                 = kind;
+    out.m_tokens             = m_tokens;
+    out.flops                = flops;
+    out.bytes                = bytes;
     out.arithmetic_intensity = (bytes > 0.0) ? (flops / bytes) : 0.0;
-    const double eff_tflops = Gfx1101WmmaHardware::kWmmaPeakFp16Tflops * compute_eff;
-    const double eff_bw_gbs = Gfx1101WmmaHardware::kGddr6PeakGBs * bw_eff;
-    const double ridge = (eff_tflops * 1e12) / (eff_bw_gbs * 1e9);
-    out.is_compute_bound = (out.arithmetic_intensity >= ridge);
-    const double t_compute_ms = (flops / (eff_tflops * 1e12)) * 1e3;
-    const double t_mem_ms     = (bytes / (eff_bw_gbs * 1e9)) * 1e3;
-    out.est_ms = (t_compute_ms > t_mem_ms) ? t_compute_ms : t_mem_ms;
+    const double eff_tflops  = Gfx1101WmmaHardware::kWmmaPeakFp16Tflops * compute_eff;
+    const double eff_bw_gbs  = Gfx1101WmmaHardware::kGddr6PeakGBs * bw_eff;
+    const double ridge       = (eff_tflops * 1e12) / (eff_bw_gbs * 1e9);
+    out.is_compute_bound     = (out.arithmetic_intensity >= ridge);
+    const double t_compute   = (flops / (eff_tflops * 1e12)) * 1e3;
+    const double t_mem       = (bytes / (eff_bw_gbs * 1e9)) * 1e3;
+    out.est_ms               = (t_compute > t_mem) ? t_compute : t_mem;
     return out;
 }
 
@@ -666,87 +570,77 @@ inline PrefillTtftRooflineReport estimate_prefill_ttft_roofline(
     rep.m_tokens    = m_tokens;
     rep.weight_bits = weight_bits;
 
-    const double m = static_cast<double>(m_tokens);
-    const double bytes_per_weight = static_cast<double>(weight_bits) / 8.0;
-    const double act_bytes_per_elem = 2.0; // FP16 activations
+    const double m              = static_cast<double>(m_tokens);
+    const double bytes_per_wt   = static_cast<double>(weight_bits) / 8.0;
+    constexpr double kActBytes  = 2.0; // FP16 activations
 
     // 1. L0 Dense FFN (gate + up + down: 3 * 2048 * 8192)
     const double dense_weights =
         3.0 * static_cast<double>(MiniCpm5Geometry::kHiddenSize) *
         static_cast<double>(MiniCpm5Geometry::kDenseIntermediate);
-    const double dense_flops = 2.0 * m * dense_weights;
-    const double dense_act_bytes =
+    const double dense_bytes =
+        dense_weights * bytes_per_wt +
         m * static_cast<double>(MiniCpm5Geometry::kHiddenSize +
-                                2u * MiniCpm5Geometry::kDenseIntermediate) *
-        act_bytes_per_elem;
-    const double dense_bytes = dense_weights * bytes_per_weight + dense_act_bytes;
+                                2u * MiniCpm5Geometry::kDenseIntermediate) * kActBytes;
     rep.dense_l0 = detail::make_roofline_estimate(
-        WmmaWorkloadKind::DenseL0, m_tokens, dense_flops, dense_bytes, compute_eff, bw_eff);
+        WmmaWorkloadKind::DenseL0, m_tokens, 2.0 * m * dense_weights, dense_bytes,
+        compute_eff, bw_eff);
 
     // 2. Attention across 28 layers: QKV_gate (2048->8704) + O (4096->2048) + causal FA
-    const double attn_proj_weights_per_layer =
+    const double attn_proj_weights =
         static_cast<double>(MiniCpm5Geometry::kHiddenSize) *
             static_cast<double>(MiniCpm5Geometry::kQkvGateOutSize) +
         static_cast<double>(MiniCpm5Geometry::kQProjSize) *
             static_cast<double>(MiniCpm5Geometry::kHiddenSize);
-    const double attn_proj_flops_per_layer = 2.0 * m * attn_proj_weights_per_layer;
-    // Causal FlashAttention: ~0.5 * 4 * n_q_heads * M^2 * head_dim
     const double fa_flops_per_layer =
         2.0 * static_cast<double>(MiniCpm5Geometry::kNumQHeads) * m * m *
         static_cast<double>(MiniCpm5Geometry::kHeadDim);
     const double attn_flops =
         static_cast<double>(MiniCpm5Geometry::kNumLayers) *
-        (attn_proj_flops_per_layer + fa_flops_per_layer);
-    const double attn_act_bytes_per_layer =
-        m * static_cast<double>(MiniCpm5Geometry::kHiddenSize * 2u +
-                                MiniCpm5Geometry::kQkvGateOutSize) *
-        act_bytes_per_elem;
+        (2.0 * m * attn_proj_weights + fa_flops_per_layer);
     const double attn_bytes =
         static_cast<double>(MiniCpm5Geometry::kNumLayers) *
-        (attn_proj_weights_per_layer * bytes_per_weight + attn_act_bytes_per_layer);
+        (attn_proj_weights * bytes_per_wt +
+         m * static_cast<double>(MiniCpm5Geometry::kHiddenSize * 2u +
+                                 MiniCpm5Geometry::kQkvGateOutSize) * kActBytes);
     rep.attention = detail::make_roofline_estimate(
         WmmaWorkloadKind::Attention, m_tokens, attn_flops, attn_bytes, compute_eff, bw_eff);
 
     // 3. MoE across 27 layers: top-16 of 160 routed experts + 1 shared expert (n_ff_exp=512)
-    const double single_expert_weights =
+    const double single_exp_weights =
         3.0 * static_cast<double>(MiniCpm5Geometry::kHiddenSize) *
         static_cast<double>(MiniCpm5Geometry::kExpertIntermediate);
-    const double active_experts_per_tok =
+    const double active_exp =
         static_cast<double>(MiniCpm5Geometry::kTopKExperts + MiniCpm5Geometry::kNumSharedExperts);
-    const double moe_flops =
-        static_cast<double>(MiniCpm5Geometry::kNumMoeLayers) * 2.0 * m *
-        active_experts_per_tok * single_expert_weights;
-    // Expected unique routed experts touched in a batch of M tokens
     const double p_miss = 1.0 - (static_cast<double>(MiniCpm5Geometry::kTopKExperts) /
                                  static_cast<double>(MiniCpm5Geometry::kNumRoutedExperts));
-    const double expected_unique_routed =
-        static_cast<double>(MiniCpm5Geometry::kNumRoutedExperts) * (1.0 - std::pow(p_miss, m));
     const double moe_weights_touched =
-        (expected_unique_routed + static_cast<double>(MiniCpm5Geometry::kNumSharedExperts)) *
-        single_expert_weights;
-    const double moe_act_bytes_per_layer =
-        m * active_experts_per_tok *
-        static_cast<double>(MiniCpm5Geometry::kHiddenSize +
-                            MiniCpm5Geometry::kExpertIntermediate) *
-        act_bytes_per_elem;
+        (static_cast<double>(MiniCpm5Geometry::kNumRoutedExperts) * (1.0 - std::pow(p_miss, m)) +
+         static_cast<double>(MiniCpm5Geometry::kNumSharedExperts)) * single_exp_weights;
+    const double moe_flops =
+        static_cast<double>(MiniCpm5Geometry::kNumMoeLayers) * 2.0 * m *
+        active_exp * single_exp_weights;
     const double moe_bytes =
         static_cast<double>(MiniCpm5Geometry::kNumMoeLayers) *
-        (moe_weights_touched * bytes_per_weight + moe_act_bytes_per_layer);
+        (moe_weights_touched * bytes_per_wt +
+         m * active_exp *
+             static_cast<double>(MiniCpm5Geometry::kHiddenSize +
+                                 MiniCpm5Geometry::kExpertIntermediate) * kActBytes);
     rep.moe = detail::make_roofline_estimate(
         WmmaWorkloadKind::MoE, m_tokens, moe_flops, moe_bytes, compute_eff, bw_eff);
 
     // 4. DSpark 5L draft
-    const double dspark_layer_weights =
-        attn_proj_weights_per_layer +
+    const double dspark_weights =
+        attn_proj_weights +
         3.0 * static_cast<double>(DSparkDraftGeometry::kHiddenSize) *
             static_cast<double>(DSparkDraftGeometry::kDraftIntermediate);
     const double dspark_flops =
         static_cast<double>(DSparkDraftGeometry::kDraftNumLayers) *
-        (2.0 * m * dspark_layer_weights + fa_flops_per_layer);
+        (2.0 * m * dspark_weights + fa_flops_per_layer);
     const double dspark_bytes =
         static_cast<double>(DSparkDraftGeometry::kDraftNumLayers) *
-        (dspark_layer_weights * bytes_per_weight +
-         m * static_cast<double>(DSparkDraftGeometry::kHiddenSize * 4u) * act_bytes_per_elem);
+        (dspark_weights * bytes_per_wt +
+         m * static_cast<double>(DSparkDraftGeometry::kHiddenSize * 4u) * kActBytes);
     rep.dspark_5l = detail::make_roofline_estimate(
         WmmaWorkloadKind::DSpark5L, m_tokens, dspark_flops, dspark_bytes, compute_eff, bw_eff);
 

@@ -5,25 +5,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 
 namespace {
-
-inline bool strata_env_flag_enabled(const char * name) noexcept {
-    const char * val = std::getenv(name);
-    return val != nullptr && std::strcmp(val, "1") == 0;
-}
-
-inline bool strata_minicpm5_moe_rdna3_enabled() noexcept {
-    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_MOE_RDNA3");
-    return enabled;
-}
-
-inline bool strata_minicpm5_monomoe_enabled() noexcept {
-    static const bool enabled = strata_env_flag_enabled("STRATA_MINICPM5_MONOMOE");
-    return enabled;
-}
 
 inline bool strata_is_minicpm5_moe_shape(int64_t ne00, int64_t ne01, int64_t n_experts) noexcept {
     return n_experts == 160 &&

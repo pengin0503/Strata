@@ -137,10 +137,7 @@ inline constexpr std::array<const char*, 2> kDsparkQuantModeAliases = {
 };
 
 inline const char* read_env_cstr(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-    return strata::common::default_env_lookup(name);
+    return (name != nullptr && name[0] != '\0') ? strata::common::default_env_lookup(name) : nullptr;
 }
 
 template <std::size_t N>
