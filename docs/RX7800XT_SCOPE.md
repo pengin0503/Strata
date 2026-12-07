@@ -1,35 +1,13 @@
-# Fork scope — what this fork works on (and what it leaves alone)
+# Fork Scope — RX 7800 XT (`gfx1101`) Windows 11 Personal Fork
 
-Decision (owner, 2026-12-02): non-AMD code is **not deleted**. Deleting it
-would buy no speed (unused code is never loaded), would turn every future
-upstream import into delete/modify conflicts, and would remove reference
-implementations this fork actively mines — the DXGI WDDM budget monitor
-ported on 2026-12-02 came straight from the Qwen-side `device.cu`.
+> Updated: 2026-12-07 (supersedes the 2026-12-02 Inkling-only scope note).
 
-## Two rules, not one
+## Primary Optimization Target
+- **Hardware / OS:** AMD Radeon RX 7800 XT (`gfx1101`, 16 GB VRAM / `14848 MiB` WDDM cap) + Ryzen 7 9700X + 32 GB DDR5 on **Windows 11** with TheRock ROCm 10.2.
+- **Active Engines & Models:** `strata.exe` (`engine/`), `strata-q4-lite.exe` (`engine/src/q4lite/`), Qwen4-35B-A3B (`IQ3_XXS`, `UD-IQ3_S`), Gemma 4, and MiniCPM 5.
 
-**Exploring out of scope is encouraged.** Reading, searching and
-benchmarking anywhere in the tree is how this fork finds things: the DXGI
-monitor, the arch-defaults check, and the hipBLASLt negative result
-(Inkling never reads the tuning table; forcing it on measured −28%) all
-came from looking outside the target path. Negative results count as
-discoveries — record them in the run's SUMMARY or in `docs/` so the same
-ground is not re-tested.
-
-**Modifying out of scope is gated.** Code changes stay inside the scope
-below. If exploration finds something worth changing outside it, report
-the discovery first; widening the change needs the owner's word.
-
-## In scope for changes (the only target: RX 7800 XT / gfx1101, Windows, Inkling 2 Mini)
-
-- `engine/` — the Inkling 2 HIP path (gfx1101-gated changes only)
-- `terminal/tools/hip/` — gfx1101 rows/tables only
-- `app/`, `terminal/` — upstream imports, minus the archived-chat
-  auto-deletion (disabled by fork policy)
-
-## Read freely, change only with a report first
-
-- CUDA / Metal backends and the Qwen engine (`strata.exe` side)
-- hipBLASLt / rocBLAS tables for other architectures
-  (gfx1030, gfx1100, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201)
-- Vision model paths (owner does not use image input)
+## Lightweight Boundaries
+- **In scope for changes:** `engine/` (HIP/RDNA 3 `gfx1101` & Zen 5 CPU paths), `tools/` (Windows 11 PowerShell scripts), `docs/`, and `.agents/`.
+- **Keep intact:** `engine/src/split/` (multi-GPU support) and historical ledgers (`docs/RX7800XT_MEASURED_LEDGER.md`, `docs/bench-results/`, `docs/history/`, `docs/research/`, `PROGRESS.md`).
+- **Leave untouched unless explicitly asked:** `ink_*` / `inkling2` files.
+- **Explore freely:** Reading any code in the tree for ideas is encouraged, and negative benchmark results count as valuable discoveries — log them in `docs/RX7800XT_MEASURED_LEDGER.md`.
