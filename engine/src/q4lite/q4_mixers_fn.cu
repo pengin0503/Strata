@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -24,6 +25,64 @@ namespace strata::q4lite {
 namespace {
 
 #define MX_CK(x, err) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { (err) = std::string(#x) + ": " + cudaGetErrorString(e_); return false; } } while (0)
+
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#define STRATA_Q4_MIXERS_HIP 1
+#else
+#define STRATA_Q4_MIXERS_HIP 0
+#endif
+
+// Opt-in gfx1101 Wave32 mixer glue optimizations (default OFF; Delta-KLD = 0.0 when unset or enabled):
+//  1) 1-Wave32-per-block FWHT-128 for small-M mixer outputs (n128 <= 256, e.g. N = 1..8) to spread 32+ blocks
+//     across gfx1101's 60 CUs instead of 8 blocks (4 warps/block) in stock fwht128, with bit-identical math.
+//  2) Extended gemv_f32_pair fusion up to N/B <= 16 in gdn / gdn_batch / gdn_seg.
+inline bool mixers_wave32_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_MIXERS_WAVE32");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
+
+__global__ void __launch_bounds__(32)
+fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
+    const int blk = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (blk >= n128) return;
+    const size_t off = static_cast<size_t>(blk) * 128 + static_cast<size_t>(lane) * 4;
+    const float4 f = *reinterpret_cast<const float4*>(x + off);
+    float v[4] = {f.x, f.y, f.z, f.w};
+    const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool upper = (lane & mask) != 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p = __shfl_xor_sync(0xFFFFFFFFu, v[i], mask);
+            v[i] = upper ? (p - v[i]) : (v[i] + p);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= kMixerFwhtNorm128;
+    *reinterpret_cast<float4*>(y + off) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
+inline void mixer_fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
+    if (mixers_wave32_enabled() && (K & 127) == 0) {
+        const int n128 = M * (K >> 7);
+        if (n128 > 0 && n128 <= 256) {
+            fwht128_wave32_kernel<<<n128, 32, 0, s>>>(x, y, n128);
+            return;
+        }
+    }
+    strata::ling32::gpu::fwht128(x, y, M, K, s);
+}
 
 class Q4Mixers final : public Mixers {
 public:
@@ -248,6 +307,7 @@ public:
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
+        if (rb_stream_) { cudaStreamDestroy(rb_stream_); rb_stream_ = nullptr; }
         for (cudaStream_t& w : wst_) if (w) { cudaStreamDestroy(w); w = nullptr; }
         for (cudaEvent_t& e : wev_) if (e) { cudaEventDestroy(e); e = nullptr; }
         if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
@@ -290,7 +350,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
-        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        if (B <= 4 || (mixers_wave32_enabled() && B <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
         if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
@@ -301,7 +361,7 @@ public:
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
+        mixer_fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, B, y, D_, s);
         return true;
     }
@@ -335,7 +395,7 @@ public:
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, B, y, D_, s);
         return true;
     }
@@ -347,7 +407,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        if (N <= 4 || (mixers_wave32_enabled() && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
@@ -358,7 +418,7 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), s, err)) return false;
             pos_[sl] = pos_of[j] + nn[j];
         }
-        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
+        mixer_fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, N, y, D_, s);
         return true;
     }
@@ -382,7 +442,7 @@ public:
             if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) return false;
             pos_[sl] = pos_of[j] + nn[j];
         }
-        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
         return true;
     }
@@ -403,7 +463,8 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        static const bool eager_verify_opt = [] { const char* e = std::getenv("STRATA_Q4_EAGER_VERIFY_OPT"); return e && e[0] == '1'; }();
+        if (N <= 4 || ((eager_verify_opt || mixers_wave32_enabled()) && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
@@ -417,7 +478,7 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
-        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
+        mixer_fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
         gemv_dense(W.out, pj_r_, N, y, D_, s);
         return true;
     }
@@ -440,7 +501,7 @@ public:
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
-        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
         return true;
     }
@@ -468,7 +529,7 @@ public:
         gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
         if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
-        L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, 1, y, D_, s);
         return true;
     }
@@ -495,7 +556,7 @@ public:
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
-        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+        mixer_fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
         return true;
     }
@@ -512,7 +573,7 @@ public:
         gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
         if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
-        L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+        mixer_fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);
         return true;
     }
@@ -555,6 +616,27 @@ public:
             }
         }
         cudaDeviceSynchronize();
+        verify_mode_ = false;
+        return true;
+    }
+
+    bool rollback_async(int pos0, int n_keep, cudaStream_t s, std::string& err) override {
+        for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
+            G& g = gdn_[il];
+            if (g.pending) {
+                if (n_keep > g.vb.n) { err = "rollback_async: n_keep exceeds the window"; return false; }
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, s, err)) return false;
+                g.pending = false;
+                pos_[il] = pos0 + n_keep;
+            }
+            A& a = attn_[il];
+            if (a.pending) {
+                if (n_keep > a.vb.n) { err = "rollback_async: n_keep exceeds the window"; return false; }
+                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, s, err, opt_)) return false;
+                a.pending = false;
+                pos_[il] = pos0 + n_keep;
+            }
+        }
         verify_mode_ = false;
         return true;
     }
