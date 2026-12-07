@@ -1,4 +1,5 @@
-#pragma once
+#ifndef STRATA_KERNELS_GEMMA_NEXT_ABI_HPP
+#define STRATA_KERNELS_GEMMA_NEXT_ABI_HPP
 
 // Unified C++17 Kernel ABI for Gemma 4 (26B-A4B, 12B Unified, E4B, E2B) and
 // future Gemma 5 (Gemma-Next) primitives.
@@ -7,19 +8,13 @@
 //   - Default OFF: STRATA_GEMMA_NEXT_OPT=0 (compile-time & runtime).
 //   - Zero overhead and Delta-KLD = 0.0 when disabled.
 //   - Opt-in via compile flag -DSTRATA_GEMMA_NEXT_OPT=1 or runtime env STRATA_GEMMA_NEXT_OPT=1.
-//
-// Portability:
-//   - Strict C++17, standalone standard headers only (no Windows.h macro clashes,
-//     MSVC _dupenv_s safe env lookup, GCC/Clang/MSVC/HIPCC compatible).
-//   - All ABI descriptor structs are standard-layout and trivially copyable for
-//     C/C++ shared-library boundaries and direct GPU constant-memory upload.
+
+#include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/common/rx7800xt_env_guard.hpp"
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <type_traits>
 
 #ifndef STRATA_GEMMA_NEXT_OPT
@@ -32,90 +27,43 @@
 #define STRATA_GN_HD
 #endif
 
-#if defined(__GNUC__) || defined(__clang__)
-#define STRATA_GN_LIKELY(x)   __builtin_expect(!!(x), 1)
-#define STRATA_GN_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-#define STRATA_GN_LIKELY(x)   (x)
-#define STRATA_GN_UNLIKELY(x) (x)
-#endif
-
 namespace strata {
 namespace kernels {
 namespace gemma_next {
 
-constexpr uint16_t kAbiVersionMajor = 1u;
-constexpr uint16_t kAbiVersionMinor = 0u;
-constexpr uint32_t kAbiVersion      = (static_cast<uint32_t>(kAbiVersionMajor) << 16u) |
-                                      static_cast<uint32_t>(kAbiVersionMinor);
+// -----------------------------------------------------------------------------
+// 1. ABI Versioning, Limits & Zero-Overhead Opt-In Gate
+// -----------------------------------------------------------------------------
 
+constexpr uint16_t kAbiVersionMajor   = 1u;
+constexpr uint16_t kAbiVersionMinor   = 0u;
+constexpr uint32_t kAbiVersion        = (static_cast<uint32_t>(kAbiVersionMajor) << 16u) |
+                                        static_cast<uint32_t>(kAbiVersionMinor);
 constexpr uint32_t kMaxLayers         = 256u;
 constexpr uint32_t kMaxRecursionDepth = 8u;
 constexpr uint32_t kMaxEagleTaps      = 4u;
 constexpr uint16_t kInvalidLayer      = 0xFFFFu;
 constexpr uint16_t kNoKvSlot          = 0xFFFFu;
 
-inline int read_env_binary_flag(const char* name) noexcept {
-    if (name == nullptr) {
-        return -1;
-    }
-#if defined(_WIN32) && defined(_MSC_VER)
-    char* buf = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) {
-        return -1;
-    }
-    int result = -1;
-    if (buf[0] == '1' && buf[1] == '\0') {
-        result = 1;
-    } else if (buf[0] == '0' && buf[1] == '\0') {
-        result = 0;
-    }
-    std::free(buf);
-    return result;
-#else
-    const char* env = std::getenv(name);
-    if (env == nullptr) {
-        return -1;
-    }
-    if (env[0] == '1' && env[1] == '\0') {
-        return 1;
-    }
-    if (env[0] == '0' && env[1] == '\0') {
-        return 0;
-    }
-    return -1;
-#endif
-}
-
-inline bool is_gemma_next_opt_enabled() noexcept {
-    static const bool kEnabled = []() noexcept -> bool {
-        const int runtime_flag = read_env_binary_flag("STRATA_GEMMA_NEXT_OPT");
-        if (runtime_flag == 0) {
-            return false;
-        }
-        if (runtime_flag == 1) {
-            return true;
-        }
-        return (STRATA_GEMMA_NEXT_OPT != 0);
-    }();
-    return STRATA_GN_UNLIKELY(kEnabled);
-}
-
+// Non-cached probe for unit tests that mutate environment variables between cases.
 inline bool probe_gemma_next_opt_env() noexcept {
-    const int runtime_flag = read_env_binary_flag("STRATA_GEMMA_NEXT_OPT");
-    if (runtime_flag == 0) return false;
-    if (runtime_flag == 1) return true;
+    const char* val = strata::common::default_env_lookup("STRATA_GEMMA_NEXT_OPT");
+    if (val != nullptr && val[0] != '\0') {
+        return strata::common::is_exact_one(val);
+    }
     return (STRATA_GEMMA_NEXT_OPT != 0);
 }
 
-STRATA_GN_HD constexpr uint32_t min_u32(uint32_t a, uint32_t b) noexcept {
-    return (a < b) ? a : b;
+// Fast cached runtime gate. Default OFF when STRATA_GEMMA_NEXT_OPT is unset and
+// compiled with STRATA_GEMMA_NEXT_OPT=0. Explicit runtime non-"1" always disables.
+inline bool is_gemma_next_opt_enabled() noexcept {
+    static const bool kEnabled = probe_gemma_next_opt_env();
+    return kEnabled;
 }
 
-STRATA_GN_HD constexpr uint32_t max_u32(uint32_t a, uint32_t b) noexcept {
-    return (a > b) ? a : b;
-}
+// -----------------------------------------------------------------------------
+// 2. Core Enums: Model Family, LayerMixKind, KV Precision, Dynamic HeadDim
+// -----------------------------------------------------------------------------
 
 enum class ModelFamily : uint8_t {
     kGemma4_26B_A4B     = 0,
@@ -126,12 +74,12 @@ enum class ModelFamily : uint8_t {
 };
 
 enum class LayerMixKind : uint8_t {
-    SWA               = 0,
-    GLOBAL_KV_TIED    = 1,
-    GLOBAL_COMPACT_KV = 2,
-    LINEAR_RECURRENT  = 3,
-    LINEAR_GDN        = 4,
-    SHARED_KV         = 5,
+    SWA               = 0,  // Sliding-Window Attention (ring KV buffer)
+    GLOBAL_KV_TIED    = 1,  // Global full-context attention with K=V tied projection
+    GLOBAL_COMPACT_KV = 2,  // Global K=V tied with compact overlapping [K_rot|V_unrot|V_rot] row
+    LINEAR_RECURRENT  = 3,  // Fixed-state recurrent mixer (RG-LRU / Griffin / SSM; O(1) state)
+    LINEAR_GDN        = 4,  // Gated DeltaNet linear attention mixer (O(1) matrix state + conv)
+    SHARED_KV         = 5,  // No owned KV; consumes donor layer KV via Cross-Layer KV DAG
 };
 
 enum class KvPrecision : uint8_t {
@@ -152,8 +100,8 @@ enum class HeadDimClass : uint16_t {
 };
 
 STRATA_GN_HD constexpr bool is_supported_head_dim(uint32_t head_dim) noexcept {
-    return head_dim == 128u || head_dim == 256u || head_dim == 512u ||
-           head_dim == 768u || head_dim == 1024u;
+    return strata::common::HeadDimFaTilePlanner::is_supported_head_dim(head_dim) ||
+           head_dim == 768u;
 }
 
 STRATA_GN_HD constexpr bool is_attention_mix(LayerMixKind k) noexcept {
@@ -174,10 +122,9 @@ STRATA_GN_HD constexpr bool owns_attention_kv(LayerMixKind k) noexcept {
            k == LayerMixKind::GLOBAL_COMPACT_KV;
 }
 
-STRATA_GN_HD constexpr bool is_global_attention_mix(LayerMixKind k) noexcept {
-    return k == LayerMixKind::GLOBAL_KV_TIED ||
-           k == LayerMixKind::GLOBAL_COMPACT_KV;
-}
+// -----------------------------------------------------------------------------
+// 3. Dynamic HeadDim Compact K=V Row & RDNA3 Tile Planner
+// -----------------------------------------------------------------------------
 
 struct CompactKvRowLayout {
     uint32_t head_dim       = 512u;
@@ -188,7 +135,7 @@ struct CompactKvRowLayout {
     STRATA_GN_HD static constexpr CompactKvRowLayout make(
         uint32_t head_dim,
         uint32_t rot_dim) noexcept {
-        const uint32_t clamped_rot = min_u32(rot_dim, head_dim);
+        const uint32_t clamped_rot = (rot_dim < head_dim) ? rot_dim : head_dim;
         return CompactKvRowLayout{
             head_dim,
             clamped_rot,
@@ -206,44 +153,10 @@ struct CompactKvRowLayout {
                compact_stride == (head_dim + rot_dim);
     }
 
-    STRATA_GN_HD constexpr uint32_t k_offset() const noexcept { return 0u; }
-    STRATA_GN_HD constexpr uint32_t v_offset() const noexcept { return rot_dim; }
-
     STRATA_GN_HD constexpr float memory_reduction_ratio() const noexcept {
         return head_dim > 0u
                    ? (1.0f - static_cast<float>(compact_stride) / static_cast<float>(2u * head_dim))
                    : 0.0f;
-    }
-
-    static void fold_knorm_into_qnorm(
-        const CompactKvRowLayout& layout,
-        const float* q_norm_in,
-        const float* k_norm_in,
-        float* q_norm_out) noexcept {
-        for (uint32_t i = 0u; i < layout.rot_dim; ++i) {
-            q_norm_out[i] = q_norm_in[i];
-        }
-        for (uint32_t i = layout.rot_dim; i < layout.head_dim; ++i) {
-            q_norm_out[i] = q_norm_in[i] * k_norm_in[i];
-        }
-    }
-
-    static void permute_head_vec_for_v_view(
-        const CompactKvRowLayout& layout,
-        const float* in_head,
-        float* out_head) noexcept {
-        std::memcpy(out_head, in_head + layout.rot_dim, layout.unrot_dim * sizeof(float));
-        std::memcpy(out_head + layout.unrot_dim, in_head, layout.rot_dim * sizeof(float));
-    }
-
-    static void pack_row(
-        const CompactKvRowLayout& layout,
-        const float* k_rot,
-        const float* v_base,
-        float* compact_row) noexcept {
-        std::memcpy(compact_row, k_rot, layout.rot_dim * sizeof(float));
-        std::memcpy(compact_row + layout.rot_dim, v_base + layout.rot_dim, layout.unrot_dim * sizeof(float));
-        std::memcpy(compact_row + layout.head_dim, v_base, layout.rot_dim * sizeof(float));
     }
 };
 
@@ -254,8 +167,8 @@ struct HeadDimTilePlan {
     uint32_t    chunk_k         = 64u;
     uint32_t    num_chunks      = 8u;
     uint32_t    lds_pad_f16     = 8u;
-    uint32_t    vgpr_cap        = 64u;
-    uint32_t    lds_limit_bytes = 65536u;
+    uint32_t    vgpr_cap        = strata::common::Gfx1101HardwareSpec::kMaxVgprsPerThreadGuardrail;
+    uint32_t    lds_limit_bytes = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu;
     KvPrecision kv_prec         = KvPrecision::kFp16;
     uint8_t     chunk_qk        = 1u;
     uint8_t     chunk_pv        = 1u;
@@ -280,7 +193,7 @@ struct HeadDimTilePlan {
     STRATA_GN_HD constexpr bool is_valid_gfx1101(bool is_global_layer) const noexcept {
         if (!is_supported_head_dim(head_dim)) return false;
         if (chunk_k == 0u || (head_dim % chunk_k) != 0u) return false;
-        if (vgpr_cap > 64u) return false;
+        if (!strata::common::Gfx1101HardwareSpec::vgpr_within_guardrail(vgpr_cap)) return false;
         if (head_dim >= 512u && chunk_qk && !chunk_pv) return false;
         if (head_dim >= 512u && chunk_qk && tile_n >= 64u) return false;
         if (head_dim >= 512u && use_wmma) return false;
@@ -297,23 +210,28 @@ STRATA_GN_HD constexpr HeadDimTilePlan resolve_rdna3_tile_plan(
     uint32_t head_dim,
     LayerMixKind mix,
     KvPrecision kv_prec = KvPrecision::kFp16,
-    uint32_t lds_limit_bytes = 65536u) noexcept {
+    uint32_t lds_limit_bytes = strata::common::Gfx1101HardwareSpec::kLdsBytesPerCu) noexcept {
+    constexpr uint32_t kVgprCap = strata::common::Gfx1101HardwareSpec::kMaxVgprsPerThreadGuardrail;
     const uint8_t compact = (mix == LayerMixKind::GLOBAL_COMPACT_KV) ? 1u : 0u;
     if (head_dim <= 128u) {
         return HeadDimTilePlan{
-            128u, 32u, 64u, 128u, 1u, 8u, 64u, lds_limit_bytes, kv_prec, 0u, 0u, 1u, compact
+            128u, 32u, 64u, 128u, 1u, 8u, kVgprCap, lds_limit_bytes, kv_prec, 0u, 0u, 1u, compact
         };
     }
     if (head_dim <= 256u) {
         return HeadDimTilePlan{
-            256u, 32u, 32u, 256u, 1u, 8u, 64u, lds_limit_bytes, kv_prec, 0u, 0u, 1u, compact
+            256u, 32u, 32u, 256u, 1u, 8u, kVgprCap, lds_limit_bytes, kv_prec, 0u, 0u, 1u, compact
         };
     }
     const uint32_t kc = 64u;
     return HeadDimTilePlan{
-        head_dim, 32u, 32u, kc, head_dim / kc, 8u, 64u, lds_limit_bytes, kv_prec, 1u, 1u, 0u, compact
+        head_dim, 32u, 32u, kc, head_dim / kc, 8u, kVgprCap, lds_limit_bytes, kv_prec, 1u, 1u, 0u, compact
     };
 }
+
+// -----------------------------------------------------------------------------
+// 4. Arbitrary Cross-Layer KV Sharing DAG
+// -----------------------------------------------------------------------------
 
 enum class KvShareMode : uint8_t {
     kSelfOwned         = 0,
@@ -353,7 +271,7 @@ struct CrossLayerKvDag {
     std::array<uint16_t, kMaxLayers>    kv_slot{};
 
     STRATA_GN_HD constexpr void reset(uint32_t num_layers) noexcept {
-        n_layers = min_u32(num_layers, kMaxLayers);
+        n_layers = (num_layers < kMaxLayers) ? num_layers : kMaxLayers;
         for (uint32_t i = 0u; i < kMaxLayers; ++i) {
             donor[i]   = static_cast<uint16_t>(i);
             mode[i]    = KvShareMode::kSelfOwned;
@@ -422,15 +340,11 @@ struct CrossLayerKvDag {
         }
         return next_slot;
     }
-
-    STRATA_GN_HD constexpr double kv_savings_ratio(
-        uint32_t attention_layer_count,
-        uint32_t owned_kv_slots) const noexcept {
-        if (attention_layer_count == 0u || owned_kv_slots > attention_layer_count) return 0.0;
-        return static_cast<double>(attention_layer_count - owned_kv_slots) /
-               static_cast<double>(attention_layer_count);
-    }
 };
+
+// -----------------------------------------------------------------------------
+// 5. Mixture-of-Recursions (MoR) Depth Metadata
+// -----------------------------------------------------------------------------
 
 enum class MorRoutingKind : uint8_t {
     kDisabled     = 0,
@@ -513,6 +427,10 @@ struct MorDepthMetadata {
     }
 };
 
+// -----------------------------------------------------------------------------
+// 6. Pluggable Speculative Draft Descriptor (G_MTP_4L / EAGLE3 / MULTI_HEAD_MTP)
+// -----------------------------------------------------------------------------
+
 enum class SpecDraftKind : uint8_t {
     NONE           = 0,
     G_MTP_4L       = 1,
@@ -588,6 +506,10 @@ struct SpecDraftDescriptor {
     }
 };
 
+// -----------------------------------------------------------------------------
+// 7. Unified Gemma-Next Model ABI & Factories (Gemma 4 + Future Gemma 5)
+// -----------------------------------------------------------------------------
+
 struct GemmaNextModelAbi {
     uint32_t         abi_version          = kAbiVersion;
     ModelFamily      family               = ModelFamily::kGemmaNext_Custom;
@@ -651,6 +573,7 @@ struct GemmaNextModelAbi {
     }
 };
 
+// Factory: Gemma 4 12B Unified (48L: 40 SWA-1024 + 8 Global D=512 Compact K=V, 256K)
 inline GemmaNextModelAbi make_gemma4_12b_unified_abi(bool compact_kv = true) noexcept {
     GemmaNextModelAbi abi{};
     abi.family = ModelFamily::kGemma4_12B_Unified;
@@ -682,6 +605,7 @@ inline GemmaNextModelAbi make_gemma4_12b_unified_abi(bool compact_kv = true) noe
     return abi;
 }
 
+// Factory: Gemma 4 E4B (42L: 24 owned [20S+4G] + 18 shared, 128K, PLE)
 inline GemmaNextModelAbi make_gemma4_e4b_abi() noexcept {
     GemmaNextModelAbi abi{};
     abi.family = ModelFamily::kGemma4_E4B;
@@ -721,6 +645,7 @@ inline GemmaNextModelAbi make_gemma4_e4b_abi() noexcept {
     return abi;
 }
 
+// Factory: Gemma-Next (Gemma 5 Preview) — 48L Hybrid Linear(GDN) + SWA + Global(D=512/1024) + MoR + EAGLE-3
 inline GemmaNextModelAbi make_gemma_next_preview_abi(uint16_t global_head_dim = 512u) noexcept {
     GemmaNextModelAbi abi{};
     abi.family = ModelFamily::kGemmaNext_Custom;
@@ -788,3 +713,5 @@ static_assert(std::is_trivially_copyable<GemmaNextModelAbi>::value, "GemmaNextMo
 }  // namespace gemma_next
 }  // namespace kernels
 }  // namespace strata
+
+#endif  // STRATA_KERNELS_GEMMA_NEXT_ABI_HPP

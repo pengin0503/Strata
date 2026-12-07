@@ -30,21 +30,7 @@
 #endif
 
 static inline bool ggml_cuda_gemma4_rdna3_fa_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-#if defined(_WIN32) && defined(_MSC_VER)
-        char* buf = nullptr;
-        size_t len = 0;
-        if (_dupenv_s(&buf, &len, "STRATA_GEMMA4_RDNA3_FA") != 0 || buf == nullptr) {
-            return false;
-        }
-        const bool on = (buf[0] == '1' && buf[1] == '\0');
-        std::free(buf);
-        return on;
-#else
-        const char* env = std::getenv("STRATA_GEMMA4_RDNA3_FA");
-        return env != nullptr && env[0] == '1' && env[1] == '\0';
-#endif
-    }();
+    static const bool enabled = strata_gemma4_env_flag_is_one("STRATA_GEMMA4_RDNA3_FA");
     return enabled;
 }
 
@@ -107,7 +93,7 @@ static __global__ void __launch_bounds__(32, 4) flash_attn_gemma4_rdna3_decode_f
     constexpr int KC         = 64;
     constexpr int N_CHUNKS   = D / KC;
     constexpr int ACC_PER_LN = D / 32;
-    constexpr int LDS_STRIDE = KC + 8;
+    constexpr int LDS_STRIDE = KC + 8;  // +16 B skew -> 4,608 B LDS/CTA
 
     const int hq   = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);

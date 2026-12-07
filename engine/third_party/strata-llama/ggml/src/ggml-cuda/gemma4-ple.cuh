@@ -5,24 +5,8 @@
 
 #include "common.cuh"
 
-#include <cstdlib>
-
 static inline bool ggml_cuda_gemma4_ple_fuse_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-#if defined(_WIN32) && defined(_MSC_VER)
-        char* buf = nullptr;
-        size_t len = 0;
-        if (_dupenv_s(&buf, &len, "STRATA_GEMMA4_PLE_FUSE") != 0 || buf == nullptr) {
-            return false;
-        }
-        const bool on = (buf[0] == '1' && buf[1] == '\0');
-        std::free(buf);
-        return on;
-#else
-        const char* env = std::getenv("STRATA_GEMMA4_PLE_FUSE");
-        return env != nullptr && env[0] == '1' && env[1] == '\0';
-#endif
-    }();
+    static const bool enabled = strata_gemma4_env_flag_is_one("STRATA_GEMMA4_PLE_FUSE");
     return enabled;
 }
 
