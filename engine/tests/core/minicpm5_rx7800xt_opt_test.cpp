@@ -1,5 +1,11 @@
 #include "strata/kernels/minicpm5_dspark_rdna3.hpp"
 #include "strata/kernels/minicpm5_rdna3.hpp"
+#include "strata/kernels/minicpm5_octave_kv_rdna3.hpp"
+#include "strata/core/minicpm5_hotset_rebalancer.hpp"
+#include "strata/kernels/minicpm5_zen5_cold_expert.hpp"
+#include "strata/core/minicpm5_trustkl_topk.hpp"
+#include "strata/kernels/minicpm5_monomoe_gfx1101.hpp"
+#include "strata/platform/minicpm5_os_tune.hpp"
 
 #include <array>
 #include <cmath>
@@ -142,6 +148,49 @@ void test_dspark_block7_contracts() {
     }
 }
 
+void test_qwen4_ported_headers_default_off_and_contracts() {
+    const char* ported_keys[] = {
+        "STRATA_MINICPM5_OCTAVE_KV",
+        "STRATA_MINICPM5_HOTSET_REBALANCE",
+        "STRATA_MINICPM5_ZEN5_COLD_EXPERT",
+        "STRATA_MINICPM5_TRUSTKL_TOPK",
+        "STRATA_MINICPM5_MONOMOE",
+        "STRATA_MINICPM5_OS_TUNE",
+    };
+    for (const char* k : ported_keys) {
+        set_env_portable(k, nullptr);
+    }
+    M5_CHECK(!strata::kernels::minicpm5_octave_kv::is_minicpm5_octave_kv_enabled());
+    M5_CHECK(!strata::core::is_minicpm5_hotset_rebalance_enabled());
+    M5_CHECK(!strata::kernels::minicpm5_zen5::is_zen5_cold_expert_enabled());
+    M5_CHECK(!strata::core::minicpm5_trustkl_topk_enabled());
+    M5_CHECK(!strata::kernels::minicpm5_monomoe::minicpm5_monomoe_enabled());
+    M5_CHECK(!strata::platform::minicpm5_os_tune::os_tune_env_enabled());
+
+    // Verify setting =1 enables each flag cleanly
+    for (const char* k : ported_keys) {
+        set_env_portable(k, "1");
+    }
+    M5_CHECK(strata::kernels::minicpm5_octave_kv::is_minicpm5_octave_kv_enabled());
+    M5_CHECK(strata::core::is_minicpm5_hotset_rebalance_enabled());
+    M5_CHECK(strata::kernels::minicpm5_zen5::is_zen5_cold_expert_enabled());
+    M5_CHECK(strata::core::minicpm5_trustkl_topk_enabled());
+    M5_CHECK(strata::kernels::minicpm5_monomoe::minicpm5_monomoe_enabled());
+    M5_CHECK(strata::platform::minicpm5_os_tune::os_tune_env_enabled());
+    for (const char* k : ported_keys) {
+        set_env_portable(k, nullptr);
+    }
+
+    // OctaveKV 128-dim head vector roundtrip check
+    std::array<float, 128> head{};
+    for (size_t i = 0; i < head.size(); ++i) {
+        head[i] = std::cos(static_cast<float>(i) * 0.17f) * 2.5f;
+    }
+    const auto chk = strata::kernels::minicpm5_octave_kv::verify_head128_polar35_roundtrip(head.data(), 0.99);
+    M5_CHECK(chk.passed);
+    M5_CHECK(chk.cosine_similarity >= 0.99f);
+}
+
 }  // namespace
 
 int main() {
@@ -149,10 +198,11 @@ int main() {
     test_33layer_kv_and_dual_os_vram_budgets();
     test_gated_attention_router_and_dual_stream();
     test_dspark_block7_contracts();
+    test_qwen4_ported_headers_default_off_and_contracts();
     if (g_failures > 0) {
         std::fprintf(stderr, "minicpm5_rx7800xt_opt_test: %d FAILURES\n", g_failures);
         return 1;
     }
-    std::printf("minicpm5_rx7800xt_opt_test: ALL 4 SUITES PASSED\n");
+    std::printf("minicpm5_rx7800xt_opt_test: ALL 5 SUITES PASSED\n");
     return 0;
 }
