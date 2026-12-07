@@ -27,6 +27,14 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <sys/resource.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace strata::platform::linux_mem_tune {
@@ -227,6 +235,16 @@ inline bool query_rlimit_memlock(uint64_t& soft_bytes, uint64_t& hard_bytes) noe
     soft_bytes = (rl.rlim_cur == RLIM_INFINITY) ? kUnlimited : static_cast<uint64_t>(rl.rlim_cur);
     hard_bytes = (rl.rlim_max == RLIM_INFINITY) ? kUnlimited : static_cast<uint64_t>(rl.rlim_max);
     return true;
+#elif defined(_WIN32)
+    SIZE_T ws_min = 0;
+    SIZE_T ws_max = 0;
+    DWORD flags = 0;
+    if (::GetProcessWorkingSetSizeEx(::GetCurrentProcess(), &ws_min, &ws_max, &flags) == 0) {
+        return false;
+    }
+    soft_bytes = static_cast<uint64_t>(ws_min);
+    hard_bytes = (flags & QUOTA_LIMITS_HARDWS_MAX_DISABLE) ? kUnlimited : static_cast<uint64_t>(ws_max);
+    return true;
 #else
     return false;
 #endif
@@ -379,14 +397,7 @@ inline PleTuneResult apply_ple_mem_tune_with_env(void* ptr,
         return res;
     }
 
-#if !defined(__linux__)
-    res.plan.decision = TuneDecision::UnsupportedPlatform;
-    res.plan.should_madvise_willneed = false;
-    res.plan.should_madvise_hugepage = false;
-    res.plan.should_mlock = false;
-    res.note = "linux_mem_tune is only active on Linux hosts";
-    return res;
-#else
+#if defined(__linux__)
     const AlignedRange range = align_range_to_page(ptr, table_bytes, env.page_size);
     if (range.addr == nullptr || range.length == 0) {
         res.plan.decision = TuneDecision::InvalidRange;
@@ -433,6 +444,49 @@ inline PleTuneResult apply_ple_mem_tune_with_env(void* ptr,
     }
 
     return res;
+#elif defined(_WIN32)
+    const AlignedRange range = align_range_to_page(ptr, table_bytes, env.page_size);
+    if (range.addr == nullptr || range.length == 0) {
+        res.plan.decision = TuneDecision::InvalidRange;
+        res.plan.should_madvise_willneed = false;
+        res.plan.should_madvise_hugepage = false;
+        res.plan.should_mlock = false;
+        res.note = "failed to page-align PLE mapping range";
+        return res;
+    }
+
+    // Opt out of Windows 11 EcoQoS power throttling while locking/prefetching the PLE table.
+    (void)strata::common::disable_win32_eco_qos();
+
+    if (res.plan.should_madvise_willneed) {
+        res.madvise_willneed_called = true;
+        res.madvise_willneed_ok = strata::common::detail::win32_prefetch_virtual_memory(
+            range.addr, static_cast<std::size_t>(range.length), res.madvise_willneed_errno);
+    }
+
+    if (res.plan.should_mlock) {
+        res.mlock_called = true;
+        strata::common::detail::win32_try_grow_working_set(static_cast<std::size_t>(range.length));
+        if (::VirtualLock(range.addr, static_cast<SIZE_T>(range.length)) != 0) {
+            res.mlock_ok = true;
+            res.locked_bytes = range.length;
+        } else {
+            res.mlock_errno = static_cast<int>(::GetLastError());
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s (VirtualLock failed: win32_err=%d)",
+                          res.plan.note.c_str(), res.mlock_errno);
+            res.note = buf;
+        }
+    }
+
+    return res;
+#else
+    res.plan.decision = TuneDecision::UnsupportedPlatform;
+    res.plan.should_madvise_willneed = false;
+    res.plan.should_madvise_hugepage = false;
+    res.plan.should_mlock = false;
+    res.note = "linux_mem_tune is only active on Linux and Windows hosts";
+    return res;
 #endif
 }
 
@@ -457,6 +511,16 @@ inline void try_raise_rlimit_memlock(uint64_t required_bytes, LinuxMemEnv& env) 
     if (::setrlimit(RLIMIT_MEMLOCK, &up) == 0) {
         env.rlimit_memlock_soft =
             (up.rlim_cur == RLIM_INFINITY) ? kUnlimited : static_cast<uint64_t>(up.rlim_cur);
+    }
+#elif defined(_WIN32)
+    if (!env.rlimit_ok || env.rlimit_memlock_soft == kUnlimited || env.rlimit_memlock_soft >= required_bytes)
+        return;
+    strata::common::detail::win32_try_grow_working_set(static_cast<std::size_t>(required_bytes));
+    uint64_t new_soft = 0;
+    uint64_t new_hard = 0;
+    if (query_rlimit_memlock(new_soft, new_hard)) {
+        env.rlimit_memlock_soft = new_soft;
+        env.rlimit_memlock_hard = new_hard;
     }
 #else
     (void)required_bytes;
@@ -484,6 +548,10 @@ inline bool unlock_ple_region(void* ptr, uint64_t table_bytes, uint64_t page_siz
     const AlignedRange range = align_range_to_page(ptr, table_bytes, page_size);
     if (range.addr == nullptr || range.length == 0) return false;
     return ::munlock(range.addr, static_cast<std::size_t>(range.length)) == 0;
+#elif defined(_WIN32)
+    const AlignedRange range = align_range_to_page(ptr, table_bytes, page_size);
+    if (range.addr == nullptr || range.length == 0) return false;
+    return ::VirtualUnlock(range.addr, static_cast<SIZE_T>(range.length)) != 0;
 #else
     (void)ptr;
     (void)table_bytes;
