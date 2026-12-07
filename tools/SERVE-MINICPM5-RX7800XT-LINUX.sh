@@ -10,6 +10,7 @@ set -euo pipefail
 PRESET="256k-q5-vram"
 MODEL_PATH=""
 DRAFT_MODEL=""
+DSPARK_QUANT="bf16"
 CTX_LEN=""
 KV_TYPE=""
 DSPARK_BLOCK=""
@@ -17,10 +18,34 @@ NO_DSPARK=0
 ENABLE_OPT=0
 ENABLE_QWEN4_PORTS=0
 PIN_ZEN5_CORES=0
+PRINT_FLAGS=0
 HOST="127.0.0.1"
 PORT="8080"
 SERVER_BIN="${LLAMA_SERVER_BIN:-llama-server}"
 DRY_RUN=0
+
+CORE_6_FLAGS=(
+  STRATA_MINICPM5_RDNA3_FA
+  STRATA_MINICPM5_MOE_RDNA3
+  STRATA_MINICPM5_DUAL_STREAM
+  STRATA_MINICPM5_NT_MALL
+  STRATA_MINICPM5_PREFETCH_ROUTE
+  STRATA_MINICPM5_DSPARK
+)
+
+QWEN4_6_FLAGS=(
+  STRATA_MINICPM5_OCTAVE_KV
+  STRATA_MINICPM5_HOTSET_REBALANCE
+  STRATA_MINICPM5_ZEN5_COLD_EXPERT
+  STRATA_MINICPM5_TRUSTKL_TOPK
+  STRATA_MINICPM5_MONOMOE
+  STRATA_MINICPM5_OS_TUNE
+)
+
+ALL_12_FLAGS=(
+  "${CORE_6_FLAGS[@]}"
+  "${QWEN4_6_FLAGS[@]}"
+)
 
 usage() {
   cat <<'EOF'
@@ -38,8 +63,9 @@ Presets (default: 256k-q5-vram):
 
 Options:
   --preset NAME         Preset name (default: 256k-q5-vram)
-  --model PATH          Path to MiniCPM5 GGUF model (required unless --dry-run)
-  --draft-model PATH    Optional DSpark draft GGUF (alias: --draft)
+  --model PATH          Path to MiniCPM5 GGUF model (required unless --dry-run or --print-flags)
+  --draft-model PATH    Optional DSpark draft GGUF (alias: --draft; auto-selected if omitted)
+  --dspark-quant FMT    DSpark draft quant for auto-selection: bf16 (default) | q4_k_m
   --ctx N               Context length override
   --kv FMT              KV format: octave3 | q4_0 | k8v4 | q8_0 | f16
   --dspark-block N      DSpark speculative block size override (default: 7 VRAM, 5 hybrid)
@@ -47,6 +73,7 @@ Options:
   --enable-opt          Enable core 6 STRATA_MINICPM5_* RDNA3/DSpark flags
   --enable-qwen4-ports  Opt-in enable 6 Qwen4-ported STRATA_MINICPM5_* flags
   --pin-zen5-cores      Pin to Ryzen 7 9700X physical cores 0-6 (taskset -c 0-6)
+  --print-flags         Audit all 12 STRATA_MINICPM5_* flags (resolved & current env) and exit
   --host ADDR           Bind host (default: 127.0.0.1)
   --port N              Bind port (default: 8080)
   --server-bin PATH     llama-server binary path (default: llama-server)
@@ -60,6 +87,7 @@ while [[ $# -gt 0 ]]; do
     --preset)             PRESET="$2"; shift 2 ;;
     --model)              MODEL_PATH="$2"; shift 2 ;;
     --draft-model|--draft) DRAFT_MODEL="$2"; shift 2 ;;
+    --dspark-quant)       DSPARK_QUANT="$2"; shift 2 ;;
     --ctx)                CTX_LEN="$2"; shift 2 ;;
     --kv)                 KV_TYPE="$2"; shift 2 ;;
     --dspark-block)       DSPARK_BLOCK="$2"; shift 2 ;;
@@ -67,6 +95,7 @@ while [[ $# -gt 0 ]]; do
     --enable-opt)         ENABLE_OPT=1; shift ;;
     --enable-qwen4-ports) ENABLE_QWEN4_PORTS=1; shift ;;
     --pin-zen5-cores)     PIN_ZEN5_CORES=1; shift ;;
+    --print-flags)        PRINT_FLAGS=1; shift ;;
     --host)               HOST="$2"; shift 2 ;;
     --port)               PORT="$2"; shift 2 ;;
     --server-bin)         SERVER_BIN="$2"; shift 2 ;;
@@ -81,8 +110,18 @@ case "${PRESET}" in
   *) echo "Error: invalid --preset '${PRESET}'" >&2; exit 2 ;;
 esac
 
+DSPARK_QUANT_LOWER="${DSPARK_QUANT,,}"
+case "${DSPARK_QUANT_LOWER}" in
+  bf16)   DSPARK_FILENAME="MiniCPM5-15B-A2.5B-DSpark.gguf" ;;
+  q4_k_m)
+    DSPARK_FILENAME="MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf"
+    echo "[WARN] --dspark-quant q4_k_m selected for extra VRAM headroom; official BF16 (MiniCPM5-15B-A2.5B-DSpark.gguf) is recommended for max acceptance rate." >&2
+    ;;
+  *) echo "Error: invalid --dspark-quant '${DSPARK_QUANT}' (expected bf16 or q4_k_m)" >&2; exit 2 ;;
+esac
+
 if [[ -z "${MODEL_PATH}" ]]; then
-  if [[ ${DRY_RUN} -eq 1 ]]; then
+  if [[ ${DRY_RUN} -eq 1 || ${PRINT_FLAGS} -eq 1 ]]; then
     case "${PRESET}" in
       512k-q4-vram)    MODEL_PATH="MiniCPM5-15B-A2.5B-Q4_K_M.gguf" ;;
       512k-iq4nl-vram) MODEL_PATH="MiniCPM5-15B-A2.5B-IQ4_NL.gguf" ;;
@@ -130,6 +169,27 @@ esac
 HYBRID_MODE=0
 if [[ "${PRESET}" == "512k-q5-ram-hybrid" ]]; then
   HYBRID_MODE=1
+fi
+
+# Auto-select DSpark draft model if not explicitly provided
+DSPARK_AUTO_SELECTED=0
+if [[ ${NO_DSPARK} -eq 0 && -z "${DRAFT_MODEL}" && "${PRESET}" != "baseline" ]]; then
+  MODEL_DIR="$(dirname "${MODEL_PATH}")"
+  MODELS_FALLBACK_DIR="${STRATA_MODELS_DIR:-${HOME}/models/minicpm5}"
+  if [[ -f "${MODEL_DIR}/${DSPARK_FILENAME}" ]]; then
+    DRAFT_MODEL="${MODEL_DIR}/${DSPARK_FILENAME}"
+    DSPARK_AUTO_SELECTED=1
+  elif [[ -f "${MODELS_FALLBACK_DIR}/${DSPARK_FILENAME}" ]]; then
+    DRAFT_MODEL="${MODELS_FALLBACK_DIR}/${DSPARK_FILENAME}"
+    DSPARK_AUTO_SELECTED=1
+  elif [[ ${DRY_RUN} -eq 1 ]]; then
+    if [[ "${MODEL_DIR}" == "." ]]; then
+      DRAFT_MODEL="${DSPARK_FILENAME}"
+    else
+      DRAFT_MODEL="${MODEL_DIR}/${DSPARK_FILENAME}"
+    fi
+    DSPARK_AUTO_SELECTED=1
+  fi
 fi
 
 ENV_ARGS=(-u HSA_OVERRIDE_GFX_VERSION -u GPU_MAX_HW_QUEUES)
@@ -184,6 +244,34 @@ else
   fi
 fi
 
+print_flags_audit() {
+  echo "=== STRATA_MINICPM5_* 12-Flag Audit (preset=${PRESET}, kv=${KV_TYPE}, opt=${ENABLE_OPT}, qwen4_ports=${ENABLE_QWEN4_PORTS}) ==="
+  local idx=1 flag group resolved current item
+  for flag in "${ALL_12_FLAGS[@]}"; do
+    if (( idx <= 6 )); then
+      group="core-6"
+    else
+      group="qwen4-6"
+    fi
+    resolved="unset (default-OFF)"
+    for item in "${ENV_ARGS[@]}"; do
+      if [[ "${item}" == "${flag}="* ]]; then
+        resolved="${item#*=}"
+        break
+      fi
+    done
+    current="${!flag-<unset>}"
+    printf "  [%2d/12] %-34s group=%-7s resolved=%-19s shell_env=%s\n" \
+      "${idx}" "${flag}" "${group}" "${resolved}" "${current}"
+    idx=$((idx + 1))
+  done
+}
+
+if [[ ${PRINT_FLAGS} -eq 1 ]]; then
+  print_flags_audit
+  exit 0
+fi
+
 TEMP="0.7"
 [[ "${PRESET}" == "coding-agent" ]] && TEMP="0.6"
 [[ "${PRESET}" == "baseline" ]] && TEMP="0.0"
@@ -213,7 +301,10 @@ if [[ ${NO_DSPARK} -eq 0 && -n "${DRAFT_MODEL}" && "${PRESET}" != "baseline" ]];
 fi
 
 echo "=== MiniCPM5-15B-A2.5B RX 7800 XT Linux ROCm 10.2.0 Server ==="
-echo "  Preset  : ${PRESET} | Context: ${CTX_LEN} | KV: ${KV_TYPE} (${CTK}/${CTV}) | DSpark block: ${DSPARK_BLOCK}"
+echo "  Preset  : ${PRESET} | Context: ${CTX_LEN} | KV: ${KV_TYPE} (${CTK}/${CTV}) | DSpark block: ${DSPARK_BLOCK} | DSpark quant: ${DSPARK_QUANT_LOWER}"
+if [[ -n "${DRAFT_MODEL}" && ${NO_DSPARK} -eq 0 && "${PRESET}" != "baseline" ]]; then
+  echo "  Draft   : ${DRAFT_MODEL} (auto_selected=${DSPARK_AUTO_SELECTED})"
+fi
 if [[ ${DRY_RUN} -eq 1 ]]; then
   printf '  env'
   printf ' %q' "${ENV_ARGS[@]}" "${ARGV[@]}"

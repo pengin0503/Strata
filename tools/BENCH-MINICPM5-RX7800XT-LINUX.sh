@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # BENCH-MINICPM5-RX7800XT-LINUX.sh
-# 5-Gate Verifier for MiniCPM5-15B-A2.5B + DSpark on RX 7800 XT (Linux ROCm 10.2.0)
+# 6-Gate Verifier for MiniCPM5-15B-A2.5B + DSpark on RX 7800 XT (Linux ROCm 10.2.0)
 #   Gate 1: Throughput A/B + DSpark block-7 tok/step
 #   Gate 2: 4K KLD gate (default-OFF == 0.0, Gold <= 0.001, Silver <= 0.005)
 #   Gate 3: Strict 0-SSD (SwapUsed == 0 kB, swap IO delta == 0) & VRAM <= 15,872 MiB
 #   Gate 4: Coding / Math / Japanese quality + <think> tag balance
 #   Gate 5: 256K/512K Long-Context OctaveKV + Hotset RAM-Spill 0-SSD + Trust-KL KLD <= 0.005
+#   Gate 6: runtime-wiring-audit + minicpm5_runtime_wiring_test + DSpark BF16 vs Q4_K_M gate
 # ==============================================================================
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SELF_TEST=0
 for arg in "$@"; do
@@ -140,6 +144,62 @@ print(
 PY
 }
 
+check_gate6() {
+  local enforce_wiring="${1:-1}"
+  local tmp_bin
+  tmp_bin="$(mktemp /tmp/minicpm5_runtime_wiring_test.XXXXXX)"
+  trap 'rm -f "${tmp_bin}"' RETURN
+
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+    -I"${REPO_ROOT}/engine/include" \
+    "${REPO_ROOT}/engine/tests/core/minicpm5_runtime_wiring_test.cpp" \
+    -lpthread -o "${tmp_bin}"
+  "${tmp_bin}"
+
+  local audit_json
+  audit_json="$(python3 "${REPO_ROOT}/tools/strata_minicpm5_profile.py" --audit-wiring || true)"
+  python3 - "${audit_json}" "${enforce_wiring}" <<'PY'
+import json, sys
+report = json.loads(sys.argv[1])
+enforce = int(sys.argv[2]) == 1
+assert report["total_flags"] == 12, report
+if enforce:
+    assert report["all_wired"] and report["wired_count"] == 12, (
+        f"runtime-wiring-audit failed: wired={report['wired_count']}/12 missing={report['missing_flags']}"
+    )
+print(
+    f"[GATE 6 PASS] minicpm5_runtime_wiring_test=PASS "
+    f"runtime-wiring-audit={report['wired_count']}/{report['total_flags']} (enforce={enforce})"
+)
+PY
+}
+
+check_dspark_quant_gate() {
+  local bf16_tps="$1" q4km_tps="$2" kld_bf16="$3" kld_q4km="$4"
+  local bf16_json q4km_json
+  bf16_json="$(python3 "${REPO_ROOT}/tools/strata_minicpm5_profile.py" --quant q5_k_m --ctx 262144 --kv q4_0 --dspark-quant bf16)"
+  q4km_json="$(python3 "${REPO_ROOT}/tools/strata_minicpm5_profile.py" --quant q5_k_m --ctx 262144 --kv q4_0 --dspark-quant q4_k_m)"
+  python3 - "${bf16_json}" "${q4km_json}" "${bf16_tps}" "${q4km_tps}" "${kld_bf16}" "${kld_q4km}" <<'PY'
+import json, sys
+b = json.loads(sys.argv[1])
+q = json.loads(sys.argv[2])
+bf16_tps, q4km_tps, kld_bf16, kld_q4km = map(float, sys.argv[3:7])
+
+assert b["dspark_quant"] == "bf16" and abs(b["dspark_gib"] - 0.8032) < 0.001, b
+assert q["dspark_quant"] == "q4_k_m" and abs(q["dspark_gib"] - 0.3000) < 0.005, q
+vram_saved = b["vram_used_gib"] - q["vram_used_gib"]
+assert vram_saved >= 0.49, f"expected >= 0.49 GiB saved, got {vram_saved:.4f}"
+assert kld_bf16 == 0.0, kld_bf16
+assert 0.0 <= kld_q4km <= 0.005, kld_q4km
+assert q4km_tps >= bf16_tps * 0.98, (bf16_tps, q4km_tps)
+print(
+    f"[DSPARK-QUANT GATE PASS] bf16={b['dspark_gib']:.4f}GiB@{bf16_tps:.1f}tok/s(KLD={kld_bf16:.5f}) "
+    f"vs q4_k_m={q['dspark_gib']:.4f}GiB@{q4km_tps:.1f}tok/s(KLD={kld_q4km:.5f}) "
+    f"vram_saved={vram_saved:.4f}GiB"
+)
+PY
+}
+
 if [[ ${SELF_TEST} -eq 1 ]]; then
   check_gate1 64.0 78.5 198.2 4.12
   check_gate2 0.0 0.00042
@@ -151,7 +211,9 @@ if [[ ${SELF_TEST} -eq 1 ]]; then
     $'Direct answer without thinking tags.'
   check_gate5 262144 1980.0 14820.0 1640.0 0 0 0.942 0.0 0.00084
   check_gate5 524288 3960.0 15360.0 4280.0 0 0 0.915 0.0 0.00215
-  echo "BENCH_MINICPM5_SELF_TEST PASS: all 5 gates verified"
+  check_gate6 0
+  check_dspark_quant_gate 198.2 204.6 0.0 0.00062
+  echo "BENCH_MINICPM5_SELF_TEST PASS: all 6 gates + DSpark BF16/Q4_K_M verified"
   exit 0
 fi
 
