@@ -266,6 +266,73 @@ Combining **WDDM double-deduction fix (`+1,024 MiB` median)**, **`Q6/Q8_PACKED=0
   6. *Thinking / Serve:* Roll out strictly as `DecodePhaseTracker` + `Pareto-v1` -> `ThinkingBudget` + `--serve`/`BSlot` cache safety -> `SoT` -> `Control Vector` (calibrated post-SoT, `KL_tok <= 0.08`).
 - **Staged Rollout:** **Batch A** (CMake fixes + WDDM fix + `p16k` stall fixes + `PACKED=0` + `draft_vocab_ja_code` + `is_decode` fix + Zen 5 pool + `<3s` startup) -> **Batch B** (True `mode 8` vs `DEC=7` + GPU LoRA + `mmvq2`/launch cuts + `MTP Q4_0` + Prefill WMMA + `Octave K3V4`/INT8 Indexer/QSA Wave32 + `HC_PERSIST`/`QFUSE`/`REQ8`) -> **Batch C** (`BSlot`/`--serve` + `ThinkingBudget` + `SoT` + `Control Vector` + optional `DFlash-2`/Vision Mode A/Triggered Grammar/Dual-GGUF `IQ2_S` emergency pack).
 
+---
+
+## 8. Round 7 Deep Dive — GDN, Speculative Frontier, QSA, Dense/Shared, PLE, AMDGPU Audit, Win11 DMA, JA Quality, q4lite Parity & AGY Suite
+
+### 8.1 GDN 30-Layer Prefill, Decode & State Compression (`engine/src/prefill/kernels.cu`, `fused_gdn.cu`, `conversation_state.cpp`)
+- **Prefill (`engine/src/prefill/kernels.cu`):**
+  - `gdn_wmma_scan_split_kernel` (`L2377`) ignores passed `Swizzle=true` (`L2391` reads raw `blockIdx.x/y`): wire `rdna3_swizzle_tile_id<8>`.
+  - Fuse `gw_load` double-buffering + `gdn_out_norm_kernel` (`512 KiB` scratch avoids `256 MiB` `y_out` roundtrip at `T=16K`).
+  - Fix `STRATA_GDN_MMA=1` `-130 tok/s` regression (`L2104–2111, L2414–2421`) via `gdn_conv_l2_h16_kernel<OUT_BF16=true>`, removing `_Float16 -> float -> __bf16` scalar conversion.
+  - Add **FlashQLA** ([arXiv:2611.32039](https://arxiv.org/abs/2611.32039)) Decay-Aware Intra-Card CP ($L_{\text{seg}}=4096/8192$, skip boundary merge when $G_p < -16.0$, `ΔKLD=0.0`) + **Stable GDN-2** ([arXiv:2611.34051](https://arxiv.org/html/2611.34051v1)) `[-80, 20]` clamp & `isfinite` guards.
+- **Decode (`fused_gdn.cu`):** `uint4×4-RG` + Wave32 DPP + `Split-2` 60-CU saturation cuts LDS `5,392 -> 1,072 B` (-80.1%), barriers `4 -> 2`, and fuses `out_norm` (`-30..60` launches/tok, `ΔKLD=0.0`).
+- **State Compression (LeapQuant, [arXiv:2609.38166](https://arxiv.org/html/2609.38166v3)):** Per-step BF16 collapses reasoning; use **Boundary BF16 Checkpoint** (`conversation_state.cpp` HIP async unlock, `62.81 -> 32.81 MiB`, `ΔKLD<=0.001` Gold) + **Per-Window `p=16` BF16** (`30.0 MiB`, 2.0× BW, Gold) or **INT8 + r=4 Compensator** (`17.85 MiB`, 3.4× BW, `ΔKLD<=0.002`).
+
+### 8.2 MTP, DFlash2, Tree Speculation & `CascadeRouter` (`sam_drafter.hpp`, `generate.cpp`, `ubtree_verify.hpp`, `dflash2.cpp`)
+- **Adaptive Speculation & `CascadeRouter`:**
+  - Wire `UnbiasedAdaptiveSpecController` (`sam_drafter.hpp:256–331`, `STRATA_ADAPTIVE_SPEC_LEN=1`) into `generate.cpp`: MTP caps `T_cap = current_k + 1` (`2..6`, skipping ~1.56 ms/step wasted drafts on JA `p=0.49` -> `spec 2..3`, Code `p=0.76` -> `spec 5..6`); DFlash2 fixes `ndraft_=5/6` and caps Verify window `T`.
+  - Hybrid `CascadeRouter` (`STRATA_SAM_CASCADE=1`): small-array `SamDrafter::State::next` (`STRATA_SAM_MAX_TOKENS=32768`), 3-tier `numeric -> Suffix -> ShadowSam` lookup, and `mtp_deferred` / `df2_deferred` neural-draft skip (`L_skip=4` MTP / `6` DF2) + early PLE prefetch.
+- **Tree Speculation (`ubtree_verify.hpp`):** Large `N=32..64` UBTree is **unprofitable** on RX 7800 XT MoE due to the union of routed experts across 40 layers (`+64–120%` round cost). Only **Shallow Binary Tree (`max_nodes=8, max_depth=4`)** on `T>0` chat/think (when `p1<0.70, p2>0.20`, snapping to `T=8` WMMA/DF2 width, `+7–12%` cost vs `+0.25–0.40` accept needed) breaks even.
+- **DFlash2 Win11 Fixes (`dflash2.cpp`, `q4_dflash2_convert.py`):** Replace raw `cudaHostAlloc` (`L30, 112, 714, 843`) with `host_alloc_guarded` + FP16 `defer_rows` (`80 -> 40 MiB`); fix hardcoded `N_=2560` at `L803–804` (`25%` RAM waste on Qwen4 `N_=2048`); split `STRATA_DF2_HIP_GRAPH` from `STRATA_HIP_GRAPH=0` with context+5-block graph capture + `h_out_` spin-wait (`-0.2–0.5 ms`); normalize Safetensors `model.`/`dflash.` prefixes & `base_kernel` 1D layout + Win32 safe replace in `q4_dflash2_convert.py`.
+
+### 8.3 QSA Attention RDNA 3 Optimization (`qsa_prompt_attn.cu`, `qsa_decode_attn.cu`, `qsa_select.cu`)
+- **Prefill (`qsa_prompt_attn.cu`):** Lift `pools.v_q4 == nullptr` check (`L2549, 2601`) to enable `KV_MODE=3/4` (`k8v4`/`Octave`) WMMA with compressed 4-bit LDS (`5,120 B` vs `10,240 B` INT8); replace 1B `S.v` scalar loops (`L2217`) with `ds_read_b128` + `__builtin_amdgcn_perm`; add 2-Query packing (`G=12` wastes 25% of M=16); cut `Chunk` (`L2088`) `53 -> ~37 VGPR` + alias `S.p` onto `S.part[0]` + add `__launch_bounds__(128, 4)` (8 waves/SIMD32).
+- **Decode Split-K (`qsa_decode_attn.cu`):** Replace fixed `CHUNK=64` (`66 blocks` = 6-CU tail imbalance = **55% CU util**) with CU-multiple `nsp=30` (`60 blocks`) or `nsp=60` (`120 blocks`, `35 cells <= 64`) and expand `attn_merge_v2_kernel` (`24 -> 48/96 blocks`) in 64 MiB MALL; add `load_v4_q4`, widen `load_v4_tq4` beyond `pre75`, hoist `load8_q8` `k_scale` out of 8-elem inner loop (`28 fewer v_mul_f32/cell`), wire `KV_MODE=5/6` (`Octave K3V4/K3V3`), and route `n_q >= 4` verify to Small-M WMMA.
+- **Indexer (`qsa_select.cu`):** Replace 6-WMMA `split3` (`51.0 KiB` LDS = 1 block/CU) with 1-WMMA Coarse + GPU Band Filter (`17.4 KiB` LDS = 3× occupancy, zero `cudaStreamSynchronize`/D2H stalls).
+
+### 8.4 Shared Expert (`40×3`) + Dense Projections (`rdna_mmvq.cu`, `q36_engine.cu`)
+- **Bandwidth Profile:** Total mandatory dense/shared projections = **1,405.09M elems/tok** (GDN 71.6%, QSA 19.4%, Shared Expert 9.0%) + 17.17M BF16 = `786.4 MiB` (`Q4_K`) / `953.9 MiB` (`Q5_K`) / `1,131.9 MiB` (`Q6_K`) / `1,456.4 MiB` (`Q8_0`). Keep Shared Expert at **`Q8_0`** (`127.5 MiB` total, critical precision); quantize GDN projections to **`Q6_K` (`-232.5 MiB`) / `Q5_K` (`-360.0 MiB`)**.
+- **Launch Tax & 4-Stage Fusion (`-210 to -240 launches/token`, `-1.2 to -1.8 ms/token`, `ΔKLD=0.0`):** Currently **450–520 launches/token** (~1.5–2.4 ms WDDM eager overhead), plus `n_out=512` (`64 blocks`) under-occupies 60 CUs and `q36_engine.cu:2533` blocks `k_sh_gu` on `n_in=2048` (`<=1024` guard).
+  - *S1:* Relax `rdna_mmvq.cu:704,710,752` + add `rdna_q80_mmvq2` (`-80`: Shared `gate+up`, GDN `qkv+gate`, QSA `k+v`).
+  - *S2:* `rdna_mmvq_multi3` mixed-quant `q+k+v` (`-20`).
+  - *S3:* Generalize `rdna_sh_gu_swiglu_q8` (`n_in=2048`, all K-quants) + merge `sh_gate_inp` into router row 257 & `sigmoid_scale` into `moe_combine` (`-120`).
+  - *S4:* Enable `project_bf16_pair` for GDN `alpha+beta` & QSA `idx_k+idx_q` (`-40`).
+
+### 8.5 PLE `Q5_1` (14.31 GiB) vs `PLE-CP2` (5.01 GiB) & Zen 5 AVX-512 Fixes (`ple_reader.cpp`, `ngram.cpp`)
+- **Format Trade-off:** `tools/convert_ple_to_cp2.py` lacks `Q5_1` (type 7) support and outputs `48 B/row` (`7.15 GiB` at `dim=128`); reaching `5.01–5.07 GiB` requires 8-head grouping (`dim=1024`, `272 B/row`) or `ngq2_ple_avx512.hpp` Trellis. **`Q5_1` (`ΔKLD=+0.0006` Gold, ~9.5 GiB RAM headroom at 256K)** beats `PLE-CP2` (`mean_cos≈0.942`) for 256K primary use; reserve `PLE-CP2` for 512K/1M or RAM-sharing with mini-models.
+- **Zen 5 AVX-512 CP2 Fixes:** Wire `STRATA_PLE_CP2_PATH` into `--ple-io ram`, add Win32 `GlobalMemoryStatusEx` OOM guard, drop `lk.lock()` in `cp2_table` issue (`L772–787`), align multi-head rows to 64 B + `MEM_LARGE_PAGES`, replace scalar loop with non-gather `_mm512_permutevar_ps` register LUT + `_mm_prefetch(_MM_HINT_T0)` lookahead=8 + 6–7 worker threads.
+
+### 8.6 ROCm 10.2.0 LLVM AMDGPU Static Register & Occupancy Audit
+- **Critical `__launch_bounds__` Mismatch:** HIP treats `__launch_bounds__(MAX_T, MIN_B)` `MIN_B` as `amdgpu-waves-per-eu` (waves/SIMD32), *not* CUDA `minBlocksPerSM`. Passing `MIN_B=2` on `256`-thread blocks (`4 waves/SIMD32`) is silently ignored by LLVM (`2 < 4`). Introduce `STRATA_LAUNCH_BOUNDS_CU(MAX_T, MIN_B_CU)` (`ceil(MIN_B_CU * MAX_T / 64)`).
+- **Confirmed Spills & Stalls:**
+  - `q8_wave32_kernel` (`native_mmvq.cu:3708`): preloads all `NIT` arrays -> **144–288 VGPRs (>256 HW limit = guaranteed scratch spill)** -> refactor to 2-stage sliding buffer.
+  - `gdn_step_norm_vec2_kernel` (`fused_gdn.cu:339`): `s0[32], s1[32]` = 64+ VGPR.
+  - `gr_norm_fast_kernel` (`fused_gr.cu:1966`): `r[10], g[10]` = 80 VGPR -> split `NQ_CHUNK=5`.
+  - `native_gu_fused_kernel` (`iq_kernels.cu:7025`): missing `if (c0 > e0)` barrier guard under `STRATA_LDS_OCC_BARRIER=1`; wave64 `lane & 63` paths (`iq_kernels.cu:6301`, `native_mmvq.cu:2508`) must stay gated off on Wave32.
+
+### 8.7 Win11 HAGS / VBS-HVCI / ReBAR / PCIe 4.0 DMA / SDMA Degradation
+- **OS & BIOS Baseline:** Keep **HAGS OFF** (`HwSchMode=1`, avoids WDDM/DWM TDR & stalls on RDNA 3); **TDR** `TdrLevel=3` + 60s delay (never `TdrLevel=0`); **VBS/HVCI** OFF for dedicated inference benching (or measure delta first on daily-driver PC); **Resizable BAR (SAM)** **ON** in BIOS (Above 4G Decoding) or >256 MB VRAM mappings spill to RAM.
+- **PCIe 4.0 x16 DMA & `strata_win11_os_tune.ps1`:** Pinned practical ceiling ~24–27 GB/s (vs 31.5 GB/s theoretical); pageable halves throughput; disable PCIe ASPM; `tools/strata_win11_os_tune.ps1` disables memory compression (`Disable-MMAgent -mc`), SysMain, and uses `0x5554` Core 0 exclusion.
+- **SDMA Degradation Recovery:** Force-killing `strata.exe` with 13 GiB pinned arena leaves orphaned WDDM/ROCm SDMA rings/fences (`pre-filled` halves `~8,000 -> 3,600–5,250 MB/s`, `ja -> 58–60 tok/s`). `Win+Ctrl+Shift+B` only resets DWM, *not* compute/SDMA — **full PC reboot required**; always allow `wddm_quiet_exit` (`device.cu`) graceful drain.
+
+### 8.8 Japanese Quality 4-Method Comparison & 0%-Slowdown Recipe
+- **4-Method Comparison:** `LPFchan LoRA` (runtime `-13.2%` unless baked via `merge_lmhead_lora_to_gguf.py`), `executionakata ja-kit` (`cond_a20` `0%` penalty + `-56.3%` EN intrusion vs `CVEC` `-5%`), `NoZhLeak` (`build_qwen4_ja_head_q8_0.py` `28,428` zeroed rows, `0%` penalty, `ΔKLD=0.0` on valid tokens), and `soft_bias` (`JaSoftGuard`, tiny CPU scan cost).
+- **Optimal 0%-Slowdown Recipe:** `--native-head-gguf output-head-ja-q8_0.gguf` (coding/agent) or `output-head-ja-cond-a20-q6_k.gguf` (**without CVEC**, `loop_passes=1` for chat/translate) + mandatory sampler `temp=0.7, top_p=0.80, top_k=20, min_p=0.05` (clips zeroed `0.0` logits) + fixed `id_slot` system prompt enforcing register/anti-translationese/no-filler (`ja_quality_scorer.py >= 0.90`).
+
+### 8.9 `q4lite` (`.strata`) vs GGUF Parity & Backport Priority (85% / 15% Split)
+- **Recommended Investment Split:** **85% GGUF (`strata.exe`) / 15% `q4lite`** (RX 7800 XT GGUF `IQ3_XXS` hits `126.42 / 161.03 tok/s` vs `Balanced.strata` `64.79 / 68.54 tok/s`).
+- **`q4lite` -> GGUF Backports:** **P0:** `Q4Mtp` `KvElastic` (`-496 MiB` at 256K), `q4_router` 1-kernel fused + native BF16 router & GDN `a/b` (`-47.7 MiB`, `ΔKLD=0`); **P1:** Eager verify `rollback_async` (cuts 2× `cudaDeviceSynchronize` under `STRATA_HIP_GRAPH=0`), `q4_mtp` Wave32 vectorization & `k_i8_dir`.
+- **GGUF -> `q4lite` (minimal):** **P2:** WDDM anti-sawtooth/DXGI tracker, `STRATA_KV_ROT=1`; skip CPU hybrid MoE & multi-GPU in `q4lite`.
+
+### 8.10 AGY Full-Suite Runner (`tools/AGY-FULL-SUITE-WIN11.ps1` + `tools/agy_full_suite_ledger.py`)
+- Unified 1-command orchestrator (`Smoke` / `Quick` / `Full` presets, `-ResumeFrom`, `-Strict`, `-JsonOnly`) enforcing Win11 safety gates:
+  - `GPU_MAX_HW_QUEUES` unset before `strata.exe` (isolated from `shinkaevolve_gfx1101_eval.py`), `PriorityClass=Normal`.
+  - HWiNFO64 SM2 `--probe` + CSV fallback (`31 JPY/kWh` cost accounting).
+  - Stage 3 canary check (`pre-filled >= 6,000 MB/s`, abort before 10m sustained run if SDMA-throttled).
+  - 62°C / 60s thermal cooldown between 10m sustained and 20T/TTFT.
+  - Graceful shutdown (`wddm_context_tainted=false`) + auto-`fold` into `refold_ledger_manager.py`.
+
 ## Appendix — Ongoing Investigation Log
 - *2026-12-07 (Round 1 — 10 subagents):* Full ledger, subsystem, and 2025–2026 RDNA 3 SOTA audit archived.
 - *2026-12-07 (Round 2 — 10 subagents):* Deep-dive specs added for CMake, WDDM double-deduction/MIRA, `<=24 VGPR` GPU LoRA, 48K–64K `draft_vocab_ja_code.bin`, `<=72–96 VGPR` MoE `mode 8`, verify launch cuts, GDN `uint4×4-RG` DPP + `p16k` gap, QSA/FWHT/Octave K3V4, real `pool.cpp` Zen 5 audit, and PLE `+96 ms` + `q4lite` Eager-Verify backport.
@@ -273,3 +340,4 @@ Combining **WDDM double-deduction fix (`+1,024 MiB` median)**, **`Q6/Q8_PACKED=0
 - *2026-12-07 (Round 4 — 10 subagents, Qwen4-35B-A3B deep-dive + token efficiency):* Root-caused Step 17 → PR #20 `+1.6–2.7 ms` bloat (`e3d06977` runtime `lds_nt`/`qwen4_subwarp`), `~1.71 ms` unaccounted tail, and `p16k` bimodal stall (`fill_slot_queued` un-staged H2D + unfreed `m.fr_xq` + Win32 `adapt`); finalized exact specs for MTP `Q4_0`, `PACKED=0` (~550M–1G freed), `mmvq2`, `moe_fused_iq_q36` `gfx1101` (`TP=96` XOR LDS 4 blocks/WGP), `HC_PERSIST` (`wall_clock64` + 56-CTA + `AGENT` atomics); and added full Section 5.4 covering zero-overhead `DecodePhaseTracker` telemetry, `30–60%` `ThinkingBudgetController` + SoT/TALE-EP, cache-safe `30–50%` input/agent pruning, and `strata-qwen4-pareto-v1` benchmark gate.
 - *2026-12-07 (Round 5 — 10 subagents, Qwen4-35B-A3B integration & quality/startup/VRAM):* Added Section 6 covering Qwen4 special IDs & JA/EN markers, HC REQ8 & `STRATA_COLD_DYNAMIC_TOPK` KLD gates, `--batch` (`BSlot`) & `--serve` zero-cache-break integration, 0 ms `Control Vector` × `StratEdit`, JA vs EN/Symbolic SoT thinking efficiency, Win11 `<3s` startup design, ROCm 10.2.0 Win11 RGP 1-command profiling, and unified 32K–256K VRAM budget simulator.
 - *2026-12-07 (Round 6 — 10 subagents, Qwen4-35B-A3B deep architecture & master matrix):* Added Section 7 covering QSA Wave32 (`120-split`, zero-sync INT8 Indexer, Octave K3V4 FWHT), GDN Prefill `scan_split` & 30-layer checkpoint/TF-Rewind, 20.5B Engram `ZipfHotTable` & Layer-2 2-kernel fusion, DFlash-2 vs MTP-3 exact breakeven (`AL >= 3.44` at `--spec 6`), Dual-GGUF `IQ2_S`/`IQ2_XXS` `10.477 GiB` 100% VRAM residency, Wave32 Top-20 Bitonic + 1-bit `ja_soft_guard`, zero-idle-cost Triggered Grammar (`30.31 KiB`), Vision Tower Mode A/B on-demand 0-SSD design, HIP/ROCm 10.2.0 build audit (`SHELL:-Xarch_host` bug & `CMAKE_JOB_POOLS`), and Conflict-Free Master Integration Matrix (Batch A -> B -> C).
+- *2026-12-07 (Round 7 — 10 subagents, GDN/Speculation/QSA/Shared+Dense/PLE/AMDGPU/Win11 DMA/JA Quality/q4lite/AGY Suite):* Added Section 8 covering GDN Prefill `Swizzle` & FlashQLA/LeapQuant state compression, `UnbiasedAdaptiveSpecController` + `CascadeRouter` + shallow binary tree breakeven + DFlash2 Win11 fixes, QSA `KV_MODE=3/4/5/6` & `nsp=30/60` CU-multiple Split-K & 1-WMMA Indexer, Shared Expert `Q8_0` + 4-stage `-210..240` launch fusion, `PLE Q5_1` vs `PLE-CP2` + Zen 5 AVX-512 LUT fixes, ROCm 10.2.0 `STRATA_LAUNCH_BOUNDS_CU` & `q8_wave32_kernel` 144–288 VGPR spill fix, Win11 HAGS/ReBAR/PCIe DMA/SDMA reboot recovery, 0%-slowdown JA quality recipe, 85/15 GGUF vs `q4lite` backport priority, and `AGY-FULL-SUITE-WIN11.ps1` orchestrator spec.
