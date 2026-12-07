@@ -48,7 +48,7 @@ Validate via 1-var A/B on `IQ3_XXS` (32K / 96K / 192K):
 
 ---
 
-## 2. Stage 2 — 6 High-Leverage Architectural Breakthroughs
+## 2. Stage 2 — 7 High-Leverage Architectural Breakthroughs
 
 ### 2.1 Eliminate GPU LoRA Penalty (`ja 109.73 → ~124–125 tok/s`, VGPR ≤ 24)
 - **Move LoRA inside graph (`verify.cpp:3375`):** Pre-allocate `d_z` (`max_t_ × rank`) outside capture, set `lora_in_graph_`, guard `head_->is_split()` (`L3357`), and skip post-sync `L4481`/`L5968`/`L6475`. Cuts Greedy from 2 WDDM syncs → **1 sync**, removes redundant `argmax_rows`, and fixes `logits_nonfinite_rows` inspecting pre-LoRA logits.
@@ -115,6 +115,71 @@ Validate via 1-var A/B on `IQ3_XXS` (32K / 96K / 192K):
 
 ---
 
+## 4. Round 3 Deep Audit — Qwen4-35B-A3B Measured-Data Forensics & Untouched Breakthroughs
+
+### 4.1 Measured-Data Forensics (Hidden Multi-ms Goldmines in `bench-results/`)
+1. **Unexplained PR #20 `wait for rings` Baseline Bloat (+1.6–2.7 ms/round):** On identical `UD-IQ3_S` (`~6,809–6,937 slots`), Step 17 measured `wait for rings = 10.72–11.31 ms/round`, whereas PR #20 sits at `12.95–14.01 ms/round`. Plus `IQ3_XXS` has **`~1.71 ms/round` (10%) unaccounted outside `wait+mtp+pool`** (vs Step 17's `0.12 ms`). Bisecting Step 17 → PR #20 alone targets **`ja 126.42 → 142–145 tok/s`**, **`code 161.03 → 180+ tok/s`**.
+2. **MTP `Q4_0` Fallback Logged in `wave20_expdec_q4lite/summary.json`:** `strata expdec: CUDA0 gate/up type 2 (n_embd 2048, n_ff 512) not covered: the default kernel runs` — MTP's `Q4_0` MoE layer bypasses optimized kernels, explaining why 1 MTP layer costs `~1.5 ms/step` (~5× per layer vs main model).
+3. **`p16k` 64-tok Decode Bimodal Stall (75–80% variance):** Drops stochastically from `141–148 tok/s` to `41–64 tok/s` (`+400–600 ms` transient stall right after 16K prefill, synchronized with `MTP prompt` `76.7 → 111.6 ms`). Never evaluate `p16k decode` on 1 run.
+4. **Windows `VirtualAlloc error 1314` (`wave21_default_pin/summary.json`):** `large pages refused for 15.5 GB; using 4 KB pages` (~3.8M 4KB pages) drives the 14-second startup tax and TLB pressure.
+
+### 4.2 Dense Projections & MMVQ Interception Bug (`rdna_mmvq.cu`, `native_mmvq.cu`, `shared_expert.cu`)
+- **40-Layer Dense Weight Budget:** `3.02B` params (`3.21 GB` Q8_0 / `2.48 GB` Q6_K = **4.9–5.1 ms** theoretical floor @ 624 GB/s; >60% of GPU decode time).
+- **Critical Interception Bug (`gfx11_extra.hpp:56-57`):** Default-ON `STRATA_Q8_PACKED=1` & `STRATA_Q6_PACKED=1` (4-warp/row + LDS + `__syncthreads()`) intercept `native_q8_0_mmvq` and `native_q6_k_mmvq` **before** `STRATA_Q8_WAVE=1` and `rdna_q6k_v2` / `rdna_q6k_head_w32`! Thus `lm_head` NEVER reaches RDNA3 Wave32 kernels, and `wqkv`/`wg`/`wq` NEVER reach `Q8_WAVE`.
+  - **0-Code A/B Test:** `STRATA_Q8_PACKED=0 STRATA_Q8_WAVE=1` and `STRATA_Q6_PACKED=0 STRATA_RDNA_Q6K_V2=1` (vs `STRATA_RDNA3_Q6K_HEAD_W32=1`). Also frees **~520 MiB+ VRAM**!
+- **Unwired 2-Matrix Fused Kernels:** `rdna_q6k_mmvq2` and `rdna_kq_mmvq2` already exist in `rdna_mmvq.cu` but are called nowhere. Wiring them + Q8_0 pair to `shared gate+up` (-40), `GDN wqkv+wg` (-30), and `QSA wk+wv` (-10) cuts **-80 launches/window** (`ΔKLD=0.0`).
+- **`STRATA_RDNA_KQ_ALL` Bug (`rdna_mmvq.cu:710`):** Uses `getenv(...) == nullptr` (so `=0` enables it!), and when unset, `Q4_K`/`Q5_K` at `ncols=1..3` (`DRAFT_HEAD2=1`, `T=3`) fall back to slow 4-warp+LDS! Fix env parse, wire `Q3_K` (`native_mmvq_il` + `STRATA_QIL` or `rdna_kq`), and reuse `Q81::ds.y` in `rdna_kq_kernel` to halve `sdot4` ops.
+
+### 4.3 4-Stream Gated Residual (`fused_gr.cu`, `rdna_gr.cu`) — `STRATA_HC_PERSIST=1` Is Currently a No-Op on `gfx1101`!
+- **Shocking Code Finding (`fused_gr.cu:5190, L4883`):** `fused_gr_persist_init()` unconditionally rejects `gfx1101` (`st.max_t = 0`, device `return false` because RDNA3 lacks `s_memrealtime`), and also rejects REQ8 and `STRATA_QFUSE`. True 1-kernel persistent HC (**240 → 80 launches/tok**, `-0.5–0.9 ms`) is **100% untouched**!
+- **Why `STRATA_GR_RDNA=1` Regressed:** `136` and `128` blocks create 3rd-wave tails on 60 CUs (`16/60` and `8/60` CUs active), `wv4[2][4]`/`w[8]` preload inflates VGPRs to ~64–96, and `rg==0` double-loads `R` & `bo_prev`.
+- **Untouched HC Blueprint:**
+  1. Replace `s_memrealtime` with `wall_clock64()` + **56-CTA WDDM-safe work-stealing** + local LDS `q8_1` (`STRATA_QFUSE` compatible).
+  2. Write `R_out` in Phase (A) to eliminate duplicate residual load/sigmoid in Phase (C).
+  3. Integrate **`STRATA_HC_REQ8` (`sudot4`)** into persistent HC: cuts 80-call HC weight traffic **647.5 → 367.5 MiB/step (-43.2%)** in 1 launch/call (KLD Gold-gated).
+
+### 4.4 60-CU Partial Persistent Megakernels (`rdna3_monomoe_contract.hpp`)
+- **Strategy:** 3 layer-level megakernels (`k_persistent_moe_layer` → `k_persistent_gdn_layer` → `k_persistent_qsa_layer`) cut Eager WDDM launches from **~450–560 → ~90–100 launches/round (-2.8 to -4.1 ms/round)** while keeping each kernel `<1.2 ms` (1,500× under 2s TDR) and preserving layer-boundary Rescue Ring H2D / PLE overlap.
+- **Critical RDNA3 TDR Bug in Existing `rdna3_monomoe_contract.hpp`:** `SelfResetParityCounter` uses non-atomic `done[opp]=0u` & `done[slot]` reads — on `gfx1101` L0/L1 caches are NOT cross-CU coherent, causing guaranteed infinite spin → 2s WDDM TDR!
+  - **Mandatory Fixes:** `__hip_atomic_load/store(..., __HIP_MEMORY_SCOPE_AGENT)` + `__builtin_amdgcn_s_sleep(1)` + runtime `hipOccupancyMaxActiveBlocksPerMultiprocessor` clamp + 50 ms `wall_clock64()` watchdog.
+
+### 4.5 98–100% VRAM Residency via Dual-GGUF `IQ2_S` Cold-Tail Overlay (`mixed_cold_quant_planner.hpp`, `iq_pack.py`)
+- **Math:** After WDDM double-deduction fix (~94% residency, ~705 MiB short), overlaying **bottom 30–37% ultra-cold experts** (Layer 4–38 only; protect L0–3, L39, and top-10% high-variance specialists) from already-published `ISTA-DASLab IQ2_S` GGUF (`0.9609 MiB/expert`, 2.5625 bpw) achieves **100% VRAM residency (`CPU pool = 0.00 ms`)** at estimated **`ΔKLD ≈ 0.0010–0.0026 ≤ 0.003`**! (Never use `IQ1_M` — 10× worse KLD per byte saved.)
+- **Zero-Tag Dispatch:** Place `IQ3_XXS` in `[0, N_hot)` and `IQ2_S` in `[N_hot, 10240)` via `open_sized()` + `seal()`, dispatching with a single `slot < hot_slot_boundary` check. Must calibrate `profile.bin` on mixed JA+Code prompts and validate on ≥8 prompts.
+
+### 4.6 Multi-Turn `--serve` & GDN Prefix Cache (`conversation_state.cpp`, `conversation_snapshot.cpp`)
+- **0-Code Instant Wins:** `--conversation-cache-rewind-keep 4096` (prevents `<think>` stripping from nuking KV!), `--prompt-cache-tail` + `--prompt-cache-spread` + `--prompt-cache-root`, `--conversation-cache-min-tokens 2048`, `--adapt-async 1`, `STRATA_PARK_HOST_MEMCPY=1` + `STRATA_PARK_COPY_THREADS=8`.
+- **HIP Blockades to Lift:** `STRATA_CKPT_ASYNC`, `STRATA_CKPT_GATHER`, `STRATA_PARK_ASYNC`, and `conversation_kv_swap_prepare` (`--conversation-cache-swap-block-mib`) are all `#if defined(STRATA_USE_HIP)` disabled! Lift them with WDDM budget coupling (`STRATA_CKPT_VRAM_SLOTS=1..2` for ~1 ms D2D GDN restore) + Windows heap return in `release_free_heap()`.
+- **Flide / ReplaySSM:** Add non-chunk-splitting GDN boundary hooks (`ΔKLD=0`) + `t-1` fallback protection (`t-2` FIFO eviction). Apply ReplaySSM ring rollback **only to MTP verify**, never B=1 normal decode (-3–7% penalty).
+
+### 4.7 DFlash-2 Root Cause Solved + EVICT / SpecRouter (`dflash2.cpp`, `generate_cli.hpp`)
+- **Why `ja` Collapsed (`0.148–0.242`):** `draft[0]` hit ~72% while `draft[1..4]` collapsed to ~0%. Two exact bugs:
+  1. **`generate_cli.hpp:459` still defaults `draft_tap = "output"`** instead of `"block-input"` for `q4_lite` (breaks layer `r+1` mixed tap!).
+  2. **`dflash2.cpp:627-635` still inherits `STRATA_HIP_GRAPH=0`** (unlike `mtp.cpp` fixed in `fd5bdb94`), forcing ~50+ eager WDDM launches (~2.5 ms/round vs ~1.0–1.5 ms with `STRATA_DF2_HIP_GRAPH`).
+- **Path to `ja 2.4–2.8+` / `code 4.0–4.8+ tok/round`:** Fix `STRATA_DF2_HIP_GRAPH` + auto `block-input` + `STRATA_DF2_HEAD=native` + `Q8_0` pack (BF16 codebook) + GPU LoRA head sync; combine with **single-request EVICT** (`CostLearner`-coupled dynamic prefix truncation) and **SpecRouter** block-level routing (`MTP + STRATA_SHADOW_SAM=1 + --lookup-chain 5` + persistent repo SAM).
+
+### 4.8 Non-Greedy Sampling (`--think-temp 0.9 --answer-temp 0.6`) & JA Quality (`verify_kernels.cu`, `sampler.cu`, `ja_soft_guard.hpp`)
+- **Hidden `gfx11` Bug (`verify_kernels.cu:1321-1350`):** `multi_block_head_ops()` and `argmax_rows_wanted()` check `gfx_arch_is_gfx12()` ONLY — RX 7800 XT (`gfx1101`) falls back to slow 1-block sampling! Add `gfx11` Wave32 support.
+- **Graph-Captured Non-Greedy Sampling:** Pass `pos0` / `temperature` via mapped host memory (`m_params_`) into graph-captured `sample_tokens` / `sample_tokens_spec` (eliminates redundant greedy `argmax` + 2nd WDDM `cudaStreamSynchronize`).
+- **`ja_soft_guard` MTP Sync & Code-Fence Clamp:** Currently MTP ignores `logit_bias` (`sampler.cu:926`), causing MTP to draft penalized tokens that Verifier rejects! Apply sparse `ja_soft_guard` to MTP `dvocab_` + clamp speculative accept window on `in_code()` toggles. Use `STRATA_SPEC_PROB=1` + `STRATA_SPEC_MIN_TEMP=0.7` (Thinking `0.9` = lossless rejection sampling; Answer `0.6` = fast argmax draft) + GPU-integrated EDT/EES inside `sampled_probs_warp`.
+
+### 4.9 Windows 11 25H2 / WDDM 3.2 / ROCm 10.2.0 System Tuning
+- **OS/Driver (Stock-Clocked):** Keep display on Ryzen iGPU (if dGPU connected on Win11 25H2, `OverlayTestMode=5` is deprecated — use `OverlayMinFPS=0`); disable PCIe ASPM (`powercfg ... ASPM 0`) and ULPS (`EnableUlps=0`, stops iGPU-display dGPU deep-sleep TTFT spikes); set `GlobalTimerResolutionRequests=1` + 1 ms timer (eliminates 15.625 ms `os::uSleep` overshoot).
+- **ROCm 10.2.0 Specifics:** `hipStreamCreateWithPriority` is disabled in HIP 7.17.0; `hipBLASLt 1.5.0` decompresses `.dat.zlib` on first run (warm up once); watch for `AsyncEventsLoop` idle 100% CPU bug; A/B test `PAL_ALWAYS_RESIDENT=1`, `PAL_PREPINNED_MEMORY_SIZE`, `HSA_ENABLE_SDMA_GPU_POLL=1`, `HSA_ENABLE_MWAITX=0`, and `hipDeviceScheduleSpin`.
+- **Header Gap:** Fix `rx7800xt_os_mem_guard.hpp` (`ram_zero_ssd_mib` is still Linux `28,160 MiB` instead of Win11 `26,112 MiB`).
+
+### 4.10 Prefill MoE `4,500–5,000+ tok/s` Breakthrough (`moe_fused_iq_q36.cu`, `moe_fused_iq.cu`, `q36_engine.cu`)
+- **Huge Discovery (`moe_fused_iq_q36.cu:130-139`, `q36_engine.cu:2007-2011`):** `native_layer_ext()` ONLY permits `q36_takes_gfx12`, so **`gfx1101` bypasses Fused WMMA MoE on ALL layers** and falls back to scalar `v_dot4`!
+- **5-Step `5,000+ tok/s` Path:**
+  1. **Unlock `native_h11p_kernel<T_IQ3_XXS>` for `gfx1101`** + pass `FQ::p1a_input` + `FQ::want_dm_f16(true)` (**+12–20%**, KLD Gold).
+  2. **2D Expert-Major MALL Swizzle** (`G_p=2..4 × G_fb=4`) + Buffer Resource Descriptors (**+6–12%**, `ΔKLD=0.0`; AMD ROCm Oct 2026 blog measured +64% on `gfx1100`).
+  3. **WMMA Instruction Interleaving + `s_setprio(1/0)` + 128 B `ssign` LUT** (**+8–15%**, `ΔKLD=0.0`; AMD blog measured +27% & VGPR 252→205).
+  4. **XOR LDS (`HLD=64`) + `TP=96` (28.8 KiB < 32 KiB = 2 WG/CU)** vs `wt` double-buffer A/B (**+5–10%**, `ΔKLD=0.0`).
+  5. **Hybrid `nrows < 16` `STRATA_I8_IQ_DOWN` switch + deterministic Gate/Up Split-K (`split_k=2|4`)** (**+3–7%** on small/192K chunks).
+
+---
+
 ## Appendix — Ongoing Investigation Log
 - *2026-12-07 (Round 1 — 10 subagents):* Full ledger, subsystem, and 2025–2026 RDNA 3 SOTA audit archived.
-- *2026-12-07 (Round 2 — 10 subagents):* Deep-dive specs added: CMake `-mllvm` / `strata_pf_own` / `-fno-offload-lto` / `STRATA_HOST_ZEN5` bugs; exact WDDM double-deduction formula & zero-copy MIRA; `<=24 VGPR` Warp-per-Token GPU LoRA; 48K–64K `draft_vocab_ja_code.bin` (`3.24 → 0.33–0.44 ms`); bit-exact `<=72–96 VGPR` MoE `mode 8` with 0-conflict 3-plane SoA LDS; 192–240 HIP verify launch cuts; GDN `uint4×4-RG` DPP + `p16k` `EXP_MODE_DEC=7` & `+166.4 ms` BF16 GEMM root cause; `qsa_pattn` `k8v4` + `fwht256` fusion + zero-sync INT8 indexer + Tier-2 RoPE-64 Octave K3V4; real `pool.cpp` Zen 5 audit; and single-threaded `PleIo::Direct` `+96 ms` root cause + `q4lite` Eager-Verify backport.
+- *2026-12-07 (Round 2 — 10 subagents):* Deep-dive specs added for CMake, WDDM double-deduction/MIRA, `<=24 VGPR` GPU LoRA, 48K–64K `draft_vocab_ja_code.bin`, `<=72–96 VGPR` MoE `mode 8`, verify launch cuts, GDN `uint4×4-RG` DPP + `p16k` gap, QSA/FWHT/Octave K3V4, real `pool.cpp` Zen 5 audit, and PLE `+96 ms` + `q4lite` Eager-Verify backport.
+- *2026-12-07 (Round 3 — 10 subagents, Qwen4-35B-A3B exclusive):* Measured-data forensics (PR #20 `+1.6–2.7 ms` bloat, MTP `Q4_0` fallback, `p16k` bimodal stall, `error 1314`); Dense MMVQ `Q8_PACKED`/`Q6_PACKED` interception bug & unwired `mmvq2`; `STRATA_HC_PERSIST` `gfx1101` no-op & REQ8 persistent HC; 60-CU partial megakernels & `SelfResetParityCounter` L0/L1 TDR bug; 100% VRAM Dual-GGUF `IQ2_S` cold-tail overlay; multi-turn `--serve` HIP blockades & Flide/ReplaySSM; DFlash-2 `draft_tap`/`STRATA_DF2_HIP_GRAPH` bugs + EVICT/SpecRouter; non-greedy `gfx11` sampling bug & `ja_soft_guard` MTP sync; Win11 25H2 MPO/ASPM/ULPS/timer/ROCm 10.2.0 tuning; and `moe_fused_iq_q36.cu` `gfx11` WMMA MoE bypass (**+12–20%+** to `4,500–5,000+ tok/s`).
