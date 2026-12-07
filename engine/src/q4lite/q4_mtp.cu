@@ -1,6 +1,8 @@
 // src/q4lite/q4_mtp.cu - see q4_mtp.hpp.  The MTP layer on plain fp32 weights (BF16 on file, widened at load), the routed experts through KEXP's kernels (the sidecar's own
 // Section 3 / 4, layer_base 0), the attention through q4_attn (own KV cache and indexer state), and the greedy speculative loop.
 #include "q4_mtp.hpp"
+#include "strata/core/phase_sampling.hpp"
+#include "strata/spec/mtp_cum_window.hpp"
 
 #include "q4_attn.hpp"
 #include "q4_glue.hpp"
@@ -10,7 +12,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -28,14 +32,39 @@ bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+// ---- HIP / Wave32 portability & opt-in gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset)
+inline bool mtp_wave32_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q4_MTP_WAVE32");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+
+inline bool is_aligned16(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+// 32-lane sub-wave reduction: exact Wave32 on CUDA & gfx1101, and safe 32-lane partitioned shuffle on Wave64 HIP targets.
+__device__ __forceinline__ float mtp_warp32_reduce_sum(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor(v, o, 32);
+#else
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+#endif
+    return v;
+}
+
 // ---- small kernels
 // out[r][i] = x[r][i] * rsqrt(mean_i x[r][i]^2 + eps) * w[i]   (w = 1 + raw weight; one block per row, any dim)
-__global__ void rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
     __shared__ float sh[32];
     const float* xr = x + static_cast<size_t>(blockIdx.x) * dim;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) acc += xr[i] * xr[i];
-    for (int o = 16; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+    acc = mtp_warp32_reduce_sum(acc);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
     __syncthreads();
     float tot = 0.0f;
@@ -44,22 +73,124 @@ __global__ void rms_rows_kernel(const float* __restrict__ x, const float* __rest
     float* o = out + static_cast<size_t>(blockIdx.x) * dim;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = xr[i] * inv * w[i];
 }
+// Opt-in Wave32 vectorized RMSNorm (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 I/O; single-pass register-cached for dim == 2048 (zero local-array spills).
+__global__ void __launch_bounds__(256) rms_rows_w32_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
+    __shared__ float sh[8];
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.x) * dim);
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    float4* o4 = reinterpret_cast<float4*>(out + static_cast<size_t>(blockIdx.x) * dim);
+    const int dim4 = dim >> 2;
+    if (dim == 2048) {
+        const float4 v0 = x4[threadIdx.x];
+        const float4 v1 = x4[threadIdx.x + 256];
+        float acc = (v0.x * v0.x + v0.y * v0.y) + (v0.z * v0.z + v0.w * v0.w)
+                  + (v1.x * v1.x + v1.y * v1.y) + (v1.z * v1.z + v1.w * v1.w);
+        acc = mtp_warp32_reduce_sum(acc);
+        if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+        __syncthreads();
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sh[i];
+        const float inv = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+        const float4 ww0 = w4[threadIdx.x];
+        const float4 ww1 = w4[threadIdx.x + 256];
+        o4[threadIdx.x] = make_float4(v0.x * inv * ww0.x, v0.y * inv * ww0.y, v0.z * inv * ww0.z, v0.w * inv * ww0.w);
+        o4[threadIdx.x + 256] = make_float4(v1.x * inv * ww1.x, v1.y * inv * ww1.y, v1.z * inv * ww1.z, v1.w * inv * ww1.w);
+        return;
+    }
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < dim4; i += 256) {
+        const float4 v = x4[i];
+        acc += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+    }
+    acc = mtp_warp32_reduce_sum(acc);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += sh[i];
+    const float inv = rsqrtf(tot / static_cast<float>(dim) + eps);
+    for (int i = threadIdx.x; i < dim4; i += 256) {
+        const float4 v = x4[i];
+        const float4 ww = w4[i];
+        o4[i] = make_float4(v.x * inv * ww.x, v.y * inv * ww.y, v.z * inv * ww.z, v.w * inv * ww.w);
+    }
+}
 // R[t][c][d] = h2[t][c][d] + e2[t][d]      grid (ceil(hc*D/256), n)
-__global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
+__global__ void __launch_bounds__(256) add_bcast_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= hc * D) return;
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
-__global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
+// Opt-in Wave32 vectorized broadcast add (STRATA_Q4_MTP_WAVE32=1): removes runtime % D, reuses e2[t][d4] across hc streams, 128-bit float4 I/O.
+__global__ void __launch_bounds__(256) add_bcast_w32_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const int t = blockIdx.y;
+    const float4 ev = reinterpret_cast<const float4*>(e2 + static_cast<size_t>(t) * D)[d4];
+    const size_t t_base = static_cast<size_t>(t) * hc * D;
+    for (int c = 0; c < hc; ++c) {
+        const size_t off = t_base + static_cast<size_t>(c) * D;
+        const float4 hv = reinterpret_cast<const float4*>(h2 + off)[d4];
+        reinterpret_cast<float4*>(R + off)[d4] = make_float4(hv.x + ev.x, hv.y + ev.y, hv.z + ev.z, hv.w + ev.w);
+    }
+}
+__global__ void __launch_bounds__(256) clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
 }
-__global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
+__global__ void __launch_bounds__(32) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
 }
-__global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
+}
+// Opt-in Wave32 vectorized SwiGLU (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 loads/stores, bit-identical math.
+__global__ void __launch_bounds__(256) swiglu_w32_kernel(const float* __restrict__ g, const float* __restrict__ u, int n4, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 gv = reinterpret_cast<const float4*>(g)[i];
+    const float4 uv = reinterpret_cast<const float4*>(u)[i];
+    reinterpret_cast<float4*>(out)[i] = make_float4(
+        gv.x / (1.0f + expf(-gv.x)) * uv.x,
+        gv.y / (1.0f + expf(-gv.y)) * uv.y,
+        gv.z / (1.0f + expf(-gv.z)) * uv.z,
+        gv.w / (1.0f + expf(-gv.w)) * uv.w);
+}
+// Opt-in Wave32 fused hc_down_act + w_up GEMV + hc_mix (STRATA_Q4_MTP_WAVE32=1):
+// 1 Wave32 per output feature d, coalesced reads of w_up along hc_rank, zero LDS bank conflicts on st[256], eliminates u[n, hc*D] global traffic (3 launches -> 1).
+__global__ void __launch_bounds__(256) hc_up_mix_f32_w32_kernel(
+    const float* __restrict__ w_up, const float* __restrict__ t_in, const float* __restrict__ hn,
+    int hc, int D, int hc_rank, float* __restrict__ xout) {
+    __shared__ float st[256];
+    const int tok = blockIdx.y;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    const float* t_row = t_in + static_cast<size_t>(tok) * hc_rank;
+    for (int r = threadIdx.x; r < hc_rank; r += 256) {
+        const float v = t_row[r] * inv_hc;
+        st[r] = v / (1.0f + expf(-v));
+    }
+    __syncthreads();
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 8 + wid;
+    if (d >= D) return;
+    const size_t tok_hd = static_cast<size_t>(tok) * hc * D;
+    float mix = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t row = static_cast<size_t>(c) * D + d;
+        const float* w_row = w_up + row * hc_rank;
+        float uv = 0.0f;
+        for (int r = lane; r < hc_rank; r += 32) uv += w_row[r] * st[r];
+        uv = mtp_warp32_reduce_sum(uv);
+        if (lane == 0) {
+            const float sig = 1.0f / (1.0f + expf(-uv));
+            mix += sig * hn[tok_hd + row];
+        }
+    }
+    if (lane == 0) xout[static_cast<size_t>(tok) * D + d] = mix * inv_hc;
 }
 
 }  // namespace
@@ -120,6 +251,7 @@ struct Q4Mtp::Impl {
     int* d_screen_idx = nullptr;
     int screen_rows = 0;
     bool use_screen = false;
+    bool subset_active = true;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
     int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
@@ -139,9 +271,13 @@ struct Q4Mtp::Impl {
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
         L::gemv_f32(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
-        gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
-        gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
+        if (mtp_wave32_enabled() && c.hc_rank <= 256) {
+            hc_up_mix_f32_w32_kernel<<<dim3((c.D + 7) / 8, n), 256, 0, s>>>(w.up, t, hn, c.hc, c.D, c.hc_rank, xout);
+        } else {
+            gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
+            L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
+            gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
+        }
         if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
     void moe_routed(int n) {
@@ -310,6 +446,24 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
     for (size_t n : fl) total += al(n * 4);
+    const int kv_fmt_was = attn_kv_format();
+    const char* q4_draft_kv_fp16_env = std::getenv("STRATA_DRAFT_KV_FP16");
+    const bool q4_draft_kv_fp16 = (q4_draft_kv_fp16_env != nullptr && q4_draft_kv_fp16_env[0] == '1');
+    struct KvFmtGuard {
+        int prev;
+        bool active;
+        void restore() {
+            if (active) {
+                attn_set_kv_format(prev);
+                active = false;
+            }
+        }
+        ~KvFmtGuard() { restore(); }
+    } kv_fmt_guard{kv_fmt_was, false};
+    if (q4_draft_kv_fp16) {
+        attn_set_kv_format(kKvFp16);
+        kv_fmt_guard.active = true;
+    }
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
     total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(96 * 4);
@@ -322,7 +476,9 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
-    if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
+    const bool ast_ok = attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast);
+    kv_fmt_guard.restore();
+    if (!ast_ok) { err = "MTP attn state"; return false; }
     if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
     I.Rsel = static_cast<float*>(take(HD * 4));
     {
@@ -429,14 +585,27 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     } else {
         L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
     }
+    const bool w32 = mtp_wave32_enabled();
     L::fwht128(E, Ex, n, D, s);
-    rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
+    if (w32 && (D & 3) == 0 && is_aligned16(Ex) && is_aligned16(emb_n1) && is_aligned16(en)) {
+        rms_rows_w32_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
+    } else {
+        rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
+    }
     L::gemv_f32(fc_emb, D, D, en, n, e2, s);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
     sec("embed_fc_emb");
-    rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
+    if (w32 && (HD & 3) == 0 && is_aligned16(d_R) && is_aligned16(hid_n1) && is_aligned16(HN)) {
+        rms_rows_w32_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
+    } else {
+        rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
+    }
     L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
-    add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+    if (w32 && (D & 3) == 0 && is_aligned16(H2) && is_aligned16(e2) && is_aligned16(Rm)) {
+        add_bcast_w32_kernel<<<dim3(((D >> 2) + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+    } else {
+        add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
+    }
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
@@ -463,27 +632,37 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
     L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
     L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
-    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
+    const int n_sh = n * c.I_shared;
+    if (w32 && (n_sh & 3) == 0 && is_aligned16(shg) && is_aligned16(shu) && is_aligned16(sha)) {
+        const int n_sh4 = n_sh >> 2;
+        swiglu_w32_kernel<<<(n_sh4 + 255) / 256, 256, 0, s>>>(shg, shu, n_sh4, sha);
+    } else {
+        swiglu_kernel<<<(n_sh + 255) / 256, 256, 0, s>>>(shg, shu, n_sh, sha);
+    }
     L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
     moe_routed(n);
     sec("moe_routed");
-    gpu::moe_merge(ye, rw, shy, sg, n, c.top_k, D, y, s);
-    gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
+    if (w32) {
+        gpu::moe_merge_inject(ye, rw, shy, sg, raw, n, c.top_k, D, c.hc, Rm, s);
+    } else {
+        gpu::moe_merge(ye, rw, shy, sg, n, c.top_k, D, y, s);
+        gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
+    }
     sec("merge_inject");
     gpu::select_row(Rm, keep_dev, n, HD, Rsel, s);
     if (d_tok_out) {
         // final hyper-connection mixer + the target's lm_head on the selected row
         hc_read(fhc, Rsel, 1, false, x);
         L::fwht128(x, xlast, 1, D, s);
-        if (use_screen && screen_rows > 0) {
+        if (subset_active && use_screen && screen_rows > 0) {
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
             if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
-        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
+        } else if (subset_active && head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
@@ -525,6 +704,7 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
+void Q4Mtp::set_subset_active(bool on) { p_->subset_active = on; }
 
 bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     Impl& I = *p_;
@@ -694,14 +874,15 @@ void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& 
 }
 
 // the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
-void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d) {
+void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d, float eff_temp_override = -1.0f) {
+    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     const float* lg = lg_in;
     if (q.has_penalty() && q.pen_last_n != 0) {
         copy.assign(lg_in, lg_in + V);
         apply_pen(copy.data(), V, q, seq, scratch);
         lg = copy.data();
     }
-    if (q.temperature <= 0.0f) {
+    if (eff_temp <= 0.0f) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
         d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
@@ -719,7 +900,53 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
         d.idx[p] = i;
     }
     double z = 0;
-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
+    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
+    int cut = n;
+    if (q.min_p > 0.0f) {
+        int c2 = 1;
+        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    double acc = 0;
+    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+    double zc = 0;
+    for (int i = 0; i < cut; ++i) zc += d.pr[i];
+    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+    d.n = cut;
+}
+
+void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q, Dist& d, float eff_temp_override = -1.0f) {
+    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
+    const int cnt = row.count;
+    if (eff_temp <= 0.0f) {
+        int best_id = row.ids[0];
+        float best_v = row.vals[0];
+        for (int i = 1; i < cnt; ++i) {
+            const float v = row.vals[i];
+            const int id = row.ids[i];
+            if (v > best_v || (v == best_v && id < best_id)) { best_v = v; best_id = id; }
+        }
+        d.n = 1; d.idx[0] = best_id; d.pr[0] = 1.0;
+        return;
+    }
+    const int K = std::min(std::max(1, q.top_k), 64);
+    float val[64];
+    int n = 0;
+    for (int i = 0; i < cnt; ++i) {
+        const float x = row.vals[i];
+        const int id = row.ids[i];
+        if (n == K && (x < val[n - 1] || (x == val[n - 1] && id >= d.idx[n - 1]))) continue;
+        int p = n < K ? n++ : n - 1;
+        while (p > 0 && (val[p - 1] < x || (val[p - 1] == x && d.idx[p - 1] > id))) {
+            val[p] = val[p - 1];
+            d.idx[p] = d.idx[p - 1];
+            --p;
+        }
+        val[p] = x;
+        d.idx[p] = id;
+    }
+    double z = 0;
+    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
     int cut = n;
     if (q.min_p > 0.0f) {
         int c2 = 1;
@@ -806,7 +1033,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                          const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
     using clk = std::chrono::steady_clock;
     const int K = K_, V = eng_.vocab();
-    const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
+    strata::core::PhaseSamplingState phase = sp.phase_enabled()
+        ? strata::core::PhaseSamplingState::from_params(sp.think_temp, sp.answer_temp, sp.temperature, sp.think_start_id, sp.think_end_id)
+        : strata::core::PhaseSamplingState::from_env();
+    const bool sampled = force_host || sp.needs_host_sampling() || phase.may_sample_stochastic(sp.temperature);
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
@@ -814,9 +1044,22 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
-    if (sampled) win_lg.resize(static_cast<size_t>(maxN) * V);
+    const char* lf_env = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
+    const bool use_gpu_filter = sampled && (lf_env != nullptr && lf_env[0] == '1' && lf_env[1] == '\0') && !(sp.has_penalty() && sp.pen_last_n != 0);
+    float filter_max_temp = std::max(0.0f, sp.temperature);
+    if (phase.enabled) filter_max_temp = std::max(filter_max_temp, std::max(phase.think_temp, phase.answer_temp));
+    const float filter_margin = 20.0f * filter_max_temp;
+    std::vector<gpu::FilteredLogitsRow> win_filt;
+    if (use_gpu_filter) win_filt.resize(static_cast<size_t>(maxN));
+    if (sampled && !use_gpu_filter) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
+    auto adapt_w = strata::spec::AdaptiveDraftWidth::from_env(1, K);
+    auto vocab_guard = strata::spec::AdaptiveDraftVocabGuard::from_env();
+    if (vocab_guard.enabled) {
+        for (int tok : seq) vocab_guard.observe_token(tok);
+        mtp_.set_subset_active(vocab_guard.use_subset_vocab());
+    }
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
@@ -836,12 +1079,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         }
         if (src == kSrcMtp) {
             int use = K;
-            if (host_src && lk_.mtp_tau > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
+            if (lk_.mtp_tau > 0.0f) {   // --mtp-conf / STRATA_MTP_CUM_P: keep drafts while cumulative survival prob >= mtp_tau
                 float cum = 1.0f;
                 use = 0;
                 while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
                 use = std::max(1, use);
                 N = use + 1;
+            }
+            if (adapt_w.enabled) {
+                const int aw = std::min(use, adapt_w.next_draft_len(K));
+                if (aw >= 1 && eng_.window_ok(aw + 1)) { use = aw; N = use + 1; }
             }
             for (int j = 0; j < use; ++j) win[1 + j] = dr_[j];
         }
@@ -859,11 +1106,31 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
         } else {
             if (!eng_.spec_launch(win, N, err, true)) return false;
-            if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+            bool row_filtered = false;
+            if (use_gpu_filter) {
+                if (!eng_.spec_logits_filtered(win_filt.data(), N, filter_margin, err)) return false;
+                bool overflow = false;
+                for (int r = 0; r < N; ++r) {
+                    if (win_filt[r].count <= 0 || win_filt[r].count > gpu::kLogitsFilterCap) { overflow = true; break; }
+                }
+                if (!overflow) {
+                    row_filtered = true;
+                } else {
+                    if (win_lg.size() < static_cast<size_t>(maxN) * V) win_lg.resize(static_cast<size_t>(maxN) * V);
+                    if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+                }
+            } else {
+                if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+            }
+            auto build_row_dist = [&](int row_idx, float eff_t) {
+                if (row_filtered) make_dist_filtered(win_filt[row_idx], sp, dist, eff_t);
+                else make_dist(win_lg.data() + static_cast<size_t>(row_idx) * V, V, sp, hist, copy, scratch, dist, eff_t);
+            };
             // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
             hist = seq;   // penalties see the tokens up to the row's input
+            if (phase.enabled) phase.init_from_prompt(hist);
             for (int j = 0; j < nd; ++j) {
-                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                build_row_dist(j, phase.effective_temp(sp.temperature));
                 const int d = win[1 + j];
                 if (st && src == kSrcMtp) st->tried[j]++;
                 const double u = std::uniform_real_distribution<double>(0, 1)(rng);
@@ -871,13 +1138,14 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (st && src == kSrcMtp) st->accepted[j]++;
                     ++keep;
                     hist.push_back(d);
+                    if (phase.enabled) phase.observe_token(d);
                     continue;
                 }
                 next_tok = dist.draw(rng, d);
                 break;
             }
             if (next_tok < 0) {
-                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+                build_row_dist(nd, phase.effective_temp(sp.temperature));
                 next_tok = dist.draw(rng);
             }
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
@@ -900,7 +1168,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         int produced[17], np = 0;
         for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
         produced[np++] = next_tok;
-        for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
+        if (adapt_w.enabled && src == kSrcMtp) adapt_w.observe_accepted(keep - 1);
+        for (int i = 0; i < np; ++i) {
+            seq.push_back(produced[i]);
+            if (vocab_guard.enabled) vocab_guard.observe_token(produced[i]);
+        }
+        if (vocab_guard.enabled) mtp_.set_subset_active(vocab_guard.use_subset_vocab());
         bool stop = false;
         for (int i = 0; i < np; ++i)
             if (!stop && made < limit) {
