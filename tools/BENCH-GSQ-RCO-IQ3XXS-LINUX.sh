@@ -28,6 +28,7 @@ OUT_DIR="${REPO_ROOT}/bench-results/gsq_rco_iq3xxs_linux_q7"
 PLE_MODE="Both"
 PRESETS=("Baseline")
 MAX_CTX=32768
+MAX_CTX_EXPLICIT=0
 GEN_TOKENS=256
 SPEC_WINDOW=3
 HIP_SAFE_CAP_MIB=15616
@@ -74,7 +75,7 @@ Model & Benchmark Options:
   --fixed-base-dir DIR         Fixed-Baseline KLD reference directory (default: .../base_w9)
   --out-dir DIR                Output directory for logs, logits, and summary JSON
   --ple-mode MODE              Q5_1 | Q8_0 | Both (default: Both)
-  --preset LIST                Comma-separated: Baseline,WaveN2,WaveO,WaveP,WaveQ,LinuxFull,ABMatrix
+  --preset LIST                Comma-separated: Baseline,WaveN2,WaveO,WaveP,WaveQ,LinuxFull,256k_vram_fast,512k_zero_ssd,ABMatrix
   --max-ctx N                  Max context length (default: 32768)
   --gen-tokens N               Tokens to generate per benchmark arm (default: 256)
   --spec-window N              MTP speculative window size (default: 3)
@@ -107,7 +108,7 @@ while [[ $# -gt 0 ]]; do
     --out-dir)              OUT_DIR="$2"; shift 2 ;;
     --ple-mode)             PLE_MODE="$2"; shift 2 ;;
     --preset)               IFS=',' read -r -a PRESETS <<< "$2"; shift 2 ;;
-    --max-ctx)              MAX_CTX="$2"; shift 2 ;;
+    --max-ctx)              MAX_CTX="$2"; MAX_CTX_EXPLICIT=1; shift 2 ;;
     --gen-tokens)           GEN_TOKENS="$2"; shift 2 ;;
     --spec-window)          SPEC_WINDOW="$2"; shift 2 ;;
     --hip-safe-cap-mib)     HIP_SAFE_CAP_MIB="$2"; shift 2 ;;
@@ -125,7 +126,7 @@ case "${PLE_MODE}" in
   *) echo -e "${C_RED}Invalid --ple-mode '${PLE_MODE}'${C_RESET}" >&2; exit 2 ;;
 esac
 
-VALID_PRESETS="Baseline WaveN2 WaveO WaveP WaveQ LinuxFull ABMatrix"
+VALID_PRESETS="Baseline WaveN2 WaveO WaveP WaveQ LinuxFull 256k_vram_fast 512k_zero_ssd ABMatrix"
 ACTIVE_PRESETS=()
 HAS_ABMATRIX=0
 for p in "${PRESETS[@]}"; do
@@ -224,6 +225,7 @@ OPT_IN_WAVE_VARS=(
   STRATA_HIP_GRAPH STRATA_SH_STREAM STRATA_RDNA_Q6K_V2 STRATA_EXP8_DYN_LDS_NT
   STRATA_I8_IQ_DOWN STRATA_NATIVE_ROUTER_256 STRATA_GDN_MMA STRATA_PLE_Q5_1_SIMD
   STRATA_HOST_EXPERT_SPILLOVER_ONLY STRATA_PLE_PREFETCH_OVERLAP STRATA_QWEN4_DRAFT_HEAD2
+  STRATA_KV_ROT STRATA_PF_VRAM_CAP_MIB STRATA_QWEN4_SUBWARP
 )
 
 reset_wave_env() {
@@ -237,6 +239,13 @@ apply_preset_env() {
   local preset="$1"
   reset_wave_env
   USE_NATIVE_HEAD=0
+  PRESET_KV_MODE="int8"
+  PRESET_PLE_IO="direct"
+  PRESET_MAX_CTX="${MAX_CTX}"
+  PRESET_KV_RESIDENT=""
+  PRESET_RAM_NOPIN=0
+  PRESET_USE_GREEDY=1
+  PRESET_EXTRA_ARGS=()
   case "${preset}" in
     Baseline) ;;
     WaveN2)
@@ -274,6 +283,57 @@ apply_preset_env() {
       export STRATA_QWEN4_DRAFT_HEAD2="1"
       USE_NATIVE_HEAD=1
       ;;
+    256k_vram_fast)
+      # Linux 15.5 GiB VRAM-fast 256K context preset (K8V4 + Hadamard rot, 2048 MiB prefill cap, RAM PLE 0-SSD)
+      export STRATA_HIP_SAFE_CAP_MIB="15872"
+      export STRATA_HIP_GRAPH="1"
+      export STRATA_SH_STREAM="1"
+      export STRATA_RDNA_Q6K_V2="1"
+      export STRATA_EXP8_DYN_LDS_NT="1"
+      export STRATA_I8_IQ_DOWN="1"
+      export STRATA_NATIVE_ROUTER_256="1"
+      export STRATA_PLE_Q5_1_SIMD="1"
+      export STRATA_HOST_EXPERT_SPILLOVER_ONLY="1"
+      export STRATA_PLE_PREFETCH_OVERLAP="1"
+      export STRATA_KV_ROT="1"
+      export STRATA_PF_VRAM_CAP_MIB="2048"
+      export STRATA_GDN_MMA="1"
+      export STRATA_QWEN4_SUBWARP="1"
+      export STRATA_QWEN4_DRAFT_HEAD2="1"
+      USE_NATIVE_HEAD=1
+      PRESET_KV_MODE="k8v4"
+      PRESET_PLE_IO="ram"
+      PRESET_RAM_NOPIN=1
+      PRESET_USE_GREEDY=0
+      PRESET_EXTRA_ARGS=(--think-temp 0.9 --answer-temp 0.6)
+      [[ ${MAX_CTX_EXPLICIT} -eq 0 ]] && PRESET_MAX_CTX=262144
+      ;;
+    512k_zero_ssd)
+      # Linux 15.5 GiB VRAM + Host-RAM KV offload 512K context preset (~20.3 GiB / 32 GB RAM, strict 0-SSD)
+      export STRATA_HIP_SAFE_CAP_MIB="15872"
+      export STRATA_HIP_GRAPH="1"
+      export STRATA_SH_STREAM="1"
+      export STRATA_RDNA_Q6K_V2="1"
+      export STRATA_EXP8_DYN_LDS_NT="1"
+      export STRATA_I8_IQ_DOWN="1"
+      export STRATA_NATIVE_ROUTER_256="1"
+      export STRATA_PLE_Q5_1_SIMD="1"
+      export STRATA_HOST_EXPERT_SPILLOVER_ONLY="1"
+      export STRATA_PLE_PREFETCH_OVERLAP="1"
+      export STRATA_KV_ROT="1"
+      export STRATA_PF_VRAM_CAP_MIB="2048"
+      export STRATA_GDN_MMA="1"
+      export STRATA_QWEN4_SUBWARP="1"
+      export STRATA_QWEN4_DRAFT_HEAD2="1"
+      USE_NATIVE_HEAD=1
+      PRESET_KV_MODE="k8v4"
+      PRESET_PLE_IO="ram"
+      PRESET_KV_RESIDENT="32768"
+      PRESET_RAM_NOPIN=1
+      PRESET_USE_GREEDY=0
+      PRESET_EXTRA_ARGS=(--think-temp 0.9 --answer-temp 0.6)
+      [[ ${MAX_CTX_EXPLICIT} -eq 0 ]] && PRESET_MAX_CTX=524288
+      ;;
   esac
 }
 
@@ -283,23 +343,28 @@ invoke_gsq_arm() {
 
   apply_base_env
   apply_preset_env "${preset_name}"
-  if [[ "${ram_nopin}" == "1" ]]; then
+  if [[ "${ram_nopin}" == "1" || "${PRESET_RAM_NOPIN}" == "1" ]]; then
     export STRATA_PLE_RAM_NOPIN="1"
     export STRATA_STRICT_ZERO_SSD="1"
   fi
 
   local args=(
     --native "${MODEL_SHARD1}" --ple-gguf "${ple_path}"
-    --ple-io direct --ple-row-cache "${row_cache_rows}" --ple-inflight 256
-    --kv int8 --kv-grow --expert-cache auto --expert-cache-per-layer
-    --vram-reserve-mib "${VRAM_RESERVE_MIB}" --max-context "${MAX_CTX}" --stage-timing
+    --ple-io "${PRESET_PLE_IO}" --ple-row-cache "${row_cache_rows}" --ple-inflight 256
+    --kv "${PRESET_KV_MODE}" --kv-grow --expert-cache auto --expert-cache-per-layer
+    --vram-reserve-mib "${VRAM_RESERVE_MIB}" --max-context "${PRESET_MAX_CTX}" --stage-timing
   )
+  [[ -n "${PRESET_KV_RESIDENT}" ]] && args+=(--kv-resident "${PRESET_KV_RESIDENT}")
   [[ -n "${MTP_PACKED_PATH}" ]] && args+=(--mtp "${MTP_PACKED_PATH}" --spec "${SPEC_WINDOW}")
   [[ ${USE_NATIVE_HEAD} -eq 1 && -n "${NATIVE_HEAD_GGUF}" ]] && args+=(--stream-token --native-head-gguf "${NATIVE_HEAD_GGUF}")
   if [[ -n "${dump_logits_path}" ]]; then
     args+=(--max-new 1 --greedy --dump-logits "${dump_logits_path}" --prompt "${prompt_text}")
   else
-    args+=(--max-new "${GEN_TOKENS}" --greedy --prompt "${prompt_text}")
+    if [[ ${PRESET_USE_GREEDY} -eq 1 ]]; then
+      args+=(--max-new "${GEN_TOKENS}" --greedy --prompt "${prompt_text}")
+    else
+      args+=(--max-new "${GEN_TOKENS}" "${PRESET_EXTRA_ARGS[@]}" --prompt "${prompt_text}")
+    fi
   fi
 
   local log_file="${OUT_DIR}/${arm_name}.log"

@@ -35,14 +35,46 @@ chmod +x tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh
 ./tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh --build --ple-mode Q5_1 --preset LinuxFull --use-full-ram-ple
 ```
 
-## 3. Windows 11 (ROCm 10.2) ハード不変条件 & ベンチマーク
+## 3. 256K VRAM-Fast & 512K Zero-SSD 長文脈運用ガイド（Linux 15.5 GiB VRAM / 32 GB RAM）
+
+Qwen4-35B-A3B（40 層 = 30 GDN + 10 QSA、2 KV heads、`head_dim=256`）のハイブリッド `K8V4`（`816 B/cell/layer` = `8,160 B/tok`）と `Q5_1` PLE（14.31 GiB）を組み合わせることで、**16 GB VRAM / 32 GB RAM のまま NVMe スワップ一切なし（厳密 0-SSD）**で 256K 全量 VRAM-Fast および 512K Host-RAM KV オフロード運用が可能です。
+
+### 3.1 プリセット実行コマンド
+
+```bash
+# 256K VRAM-Fast（全量 256K K8V4 KV を Linux 15.5 GiB VRAM に常駐 + RAM PLE 0-SSD）
+./tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh --ple-mode Q5_1 --preset 256k_vram_fast
+
+# 512K Zero-SSD（32K VRAM アクティブ窓 + 512K K8V4 KV を Host RAM にオフロード、20.3 GiB / 32 GB RAM・0-SSD）
+./tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh --ple-mode Q5_1 --preset 512k_zero_ssd
+```
+
+- **`256k_vram_fast` 主要スイッチ**: `STRATA_HIP_SAFE_CAP_MIB=15872`（15.5 GiB）、`--kv k8v4`、`STRATA_KV_ROT=1`（Hadamard 回転）、`STRATA_PF_VRAM_CAP_MIB=2048`、`STRATA_GDN_MMA=1`、`STRATA_QWEN4_SUBWARP=1`、`STRATA_QWEN4_DRAFT_HEAD2=1`、`--think-temp 0.9 --answer-temp 0.6`、`--ple-io ram`（`STRATA_PLE_RAM_NOPIN=1` + `STRATA_STRICT_ZERO_SSD=1`）。
+- **`512k_zero_ssd` 追加スイッチ**: 上記に加え `--max-context 524288 --kv-resident 32768` で 512K KV（3.98 GiB）を Host RAM にオフロードし、VRAM 側の KV 窓を 255 MiB（0.25 GiB）へ圧縮してエキスパートキャッシュヒット率を維持します。
+
+### 3.2 正確なメモリバジェット表（GSQ-RCO `IQ3_XXS` + `Q5_1` PLE + `K8V4`）
+
+| コンポーネント | `256k_vram_fast` (262,144 tok) | `512k_zero_ssd` (524,288 tok) | 算出根拠・備考 |
+|---|---:|---:|---|
+| **VRAM: Dense / Shared / Embd / Head / MTP** | `2.05 GiB` | `2.05 GiB` | 常駐重み（`blk.40` `Q4_K` MTP 含む；ja-kit 併用時は `+0.39 GiB`） |
+| **VRAM: K8V4 KV キャッシュ** | **`1.99 GiB`** (`2,040 MiB`) | **`0.25 GiB`** (`255 MiB`) | `816 B/cell × 10 QSA 層`（256K 全量 VRAM / 512K は `--kv-resident 32768` 窓） |
+| **VRAM: QSA Indexer + GDN 状態** | `0.35 GiB` (`352 MiB`) | `0.66 GiB` (`672 MiB`) | FP32 Indexer `512 B/4-tok block × 10 層`（`320` / `640 MiB`）+ 30 GDN 状態 `32 MiB` |
+| **VRAM: Prefill / HIP Graph 作業領域** | `≤ 2.00 GiB`（Decode `~0.40 GiB`） | `≤ 2.00 GiB`（Decode `~0.40 GiB`） | `STRATA_PF_VRAM_CAP_MIB=2048` でプリフィル上限を厳格固定 |
+| **VRAM: Routed Expert キャッシュ** | **`9.11 GiB`**（Decode 時最大 `10.71 GiB`） | **`10.54 GiB`**（Decode 時最大 `12.14 GiB`） | 全 12.42 GiB 中 `73〜86%`（256K）/ `85〜97%`（512K）を VRAM 常駐 |
+| **VRAM 合計（Linux 実効上限 `15.50 GiB`）** | **`15.50 GiB`** (`≤ 15,872 MiB`) | **`15.50 GiB`** (`≤ 15,872 MiB`) | `--vram-reserve-mib 512` 準拠・OOM ゼロ |
+| **Host RAM: `Q5_1` PLE テーブル** | `14.31 GiB` (`15.36 GB`) | `14.31 GiB` (`15.36 GB`) | `--ple-io ram` + `STRATA_PLE_RAM_NOPIN=1`（SSD 読込ゼロ） |
+| **Host RAM: K8V4 KV オフロード** | `0.00 GiB` | **`3.98 GiB`** (`4,080 MiB`) | 512K 全量 `524,288 × 816 B × 10 層`（非ピン留めページ可能 RAM） |
+| **Host RAM: Expert Spillover + ランタイム** | `~2.20〜3.80 GiB` | **`~2.01 GiB`**（Spill `~1.50` + DMA/RT `~0.51`） | `STRATA_HOST_EXPERT_SPILLOVER_ONLY=1` により溢れ分のみ保持 |
+| **Host RAM 合計（32.0 GiB DDR5）** | **`~16.5〜18.1 GiB`**（残 `~13.9〜15.5 GiB`） | **`20.30 GiB`**（残 **`11.70 GiB`**） | **厳密 0-SSD**（NVMe スワップ / ページフォールト退避ゼロ） |
+
+## 4. Windows 11 (ROCm 10.2) ハード不変条件 & ベンチマーク
 
 - **必須不変条件**: `GPU_MAX_HW_QUEUES` 未設定、`STRATA_HIP_GRAPH=0`、`STRATA_HIP_SAFE_CAP_MIB=14848`、`STRATA_WDDM_MARGIN_MIB=1024`（または `STRATA_WDDM_ANTI_SAWTOOTH=1`）、`STRATA_PREFILL_CPU_SHARE=0`、`STRATA_PLE_AUTO_RAM=0`、`STRATA_ARENA_RAM_FALLBACK=0`。
 - 一括 A/B 検証: `tools/BENCH-GSQ-RCO-IQ3XXS-WIN11.ps1 -PleMode Q5_1 -Preset ABMatrix`
 
-## 4. Complete Opt-In Flag Reference（全デフォルト OFF・ΔKLD = 0）
+## 5. Complete Opt-In Flag Reference（全デフォルト OFF・ΔKLD = 0）
 
-| 環境変数 | 対象 OS | 機能概要 |
+| 環境変数 / CMake / CLI | 対象 OS | 機能概要 |
 |---|---|---|
 | `STRATA_WDDM_ANTI_SAWTOOTH` | **Win11 専用** | 単一マージン `768 MiB` + `WddmDxgiReclaimTracker` で `~1.75 GiB` VRAM 回収 |
 | `STRATA_PLE_Q5_1_SIMD` | Win / Linux | Zen 5 AVX-512F / AVX2 `Q5_1` PLE 逆量子化 |
@@ -52,5 +84,10 @@ chmod +x tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh
 | `STRATA_I8_IQ_DOWN` | Win / Linux | i-quant down 射影（`IQ3_XXS` 等）の int8 プリフィルカーネル化 |
 | `STRATA_NATIVE_ROUTER_256` | Win / Linux | 256×8 バッチ化ネイティブルーター（`-240` launches/step @ `T=4`） |
 | `STRATA_GDN_MMA` | Win / Linux | Wave32 BF16→FP32 16×16×16 WMMA チャンク化 GDN プリフィル |
+| `STRATA_KV_ROT` | Win / Linux | `K8V4` / `INT8` KV キャッシュへの Hadamard 回転適用 |
+| `STRATA_PF_VRAM_CAP_MIB` | Win / Linux | プリフィル作業領域の VRAM 上限キャップ（例: `2048` MiB） |
+| `STRATA_QWEN4_SUBWARP` | Win / Linux | Qwen4 向けサブワープ分割カーネル最適化 |
+| `STRATA_QWEN4_DRAFT_HEAD2` | Win / Linux | Qwen4 MTP ドラフトヘッド 2-way 最適化 |
+| `-DSTRATA_IQ3_SWAR_NEG=ON` | CMake (GPU) | PR #8517 SWAR 符号反転（`IQ3_XXS` / `IQ3_S` デクォント最適化） |
 | `STRATA_LM_HEAD_LORA_PATH` | Win / Linux | `.lhl` 形式 `output.weight` LoRA（LPFchan 等）の適用 |
 | `--script-ban-file PATH` | Win / Linux | 静的 `-inf` `logit_bias` による `0.00 ms` 外国字混入ガード |

@@ -11,6 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_OCTAVE_HD __host__ __device__ __forceinline__
+#else
+#define STRATA_OCTAVE_HD inline
+#endif
+
 namespace strata {
 namespace kernels {
 namespace octave_gfx1101 {
@@ -132,13 +138,11 @@ inline bool is_octave_rdna3_arch_supported(const char* gcn_arch_name) {
            std::strncmp(gcn_arch_name, "gfx1101", 7) == 0;
 }
 
-// Single-instruction v_perm_b32 on RDNA 3 (gfx1100/gfx1101) with bit-exact host emulation
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__))
-__device__ __forceinline__ uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
+// Single-instruction v_perm_b32 on AMDGCN device with bit-exact host/CUDA emulation
+STRATA_OCTAVE_HD uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
+#if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_perm(hi, lo, sel);
-}
 #else
-inline uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
     uint32_t out = 0;
     for (int i = 0; i < 4; ++i) {
         uint32_t s = (sel >> (8 * i)) & 0xFFu;
@@ -153,20 +157,65 @@ inline uint32_t perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
         out |= (static_cast<uint32_t>(byte_val) << (8 * i));
     }
     return out;
-}
 #endif
+}
 
 // Unpack 4 packed 3-bit codes (each in a byte of `codes`, range 0..7) via 1 v_perm_b32
-inline uint32_t unpack_lut3_4x(uint32_t codes_4bytes) {
+STRATA_OCTAVE_HD uint32_t unpack_lut3_4x(uint32_t codes_4bytes) {
     return perm_b32(kLut3Hi, kLut3Lo, codes_4bytes & 0x07070707u);
 }
 
 // Unpack 4 packed 4-bit codes (each in a byte of `codes`, range 0..15) via 2 v_perm_b32
-inline uint32_t unpack_lut4_4x(uint32_t codes_4bytes) {
+STRATA_OCTAVE_HD uint32_t unpack_lut4_4x(uint32_t codes_4bytes) {
     uint32_t lo = perm_b32(kLut4_1, kLut4_0, codes_4bytes & 0x07070707u);
     uint32_t hi = perm_b32(kLut4_3, kLut4_2, codes_4bytes & 0x07070707u);
     uint32_t m  = ((codes_4bytes >> 3) & 0x01010101u) * 0xFFu;
     return (hi & m) | (lo & ~m);
+}
+
+// Host+device safe 4-bit Gaussian Lloyd-Max codebook & threshold helpers (mirrors kLut4/kThr4)
+STRATA_OCTAVE_HD int8_t lut4_val(uint8_t code) {
+    return static_cast<int8_t>(unpack_lut4_4x(static_cast<uint32_t>(code & 0x0Fu)) & 0xFFu);
+}
+
+STRATA_OCTAVE_HD float thr4_val(int k) {
+    switch (k) {
+        case 0:  return -110.5f;
+        case 1:  return  -84.5f;
+        case 2:  return  -66.0f;
+        case 3:  return  -50.5f;
+        case 4:  return  -36.5f;
+        case 5:  return  -24.0f;
+        case 6:  return  -12.0f;
+        case 7:  return    0.0f;
+        case 8:  return   12.0f;
+        case 9:  return   24.0f;
+        case 10: return   36.5f;
+        case 11: return   50.5f;
+        case 12: return   66.0f;
+        case 13: return   84.5f;
+        default: return  110.5f;
+    }
+}
+
+STRATA_OCTAVE_HD uint8_t quantize_lut4_code(float y) {
+    uint8_t c = 0u;
+    c += (y > -110.5f) ? 1u : 0u;
+    c += (y >  -84.5f) ? 1u : 0u;
+    c += (y >  -66.0f) ? 1u : 0u;
+    c += (y >  -50.5f) ? 1u : 0u;
+    c += (y >  -36.5f) ? 1u : 0u;
+    c += (y >  -24.0f) ? 1u : 0u;
+    c += (y >  -12.0f) ? 1u : 0u;
+    c += (y >    0.0f) ? 1u : 0u;
+    c += (y >   12.0f) ? 1u : 0u;
+    c += (y >   24.0f) ? 1u : 0u;
+    c += (y >   36.5f) ? 1u : 0u;
+    c += (y >   50.5f) ? 1u : 0u;
+    c += (y >   66.0f) ? 1u : 0u;
+    c += (y >   84.5f) ? 1u : 0u;
+    c += (y >  110.5f) ? 1u : 0u;
+    return c;
 }
 
 // Orthogonal Normalized Fast Walsh-Hadamard Transform in-place (N must be power of 2: 64 or 256)
