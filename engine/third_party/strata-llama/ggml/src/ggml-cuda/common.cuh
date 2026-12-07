@@ -1715,3 +1715,23 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
+
+// Shared opt-in Gemma 4 env flag helper (strictly default OFF; Delta-KLD = 0.0 when unset).
+static inline bool strata_gemma4_env_flag_is_one(const char* name) noexcept {
+    if (name == nullptr) {
+        return false;
+    }
+#if defined(_WIN32) && defined(_MSC_VER)
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) {
+        return false;
+    }
+    const bool on = (buf[0] == '1' && buf[1] == '\0');
+    std::free(buf);
+    return on;
+#else
+    const char* env = std::getenv(name);
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+#endif
+}
