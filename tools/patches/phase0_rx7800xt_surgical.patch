@@ -12,7 +12,7 @@ index 0b378df..78d0777 100644
  import pathlib
  import sys
  import threading
-@@ -159,6 +161,16 @@ def pre_tokenizer_kind(pre) -> str | None:
+@@ -171,6 +173,16 @@ def pre_tokenizer_kind(pre) -> str | None:
      return None
  
  
@@ -28,8 +28,8 @@ index 0b378df..78d0777 100644
 +
  class Tokenizer:
      def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
-@@ -247,6 +259,8 @@ class Tokenizer:
+                  pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None):
+@@ -266,6 +278,8 @@ class Tokenizer:
          self._bytes_cache: dict[int, bytes] = {}
          # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
          self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
@@ -38,7 +38,7 @@ index 0b378df..78d0777 100644
  
      @staticmethod
      def _alt(literals: list[str]):
-@@ -340,7 +354,7 @@ class Tokenizer:
+@@ -362,7 +376,7 @@ class Tokenizer:
              parts[best:best + 2] = [parts[best] + parts[best + 1]]
          return parts
  
@@ -47,7 +47,7 @@ index 0b378df..78d0777 100644
  
      def _bpe_heap(self, word: str) -> list[str]:
          """_bpe's result in O(n log n): the symbols as a linked list, every adjacent pair with a rank in a heap
-@@ -348,7 +362,6 @@ class Tokenizer:
+@@ -370,7 +384,6 @@ class Tokenizer:
          scan picks (its strict `<` keeps the leftmost of equal ranks), and a symbol's position is where it starts
          in the word, which only its left neighbour's merge can change - so a popped pair whose two symbols are
          no longer the ones it was pushed with is stale and skipped."""
@@ -347,7 +347,7 @@ diff --git a/app/host/src/lib/store.ts b/app/host/src/lib/store.ts
 index a99f42b..596ff15 100644
 --- a/app/host/src/lib/store.ts
 +++ b/app/host/src/lib/store.ts
-@@ -2405,18 +2405,36 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
+@@ -2423,18 +2423,36 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
       and ran out of memory. The pieces are gathered and applied together about ten times a second; any other frame, the end and a failure
       apply what is waiting first, so the order the person sees is the order it was written. */
    const waiting: ['reasoning' | 'delta', string][] = [];

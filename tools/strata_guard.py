@@ -56,7 +56,16 @@ WINDOWS_PATH_FLAGS: tuple[str, ...] = (
     "--model-path",
     "--native",
     "--native-dense-gguf",
+    "--native-head-gguf",
+    "--ple-gguf",
     "--mtp",
+    "--mtp-sidecar",
+    "--mtp-draft-vocab",
+    "--draft-vocab",
+    "--draft-model",
+    "--pack",
+    "--mmproj",
+    "--lora",
     "--data-dir",
 )
 PLE_NON_PATH_FLAGS: frozenset[str] = frozenset({"--ple-io"})
@@ -428,23 +437,45 @@ def run_preflight(
             )
         )
 
-    stoch_tau_raw = env_map.get("STRATA_MTP_STOCH_TAU")
-    if stoch_tau_raw and stoch_tau_raw.strip():
-        try:
-            stoch_tau_val = float(stoch_tau_raw)
-        except ValueError:
-            stoch_tau_val = -1.0
-        if stoch_tau_val > 0.0 and env_map.get("STRATA_SPEC_PROB") == "1":
-            gate_val = (env_map.get("STRATA_SPEC_PROB_GATE") or "").strip().lower()
-            checks.append(
-                CheckResult(
-                    "STRATA_MTP_STOCH_TAU",
-                    "PASS" if gate_val == "top" else "FAIL",
-                    f"STRATA_MTP_STOCH_TAU={stoch_tau_val:g} with STRATA_SPEC_PROB_GATE={gate_val!r} (PR #8737 requires 'top' for ΔKLD=0.0)",
-                    gate_val,
-                    "top",
+    for tau_key in ("STRATA_MTP_STOCH_TAU", "STRATA_MTP_CONF_TAU"):
+        tau_raw = env_map.get(tau_key)
+        if tau_raw and tau_raw.strip():
+            try:
+                tau_val = float(tau_raw)
+            except ValueError:
+                tau_val = -1.0
+            if not (0.0 <= tau_val <= 1.0):
+                checks.append(
+                    CheckResult(
+                        tau_key,
+                        "FAIL",
+                        f"{tau_key}={tau_raw!r} must be a float in [0.0, 1.0] (PR #8737)",
+                        tau_raw,
+                        "[0.0, 1.0]",
+                    )
                 )
+            elif tau_val > 0.0 and env_map.get("STRATA_SPEC_PROB") == "1":
+                gate_val = (env_map.get("STRATA_SPEC_PROB_GATE") or "").strip().lower()
+                checks.append(
+                    CheckResult(
+                        tau_key,
+                        "PASS" if gate_val == "top" else "FAIL",
+                        f"{tau_key}={tau_val:g} with STRATA_SPEC_PROB_GATE={gate_val!r} (PR #8737 requires 'top' for ΔKLD=0.0)",
+                        gate_val,
+                        "top",
+                    )
+                )
+
+    if env_map.get("STRATA_MTP_2TIER_VOCAB") == "1" and env_map.get("STRATA_MTP_Q8_SM60") == "1":
+        checks.append(
+            CheckResult(
+                "STRATA_MTP_2TIER_VOCAB",
+                "FAIL",
+                "STRATA_MTP_2TIER_VOCAB=1 is disabled when STRATA_MTP_Q8_SM60=1 (PR #8737 mtp.cpp:1168)",
+                {"STRATA_MTP_2TIER_VOCAB": "1", "STRATA_MTP_Q8_SM60": "1"},
+                "STRATA_MTP_Q8_SM60 unset/0",
             )
+        )
 
     def _check_max(name: str, val: float | None, limit: float, unit: str) -> None:
         if val is None:
@@ -859,11 +890,12 @@ def check_custom_label_prepared_isolation(
     slug = _sanitize_label_slug(label)
     raw_data_dir = flags.get("--data-dir", "").strip()
 
-    for path_flag in ("--model", "--native", "--native-dense-gguf"):
+    effective_slug = slug or hashlib.sha256(label.encode("utf-8")).hexdigest()[:8]
+    for path_flag in ("--model", "--native", "--native-dense-gguf", "--ple-gguf", "--native-head-gguf"):
         pval = flags.get(path_flag, "").strip()
         if pval:
             m = _PREPARED_SEG_RE.search(pval)
-            if m and slug and slug not in m.group(1).lower():
+            if m and effective_slug not in m.group(1).lower():
                 return CheckResult(
                     "custom-label-prepared-isolation",
                     "FAIL",
@@ -892,13 +924,14 @@ def check_custom_label_prepared_isolation(
         )
 
     parts = [p.lower() for p in re.split(r"[\\/]+", norm_data) if p]
-    if not (bool(slug) and any(slug in part for part in parts)):
+    slug_re = re.compile(rf"(?:^|[^a-z0-9]){re.escape(effective_slug)}(?:$|[^a-z0-9])")
+    if not any(slug_re.search(part) for part in parts):
         return CheckResult(
             "custom-label-prepared-isolation",
             "FAIL",
-            f"--custom-label {label!r} uses --data-dir {raw_data_dir!r} without label slug {slug!r} in path (Issue #8719)",
+            f"--custom-label {label!r} uses --data-dir {raw_data_dir!r} without isolated label token {effective_slug!r} in path (Issue #8719)",
             {"--custom-label": label, "--data-dir": raw_data_dir},
-            f"--data-dir path containing {slug!r}",
+            f"--data-dir path containing {effective_slug!r}",
         )
 
     return CheckResult(
@@ -949,8 +982,18 @@ def audit_launch_args(
             checks.append(CheckResult("--conversation-cache-min-free-mib", "FAIL", f"Invalid number for --conversation-cache-min-free-mib: {raw_min_free!r}", raw_min_free, f">= {MIN_CONVERSATION_CACHE_FREE_MIB}"))
 
     if kind == "strata-q4-lite":
+        draft_vocab_path = (flags.get("--draft-vocab") or flags.get("--mtp-draft-vocab") or "").strip()
         raw_mtp_vocab = flags.get("--mtp-vocab")
-        if raw_mtp_vocab is None or raw_mtp_vocab == "":
+        if draft_vocab_path:
+            if "--mtp-screen" in flags:
+                checks.append(CheckResult("--draft-vocab", "FAIL", "PR #8282: --draft-vocab/--mtp-draft-vocab cannot be combined with --mtp-screen (exits 2)", draft_vocab_path, "no --mtp-screen"))
+            else:
+                embed_host = flags.get("--embed-host", "").strip().lower()
+                if embed_host != "off":
+                    checks.append(CheckResult("--embed-host", "FAIL", "PR #8282: <20 GiB GPUs (RX 7800 XT 14.50 GiB) require '--embed-host off' with --draft-vocab to avoid clamping tokens >= 65536", embed_host or "<default-on>", "off"))
+                else:
+                    checks.append(CheckResult("--draft-vocab", "PASS", f"Sparse --draft-vocab={draft_vocab_path!r} with --embed-host off", draft_vocab_path, "valid --draft-vocab"))
+        elif raw_mtp_vocab is None or raw_mtp_vocab == "":
             checks.append(CheckResult("--mtp-vocab", "FAIL", "Missing --mtp-vocab 0 (default 65536 cuts off Japanese BPE tokens >= 65536)", None, Q4_LITE_MTP_VOCAB_REQUIRED))
         else:
             try:
