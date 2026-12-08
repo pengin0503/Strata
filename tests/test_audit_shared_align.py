@@ -15,22 +15,25 @@ class TestAuditSharedAlign(unittest.TestCase):
         src_p0 = """
         __global__ void k() {
             __shared__ float smem[256];
+            extern __shared__ uint32_t dyn[];
             float4 v = reinterpret_cast<float4*>(smem)[0];
         }
         """
         f0 = ASA.audit_source_text(src_p0, filename="rdna_mmvq.cu")
-        self.assertEqual(len(f0), 1)
+        self.assertEqual(len(f0), 2)
         self.assertEqual(f0[0].severity, "P0")
         self.assertIn("__align__(16)", f0[0].suggestion)
+        self.assertTrue(f0[1].suggestion.startswith("extern __shared__ __align__(16)"))
 
         src_clean = """
         __global__ void k() {
             __shared__ __align__(16) float smem[256];
             alignas(16) __shared__ int idx[64];
+            __shared__ int s_x[16][8] __attribute__((aligned(16)));
             float4 v = reinterpret_cast<float4*>(smem)[0];
         }
         """
-        self.assertEqual(ASA.audit_source_text(src_clean, filename="rdna_mmvq.cu"), [])
+        self.assertEqual(ASA.audit_source_text(src_clean, filename="hip_unsloth_wmma.cu"), [])
 
         src_p1 = """
         __global__ void k() {

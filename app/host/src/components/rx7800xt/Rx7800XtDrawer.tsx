@@ -8,6 +8,15 @@ type DrawerTab = 'health' | 'tune' | 'tools';
 
 interface ProfileItem { id: string; name: string; active?: boolean; }
 interface ProfilesResponse { activeId?: string; profiles: ProfileItem[]; }
+interface TelemetryResponse {
+  source?: string;
+  tbp_watts?: number | null;
+  t_mem_c?: number | null;
+  vram_global_used_mib?: number | null;
+  dxgi_budget_mib?: number | null;
+  ladder_state?: string;
+  session_jpy?: number;
+}
 
 function pillTone(level?: Rx7800XtHealthLevel): 'accent' | 'warn' | 'danger' | 'plain' {
   if (level === 'GREEN') return 'accent';
@@ -50,6 +59,7 @@ export function Rx7800XtDrawer({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [profiles, setProfiles] = useState<ProfilesResponse | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryResponse | null>(null);
 
   const loadProfiles = useCallback(async () => {
     try {
@@ -59,12 +69,21 @@ export function Rx7800XtDrawer({
     }
   }, []);
 
+  const loadTelemetry = useCallback(async () => {
+    try {
+      setTelemetry(await api.get<TelemetryResponse>('/api/rx7800xt/telemetry'));
+    } catch {
+      setTelemetry(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     setNotice('');
     setError('');
+    if (tab === 'health') void loadTelemetry();
     if (tab === 'tools') void loadProfiles();
-  }, [open, tab, loadProfiles]);
+  }, [open, tab, loadProfiles, loadTelemetry]);
 
   async function runAction(fn: () => Promise<void>, okMessage: string) {
     if (busy) return;
@@ -91,7 +110,7 @@ export function Rx7800XtDrawer({
       headerActions={<Pill tone={pillTone(health?.level)} dot>{levelText(health?.level)}</Pill>}
       actions={
         <>
-          <Btn size="sm" icon="refresh" disabled={busy} onClick={() => { onRefreshHealth(); if (tab === 'tools') void loadProfiles(); }}>{ja.refresh}</Btn>
+          <Btn size="sm" icon="refresh" disabled={busy} onClick={() => { onRefreshHealth(); if (tab === 'health') void loadTelemetry(); if (tab === 'tools') void loadProfiles(); }}>{ja.refresh}</Btn>
           <Btn variant="primary" onClick={onClose}>{ja.close}</Btn>
         </>
       }
@@ -119,8 +138,11 @@ export function Rx7800XtDrawer({
                   <MetricRow label={ja.metricVram} value={health?.vramUsedGib !== undefined ? `${health.vramUsedGib.toFixed(2)} / ${(health.vramBudgetGib ?? 14.5).toFixed(2)} GiB` : '—'} />
                   <MetricRow label={ja.metricZeroSsd} value={health?.zeroSsdOk === false ? ja.metricZeroSsdWarn : ja.metricZeroSsdOk} />
                   <MetricRow label={ja.metricSdma} value={health?.sdmaInflight ? ja.metricSdmaBusy.replace('{0}', String(health.sdmaInflight)) : ja.metricSdmaSafe} />
-                  <MetricRow label={ja.metricTmem} value={health?.tMemC != null ? `${health.tMemC.toFixed(1)} °C` : '—'} />
+                  <MetricRow label={ja.metricTmem} value={health?.tMemC != null ? `${health.tMemC.toFixed(1)} °C` : telemetry?.t_mem_c != null ? `${telemetry.t_mem_c.toFixed(1)} °C` : '—'} />
+                  <MetricRow label={ja.metricTbp} value={telemetry?.tbp_watts != null ? `${telemetry.tbp_watts.toFixed(0)} W` : '—'} />
                   <MetricRow label={ja.metricCost} value={health?.jpyPer1MOut !== undefined ? ja.metricCostUnit.replace('{0}', health.jpyPer1MOut.toFixed(1)) : '—'} />
+                  <MetricRow label={ja.metricSessionJpy} value={telemetry?.session_jpy != null ? `${telemetry.session_jpy.toFixed(2)} 円` : '—'} />
+                  <MetricRow label={ja.metricTelemetrySource} value={telemetry?.source ?? '—'} />
                 </div>
               </Panel>
               <Panel pad>
@@ -165,6 +187,11 @@ export function Rx7800XtDrawer({
               </Panel>
               <Panel pad>
                 <PanelHead title={ja.addonsTitle} sub={ja.addonsSub} icon="sparkles" />
+                <div className="row" style={{ gap: 8, marginTop: 10 }}>
+                  <Btn size="sm" variant="primary" disabled={busy} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/start', {}); }, ja.voiceStart)}>{ja.voiceStart}</Btn>
+                  <Btn size="sm" disabled={busy} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/barge-in', {}); }, ja.voiceBargeIn)}>{ja.voiceBargeIn}</Btn>
+                  <Btn size="sm" disabled={busy} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/stop', {}); }, ja.voiceStop)}>{ja.voiceStop}</Btn>
+                </div>
               </Panel>
             </>
           ) : null}

@@ -1,37 +1,54 @@
-# Round 24 K8V4 Host Unstage CP-DMA Fix (engine/src/prefill/prefill.cpp)
-# Unlocks 16 GB/s CP-DMA path for K8V4 host KV mirror (+6% to +40% 64K/256K prefill).
-# ΔKLD = 0.0 (identical bit-for-bit KV cache contents; transport path fix only).
-#
-# Target: Niko1221/Strata@7f7dda38 (engine/src/prefill/prefill.cpp L5776/5794 & L10237/10255)
-# Requires PAL_DISABLE_SDMA=1 for full CP-DMA throughput on Win11 WDDM.
-
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index bee1e17..68ca46e 100644
 --- a/engine/src/prefill/prefill.cpp
 +++ b/engine/src/prefill/prefill.cpp
-@@ -5773,23 +5773,23 @@
--    const bool mirror = st.host.present();
-+    const bool mirror = !host_by_dma && st.host.present();
-     if (mirror) {
-         kv_mirror_sync_to_host(st, layer, pos0, n_tok);
-     } else {
--        if (host_by_dma) {
--            kv_unstage_to_host(st, layer, pos0, n_tok, stream);
--        }
-+        // Non-mirror path handled below so DMA unstage runs unconditionally when host_by_dma is true.
-+    }
-+    if (host_by_dma) {
-+        kv_unstage_to_host(st, layer, pos0, n_tok, stream);
-     }
-@@ -10234,23 +10234,23 @@
--    const bool mirror = st.host.present();
-+    const bool mirror = !host_by_dma && st.host.present();
-     if (mirror) {
-         kv_mirror_sync_to_host(st, layer, pos0, n_tok);
-     } else {
--        if (host_by_dma) {
--            kv_unstage_to_host(st, layer, pos0, n_tok, stream);
--        }
-+        // Non-mirror path handled below so DMA unstage runs unconditionally when host_by_dma is true.
-+    }
-+    if (host_by_dma) {
-+        kv_unstage_to_host(st, layer, pos0, n_tok, stream);
-     }
+@@ -5773,7 +5773,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                                            hv = strata::kernels::kv_hybrid_v_half(st.host),
+                                                            sk = strata::kernels::kv_hybrid_k_half(m.stage),
+                                                            sv = strata::kernels::kv_hybrid_v_half(m.stage);
+-                        const bool mirror = st.host.present();
++                        const bool mirror = !host_by_dma && st.host.present();
+                         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
+                                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, mirror ? &hk : nullptr,
+                                   staged ? &sk : nullptr);
+@@ -5791,11 +5791,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                                       host_w, staged ? &m.stage : nullptr);
+-                        if (host_by_dma)
+-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+-                                                                core::qsa_kv_format(st), p0 / s.page_size,
+-                                                                (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                     }
++                    if (host_by_dma)
++                        strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
++                                                            core::qsa_kv_format(st), p0 / s.page_size,
++                                                            (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
+                     if (qsa_fuse_nr()) {
+                         rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+@@ -10234,7 +10234,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                                                                hv = strata::kernels::kv_hybrid_v_half(st.host),
+                                                                sk = strata::kernels::kv_hybrid_k_half(m.stage),
+                                                                sv = strata::kernels::kv_hybrid_v_half(m.stage);
+-                            const bool mirror = st.host.present();
++                            const bool mirror = !host_by_dma && st.host.present();
+                             kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
+                                       st.k_q, st.k_q, st.k_scale, st.k_scale, cs, mirror ? &hk : nullptr,
+                                       staged ? &sk : nullptr);
+@@ -10252,11 +10252,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                                 kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                                           st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs,
+                                           host_w, staged ? &m.stage : nullptr);
+-                            if (host_by_dma)
+-                                strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+-                                                                    core::qsa_kv_format(st), p0 / s.page_size,
+-                                                                    (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+                         }
++                        if (host_by_dma)
++                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
++                                                                core::qsa_kv_format(st), p0 / s.page_size,
++                                                                (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+                         if (qsa_fuse_nr()) {
+                             rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
+                         } else {

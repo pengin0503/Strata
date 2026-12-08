@@ -24,6 +24,9 @@
   "metricTmem": "メモリ温度（T_mem）",
   "metricCost": "電気代めやす（100万トークン出力あたり）",
   "metricCostUnit": "約 {0} 円",
+  "metricTbp": "GPU 消費電力（TBP）",
+  "metricSessionJpy": "このセッションの電気代",
+  "metricTelemetrySource": "センサー取得元",
   "rollbackTitle": "安全ロールバック",
   "rollbackSub": "調子が悪くなったとき、直前の安定設定に1クリックで戻せます。",
   "rollbackBtn": "前の安定設定に戻す",
@@ -36,5 +39,8 @@
   "profileApply": "この設定にする",
   "profileActive": "使用中",
   "addonsTitle": "音声会話・オフライン技術資料（VRAM 0 MiB）",
-  "addonsSub": "使うときだけ自動で読み込まれ、待機中の推論速度には影響しません。"
+  "addonsSub": "使うときだけ自動で読み込まれ、待機中の推論速度には影響しません。",
+  "voiceStart": "音声待機を開始",
+  "voiceBargeIn": "割り込み（停止）",
+  "voiceStop": "音声を終了"
 }

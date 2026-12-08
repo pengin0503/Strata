@@ -2,8 +2,10 @@
 .SYNOPSIS
     Day-1 Automated Windows 11 Phase 0 Invariant CI Runner for RX 7800 XT (gfx1101).
 .DESCRIPTION
-    Executes mandatory Phase 0 invariant gates:
-      1. Environment hygiene (GPU_MAX_HW_QUEUES unset, STRATA_HC_Q8=0 #8345, STRATA_HIP_GRAPH=0)
+    Executes mandatory Phase 0 & Round 24 invariant gates:
+      1. Environment hygiene (GPU_MAX_HW_QUEUES & STRATA_RDNA23_NO_PLE_MMAP unset;
+         STRATA_HC_Q8=0, STRATA_HIP_GRAPH=0, STRATA_HIP_VMM=0,
+         STRATA_VERIFY_ASYNC_LAUNCH=0, PAL_DISABLE_SDMA=1, STRATA_NO_QWEN4_MEMORY_GUARD=1)
       2. Python unittest suite (`python -m unittest discover -s tests -p "test_*.py" -v`)
       3. Node.js test suite (`node --test tests/*.test.mjs`)
       4. Hardware/OS safety preflight (`tools/strata_guard.py preflight`)
@@ -34,28 +36,45 @@ function Report-Gate([string]$Gate, [string]$Status, [string]$Detail) {
     if ($Status -eq "FAIL") { $script:overallPass = $false }
 }
 
+# Gate 1: Environment hygiene (Phase 0 + Round 24 P0 invariants)
 $envErrors = [System.Collections.Generic.List[string]]::new()
-if (-not [string]::IsNullOrEmpty($env:GPU_MAX_HW_QUEUES)) {
-    if ($AutoEnforceEnv) { Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue }
-    else { $envErrors.Add("GPU_MAX_HW_QUEUES='$($env:GPU_MAX_HW_QUEUES)' must be UNSET") }
+foreach ($unsetKey in @("GPU_MAX_HW_QUEUES", "STRATA_RDNA23_NO_PLE_MMAP")) {
+    $curVal = [Environment]::GetEnvironmentVariable($unsetKey, "Process")
+    if (-not [string]::IsNullOrEmpty($curVal)) {
+        if ($AutoEnforceEnv) { [Environment]::SetEnvironmentVariable($unsetKey, $null, "Process") }
+        else { $envErrors.Add("$unsetKey='$curVal' must be UNSET") }
+    }
 }
-if ($env:STRATA_HC_Q8 -ne "0") {
-    if ($AutoEnforceEnv) { $env:STRATA_HC_Q8 = "0" }
-    else { $envErrors.Add("STRATA_HC_Q8 must be '0' (#8345)") }
+$requiredEnv = [ordered]@{
+    "STRATA_HC_Q8"                 = "0"
+    "STRATA_HIP_GRAPH"             = "0"
+    "STRATA_HIP_VMM"               = "0"
+    "STRATA_VERIFY_ASYNC_LAUNCH"   = "0"
+    "PAL_DISABLE_SDMA"             = "1"
+    "STRATA_NO_QWEN4_MEMORY_GUARD" = "1"
 }
-if ($env:STRATA_HIP_GRAPH -ne "0") {
-    if ($AutoEnforceEnv) { $env:STRATA_HIP_GRAPH = "0" }
-    else { $envErrors.Add("STRATA_HIP_GRAPH must be '0'") }
+foreach ($k in $requiredEnv.Keys) {
+    $expected = $requiredEnv[$k]
+    $actual = [Environment]::GetEnvironmentVariable($k, "Process")
+    if ($actual -ne $expected) {
+        if ($AutoEnforceEnv) { [Environment]::SetEnvironmentVariable($k, $expected, "Process") }
+        else { $envErrors.Add("$k must be '$expected'") }
+    }
 }
-if ($envErrors.Count -eq 0) { Report-Gate "EnvHygiene" "PASS" "GPU_MAX_HW_QUEUES=<UNSET>, STRATA_HC_Q8=0, STRATA_HIP_GRAPH=0" }
-else { Report-Gate "EnvHygiene" "FAIL" ($envErrors -join "; ") }
+if ($envErrors.Count -eq 0) {
+    Report-Gate "EnvHygiene" "PASS" "GPU_MAX_HW_QUEUES/NO_PLE_MMAP=<UNSET>, HC_Q8/HIP_GRAPH/HIP_VMM/VERIFY_ASYNC=0, PAL_DISABLE_SDMA/NO_QWEN4_MEMORY_GUARD=1"
+} else {
+    Report-Gate "EnvHygiene" "FAIL" ($envErrors -join "; ")
+}
 
 Push-Location $RepoRoot
 try {
+    # Gate 2: Python unittest
     & $PythonExe -m unittest discover -s tests -p "test_*.py" -v
     if ($LASTEXITCODE -eq 0) { Report-Gate "PythonUnittest" "PASS" "tests/test_*.py passed" }
     else { Report-Gate "PythonUnittest" "FAIL" "python unittest rc=$LASTEXITCODE" }
 
+    # Gate 3: Node tests
     $mjsTests = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Filter "*.test.mjs" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     if ($mjsTests.Count -gt 0) {
         & $NodeExe --test @mjsTests
@@ -65,6 +84,7 @@ try {
         Report-Gate "NodeTest" "SKIP" "No tests/*.test.mjs found"
     }
 
+    # Gate 4: strata_guard preflight
     if ($SkipPreflight) {
         Report-Gate "StrataGuardPreflight" "SKIP" "Skipped via -SkipPreflight"
     } else {

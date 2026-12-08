@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Static Auditor for ROCm/TheRock#10272 (gfx1101 unaligned __shared__ LDS accesses).
 
-Detects `__shared__` array declarations lacking `__align__(16)` or `alignas(16)` and
+Detects `__shared__` array declarations lacking 16B+ alignment (`__align__(16)`,
+`alignas(16)`, `__attribute__((aligned(16)))`, or `STRATA_SHARED_ALIGN16`) and
 classifies findings by severity:
   - P0: Unaligned `__shared__` symbol in a file that also performs 16-byte vector
         loads/stores (`float4`, `int4`, `uint4`, `double2`, `ulong2`, `long2`).
@@ -18,7 +19,6 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
-import sys
 from typing import Sequence
 
 TIER0_FILENAMES: tuple[str, ...] = (
@@ -34,15 +34,16 @@ TIER0_FILENAMES: tuple[str, ...] = (
 SOURCE_EXTS: frozenset[str] = frozenset({".cu", ".cuh", ".hip", ".hpp", ".h"})
 
 _RE_SHARED_DECL = re.compile(
-    r"(?P<prefix>(?:__align__\s*\(\s*\d+\s*\)\s*|alignas\s*\(\s*\d+\s*\)\s*)*)"
-    r"__shared__\s+"
-    r"(?P<mid>(?:__align__\s*\(\s*\d+\s*\)\s*|alignas\s*\(\s*\d+\s*\)\s*|volatile\s+|const\s+)*)"
+    r"(?P<prefix>(?:__align__\s*\(\s*\d+\s*\)\s*|alignas\s*\(\s*\d+\s*\)\s*|__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)\s*)*)"
+    r"(?:extern\s+)?__shared__\s+"
+    r"(?P<mid>(?:__align__\s*\(\s*\d+\s*\)\s*|alignas\s*\(\s*\d+\s*\)\s*|__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)\s*|volatile\s+|const\s+)*)"
     r"(?P<type>[A-Za-z_][A-Za-z0-9_:<>\s\*]*?)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
-    r"(?P<dims>\[[^\]]*\](?:\s*\[[^\]]*\])*)\s*;",
+    r"(?P<dims>\[[^\]]*\](?:\s*\[[^\]]*\])*)"
+    r"(?P<suffix>\s*(?:__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)\s*)*);",
     re.MULTILINE,
 )
-_RE_ALIGN16 = re.compile(r"(?:__align__|alignas)\s*\(\s*(16|32|64|128)\s*\)")
+_RE_ALIGN16 = re.compile(r"(?:(?:__align__|alignas)\s*\(\s*(16|32|64|128)\s*\)|__attribute__\s*\(\(\s*aligned\s*\(\s*(16|32|64|128)\s*\)\s*\)\))")
 _RE_VEC16 = re.compile(r"\b(?:float4|int4|uint4|double2|ulong2|long2|ushort8|short8)\b")
 _RE_VEC8 = re.compile(r"\b(?:float2|int2|uint2|half2|__half2|__hip_bfloat162|ushort4|short4)\b")
 _RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -94,7 +95,8 @@ def audit_source_text(text: str, *, filename: str = "<memory>") -> list[SharedAl
         else:
             sev = "P2"
             reason = "Unaligned __shared__ array (missing __align__(16))"
-        suggestion = f"__shared__ __align__(16) {decl_type} {symbol}{match.group('dims')};"
+        extern_kw = "extern " if decl_text.lstrip().startswith("extern ") else ""
+        suggestion = f"{extern_kw}__shared__ __align__(16) {decl_type} {symbol}{match.group('dims')};"
         findings.append(SharedAlignFinding(
             file=filename,
             line=line_no,

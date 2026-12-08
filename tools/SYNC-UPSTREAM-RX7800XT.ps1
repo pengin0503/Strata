@@ -1,17 +1,17 @@
 <#
 .SYNOPSIS
-    RX 7800 XT 向け Strata 安全アップストリーム同期スクリプト（非プログラマ向け・ブループリント §6.4 準拠）
+    RX 7800 XT 向け Strata 安全アップストリーム同期スクリプト（非プログラマ向け・ブループリント §6.4 / Round 24 準拠）
 .DESCRIPTION
     以下の 5 ステップを順番に実行し、問題が起きた場合は 1 行のロールバックコマンドを表示します。
       1. 現在のブランチを backup/pre-sync-YYYYMMDD-HHmm タグで保護
       2. sync/upstream-YYYYMMDD 作業ブランチへ切替＋git fetch & 安全マージ確認
-      3. python tools/strata_guard.py audit-spills（存在確認付き）
+      3. tools/audit_shared_align.py --tier0 --fail-on P0 ＆ tools/strata_guard.py audit-spills（存在確認付き）
       4. app/host テスト & BUILD-CUSTOM-APP.bat 呼び出し（-SkipBuild で省略可）
       5. .\tools\ci_phase0_invariants.ps1 -AutoEnforceEnv 実行＋失敗時の 1 行ロールバックコマンド表示
 
-    重要インバリアント:
-      - GPU_MAX_HW_QUEUES は常に未設定（削除）を維持
-      - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 を強制
+    重要インバリアント（Round 24 更新済み）:
+      - GPU_MAX_HW_QUEUES / STRATA_RDNA23_NO_PLE_MMAP は常に未設定（削除）を維持
+      - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 / STRATA_HIP_VMM=0 / STRATA_VERIFY_ASYNC_LAUNCH=0 / PAL_DISABLE_SDMA=1 / STRATA_NO_QWEN4_MEMORY_GUARD=1 を強制
 #>
 [CmdletBinding()]
 param(
@@ -25,8 +25,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8 = "0"
 $env:STRATA_HIP_GRAPH = "0"
+$env:STRATA_HIP_VMM = "0"
+$env:STRATA_VERIFY_ASYNC_LAUNCH = "0"
+$env:PAL_DISABLE_SDMA = "1"
+$env:STRATA_NO_QWEN4_MEMORY_GUARD = "1"
+$env:STRATA_GATEWAY_HEADERS_TIMEOUT_MS = "900000"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Timestamp = Get-Date -Format "yyyyMMdd-HHmm"
@@ -74,7 +80,7 @@ function Invoke-CheckedCommand([string]$FilePath, [string[]]$Arguments, [string]
 Push-Location $RepoRoot
 try {
     Write-Host "Strata RX 7800 XT 安全アップストリーム同期を開始します" -ForegroundColor Green
-    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH"
+    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH, STRATA_HIP_VMM=$env:STRATA_HIP_VMM, PAL_DISABLE_SDMA=$env:PAL_DISABLE_SDMA"
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw "git が見つかりません。Git for Windows をインストールして再度実行してください。"
@@ -105,10 +111,22 @@ try {
     }
     Invoke-CheckedCommand "git" @("merge", "--no-ff", "--no-edit", "$UpstreamRemote/$UpstreamBranch") "安全マージ"
 
-    Write-Step "[3/5] strata_guard.py によるスピル監査を実行します"
+    Write-Step "[3/5] 共有メモリ16Bアラインメント監査 (TheRock#10272) ＆ strata_guard.py スピル監査を実行します"
+    $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } elseif (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { $null }
+    $AlignScript = Join-Path $RepoRoot "tools\audit_shared_align.py"
+    $EngineSrc = Join-Path $RepoRoot "engine\src"
+    if ((Test-Path $AlignScript) -and (Test-Path $EngineSrc) -and $PythonCmd) {
+        if ($PythonCmd -eq "py") {
+            Invoke-CheckedCommand "py" @("-3", "tools/audit_shared_align.py", "engine/src", "--tier0", "--fail-on", "P0") "TheRock#10272 Tier-0 アラインメント監査"
+        } else {
+            Invoke-CheckedCommand "python" @("tools/audit_shared_align.py", "engine/src", "--tier0", "--fail-on", "P0") "TheRock#10272 Tier-0 アラインメント監査"
+        }
+    } else {
+        Write-WarnMsg "engine/src または audit_shared_align.py が未検出のためアラインメント監査をスキップしました。"
+    }
+
     $GuardScript = Join-Path $RepoRoot "tools\strata_guard.py"
     if (Test-Path $GuardScript) {
-        $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } elseif (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { $null }
         if (-not $PythonCmd) { throw "Python 3 が見つかりません。" }
         $ReadelfCmd = Get-Command llvm-readelf -ErrorAction SilentlyContinue
         $BinaryCandidates = @(

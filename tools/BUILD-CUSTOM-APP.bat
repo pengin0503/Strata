@@ -3,15 +3,20 @@ setlocal EnableExtensions
 chcp 65001 >nul
 
 REM ============================================================================
-REM  Strata RX 7800 XT 1クリックカスタムアプリビルドスクリプト
+REM  Strata RX 7800 XT 1クリックカスタムアプリビルドスクリプト (Round 24 P0 準拠)
 REM  重要インバリアント:
-REM    - GPU_MAX_HW_QUEUES は必ず未設定（削除）
-REM    - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 を強制
+REM    - GPU_MAX_HW_QUEUES / STRATA_RDNA23_NO_PLE_MMAP は必ず未設定（削除）
+REM    - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 / STRATA_HIP_VMM=0 / PAL_DISABLE_SDMA=1 を強制
 REM ============================================================================
 
 set GPU_MAX_HW_QUEUES=
+set STRATA_RDNA23_NO_PLE_MMAP=
 set STRATA_HC_Q8=0
 set STRATA_HIP_GRAPH=0
+set STRATA_HIP_VMM=0
+set STRATA_VERIFY_ASYNC_LAUNCH=0
+set PAL_DISABLE_SDMA=1
+set STRATA_NO_QWEN4_MEMORY_GUARD=1
 
 set "DRY_RUN=0"
 

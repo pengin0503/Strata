@@ -1,0 +1,103 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index ad00bc8..8a20b0e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -3856,17 +3856,22 @@ class Vision:
+         shutil.rmtree(self.dir, ignore_errors=True)
+ 
+ 
++def _agent_harness_enabled() -> bool:
++    return os.environ.get("STRATA_AGENT_HARNESS", "").strip().lower() in ("1", "true", "yes", "on")
++
++
+ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
+     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
+     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
+     default) or the engine is too old for it (said once; the prompt stays the default one).  ValueError for a value
+     other than "start" / "end"."""
+-    pos = cfg.get("effort_position", "start")
++    harness_qwen4 = _agent_harness_enabled() and qwen4_kind.is_qwen4(cfg)
++    pos = cfg.get("effort_position", "end" if harness_qwen4 else "start")
+     if pos not in ("start", "end"):
+         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
+     if pos == "start":
+         return None
+-    if qwen4_kind.is_qwen4(cfg):                 # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high) and the prompt must be exactly the template's, so the level never moves to the end
++    if qwen4_kind.is_qwen4(cfg) and not harness_qwen4:  # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high) and the prompt must be exactly the template's, so the level never moves to the end
+         return None
+     if cfg.get("arch") == "hy4-flash":           # the Hy4-Flash GGUF engine (inside the Strata engine, which does know the flag) has no trailing effort turn: the level stays where its template puts it
+         return None
+@@ -5940,7 +5945,19 @@ class Service:
+         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
+             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
+         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
+-            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
++            tk = qwen4_dialect.template_kwargs(kwargs)
++            off = not qwen4_dialect.thinking_enabled(tk)
++            level = tk.get("reasoning_effort")
++            if not (getattr(self, "effort_end", False) and _agent_harness_enabled()) or (not off and level in (None, "high")):
++                return self.template.render(messages, tools=tools, **tk)
++            base = {k: v for k, v in tk.items() if k not in ("reasoning_effort", "enable_thinking")}
++            history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
++            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **tk)
++            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **tk)
++            if not full.startswith(mine):
++                return full
++            tail = "" if off else EFFORT_TURN.format(f"Reasoning effort is set to {level}.")
++            return history + tail + full[len(mine):]
+         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
+             tk = inkling_dialect.template_kwargs(kwargs)
+             on = bool(tk["enable_thinking"])
+@@ -6304,7 +6321,7 @@ class Service:
+             effort = kwargs.get("reasoning_effort")
+             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
+             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+-                  if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
++                  if self.effort_end and (self.inkling or (self.family == "qwen4" and _agent_harness_enabled()) or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
+             kw["add_generation_prompt"] = False
+             if self.inkling:
+                 marked = inkling_dialect.prepare_messages(marked)
+@@ -9248,11 +9265,18 @@ def make_handler(svc: Service):
+             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
+             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
+             if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
+-                kw_no_think = {**kw, "enable_thinking": False}
+-                try:
+-                    ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
+-                except ContextOverflow as e:
+-                    raise ValueError(e.anthropic_text()) from None
++                if (_agent_harness_enabled() and getattr(svc, "family", None) == "qwen4"
++                        and not force and ids and ids[-1] == qwen4_dialect.THINK_ID
++                        and ctx_limit - CTX_SLACK - (len(ids) + 1) >= 1):
++                    ids = [*ids, qwen4_dialect.THINK_END_ID]
++                    thinking = False
++                    max_new = min(max_new, ctx_limit - CTX_SLACK - len(ids)) if max_new > 0 else ctx_limit - CTX_SLACK - len(ids)
++                else:
++                    kw_no_think = {**kw, "enable_thinking": False}
++                    try:
++                        ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
++                    except ContextOverflow as e:
++                        raise ValueError(e.anthropic_text()) from None
+             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
+                                       deferred=deferred)
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index 7de42ec..e2616e9 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -55,6 +55,15 @@ class Server(ThreadingHTTPServer):
+         socketserver.TCPServer.server_bind(self)
+         self.server_name, self.server_port = self.server_address[:2]
+ 
++    def get_request(self):
++        conn, addr = super().get_request()
++        if os.environ.get("STRATA_AGENT_HARNESS", "").strip().lower() in ("1", "true", "yes", "on"):
++            try:
++                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            except OSError:
++                pass
++        return conn, addr
++
+     def handle_error(self, request, client_address):
+         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
+             super().handle_error(request, client_address)

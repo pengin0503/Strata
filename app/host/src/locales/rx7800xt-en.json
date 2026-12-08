@@ -24,6 +24,9 @@
   "metricTmem": "Memory Temp (T_mem)",
   "metricCost": "Est. Power Cost (per 1M output tokens)",
   "metricCostUnit": "~{0} JPY",
+  "metricTbp": "GPU Board Power (TBP)",
+  "metricSessionJpy": "Session Power Cost",
+  "metricTelemetrySource": "Telemetry Source",
   "rollbackTitle": "Safe Rollback",
   "rollbackSub": "Restore the last known stable settings in one click if issues occur.",
   "rollbackBtn": "Restore Stable Settings",
@@ -36,5 +39,8 @@
   "profileApply": "Apply Profile",
   "profileActive": "Active",
   "addonsTitle": "Voice Chat & Offline Docs (0 MiB VRAM)",
-  "addonsSub": "Loaded on demand only; does not affect inference speed while idle."
+  "addonsSub": "Loaded on demand only; does not affect inference speed while idle.",
+  "voiceStart": "Start Voice Listening",
+  "voiceBargeIn": "Barge-In (Interrupt)",
+  "voiceStop": "Stop Voice"
 }

@@ -1,27 +1,330 @@
-# Round 24 Tier-0 __shared__ __align__(16) Patch Template (ROCm/TheRock#10272)
-# Prevents unaligned 128-bit LDS vector loads/stores on gfx1101 (RX 7800 XT) under LLVM 24 / ROCm 10.2.
-#
-# Audit command (zero hardware required):
-#   python3 tools/audit_shared_align.py engine/src --tier0 --fail-on P0
-#
-# Tier-0 files covered:
-#   1. engine/src/hip/rdna_mmvq.cu
-#   2. engine/src/hip/s_gemv.cu
-#   3. engine/src/hip/qsa_select.cu
-#   4. engine/src/hip/hip_unsloth_wmma.cu
-#   5. engine/src/hip/iq_kernels.cu
-#   6. engine/src/hip/q4_qsa_two_pass.cuh
-#   7. engine/src/hip/q4_attn.cu
-#
-# Transformation rule (ΔKLD = 0.0; pure alignment attribute, zero math change):
-#   - Replace `__shared__ <scalar_or_vec_type> <buf>[...];`
-#     with    `__shared__ __align__(16) <scalar_or_vec_type> <buf>[...];`
-#   - Verify 0 P0 findings via `tools/audit_shared_align.py --tier0 --fail-on P0`.
-#   - Verify 0 VGPR spills via `llvm-readelf --notes | python3 tools/strata_guard.py audit-spills`.
-
---- a/engine/src/hip/rdna_mmvq.cu
-+++ b/engine/src/hip/rdna_mmvq.cu
-@@ -1,3 +1,3 @@
--// __shared__ float smem_x[...];
-+// Apply __align__(16) to all Tier-0 __shared__ buffers reported by tools/audit_shared_align.py --tier0
-+__shared__ __align__(16) float smem_x[1024];
+--- a/engine/src/kernels/cuda/qsa_select.cu
++++ b/engine/src/kernels/cuda/qsa_select.cu
+@@ -72,4 +72,4 @@
+                                                             int64_t cap, int32_t* __restrict__ ids) {
+-    __shared__ int hist[256];
+-    __shared__ int s_a[TOPK_T], s_b[TOPK_T];
++    __shared__ __align__(16) int hist[256];
++    __shared__ __align__(16) int s_a[TOPK_T], s_b[TOPK_T];
+     __shared__ int s_digit, s_above;
+@@ -676,3 +676,3 @@
+     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
+-    __shared__ int s_nbid[TC_QT];
++    __shared__ __align__(16) int s_nbid[TC_QT];
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
+@@ -828,3 +828,3 @@
+     __shared__ __align__(16) uint16_t sq[3][IDX_HEADS][WQT][WQS];   // hi / mid / lo, [head][query][dim]
+-    __shared__ int s_nbid[WQT];
++    __shared__ __align__(16) int s_nbid[WQT];
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+@@ -1209,4 +1209,4 @@
+                                                               int64_t cap, int32_t* __restrict__ ids) {
+-    __shared__ int hist[TK_T / 32][256];
+-    __shared__ int s_warp[33];
++    __shared__ __align__(16) int hist[TK_T / 32][256];
++    __shared__ __align__(16) int s_warp[33];
+     __shared__ int s_digit, s_above;
+@@ -1330,5 +1330,5 @@
+     constexpr int NWARPS = NT / 32;
+-    __shared__ int hist[NWARPS][256];
+-    __shared__ int s_warp[33];
+-    __shared__ int s_eq[NWARPS];
++    __shared__ __align__(16) int hist[NWARPS][256];
++    __shared__ __align__(16) int s_warp[33];
++    __shared__ __align__(16) int s_eq[NWARPS];
+     __shared__ int s_digit, s_above;
+@@ -1514,5 +1514,5 @@
+     __shared__ __align__(16) W2Smem U;
+-    __shared__ uint32_t s_win[W2_MAX_WIN];   //  4,096 B
+-    __shared__ int s_h2[256];                //  1,024 B
+-    __shared__ int s_wscan[W2_WARPS];        //     64 B
++    __shared__ __align__(16) uint32_t s_win[W2_MAX_WIN];   //  4,096 B
++    __shared__ __align__(16) int s_h2[256];                //  1,024 B
++    __shared__ __align__(16) int s_wscan[W2_WARPS];        //     64 B
+     __shared__ int s_d0, s_above0, s_eq0, s_n_gt, s_n_cand, s_n_eq, s_digit, s_above;
+@@ -1902,4 +1902,4 @@
+     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
+-    __shared__ int hist[TK_T / 32][256];
+-    __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
++    __shared__ __align__(16) int hist[TK_T / 32][256];
++    __shared__ __align__(16) int s_gt[TK_T / 32], s_eq[TK_T / 32];
+     __shared__ int s_digit, s_above;
+@@ -2024,3 +2024,3 @@
+     __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
+-    __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
++    __shared__ __align__(16) int64_t s_nkv[MQ], s_nbid[MQ];
+     if (!early_exit)
+@@ -2135,3 +2135,3 @@
+                                                        int64_t max_blocks, float* __restrict__ out) {
+-    __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
++    __shared__ __align__(16) int64_t s_nkv[NQ], s_nbid[NQ];
+     if (threadIdx.x < nq) {
+@@ -2251,4 +2251,4 @@
+     __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
+-    __shared__ float so[TS_Q][TS_KB + 1];
+-    __shared__ int64_t s_nbid[TS_Q];
++    __shared__ __align__(16) float so[TS_Q][TS_KB + 1];
++    __shared__ __align__(16) int64_t s_nbid[TS_Q];
+     // Four lanes per query, lane j (0..3) one quarter of the tree for all four heads: the partials c[j] of lane 0's
+@@ -2391,4 +2391,4 @@
+     __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
+-    __shared__ float so[TS_Q][TS_KB + 1];
+-    __shared__ int64_t s_nbid[TS_Q];
++    __shared__ __align__(16) float so[TS_Q][TS_KB + 1];
++    __shared__ __align__(16) int64_t s_nbid[TS_Q];
+     // Four lanes per query, lane j (0..3) one quarter of the tree for all four heads: the partials c[j] of lane 0's
+@@ -2538,7 +2538,7 @@
+ #if STRATA_SEL_CLUSTER
+-    extern __shared__ uint32_t keys[];                  // this CTA's blocks' keys
++    extern __shared__ __align__(16) uint32_t keys[];                  // this CTA's blocks' keys
+     __shared__ __align__(16) int hin[2][CL_N][256];     // the cluster's histograms, slot = the pushing rank
+     __shared__ __align__(16) int hloc[2][256];          // this CTA's histogram
+-    __shared__ unsigned long long cnt[CL_N];            // per rank: its cells above thr (low 32 bits) and at it (high)
+-    __shared__ unsigned long long s_warp[33];
++    __shared__ __align__(16) unsigned long long cnt[CL_N];            // per rank: its cells above thr (low 32 bits) and at it (high)
++    __shared__ __align__(16) unsigned long long s_warp[33];
+     __shared__ uint32_t s_prefix;
+@@ -2711,3 +2711,3 @@
+     float* Ds = Qs + NQ * IDX_HEADS * IDX_DIM;           // [NQ][IDX_HEADS][DX_NB]: each head's sum, for the relu pass
+-    __shared__ int64_t s_nbid[NQ];
++    __shared__ __align__(16) int64_t s_nbid[NQ];
+     const int t = threadIdx.x, lane = t & 31, h = t >> 5;
+@@ -2887,4 +2887,4 @@
+                                                                      int64_t max_blocks, int32_t* __restrict__ scratch) {
+-    __shared__ int h[MT_W][256];
+-    __shared__ int s_w[MT_W], s_ex[256], s_i;
++    __shared__ __align__(16) int h[MT_W][256];
++    __shared__ __align__(16) int s_w[MT_W], s_ex[256], s_i;
+     const MtQuery m = mt_query(steps);
+@@ -2953,3 +2953,3 @@
+                                                                       int64_t max_blocks, int32_t* __restrict__ scratch) {
+-    __shared__ int s_w[MT_W], s_ex[256], s_i;
++    __shared__ __align__(16) int s_w[MT_W], s_ex[256], s_i;
+     const MtQuery m = mt_query(steps);
+@@ -2999,3 +2999,3 @@
+                                                                      const int32_t* __restrict__ scratch) {
+-    __shared__ unsigned long long s_w[MT_W];
++    __shared__ __align__(16) unsigned long long s_w[MT_W];
+     const MtQuery m = mt_query(steps);
+@@ -3144,3 +3144,3 @@
+     __shared__ __align__(16) float qs[NQ * IDX_HEADS * IDX_DIM];
+-    __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
++    __shared__ __align__(16) int64_t s_nkv[NQ], s_nbid[NQ];
+     if (threadIdx.x < NQ) {
+@@ -3743,3 +3743,3 @@
+     const int lane = t & 31, w = t >> 5;
+-    __shared__ int s_w[SP_W];
++    __shared__ __align__(16) int s_w[SP_W];
+     // scan in reverse order: thread t holds element r = 255 - t
+@@ -3771,4 +3771,4 @@
+                                                                const int32_t* __restrict__ steps, int64_t max_blocks) {
+-    __shared__ int hist[SP_W][256];
+-    __shared__ int s_buf[256];
++    __shared__ __align__(16) int hist[SP_W][256];
++    __shared__ __align__(16) int s_buf[256];
+     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+@@ -3812,4 +3812,4 @@
+                                                                 const int32_t* __restrict__ steps, int64_t max_blocks) {
+-    __shared__ int s_buf[256];
+-    __shared__ int s_r[2][SP_W];
++    __shared__ __align__(16) int s_buf[256];
++    __shared__ __align__(16) int s_r[2][SP_W];
+     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+@@ -3852,3 +3852,3 @@
+                                                                int64_t cap, int32_t* __restrict__ ids) {
+-    __shared__ int s_gt[SP_W], s_eq[SP_W];
++    __shared__ __align__(16) int s_gt[SP_W], s_eq[SP_W];
+     __shared__ int s_sel0, s_eqb0;
+@@ -4017,6 +4017,6 @@
+                                                                  int64_t cap, int32_t* __restrict__ ids) {
+-    __shared__ uint32_t s_key[TS_CAP];
+-    __shared__ int32_t s_idx[TS_CAP];
+-    __shared__ int hist[256];
+-    __shared__ int s_w[TK_T / 32];
++    __shared__ __align__(16) uint32_t s_key[TS_CAP];
++    __shared__ __align__(16) int32_t s_idx[TS_CAP];
++    __shared__ __align__(16) int hist[256];
++    __shared__ __align__(16) int s_w[TK_T / 32];
+     __shared__ int s_cnt, s_cells, s_digit, s_above;
+@@ -4547,4 +4547,4 @@
+     __shared__ __align__(16) uint32_t sK[TC_NB * TC_KS];
+-    __shared__ float red[IDX_HEADS][TC_QT][TC_NB + 1];
+-    __shared__ int s_nbid[TC_QT];
++    __shared__ __align__(16) float red[IDX_HEADS][TC_QT][TC_NB + 1];
++    __shared__ __align__(16) int s_nbid[TC_QT];
+     const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
+@@ -4695,6 +4695,6 @@
+     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
+-    __shared__ int hist[256];
+-    __shared__ int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_cnt[8];
+-    __shared__ float s_e[TPB_T / 32], s_P, s_Q, s_E;
+-    __shared__ double s_hn[TPB_T / 32][2];
++    __shared__ __align__(16) int hist[256];
++    __shared__ __align__(16) int s_misc[2], s_n, s_bad, s_wf[TPB_T / 32], s_cnt[8];
++    __shared__ __align__(16) float s_e[TPB_T / 32], s_P, s_Q, s_E;
++    __shared__ __align__(16) double s_hn[TPB_T / 32][2];
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+@@ -4858,3 +4858,3 @@
+     __shared__ __align__(16) float sq[IDX_HEADS * IDX_DIM];
+-    __shared__ int s_cnt[8];
++    __shared__ __align__(16) int s_cnt[8];
+     const int64_t qi = blockIdx.x;
+@@ -4931,3 +4931,3 @@
+     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
+-    __shared__ int s_nbid[TC_QT];
++    __shared__ __align__(16) int s_nbid[TC_QT];
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
+@@ -5022,4 +5022,4 @@
+                                                        const int* __restrict__ tiles) {
+-    extern __shared__ uint32_t tp_mark[];
+-    __shared__ unsigned long long s_acc[6];
++    extern __shared__ __align__(16) uint32_t tp_mark[];
++    __shared__ __align__(16) unsigned long long s_acc[6];
+     __shared__ unsigned int s_ratio;
+--- a/engine/src/kernels/hip/hip_unsloth_wmma.cu
++++ b/engine/src/kernels/hip/hip_unsloth_wmma.cu
+@@ -367,3 +367,3 @@
+     __shared__ int s_x[16][8] __attribute__((aligned(16)));
+-    __shared__ float s_xd[16];
++    __shared__ __align__(16) float s_xd[16];
+ 
+@@ -610,3 +610,3 @@
+     __shared__ _Float16 sX[BM][LDK] __attribute__((aligned(16)));
+-    __shared__ uint32_t s_grid[TY == 18 ? 256 : 1];
++    __shared__ __align__(16) uint32_t s_grid[TY == 18 ? 256 : 1];
+ 
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -2434,3 +2434,3 @@
+             constexpr int NC4 = 4;
+-            __shared__ uint32_t s_xq64[NC4 * 64 * 9];
++            __shared__ __align__(16) uint32_t s_xq64[NC4 * 64 * 9];
+             const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(s_xq64);
+@@ -2494,3 +2494,3 @@
+         if (xb <= 80) {
+-            __shared__ uint32_t s_x[GRP_NC * 80 * 9];
++            __shared__ __align__(16) uint32_t s_x[GRP_NC * 80 * 9];
+             const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(s_x);
+@@ -2596,3 +2596,3 @@
+                                      const float* __restrict__ signs, float scale) {
+-    extern __shared__ float hbuf[];
++    extern __shared__ __align__(16) float hbuf[];
+     const int n = blockDim.x, i = threadIdx.x;
+@@ -2668,3 +2668,3 @@
+     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
+-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
++    __shared__ __align__(16) uint32_t s_hq_buf[GRP_NC * 20 * 9];
+     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+@@ -3067,3 +3067,3 @@
+     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_XB);
+-    __shared__ float s_ds[ED_NC * ED_XB];
++    __shared__ __align__(16) float s_ds[ED_NC * ED_XB];
+     STRATA_SHARED_ALIGN16_U32(s_grid_buf, EdGrid<TG>::words);
+@@ -3254,3 +3254,3 @@
+     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_HB);
+-    __shared__ float s_ds[ED_NC * ED_HB];
++    __shared__ __align__(16) float s_ds[ED_NC * ED_HB];
+     const int tid = threadIdx.x;
+@@ -3310,3 +3310,3 @@
+     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_HB);
+-    __shared__ float s_ds[ED_NC * ED_HB];
++    __shared__ __align__(16) float s_ds[ED_NC * ED_HB];
+     const int tid = threadIdx.x;
+@@ -3424,3 +3424,3 @@
+     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 512);
+-    __shared__ float sh[GRP_NC][32];
++    __shared__ __align__(16) float sh[GRP_NC][32];
+     const int sw = threadIdx.x >> 4, t = threadIdx.x & 15, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -4216,4 +4216,4 @@
+                                                        float* __restrict__ gate, float* __restrict__ up) {
+-    __shared__ uint32_t s_grid[LT ? 512 : 1];
+-    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
++    __shared__ __align__(16) uint32_t s_grid[LT ? 512 : 1];
++    __shared__ __align__(16) block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+     const int g = blockIdx.y;
+@@ -4311,3 +4311,3 @@
+                                                          float* __restrict__ out) {
+-    __shared__ block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
++    __shared__ __align__(16) block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
+     const int g = blockIdx.y;
+@@ -4474,3 +4474,3 @@
+     using S = S27<TG>;
+-    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
++    __shared__ __align__(16) block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+     const int g = blockIdx.y;
+@@ -4565,3 +4565,3 @@
+     using S = S27<TD>;
+-    __shared__ block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
++    __shared__ __align__(16) block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
+     const int g = blockIdx.y;
+@@ -5858,3 +5858,3 @@
+     constexpr int BB = (int) sizeof(typename NibBlk<TG>::B);
+-    __shared__ uint32_t s_rows[kNibGgufRows * 1100 / 4];
++    __shared__ __align__(16) uint32_t s_rows[kNibGgufRows * 1100 / 4];
+     const int q = a.first + (int) blockIdx.y;
+@@ -5924,3 +5924,3 @@
+     for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
+-    __shared__ uint64_t s_h[8];
++    __shared__ __align__(16) uint64_t s_h[8];
+     if ((threadIdx.x & 31) == 0) s_h[threadIdx.x >> 5] = h;
+@@ -6573,4 +6573,4 @@
+     using F = Fmt<TG>;
+-    __shared__ GT sgrid[GridOf<TG>::N];
+-    extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
++    __shared__ __align__(16) GT sgrid[GridOf<TG>::N];
++    extern __shared__ __align__(16) int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
+     const int g = blockIdx.y;
+@@ -6679,4 +6679,4 @@
+     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
+-    __shared__ uint32_t sgrid[kGridN];
+-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
++    __shared__ __align__(16) uint32_t sgrid[kGridN];
++    extern __shared__ __align__(16) int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+     const int g = blockIdx.y;
+@@ -6975,5 +6975,5 @@
+     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
+-    __shared__ uint32_t sgrid[kGridN];
+-    __shared__ float res[LDS_NT][64];
+-    extern __shared__ int sx_raw[];
++    __shared__ __align__(16) uint32_t sgrid[kGridN];
++    __shared__ __align__(16) float res[LDS_NT][64];
++    extern __shared__ __align__(16) int sx_raw[];
+     const int g = blockIdx.y;
+@@ -8503,4 +8503,4 @@
+     __shared__ __align__(128) __half ys[W2_CB * W2_LD];
+-    __shared__ uint2 tab[tr::ntab];
+-    __shared__ uint32_t raw[W2_RB * tr::segw_s];
++    __shared__ __align__(16) uint2 tab[tr::ntab];
++    __shared__ __align__(16) uint32_t raw[W2_RB * tr::segw_s];
+ 
+--- a/engine/src/q4lite/q4_qsa_two_pass.cuh
++++ b/engine/src/q4lite/q4_qsa_two_pass.cuh
+@@ -127,3 +127,3 @@
+                                                             HaloIxSuperEnvI8* __restrict__ env) {
+-    __shared__ float s_am[4];
++    __shared__ __align__(16) float s_am[4];
+     const int sb = sb0 + static_cast<int>(blockIdx.x);
+@@ -162,3 +162,3 @@
+                                                                HaloIxSuperEnvI8* __restrict__ env) {
+-    __shared__ float s_am[4];
++    __shared__ __align__(16) float s_am[4];
+     const int n_kv = *step_nkv_ptr;
+@@ -218,3 +218,3 @@
+                                                               HaloIxSuperEnvI8* __restrict__ env) {
+-    __shared__ float s_am[4];
++    __shared__ __align__(16) float s_am[4];
+     const int keep = *keep_ptr;
+@@ -370,4 +370,4 @@
+                                                                int32_t* __restrict__ cand_sb) {
+-    __shared__ int hist[256];
+-    __shared__ int s_a[256], s_b[256];
++    __shared__ __align__(16) int hist[256];
++    __shared__ __align__(16) int s_a[256], s_b[256];
+     __shared__ int s_digit, s_above;
+@@ -510,4 +510,4 @@
+                                                                   int32_t* __restrict__ sel_ids) {
+-    __shared__ int hist[256];
+-    __shared__ int s_a[256], s_b[256];
++    __shared__ __align__(16) int hist[256];
++    __shared__ __align__(16) int s_a[256], s_b[256];
+     __shared__ int s_digit, s_above;
