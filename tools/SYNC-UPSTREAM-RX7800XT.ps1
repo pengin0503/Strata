@@ -1,24 +1,25 @@
 <#
 .SYNOPSIS
-    RX 7800 XT 向け Strata 安全アップストリーム同期スクリプト（非プログラマ向け・ブループリント §6.4 / Round 24 準拠）
+    RX 7800 XT 向け Strata 安全アップストリーム同期スクリプト（非プログラマ向け・ブループリント §6.4 / Round 24-28 準拠）
 .DESCRIPTION
     以下の 5 ステップを順番に実行し、問題が起きた場合は 1 行のロールバックコマンドを表示します。
       1. 現在のブランチを backup/pre-sync-YYYYMMDD-HHmm タグで保護
       2. sync/upstream-YYYYMMDD 作業ブランチへ切替＋git fetch & 安全マージ確認
       3. tools/audit_shared_align.py --tier0 --fail-on P0 ＆ tools/strata_guard.py audit-spills（存在確認付き）
-      4. app/host テスト & BUILD-CUSTOM-APP.bat 呼び出し（-SkipBuild で省略可）
+      4. tests/rx7800xt-*.test.mjs & BUILD-CUSTOM-APP.bat 呼び出し（-SkipBuild で省略可、-BuildEngine でエンジン再ビルド）
       5. .\tools\ci_phase0_invariants.ps1 -AutoEnforceEnv 実行＋失敗時の 1 行ロールバックコマンド表示
 
-    重要インバリアント（Round 24 更新済み）:
-      - GPU_MAX_HW_QUEUES / STRATA_RDNA23_NO_PLE_MMAP は常に未設定（削除）を維持
-      - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 / STRATA_HIP_VMM=0 / STRATA_VERIFY_ASYNC_LAUNCH=0 / PAL_DISABLE_SDMA=1 / STRATA_NO_QWEN4_MEMORY_GUARD=1 を強制
+    重要インバリアント（Round 24-28 更新済み）:
+      - GPU_MAX_HW_QUEUES / STRATA_RDNA23_NO_PLE_MMAP / STRATA_RDNA23_SPEC / STRATA_DRIVE_TEMP は常に未設定（削除）を維持
+      - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 / STRATA_Q4_GRAPH=0 / STRATA_HIP_VMM=0 / STRATA_VERIFY_ASYNC_LAUNCH=0 / PAL_DISABLE_SDMA=1 / STRATA_NO_QWEN4_MEMORY_GUARD=1 を強制
 #>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
     [string]$UpstreamRemote = "upstream",
     [string]$UpstreamBranch = "main",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$BuildEngine
 )
 
 Set-StrictMode -Version Latest
@@ -83,7 +84,7 @@ function Invoke-CheckedCommand([string]$FilePath, [string[]]$Arguments, [string]
 Push-Location $RepoRoot
 try {
     Write-Host "Strata RX 7800 XT 安全アップストリーム同期を開始します" -ForegroundColor Green
-    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES/NO_PLE_MMAP/RDNA23_SPEC=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH, STRATA_Q4_GRAPH=$env:STRATA_Q4_GRAPH, STRATA_HIP_VMM=$env:STRATA_HIP_VMM, PAL_DISABLE_SDMA=$env:PAL_DISABLE_SDMA"
+    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES/NO_PLE_MMAP/RDNA23_SPEC/DRIVE_TEMP=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH, STRATA_Q4_GRAPH=$env:STRATA_Q4_GRAPH, STRATA_HIP_VMM=$env:STRATA_HIP_VMM, PAL_DISABLE_SDMA=$env:PAL_DISABLE_SDMA"
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw "git が見つかりません。Git for Windows をインストールして再度実行してください。"
@@ -133,6 +134,8 @@ try {
         if (-not $PythonCmd) { throw "Python 3 が見つかりません。" }
         $ReadelfCmd = Get-Command llvm-readelf -ErrorAction SilentlyContinue
         $BinaryCandidates = @(
+            (Join-Path $RepoRoot "engine\build-rx7800xt\strata.exe"),
+            (Join-Path $RepoRoot "engine\build-rx7800xt\Release\strata.exe"),
             (Join-Path $RepoRoot "build\Release\strata.exe"),
             (Join-Path $RepoRoot "build\strata.exe"),
             (Join-Path $RepoRoot "engine\build\Release\strata.exe")
@@ -185,11 +188,12 @@ try {
         }
     }
 
-    Write-Step "[4/5] app/host テストおよびカスタムアプリビルドを実行します"
-    if (Test-Path (Join-Path $RepoRoot "app\host")) {
-        if (Get-Command node -ErrorAction SilentlyContinue) {
-            Invoke-CheckedCommand "node" @("--test", "tests/rx7800xt-*.test.mjs") "app/host Node テスト"
-        }
+    Write-Step "[4/5] Node テストおよびカスタムアプリビルドを実行します"
+    $RxNodeTests = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Filter "rx7800xt-*.test.mjs" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    if ($RxNodeTests.Count -gt 0 -and (Get-Command node -ErrorAction SilentlyContinue)) {
+        Invoke-CheckedCommand "node" (@("--test") + $RxNodeTests) "RX 7800 XT Node テスト"
+    } else {
+        Write-WarnMsg "tests/rx7800xt-*.test.mjs または node が未検出のため Node テストをスキップしました。"
     }
     if ($SkipBuild) {
         Write-WarnMsg "-SkipBuild 指定のため BUILD-CUSTOM-APP.bat を省略しました。"
@@ -197,6 +201,7 @@ try {
         $BuildBat = Join-Path $RepoRoot "tools\BUILD-CUSTOM-APP.bat"
         if (-not (Test-Path $BuildBat)) { throw "tools\BUILD-CUSTOM-APP.bat が見つかりません。" }
         $buildArgs = @("/c", $BuildBat)
+        if ($BuildEngine) { $buildArgs += "--build-engine" }
         if ($DryRun) { $buildArgs += "--dry-run" }
         Invoke-CheckedCommand "cmd.exe" $buildArgs "BUILD-CUSTOM-APP.bat"
     }

@@ -1,6 +1,202 @@
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 0ad5ff8..2d29b15 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -24,6 +24,9 @@
+ #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+ #include "strata/kernels/hip_unsloth_wmma.hpp"
+ #endif
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++#include "../hip/hip_dpp.cuh"
++#endif
+ #include "s26_tsum.cuh"
+ 
+ #include <cuda_fp16.h>
+@@ -974,9 +977,13 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;
+     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+ 
+ __device__ __forceinline__ float warp_sum(float v) {
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++    return strata::kernels::hip_dpp::warp_sum<32>(v);
++#else
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+     return v;
++#endif
+ }
+ 
+ // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
+@@ -1867,8 +1874,12 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) {
+         if (EXACT_N || c < n) {
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            s[c] = strata::kernels::hip_dpp::warp_sum<8>(s[c]);
++#else
+ #pragma unroll
+             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
++#endif
+         }
+     }
+ }
+@@ -1916,8 +1927,12 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
+     for (int c = 0; c < NC; ++c) {
+         if (EXACT_N || c < n) {
+             s[c] = __fadd_rn(__fadd_rn(s[c], s16[c]), __fadd_rn(s8[c], 0.0f));
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            s[c] = strata::kernels::hip_dpp::warp_sum<8>(s[c]);
++#else
+ #pragma unroll
+             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
++#endif
+         }
+     }
+ }
+@@ -1952,8 +1967,12 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
+     for (int c = 0; c < NC; ++c) {
+         if (EXACT_N || c < n) {
+             s[c] = __fadd_rn(s[c], s16[c]);
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            s[c] = strata::kernels::hip_dpp::warp_sum<16>(s[c]);
++#else
+ #pragma unroll
+             for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
++#endif
+         }
+     }
+ }
+@@ -1988,8 +2007,12 @@ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block
+     for (int c = 0; c < NC; ++c) {
+         if (EXACT_N || c < n) {
+             s[c] = __fadd_rn(s[c], s16[c]);
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            s[c] = strata::kernels::hip_dpp::warp_sum<16>(s[c]);
++#else
+ #pragma unroll
+             for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
++#endif
+         }
+     }
+ }
+@@ -2025,8 +2048,12 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
+     for (int c = 0; c < NC; ++c) {
+         if (EXACT_N || c < n) {
+             s[c] = __fadd_rn(__fadd_rn(p[0][c], p[2][c]), __fadd_rn(p[1][c], p[3][c]));
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            s[c] = strata::kernels::hip_dpp::warp_sum<8>(s[c]);
++#else
+ #pragma unroll
+             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
++#endif
+         }
+     }
+ }
+@@ -2071,11 +2098,15 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
+         if (EXACT_N || c < n) {
+             sa[c] = __fadd_rn(sa[c], a16[c]);
+             sb[c] = __fadd_rn(sb[c], b16[c]);
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            strata::kernels::hip_dpp::warp_sum_pair<16>(sa[c], sb[c]);
++#else
+ #pragma unroll
+             for (int o = 8; o > 0; o >>= 1) {
+                 sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
+                 sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
+             }
++#endif
+         }
+     }
+ }
+@@ -2120,11 +2151,15 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
+         if (EXACT_N || c < n) {
+             sa[c] = __fadd_rn(sa[c], a16[c]);
+             sb[c] = __fadd_rn(sb[c], b16[c]);
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            strata::kernels::hip_dpp::warp_sum_pair<16>(sa[c], sb[c]);
++#else
+ #pragma unroll
+             for (int o = 8; o > 0; o >>= 1) {
+                 sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
+                 sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
+             }
++#endif
+         }
+     }
+ }
+@@ -6847,8 +6882,12 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+ #pragma unroll
+                         for (int j = 0; j < NTC; ++j) {
+                             float v = s[j];
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++                            v = strata::kernels::hip_dpp::warp_sum<16>(v);
++#else
+ #pragma unroll
+                             for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++#endif
+                             if (t16 == 0) {
+                                 if constexpr (TD == 40) v *= sd;
+                                 out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+@@ -6900,7 +6939,14 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+                 }
+ #pragma unroll
+                 for (int j = 0; j < NTC; ++j) {
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++                    float a = s0[j], b = s1[j];
++                    strata::kernels::hip_dpp::warp_sum_pair<32>(a, b);
++                    a *= sd;
++                    b *= sd;
++#else
+                     const float a = warp_sum(s0[j]) * sd, b = warp_sum(s1[j]) * sd;
++#endif
+                     if (lane == 0) {
+                         out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
+                         if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = b;
+@@ -7124,11 +7170,15 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+ #endif
+             }
+             float amax = fabsf(xi), sum = xi;
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++            strata::kernels::hip_dpp::warp_amax_sum<32>(amax, sum);
++#else
+ #pragma unroll
+             for (int o = 16; o > 0; o >>= 1) {
+                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
+             }
++#endif
+             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
+             const int8_t q = q8_1_quant(xi, d, amax);
+             block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
+index a03911d..4bdd1b9 100644
+--- a/engine/src/kernels/cuda/qsa_select.cu
++++ b/engine/src/kernels/cuda/qsa_select.cu
+@@ -12,6 +12,9 @@
+ #include "strata/kernels/qsa_two_pass_status.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/amd_community.hpp"
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++#include "../hip/hip_dpp.cuh"
++#endif
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -2059,8 +2062,12 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
+             for (int h = 0; h < IDX_HEADS; ++h) {
+                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
++#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
++                d = strata::kernels::hip_dpp::warp_sum<32>(d);
++#else
+ #pragma unroll
+                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
++#endif
+                 score += d > 0.0f ? d : 0.0f;
+             }
+             if (lane == 0) {
 diff --git a/engine/src/kernels/hip/hip_dpp.cuh b/engine/src/kernels/hip/hip_dpp.cuh
 new file mode 100644
-index 0000000..c9e4b7a
+index 0000000..4dd0e04
 --- /dev/null
 +++ b/engine/src/kernels/hip/hip_dpp.cuh
 @@ -0,0 +1,108 @@
@@ -11,12 +207,12 @@ index 0000000..c9e4b7a
 +//   M = 8,4,2,1 : DPP16 row_xmask:M (dpp_ctrl = 0x160 | M, folds into v_add_f32_dpp / v_max_f32_dpp)
 +//
 +// Opt-in default OFF: define -DSTRATA_HIP_DPP_REDUCE=1 on HIP Wave32 (e.g. gfx1101) to enable.
-+// Round 25/26 hot sites (Niko1221/Strata@7f7dda38):
++// Round 25/26 hot sites (Niko1221/Strata@3f72fa28):
 +//   P1: engine/src/kernels/cuda/qsa_select.cu:2063 (block_scores_multi_body)
 +//   P2: engine/src/kernels/cuda/iq_kernels.cu:7128-7131 (native_gu_fused_kernel)
 +//   P3: engine/src/kernels/cuda/iq_kernels.cu:2075-2078, 2124-2127 (row_dot2_*_sub16)
 +//   P4: engine/src/kernels/cuda/iq_kernels.cu:976-980 (warp_sum)
-+//   P5: engine/src/kernels/cuda/iq_kernels.cu:1871, 1920, 1956, 1992, 2029, 6794, 6845
++//   P5: engine/src/kernels/cuda/iq_kernels.cu:1871, 1920, 1956, 1992, 2029, 6851, 6903
 +#pragma once
 +
 +#include <cstdint>
@@ -112,198 +308,3 @@ index 0000000..c9e4b7a
 +}
 +
 +}  // namespace strata::kernels::hip_dpp
-diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
-index a03911d..b7c2d11 100644
---- a/engine/src/kernels/cuda/qsa_select.cu
-+++ b/engine/src/kernels/cuda/qsa_select.cu
-@@ -13,6 +13,9 @@
- #include "strata/kernels/gfx_arch.hpp"
- #include "strata/core/amd_community.hpp"
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+#include "../hip/hip_dpp.cuh"
-+#endif
- 
- #include <cuda_runtime.h>
- 
- #include <algorithm>
-@@ -2059,8 +2062,12 @@
-             for (int h = 0; h < IDX_HEADS; ++h) {
-                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+                d = strata::kernels::hip_dpp::warp_sum<32>(d);
-+#else
- #pragma unroll
-                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-+#endif
-                 score += d > 0.0f ? d : 0.0f;
-             }
-             if (lane == 0) {
-diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index 0ad5ff8..d41e82a 100644
---- a/engine/src/kernels/cuda/iq_kernels.cu
-+++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -24,7 +24,10 @@
- #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
- #include "strata/kernels/hip_unsloth_wmma.hpp"
- #endif
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+#include "../hip/hip_dpp.cuh"
-+#endif
- #include "s26_tsum.cuh"
- 
- #include <cuda_fp16.h>
- #include <cuda_runtime.h>
-@@ -975,7 +978,11 @@
- 
- __device__ __forceinline__ float warp_sum(float v) {
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+    return strata::kernels::hip_dpp::warp_sum<32>(v);
-+#else
- #pragma unroll
-     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-     return v;
-+#endif
- }
- 
-@@ -1867,8 +1874,12 @@
- #pragma unroll
-     for (int c = 0; c < NC; ++c) {
-         if (EXACT_N || c < n) {
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            s[c] = strata::kernels::hip_dpp::warp_sum<8>(s[c]);
-+#else
- #pragma unroll
-             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
-+#endif
-         }
-     }
- }
-@@ -1916,8 +1927,12 @@
-     for (int c = 0; c < NC; ++c) {
-         if (EXACT_N || c < n) {
-             s[c] = __fadd_rn(__fadd_rn(s[c], s16[c]), __fadd_rn(s8[c], 0.0f));
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            s[c] = strata::kernels::hip_dpp::warp_sum<8>(s[c]);
-+#else
- #pragma unroll
-             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
-+#endif
-         }
-     }
- }
-@@ -1952,8 +1967,12 @@
-     for (int c = 0; c < NC; ++c) {
-         if (EXACT_N || c < n) {
-             s[c] = __fadd_rn(s[c], s16[c]);
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            s[c] = strata::kernels::hip_dpp::warp_sum<16>(s[c]);
-+#else
- #pragma unroll
-             for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
-+#endif
-         }
-     }
- }
-@@ -1988,8 +2007,12 @@
-     for (int c = 0; c < NC; ++c) {
-         if (EXACT_N || c < n) {
-             s[c] = __fadd_rn(s[c], s16[c]);
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            s[c] = strata::kernels::hip_dpp::warp_sum<16>(s[c]);
-+#else
- #pragma unroll
-             for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
-+#endif
-         }
-     }
- }
-@@ -2025,8 +2048,12 @@
-     for (int c = 0; c < NC; ++c) {
-         if (EXACT_N || c < n) {
-             s[c] = __fadd_rn(__fadd_rn(p[0][c], p[2][c]), __fadd_rn(p[1][c], p[3][c]));
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            s[c] = strata::kernels::hip_dpp::warp_sum<8>(s[c]);
-+#else
- #pragma unroll
-             for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
-+#endif
-         }
-     }
- }
-@@ -2071,11 +2098,15 @@
-         if (EXACT_N || c < n) {
-             sa[c] = __fadd_rn(sa[c], a16[c]);
-             sb[c] = __fadd_rn(sb[c], b16[c]);
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            strata::kernels::hip_dpp::warp_sum_pair<16>(sa[c], sb[c]);
-+#else
- #pragma unroll
-             for (int o = 8; o > 0; o >>= 1) {
-                 sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
-                 sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
-             }
-+#endif
-         }
-     }
- }
-@@ -2120,11 +2151,15 @@
-         if (EXACT_N || c < n) {
-             sa[c] = __fadd_rn(sa[c], a16[c]);
-             sb[c] = __fadd_rn(sb[c], b16[c]);
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+            strata::kernels::hip_dpp::warp_sum_pair<16>(sa[c], sb[c]);
-+#else
- #pragma unroll
-             for (int o = 8; o > 0; o >>= 1) {
-                 sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
-                 sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
-             }
-+#endif
-         }
-     }
- }
-@@ -6791,8 +6826,12 @@
-                 for (int j = 0; j < NTC; ++j) {
-                     float v = s[j];
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+                    v = strata::kernels::hip_dpp::warp_sum<16>(v);
-+#else
- #pragma unroll
-                     for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-+#endif
-                     if (t16 == 0) {
-                         if constexpr (TD == 40) v *= sd;
-                         out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
-                     }
-@@ -6843,8 +6882,15 @@
- #pragma unroll
-             for (int j = 0; j < NTC; ++j) {
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+                float a = s0[j], b = s1[j];
-+                strata::kernels::hip_dpp::warp_sum_pair<32>(a, b);
-+                a *= sd;
-+                b *= sd;
-+#else
-                 const float a = warp_sum(s0[j]) * sd, b = warp_sum(s1[j]) * sd;
-+#endif
-                 if (lane == 0) {
-                     out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
-                     if (two) out[(size_t) ent_dst[c0 + j] * L.n_embd + r1] = b;
-                 }
-             }
-@@ -7125,10 +7171,14 @@
-         }
-         float amax = fabsf(xi), sum = xi;
-+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE
-+        strata::kernels::hip_dpp::warp_amax_sum<32>(amax, sum);
-+#else
- #pragma unroll
-         for (int o = 16; o > 0; o >>= 1) {
-             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-             sum += __shfl_xor_sync(0xffffffffu, sum, o);
-         }
-+#endif
-         const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
-         const int8_t q = q8_1_quant(xi, d, amax);
-         block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;

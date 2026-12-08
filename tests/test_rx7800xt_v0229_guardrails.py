@@ -194,6 +194,49 @@ class TestV0229PathAndPreparedIsolationGuardrails(unittest.TestCase):
         self.assertEqual(self._get(ok_iso, "custom-label-prepared-isolation").status, "PASS")
 
 
+
+    def test_pr8282_draft_vocab_and_embed_host_guardrails(self) -> None:
+        base = [
+            "--conversation-spill-mib", "0",
+            "--ple-io", "ram",
+            "--conversation-cache-min-free-mib", "6656",
+            "--mtp-conf", "0.30",
+        ]
+        # --draft-vocab without --embed-host off fails on 14.50 GiB RX 7800 XT
+        bad_eh = SG.audit_launch_args(base + ["--draft-vocab", r"K:\Strata\vocab.bin"], binary_kind="strata-q4-lite", platform="win32")
+        self.assertFalse(bad_eh.ok)
+        # --draft-vocab + --mtp-screen fails
+        bad_scr = SG.audit_launch_args(base + ["--draft-vocab", r"K:\Strata\vocab.bin", "--mtp-screen", "--embed-host", "off"], binary_kind="strata-q4-lite", platform="win32")
+        self.assertFalse(bad_scr.ok)
+        # --draft-vocab + --embed-host off passes
+        ok_dv = SG.audit_launch_args(base + ["--draft-vocab", r"K:\Strata\vocab.bin", "--embed-host", "off"], binary_kind="strata-q4-lite", platform="win32")
+        self.assertTrue(ok_dv.ok)
+
+    def test_pr8737_conf_tau_and_2tier_q8_sm60_guardrails(self) -> None:
+        bad_conf = SG.run_preflight(env={**GOOD_V0229_ENV, "STRATA_SPEC_PROB": "1", "STRATA_MTP_CONF_TAU": "0.85", "STRATA_SPEC_PROB_GATE": "pick"})
+        self.assertFalse(bad_conf.ok)
+        bad_sm60 = SG.run_preflight(env={**GOOD_V0229_ENV, "STRATA_MTP_2TIER_VOCAB": "1", "STRATA_MTP_Q8_SM60": "1"})
+        self.assertFalse(bad_sm60.ok)
+
+    def test_custom_label_non_ascii_hash_and_token_boundary(self) -> None:
+        # Loose substring 'v1' inside 'v10' must fail
+        bad_sub = SG.audit_launch_args(
+            BASE_Q4_LITE_ARGS + ["--custom-label", "v1", "--data-dir", r"K:\Strata\data-v10"],
+            binary_kind="strata-q4-lite",
+            platform="win32",
+        )
+        self.assertFalse(bad_sub.ok)
+        # Non-ASCII label falls back to deterministic 8-hex hash token
+        import hashlib
+        h = hashlib.sha256("日本語テスト".encode("utf-8")).hexdigest()[:8]
+        ok_ja = SG.audit_launch_args(
+            BASE_Q4_LITE_ARGS + ["--custom-label", "日本語テスト", "--data-dir", rf"K:\Strata\custom-{h}"],
+            binary_kind="strata-q4-lite",
+            platform="win32",
+        )
+        self.assertTrue(ok_ja.ok)
+
+
 class TestV0229TunerPortHandSetAndCollision(unittest.TestCase):
     def test_tuner_port_range_and_allocator(self) -> None:
         self.assertEqual(TUNE.validate_tuner_port(20000), 20000)

@@ -3,10 +3,10 @@ setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
 
 REM ============================================================================
-REM  Strata RX 7800 XT 1クリックカスタムアプリビルドスクリプト (Round 25 Track 7 準拠)
+REM  Strata RX 7800 XT 1クリックカスタムアプリビルドスクリプト (Round 25-28 準拠)
 REM  対象環境: Ryzen 7 9700X (Zen 5) + RX 7800 XT (gfx1101) / Windows 11
 REM  重要インバリアント:
-REM    - GPU_MAX_HW_QUEUES / STRATA_RDNA23_NO_PLE_MMAP / STRATA_RDNA23_SPEC は必ず未設定（削除）
+REM    - GPU_MAX_HW_QUEUES / STRATA_RDNA23_NO_PLE_MMAP / STRATA_RDNA23_SPEC / STRATA_DRIVE_TEMP は必ず未設定（削除）
 REM    - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 / STRATA_Q4_GRAPH=0 / STRATA_HIP_VMM=0 / PAL_DISABLE_SDMA=1 を強制
 REM    - Engine CMake: CXX-only -march=znver5, STRATA_PORTABLE=OFF, STRATA_BUILD_TESTS=OFF,
 REM      CMAKE_HIP_ARCHITECTURES=gfx1101
@@ -17,6 +17,7 @@ REM ============================================================================
 set GPU_MAX_HW_QUEUES=
 set STRATA_RDNA23_NO_PLE_MMAP=
 set STRATA_RDNA23_SPEC=
+set STRATA_DRIVE_TEMP=
 set STRATA_HC_Q8=0
 set STRATA_HIP_GRAPH=0
 set STRATA_Q4_GRAPH=0
@@ -106,10 +107,10 @@ if "%BUILD_ENGINE%"=="1" (
         goto fail
     )
     if "%DRY_RUN%"=="1" (
-        echo [DRY-RUN] cmake -S engine -B "%STRATA_ENGINE_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DSTRATA_PORTABLE=OFF -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CXX_FLAGS="%STRATA_CMAKE_CXX_FLAGS%"
+        echo [DRY-RUN] cmake -S engine -B "%STRATA_ENGINE_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DSTRATA_PORTABLE=OFF -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="%STRATA_CMAKE_CXX_FLAGS%"
         echo [DRY-RUN] cmake --build "%STRATA_ENGINE_BUILD_DIR%" --config Release --target strata
     ) else (
-        cmake -S engine -B "%STRATA_ENGINE_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DSTRATA_PORTABLE=OFF -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CXX_FLAGS="%STRATA_CMAKE_CXX_FLAGS%"
+        cmake -S engine -B "%STRATA_ENGINE_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1101 -DSTRATA_PORTABLE=OFF -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="%STRATA_CMAKE_CXX_FLAGS%"
         if errorlevel 1 (
             echo [エラー] CMake の構成に失敗しました。
             goto fail
@@ -136,6 +137,15 @@ if "%DRY_RUN%"=="1" (
 )
 
 echo [4/4] RX 7800 XT カスタムデスクトップアプリをビルドします...
+findstr /C:"rx7800xt-custom" app\desktop\src-tauri\Cargo.toml >nul 2>&1
+if errorlevel 1 (
+    if "%DRY_RUN%"=="1" (
+        echo [DRY-RUN][WARN] app\desktop\src-tauri\Cargo.toml に rx7800xt-custom feature が未定義です。先に tools\patches\rx7800xt_tauri_wiring.patch を適用してください。
+    ) else (
+        echo [エラー] app\desktop\src-tauri\Cargo.toml に rx7800xt-custom feature が見つかりません。先に tools\patches\rx7800xt_tauri_wiring.patch を適用してください。
+        goto fail
+    )
+)
 if "%DRY_RUN%"=="1" (
     echo [DRY-RUN] cargo build --manifest-path app\desktop\src-tauri\Cargo.toml --release --features rx7800xt-custom
 ) else (

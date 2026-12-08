@@ -41,13 +41,33 @@ function Report-Gate([string]$Gate, [string]$Status, [string]$Detail) {
     if ($Status -eq "FAIL") { $script:overallPass = $false }
 }
 
-# Gate 1: Environment hygiene (Phase 0 + Round 24 + Round 25 P0 invariants)
+# Gate 1: Environment hygiene (Phase 0 + Round 24-28 P0 invariants)
 $envErrors = [System.Collections.Generic.List[string]]::new()
-foreach ($unsetKey in @("GPU_MAX_HW_QUEUES", "STRATA_RDNA23_NO_PLE_MMAP", "STRATA_RDNA23_SPEC")) {
+foreach ($unsetKey in @("GPU_MAX_HW_QUEUES", "HSA_OVERRIDE_GFX_VERSION", "STRATA_RDNA23_NO_PLE_MMAP", "STRATA_RDNA23_SPEC", "STRATA_DRIVE_TEMP")) {
     $curVal = [Environment]::GetEnvironmentVariable($unsetKey, "Process")
-    if (-not [string]::IsNullOrEmpty($curVal)) {
+    if (-not [string]::IsNullOrWhiteSpace($curVal)) {
         if ($AutoEnforceEnv) { [Environment]::SetEnvironmentVariable($unsetKey, $null, "Process") }
         else { $envErrors.Add("$unsetKey='$curVal' must be UNSET") }
+    }
+}
+foreach ($blockedMtpKey in @("STRATA_MTP_COND_GRAPH", "STRATA_MTP_DUAL_STREAM", "STRATA_MTP_FAST_PROB_SAMPLE")) {
+    $curVal = [Environment]::GetEnvironmentVariable($blockedMtpKey, "Process")
+    if (-not [string]::IsNullOrWhiteSpace($curVal) -and $curVal.Trim().ToLowerInvariant() -notin @("0", "false", "off")) {
+        if ($AutoEnforceEnv) { [Environment]::SetEnvironmentVariable($blockedMtpKey, $null, "Process") }
+        else { $envErrors.Add("$blockedMtpKey='$curVal' is blocked on Win11 gfx1101 HIP (PR #8737)") }
+    }
+}
+foreach ($tauKey in @("STRATA_MTP_STOCH_TAU", "STRATA_MTP_CONF_TAU")) {
+    $tauRaw = [Environment]::GetEnvironmentVariable($tauKey, "Process")
+    if (-not [string]::IsNullOrWhiteSpace($tauRaw)) {
+        [double]$tauVal = 0.0
+        if ([double]::TryParse($tauRaw, [ref]$tauVal) -and $tauVal -gt 0.0 -and [Environment]::GetEnvironmentVariable("STRATA_SPEC_PROB", "Process") -eq "1") {
+            $gateVal = ([Environment]::GetEnvironmentVariable("STRATA_SPEC_PROB_GATE", "Process") + "").Trim().ToLowerInvariant()
+            if ($gateVal -ne "top") {
+                if ($AutoEnforceEnv) { [Environment]::SetEnvironmentVariable("STRATA_SPEC_PROB_GATE", "top", "Process") }
+                else { $envErrors.Add("$tauKey=$tauVal with STRATA_SPEC_PROB=1 requires STRATA_SPEC_PROB_GATE='top' (PR #8737)") }
+            }
+        }
     }
 }
 $requiredEnv = [ordered]@{
@@ -197,8 +217,25 @@ if (Test-Path -LiteralPath $q4BalancedPath) {
     }
 }
 
+$driveTempUnsetTargets = @(
+    @{ Path = "tools\BUILD-CUSTOM-APP.bat"; Pattern = "(?m)^\s*set\s+STRATA_DRIVE_TEMP=\s*$" },
+    @{ Path = "tools\SYNC-UPSTREAM-RX7800XT.ps1"; Pattern = "Remove-Item\s+Env:STRATA_DRIVE_TEMP\b" },
+    @{ Path = "tools\strata_launch_rx7800xt.ps1"; Pattern = "Remove-Item\s+Env:STRATA_DRIVE_TEMP\b" },
+    @{ Path = "tools\strata_launch_qwen4_balanced.ps1"; Pattern = "Remove-Item\s+Env:STRATA_DRIVE_TEMP\b" },
+    @{ Path = "tools\launch-strata-desktop-qwen4.bat"; Pattern = "(?m)^\s*set\s+STRATA_DRIVE_TEMP=\s*$" }
+)
+foreach ($t in $driveTempUnsetTargets) {
+    $full = Join-Path $RepoRoot $t.Path
+    if (Test-Path -LiteralPath $full) {
+        $raw = Get-Content -LiteralPath $full -Raw -Encoding UTF8
+        if ($raw -notmatch $t.Pattern) {
+            $r25Errors.Add("$($t.Path) must explicitly unset STRATA_DRIVE_TEMP (#7682)")
+        }
+    }
+}
+
 if ($r25Errors.Count -eq 0) {
-    Report-Gate "Round25RuntimeInvariants" "PASS" "STRATA_RDNA23_SPEC unset across scripts, --conversation-spill-mib 0, --mtp-vocab 0 verified"
+    Report-Gate "Round25RuntimeInvariants" "PASS" "STRATA_RDNA23_SPEC & STRATA_DRIVE_TEMP unset across scripts, --conversation-spill-mib 0, --mtp-vocab 0 verified"
 } else {
     Report-Gate "Round25RuntimeInvariants" "FAIL" ($r25Errors -join "; ")
 }
@@ -228,6 +265,44 @@ try {
         & $PythonExe (Join-Path $RepoRoot "tools\strata_guard.py") preflight
         if ($LASTEXITCODE -eq 0) { Report-Gate "StrataGuardPreflight" "PASS" "preflight passed" }
         else { Report-Gate "StrataGuardPreflight" "FAIL" "strata_guard preflight rc=$LASTEXITCODE" }
+    }
+
+    # Gate 7: Validate tools/patches/*.patch syntax and forbidden paths
+    $patchCheckPy = @'
+import re, subprocess, sys
+from pathlib import Path
+FORBIDDEN_PREFIXES = ("engine/src/split/", "engine/src/inkling2/")
+patches = sorted(Path("tools/patches").glob("*.patch"))
+if not patches:
+    print("no tools/patches/*.patch files found", file=sys.stderr)
+    sys.exit(1)
+hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+errors = []
+for patch in patches:
+    lines = patch.read_text(encoding="utf-8").splitlines()
+    if not (any(l.startswith("--- ") for l in lines) and any(l.startswith("+++ ") for l in lines) and any(hunk_re.match(l) for l in lines)):
+        errors.append(f"{patch}: missing unified diff headers")
+        continue
+    proc = subprocess.run(["git", "apply", "--numstat", str(patch)], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        errors.append(f"{patch}: git apply --numstat failed: {proc.stderr.strip()}")
+        continue
+    touched = [r.split("\t", 2)[2] for r in proc.stdout.splitlines() if len(r.split("\t", 2)) == 3]
+    for target in sorted(set(touched)):
+        norm = target.lstrip("./")
+        for forbidden in FORBIDDEN_PREFIXES:
+            if norm == forbidden.rstrip("/") or norm.startswith(forbidden):
+                errors.append(f"{patch}: touches forbidden path '{norm}'")
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+print(f"validated {len(patches)} patches")
+'@
+    $patchOut = $patchCheckPy | & $PythonExe -
+    if ($LASTEXITCODE -eq 0) {
+        Report-Gate "PatchInvariants" "PASS" "$patchOut (0 forbidden paths)"
+    } else {
+        Report-Gate "PatchInvariants" "FAIL" "tools/patches/*.patch validation failed rc=$LASTEXITCODE"
     }
 } finally {
     Pop-Location
