@@ -14,10 +14,11 @@ index 31e9927..9cdab5f 100644
  [target.'cfg(target_os = "linux")'.dependencies]
  gtk = "0.18"
 diff --git a/app/desktop/src-tauri/src/main.rs b/app/desktop/src-tauri/src/main.rs
-index 84b78ed..a3f289e 100644
+index 29bd982..a3f289e 100644
 --- a/app/desktop/src-tauri/src/main.rs
 +++ b/app/desktop/src-tauri/src/main.rs
-@@ -49,6 +49,8 @@ mod fontguard;
+@@ -51,6 +51,8 @@ mod modulecache;
+ // The same for the DMA-BUF renderer choice (#5417).
  mod renderer_choice;
  #[cfg(target_os = "linux")]
  mod supervisor;

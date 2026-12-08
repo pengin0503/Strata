@@ -13,6 +13,11 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import http.client
+import random
+import socket
+import urllib.error
+import urllib.request
 import heapq
 import json
 import os
@@ -66,6 +71,12 @@ P0_UNSET_ENV_KEYS: tuple[str, ...] = (
     "HSA_OVERRIDE_GFX_VERSION",
     "STRATA_RDNA23_NO_PLE_MMAP",
     "STRATA_RDNA23_SPEC",
+    "STRATA_DRIVE_TEMP",
+)
+P0_BLOCKED_TRUTHY_ENV_KEYS: tuple[str, ...] = (
+    "STRATA_MTP_COND_GRAPH",
+    "STRATA_MTP_DUAL_STREAM",
+    "STRATA_MTP_FAST_PROB_SAMPLE",
 )
 P0_REQUIRED_ENV_VALUES: dict[str, str] = {
     "STRATA_HC_Q8": "0",
@@ -88,18 +99,194 @@ class GuardrailViolationError(RuntimeError):
     pass
 
 
+class TunerPortRangeError(ValueError):
+    """Raised when a tuner port falls outside the Windows-safe non-ephemeral range."""
+
+
+class RunConfigCollisionError(RuntimeError):
+    """Raised when writing a run config would overwrite a different model's saved config (#7911)."""
+
+
+TUNER_PORT_LOW: int = 20000
+TUNER_PORT_HIGH: int = 29999
+STOP_SETTLE_S: float = 12.0
+
+
 def validate_runtime_flags(flags: Mapping[str, Any]) -> list[str]:
-    """Return Round 24/25 P0 guardrail violations for a runtime_flags dict."""
+    """Return Round 24/25/27 P0 guardrail violations for a runtime_flags dict."""
     violations: list[str] = []
     for key in P0_UNSET_ENV_KEYS:
         val = flags.get(key)
         if val is not None and str(val).strip() != "":
             hint = " (prevents silent --spec-min-p clamp to 0.20)" if key == "STRATA_RDNA23_SPEC" else ""
             violations.append(f"{key}={val!r} must remain unset{hint}")
+    for key in P0_BLOCKED_TRUTHY_ENV_KEYS:
+        val = flags.get(key)
+        if val is not None and str(val).strip().lower() not in ("", "0", "false", "off"):
+            violations.append(f"{key}={val!r} is blocked on Win11 gfx1101 HIP (PR #8737)")
     for key, req in P0_REQUIRED_ENV_VALUES.items():
         if key in flags and str(flags[key]) != req:
             violations.append(f"{key}={flags[key]!r} must be {req!r}")
     return violations
+
+
+def validate_tuner_port(port: int, *, low: int = TUNER_PORT_LOW, high: int = TUNER_PORT_HIGH) -> int:
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise TunerPortRangeError(f"Tuner port must be an int, got {port!r}")
+    if not (low <= port <= high):
+        raise TunerPortRangeError(f"Tuner port {port} outside Windows-safe range {low}-{high}")
+    return port
+
+
+def allocate_tuner_port(
+    *,
+    host: str = "127.0.0.1",
+    low: int = TUNER_PORT_LOW,
+    high: int = TUNER_PORT_HIGH,
+    max_attempts: int = 50,
+    rng: random.Random | None = None,
+    allow_ephemeral_fallback: bool = False,
+) -> int:
+    if low > high or low < 1024 or high >= 32768:
+        raise TunerPortRangeError(f"Invalid tuner port range {low}-{high}; must be 1024..32767")
+    chooser = rng if rng is not None else random
+    for _ in range(max(1, max_attempts)):
+        port = chooser.randint(low, high)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, port))
+            except OSError:
+                continue
+        return port
+    if allow_ephemeral_fallback:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((host, 0))
+            return int(sock.getsockname()[1])
+    raise TunerPortRangeError(f"No free loopback port on {host} in {low}-{high} after {max_attempts} attempts")
+
+
+def loopback_urlopen_safe(
+    request: str | urllib.request.Request,
+    *,
+    timeout: float = 2.0,
+    opener: Callable[..., Any] | None = None,
+) -> Any:
+    open_fn = opener or urllib.request.urlopen
+    try:
+        return open_fn(request, timeout=timeout)
+    except http.client.HTTPException as exc:
+        raise urllib.error.URLError(f"{type(exc).__name__}: {exc}") from None
+
+
+def hand_set_keys(profile: Mapping[str, Any], *, lever: str | None = None) -> list[str]:
+    raw = profile.get("hand_set")
+    if not raw:
+        return []
+    if lever is None:
+        overrides = profile.get("overrides") or {}
+        if not isinstance(raw, list) or not isinstance(overrides, Mapping):
+            return []
+        return [k for k in raw if isinstance(k, str) and k in overrides]
+    levers = profile.get("levers") or {}
+    lever_map = levers.get(lever) if isinstance(levers, Mapping) else None
+    if not isinstance(lever_map, Mapping):
+        return []
+    candidates = raw.get(lever, []) if isinstance(raw, Mapping) else (raw if isinstance(raw, list) else [])
+    return [k for k in candidates if isinstance(k, str) and k in lever_map]
+
+
+def mark_hand_set(profile: Mapping[str, Any], *, lever: str, keys: Sequence[str]) -> dict[str, Any]:
+    if lever not in VALID_LEVERS:
+        raise OneLeverViolationError(f"Invalid lever {lever!r}; must be one of {VALID_LEVERS}")
+    out = dict(profile)
+    existing = out.get("hand_set")
+    hs_map: dict[str, list[str]] = (
+        {k: list(v) for k, v in existing.items() if isinstance(v, list)}
+        if isinstance(existing, Mapping)
+        else {}
+    )
+    merged = sorted(set(hs_map.get(lever, [])) | {str(k) for k in keys})
+    if merged:
+        hs_map[lever] = merged
+    else:
+        hs_map.pop(lever, None)
+    if hs_map:
+        out["hand_set"] = hs_map
+    else:
+        out.pop("hand_set", None)
+    return out
+
+
+def merge_profile_overrides(
+    current: Mapping[str, Any],
+    proposed_overrides: Mapping[str, Any],
+    *,
+    profile_name: str = "active",
+    warn_keys: Sequence[str] = ("host", "port", "parallel"),
+) -> tuple[dict[str, Any], list[str]]:
+    saved = dict(current.get("overrides") or {})
+    want = dict(proposed_overrides)
+    keep = hand_set_keys(current)
+    warnings: list[str] = []
+    for key in keep:
+        if want.get(key) != saved[key] and key in warn_keys:
+            chose = f"{key}={want[key]}" if key in want else f"no {key} setting"
+            warnings.append(
+                f"Keeping your saved {key}={saved[key]} for profile {profile_name}: "
+                f"this launch would have used {chose}. "
+                f"To change it, run: strata profile set {profile_name} {key}=<value>"
+            )
+        want[key] = saved[key]
+    merged = {k: v for k, v in current.items() if k != "hand_set"}
+    merged["overrides"] = want
+    if keep:
+        merged["hand_set"] = keep
+    return merged, warnings
+
+
+def merge_lever_preserving_hand_set(
+    profile: Mapping[str, Any],
+    *,
+    lever: str,
+    new_lever_value: Mapping[str, Any],
+    respect_hand_set: bool = True,
+) -> tuple[dict[str, Any], dict[str, tuple[Any, Any]]]:
+    merged = dict(new_lever_value)
+    conflicts: dict[str, tuple[Any, Any]] = {}
+    if not respect_hand_set:
+        return merged, conflicts
+    saved_lever = (profile.get("levers") or {}).get(lever) or {}
+    for key in hand_set_keys(profile, lever=lever):
+        saved_val = saved_lever[key]
+        if key not in merged or merged[key] != saved_val:
+            conflicts[key] = (saved_val, merged.get(key))
+        merged[key] = saved_val
+    return merged, conflicts
+
+
+def guard_run_config_collision(previous: Mapping[str, Any] | None, cfg: Mapping[str, Any], path: Path) -> None:
+    if not isinstance(previous, Mapping):
+        return
+    was = previous.get("model_name")
+    want = cfg.get("model_name")
+    if isinstance(was, str) and isinstance(want, str) and was.strip() and want.strip() and was != want:
+        raise RunConfigCollisionError(
+            f"The saved launch at {path} belongs to {was}, not {want}. "
+            f'Run again with --name "{want[:40]}" to keep the two apart.'
+        )
+
+
+def write_run_config_safe(path: Path, cfg: Mapping[str, Any]) -> None:
+    previous: Mapping[str, Any] | None = None
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                previous = loaded
+        except (OSError, json.JSONDecodeError):
+            previous = None
+    guard_run_config_collision(previous, cfg, path)
+    _atomic_write(path, (json.dumps(cfg, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
 @dataclass(frozen=True)
@@ -446,16 +633,34 @@ def run_tuning_session(
     return {"completed": completed, "pruned": pruned, "stopped_early": stopped_early}
 
 
-def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str, Any], note: str = "") -> dict[str, Any]:
+def promote_lever(
+    layout: StateLayout,
+    *,
+    lever: str,
+    new_lever_value: dict[str, Any],
+    note: str = "",
+    respect_hand_set: bool = True,
+    model_name: str | None = None,
+) -> dict[str, Any]:
     if lever not in VALID_LEVERS:
         raise OneLeverViolationError(f"Invalid lever {lever!r}; must be one of {VALID_LEVERS}")
-    if lever == "runtime_flags":
-        guard_violations = validate_runtime_flags(new_lever_value)
-        if guard_violations:
-            raise GuardrailViolationError("Refusing to promote P0 guardrail violation: " + "; ".join(guard_violations))
     layout.check_reboot_sentinel()
     layout.ensure_dirs()
     profile = json.loads(layout.active_json.read_text(encoding="utf-8")) if layout.active_json.exists() else default_active_profile()
+
+    if model_name is not None:
+        guard_run_config_collision(profile, {"model_name": model_name}, layout.active_json)
+
+    merged_lever, preserved_conflicts = merge_lever_preserving_hand_set(
+        profile,
+        lever=lever,
+        new_lever_value=new_lever_value,
+        respect_hand_set=respect_hand_set,
+    )
+    if lever == "runtime_flags":
+        guard_violations = validate_runtime_flags(merged_lever)
+        if guard_violations:
+            raise GuardrailViolationError("Refusing to promote P0 guardrail violation: " + "; ".join(guard_violations))
 
     _atomic_write(layout.lkg_json, (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
@@ -464,7 +669,9 @@ def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str,
     profile["version"] = next_v
     profile["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     profile["last_promoted_lever"] = lever
-    profile["levers"][lever] = new_lever_value
+    if model_name is not None:
+        profile["model_name"] = model_name
+    profile["levers"][lever] = merged_lever
 
     raw = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _atomic_write(layout.active_json, raw)
@@ -485,7 +692,7 @@ def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str,
         existing = layout.ledger_path.read_text(encoding="utf-8")
         _atomic_write(layout.ledger_path, (existing + row).encode("utf-8"))
 
-    return {"version": next_v, "lever": lever, "sha256": sha}
+    return {"version": next_v, "lever": lever, "sha256": sha, "preserved_hand_set": sorted(preserved_conflicts)}
 
 
 def evaluate_bisect_health(*, sdma_mbs: float, t_mem_c: float, whea_errors: int, display_4101_errors: int, regression_detected: bool) -> int:

@@ -1,0 +1,27 @@
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index 9f41c02..a16119d 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -2152,10 +2152,21 @@ class OutputParser:
+         head = self.line + self.buf[:i]
+         before = self.buf[i - 1] if i else self.line[-1:]
+         after = self.buf[i + len(THINK_END):]
++        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
++            # EMPTY-0229: three backticks or more right before </think> are a closed code fence,
++            # not an inline quote of the tag (fixes GSQ-RCO-IQ3_XXS/IQ3_S empty answers).
++            return False
+         if before not in ('"', "'", "`"):
+             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
+             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
+-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
++            # EMPTY-0229: compute backtick parity from tracked state (as _in_code does),
++            # not head.count("`"), so multi-token MTP deltas holding a closing fence + </think>
++            # do not falsely treat </think> as inside an open backtick span.
++            snap = self._snap()
++            self._track(self.buf[:i])
++            line_now, ticks_now = self.line, self.ticks
++            self._restore(snap)
++            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
+                 if not after.strip():
+                     return None
+                 return after.lstrip().startswith("`")

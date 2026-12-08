@@ -27,6 +27,7 @@ $ErrorActionPreference = "Stop"
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_SPEC -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_DRIVE_TEMP -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8 = "0"
 $env:STRATA_HIP_GRAPH = "0"
 $env:STRATA_Q4_GRAPH = "0"
@@ -156,6 +157,32 @@ try {
         }
     } else {
         Write-WarnMsg "tools/strata_guard.py が見つからないためスキップしました。"
+    }
+
+    # v0.2.29 Dec-7 MTP pin, drafting refresh CLI, and PR #8754 (--mtp-draft-vocab) audit
+    $Q4FamilyPy = Join-Path $RepoRoot "terminal\strata_control\qwen4_family.py"
+    if (Test-Path $Q4FamilyPy) {
+        if (Select-String -Path $Q4FamilyPy -Pattern "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248" -Quiet) {
+            Write-Info "[MTP] Dec-7 Qwen4 MTP sidecar pin (33251c4b) verified in qwen4_family.py."
+        } else {
+            Write-WarnMsg "[MTP] qwen4_family.py does not yet pin Dec-7 MTP sidecar SHA 33251c4b (v0.2.29 / 7b0dae064f)."
+        }
+    }
+    $DraftingCmdPy = Join-Path $RepoRoot "terminal\strata_cli\drafting_cmd.py"
+    if (Test-Path $DraftingCmdPy) {
+        if (Select-String -Path $DraftingCmdPy -Pattern 'add_parser\("refresh"' -Quiet) {
+            Write-Info "[MTP] 'strata drafting refresh --config FILE [--check]' verified (bd36db2e13)."
+        } else {
+            Write-WarnMsg "[MTP] 'strata drafting refresh' subcommand missing in drafting_cmd.py."
+        }
+    }
+    $Q4KindPy = Join-Path $RepoRoot "terminal\serve\qwen4_kind.py"
+    if (Test-Path $Q4KindPy) {
+        if (Select-String -Path $Q4KindPy -Pattern "persons_draft_vocab" -Quiet) {
+            Write-Info "[PR #8754] serve/qwen4_kind.py preserves hand-set --mtp-draft-vocab for Qwen4 GGUF builds."
+        } else {
+            Write-WarnMsg "[Issue #8752 / PR #8754] serve/qwen4_kind.py still drops --mtp-draft-vocab when drafting='off'."
+        }
     }
 
     Write-Step "[4/5] app/host テストおよびカスタムアプリビルドを実行します"

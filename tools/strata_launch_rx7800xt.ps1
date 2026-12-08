@@ -11,6 +11,8 @@
       - Disables auto-enabled SSD spill tier (`--conversation-spill-mib 0`), locks PLE in RAM (`--ple-io ram`),
         and enforces 25.50 GiB RAM cap (`--conversation-cache-min-free-mib 6656`) per Round 25 Track 6
       - Passes `--mtp-draft-vocab` (the real `strata.exe` flag per Round 25 Track 5) when -DraftVocab is set
+      - Note (v0.2.29 / PR #8281): `--strip-unused-embd` in `mtp_qwen4_rt.py` is opt-in (default False) and saves ~1,037 MiB VRAM
+      - Note (#8373): `longctx512k` stamps `--yarn-orig-ctx 1048576` so native-1M Qwen4 never triggers false YaRN scaling
 .EXAMPLE
     .\tools\strata_launch_rx7800xt.ps1 -Binary .\build\Release\strata.exe -Model K:\models\Qwen4-35B-A3B-UD-IQ3_S.gguf -Mode coding
 #>
@@ -31,6 +33,8 @@ param(
     [int]$Port = 8080,
     [string]$NativeHeadGguf = "",
     [string]$DraftVocab = "",
+    [string]$RunConfig = "",
+    [switch]$AutoRefreshMtp,
     [switch]$PinZen5,
     [switch]$DryRun,
     [string[]]$ExtraArgs = @()
@@ -43,6 +47,7 @@ $ErrorActionPreference = "Stop"
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_SPEC -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_DRIVE_TEMP -ErrorAction SilentlyContinue
 
 # --- 1. ROCm 10.2 / HIP 7.17 Windows <5 us Sync & Round 24/25 P0 Guard Environment ---
 $envMap = [ordered]@{
@@ -102,6 +107,7 @@ switch ($Mode) {
     "longctx512k" {
         $cliArgs += @(
             "--ctx-size", "524288",
+            "--yarn-orig-ctx", "1048576",
             "--kv-resident", "16384",
             "--conversation-cache-mib", "3072",
             "--conversation-cache-slots", "1",
@@ -150,6 +156,31 @@ foreach ($k in $envMap.Keys) {
     Write-Host ("  {0} = {1}" -f $k, $envMap[$k])
 }
 Write-Host ("Command: {0} {1}" -f $Binary, ($cliArgs -join " ")) -ForegroundColor Green
+
+# --- 3. Optional Pre-Launch v0.2.29 MTP Refresh & Issue #8752 / PR #8754 Guard ---
+if ($RunConfig -ne "" -and (Test-Path -LiteralPath $RunConfig)) {
+    try {
+        $cfgObj = Get-Content -LiteralPath $RunConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+        $hasVocabFlag = (($cfgObj.user_args -contains "--mtp-draft-vocab") -or ($cfgObj.args -contains "--mtp-draft-vocab"))
+        if ($hasVocabFlag -and ($cfgObj.drafting -eq "off")) {
+            Write-Warning "[Issue #8752 / PR #8754] '$RunConfig' has drafting='off' with --mtp-draft-vocab; 'strata serve' drops it until PR #8754 merges (direct strata.exe launch is unaffected)."
+        }
+    } catch {}
+    $strataCli = Get-Command strata -ErrorAction SilentlyContinue
+    if ($strataCli) {
+        try {
+            $chk = (& $strataCli.Source drafting refresh --config $RunConfig --check --output json 2>$null) | ConvertFrom-Json
+            if ($chk.ok -and $chk.refresh -eq $true) {
+                if ($AutoRefreshMtp -and -not $DryRun) {
+                    Write-Host "[MTP Refresh] Running 'strata drafting refresh --config $RunConfig'..." -ForegroundColor Cyan
+                    & $strataCli.Source drafting refresh --config $RunConfig
+                } else {
+                    Write-Warning "[MTP Refresh] Dec-7 MTP refresh due for '$RunConfig'. Pass -AutoRefreshMtp or run: strata drafting refresh --config `"$RunConfig`""
+                }
+            }
+        } catch {}
+    }
+}
 
 if ($DryRun) {
     Write-Host "[DryRun] Exiting before process launch." -ForegroundColor Yellow

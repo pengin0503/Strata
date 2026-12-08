@@ -24,7 +24,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sys
 import tempfile
@@ -44,6 +44,24 @@ DEFAULT_PLE_IO_MODE: str = "ram"
 MIN_CONVERSATION_CACHE_FREE_MIB: int = 6656
 Q4_LITE_MTP_VOCAB_REQUIRED: int = 0
 Q4_LITE_MTP_CONF_MAX: float = 0.35
+
+# Round 27 v0.2.29 / PR #8737 / #8132 / #8719 guardrails
+BLOCKED_MTP_ENV_WIN11_HIP: dict[str, str] = {
+    "STRATA_MTP_COND_GRAPH": "Violates STRATA_HIP_GRAPH=0 & WDDM 3.2 (HIP lacks hipGraphConditionalHandle)",
+    "STRATA_MTP_DUAL_STREAM": "CUDA-only no-op on HIP; conflicts with Win11 WDDM single-queue serialization",
+    "STRATA_MTP_FAST_PROB_SAMPLE": "CUDA-only (#if !defined(__HIPCC__)); block until Wave32 HIP port lands",
+}
+WINDOWS_PATH_FLAGS: tuple[str, ...] = (
+    "--model",
+    "--model-path",
+    "--native",
+    "--native-dense-gguf",
+    "--mtp",
+    "--data-dir",
+)
+PLE_NON_PATH_FLAGS: frozenset[str] = frozenset({"--ple-io"})
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_PREPARED_SEG_RE = re.compile(r"(?:^|[\\/])prepared[\\/]([^\\/]+)(?:[\\/]|$)", re.IGNORECASE)
 
 QWEN4_GLOBAL_KV_LAYERS: int = 10
 QWEN4_GLOBAL_KV_HEADS: int = 2
@@ -385,6 +403,48 @@ def run_preflight(
 
     hsa_ovr = env_map.get("HSA_OVERRIDE_GFX_VERSION")
     checks.append(CheckResult("HSA_OVERRIDE_GFX_VERSION", "PASS" if not hsa_ovr else "FAIL", f"HSA_OVERRIDE_GFX_VERSION={hsa_ovr!r} (must be unset)", hsa_ovr, "unset"))
+
+    drive_temp = env_map.get("STRATA_DRIVE_TEMP")
+    checks.append(
+        CheckResult(
+            "STRATA_DRIVE_TEMP",
+            "PASS" if not (drive_temp and drive_temp.strip()) else "FAIL",
+            f"STRATA_DRIVE_TEMP={drive_temp!r} (#7682 must remain unset on Win11 to prevent NVMe/SMART probe & 0-SSD wakeup)",
+            drive_temp,
+            "unset",
+        )
+    )
+
+    for mtp_key, mtp_reason in BLOCKED_MTP_ENV_WIN11_HIP.items():
+        val = env_map.get(mtp_key)
+        blocked_active = bool(val and val.strip() not in ("", "0", "false", "off"))
+        checks.append(
+            CheckResult(
+                mtp_key,
+                "FAIL" if blocked_active else "PASS",
+                f"{mtp_key}={val!r} ({mtp_reason})" if blocked_active else f"{mtp_key} unset/0 (nominal)",
+                val,
+                "unset or 0",
+            )
+        )
+
+    stoch_tau_raw = env_map.get("STRATA_MTP_STOCH_TAU")
+    if stoch_tau_raw and stoch_tau_raw.strip():
+        try:
+            stoch_tau_val = float(stoch_tau_raw)
+        except ValueError:
+            stoch_tau_val = -1.0
+        if stoch_tau_val > 0.0 and env_map.get("STRATA_SPEC_PROB") == "1":
+            gate_val = (env_map.get("STRATA_SPEC_PROB_GATE") or "").strip().lower()
+            checks.append(
+                CheckResult(
+                    "STRATA_MTP_STOCH_TAU",
+                    "PASS" if gate_val == "top" else "FAIL",
+                    f"STRATA_MTP_STOCH_TAU={stoch_tau_val:g} with STRATA_SPEC_PROB_GATE={gate_val!r} (PR #8737 requires 'top' for ΔKLD=0.0)",
+                    gate_val,
+                    "top",
+                )
+            )
 
     def _check_max(name: str, val: float | None, limit: float, unit: str) -> None:
         if val is None:
@@ -736,7 +796,127 @@ def _parse_cli_flag_values(args: Sequence[str]) -> dict[str, str]:
     return parsed
 
 
-def audit_launch_args(args: list[str], binary_kind: str = "strata") -> LaunchArgsAuditReport:
+def _is_windows_platform(platform: str | None) -> bool:
+    plat = (platform if platform is not None else sys.platform).strip().lower()
+    return plat.startswith("win") or plat in ("cygwin", "msys")
+
+
+def _normalize_path_str(raw: str) -> str:
+    cleaned = raw.strip().strip('"').strip("'")
+    if _WIN_DRIVE_RE.match(cleaned) or "\\" in cleaned:
+        return str(PureWindowsPath(cleaned)).rstrip("\\/").lower()
+    return str(PurePosixPath(cleaned)).rstrip("/")
+
+
+def _sanitize_label_slug(label: str) -> str:
+    return re.sub(r"[^a-z0-9._-]+", "-", label.strip().lower()).strip("-")
+
+
+def check_windows_ascii_paths(
+    flags: Mapping[str, str],
+    *,
+    platform: str | None = None,
+) -> CheckResult:
+    """Reject non-ASCII --model / --ple-* / path flags on Windows (Issue #8132)."""
+    inspected: list[tuple[str, str]] = []
+    for flag, val in flags.items():
+        if not val:
+            continue
+        is_ple_path = flag.startswith("--ple-") and flag not in PLE_NON_PATH_FLAGS
+        if flag in WINDOWS_PATH_FLAGS or is_ple_path:
+            inspected.append((flag, val))
+        elif flag == "--gguf-file":
+            path_part = val.split("=", 1)[1] if "=" in val else val
+            inspected.append((flag, path_part))
+
+    has_win_path = any(_WIN_DRIVE_RE.match(v.strip()) or "\\" in v for _, v in inspected)
+    if not _is_windows_platform(platform) and not has_win_path:
+        return CheckResult("windows-ascii-paths", "SKIP", "Non-Windows platform and no Windows drive paths (Issue #8132)", platform or sys.platform, "ASCII-only paths on Windows")
+
+    offenders = [f"{flag}={val!r}" for flag, val in inspected if not val.isascii()]
+    if offenders:
+        return CheckResult(
+            "windows-ascii-paths",
+            "FAIL",
+            "Non-ASCII path detected on Windows (Issue #8132 PLE DirectFile error 3): " + "; ".join(offenders),
+            offenders,
+            "ASCII-only paths on Windows",
+        )
+    return CheckResult("windows-ascii-paths", "PASS", f"All {len(inspected)} inspected model/PLE path flag(s) are strictly ASCII (Issue #8132)", [f for f, _ in inspected], "ASCII-only paths on Windows")
+
+
+def check_custom_label_prepared_isolation(
+    flags: Mapping[str, str],
+    *,
+    default_data_dir: str | Path | None = None,
+) -> CheckResult:
+    """Prevent --custom-label from sharing default prepared/<quant>/trunk40.gguf (Issue #8719)."""
+    raw_label = flags.get("--custom-label")
+    if raw_label is None or not raw_label.strip():
+        return CheckResult("custom-label-prepared-isolation", "SKIP", "No --custom-label specified (Issue #8719 not applicable)", None, "isolated --data-dir per --custom-label")
+
+    label = raw_label.strip()
+    slug = _sanitize_label_slug(label)
+    raw_data_dir = flags.get("--data-dir", "").strip()
+
+    for path_flag in ("--model", "--native", "--native-dense-gguf"):
+        pval = flags.get(path_flag, "").strip()
+        if pval:
+            m = _PREPARED_SEG_RE.search(pval)
+            if m and slug and slug not in m.group(1).lower():
+                return CheckResult(
+                    "custom-label-prepared-isolation",
+                    "FAIL",
+                    f"--custom-label {label!r} references shared prepared/{m.group(1)}/ via {path_flag}={pval!r} (Issue #8719)",
+                    {path_flag: pval, "--custom-label": label},
+                    f"prepared/ path isolated for {slug!r}",
+                )
+
+    if not raw_data_dir:
+        return CheckResult(
+            "custom-label-prepared-isolation",
+            "FAIL",
+            f"--custom-label {label!r} without explicit --data-dir shares default prepared/<quant>/trunk40.gguf (Issue #8719)",
+            {"--custom-label": label, "--data-dir": None},
+            "explicit isolated --data-dir",
+        )
+
+    norm_data = _normalize_path_str(raw_data_dir)
+    if default_data_dir is not None and norm_data == _normalize_path_str(str(default_data_dir)):
+        return CheckResult(
+            "custom-label-prepared-isolation",
+            "FAIL",
+            f"--custom-label {label!r} reuses default --data-dir {raw_data_dir!r} (Issue #8719)",
+            {"--custom-label": label, "--data-dir": raw_data_dir},
+            f"--data-dir != {str(default_data_dir)!r}",
+        )
+
+    parts = [p.lower() for p in re.split(r"[\\/]+", norm_data) if p]
+    if not (bool(slug) and any(slug in part for part in parts)):
+        return CheckResult(
+            "custom-label-prepared-isolation",
+            "FAIL",
+            f"--custom-label {label!r} uses --data-dir {raw_data_dir!r} without label slug {slug!r} in path (Issue #8719)",
+            {"--custom-label": label, "--data-dir": raw_data_dir},
+            f"--data-dir path containing {slug!r}",
+        )
+
+    return CheckResult(
+        "custom-label-prepared-isolation",
+        "PASS",
+        f"--custom-label {label!r} uses isolated --data-dir {raw_data_dir!r} (Issue #8719)",
+        {"--custom-label": label, "--data-dir": raw_data_dir},
+        f"--data-dir isolated for {slug!r}",
+    )
+
+
+def audit_launch_args(
+    args: Sequence[str],
+    binary_kind: str = "strata",
+    *,
+    platform: str | None = None,
+    default_data_dir: str | Path | None = None,
+) -> LaunchArgsAuditReport:
     """Audit CLI launch flags against Round 25 P0 0-SSD & MTP guardrails."""
     kind = _normalize_binary_kind(binary_kind)
     flags = _parse_cli_flag_values(args)
@@ -791,6 +971,8 @@ def audit_launch_args(args: list[str], binary_kind: str = "strata") -> LaunchArg
             except ValueError:
                 checks.append(CheckResult("--mtp-conf", "FAIL", f"Invalid float for --mtp-conf: {raw_mtp_conf!r}", raw_mtp_conf, f"<= {Q4_LITE_MTP_CONF_MAX:.2f}"))
 
+    checks.append(check_windows_ascii_paths(flags, platform=platform))
+    checks.append(check_custom_label_prepared_isolation(flags, default_data_dir=default_data_dir))
     return LaunchArgsAuditReport(ok=all(c.status != "FAIL" for c in checks), binary_kind=kind, checks=checks)
 
 

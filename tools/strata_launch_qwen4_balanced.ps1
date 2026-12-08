@@ -21,7 +21,10 @@ param(
     [string]$ModelPath      = "K:\Models\Qwen4-35B-A3B-Strata\Qwen4-35B-A3B-Balanced.strata",
     [string]$PlePath        = "K:\Models\Qwen4-35B-A3B-Strata\Qwen4-35B-A3B-PLE-Q4.gguf",
     [string]$JaHeadGguf     = "K:\Models\Qwen4-35B-A3B-Strata\output-head-ja.gguf",
-    [string]$MtpPath        = "K:\Models\Qwen4-35B-A3B-Strata\MTP.strata",
+    [string]$MtpPath        = "K:\Models\Qwen4-35B-A3B-Strata\Qwen4-35B-A3B-MTP.strata",
+    [string]$RunConfig      = "",
+    [switch]$AutoRefreshMtp,
+    [switch]$CheckMtpSha,
     [string]$LoopPath       = "",
     [int]$ContextSize       = 65536,
     [string]$KvCacheType    = "k8v8",
@@ -52,6 +55,7 @@ $env:HIP_VISIBLE_DEVICES            = "0"
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_SPEC -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_DRIVE_TEMP -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8                   = "0"      # #8345 RDNA3 quality guard
 $env:STRATA_HIP_GRAPH               = "0"      # Trunk eager (HIP Graphs OFF)
 $env:STRATA_Q4_GRAPH                = "0"      # Q4 HIP Graph OFF
@@ -65,6 +69,36 @@ $env:STRATA_PLE_RAM_NOPIN           = "1"
 $env:STRATA_GDN_NAN_GUARD           = "1"
 $env:STRATA_GFX1101_V7              = "1"
 $env:STRATA_V8_MULTIMODEL           = "1"
+
+# 3b. v0.2.29 Dec-7 MTP Sidecar Check & Optional Pre-Launch Refresh Hook
+$MtpDec7Sha = "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"
+$MtpDec4Sha = "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"
+if (-not $DisableMtp -and $RunConfig -ne "" -and (Test-Path -LiteralPath $RunConfig)) {
+    $strataCli = Get-Command strata -ErrorAction SilentlyContinue
+    if ($strataCli) {
+        try {
+            $chk = (& $strataCli.Source drafting refresh --config $RunConfig --check --output json 2>$null) | ConvertFrom-Json
+            if ($chk.ok -and $chk.refresh -eq $true) {
+                if ($AutoRefreshMtp -and -not $DryRun) {
+                    Write-Host "[MTP Refresh] Running 'strata drafting refresh --config $RunConfig'..." -ForegroundColor Cyan
+                    & $strataCli.Source drafting refresh --config $RunConfig
+                } else {
+                    Write-Warning "[MTP Refresh] Dec-7 Qwen4 MTP update due for '$RunConfig'. Pass -AutoRefreshMtp or run: strata drafting refresh --config `"$RunConfig`""
+                }
+            }
+        } catch {
+            Write-Host "[MTP Refresh] 'strata drafting refresh --check' unavailable on this Control; skipping." -ForegroundColor DarkGray
+        }
+    }
+}
+if (-not $DisableMtp -and $CheckMtpSha -and (Test-Path -LiteralPath $MtpPath)) {
+    $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $MtpPath).Hash.ToLowerInvariant()
+    if ($actualSha -eq $MtpDec7Sha) {
+        Write-Host "[MTP SHA] Verified Dec-7 PTQ sidecar (33251c4b)." -ForegroundColor Green
+    } elseif ($actualSha -eq $MtpDec4Sha) {
+        Write-Warning "[MTP SHA] Sidecar '$MtpPath' is still Dec-4 (a88c15d2). Refresh to Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata (33251c4b)."
+    }
+}
 
 # 4. Build argument list
 $argsList = @(

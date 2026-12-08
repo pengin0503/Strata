@@ -4,6 +4,8 @@ REM Strata Desktop Launcher for Qwen4-35B-A3B on RX 7800 XT (Round 24 P0 hardene
 REM Hard invariants: NEVER set GPU_MAX_HW_QUEUES (=1 -38% p16k; =6 TheRock #9306 hang) or STRATA_RDNA23_NO_PLE_MMAP (SSD fallback)
 set GPU_MAX_HW_QUEUES=
 set STRATA_RDNA23_NO_PLE_MMAP=
+set STRATA_RDNA23_SPEC=
+set STRATA_DRIVE_TEMP=
 set HIP_VISIBLE_DEVICES=0
 set STRATA_HC_Q8=0
 set STRATA_HIP_GRAPH=0
