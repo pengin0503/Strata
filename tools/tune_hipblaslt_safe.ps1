@@ -17,9 +17,11 @@ param(
 
 $ErrorActionPreference = "Continue"
 
-# Enforce safe RX 7800 XT ROCm 10.2.0 Windows settings (GPU_MAX_HW_QUEUES=6 is forbidden: TheRock #9306)
+# Enforce safe RX 7800 XT ROCm 10.2.0 Windows settings (GPU_MAX_HW_QUEUES must remain UNSET: =1 -38% 16K prefill, =6 TheRock #9306)
+Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 $env:HIP_VISIBLE_DEVICES = "0"
-$env:GPU_MAX_HW_QUEUES = "1"
+$env:STRATA_HC_Q8 = "0"
+$env:STRATA_HIP_GRAPH = "0"
 $env:PAL_ALWAYS_RESIDENT = "1"
 $env:HIP_FORCE_DEV_KERNARG = "1"
 

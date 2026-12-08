@@ -9,7 +9,8 @@
       2. WDDM TDR: TdrLevel = 3, TdrDelay = 60, TdrDdiDelay = 60 (NEVER TdrLevel = 0!)
       3. Windows Memory Compression OFF (Disable-MMAgent -mc) while keeping Pagefile ON
       4. SysMain (Superfetch) Disabled (and warns NEVER to run periodic Standby cleaners during mmap!)
-      5. Environment hygiene check: GPU_MAX_HW_QUEUES=1 (NEVER 6, TheRock #9306)
+      5. Environment hygiene check: GPU_MAX_HW_QUEUES UNSET (NEVER 1 [-38% 16K prefill] or 6 [TheRock #9306]),
+         STRATA_HC_Q8=0 (#8345 RDNA3 quality guard), and STRATA_HIP_GRAPH=0 (trunk eager)
       6. Prints Ryzen 7 9700X physical-core affinity masks:
            - 0x5554 (7 physical cores, Core 0 reserved for HIP/WDDM/iGPU DWM)
            - 0x5555 (8 physical cores for prefill)
@@ -55,6 +56,8 @@ function Show-Status {
     $mm = Get-MMAgent
     $sysMain = Get-Service -Name "SysMain" -ErrorAction SilentlyContinue
     $hwQueues = $env:GPU_MAX_HW_QUEUES
+    $hcQ8     = $env:STRATA_HC_Q8
+    $hipGraph = $env:STRATA_HIP_GRAPH
 
     Write-Host ("HAGS (HwSchMode, target=1 OFF) : {0}" -f ($hwSch ?? "<default>"))
     Write-Host ("TdrLevel (target=3 Recover)    : {0}" -f ($tdrLevel ?? "<default 3>"))
@@ -62,10 +65,18 @@ function Show-Status {
     Write-Host ("TdrDdiDelay (target=60s)       : {0}" -f ($tdrDdi ?? "<default 5s>"))
     Write-Host ("MemoryCompression (target=False): {0}" -f $mm.MemoryCompression)
     Write-Host ("SysMain (target=Disabled)      : {0} ({1})" -f $sysMain.Status, $sysMain.StartType)
-    Write-Host ("GPU_MAX_HW_QUEUES (NEVER 6!)   : {0}" -f ($hwQueues ?? "<unset; recommend 1>"))
+    Write-Host ("GPU_MAX_HW_QUEUES (target=UNSET): {0}" -f ($(if ([string]::IsNullOrEmpty($hwQueues)) { "<UNSET (OK)>" } else { $hwQueues })))
+    Write-Host ("STRATA_HC_Q8 (target=0, #8345) : {0}" -f ($hcQ8 ?? "<unset; MUST be 0>"))
+    Write-Host ("STRATA_HIP_GRAPH (target=0)    : {0}" -f ($hipGraph ?? "<unset; MUST be 0>"))
 
-    if ($hwQueues -eq "6") {
-        Write-Warning "GPU_MAX_HW_QUEUES=6 detected! This triggers gfx1101 deadlocks (TheRock #9306). Set to 1."
+    if (-not [string]::IsNullOrEmpty($hwQueues)) {
+        Write-Warning "GPU_MAX_HW_QUEUES='$hwQueues' detected! Must be UNSET on gfx1101 (=1 degrades 16K prefill -38%; =6 triggers TheRock #9306 deadlocks). Run: Remove-Item Env:GPU_MAX_HW_QUEUES"
+    }
+    if ($hcQ8 -ne "0") {
+        Write-Warning "STRATA_HC_Q8 is not '0' (current: '$hcQ8'). Enforce STRATA_HC_Q8=0 on RDNA3/gfx1101 (#8345 reasoning quality guard)."
+    }
+    if ($hipGraph -ne "0") {
+        Write-Warning "STRATA_HIP_GRAPH is not '0' (current: '$hipGraph'). Enforce STRATA_HIP_GRAPH=0 (trunk eager) on RX 7800 XT."
     }
 
     Write-Host ""

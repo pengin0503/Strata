@@ -2,8 +2,9 @@
 .SYNOPSIS
     One-click Windows 11 launcher for Strata / llama.cpp on RX 7800 XT (gfx1101) + Ryzen 7 9700X (Zen 5) + 32 GB DDR5.
 .DESCRIPTION
-    Applies verified ROCm 10.2 low-latency (<5 us) environment variables, enforces safe GPU_MAX_HW_QUEUES (1 or 2,
-    never 6 per TheRock #9306), enables zero-SSD-I/O RAM PLE (STRATA_PLE_RAM_NOPIN=1), optionally applies Zen 5
+    Applies verified ROCm 10.2 low-latency (<5 us) environment variables, keeps GPU_MAX_HW_QUEUES UNSET (never 1
+    [-38% 16K prefill] or 6 [TheRock #9306]), enforces STRATA_HC_Q8=0 (#8345) and STRATA_HIP_GRAPH=0, enables
+    zero-SSD-I/O RAM PLE (STRATA_PLE_RAM_NOPIN=1), optionally applies Zen 5
     7+1 physical core affinity + High Priority (disabling EcoQoS), and launches Strata with curated presets.
 .EXAMPLE
     .\tools\strata_launch_rx7800xt.ps1 -Binary .\build\Release\strata-serve.exe -Model K:\models\Qwen4-35B-A3B-UD-IQ3_S.gguf -Mode coding
@@ -20,7 +21,6 @@ param(
     [string]$Mode = "coding",
 
     [int]$Port = 8080,
-    [int]$HwQueues = 1,
     [string]$NativeHeadGguf = "",
     [switch]$PinZen5,
     [switch]$DryRun,
@@ -30,19 +30,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if ($HwQueues -lt 1 -or $HwQueues -gt 2) {
-    throw "HwQueues must be 1 or 2 on gfx1101 / WDDM (GPU_MAX_HW_QUEUES=6 causes hangs per ROCm/TheRock #9306)."
-}
+# Hard RX 7800 XT (gfx1101) invariant: GPU_MAX_HW_QUEUES MUST remain UNSET
+# (=1 degrades 16K prefill by -38%; =6 triggers hangs per ROCm/TheRock #9306).
+Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 
 # --- 1. ROCm 10.2 / HIP 7.17 Windows <5 us Sync & Zero-Hang Environment ---
 $envMap = [ordered]@{
     "HIP_VISIBLE_DEVICES"        = "0"
-    "GPU_MAX_HW_QUEUES"          = "$HwQueues"
     "GPU_STREAMOPS_CP_WAIT"      = "1"
     "HSA_ENABLE_SDMA_GPU_POLL"   = "1"
     "PAL_ALWAYS_RESIDENT"        = "1"
     "HIP_FORCE_DEV_KERNARG"      = "1"
     "HSA_ENABLE_MWAITX"          = "0"
+    "STRATA_HC_Q8"               = "0"   # #8345 RDNA3 reasoning quality guard
+    "STRATA_HIP_GRAPH"           = "0"   # Trunk eager (HIP Graphs OFF on gfx1101)
     "STRATA_PLE_RAM_NOPIN"       = "1"   # 0 B SSD I/O during inference (non-pinned VirtualAlloc)
 }
 

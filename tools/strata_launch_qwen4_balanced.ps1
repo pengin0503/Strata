@@ -13,7 +13,8 @@
 
   Enforces strict gfx1101 guardrails:
     - HIP_VISIBLE_DEVICES=0 (isolates dGPU from 9700X iGPU)
-    - GPU_MAX_HW_QUEUES=1   (NEVER 6: TheRock #9306)
+    - GPU_MAX_HW_QUEUES UNSET (NEVER 1 [-38% 16K prefill] or 6 [TheRock #9306])
+    - STRATA_HC_Q8=0 (#8345) & STRATA_HIP_GRAPH=0
     - STRATA_PARTIAL_PIN_GIB=13.42
     - STRATA_PLE_RAM_NOPIN=1 (avoids Windows VirtualLock exhaustion)
     - Vision disabled by default until Strata 0.2.28 AMD fix (#7905/#8063)
@@ -52,7 +53,9 @@ if ($freeRamGib -lt 18.0) {
 
 # 3. Set mandatory RX 7800 XT (gfx1101) Windows 11 environment variables
 $env:HIP_VISIBLE_DEVICES    = "0"
-$env:GPU_MAX_HW_QUEUES      = "1"      # NEVER 6 (TheRock #9306)
+Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
+$env:STRATA_HC_Q8           = "0"      # #8345 RDNA3 quality guard
+$env:STRATA_HIP_GRAPH       = "0"      # Trunk eager (HIP Graphs OFF)
 $env:STRATA_PARTIAL_PIN_GIB = "13.42"
 $env:STRATA_PLE_RAM_NOPIN   = "1"
 $env:STRATA_GDN_NAN_GUARD   = "1"
