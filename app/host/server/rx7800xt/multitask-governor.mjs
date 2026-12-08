@@ -74,6 +74,7 @@ export const HYSTERESIS_BANDS_GIB = Object.freeze({
 });
 
 export const DEFAULT_RECOVERY_HOLD_MS = 5_000;
+export const DEFAULT_MAX_HISTORY_ENTRIES = 512;
 
 const HEAVY_DEV_CATEGORIES = new Set(['ide', 'gradle_neoforge', 'rimworld_csharp']);
 const HEAVY_FOREGROUND_CATEGORIES = new Set([
@@ -111,13 +112,27 @@ const WORKLOAD_PATTERNS = Object.freeze([
   },
 ]);
 
-const round2 = (n) => Number(Number(n ?? 0).toFixed(2));
+const round2 = (n) => {
+  const v = Number(n ?? 0);
+  return Number.isFinite(v) ? Number(v.toFixed(2)) : 0;
+};
+
+function finiteNum(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 function parseFiniteNonNegative(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return null;
   return round2(n);
+}
+
+function parsePositiveInt(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.floor(n);
 }
 
 function sanitizeSlotId(id, index) {
@@ -131,7 +146,7 @@ function sanitizeSlotId(id, index) {
 function deterministicLruSort(items) {
   return [...items].sort(
     (a, b) =>
-      (Number(a?.lastUsedAt ?? 0) - Number(b?.lastUsedAt ?? 0)) ||
+      (finiteNum(a?.lastUsedAt, 0) - finiteNum(b?.lastUsedAt, 0)) ||
       String(a?.id ?? '').localeCompare(String(b?.id ?? '')),
   );
 }
@@ -318,10 +333,11 @@ export function checkInvariants(telemetry, reservedFreeRamGiB = DEFAULT_RESERVED
     };
   }
 
+  const safeReserved = parseFiniteNonNegative(reservedFreeRamGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB;
   const vramOk = telemetry.vramUsedGiB <= VRAM_CAP_GIB;
   const pagefileOk = telemetry.pagefileUsedGiB === PAGEFILE_CAP_GIB;
   const ioReadOk = telemetry.ioReadMBps === IO_READ_CAP_MBPS;
-  const marginGiB = round2(telemetry.freeRamGiB - reservedFreeRamGiB);
+  const marginGiB = round2(telemetry.freeRamGiB - safeReserved);
   const reservedRamOk = marginGiB >= 0;
 
   if (!vramOk) violations.push('vram_cap_exceeded');
@@ -364,10 +380,20 @@ export function evaluateHysteresisState({
 } = {}) {
   const state = STATE_ORDER.includes(currentState) ? currentState : GOVERNOR_STATES.NORMAL;
 
+  const safeNowMs = Number(nowMs);
+  if (!Number.isFinite(safeNowMs)) {
+    return {
+      nextState: GOVERNOR_STATES.CRITICAL,
+      recoveryCandidateSinceMs: null,
+      reason: 'invalid_timestamp_fail_closed',
+    };
+  }
+
   // Fail-closed or hard invariant breach -> immediate CRITICAL
   if (
     !telemetry?.valid ||
     !invariants?.strictInvariantsOk ||
+    !Number.isFinite(invariants.marginGiB) ||
     invariants.marginGiB <= bands.CRITICAL_ENTER_MARGIN
   ) {
     return {
@@ -453,9 +479,15 @@ export function evaluateHysteresisState({
     };
   }
 
-  const holdMs = Math.max(0, Number(recoveryHoldMs) || 0);
-  const candidateSince = recoveryCandidateSinceMs === null ? nowMs : recoveryCandidateSinceMs;
-  const elapsed = nowMs - candidateSince;
+  const rawHoldMs = Number(recoveryHoldMs);
+  const holdMs = Number.isFinite(rawHoldMs) ? Math.max(0, rawHoldMs) : DEFAULT_RECOVERY_HOLD_MS;
+  const rawCandidate =
+    recoveryCandidateSinceMs === null || recoveryCandidateSinceMs === undefined
+      ? safeNowMs
+      : Number(recoveryCandidateSinceMs);
+  const candidateSince =
+    Number.isFinite(rawCandidate) && rawCandidate <= safeNowMs ? rawCandidate : safeNowMs;
+  const elapsed = safeNowMs - candidateSince;
   if (elapsed >= holdMs) {
     return {
       nextState: nextRecoveryState,
@@ -499,14 +531,17 @@ export function planDegradationLadder({
   let projectedVramGiB = telemetry?.valid ? telemetry.vramUsedGiB : VRAM_CAP_GIB;
   let freedRamGiB = 0;
   let freedVramGiB = 0;
-  let nextCpuWorkers = Number.isFinite(Number(cpuWorkers)) ? Number(cpuWorkers) : DEFAULT_CPU_WORKERS;
+  const safeReservedFreeRamGiB =
+    parseFiniteNonNegative(reservedFreeRamGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB;
+  const safeCtxTokens = parseFiniteNonNegative(ctxTokens) ?? 0;
+  let nextCpuWorkers = parsePositiveInt(cpuWorkers, DEFAULT_CPU_WORKERS);
   let kvProposal = null;
 
   const isGuardedOrHigher = STATE_ORDER.indexOf(state) >= STATE_ORDER.indexOf(GOVERNOR_STATES.GUARDED);
   const isDegradedOrHigher = STATE_ORDER.indexOf(state) >= STATE_ORDER.indexOf(GOVERNOR_STATES.DEGRADED);
   const isCritical = state === GOVERNOR_STATES.CRITICAL;
 
-  const deficitRamGiB = () => round2(Math.max(0, reservedFreeRamGiB - projectedFreeRamGiB));
+  const deficitRamGiB = () => round2(Math.max(0, safeReservedFreeRamGiB - projectedFreeRamGiB));
   const vramPressure = () => projectedVramGiB > VRAM_CAP_GIB || projectedVramGiB >= HYSTERESIS_BANDS_GIB.VRAM_DEGRADED_ENTER;
   const stillPressured = () => deficitRamGiB() > 0 || vramPressure();
 
@@ -580,7 +615,7 @@ export function planDegradationLadder({
 
   // Step 3: Propose 512K KV format switch `k8v4` -> `Block-GTQ 3.5b`
   const is512kK8v4 =
-    Number(ctxTokens) >= KV_512K_CTX_TOKENS &&
+    safeCtxTokens >= KV_512K_CTX_TOKENS &&
     String(kvFormat ?? '').toLowerCase() === KV_FORMAT_K8V4;
   if ((isDegradedOrHigher && stillPressured()) || isCritical) {
     if (is512kK8v4 && !kvSwitchProposed) {
@@ -589,7 +624,7 @@ export function planDegradationLadder({
         action: 'propose_kv_format_switch',
         fromKvFormat: KV_FORMAT_K8V4,
         toKvFormat: KV_FORMAT_BLOCK_GTQ,
-        ctxTokens: Number(ctxTokens),
+        ctxTokens: safeCtxTokens,
         estimatedVramSavingsGiB: 1.80,
         estimatedRamSavingsGiB: 2.20,
         zeroSsdRead: true,
@@ -643,11 +678,23 @@ export function createMultitaskGovernor({
   nowFn = () => Date.now(),
   sampleMemoryFn = sampleHostMemoryGiB,
   bands = HYSTERESIS_BANDS_GIB,
+  maxHistoryEntries = DEFAULT_MAX_HISTORY_ENTRIES,
 } = {}) {
+  const safeTotalRamGiB = (() => {
+    const parsed = parseFiniteNonNegative(totalRamGiB);
+    return parsed !== null && parsed > 0 ? parsed : TOTAL_DDR5_GIB;
+  })();
+  const safeInitialCpuWorkers = parsePositiveInt(initialCpuWorkers, DEFAULT_CPU_WORKERS);
+  const safeRecoveryHoldMs = (() => {
+    const n = Number(recoveryHoldMs);
+    return Number.isFinite(n) ? Math.max(0, n) : DEFAULT_RECOVERY_HOLD_MS;
+  })();
+  const safeMaxHistory = parsePositiveInt(maxHistoryEntries, DEFAULT_MAX_HISTORY_ENTRIES);
+
   let state = GOVERNOR_STATES.NORMAL;
   let recoveryCandidateSinceMs = null;
   let previousForegroundRamGiB = 0;
-  let currentCpuWorkers = initialCpuWorkers;
+  let currentCpuWorkers = safeInitialCpuWorkers;
   let currentKvFormat = initialKvFormat;
   let kvSwitchProposed = false;
   const releasedWorkerIds = new Set();
@@ -658,7 +705,7 @@ export function createMultitaskGovernor({
     state = GOVERNOR_STATES.NORMAL;
     recoveryCandidateSinceMs = null;
     previousForegroundRamGiB = 0;
-    currentCpuWorkers = initialCpuWorkers;
+    currentCpuWorkers = safeInitialCpuWorkers;
     currentKvFormat = initialKvFormat;
     kvSwitchProposed = false;
     releasedWorkerIds.clear();
@@ -690,7 +737,7 @@ export function createMultitaskGovernor({
         ? input
         : { ...sampleMemoryFn(), ...input };
 
-    const telemetry = normalizeTelemetry(rawTelemetry, totalRamGiB);
+    const telemetry = normalizeTelemetry(rawTelemetry, safeTotalRamGiB);
     const invariants = checkInvariants(telemetry, reserveInfo.reservedFreeRamGiB);
 
     const prevState = state;
@@ -701,7 +748,7 @@ export function createMultitaskGovernor({
       foregroundAnalysis,
       nowMs,
       recoveryCandidateSinceMs,
-      recoveryHoldMs,
+      recoveryHoldMs: safeRecoveryHoldMs,
       bands,
     });
 
@@ -760,16 +807,16 @@ export function createMultitaskGovernor({
     // Apply automatic step-by-step recovery when stepping down
     if (nextIdx < prevIdx) {
       if (state === GOVERNOR_STATES.GUARDED || state === GOVERNOR_STATES.NORMAL) {
-        if (currentCpuWorkers < initialCpuWorkers) {
+        if (currentCpuWorkers < safeInitialCpuWorkers) {
           actions.push({
             step: 4,
             action: 'restore_cpu_workers',
             fromWorkers: currentCpuWorkers,
-            toWorkers: initialCpuWorkers,
+            toWorkers: safeInitialCpuWorkers,
             zeroSsdRead: true,
             reason: 'Foreground build pressure cleared; restoring CPU worker threads (4 -> 6)',
           });
-          currentCpuWorkers = initialCpuWorkers;
+          currentCpuWorkers = safeInitialCpuWorkers;
         }
         if (kvSwitchProposed || currentKvFormat === KV_FORMAT_BLOCK_GTQ) {
           actions.push({
@@ -834,6 +881,9 @@ export function createMultitaskGovernor({
       projectedVramGiB: degradation.projectedVramGiB,
     };
 
+    if (history.length >= safeMaxHistory) {
+      history.splice(0, history.length - safeMaxHistory + 1);
+    }
     history.push({
       nowMs,
       from: prevState,
