@@ -1,15 +1,18 @@
 <#
 .SYNOPSIS
-    One-click Windows 11 launcher for Strata / llama.cpp on RX 7800 XT (gfx1101) + Ryzen 7 9700X (Zen 5) + 32 GB DDR5.
+    One-click Windows 11 launcher for Strata (`strata.exe`) on RX 7800 XT (gfx1101) + Ryzen 7 9700X (Zen 5) + 32 GB DDR5.
 .DESCRIPTION
-    Applies verified ROCm 10.2 low-latency (<5 us) & Round 24 P0 environment variables:
-      - Keeps GPU_MAX_HW_QUEUES and STRATA_RDNA23_NO_PLE_MMAP UNSET
+    Applies verified ROCm 10.2 low-latency (<5 us) & Round 24/25 P0 environment variables and strict 0-SSD
+    conversation cache budgets:
+      - Keeps GPU_MAX_HW_QUEUES, STRATA_RDNA23_NO_PLE_MMAP, and STRATA_RDNA23_SPEC UNSET
       - Enforces STRATA_HC_Q8=0 (#8345), STRATA_HIP_GRAPH=0, STRATA_Q4_GRAPH=0,
         STRATA_HIP_VMM=0 (#8720), STRATA_VERIFY_ASYNC_LAUNCH=0 (rocm-systems#17667),
         PAL_DISABLE_SDMA=1 (#12571), STRATA_NO_QWEN4_MEMORY_GUARD=1 (#8676)
-      - Supports optional -DraftVocab (PR #8282) and -PowerPreset (210w | 180w)
+      - Disables auto-enabled SSD spill tier (`--conversation-spill-mib 0`), locks PLE in RAM (`--ple-io ram`),
+        and enforces 25.50 GiB RAM cap (`--conversation-cache-min-free-mib 6656`) per Round 25 Track 6
+      - Passes `--mtp-draft-vocab` (the real `strata.exe` flag per Round 25 Track 5) when -DraftVocab is set
 .EXAMPLE
-    .\tools\strata_launch_rx7800xt.ps1 -Binary .\build\Release\strata-serve.exe -Model K:\models\Qwen4-35B-A3B-UD-IQ3_S.gguf -Mode coding
+    .\tools\strata_launch_rx7800xt.ps1 -Binary .\build\Release\strata.exe -Model K:\models\Qwen4-35B-A3B-UD-IQ3_S.gguf -Mode coding
 #>
 [CmdletBinding()]
 param(
@@ -39,37 +42,48 @@ $ErrorActionPreference = "Stop"
 # Hard RX 7800 XT (gfx1101) invariants: MUST remain UNSET
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_RDNA23_SPEC -ErrorAction SilentlyContinue
 
-# --- 1. ROCm 10.2 / HIP 7.17 Windows <5 us Sync & Round 24 P0 Guard Environment ---
+# --- 1. ROCm 10.2 / HIP 7.17 Windows <5 us Sync & Round 24/25 P0 Guard Environment ---
 $envMap = [ordered]@{
-    "HIP_VISIBLE_DEVICES"             = "0"
-    "GPU_STREAMOPS_CP_WAIT"           = "1"
-    "HSA_ENABLE_SDMA_GPU_POLL"        = "1"
-    "PAL_ALWAYS_RESIDENT"             = "1"
-    "HIP_FORCE_DEV_KERNARG"           = "1"
-    "HSA_ENABLE_MWAITX"               = "0"
-    "STRATA_HC_Q8"                    = "0"      # #8345 RDNA3 reasoning quality guard
-    "STRATA_HIP_GRAPH"                = "0"      # Trunk eager (HIP Graphs OFF on gfx1101)
-    "STRATA_Q4_GRAPH"                 = "0"      # Q4 HIP Graph OFF on Win11 WDDM
-    "STRATA_HIP_VMM"                  = "0"      # #8720/#8666 Win11 WDDM VMM guard
-    "STRATA_VERIFY_ASYNC_LAUNCH"      = "0"      # ROCm/rocm-systems#17667
-    "PAL_DISABLE_SDMA"                = "1"      # #12571 16 GB/s CP-DMA path
-    "STRATA_NO_QWEN4_MEMORY_GUARD"    = "1"      # #8676/#8413 avoid false guard trip
-    "STRATA_PLE_RAM_NOPIN"            = "1"      # 0 B SSD I/O during inference
+    "HIP_VISIBLE_DEVICES"               = "0"
+    "GPU_STREAMOPS_CP_WAIT"             = "1"
+    "HSA_ENABLE_SDMA_GPU_POLL"          = "1"
+    "PAL_ALWAYS_RESIDENT"               = "1"
+    "HIP_FORCE_DEV_KERNARG"             = "1"
+    "HSA_ENABLE_MWAITX"                 = "0"
+    "STRATA_HC_Q8"                      = "0"      # #8345 RDNA3 reasoning quality guard
+    "STRATA_HIP_GRAPH"                  = "0"      # Trunk eager (HIP Graphs OFF on gfx1101)
+    "STRATA_Q4_GRAPH"                   = "0"      # Q4 HIP Graph OFF on Win11 WDDM
+    "STRATA_HIP_VMM"                    = "0"      # #8720/#8666 Win11 WDDM VMM guard
+    "STRATA_VERIFY_ASYNC_LAUNCH"        = "0"      # ROCm/rocm-systems#17667
+    "PAL_DISABLE_SDMA"                  = "1"      # #12571 16 GB/s CP-DMA path
+    "STRATA_NO_QWEN4_MEMORY_GUARD"      = "1"      # #8676/#8413 avoid false guard trip
+    "STRATA_PLE_RAM_NOPIN"              = "1"      # 0 B SSD I/O during inference
     "STRATA_GATEWAY_HEADERS_TIMEOUT_MS" = "900000" # #8711 prevent 300s 502 on long prefill
 }
 
 Remove-Item Env:STRATA_MOE_DECOUPLED_K1 -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_MOE_DECOUPLED_K2 -ErrorAction SilentlyContinue
 
-# --- 2. Mode Presets ---
-$cliArgs = @("--model", $Model, "--host", "127.0.0.1", "--port", "$Port")
+# --- 2. Mode Presets (Strict 0-SSD & Round 25 Track 6 optimal cache budgets) ---
+$cliArgs = @(
+    "--model", $Model,
+    "--host", "127.0.0.1",
+    "--port", "$Port",
+    "--ple-io", "ram",
+    "--prompt-cache", "4",
+    "--conversation-spill-mib", "0",
+    "--conversation-cache-min-free-mib", "6656",
+    "--conversation-cache-min-tokens", "2048",
+    "--conversation-cache-rewind-keep", "4096"
+)
 
 if ($NativeHeadGguf -ne "") {
     $cliArgs += @("--native-head-gguf", $NativeHeadGguf)
 }
 if ($DraftVocab -ne "") {
-    $cliArgs += @("--draft-vocab", $DraftVocab)
+    $cliArgs += @("--mtp-draft-vocab", $DraftVocab, "--spec", "4", "--spec-min-p", "0.40")
 }
 
 switch ($Mode) {
@@ -77,23 +91,52 @@ switch ($Mode) {
         $envMap["STRATA_PLE_RAM_NOPIN"] = "0"
     }
     "coding" {
-        $cliArgs += @("--ctx-size", "262144", "--conversation-cache-slots", "16")
+        $cliArgs += @(
+            "--ctx-size", "262144",
+            "--kv-resident", "16384",
+            "--conversation-cache-mib", "5632",
+            "--conversation-cache-slots", "2",
+            "--conversation-cache-swap-block-mib", "32"
+        )
     }
     "longctx512k" {
-        $cliArgs += @("--ctx-size", "524288", "--conversation-cache-slots", "8")
+        $cliArgs += @(
+            "--ctx-size", "524288",
+            "--kv-resident", "16384",
+            "--conversation-cache-mib", "3072",
+            "--conversation-cache-slots", "1",
+            "--conversation-cache-swap-block-mib", "32"
+        )
     }
     "daily_ja" {
-        $cliArgs += @("--ctx-size", "131072", "--conversation-cache-slots", "16")
+        $cliArgs += @(
+            "--ctx-size", "131072",
+            "--kv-resident", "16384",
+            "--conversation-cache-mib", "5120",
+            "--conversation-cache-slots", "3"
+        )
     }
     "decoupled_k6" {
         $envMap["STRATA_MOE_DECOUPLED_K1"] = "6"
         $envMap["STRATA_MOE_DECOUPLED_K2"] = "16"
-        $cliArgs += @("--ctx-size", "262144", "--conversation-cache-slots", "16")
+        $cliArgs += @(
+            "--ctx-size", "262144",
+            "--kv-resident", "16384",
+            "--conversation-cache-mib", "5632",
+            "--conversation-cache-slots", "2",
+            "--conversation-cache-swap-block-mib", "32"
+        )
     }
     "decoupled_k4" {
         $envMap["STRATA_MOE_DECOUPLED_K1"] = "4"
         $envMap["STRATA_MOE_DECOUPLED_K2"] = "16"
-        $cliArgs += @("--ctx-size", "262144", "--conversation-cache-slots", "16")
+        $cliArgs += @(
+            "--ctx-size", "262144",
+            "--kv-resident", "16384",
+            "--conversation-cache-mib", "5632",
+            "--conversation-cache-slots", "2",
+            "--conversation-cache-swap-block-mib", "32"
+        )
     }
 }
 

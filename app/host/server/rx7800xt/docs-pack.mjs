@@ -2,11 +2,11 @@
  * Offline Technical Docs pack engine (Zone A).
  *
  * Scans `%LOCALAPPDATA%\Strata\packs\*.pack.db` (opt-in via `STRATA_DOC_PACKS=1`).
- * Opens SQLite packs read-only (`?mode=ro&immutable=1`, `cache_size=-8192`, `mmap_size=0`, `query_only=ON`)
- * and gracefully falls back to in-memory Okapi BM25 + CJK trigram search if `node:sqlite` or FTS5
- * (`no such module: fts5`) is unavailable.
+ * Opens SQLite packs read-only (`?mode=ro&immutable=1`, dynamically bounded cache_size <= 8 MiB total,
+ * `mmap_size=0`, `query_only=ON`), sanitizes FTS5 queries so `-`/`=`/`:`/`.` never throw, and gracefully
+ * falls back to in-memory Okapi BM25 + NFKC + CJK trigram/bigram + identifier sub-token search.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
@@ -72,11 +72,33 @@ export function toSqliteReadOnlyUri(filePath) {
   return `file:${encoded}?mode=ro&immutable=1`;
 }
 
+/**
+ * Quote every whitespace-delimited term for SQLite FTS5 MATCH so operators like `-`, `=`, `:`, `.`
+ * (e.g., `docs-pack`, `STRATA_HC_Q8=0`) never raise FTS5 syntax errors.
+ */
+export function sanitizeFts5Query(query) {
+  const normalized = String(query ?? '').normalize('NFKC').trim();
+  if (!normalized) return '';
+  const parts = normalized.split(/\s+/).filter(Boolean);
+  if (parts.length === 1 && /^[a-zA-Z0-9_]+$/.test(parts[0])) {
+    return parts[0];
+  }
+  return parts.map(p => `"${p.replace(/"/g, '""')}"`).join(' ');
+}
+
 export function tokenizeText(text) {
-  const src = String(text ?? '').toLowerCase();
+  const src = String(text ?? '').normalize('NFKC').toLowerCase();
   if (!src) return [];
   const tokens = [];
-  for (const m of src.matchAll(LATIN_TOKEN_RE)) tokens.push(m[0]);
+  for (const m of src.matchAll(LATIN_TOKEN_RE)) {
+    const full = m[0];
+    tokens.push(full);
+    if (/[_.-]/.test(full)) {
+      for (const sub of full.split(/[_.-]+/)) {
+        if (sub.length >= 2 && sub !== full) tokens.push(sub);
+      }
+    }
+  }
   for (const m of src.matchAll(CJK_RUN_RE)) {
     const run = m[0];
     if (run.length <= 2) {
@@ -123,7 +145,7 @@ export class InMemoryDocsIndex {
   }
 
   search(query, { pack = null, limit = 5 } = {}) {
-    const qTokens = tokenizeText(query);
+    const qTokens = [...new Set(tokenizeText(query))];
     if (!qTokens.length || !this._docs.length) return [];
     const k1 = 1.5;
     const b = 0.75;
@@ -185,12 +207,19 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
       fallbackReason = !sqliteMod?.DatabaseSync ? 'node:sqlite unavailable' : 'no .pack.db files found';
       return;
     }
+    // Keep total SQLite page cache across all packs bounded <= 8 MiB (well inside <20 MiB RAM cap)
+    const perPackCacheKiB = Math.max(1024, Math.floor(8192 / Math.max(1, dbFiles.length)));
+    const pragmas = [
+      'PRAGMA query_only = ON',
+      `PRAGMA cache_size = -${perPackCacheKiB}`,
+      'PRAGMA mmap_size = 0',
+    ];
     let fts5Ok = true;
     for (const file of dbFiles) {
       let db = null;
       try {
         db = new sqliteMod.DatabaseSync(toSqliteReadOnlyUri(file.path), { readOnly: true });
-        for (const pragma of SQLITE_PACK_PRAGMAS) db.exec(pragma);
+        for (const pragma of pragmas) db.exec(pragma);
         const probe = db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS fts5").get();
         if (probe && Number(probe.fts5) === 0) throw new Error('no such module: fts5');
         db.prepare('SELECT doc_id, title FROM docs_fts LIMIT 0').all();
@@ -202,6 +231,10 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
         }
         if (db) try { db.close(); } catch {}
       }
+    }
+    if (!fts5Ok) {
+      for (const h of sqliteHandles) try { h.db.close(); } catch {}
+      sqliteHandles.length = 0;
     }
     backend = (fts5Ok && sqliteHandles.length > 0) ? 'sqlite-fts5' : 'memory-bm25';
   }
@@ -218,7 +251,7 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
       await ensureInit();
       const maxResults = Math.max(1, Math.min(20, Number(limit) || 5));
       if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
-        const qStr = String(query ?? '').trim();
+        const qStr = sanitizeFts5Query(query);
         if (!qStr) return { enabled: true, backend, fallbackReason, results: [], total: 0 };
         const merged = [];
         for (const h of sqliteHandles) {
@@ -240,7 +273,7 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
               });
             }
           } catch {
-            // Skip pack on malformed FTS5 syntax and let other handles/fallback proceed
+            // Skip pack on query error and let other handles proceed
           }
         }
         merged.sort((a, b) => (b.score - a.score) || a.doc_id.localeCompare(b.doc_id));

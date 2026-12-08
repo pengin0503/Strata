@@ -4,12 +4,12 @@
   Target: AMD Radeon RX 7800 XT (gfx1101, 16 GB VRAM / 14.50 GiB safe HIP cap) + Ryzen 7 9700X + 32 GB DDR5
 
 .DESCRIPTION
-  Automates the RX 7800 XT Qwen4-35B-A3B launch with Round 24 P0 guardrails:
+  Automates the RX 7800 XT Qwen4-35B-A3B launch with Round 24/25 P0 guardrails:
     - Qwen4-35B-A3B-Balanced.strata (22.64 GB, QAT 4.85 avg bpw)
     - Qwen4-35B-A3B-PLE-Q4.gguf     (11.52 GB, RAM-resident, 0 VRAM; blocks PLE-Q8_0 SSD spill)
     - Optional: output-head-ja.gguf (428 MiB JA-NoZhLeak via --native-head-gguf)
-    - Optional: MTP.strata          (0.38 GB lossless speculative decoding; --mtp-conf 0.5)
-    - Optional: draft-vocab-ja.bin  (PR #8282 JA+Code uint32_t[] draft vocab)
+    - Optional: MTP.strata          (0.38 GB lossless speculative decoding; --mtp-vocab 0 for JA BPE >= 65536,
+                                     --mtp-conf 0.30 cumulative-product threshold per Round 25 Track 5)
     - Enforces GPU_MAX_HW_QUEUES & STRATA_RDNA23_NO_PLE_MMAP unset, STRATA_HC_Q8=0,
       STRATA_HIP_GRAPH=0, STRATA_Q4_GRAPH=0, STRATA_HIP_VMM=0, STRATA_VERIFY_ASYNC_LAUNCH=0,
       PAL_DISABLE_SDMA=1, STRATA_NO_QWEN4_MEMORY_GUARD=1.
@@ -22,11 +22,11 @@ param(
     [string]$PlePath        = "K:\Models\Qwen4-35B-A3B-Strata\Qwen4-35B-A3B-PLE-Q4.gguf",
     [string]$JaHeadGguf     = "K:\Models\Qwen4-35B-A3B-Strata\output-head-ja.gguf",
     [string]$MtpPath        = "K:\Models\Qwen4-35B-A3B-Strata\MTP.strata",
-    [string]$DraftVocabPath = "",
     [string]$LoopPath       = "",
     [int]$ContextSize       = 65536,
     [string]$KvCacheType    = "k8v8",
     [int]$Port              = 8080,
+    [double]$MtpConf        = 0.30,
     [switch]$DisableMtp,
     [switch]$EnableLoop,
     [switch]$DryRun
@@ -47,10 +47,11 @@ if ($freeRamGib -lt 18.0) {
     Write-Warning "Free RAM ($freeRamGib GiB) is tight for Balanced.strata + PLE-Q4. Close browsers/Docker to maintain 0 B SSD I/O."
 }
 
-# 3. Set mandatory RX 7800 XT (gfx1101) Windows 11 Round 24 P0 environment variables
+# 3. Set mandatory RX 7800 XT (gfx1101) Windows 11 Round 24/25 P0 environment variables
 $env:HIP_VISIBLE_DEVICES            = "0"
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_RDNA23_SPEC -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8                   = "0"      # #8345 RDNA3 quality guard
 $env:STRATA_HIP_GRAPH               = "0"      # Trunk eager (HIP Graphs OFF)
 $env:STRATA_Q4_GRAPH                = "0"      # Q4 HIP Graph OFF
@@ -83,15 +84,12 @@ if ((Test-Path $JaHeadGguf) -or $DryRun) {
 }
 
 if (-not $DisableMtp -and ((Test-Path $MtpPath) -or $DryRun)) {
-    $argsList += @("--mtp", $MtpPath, "--drafting", "Auto", "--mtp-conf", "0.5")
-    Write-Host "[MTP] Lossless MTP drafting enabled: $MtpPath (--mtp-conf 0.5)" -ForegroundColor Green
+    # Round 25 Track 5: --mtp-vocab 0 prevents 65,536 cutoff on Japanese BPE tokens;
+    # --mtp-conf 0.30 is cumulative-product optimal for JA+Code (0.50 truncates two 0.70 drafts to 1).
+    $argsList += @("--mtp", $MtpPath, "--drafting", "Auto", "--mtp-vocab", "0", "--mtp-conf", "$MtpConf")
+    Write-Host "[MTP] Lossless MTP drafting enabled: $MtpPath (--mtp-vocab 0 --mtp-conf $MtpConf)" -ForegroundColor Green
 } else {
     $argsList += @("--drafting", "off")
-}
-
-if ($DraftVocabPath -ne "" -and ((Test-Path $DraftVocabPath) -or $DryRun)) {
-    $argsList += @("--draft-vocab", $DraftVocabPath)
-    Write-Host "[DraftVocab] Attaching PR #8282 JA+Code draft vocab: $DraftVocabPath" -ForegroundColor Green
 }
 
 if ($EnableLoop -and $LoopPath -ne "") {
