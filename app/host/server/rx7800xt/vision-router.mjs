@@ -1,5 +1,15 @@
 /**
  * Zone-A Tier-0 WinRT OCR & Mode-A CPU Vision Router (RX 7800 XT / WDDM 0-SSD)
+ *
+ * Strata v0.2.29 AMD HIP Vision Guardrail (upstream commits 6ea47f11ad & 455f54978f):
+ * - On AMD HIP `.strata` tiers (Compact / Balanced / Ultra), passing `--vision`
+ *   reserves VRAM for the vision reader at startup because Control's
+ *   `qwen4_kind._with_vision_reserve` only emits `--vision-reserve-mib 0` on CUDA.
+ * - Measured on RX 7900 XT 20 GB (Ultra, rx7900 0.1.76): card experts fell
+ *   97.3% -> 78.8% and decode dropped 70.3 -> 22.9 tok/s before any image was sent.
+ * - Therefore `.strata` tiers on AMD HIP default to native vision OFF with explicit
+ *   reason `amd_hip_vision_reserve_eviction` unless explicitly overridden, while
+ *   keeping Zone-A zero-VRAM Tier-0 WinRT OCR and Mode-A CPU Vision routing intact.
  */
 export const VISION_IDLE_UNLOAD_MS = 120_000;
 export const GARBAGE_RATIO_THRESHOLD = 0.20;
@@ -8,12 +18,219 @@ export const MODE_A_ESTIMATED_RAM_MIB = 1044;
 export const TIER0_ELIGIBLE_HINTS = Object.freeze(['error_dialog', 'terminal', 'log', 'hwinfo']);
 const TIER0_HINT_SET = new Set(TIER0_ELIGIBLE_HINTS);
 
+export const STRATA_VISION_BACKENDS = Object.freeze({
+  cuda: true,
+  hip: false,
+  sycl: false,
+  metal: true,
+});
+export const STRATA_VISION_TIERS = Object.freeze(['compact', 'balanced', 'ultra']);
+const STRATA_VISION_TIER_SET = new Set(STRATA_VISION_TIERS);
+
+export const AMD_HIP_VISION_GUARD_REASON = 'amd_hip_vision_reserve_eviction';
+export const NATIVE_VISION_CLI_FLAGS = Object.freeze([
+  '--vision',
+  '--vision-device',
+  '--vision-reserve-mib',
+]);
+const NATIVE_VISION_FLAG_SET = new Set(NATIVE_VISION_CLI_FLAGS);
+
 const JP_CHAR_CLASS =
   '[\\u3001-\\u303F\\u3040-\\u309F\\u30A0-\\u30FF\\u31F0-\\u31FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF\\uFF01-\\uFF60\\uFFE0-\\uFFE6]';
 const CJK_INTER_SPACE_RE = new RegExp(`(?<=${JP_CHAR_CLASS})[ \\t]+(?=${JP_CHAR_CLASS})`, 'gu');
 const CONTROL_OR_REPLACEMENT_RE = /[\uFFFD\u0000-\u001F\u007F-\u009F\uE000-\uF8FF]|\p{Cc}|\p{Cs}|\p{Co}|\p{Cn}/u;
 const MOJIBAKE_SYMBOL_RE = /[\u2500-\u25FF\u00A1-\u00AF\u00B4\u00B8\u00BF]/u;
 const MEANINGFUL_CHAR_RE = /[\p{L}\p{N}\u3001-\u303F]/u;
+
+function normalizeBackend(backend) {
+  const raw = typeof backend === 'string' ? backend.trim().toLowerCase() : '';
+  if (!raw) return 'hip';
+  if (raw === 'rocm' || raw === 'amd' || raw === 'amd_hip') return 'hip';
+  return raw;
+}
+
+function inferTier(tier, modelPath) {
+  const explicit = typeof tier === 'string' ? tier.trim().toLowerCase() : '';
+  if (explicit) return explicit;
+  const pathStr = typeof modelPath === 'string' ? modelPath.toLowerCase() : '';
+  for (const candidate of STRATA_VISION_TIERS) {
+    if (pathStr.includes(candidate)) return candidate;
+  }
+  return '';
+}
+
+function inferModelFormat(modelFormat, modelPath) {
+  const explicit = typeof modelFormat === 'string' ? modelFormat.trim().toLowerCase() : '';
+  if (explicit === 'gguf' || explicit === '.gguf') return 'gguf';
+  if (explicit === 'strata' || explicit === '.strata') return 'strata';
+  const pathStr = typeof modelPath === 'string' ? modelPath.trim().toLowerCase() : '';
+  if (pathStr.endsWith('.gguf')) return 'gguf';
+  if (pathStr.endsWith('.strata')) return 'strata';
+  return 'strata';
+}
+
+function isVisionExplicitlyOff(requestedVision) {
+  if (requestedVision === false) return true;
+  if (typeof requestedVision === 'string') {
+    const v = requestedVision.trim().toLowerCase();
+    return v === 'no' || v === 'off' || v === 'false' || v === 'none';
+  }
+  return false;
+}
+
+export function stripNativeStrataVisionArgs(args) {
+  if (!Array.isArray(args)) return [];
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = String(args[i] ?? '');
+    const eqIdx = token.indexOf('=');
+    const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+    if (NATIVE_VISION_FLAG_SET.has(flagName)) {
+      if (eqIdx < 0 && i + 1 < args.length && !String(args[i + 1] ?? '').startsWith('--')) {
+        i += 1;
+      }
+      continue;
+    }
+    out.push(args[i]);
+  }
+  return out;
+}
+
+export function hasNativeStrataVisionArg(args) {
+  if (!Array.isArray(args)) return false;
+  return args.some((arg) => {
+    const token = String(arg ?? '');
+    const eqIdx = token.indexOf('=');
+    const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+    return flagName === '--vision';
+  });
+}
+
+export function evaluateStrataNativeVisionPolicy({
+  backend = 'hip',
+  modelFormat = '',
+  tier = '',
+  modelPath = '',
+  requestedVision = 'auto',
+  allowAmdHipNativeVision = false,
+  overrideAmdHipVision = false,
+  visionReserveMibSupported = false,
+  args = null,
+} = {}) {
+  const normalizedBackend = normalizeBackend(backend);
+  const normalizedFormat = inferModelFormat(modelFormat, modelPath);
+  const normalizedTier = inferTier(tier, modelPath);
+  const explicitlyOff = isVisionExplicitlyOff(requestedVision);
+  const hasArgs = Array.isArray(args);
+  const isStrataTier =
+    normalizedFormat === 'strata' &&
+    (normalizedTier === '' || STRATA_VISION_TIER_SET.has(normalizedTier));
+
+  if (!isStrataTier) {
+    const allowed = !explicitlyOff;
+    return {
+      backend: normalizedBackend,
+      modelFormat: normalizedFormat,
+      tier: normalizedTier || null,
+      nativeVisionAllowed: allowed,
+      visionReady: allowed,
+      overridden: false,
+      reason: allowed ? 'gguf_separate_vision_path' : 'vision_disabled_by_request',
+      fallbackRoute: 'external_zero_vram',
+      stripFlags: allowed ? [] : [...NATIVE_VISION_CLI_FLAGS],
+      ...(hasArgs ? { sanitizedArgs: allowed ? [...args] : stripNativeStrataVisionArgs(args) } : {}),
+    };
+  }
+
+  if (normalizedBackend === 'hip') {
+    const hipOverride = allowAmdHipNativeVision === true || overrideAmdHipVision === true;
+    const reserveSafe = visionReserveMibSupported === true;
+    if (!hipOverride && !reserveSafe) {
+      return {
+        backend: normalizedBackend,
+        modelFormat: normalizedFormat,
+        tier: normalizedTier || null,
+        nativeVisionAllowed: false,
+        visionReady: false,
+        overridden: false,
+        reason: AMD_HIP_VISION_GUARD_REASON,
+        fallbackRoute: 'external_zero_vram',
+        stripFlags: [...NATIVE_VISION_CLI_FLAGS],
+        ...(hasArgs ? { sanitizedArgs: stripNativeStrataVisionArgs(args) } : {}),
+      };
+    }
+    const allowed = !explicitlyOff;
+    return {
+      backend: normalizedBackend,
+      modelFormat: normalizedFormat,
+      tier: normalizedTier || null,
+      nativeVisionAllowed: allowed,
+      visionReady: allowed,
+      overridden: hipOverride,
+      reason: explicitlyOff
+        ? 'vision_disabled_by_request'
+        : reserveSafe
+          ? 'hip_vision_reserve_supported'
+          : 'explicit_amd_hip_override',
+      fallbackRoute: 'external_zero_vram',
+      stripFlags: allowed ? [] : [...NATIVE_VISION_CLI_FLAGS],
+      ...(hasArgs ? { sanitizedArgs: allowed ? [...args] : stripNativeStrataVisionArgs(args) } : {}),
+    };
+  }
+
+  if (STRATA_VISION_BACKENDS[normalizedBackend] !== true) {
+    return {
+      backend: normalizedBackend,
+      modelFormat: normalizedFormat,
+      tier: normalizedTier || null,
+      nativeVisionAllowed: false,
+      visionReady: false,
+      overridden: false,
+      reason: 'unmeasured_backend_vision_disabled',
+      fallbackRoute: 'external_zero_vram',
+      stripFlags: [...NATIVE_VISION_CLI_FLAGS],
+      ...(hasArgs ? { sanitizedArgs: stripNativeStrataVisionArgs(args) } : {}),
+    };
+  }
+
+  const allowed = !explicitlyOff;
+  return {
+    backend: normalizedBackend,
+    modelFormat: normalizedFormat,
+    tier: normalizedTier || null,
+    nativeVisionAllowed: allowed,
+    visionReady: allowed,
+    overridden: false,
+    reason: allowed ? 'backend_vision_supported' : 'vision_disabled_by_request',
+    fallbackRoute: 'external_zero_vram',
+    stripFlags: allowed ? [] : [...NATIVE_VISION_CLI_FLAGS],
+    ...(hasArgs ? { sanitizedArgs: allowed ? [...args] : stripNativeStrataVisionArgs(args) } : {}),
+  };
+}
+
+export function buildNoVisionRetryPlan({
+  modelFormat = '',
+  modelPath = '',
+  args = [],
+  retrySafer = true,
+} = {}) {
+  const normalizedFormat = inferModelFormat(modelFormat, modelPath);
+  const canRetry = retrySafer !== false && normalizedFormat === 'strata' && hasNativeStrataVisionArg(args);
+  if (!canRetry) {
+    return {
+      shouldRetry: false,
+      persistConfig: false,
+      reason: 'no_vision_retry_not_applicable',
+      retryArgs: Array.isArray(args) ? [...args] : [],
+    };
+  }
+  return {
+    shouldRetry: true,
+    persistConfig: false,
+    reason: 'retry_without_native_vision_reader',
+    retryArgs: stripNativeStrataVisionArgs(args),
+  };
+}
 
 export function cleanWinRtOcrJapanese(text) {
   if (typeof text !== 'string' || text.length === 0) return '';
@@ -45,15 +262,60 @@ export function computeGarbageRatio(text) {
   return totalChars === 0 ? 1.0 : Math.min(1, Math.max(0, garbageChars / totalChars));
 }
 
-export function routeVisionRequest({ hint = '', ocrText = '', hasDiagram = false, width = 0, height = 0 } = {}) {
+export function routeVisionRequest({
+  hint = '',
+  ocrText = '',
+  hasDiagram = false,
+  width = 0,
+  height = 0,
+  backend = 'hip',
+  modelFormat = '',
+  tier = '',
+  modelPath = '',
+  requestedVision = 'auto',
+  allowAmdHipNativeVision = false,
+  overrideAmdHipVision = false,
+  visionReserveMibSupported = false,
+  args = null,
+} = {}) {
   const normalizedHint = typeof hint === 'string' ? hint.trim().toLowerCase() : '';
   const cleanedText = cleanWinRtOcrJapanese(ocrText);
   const garbageRatio = computeGarbageRatio(cleanedText);
   void width;
   void height;
 
+  const policy = evaluateStrataNativeVisionPolicy({
+    backend,
+    modelFormat,
+    tier,
+    modelPath,
+    requestedVision,
+    allowAmdHipNativeVision,
+    overrideAmdHipVision,
+    visionReserveMibSupported,
+    args,
+  });
+
+  const nativeVision = {
+    enabled: policy.nativeVisionAllowed,
+    visionReady: policy.visionReady,
+    backend: policy.backend,
+    modelFormat: policy.modelFormat,
+    tier: policy.tier,
+    overridden: policy.overridden,
+    reason: policy.reason,
+    ...(policy.sanitizedArgs ? { sanitizedArgs: policy.sanitizedArgs } : {}),
+  };
+
   if (TIER0_HINT_SET.has(normalizedHint) && !hasDiagram && cleanedText.length > 0 && garbageRatio < GARBAGE_RATIO_THRESHOLD) {
-    return { route: 'tier0_winrt_ocr', gpu: false, vramMib: 0, cleanedText, garbageRatio };
+    return {
+      route: 'tier0_winrt_ocr',
+      gpu: false,
+      vramMib: 0,
+      cleanedText,
+      garbageRatio,
+      nativeVision,
+    };
   }
   return {
     route: 'mode_a_cpu_vision',
@@ -61,16 +323,35 @@ export function routeVisionRequest({ hint = '', ocrText = '', hasDiagram = false
     vramMib: 0,
     detectedLabelsPrefix: cleanedText ? `[Detected Labels]\n${cleanedText}` : '',
     garbageRatio,
+    nativeVision,
   };
 }
 
-export function createVisionRouter({ idleUnloadMs = VISION_IDLE_UNLOAD_MS, onUnload = null, nowFn = Date.now } = {}) {
+export function createVisionRouter({
+  idleUnloadMs = VISION_IDLE_UNLOAD_MS,
+  onUnload = null,
+  nowFn = Date.now,
+  defaultBackend = 'hip',
+  defaultModelFormat = 'strata',
+  defaultTier = '',
+  allowAmdHipNativeVision = false,
+} = {}) {
   const normalizedIdleMs = Number.isFinite(idleUnloadMs) && idleUnloadMs >= 0 ? idleUnloadMs : VISION_IDLE_UNLOAD_MS;
   let loaded = false;
   let lastUsedAt = null;
   let loadCount = 0;
   let unloadCount = 0;
   let timer = null;
+
+  function evaluateNativeVisionPolicy(overrides = {}) {
+    return evaluateStrataNativeVisionPolicy({
+      backend: defaultBackend,
+      modelFormat: defaultModelFormat,
+      tier: defaultTier,
+      allowAmdHipNativeVision,
+      ...overrides,
+    });
+  }
 
   function clearIdleTimer() {
     if (timer !== null) { clearTimeout(timer); timer = null; }
@@ -106,7 +387,13 @@ export function createVisionRouter({ idleUnloadMs = VISION_IDLE_UNLOAD_MS, onUnl
   }
 
   function route(request = {}) {
-    const decision = routeVisionRequest(request);
+    const decision = routeVisionRequest({
+      backend: defaultBackend,
+      modelFormat: defaultModelFormat,
+      tier: defaultTier,
+      allowAmdHipNativeVision,
+      ...request,
+    });
     if (decision.route === 'mode_a_cpu_vision') {
       const now = nowFn();
       if (!loaded) { loaded = true; loadCount += 1; }
@@ -119,6 +406,7 @@ export function createVisionRouter({ idleUnloadMs = VISION_IDLE_UNLOAD_MS, onUnl
   function getStatus(now = nowFn()) {
     const idleMs = loaded && lastUsedAt !== null ? Math.max(0, now - lastUsedAt) : 0;
     const residentRamMib = loaded ? MODE_A_ESTIMATED_RAM_MIB : 0;
+    const nativeVisionPolicy = evaluateNativeVisionPolicy();
     return {
       zone: 'zone_a',
       component: 'vision_router',
@@ -133,9 +421,18 @@ export function createVisionRouter({ idleUnloadMs = VISION_IDLE_UNLOAD_MS, onUnl
       loadCount,
       unloadCount,
       canEvict: loaded,
+      nativeVisionPolicy,
       ramGuard: { component: 'zone_a_cpu_vision', residentRamMib, vramMib: 0, loaded, evictable: loaded },
     };
   }
 
-  return { get loaded() { return loaded; }, route, tick, unload, getStatus, dispose: () => unload('dispose') };
+  return {
+    get loaded() { return loaded; },
+    route,
+    tick,
+    unload,
+    getStatus,
+    evaluateNativeVisionPolicy,
+    dispose: () => unload('dispose'),
+  };
 }

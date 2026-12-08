@@ -11,6 +11,7 @@ pub const ENV_STRATA_HIP_VMM: &str = "STRATA_HIP_VMM";
 pub const ENV_STRATA_VERIFY_ASYNC_LAUNCH: &str = "STRATA_VERIFY_ASYNC_LAUNCH";
 pub const ENV_PAL_DISABLE_SDMA: &str = "PAL_DISABLE_SDMA";
 pub const ENV_STRATA_RDNA23_NO_PLE_MMAP: &str = "STRATA_RDNA23_NO_PLE_MMAP";
+pub const ENV_STRATA_DRIVE_TEMP: &str = "STRATA_DRIVE_TEMP";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckSeverity {
@@ -77,6 +78,7 @@ where
         check_exact_value(ENV_STRATA_VERIFY_ASYNC_LAUNCH, "0", lookup(ENV_STRATA_VERIFY_ASYNC_LAUNCH), "ROCm 10.2 では STRATA_VERIFY_ASYNC_LAUNCH=0 を設定してください。"),
         check_exact_value(ENV_PAL_DISABLE_SDMA, "1", lookup(ENV_PAL_DISABLE_SDMA), "CP-DMA 16 GB/s 経路維持のため PAL_DISABLE_SDMA=1 を設定してください。"),
         check_unset(ENV_STRATA_RDNA23_NO_PLE_MMAP, lookup(ENV_STRATA_RDNA23_NO_PLE_MMAP)),
+        check_unset(ENV_STRATA_DRIVE_TEMP, lookup(ENV_STRATA_DRIVE_TEMP)),
     ];
     let ok = items.iter().all(|item| item.severity == CheckSeverity::Pass);
     BootCheckReport { ok, items }

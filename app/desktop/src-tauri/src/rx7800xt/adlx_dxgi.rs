@@ -11,6 +11,34 @@ use super::health_tray::{HealthLevel, TelemetryProvider, TelemetrySnapshot, Tele
 pub const DEFAULT_JPY_PER_KWH: f64 = 31.0;
 pub const WDDM_VRAM_CAP_MIB: u32 = 14_848;
 
+pub const TJUNCTION_WARN_C: f32 = 100.0;
+pub const TJUNCTION_THROTTLE_C: f32 = 110.0;
+
+/// #7198 parity: prefer AMD junction (hotspot) over edge; reject <= 0 or > 150 C.
+pub fn pick_amd_gpu_temp_c(t_junction_c: Option<f32>, t_edge_c: Option<f32>) -> Option<f32> {
+    let valid = |v: f32| v.is_finite() && v > 0.0 && v <= 150.0;
+    if let Some(j) = t_junction_c.filter(|&v| valid(v)) {
+        return Some(j);
+    }
+    t_edge_c.filter(|&v| valid(v))
+}
+
+/// Combined thermal + VRAM ladder keeping 85-95 C junction under long prefill in Green (#7198).
+pub fn classify_ladder_level_with_junction(
+    t_mem_c: Option<f32>,
+    t_junction_c: Option<f32>,
+    vram_used_mib: Option<u32>,
+    dxgi_budget_mib: Option<u32>,
+) -> HealthLevel {
+    let base = classify_ladder_level(t_mem_c, vram_used_mib, dxgi_budget_mib);
+    let j_level = match t_junction_c {
+        Some(j) if j.is_finite() && j >= TJUNCTION_THROTTLE_C => HealthLevel::Red,
+        Some(j) if j.is_finite() && j >= TJUNCTION_WARN_C => HealthLevel::Orange,
+        _ => HealthLevel::Green,
+    };
+    base.max(j_level)
+}
+
 pub fn classify_ladder_level(
     t_mem_c: Option<f32>,
     vram_used_mib: Option<u32>,

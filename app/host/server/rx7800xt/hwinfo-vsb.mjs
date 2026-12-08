@@ -14,6 +14,29 @@ export const TMEM_THRESHOLDS_C = Object.freeze({
   RED_MIN: 94,
 });
 
+export const TJUNCTION_THRESHOLDS_C = Object.freeze({
+  NORMAL_MAX: 95,
+  WARN_MIN: 100,
+  THROTTLE_MIN: 110,
+});
+
+export function pickAmdGpuTempC({ junctionC = null, hotspotC = null, edgeC = null, gpuC = null } = {}) {
+  const valid = (v) => Number.isFinite(v) && v > 0 && v <= 150;
+  for (const candidate of [junctionC, hotspotC, edgeC, gpuC]) {
+    if (valid(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function evaluateTjunctionStatus(tJunctionC) {
+  if (!Number.isFinite(tJunctionC) || tJunctionC <= 0 || tJunctionC > 150) {
+    return { level: 'UNKNOWN', action: 'none' };
+  }
+  if (tJunctionC >= TJUNCTION_THRESHOLDS_C.THROTTLE_MIN) return { level: 'RED', action: 'emergency_stop' };
+  if (tJunctionC >= TJUNCTION_THRESHOLDS_C.WARN_MIN) return { level: 'ORANGE', action: 'boost_cooling' };
+  return { level: 'GREEN', action: 'none' };
+}
+
 export const TELEMETRY_SOURCES = Object.freeze([
   'adlx+dxgi',
   'hwinfo64',
@@ -119,12 +142,30 @@ export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable',
     : Number.isFinite(raw?.vramBudgetMib)
       ? raw.vramBudgetMib
       : 14848;
+  const tJunctionC = Number.isFinite(raw?.t_junction_c)
+    ? raw.t_junction_c
+    : Number.isFinite(raw?.tJunctionC)
+      ? raw.tJunctionC
+      : Number.isFinite(raw?.hotspot_c)
+        ? raw.hotspot_c
+        : Number.isFinite(raw?.hotspotC)
+          ? raw.hotspotC
+          : null;
+  const tEdgeC = Number.isFinite(raw?.t_edge_c)
+    ? raw.t_edge_c
+    : Number.isFinite(raw?.tEdgeC)
+      ? raw.tEdgeC
+      : null;
+  const gpuTempC = pickAmdGpuTempC({ junctionC: tJunctionC, edgeC: tEdgeC });
   const ladder = tMemC !== null
     ? evaluateTmemLadder(tMemC, raw?.consecutiveAmberSessions ?? 0)
     : { level: 'UNKNOWN', action: 'none' };
+  const tjStatus = evaluateTjunctionStatus(tJunctionC);
+  const rank = { UNKNOWN: 0, GREEN: 1, YELLOW: 2, ORANGE: 3, RED: 4 };
+  const computedLevel = (rank[tjStatus.level] ?? 0) > (rank[ladder.level] ?? 0) ? tjStatus.level : ladder.level;
   const ladderState = typeof raw?.ladder_state === 'string'
     ? raw.ladder_state
-    : ladder.level;
+    : computedLevel;
   const normalizedSessionJpy = Number.isFinite(raw?.session_jpy)
     ? roundTo4(raw.session_jpy)
     : Number.isFinite(sessionJpy)
@@ -135,6 +176,9 @@ export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable',
     source: safeSource,
     tbp_watts: tbpWatts,
     t_mem_c: tMemC,
+    t_junction_c: tJunctionC,
+    t_edge_c: tEdgeC,
+    gpu_temp_c: gpuTempC,
     vram_global_used_mib: vramGlobalUsedMib,
     dxgi_budget_mib: dxgiBudgetMib,
     ladder_state: ladderState,

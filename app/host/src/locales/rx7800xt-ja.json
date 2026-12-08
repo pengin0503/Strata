@@ -42,5 +42,14 @@
   "addonsSub": "使うときだけ自動で読み込まれ、待機中の推論速度には影響しません。",
   "voiceStart": "音声待機を開始",
   "voiceBargeIn": "割り込み（停止）",
-  "voiceStop": "音声を終了"
+  "voiceStop": "音声を終了",
+  "metricDriveTempEnv": "ドライブ温度監視（STRATA_DRIVE_TEMP）",
+  "metricDriveTempUnset": "未設定（推奨・0-SSD保護）",
+  "metricDriveTempSet": "設定あり（{0}）— 未設定を推奨",
+  "presetGsqRcoIq2S": "GSQ-RCO IQ2_S（超省容量・最大余力）",
+  "presetGsqRcoIq3Xxs": "GSQ-RCO IQ3_XXS（RX 7800 XT 最速推奨 / 85.6% VRAM）",
+  "presetGsqRcoIq3S": "GSQ-RCO IQ3_S（高品質・高密度フィット）",
+  "mtpRefreshBadge": "MTP 更新済み（12/7）",
+  "amdStrataVisionOffTitle": "AMD .strata 画像入力の仕様",
+  "amdStrataVisionOffNote": "AMD（HIP）の .strata 版では、起動時の VRAM 予約によるエキスパート退避を防ぐため画像読み取りは無効固定です（v0.2.29 / 455f5497）。画像入力には GGUF 版または Zone-A CPU Vision（VRAM 0 MiB）を使用してください。"
 }

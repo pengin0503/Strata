@@ -12,7 +12,6 @@
  *   - POST /api/rx7800xt/docs/read
  * Extended lazy-loaded routes (dynamic `import()` or DI loaders):
  *   - GET  /api/rx7800xt/telemetry         -> hwinfo-vsb.mjs (unified 6-field + camelCase)
- *   - GET  /api/rx7800xt/telemetry/events  -> SSE telemetry stream (?once=1 supported)
  *   - POST /api/rx7800xt/security/check    -> security/sandbox.mjs
  *   - POST /api/rx7800xt/vision/route      -> vision-router.mjs
  *   - GET  /api/rx7800xt/voice/status      -> voice-engine.mjs
@@ -26,6 +25,7 @@
 import { createRamGuard } from './ram-guard.mjs';
 import { createDocsPackEngine } from './docs-pack.mjs';
 import { createSseHub, createSseStream } from './sse-guard.mjs';
+import { RX7800XT_GSQ_RCO_PROFILES } from './gsq-rco-parity.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
@@ -93,10 +93,12 @@ export function createRx7800xtRouter({
   const memProfiles = profilesStore ?? {
     activeId: 'balanced_40_40_20',
     mtpEnabled: true,
+    mtpRefreshDate: '2026-12-07',
     profiles: [
       { id: 'balanced_40_40_20', name: 'バランス（40% JA / 40% Code / 20% 長文）', active: true },
       { id: 'vram_fast_256k', name: '256K VRAM高速（Block-GTQ 3.5b）', active: false },
       { id: 'max_ctx_1m', name: '1M 超長文（0-SSD）', active: false },
+      ...RX7800XT_GSQ_RCO_PROFILES.map(p => ({ ...p })),
     ],
   };
 
@@ -170,6 +172,7 @@ export function createRx7800xtRouter({
       const items = [
         { id: 'gpu_max_hw_queues', label: 'GPU_MAX_HW_QUEUES unset', ok: !env.GPU_MAX_HW_QUEUES, detail: env.GPU_MAX_HW_QUEUES || 'UNSET' },
         { id: 'strata_rdna23_spec', label: 'STRATA_RDNA23_SPEC unset', ok: !env.STRATA_RDNA23_SPEC, detail: env.STRATA_RDNA23_SPEC || 'UNSET' },
+        { id: 'strata_drive_temp', label: 'STRATA_DRIVE_TEMP unset (#7682 0-SSD guard)', ok: !(env.STRATA_DRIVE_TEMP && String(env.STRATA_DRIVE_TEMP).trim()), detail: (env.STRATA_DRIVE_TEMP && String(env.STRATA_DRIVE_TEMP).trim()) ? String(env.STRATA_DRIVE_TEMP) : 'UNSET' },
         { id: 'strata_hc_q8', label: 'STRATA_HC_Q8=0 (#8345)', ok: env.STRATA_HC_Q8 === '0', detail: env.STRATA_HC_Q8 ?? '<unset>' },
         { id: 'strata_hip_graph', label: 'STRATA_HIP_GRAPH=0', ok: env.STRATA_HIP_GRAPH === '0', detail: env.STRATA_HIP_GRAPH ?? '<unset>' },
         { id: 'strata_hip_vmm', label: 'STRATA_HIP_VMM!=1 (#8720)', ok: env.STRATA_HIP_VMM !== '1', detail: env.STRATA_HIP_VMM ?? '<default-off>' },
@@ -284,6 +287,9 @@ export function createRx7800xtRouter({
         source: unified.source,
         tbp_watts: unified.tbp_watts,
         t_mem_c: unified.t_mem_c,
+        t_junction_c: unified.t_junction_c ?? null,
+        t_edge_c: unified.t_edge_c ?? null,
+        gpu_temp_c: unified.gpu_temp_c ?? null,
         vram_global_used_mib: unified.vram_global_used_mib,
         dxgi_budget_mib: unified.dxgi_budget_mib,
         ladder_state: unified.ladder_state,

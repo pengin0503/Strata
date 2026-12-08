@@ -42,5 +42,14 @@
   "addonsSub": "Loaded on demand only; does not affect inference speed while idle.",
   "voiceStart": "Start Voice Listening",
   "voiceBargeIn": "Barge-In (Interrupt)",
-  "voiceStop": "Stop Voice"
+  "voiceStop": "Stop Voice",
+  "metricDriveTempEnv": "Drive Temp Probe (STRATA_DRIVE_TEMP)",
+  "metricDriveTempUnset": "Unset (recommended / 0-SSD guard)",
+  "metricDriveTempSet": "Set ({0}) — unset recommended",
+  "presetGsqRcoIq2S": "GSQ-RCO IQ2_S (Ultra-Compact / Max Headroom)",
+  "presetGsqRcoIq3Xxs": "GSQ-RCO IQ3_XXS (RX 7800 XT Fastest / 85.6% VRAM)",
+  "presetGsqRcoIq3S": "GSQ-RCO IQ3_S (High Quality / Dense Fit)",
+  "mtpRefreshBadge": "MTP Refreshed (Dec 7)",
+  "amdStrataVisionOffTitle": "AMD .strata Vision Policy",
+  "amdStrataVisionOffNote": "On AMD HIP, .strata tiers keep built-in picture reading off (v0.2.29 / 455f5497) to prevent startup VRAM reservation from evicting GPU experts. Use GGUF builds or Zone-A CPU vision (0 MiB VRAM) for images."
 }

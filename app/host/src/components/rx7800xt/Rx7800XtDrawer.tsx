@@ -6,8 +6,10 @@ import type { Rx7800XtHealth, Rx7800XtHealthLevel } from './Rx7800XtHeaderPill';
 
 type DrawerTab = 'health' | 'tune' | 'tools';
 
-interface ProfileItem { id: string; name: string; active?: boolean; }
-interface ProfilesResponse { activeId?: string; profiles: ProfileItem[]; }
+interface ProfileItem { id: string; name: string; labelKey?: keyof typeof ja; active?: boolean; }
+interface ProfilesResponse { activeId?: string; mtpEnabled?: boolean; mtpRefreshDate?: string; profiles: ProfileItem[]; }
+interface BootCheckItem { id: string; label: string; ok: boolean; detail: string; }
+interface BootCheckResponse { ok: boolean; items: BootCheckItem[]; }
 interface TelemetryResponse {
   source?: string;
   tbp_watts?: number | null;
@@ -60,6 +62,7 @@ export function Rx7800XtDrawer({
   const [busy, setBusy] = useState(false);
   const [profiles, setProfiles] = useState<ProfilesResponse | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryResponse | null>(null);
+  const [bootCheck, setBootCheck] = useState<BootCheckResponse | null>(null);
 
   const loadProfiles = useCallback(async () => {
     try {
@@ -77,13 +80,21 @@ export function Rx7800XtDrawer({
     }
   }, []);
 
+  const loadBootCheck = useCallback(async () => {
+    try {
+      setBootCheck(await api.get<BootCheckResponse>('/api/rx7800xt/boot-check'));
+    } catch {
+      setBootCheck(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     setNotice('');
     setError('');
-    if (tab === 'health') void loadTelemetry();
+    if (tab === 'health') { void loadTelemetry(); void loadBootCheck(); }
     if (tab === 'tools') void loadProfiles();
-  }, [open, tab, loadProfiles, loadTelemetry]);
+  }, [open, tab, loadBootCheck, loadProfiles, loadTelemetry]);
 
   async function runAction(fn: () => Promise<void>, okMessage: string) {
     if (busy) return;
@@ -99,6 +110,8 @@ export function Rx7800XtDrawer({
       setBusy(false);
     }
   }
+
+  const driveTempCheck = bootCheck?.items?.find((i) => i.id === 'strata_drive_temp');
 
   return (
     <Dialog
@@ -143,6 +156,7 @@ export function Rx7800XtDrawer({
                   <MetricRow label={ja.metricCost} value={health?.jpyPer1MOut !== undefined ? ja.metricCostUnit.replace('{0}', health.jpyPer1MOut.toFixed(1)) : '—'} />
                   <MetricRow label={ja.metricSessionJpy} value={telemetry?.session_jpy != null ? `${telemetry.session_jpy.toFixed(2)} 円` : '—'} />
                   <MetricRow label={ja.metricTelemetrySource} value={telemetry?.source ?? '—'} />
+                  <MetricRow label={ja.metricDriveTempEnv} value={driveTempCheck ? (driveTempCheck.ok ? ja.metricDriveTempUnset : ja.metricDriveTempSet.replace('{0}', driveTempCheck.detail)) : '—'} />
                 </div>
               </Panel>
               <Panel pad>
@@ -169,11 +183,14 @@ export function Rx7800XtDrawer({
           {tab === 'tools' ? (
             <>
               <Panel pad>
-                <PanelHead title={ja.profilesTitle} icon="sliders" />
+                <div className="row row--between">
+                  <PanelHead title={ja.profilesTitle} icon="sliders" />
+                  {profiles?.mtpRefreshDate ? <Pill tone="accent">{ja.mtpRefreshBadge}</Pill> : null}
+                </div>
                 <div className="stack" style={{ gap: 8, marginTop: 8 }}>
                   {(profiles?.profiles ?? []).map((p) => (
                     <div key={p.id} className="row row--between">
-                      <span className="small strong">{p.name}</span>
+                      <span className="small strong">{p.labelKey && ja[p.labelKey] ? ja[p.labelKey] : p.name}</span>
                       {p.active ? (
                         <Pill tone="accent">{ja.profileActive}</Pill>
                       ) : (
@@ -191,6 +208,10 @@ export function Rx7800XtDrawer({
                   <Btn size="sm" variant="primary" disabled={busy} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/start', {}); }, ja.voiceStart)}>{ja.voiceStart}</Btn>
                   <Btn size="sm" disabled={busy} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/barge-in', {}); }, ja.voiceBargeIn)}>{ja.voiceBargeIn}</Btn>
                   <Btn size="sm" disabled={busy} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/stop', {}); }, ja.voiceStop)}>{ja.voiceStop}</Btn>
+                </div>
+                <div style={{ marginTop: 12 }}>
+                  <p className="small strong" style={{ margin: '0 0 4px' }}>{ja.amdStrataVisionOffTitle}</p>
+                  <p className="small muted" style={{ margin: 0 }}>{ja.amdStrataVisionOffNote}</p>
                 </div>
               </Panel>
             </>
