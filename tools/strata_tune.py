@@ -13,21 +13,21 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import http.client
-import random
-import socket
-import urllib.error
-import urllib.request
 import heapq
+import http.client
 import json
 import os
 from pathlib import Path
+import random
+import socket
 import sqlite3
 import struct
 import sys
 import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
+import urllib.error
+import urllib.request
 import zlib
 
 BASELINE_JA_TOKS = 126.42
@@ -35,11 +35,28 @@ BASELINE_CODE_TOKS = 161.03
 BASELINE_P16K_TOKS = 3904.19
 FUTILITY_SCORE_THRESHOLD = 0.992
 
+TARGET_GPU = "RX 7800 XT"
+TARGET_GFX = "gfx1101"
+VRAM_CAP_GIB = 14.50
+RAM_CAP_GIB = 25.50
 VRAM_CAP_MIB = 14848.0
 RAM_CAP_MIB = 26112.0
 SDMA_MIN_MBS = 6000.0
 TMEM_ABORT_C = 94.0
+
 KLD_GOLD_MAX = 0.001
+KLD_P999_MAX = 0.15
+KLD_TOP1_MATCH_MIN = 0.995
+KLD_ALLOWED_BASELINES: tuple[str, ...] = ("base_w9", "v000_golden_base_w9")
+
+DEFAULT_JPY_PER_KWH = 31.0
+SYSTEM_OVERHEAD_W = 35.0
+PSU_EFFICIENCY = 0.90
+JPY_1M_OUT_FACTOR_AT_31 = 8.6111
+
+MTP_SIDECAR_FILENAME = "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"
+MTP_SIDECAR_DEC7_SHA256 = "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"
+MTP_SIDECAR_DEC4_SHA256 = "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"
 
 NUM_LAYERS = 40
 NUM_EXPERTS_PER_LAYER = 256
@@ -61,8 +78,18 @@ STRP_HEADER_FMT = "<4s5I"
 STRP_QWEN4_BYTES = 24 + 4 * (NUM_LAYERS * NUM_EXPERTS_PER_LAYER) * 2  # 81,944 B
 
 POWER_PRESETS: dict[str, dict[str, Any]] = {
-    "210w": {"tbp_w": 210.0, "label": "Balanced 210W"},
-    "180w": {"tbp_w": 180.0, "label": "Quiet/Efficiency 180W"},
+    "210w": {
+        "tbp_w": 210.0,
+        "cpu_w": 20.0,
+        "wall_w": round((210.0 + 20.0 + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY, 2),
+        "label": "Balanced 210W",
+    },
+    "180w": {
+        "tbp_w": 180.0,
+        "cpu_w": 20.0,
+        "wall_w": round((180.0 + 20.0 + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY, 2),
+        "label": "Quiet/Efficiency 180W",
+    },
 }
 
 
@@ -112,6 +139,12 @@ TUNER_PORT_HIGH: int = 29999
 STOP_SETTLE_S: float = 12.0
 
 
+def _is_truthy(val: Any) -> bool:
+    if val is None:
+        return False
+    return str(val).strip().lower() not in ("", "0", "false", "off")
+
+
 def validate_runtime_flags(flags: Mapping[str, Any]) -> list[str]:
     """Return Round 24/25/27 P0 guardrail violations for a runtime_flags dict."""
     violations: list[str] = []
@@ -122,11 +155,159 @@ def validate_runtime_flags(flags: Mapping[str, Any]) -> list[str]:
             violations.append(f"{key}={val!r} must remain unset{hint}")
     for key in P0_BLOCKED_TRUTHY_ENV_KEYS:
         val = flags.get(key)
-        if val is not None and str(val).strip().lower() not in ("", "0", "false", "off"):
+        if _is_truthy(val):
             violations.append(f"{key}={val!r} is blocked on Win11 gfx1101 HIP (PR #8737)")
     for key, req in P0_REQUIRED_ENV_VALUES.items():
         if key in flags and str(flags[key]) != req:
             violations.append(f"{key}={flags[key]!r} must be {req!r}")
+    if _is_truthy(flags.get("STRATA_SPEC_PROB")):
+        gate_val = str(flags.get("STRATA_SPEC_PROB_GATE", "")).strip().lower()
+        for tau_key in ("STRATA_MTP_STOCH_TAU", "STRATA_MTP_CONF_TAU"):
+            raw_tau = flags.get(tau_key)
+            if raw_tau is not None and str(raw_tau).strip() != "":
+                try:
+                    tau_val = float(raw_tau)
+                except ValueError:
+                    tau_val = 0.0
+                if tau_val > 0.0 and gate_val != "top":
+                    violations.append(
+                        f"{tau_key}={tau_val:g} requires STRATA_SPEC_PROB_GATE='top' (got {gate_val!r}, PR #8737 ΔKLD=0.0)"
+                    )
+    return violations
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_mtp_sidecar(
+    sidecar_path: str | Path | None = None,
+    *,
+    sha256: str | None = None,
+    require_exists: bool = False,
+) -> list[str]:
+    """Validate v0.2.29 Dec-7 MTP sidecar (Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata)."""
+    violations: list[str] = []
+    norm_sha = sha256.strip().lower() if sha256 is not None else None
+
+    if sidecar_path is not None:
+        p = Path(sidecar_path)
+        if p.name != MTP_SIDECAR_FILENAME:
+            violations.append(f"mtp_sidecar={p.name!r} != expected {MTP_SIDECAR_FILENAME!r}")
+        if p.is_file():
+            file_sha = _sha256_file(p)
+            if norm_sha is None:
+                norm_sha = file_sha
+            elif not file_sha.startswith(norm_sha):
+                violations.append(f"mtp_sidecar file sha256={file_sha[:12]} != provided {norm_sha[:12]}")
+        elif require_exists:
+            violations.append(f"mtp_sidecar file not found: {p}")
+
+    if norm_sha is not None:
+        if len(norm_sha) < 8 or any(ch not in "0123456789abcdef" for ch in norm_sha):
+            violations.append(f"invalid mtp_sidecar sha256={norm_sha!r}")
+        elif MTP_SIDECAR_DEC4_SHA256.startswith(norm_sha):
+            violations.append(
+                f"superseded Dec-4 MTP sidecar ({norm_sha[:8]}); refresh to Dec-7 {MTP_SIDECAR_FILENAME} ({MTP_SIDECAR_DEC7_SHA256[:8]})"
+            )
+        elif not MTP_SIDECAR_DEC7_SHA256.startswith(norm_sha):
+            violations.append(f"mtp_sidecar sha256={norm_sha[:12]} != Dec-7 {MTP_SIDECAR_DEC7_SHA256[:12]}")
+    elif sidecar_path is None:
+        violations.append("mtp_sidecar path or sha256 required")
+
+    return violations
+
+
+def compute_energy_efficiency(
+    tok_s: float,
+    *,
+    gpu_w: float | None = None,
+    cpu_w: float = 20.0,
+    power_preset: str | None = None,
+    jpy_per_kwh: float = DEFAULT_JPY_PER_KWH,
+) -> dict[str, float]:
+    """Compute wall power, tok/kWh, and JPY/1M tok at 31 JPY/kWh."""
+    if tok_s <= 0:
+        raise ValueError("tok_s must be > 0")
+    if power_preset is not None:
+        key = power_preset.strip().lower()
+        if key not in POWER_PRESETS:
+            raise ValueError(f"Unknown power preset {power_preset!r}")
+        cfg = POWER_PRESETS[key]
+        eff_gpu = float(cfg["tbp_w"])
+        eff_cpu = float(cfg["cpu_w"])
+    elif gpu_w is not None:
+        eff_gpu = float(gpu_w)
+        eff_cpu = float(cpu_w)
+    else:
+        raise ValueError("Either power_preset or gpu_w must be provided")
+    p_wall = (eff_gpu + eff_cpu + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY
+    tok_per_kwh = (tok_s * 3_600_000.0) / p_wall
+    factor = JPY_1M_OUT_FACTOR_AT_31 * (jpy_per_kwh / DEFAULT_JPY_PER_KWH)
+    jpy_per_1m_tok = factor * p_wall / tok_s
+    return {
+        "wall_power_w": p_wall,
+        "tok_per_kwh": tok_per_kwh,
+        "jpy_per_1m_tok": jpy_per_1m_tok,
+        "jpy_per_kwh": float(jpy_per_kwh),
+    }
+
+
+def validate_rx7800xt_invariants(metrics: Mapping[str, Any]) -> list[str]:
+    """Validate RX 7800 XT gfx1101 WDDM 0-SSD (14.50 GiB / 25.50 GiB) & Base_W9 KLD invariants."""
+    violations: list[str] = []
+    if "gfx" in metrics and str(metrics["gfx"]).strip().lower() != TARGET_GFX:
+        violations.append(f"gfx={metrics['gfx']!r} != {TARGET_GFX!r}")
+
+    shared_vram = float(metrics.get("shared_vram_mib", 0.0))
+    if shared_vram > 0.0:
+        violations.append(f"shared_vram_mib={shared_vram:.2f} > 0 (WDDM shared VRAM spill)")
+
+    if "vram_mib" in metrics:
+        vram_mib = float(metrics["vram_mib"])
+    elif "dedicated_vram_mib" in metrics:
+        vram_mib = float(metrics["dedicated_vram_mib"]) + shared_vram
+    else:
+        vram_mib = 0.0
+    if vram_mib > VRAM_CAP_MIB:
+        violations.append(f"vram_mib={vram_mib:.2f} > {VRAM_CAP_MIB:.1f} ({VRAM_CAP_GIB:.2f} GiB)")
+
+    ram_mib = float(metrics.get("ram_mib", 0.0))
+    if ram_mib > RAM_CAP_MIB:
+        violations.append(f"ram_mib={ram_mib:.2f} > {RAM_CAP_MIB:.1f} ({RAM_CAP_GIB:.2f} GiB)")
+
+    if int(metrics.get("pagefile_bytes", 0)) > 0 or float(metrics.get("pagefile_mib", 0.0)) > 0.0:
+        violations.append("0-SSD breach: pagefile > 0")
+    if int(metrics.get("io_read_bytes", 0)) > 0 or float(metrics.get("io_read_mbps", 0.0)) > 0.0:
+        violations.append("0-SSD breach: io_read > 0")
+
+    if "kld_baseline" in metrics:
+        kb = str(metrics["kld_baseline"]).strip().lower()
+        if kb not in KLD_ALLOWED_BASELINES:
+            violations.append(f"kld_baseline={metrics['kld_baseline']!r} not in {KLD_ALLOWED_BASELINES}")
+    if float(metrics.get("kld_mean", 0.0)) > KLD_GOLD_MAX:
+        violations.append(f"kld_mean={float(metrics['kld_mean']):.6f} > {KLD_GOLD_MAX}")
+    if float(metrics.get("kld_p999", 0.0)) > KLD_P999_MAX:
+        violations.append(f"kld_p999={float(metrics['kld_p999']):.6f} > {KLD_P999_MAX}")
+    if float(metrics.get("kld_top1_match", 1.0)) < KLD_TOP1_MATCH_MIN:
+        violations.append(f"kld_top1_match={float(metrics['kld_top1_match']):.4f} < {KLD_TOP1_MATCH_MIN}")
+
+    if float(metrics.get("sdma_mbs", 8000.0)) < SDMA_MIN_MBS:
+        violations.append(f"sdma_mbs={float(metrics['sdma_mbs']):.1f} < {SDMA_MIN_MBS}")
+    if "t_mem_c" in metrics and float(metrics["t_mem_c"]) >= TMEM_ABORT_C:
+        violations.append(f"t_mem_c={float(metrics['t_mem_c']):.1f} >= {TMEM_ABORT_C}")
+
+    if "mtp_sidecar" in metrics or "mtp_sidecar_sha256" in metrics:
+        violations.extend(
+            validate_mtp_sidecar(
+                metrics.get("mtp_sidecar"),
+                sha256=metrics.get("mtp_sidecar_sha256"),
+            )
+        )
     return violations
 
 
@@ -442,6 +623,7 @@ def default_active_profile() -> dict[str, Any]:
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "last_promoted_lever": None,
         "power_preset": "210w",
+        "jpy_per_kwh": DEFAULT_JPY_PER_KWH,
         "levers": {
             "runtime_flags": {
                 "STRATA_HIP_GRAPH": "0",
@@ -453,7 +635,13 @@ def default_active_profile() -> dict[str, Any]:
                 "STRATA_EXP_MODE_DEC": "7",
             },
             "moe_pin": {"total_slots": DEFAULT_TOTAL_MOE_SLOTS, "ema_gamma": MOE_EMA_GAMMA, "layer_slots": [base + (1 if i < rem else 0) for i in range(NUM_LAYERS)]},
-            "spec_stack": {"draft_vocab_size": 49152, "spec_max_k": 4, "curvek_enabled": True},
+            "spec_stack": {
+                "draft_vocab_size": 49152,
+                "spec_max_k": 4,
+                "curvek_enabled": True,
+                "mtp_sidecar": MTP_SIDECAR_FILENAME,
+                "mtp_sidecar_sha256": MTP_SIDECAR_DEC7_SHA256,
+            },
         },
     }
 
@@ -598,6 +786,13 @@ def run_tuning_session(
             if pjson in already:
                 continue
             guard_violations = validate_runtime_flags(cand)
+            if "mtp_sidecar" in cand or "mtp_sidecar_sha256" in cand:
+                guard_violations.extend(
+                    validate_mtp_sidecar(
+                        cand.get("mtp_sidecar"),
+                        sha256=cand.get("mtp_sidecar_sha256"),
+                    )
+                )
             if guard_violations:
                 pruned += 1
                 conn.execute(
@@ -608,23 +803,27 @@ def run_tuning_session(
                 continue
             res = evaluator(cand)
             s = compute_s_40_40_20(res["ja_toks"], res["code_toks"], res["p16k_toks"])
-            breach = (
-                res.get("vram_mib", 0.0) > VRAM_CAP_MIB
-                or res.get("ram_mib", 0.0) > RAM_CAP_MIB
-                or res.get("pagefile_bytes", 0) > 0
-                or res.get("io_read_bytes", 0) > 0
-                or res.get("kld_mean", 0.0) > KLD_GOLD_MAX
-                or res.get("sdma_mbs", 8000.0) < SDMA_MIN_MBS
-            )
-            if breach or s < FUTILITY_SCORE_THRESHOLD:
-                status, reason = "PRUNED", ("invariant_breach" if breach else f"futility<{FUTILITY_SCORE_THRESHOLD}")
+            inv_violations = validate_rx7800xt_invariants(res)
+            if inv_violations or s < FUTILITY_SCORE_THRESHOLD:
+                status = "PRUNED"
+                reason = ("invariant_breach:" + "; ".join(inv_violations)) if inv_violations else f"futility<{FUTILITY_SCORE_THRESHOLD}"
                 pruned += 1
             else:
                 status, reason = "COMPLETE", "ok"
                 completed += 1
+            jpy_per_1m = res.get("jpy_per_1m")
+            if jpy_per_1m is None and res.get("ja_toks", 0.0) > 0 and (res.get("power_preset") or res.get("gpu_w") is not None):
+                eff = compute_energy_efficiency(
+                    float(res["ja_toks"]),
+                    gpu_w=res.get("gpu_w"),
+                    cpu_w=float(res.get("cpu_w", 20.0)),
+                    power_preset=res.get("power_preset"),
+                    jpy_per_kwh=float(res.get("jpy_per_kwh", DEFAULT_JPY_PER_KWH)),
+                )
+                jpy_per_1m = round(eff["jpy_per_1m_tok"], 3)
             conn.execute(
                 "INSERT INTO trials(lever, params_json, status, s_40_40_20, jpy_per_1m, reason, created_at) VALUES(?,?,?,?,?,?,?)",
-                (lever, pjson, status, s, res.get("jpy_per_1m", 0.0), reason, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                (lever, pjson, status, s, float(jpy_per_1m or 0.0), reason, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
             )
             conn.commit()
     finally:
@@ -661,6 +860,13 @@ def promote_lever(
         guard_violations = validate_runtime_flags(merged_lever)
         if guard_violations:
             raise GuardrailViolationError("Refusing to promote P0 guardrail violation: " + "; ".join(guard_violations))
+    elif lever == "spec_stack" and ("mtp_sidecar" in merged_lever or "mtp_sidecar_sha256" in merged_lever):
+        mtp_violations = validate_mtp_sidecar(
+            merged_lever.get("mtp_sidecar"),
+            sha256=merged_lever.get("mtp_sidecar_sha256"),
+        )
+        if mtp_violations:
+            raise GuardrailViolationError("Refusing to promote MTP sidecar violation: " + "; ".join(mtp_violations))
 
     _atomic_write(layout.lkg_json, (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
@@ -705,7 +911,13 @@ def _default_dry_run_candidates(lever: str) -> list[dict[str, Any]]:
     if lever == "moe_pin":
         return [{"moe_pin_slots": DEFAULT_TOTAL_MOE_SLOTS}]
     if lever == "spec_stack":
-        return [{"mtp_depth": 4, "spec_min_p": 0.5, "draft_vocab_size": 49152}]
+        return [{
+            "mtp_depth": 4,
+            "spec_min_p": 0.5,
+            "draft_vocab_size": 49152,
+            "mtp_sidecar": MTP_SIDECAR_FILENAME,
+            "mtp_sidecar_sha256": MTP_SIDECAR_DEC7_SHA256,
+        }]
     return [{
         "STRATA_HC_Q8": "0",
         "STRATA_HIP_GRAPH": "0",
@@ -718,17 +930,21 @@ def _default_dry_run_candidates(lever: str) -> list[dict[str, Any]]:
 
 
 def _dry_run_evaluator(_cand: dict[str, Any]) -> dict[str, Any]:
+    eff = compute_energy_efficiency(BASELINE_JA_TOKS, power_preset="210w", jpy_per_kwh=DEFAULT_JPY_PER_KWH)
     return {
         "ja_toks": BASELINE_JA_TOKS,
         "code_toks": BASELINE_CODE_TOKS,
         "p16k_toks": BASELINE_P16K_TOKS,
         "vram_mib": 14100.0,
         "ram_mib": 21500.0,
+        "shared_vram_mib": 0.0,
         "pagefile_bytes": 0,
         "io_read_bytes": 0,
+        "kld_baseline": "base_w9",
         "kld_mean": 0.0,
         "sdma_mbs": 8200.0,
-        "jpy_per_1m": 13.30,
+        "tok_per_kwh": round(eff["tok_per_kwh"], 2),
+        "jpy_per_1m": round(eff["jpy_per_1m_tok"], 3),
     }
 
 
@@ -783,7 +999,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             evaluator=_dry_run_evaluator,
             lever=args.lever,
         )
-        print(json.dumps({"lever": args.lever, "power_preset": args.power_preset, "dry_run": args.dry_run, **res}, indent=2))
+        print(json.dumps({"lever": args.lever, "power_preset": args.power_preset, "jpy_per_kwh": DEFAULT_JPY_PER_KWH, "dry_run": args.dry_run, **res}, indent=2))
         return 0
     return 0
 

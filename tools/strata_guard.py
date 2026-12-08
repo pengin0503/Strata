@@ -8,6 +8,7 @@ Subcommands:
   rollback      Atomically swap ACTIVE.json from LAST_KNOWN_GOOD.json or v000_golden_base_w9.
   audit-args    Audit strata / strata-q4-lite CLI flags for Round 25 0-SSD & MTP invariants.
   batch-ram     Estimate B>=1 host RAM using Round 25 Track 10's (1 + B) session formula.
+  doctor        Run unified v0.2.29 preflight, optional launch-args, and batch-ram summary.
 
 Python 3.11+ standard library only; cross-platform testable on Linux and Windows 11.
 """
@@ -44,6 +45,9 @@ DEFAULT_PLE_IO_MODE: str = "ram"
 MIN_CONVERSATION_CACHE_FREE_MIB: int = 6656
 Q4_LITE_MTP_VOCAB_REQUIRED: int = 0
 Q4_LITE_MTP_CONF_MAX: float = 0.35
+DEFAULT_NO_QWEN4_MEMORY_GUARD: str = "1"
+DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS: int = 900000
+QWEN4_NATIVE_ORIG_CTX: int = 1048576
 
 # Round 27 v0.2.29 / PR #8737 / #8132 / #8719 guardrails
 BLOCKED_MTP_ENV_WIN11_HIP: dict[str, str] = {
@@ -153,6 +157,26 @@ class LaunchArgsAuditReport:
             "ok": self.ok,
             "binary_kind": self.binary_kind,
             "checks": [dataclasses.asdict(c) for c in self.checks],
+        }
+
+
+@dataclass
+class DoctorReport:
+    ok: bool
+    version: str
+    summary: dict[str, int]
+    preflight: PreflightReport
+    launch_args: LaunchArgsAuditReport | None = None
+    batch_ram: BatchRamBudgetReport | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "version": self.version,
+            "summary": dict(self.summary),
+            "preflight": self.preflight.to_dict(),
+            "launch_args": self.launch_args.to_dict() if self.launch_args is not None else None,
+            "batch_ram": self.batch_ram.to_dict() if self.batch_ram is not None else None,
         }
 
 
@@ -365,6 +389,7 @@ def run_preflight(
     sdma_min_mbps: float = DEFAULT_SDMA_MIN_MBPS,
     sentinel_path: Path | None = None,
     require_metrics: bool = False,
+    require_v0229_env: bool = False,
 ) -> PreflightReport:
     env_map = os.environ if env is None else env
     checks: list[CheckResult] = []
@@ -423,6 +448,64 @@ def run_preflight(
             "unset",
         )
     )
+
+    no_qwen4_guard = env_map.get("STRATA_NO_QWEN4_MEMORY_GUARD")
+    if no_qwen4_guard is None or not no_qwen4_guard.strip():
+        checks.append(
+            CheckResult(
+                "STRATA_NO_QWEN4_MEMORY_GUARD",
+                "FAIL" if require_v0229_env else "SKIP",
+                "STRATA_NO_QWEN4_MEMORY_GUARD not set (#8676/#8413 requires '1' to avoid false Qwen4 memory guard trip)",
+                None,
+                DEFAULT_NO_QWEN4_MEMORY_GUARD,
+            )
+        )
+    else:
+        val_norm = no_qwen4_guard.strip()
+        checks.append(
+            CheckResult(
+                "STRATA_NO_QWEN4_MEMORY_GUARD",
+                "PASS" if val_norm == DEFAULT_NO_QWEN4_MEMORY_GUARD else "FAIL",
+                f"STRATA_NO_QWEN4_MEMORY_GUARD={no_qwen4_guard!r} (#8676/#8413 requires '1')",
+                no_qwen4_guard,
+                DEFAULT_NO_QWEN4_MEMORY_GUARD,
+            )
+        )
+
+    gw_timeout = env_map.get("STRATA_GATEWAY_HEADERS_TIMEOUT_MS")
+    if gw_timeout is None or not gw_timeout.strip():
+        checks.append(
+            CheckResult(
+                "STRATA_GATEWAY_HEADERS_TIMEOUT_MS",
+                "FAIL" if require_v0229_env else "SKIP",
+                f"STRATA_GATEWAY_HEADERS_TIMEOUT_MS not set (#8711 requires {DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS} ms to prevent 300s 502 on long prefill)",
+                None,
+                f">= {DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS}",
+            )
+        )
+    else:
+        try:
+            gw_ms = int(gw_timeout.strip())
+            ok_gw = gw_ms >= DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS
+            checks.append(
+                CheckResult(
+                    "STRATA_GATEWAY_HEADERS_TIMEOUT_MS",
+                    "PASS" if ok_gw else "FAIL",
+                    f"STRATA_GATEWAY_HEADERS_TIMEOUT_MS={gw_ms} (#8711 requires >= {DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS} ms)",
+                    gw_ms,
+                    f">= {DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS}",
+                )
+            )
+        except ValueError:
+            checks.append(
+                CheckResult(
+                    "STRATA_GATEWAY_HEADERS_TIMEOUT_MS",
+                    "FAIL",
+                    f"Invalid integer for STRATA_GATEWAY_HEADERS_TIMEOUT_MS: {gw_timeout!r} (#8711 requires {DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS})",
+                    gw_timeout,
+                    f">= {DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS}",
+                )
+            )
 
     for mtp_key, mtp_reason in BLOCKED_MTP_ENV_WIN11_HIP.items():
         val = env_map.get(mtp_key)
@@ -1014,6 +1097,29 @@ def audit_launch_args(
             except ValueError:
                 checks.append(CheckResult("--mtp-conf", "FAIL", f"Invalid float for --mtp-conf: {raw_mtp_conf!r}", raw_mtp_conf, f"<= {Q4_LITE_MTP_CONF_MAX:.2f}"))
 
+    raw_yarn_orig = flags.get("--yarn-orig-ctx")
+    raw_ctx = flags.get("--ctx-size") or flags.get("--ctx")
+    ctx_val: int | None = None
+    if raw_ctx is not None and raw_ctx.strip():
+        try:
+            ctx_val = int(raw_ctx.strip())
+        except ValueError:
+            ctx_val = None
+    if raw_yarn_orig is not None:
+        if not raw_yarn_orig.strip():
+            checks.append(CheckResult("--yarn-orig-ctx", "FAIL", "#8373: --yarn-orig-ctx requires 1048576 for native-1M Qwen4", raw_yarn_orig, QWEN4_NATIVE_ORIG_CTX))
+        else:
+            try:
+                yarn_val = int(raw_yarn_orig.strip())
+                ok_yarn = yarn_val == QWEN4_NATIVE_ORIG_CTX
+                checks.append(CheckResult("--yarn-orig-ctx", "PASS" if ok_yarn else "FAIL", f"#8373: --yarn-orig-ctx={yarn_val} (must be {QWEN4_NATIVE_ORIG_CTX} for native-1M Qwen4)", yarn_val, QWEN4_NATIVE_ORIG_CTX))
+            except ValueError:
+                checks.append(CheckResult("--yarn-orig-ctx", "FAIL", f"#8373: Invalid integer for --yarn-orig-ctx: {raw_yarn_orig!r}", raw_yarn_orig, QWEN4_NATIVE_ORIG_CTX))
+    elif ctx_val is not None and ctx_val > 262144:
+        checks.append(CheckResult("--yarn-orig-ctx", "FAIL", f"#8373: ctx={ctx_val} > 262144 requires --yarn-orig-ctx {QWEN4_NATIVE_ORIG_CTX} to prevent false YaRN scaling", None, QWEN4_NATIVE_ORIG_CTX))
+    else:
+        checks.append(CheckResult("--yarn-orig-ctx", "SKIP", f"--yarn-orig-ctx not specified (#8373 requires {QWEN4_NATIVE_ORIG_CTX} for >256K / longctx512k)", None, QWEN4_NATIVE_ORIG_CTX))
+
     checks.append(check_windows_ascii_paths(flags, platform=platform))
     checks.append(check_custom_label_prepared_isolation(flags, default_data_dir=default_data_dir))
     return LaunchArgsAuditReport(ok=all(c.status != "FAIL" for c in checks), binary_kind=kind, checks=checks)
@@ -1085,6 +1191,79 @@ def estimate_batch_ram_gib(
     )
 
 
+def run_doctor(
+    *,
+    env: Mapping[str, str] | None = None,
+    vram_mib: float | None = None,
+    ram_mib: float | None = None,
+    pagefile_mib: float | None = None,
+    io_read_mbps: float | None = None,
+    sdma_mbps: float | None = None,
+    sentinel_path: Path | None = None,
+    require_metrics: bool = False,
+    require_v0229_env: bool = True,
+    launch_args: Sequence[str] | None = None,
+    binary_kind: str = "strata-q4-lite",
+    platform: str | None = None,
+    default_data_dir: str | Path | None = None,
+    ctx_k: float | None = None,
+    kv_bits: float | None = None,
+    batch_size: int = 2,
+    base_ram_gib: float = DEFAULT_BATCH_BASE_RAM_GIB,
+) -> DoctorReport:
+    """Unified v0.2.29 preflight, optional launch-args audit, and batch-RAM summary."""
+    pre = run_preflight(
+        env=env,
+        vram_mib=vram_mib,
+        ram_mib=ram_mib,
+        pagefile_mib=pagefile_mib,
+        io_read_mbps=io_read_mbps,
+        sdma_mbps=sdma_mbps,
+        sentinel_path=sentinel_path,
+        require_metrics=require_metrics,
+        require_v0229_env=require_v0229_env,
+    )
+    la = (
+        audit_launch_args(
+            launch_args,
+            binary_kind=binary_kind,
+            platform=platform,
+            default_data_dir=default_data_dir,
+        )
+        if launch_args is not None
+        else None
+    )
+    br = (
+        estimate_batch_ram_gib(
+            ctx_k,
+            kv_bits,
+            batch_size=batch_size,
+            base_ram_gib=base_ram_gib,
+            env=env,
+        )
+        if (ctx_k is not None and kv_bits is not None)
+        else None
+    )
+    all_checks = list(pre.checks) + (list(la.checks) if la is not None else [])
+    counts = {
+        "pass": sum(1 for c in all_checks if c.status == "PASS"),
+        "fail": sum(1 for c in all_checks if c.status == "FAIL"),
+        "skip": sum(1 for c in all_checks if c.status == "SKIP"),
+    }
+    if br is not None:
+        counts["pass" if br.ok else "fail"] += 1
+    counts["total"] = counts["pass"] + counts["fail"] + counts["skip"]
+    ok = pre.ok and (la is None or la.ok) and (br is None or br.ok)
+    return DoctorReport(
+        ok=ok,
+        version="v0.2.29",
+        summary=counts,
+        preflight=pre,
+        launch_args=la,
+        batch_ram=br,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="strata_guard.py", description="RX 7800 XT Win11 25H2 safety guard")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1097,6 +1276,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pre.add_argument("--sdma-mbps", type=float, default=None)
     p_pre.add_argument("--sentinel", type=Path, default=Path(SENTINEL_FILENAME))
     p_pre.add_argument("--require-metrics", action="store_true")
+    p_pre.add_argument("--require-v0229-env", action="store_true")
+    p_pre.add_argument("--json", action="store_true", help="Emit JSON output (default)")
 
     p_sp = sub.add_parser("audit-spills")
     p_sp.add_argument("input", nargs="?", type=Path, default=None)
@@ -1122,9 +1303,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_br.add_argument("--base-ram-gib", type=float, default=DEFAULT_BATCH_BASE_RAM_GIB)
     p_br.add_argument("--check-env", action="store_true")
 
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--vram-mib", type=float, default=None)
+    p_doc.add_argument("--ram-mib", type=float, default=None)
+    p_doc.add_argument("--pagefile-mib", type=float, default=None)
+    p_doc.add_argument("--io-read-mbps", type=float, default=None)
+    p_doc.add_argument("--sdma-mbps", type=float, default=None)
+    p_doc.add_argument("--sentinel", type=Path, default=Path(SENTINEL_FILENAME))
+    p_doc.add_argument("--require-metrics", action="store_true")
+    p_doc.add_argument("--no-require-v0229-env", action="store_true")
+    p_doc.add_argument("--binary-kind", default="strata-q4-lite")
+    p_doc.add_argument("--ctx-k", type=float, default=None)
+    p_doc.add_argument("--kv-bits", type=float, default=None)
+    p_doc.add_argument("--batch-size", type=int, default=2)
+    p_doc.add_argument("--base-ram-gib", type=float, default=DEFAULT_BATCH_BASE_RAM_GIB)
+    p_doc.add_argument("--json", action="store_true", help="Emit JSON output (default)")
+    p_doc.add_argument("launch_args", nargs=argparse.REMAINDER)
+
     args = parser.parse_args(argv)
     if args.cmd == "preflight":
-        rep = run_preflight(vram_mib=args.vram_mib, ram_mib=args.ram_mib, pagefile_mib=args.pagefile_mib, io_read_mbps=args.io_read_mbps, sdma_mbps=args.sdma_mbps, sentinel_path=args.sentinel, require_metrics=args.require_metrics)
+        rep = run_preflight(vram_mib=args.vram_mib, ram_mib=args.ram_mib, pagefile_mib=args.pagefile_mib, io_read_mbps=args.io_read_mbps, sdma_mbps=args.sdma_mbps, sentinel_path=args.sentinel, require_metrics=args.require_metrics, require_v0229_env=args.require_v0229_env)
         print(json.dumps(rep.to_dict(), indent=2))
         return 0 if rep.ok else 1
     if args.cmd == "audit-spills":
@@ -1155,6 +1353,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.batch_size,
             args.base_ram_gib,
             env=(os.environ if args.check_env else None),
+        )
+        print(json.dumps(rep.to_dict(), indent=2))
+        return 0 if rep.ok else 1
+    if args.cmd == "doctor":
+        raw_args = list(args.launch_args)
+        if raw_args and raw_args[0] == "--":
+            raw_args = raw_args[1:]
+        rep = run_doctor(
+            vram_mib=args.vram_mib,
+            ram_mib=args.ram_mib,
+            pagefile_mib=args.pagefile_mib,
+            io_read_mbps=args.io_read_mbps,
+            sdma_mbps=args.sdma_mbps,
+            sentinel_path=args.sentinel,
+            require_metrics=args.require_metrics,
+            require_v0229_env=not args.no_require_v0229_env,
+            launch_args=(raw_args if raw_args else None),
+            binary_kind=args.binary_kind,
+            ctx_k=args.ctx_k,
+            kv_bits=args.kv_bits,
+            batch_size=args.batch_size,
+            base_ram_gib=args.base_ram_gib,
         )
         print(json.dumps(rep.to_dict(), indent=2))
         return 0 if rep.ok else 1
