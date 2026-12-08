@@ -1,14 +1,35 @@
 #!/usr/bin/env python3
-"""Static & repository invariant tests for RX 7800 XT (gfx1101) Win11 Phase 0 + Round 24 gate."""
+"""Static & repository invariant tests for RX 7800 XT (gfx1101) Win11 Phase 0 + Round 24-28 gates."""
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = ROOT / "tools"
 BLUEPRINT_PATH = ROOT / "docs" / "RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md"
+CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "rx7800xt-invariants.yml"
+CI_PS1_PATH = TOOLS_DIR / "ci_phase0_invariants.ps1"
+
+CORE_V0229_PATCHES = frozenset({
+    "phase0_rx7800xt_desktop_wiring.patch",
+    "phase0_rx7800xt_surgical.patch",
+    "rx7800xt_agent_harness_wiring.patch",
+    "rx7800xt_hip_dpp_wave32.patch",
+    "rx7800xt_k8v4_unstage_dma.patch",
+    "rx7800xt_rdna_gr_wddm_opts.patch",
+    "rx7800xt_tauri_wiring.patch",
+    "rx7800xt_tier0_shared_align.patch",
+    "rx7800xt_win11_p0_vmm_gateway.patch",
+})
+PRE_V0229_FORK_PATCHES = frozenset({
+    "rx7800xt_empty0229_think_fence.patch",
+})
+EXPECTED_PATCHES = CORE_V0229_PATCHES | PRE_V0229_FORK_PATCHES
+FORBIDDEN_PREFIXES = ("engine/src/split/", "engine/src/inkling2/")
 
 _PS_BLOCK_COMMENT_RE = re.compile(r"<#.*?#>", re.DOTALL)
 
@@ -113,6 +134,107 @@ class TestRx7800XtInvariants(unittest.TestCase):
         text = BLUEPRINT_PATH.read_text(encoding="utf-8")
         for token in ("14,848 MiB", "25.50 GiB", "STRATA_HC_Q8=0", "STRATA_HIP_GRAPH=0", "31 JPY/kWh"):
             self.assertIn(token, text, f"Blueprint missing invariant: {token}")
+
+    def test_all_ten_patches_valid_and_zero_touch_split_inkling2(self) -> None:
+        patches = sorted((TOOLS_DIR / "patches").glob("*.patch"))
+        self.assertEqual(len(patches), 10, f"Expected 10 patches, found {[p.name for p in patches]}")
+        self.assertEqual({p.name for p in patches}, EXPECTED_PATCHES)
+
+        for forbidden in FORBIDDEN_PREFIXES:
+            self.assertFalse((ROOT / forbidden.rstrip("/")).exists(), f"Zero-touch violation: {forbidden}")
+
+        hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+        for patch in patches:
+            lines = patch.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(l.startswith("--- ") for l in lines), f"{patch.name} missing ---")
+            self.assertTrue(any(l.startswith("+++ ") for l in lines), f"{patch.name} missing +++")
+            self.assertTrue(any(hunk_re.match(l) for l in lines), f"{patch.name} missing @@ hunk")
+
+            proc = subprocess.run(["git", "apply", "--numstat", str(patch)], cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"{patch.name} git apply --numstat failed: {proc.stderr}")
+
+            touched = [r.split("\t", 2)[2] for r in proc.stdout.splitlines() if len(r.split("\t", 2)) == 3]
+            for line in lines:
+                if line.startswith(("--- ", "+++ ")):
+                    raw = line[4:].split("\t", 1)[0].strip()
+                    if raw != "/dev/null":
+                        touched.append(re.sub(r"^(?:a/|b/|\./)+", "", raw))
+                elif line.startswith("diff --git "):
+                    for tok in line.split()[2:4]:
+                        touched.append(re.sub(r"^(?:a/|b/|\./)+", "", tok))
+                elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                    raw = line.split(" ", 2)[2].strip()
+                    touched.append(re.sub(r"^(?:a/|b/|\./)+", "", raw))
+
+            self.assertTrue(touched, f"{patch.name} touched zero files")
+            for target in set(touched):
+                norm = target.lstrip("./")
+                self.assertNotIn("..", PurePosixPath(norm).parts, f"{patch.name} path traversal: {norm}")
+                for forbidden in FORBIDDEN_PREFIXES:
+                    self.assertFalse(
+                        norm == forbidden.rstrip("/") or norm.startswith(forbidden),
+                        f"{patch.name} touches forbidden path '{norm}'",
+                    )
+
+    def test_i18n_ja_en_parity(self) -> None:
+        ja_path = ROOT / "app" / "host" / "src" / "locales" / "rx7800xt-ja.json"
+        en_path = ROOT / "app" / "host" / "src" / "locales" / "rx7800xt-en.json"
+        ja = json.loads(ja_path.read_text(encoding="utf-8"))
+        en = json.loads(en_path.read_text(encoding="utf-8"))
+
+        def flatten(obj: object, prefix: str = "") -> dict[str, object]:
+            out: dict[str, object] = {}
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    key = f"{prefix}.{k}" if prefix else k
+                    if isinstance(v, dict):
+                        out.update(flatten(v, key))
+                    else:
+                        out[key] = v
+            return out
+
+        ja_flat = flatten(ja)
+        en_flat = flatten(en)
+        self.assertEqual(set(ja_flat), set(en_flat), "JA/EN locale key mismatch")
+        placeholder_re = re.compile(r"\{\{?[^{}]+\}?\}")
+        for key in sorted(ja_flat):
+            jv, ev = ja_flat[key], en_flat[key]
+            self.assertIs(type(jv), type(ev), f"Type mismatch for '{key}'")
+            if isinstance(jv, str):
+                self.assertTrue(jv.strip() and ev.strip(), f"Empty translation for '{key}'")
+                self.assertEqual(
+                    sorted(placeholder_re.findall(jv)),
+                    sorted(placeholder_re.findall(ev)),
+                    f"Placeholder mismatch for '{key}'",
+                )
+
+    def test_ci_workflow_and_ps1_cover_required_gates(self) -> None:
+        yml = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        ps1 = CI_PS1_PATH.read_text(encoding="utf-8")
+        for body, label in ((yml, "rx7800xt-invariants.yml"), (ps1, "ci_phase0_invariants.ps1")):
+            for token in (
+                "unittest",
+                "tests/*.test.mjs",
+                "rx7800xt-ja.json",
+                "rx7800xt-en.json",
+                "engine/src/split/",
+                "engine/src/inkling2/",
+                "rx7800xt_empty0229_think_fence.patch",
+                "v0.2.29",
+                "audit_shared_align.py",
+            ):
+                self.assertIn(token, body, f"{label} missing required CI check token: {token}")
+            for patch_name in EXPECTED_PATCHES:
+                self.assertIn(patch_name, body, f"{label} missing patch in 10-patch manifest: {patch_name}")
+
+    def test_round25_build_and_launcher_invariants(self) -> None:
+        bat = (TOOLS_DIR / "BUILD-CUSTOM-APP.bat").read_text(encoding="utf-8")
+        for token in ("-march=znver5", "-DSTRATA_PORTABLE=OFF", "-DSTRATA_BUILD_TESTS=OFF", "-DCMAKE_HIP_ARCHITECTURES=gfx1101"):
+            self.assertIn(token, bat, f"BUILD-CUSTOM-APP.bat missing {token}")
+        for name in ("BUILD-CUSTOM-APP.bat", "SYNC-UPSTREAM-RX7800XT.ps1", "strata_launch_rx7800xt.ps1", "strata_launch_qwen4_balanced.ps1"):
+            text = (TOOLS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("STRATA_RDNA23_SPEC", text, f"{name} missing STRATA_RDNA23_SPEC unset")
+            self.assertIn("STRATA_DRIVE_TEMP", text, f"{name} missing STRATA_DRIVE_TEMP unset")
 
 
 if __name__ == "__main__":

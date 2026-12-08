@@ -30,6 +30,9 @@ class TestAuditSharedAlign(unittest.TestCase):
             __shared__ __align__(16) float smem[256];
             alignas(16) __shared__ int idx[64];
             __shared__ int s_x[16][8] __attribute__((aligned(16)));
+            __shared__ STRATA_SHARED_ALIGN16 half s_h[64];
+            STRATA_SHARED_ALIGN16 __shared__ uint8_t s_u[128];
+            __shared__ float4 s_vec[32];
             float4 v = reinterpret_cast<float4*>(smem)[0];
         }
         """
@@ -48,6 +51,23 @@ class TestAuditSharedAlign(unittest.TestCase):
         f2 = ASA.audit_source_text(src_p2, filename="other.cu")
         self.assertEqual(f2[0].severity, "P2")
 
+    def test_underaligned_comments_and_static_linkage(self) -> None:
+        src = """
+        // __shared__ float commented_out[16];
+        /*
+         * __shared__ float block_commented[32];
+         */
+        __global__ void k() {
+            __shared__ __align__(8) float too_small[64];
+            static __shared__ int s_static[16];
+            float4 x = make_float4(0, 0, 0, 0);
+        }
+        """
+        findings = ASA.audit_source_text(src, filename="qsa_select.cu")
+        self.assertEqual([f.symbol for f in findings], ["too_small", "s_static"])
+        self.assertEqual([f.line for f in findings], [7, 8])
+        self.assertTrue(findings[1].suggestion.startswith("static __shared__ __align__(16)"))
+
     def test_tier0_filter_and_cli_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -60,6 +80,10 @@ class TestAuditSharedAlign(unittest.TestCase):
 
             self.assertEqual(ASA.main([str(root), "--tier0", "--fail-on", "P0", "--json"]), 1)
             self.assertEqual(ASA.main([str(root), "--tier0", "--fail-on", "none", "--json"]), 0)
+
+            (root / "p2_only.cu").write_text("__shared__ int c[16];\n", encoding="utf-8")
+            self.assertEqual(ASA.main([str(root / "p2_only.cu"), "--fail-on", "P1", "--json"]), 0)
+            self.assertEqual(ASA.main([str(root / "p2_only.cu"), "--fail-on", "P2", "--json"]), 1)
 
 
 if __name__ == "__main__":

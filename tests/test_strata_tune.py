@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,98 @@ class TestStrataTune(unittest.TestCase):
             with self.assertRaises(TUNE.OneLeverViolationError):
                 TUNE.promote_lever(layout, lever="invalid_lever", new_lever_value={})
 
+    def test_v0229_mtp_sidecar_kld_energy_and_wddm_invariants(self) -> None:
+        self.assertEqual(TUNE.VRAM_CAP_GIB, 14.50)
+        self.assertEqual(TUNE.RAM_CAP_GIB, 25.50)
+        self.assertEqual(TUNE.VRAM_CAP_MIB, 14848.0)
+        self.assertEqual(TUNE.RAM_CAP_MIB, 26112.0)
+        self.assertEqual(TUNE.DEFAULT_JPY_PER_KWH, 31.0)
+        self.assertEqual(TUNE.TARGET_GFX, "gfx1101")
+
+        # Dec-7 MTP sidecar passes; Dec-4 superseded SHA fails
+        self.assertEqual(
+            TUNE.validate_mtp_sidecar(TUNE.MTP_SIDECAR_FILENAME, sha256=TUNE.MTP_SIDECAR_DEC7_SHA256),
+            [],
+        )
+        dec4_viols = TUNE.validate_mtp_sidecar(TUNE.MTP_SIDECAR_FILENAME, sha256=TUNE.MTP_SIDECAR_DEC4_SHA256)
+        self.assertTrue(any("Dec-4" in v for v in dec4_viols))
+
+        # 31 JPY/kWh energy efficiency calculation
+        eff = TUNE.compute_energy_efficiency(143.7, gpu_w=145.0, cpu_w=20.0)
+        self.assertAlmostEqual(eff["wall_power_w"], 222.2222, places=3)
+        self.assertAlmostEqual(eff["jpy_per_1m_tok"], 13.316, places=2)
+        self.assertAlmostEqual(eff["tok_per_kwh"], (143.7 * 3_600_000.0) / 222.2222222, places=1)
+
+        # WDDM 0-SSD + Base_W9 KLD invariants
+        self.assertEqual(
+            TUNE.validate_rx7800xt_invariants({
+                "gfx": "gfx1101",
+                "vram_mib": 14848.0,
+                "ram_mib": 26112.0,
+                "shared_vram_mib": 0.0,
+                "pagefile_bytes": 0,
+                "io_read_bytes": 0,
+                "kld_baseline": "base_w9",
+                "kld_mean": 0.001,
+                "kld_p999": 0.15,
+                "kld_top1_match": 0.995,
+                "sdma_mbs": 6000.0,
+                "mtp_sidecar": TUNE.MTP_SIDECAR_FILENAME,
+                "mtp_sidecar_sha256": TUNE.MTP_SIDECAR_DEC7_SHA256,
+            }),
+            [],
+        )
+        bad_inv = TUNE.validate_rx7800xt_invariants({
+            "gfx": "gfx1100",
+            "vram_mib": 14900.0,
+            "ram_mib": 26200.0,
+            "shared_vram_mib": 64.0,
+            "pagefile_bytes": 1,
+            "io_read_bytes": 1,
+            "kld_baseline": "other",
+            "kld_mean": 0.002,
+        })
+        self.assertGreaterEqual(len(bad_inv), 7)
+
+        # Session prunes Dec-4 MTP sidecar & computes 31 JPY/kWh jpy_per_1m when missing
+        with tempfile.TemporaryDirectory() as td:
+            layout = TUNE.StateLayout(Path(td) / "state", Path(td) / "LEDGER.md")
+            cands = [
+                {"mtp_sidecar": TUNE.MTP_SIDECAR_FILENAME, "mtp_sidecar_sha256": TUNE.MTP_SIDECAR_DEC4_SHA256},
+                {"mtp_sidecar": TUNE.MTP_SIDECAR_FILENAME, "mtp_sidecar_sha256": TUNE.MTP_SIDECAR_DEC7_SHA256},
+            ]
+            res = TUNE.run_tuning_session(
+                layout,
+                minutes=1,
+                candidates=cands,
+                evaluator=lambda _c: {
+                    "ja_toks": 143.7,
+                    "code_toks": 185.0,
+                    "p16k_toks": 4300.0,
+                    "gpu_w": 145.0,
+                    "cpu_w": 20.0,
+                    "vram_mib": 14100.0,
+                    "ram_mib": 21500.0,
+                    "kld_mean": 0.0005,
+                },
+                lever="spec_stack",
+            )
+            self.assertEqual(res["pruned"], 1)
+            self.assertEqual(res["completed"], 1)
+            conn = sqlite3.connect(str(layout.state_db))
+            try:
+                jpy_row = conn.execute("SELECT jpy_per_1m FROM trials WHERE status = 'COMPLETE'").fetchone()
+            finally:
+                conn.close()
+            self.assertAlmostEqual(jpy_row[0], 13.316, places=2)
+
+            with self.assertRaises(TUNE.GuardrailViolationError):
+                TUNE.promote_lever(
+                    layout,
+                    lever="spec_stack",
+                    new_lever_value={"mtp_sidecar": TUNE.MTP_SIDECAR_FILENAME, "mtp_sidecar_sha256": TUNE.MTP_SIDECAR_DEC4_SHA256},
+                )
+
     def test_strp_v1_roundtrip_qwen4_size_and_p0_defaults(self) -> None:
         self.assertEqual(TUNE.STRP_QWEN4_BYTES, 81944)
         self.assertIn("210w", TUNE.POWER_PRESETS)
@@ -81,6 +174,8 @@ class TestStrataTune(unittest.TestCase):
         self.assertEqual(rf["STRATA_HIP_VMM"], "0")
         self.assertEqual(rf["STRATA_VERIFY_ASYNC_LAUNCH"], "0")
         self.assertEqual(rf["PAL_DISABLE_SDMA"], "1")
+        self.assertEqual(prof["levers"]["spec_stack"]["mtp_sidecar"], TUNE.MTP_SIDECAR_FILENAME)
+        self.assertEqual(prof["levers"]["spec_stack"]["mtp_sidecar_sha256"], TUNE.MTP_SIDECAR_DEC7_SHA256)
 
         # Full 40x256 Qwen4 STRP v1 binary write & read
         entries = [(l, e, float(1000 - e)) for l in range(40) for e in range(256)]
