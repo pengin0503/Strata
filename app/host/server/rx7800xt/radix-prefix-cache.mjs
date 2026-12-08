@@ -24,6 +24,22 @@ export const DEFAULT_MAX_CACHED_TOKENS = 262_144; // 256K context target
 export const DEFAULT_SNAP_MIN_TOKENS = 32_768;
 export const DEFAULT_SNAP_MAX_INDEX_ENTRIES = 256;
 export const DEFAULT_SNAP_MAX_DISK_BYTES = 8 * 1024 ** 3; // 8 GiB strict LRU quota
+export const DEFAULT_COMPACTOR_MAX_ENTRIES = 2048;
+export const DEFAULT_MAX_SESSIONS = 1024;
+export const DEFAULT_MAX_VIOLATIONS_PER_SESSION = 64;
+export const DEFAULT_MAX_PARTIAL_TAILS_PER_NODE = 32;
+
+function parsePositiveInt(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.floor(n);
+}
+
+function parseNonNegativeInt(value, fallback = 0) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n);
+}
 
 const DEFAULT_VOLATILE_BLOCK_PATTERNS = Object.freeze([
   /<environment_details\b[^>]*>[\s\S]*?<\/environment_details>\n?/gi,
@@ -58,30 +74,49 @@ function resolveEnvFingerprintString(envFingerprint) {
  * Recursively sorts object keys lexicographically and serializes to canonical JSON.
  * Handles arrays deterministically; optionally sorts JSON-Schema `required` string arrays.
  */
-export function canonicalizeValue(value, { sortSchemaRequired = true, parentKey = '' } = {}) {
+export function canonicalizeValue(
+  value,
+  { sortSchemaRequired = true, parentKey = '', _seen = null } = {},
+) {
   if (value === null || value === undefined) return value;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
   if (typeof value !== 'object') return value;
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
 
-  if (Array.isArray(value)) {
-    const mapped = value.map((item) => canonicalizeValue(item, { sortSchemaRequired }));
-    if (
-      sortSchemaRequired &&
-      parentKey === 'required' &&
-      mapped.every((item) => typeof item === 'string')
-    ) {
-      return [...mapped].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const seen = _seen ?? new WeakSet();
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+
+  try {
+    if (Array.isArray(value)) {
+      const mapped = value.map((item) =>
+        canonicalizeValue(item, { sortSchemaRequired, _seen: seen }),
+      );
+      if (
+        sortSchemaRequired &&
+        parentKey === 'required' &&
+        mapped.every((item) => typeof item === 'string')
+      ) {
+        return [...mapped].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      }
+      return mapped;
     }
-    return mapped;
-  }
 
-  const sorted = {};
-  const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  for (const key of keys) {
-    const v = value[key];
-    if (v === undefined) continue;
-    sorted[key] = canonicalizeValue(v, { sortSchemaRequired, parentKey: key });
+    const sorted = {};
+    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const key of keys) {
+      const v = value[key];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      sorted[key] = canonicalizeValue(v, { sortSchemaRequired, parentKey: key, _seen: seen });
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
   }
-  return sorted;
 }
 
 export function canonicalJsonStringify(value, options = {}) {
@@ -141,18 +176,30 @@ export function canonicalizeTools(tools = []) {
  */
 export function extractAndDeferVolatileMetadata(text, { extraPatterns = [] } = {}) {
   const normalized = normalizeLineEndings(text);
-  const patterns = [...DEFAULT_VOLATILE_BLOCK_PATTERNS, ...extraPatterns];
   const extracted = [];
   let stable = normalized;
 
-  for (const pattern of patterns) {
-    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
-    const re = new RegExp(pattern.source, flags);
+  const applyPattern = (re) => {
+    re.lastIndex = 0;
     stable = stable.replace(re, (match) => {
       const trimmed = match.trim();
       if (trimmed.length > 0) extracted.push(trimmed);
       return '';
     });
+  };
+
+  for (let i = 0; i < DEFAULT_VOLATILE_BLOCK_PATTERNS.length; i++) {
+    applyPattern(DEFAULT_VOLATILE_BLOCK_PATTERNS[i]);
+  }
+
+  if (Array.isArray(extraPatterns) && extraPatterns.length > 0) {
+    for (const pattern of extraPatterns) {
+      if (!(pattern instanceof RegExp)) continue;
+      const re = pattern.flags.includes('g')
+        ? pattern
+        : new RegExp(pattern.source, `${pattern.flags}g`);
+      applyPattern(re);
+    }
   }
 
   // Collapse excess blank lines left behind by stripped volatile blocks deterministically.
@@ -218,7 +265,7 @@ export function toRadixUnits(tokens, chunkSize = DEFAULT_CHUNK_SIZE) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
     return { units: [], tailTokens: [] };
   }
-  const size = Math.max(1, Math.floor(Number(chunkSize) || 1));
+  const size = parsePositiveInt(chunkSize, DEFAULT_CHUNK_SIZE);
   if (size === 1) {
     return {
       units: tokens.map((tok) => ({ key: tok, tokenCount: 1 })),
@@ -259,13 +306,17 @@ export function compactToolOutputDeterministic(
   } = {},
 ) {
   const normalized = normalizeLineEndings(rawOutput);
-  const budget = Math.max(128, Math.floor(Number(maxChars) || 2048));
+  const budget = Math.max(128, parsePositiveInt(maxChars, 2048));
+  const safeHeadLines = parseNonNegativeInt(headLines, 12);
+  const safeTailLines = parseNonNegativeInt(tailLines, 12);
+  const safeMaxDiag = parseNonNegativeInt(maxDiagnosticLines, 24);
   if (normalized.length <= budget) {
+    const byteLen = Buffer.byteLength(normalized, 'utf8');
     return {
       text: normalized,
       truncated: false,
-      originalBytes: Buffer.byteLength(normalized, 'utf8'),
-      compactedBytes: Buffer.byteLength(normalized, 'utf8'),
+      originalBytes: byteLen,
+      compactedBytes: byteLen,
       sha256: sha256Hex(normalized),
     };
   }
@@ -273,19 +324,18 @@ export function compactToolOutputDeterministic(
   const lines = normalized.split('\n');
   const pickedIndices = new Set();
 
-  const headCount = Math.min(headLines, lines.length);
+  const headCount = Math.min(safeHeadLines, lines.length);
   for (let i = 0; i < headCount; i++) pickedIndices.add(i);
 
   let diagCount = 0;
-  for (let i = headCount; i < Math.max(headCount, lines.length - tailLines); i++) {
-    if (diagCount >= maxDiagnosticLines) break;
+  const tailStart = Math.max(headCount, lines.length - safeTailLines);
+  for (let i = headCount; i < tailStart; i++) {
+    if (diagCount >= safeMaxDiag) break;
     if (DIAGNOSTIC_LINE_RE.test(lines[i])) {
       pickedIndices.add(i);
       diagCount++;
     }
   }
-
-  const tailStart = Math.max(headCount, lines.length - tailLines);
   for (let i = tailStart; i < lines.length; i++) pickedIndices.add(i);
 
   const sortedIndices = Array.from(pickedIndices).sort((a, b) => a - b);
@@ -328,10 +378,13 @@ export function compactToolOutputDeterministic(
  */
 export class WriteOnceToolCompactor {
   constructor(defaultOptions = {}) {
-    this._defaultOptions = { ...defaultOptions };
+    const { maxEntries = DEFAULT_COMPACTOR_MAX_ENTRIES, ...rest } = defaultOptions || {};
+    this._defaultOptions = { ...rest };
+    this._maxEntries = parsePositiveInt(maxEntries, DEFAULT_COMPACTOR_MAX_ENTRIES);
     this._store = new Map();
     this._hits = 0;
     this._writes = 0;
+    this._evictions = 0;
     this._bytesSaved = 0;
   }
 
@@ -343,6 +396,8 @@ export class WriteOnceToolCompactor {
 
     const existing = this._store.get(storeKey);
     if (existing) {
+      this._store.delete(storeKey);
+      this._store.set(storeKey, existing);
       this._hits++;
       return {
         ...existing,
@@ -363,6 +418,13 @@ export class WriteOnceToolCompactor {
       compactedBytes: result.compactedBytes,
     });
 
+    while (this._store.size >= this._maxEntries) {
+      const oldestKey = this._store.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._store.delete(oldestKey);
+      this._evictions++;
+    }
+
     this._store.set(storeKey, record);
     this._writes++;
     this._bytesSaved += Math.max(0, record.originalBytes - record.compactedBytes);
@@ -374,7 +436,12 @@ export class WriteOnceToolCompactor {
   }
 
   get(key) {
-    return this._store.get(String(key ?? '')) ?? null;
+    const storeKey = String(key ?? '');
+    const existing = this._store.get(storeKey);
+    if (!existing) return null;
+    this._store.delete(storeKey);
+    this._store.set(storeKey, existing);
+    return existing;
   }
 
   has(key) {
@@ -391,8 +458,10 @@ export class WriteOnceToolCompactor {
   stats() {
     return {
       entries: this._store.size,
+      maxEntries: this._maxEntries,
       writes: this._writes,
       writeOnceHits: this._hits,
+      evictions: this._evictions,
       bytesSaved: this._bytesSaved,
     };
   }
@@ -403,9 +472,19 @@ export class WriteOnceToolCompactor {
  * (preventing Qwen4 Jinja template `"Reasoning effort is set to <level>"` prefix invalidation).
  */
 export class SessionPrefixGuard {
-  constructor({ throwOnViolation = false, defaultReasoningEffort = 'high' } = {}) {
+  constructor({
+    throwOnViolation = false,
+    defaultReasoningEffort = 'high',
+    maxSessions = DEFAULT_MAX_SESSIONS,
+    maxViolationsPerSession = DEFAULT_MAX_VIOLATIONS_PER_SESSION,
+  } = {}) {
     this._throwOnViolation = Boolean(throwOnViolation);
     this._defaultReasoningEffort = String(defaultReasoningEffort).trim().toLowerCase() || 'high';
+    this._maxSessions = parsePositiveInt(maxSessions, DEFAULT_MAX_SESSIONS);
+    this._maxViolationsPerSession = parsePositiveInt(
+      maxViolationsPerSession,
+      DEFAULT_MAX_VIOLATIONS_PER_SESSION,
+    );
     this._sessions = new Map();
     this._preserveThinkingEnforcedCount = 0;
     this._blockedReasoningEffortChanges = 0;
@@ -414,7 +493,15 @@ export class SessionPrefixGuard {
   enforce(sessionId, payload = {}) {
     const sid = String(sessionId ?? 'default').trim() || 'default';
     let session = this._sessions.get(sid);
-    if (!session) {
+    if (session) {
+      this._sessions.delete(sid);
+      this._sessions.set(sid, session);
+    } else {
+      while (this._sessions.size >= this._maxSessions) {
+        const oldestSid = this._sessions.keys().next().value;
+        if (oldestSid === undefined) break;
+        this._sessions.delete(oldestSid);
+      }
       session = {
         sessionId: sid,
         lockedReasoningEffort: null,
@@ -472,6 +559,9 @@ export class SessionPrefixGuard {
         requested: requestedEffort,
       };
       violations.push(violation);
+      if (session.violations.length >= this._maxViolationsPerSession) {
+        session.violations.shift();
+      }
       session.violations.push(violation);
       out.reasoning_effort = session.lockedReasoningEffort;
 
@@ -556,10 +646,12 @@ export class RadixNode {
   }
 }
 
-function commonTokenPrefixLength(a, b) {
-  const limit = Math.min(a.length, b.length);
+function commonTokenPrefixLength(a, b, bOffset = 0) {
+  const bLen = b.length - bOffset;
+  if (bLen <= 0) return 0;
+  const limit = Math.min(a.length, bLen);
   let i = 0;
-  while (i < limit && a[i] === b[i]) i++;
+  while (i < limit && a[i] === b[bOffset + i]) i++;
   return i;
 }
 
@@ -578,9 +670,14 @@ export class RadixTree {
   constructor({
     maxCachedTokens = DEFAULT_MAX_CACHED_TOKENS,
     chunkSize = DEFAULT_CHUNK_SIZE,
+    maxPartialTailsPerNode = DEFAULT_MAX_PARTIAL_TAILS_PER_NODE,
   } = {}) {
-    this.maxCachedTokens = Math.max(1, Math.floor(Number(maxCachedTokens) || DEFAULT_MAX_CACHED_TOKENS));
-    this.chunkSize = Math.max(1, Math.floor(Number(chunkSize) || DEFAULT_CHUNK_SIZE));
+    this.maxCachedTokens = parsePositiveInt(maxCachedTokens, DEFAULT_MAX_CACHED_TOKENS);
+    this.chunkSize = parsePositiveInt(chunkSize, DEFAULT_CHUNK_SIZE);
+    this.maxPartialTailsPerNode = parsePositiveInt(
+      maxPartialTailsPerNode,
+      DEFAULT_MAX_PARTIAL_TAILS_PER_NODE,
+    );
     this._nextNodeId = 1;
     this._tick = 0;
     this.root = new RadixNode({ id: 0, parent: null, units: [], lastAccessTick: 0 });
@@ -617,13 +714,13 @@ export class RadixTree {
     return { units, tailTokens, rawTokens: tokensOrUnits };
   }
 
-  _matchPartialTail(node, remainingRawTokens) {
-    if (!remainingRawTokens || remainingRawTokens.length === 0 || node.partialTails.length === 0) {
+  _matchPartialTail(node, rawTokens, startOffset = 0) {
+    if (!rawTokens || startOffset >= rawTokens.length || node.partialTails.length === 0) {
       return 0;
     }
     let best = 0;
-    for (const storedTail of node.partialTails) {
-      const m = commonTokenPrefixLength(storedTail, remainingRawTokens);
+    for (let i = 0; i < node.partialTails.length; i++) {
+      const m = commonTokenPrefixLength(node.partialTails[i], rawTokens, startOffset);
       if (m > best) best = m;
     }
     return best;
@@ -652,6 +749,14 @@ export class RadixTree {
     if (extendIdx >= 0) {
       node.partialTails[extendIdx] = [...tailTokens];
     } else {
+      if (node.partialTails.length >= this.maxPartialTailsPerNode) {
+        const evicted = node.partialTails.shift();
+        if (evicted && evicted.length > 0) {
+          const drop = Math.min(node.partialTailTokens, evicted.length);
+          node.partialTailTokens -= drop;
+          this.totalCachedTokens = Math.max(0, this.totalCachedTokens - drop);
+        }
+      }
       node.partialTails.push([...tailTokens]);
     }
 
@@ -727,7 +832,7 @@ export class RadixTree {
       matchedTokens < totalTokens &&
       (current === this.root || matchedEdgeOffset === current.units.length)
     ) {
-      const tailMatch = this._matchPartialTail(current, rawTokens.slice(matchedTokens));
+      const tailMatch = this._matchPartialTail(current, rawTokens, matchedTokens);
       matchedTokens += tailMatch;
     }
 
@@ -944,14 +1049,28 @@ export class RadixTree {
   }
 
   /**
-   * Evicts the single least-recently-used evictable leaf node.
+   * Evicts the single least-recently-used evictable leaf node in O(N) without sorting.
    */
   evictOneLeaf(excludeNode = null) {
-    const candidates = this._collectEvictableLeaves(excludeNode);
-    if (candidates.length === 0) return null;
-
-    candidates.sort((a, b) => (a.lastAccessTick - b.lastAccessTick) || (a.id - b.id));
-    const victim = candidates[0];
+    let victim = null;
+    const stack = [this.root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node !== excludeNode && node.isEvictableLeaf) {
+        if (
+          victim === null ||
+          node.lastAccessTick < victim.lastAccessTick ||
+          (node.lastAccessTick === victim.lastAccessTick && node.id < victim.id)
+        ) {
+          victim = node;
+        }
+        continue;
+      }
+      for (const child of node.children.values()) {
+        stack.push(child);
+      }
+    }
+    if (victim === null) return null;
     const parent = victim.parent;
     if (parent) {
       parent.children.delete(victim.units[0].key);
@@ -971,7 +1090,8 @@ export class RadixTree {
    * have been reclaimed or no evictable leaves remain.
    */
   evict(tokensToFree, { excludeNode = null } = {}) {
-    const target = Math.max(0, Math.floor(Number(tokensToFree) || 0));
+    const raw = Number(tokensToFree);
+    const target = Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : (raw === Infinity ? Infinity : 0);
     let freedTokens = 0;
     let freedNodes = 0;
     const victims = [];
@@ -1045,9 +1165,9 @@ export class StrataSnapPromotionFilter {
     maxDiskBytes = DEFAULT_SNAP_MAX_DISK_BYTES,
     snapDir = '.strata-snap',
   } = {}) {
-    this.minTokens = Math.max(1, Math.floor(Number(minTokens) || DEFAULT_SNAP_MIN_TOKENS));
-    this.maxIndexEntries = Math.max(1, Math.floor(Number(maxIndexEntries) || DEFAULT_SNAP_MAX_INDEX_ENTRIES));
-    this.maxDiskBytes = Math.max(1, Math.floor(Number(maxDiskBytes) || DEFAULT_SNAP_MAX_DISK_BYTES));
+    this.minTokens = parsePositiveInt(minTokens, DEFAULT_SNAP_MIN_TOKENS);
+    this.maxIndexEntries = parsePositiveInt(maxIndexEntries, DEFAULT_SNAP_MAX_INDEX_ENTRIES);
+    this.maxDiskBytes = parsePositiveInt(maxDiskBytes, DEFAULT_SNAP_MAX_DISK_BYTES);
     this.snapDir = String(snapDir || '.strata-snap');
 
     this._entries = new Map(); // compositeKey -> entry
@@ -1070,7 +1190,7 @@ export class StrataSnapPromotionFilter {
     sessionId = null,
   }) {
     const fp = resolveEnvFingerprintString(envFingerprint);
-    const tokens = Math.max(0, Math.floor(Number(tokenCount) || 0));
+    const tokens = parseNonNegativeInt(tokenCount, 0);
     if (tokens < this.minTokens) {
       return {
         eligible: false,
@@ -1130,7 +1250,9 @@ export class StrataSnapPromotionFilter {
     let evictedSnaps = [];
 
     if (!entry.promoted && entry.hits >= 2) {
-      const bytesToAllocate = Math.max(0, Math.floor(Number(estimatedSnapBytes) || 0));
+      const rawBytes = Number(estimatedSnapBytes);
+      const bytesToAllocate =
+        rawBytes === Infinity ? Infinity : parseNonNegativeInt(estimatedSnapBytes, 0);
       if (bytesToAllocate > this.maxDiskBytes) {
         return {
           eligible: true,
@@ -1195,8 +1317,9 @@ export class StrataSnapPromotionFilter {
   }
 
   enforceDiskQuota(incomingBytes = 0, excludeKey = null) {
+    const safeIncoming = parseNonNegativeInt(incomingBytes, 0);
     const evicted = [];
-    while (this._diskUsedBytes + incomingBytes > this.maxDiskBytes) {
+    while (this._diskUsedBytes + safeIncoming > this.maxDiskBytes) {
       let oldestPromoted = null;
       for (const entry of this._entries.values()) {
         if (entry.key === excludeKey || !entry.promoted) continue;
@@ -1256,12 +1379,18 @@ export class StrataSnapPromotionFilter {
     const entries = Array.isArray(data?.entries) ? data.entries.slice(0, this.maxIndexEntries) : [];
     for (const e of entries) {
       if (!e || typeof e.key !== 'string') continue;
-      const copy = { ...e };
+      const copy = {
+        ...e,
+        hits: parseNonNegativeInt(e.hits, 0),
+        tokenCount: parseNonNegativeInt(e.tokenCount, 0),
+        snapBytes: parseNonNegativeInt(e.snapBytes, 0),
+        lastAccessTick: parseNonNegativeInt(e.lastAccessTick, 0),
+      };
       this._entries.set(copy.key, copy);
-      if (copy.promoted && Number.isFinite(copy.snapBytes)) {
-        this._diskUsedBytes += Math.max(0, copy.snapBytes);
+      if (copy.promoted && copy.snapBytes > 0) {
+        this._diskUsedBytes += copy.snapBytes;
       }
-      if (Number.isFinite(copy.lastAccessTick) && copy.lastAccessTick > this._tick) {
+      if (copy.lastAccessTick > this._tick) {
         this._tick = copy.lastAccessTick;
       }
     }
@@ -1443,8 +1572,10 @@ export class RadixPrefixCache {
     defaultReasoningEffort = 'high',
     toolCompactionOptions = {},
     extraVolatilePatterns = [],
+    maxSessions = DEFAULT_MAX_SESSIONS,
   } = {}) {
     this.envFingerprint = resolveEnvFingerprintString(envFingerprint);
+    this._maxSessions = parsePositiveInt(maxSessions, DEFAULT_MAX_SESSIONS);
     this.tree = new RadixTree({ maxCachedTokens, chunkSize });
     this.snapFilter = new StrataSnapPromotionFilter({
       minTokens: snapMinTokens,
@@ -1456,6 +1587,7 @@ export class RadixPrefixCache {
     this.sessionGuard = new SessionPrefixGuard({
       throwOnViolation: throwOnGuardViolation,
       defaultReasoningEffort,
+      maxSessions: this._maxSessions,
     });
     this._extraVolatilePatterns = extraVolatilePatterns;
 
@@ -1538,6 +1670,15 @@ export class RadixPrefixCache {
       },
     });
 
+    if (this._sessionLastTokens.has(sid)) {
+      this._sessionLastTokens.delete(sid);
+    } else {
+      while (this._sessionLastTokens.size >= this._maxSessions) {
+        const oldestSid = this._sessionLastTokens.keys().next().value;
+        if (oldestSid === undefined) break;
+        this._sessionLastTokens.delete(oldestSid);
+      }
+    }
     this._sessionLastTokens.set(sid, {
       tokenLength: tokens.length,
       systemHash: normalized.systemPromptHash,
@@ -1569,9 +1710,15 @@ export class RadixPrefixCache {
       cacheBusted,
       missReason,
       snapDecision,
-      release: () => {
-        if (lock) this.tree.release(insertRes.node);
-      },
+      release: (() => {
+        let released = false;
+        return () => {
+          if (lock && !released) {
+            released = true;
+            this.tree.release(insertRes.node);
+          }
+        };
+      })(),
     };
   }
 
