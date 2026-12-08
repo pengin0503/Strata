@@ -22,7 +22,7 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import zlib
 
 BASELINE_JA_TOKS = 126.42
@@ -61,12 +61,45 @@ POWER_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+P0_UNSET_ENV_KEYS: tuple[str, ...] = (
+    "GPU_MAX_HW_QUEUES",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "STRATA_RDNA23_NO_PLE_MMAP",
+    "STRATA_RDNA23_SPEC",
+)
+P0_REQUIRED_ENV_VALUES: dict[str, str] = {
+    "STRATA_HC_Q8": "0",
+    "STRATA_HIP_GRAPH": "0",
+    "STRATA_HIP_VMM": "0",
+    "STRATA_VERIFY_ASYNC_LAUNCH": "0",
+    "PAL_DISABLE_SDMA": "1",
+}
+
+
 class RebootRequiredError(RuntimeError):
     pass
 
 
 class OneLeverViolationError(RuntimeError):
     pass
+
+
+class GuardrailViolationError(RuntimeError):
+    pass
+
+
+def validate_runtime_flags(flags: Mapping[str, Any]) -> list[str]:
+    """Return Round 24/25 P0 guardrail violations for a runtime_flags dict."""
+    violations: list[str] = []
+    for key in P0_UNSET_ENV_KEYS:
+        val = flags.get(key)
+        if val is not None and str(val).strip() != "":
+            hint = " (prevents silent --spec-min-p clamp to 0.20)" if key == "STRATA_RDNA23_SPEC" else ""
+            violations.append(f"{key}={val!r} must remain unset{hint}")
+    for key, req in P0_REQUIRED_ENV_VALUES.items():
+        if key in flags and str(flags[key]) != req:
+            violations.append(f"{key}={flags[key]!r} must be {req!r}")
+    return violations
 
 
 @dataclass(frozen=True)
@@ -377,6 +410,15 @@ def run_tuning_session(
             pjson = json.dumps(cand, sort_keys=True)
             if pjson in already:
                 continue
+            guard_violations = validate_runtime_flags(cand)
+            if guard_violations:
+                pruned += 1
+                conn.execute(
+                    "INSERT INTO trials(lever, params_json, status, s_40_40_20, jpy_per_1m, reason, created_at) VALUES(?,?,?,?,?,?,?)",
+                    (lever, pjson, "PRUNED", 0.0, 0.0, "p0_guardrail:" + "; ".join(guard_violations), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                )
+                conn.commit()
+                continue
             res = evaluator(cand)
             s = compute_s_40_40_20(res["ja_toks"], res["code_toks"], res["p16k_toks"])
             breach = (
@@ -407,6 +449,10 @@ def run_tuning_session(
 def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str, Any], note: str = "") -> dict[str, Any]:
     if lever not in VALID_LEVERS:
         raise OneLeverViolationError(f"Invalid lever {lever!r}; must be one of {VALID_LEVERS}")
+    if lever == "runtime_flags":
+        guard_violations = validate_runtime_flags(new_lever_value)
+        if guard_violations:
+            raise GuardrailViolationError("Refusing to promote P0 guardrail violation: " + "; ".join(guard_violations))
     layout.check_reboot_sentinel()
     layout.ensure_dirs()
     profile = json.loads(layout.active_json.read_text(encoding="utf-8")) if layout.active_json.exists() else default_active_profile()

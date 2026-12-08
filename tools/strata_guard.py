@@ -6,6 +6,8 @@ Subcommands:
   audit-spills  Parse llvm-readelf --notes NT_AMDGPU_METADATA YAML for gfx1101 spills/VGPRs.
   watch         Evaluate HWiNFO64 CSV rows or JSON health snapshots against the 4-state ladder.
   rollback      Atomically swap ACTIVE.json from LAST_KNOWN_GOOD.json or v000_golden_base_w9.
+  audit-args    Audit strata / strata-q4-lite CLI flags for Round 25 0-SSD & MTP invariants.
+  batch-ram     Estimate B>=1 host RAM using Round 25 Track 10's (1 + B) session formula.
 
 Python 3.11+ standard library only; cross-platform testable on Linux and Windows 11.
 """
@@ -34,6 +36,20 @@ DEFAULT_RAM_LIMIT_MIB: float = 26112.0    # 25.50 GiB host RAM ceiling
 DEFAULT_SDMA_MIN_MBPS: float = 6000.0
 DEFAULT_MAX_VGPR: int = 128
 DEFAULT_TARGET_ARCH: str = "gfx1101"
+DEFAULT_RAM_LIMIT_GIB: float = DEFAULT_RAM_LIMIT_MIB / 1024.0  # 25.50 GiB
+
+# Round 25 P0 CLI & B=2 0-SSD guardrails
+DEFAULT_CONVERSATION_SPILL_MIB: int = 0
+DEFAULT_PLE_IO_MODE: str = "ram"
+MIN_CONVERSATION_CACHE_FREE_MIB: int = 6656
+Q4_LITE_MTP_VOCAB_REQUIRED: int = 0
+Q4_LITE_MTP_CONF_MAX: float = 0.35
+
+QWEN4_GLOBAL_KV_LAYERS: int = 10
+QWEN4_GLOBAL_KV_HEADS: int = 2
+QWEN4_GLOBAL_HEAD_DIM: int = 256
+GDN_STATE_MIB_PER_SESSION: float = 62.81
+DEFAULT_BATCH_BASE_RAM_GIB: float = 18.0
 
 SHARED_YELLOW_MIB: float = 32.0
 SHARED_ORANGE_MIB: float = 64.0
@@ -97,6 +113,43 @@ class PreflightReport:
             "sentinel_path": self.sentinel_path,
             "checks": [dataclasses.asdict(c) for c in self.checks],
         }
+
+
+@dataclass
+class LaunchArgsAuditReport:
+    ok: bool
+    binary_kind: str
+    checks: list[CheckResult]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "binary_kind": self.binary_kind,
+            "checks": [dataclasses.asdict(c) for c in self.checks],
+        }
+
+
+@dataclass(frozen=True)
+class BatchRamBudgetReport:
+    ok: bool
+    status: str  # "PASS" | "FAIL"
+    ctx_k: float
+    kv_bits: float
+    batch_size: int
+    sessions: int
+    base_ram_gib: float
+    kv_per_session_gib: float
+    gdn_state_per_session_gib: float
+    total_ram_gib: float
+    ram_limit_gib: float
+    headroom_gib: float
+    requires_4bit_kv: bool
+    required_env: dict[str, str]
+    reasons: tuple[str, ...]
+    requirements: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
 
 
 @dataclass(frozen=True)
@@ -318,6 +371,17 @@ def run_preflight(
 
     no_ple_mmap = env_map.get("STRATA_RDNA23_NO_PLE_MMAP")
     checks.append(CheckResult("STRATA_RDNA23_NO_PLE_MMAP", "PASS" if not no_ple_mmap else "FAIL", f"STRATA_RDNA23_NO_PLE_MMAP={no_ple_mmap!r} (must be unset to avoid SSD fallback)", no_ple_mmap, "unset"))
+
+    rdna23_spec = env_map.get("STRATA_RDNA23_SPEC")
+    checks.append(
+        CheckResult(
+            "STRATA_RDNA23_SPEC",
+            "PASS" if not (rdna23_spec and rdna23_spec.strip()) else "FAIL",
+            f"STRATA_RDNA23_SPEC={rdna23_spec!r} (must be unset to prevent silent --spec-min-p clamp to 0.20)",
+            rdna23_spec,
+            "unset",
+        )
+    )
 
     hsa_ovr = env_map.get("HSA_OVERRIDE_GFX_VERSION")
     checks.append(CheckResult("HSA_OVERRIDE_GFX_VERSION", "PASS" if not hsa_ovr else "FAIL", f"HSA_OVERRIDE_GFX_VERSION={hsa_ovr!r} (must be unset)", hsa_ovr, "unset"))
@@ -638,6 +702,164 @@ def run_rollback(profiles_dir: Path, *, target: str = "lkg") -> RollbackResult:
     )
 
 
+def _normalize_binary_kind(binary_kind: str) -> str:
+    norm = binary_kind.strip().lower()
+    if norm.endswith(".exe"):
+        norm = norm[:-4]
+    norm = norm.replace("_", "-")
+    if norm in ("strata", "strata-engine"):
+        return "strata"
+    if norm in ("strata-q4-lite", "q4-lite", "q4lite"):
+        return "strata-q4-lite"
+    raise ValueError(f"Unknown binary_kind: {binary_kind!r}; expected 'strata' or 'strata-q4-lite'")
+
+
+def _parse_cli_flag_values(args: Sequence[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = str(args[i])
+        if tok.startswith("--") and len(tok) > 2:
+            if "=" in tok:
+                flag, val = tok.split("=", 1)
+                parsed[flag.lower()] = val
+                i += 1
+                continue
+            flag = tok.lower()
+            if i + 1 < n and not str(args[i + 1]).startswith("--"):
+                parsed[flag] = str(args[i + 1])
+                i += 2
+                continue
+            parsed[flag] = ""
+        i += 1
+    return parsed
+
+
+def audit_launch_args(args: list[str], binary_kind: str = "strata") -> LaunchArgsAuditReport:
+    """Audit CLI launch flags against Round 25 P0 0-SSD & MTP guardrails."""
+    kind = _normalize_binary_kind(binary_kind)
+    flags = _parse_cli_flag_values(args)
+    checks: list[CheckResult] = []
+
+    raw_spill = flags.get("--conversation-spill-mib")
+    if raw_spill is None or raw_spill == "":
+        checks.append(CheckResult("--conversation-spill-mib", "FAIL", "Missing --conversation-spill-mib 0 (default -1 auto-enables SSD spill)", None, DEFAULT_CONVERSATION_SPILL_MIB))
+    else:
+        try:
+            spill_val = int(raw_spill)
+            ok_spill = spill_val == DEFAULT_CONVERSATION_SPILL_MIB
+            checks.append(CheckResult("--conversation-spill-mib", "PASS" if ok_spill else "FAIL", f"--conversation-spill-mib={spill_val} (must be 0 to prevent SSD spill)", spill_val, DEFAULT_CONVERSATION_SPILL_MIB))
+        except ValueError:
+            checks.append(CheckResult("--conversation-spill-mib", "FAIL", f"Invalid integer for --conversation-spill-mib: {raw_spill!r}", raw_spill, DEFAULT_CONVERSATION_SPILL_MIB))
+
+    raw_ple_io = flags.get("--ple-io")
+    ple_ok = raw_ple_io is not None and raw_ple_io.strip().lower() == DEFAULT_PLE_IO_MODE
+    checks.append(CheckResult("--ple-io", "PASS" if ple_ok else "FAIL", f"--ple-io={raw_ple_io!r} (must be 'ram' for strict 0-SSD)", raw_ple_io, DEFAULT_PLE_IO_MODE))
+
+    raw_min_free = flags.get("--conversation-cache-min-free-mib")
+    if raw_min_free is None or raw_min_free == "":
+        checks.append(CheckResult("--conversation-cache-min-free-mib", "FAIL", f"Missing --conversation-cache-min-free-mib >= {MIN_CONVERSATION_CACHE_FREE_MIB}", None, f">= {MIN_CONVERSATION_CACHE_FREE_MIB}"))
+    else:
+        try:
+            min_free_val = float(raw_min_free)
+            ok_free = min_free_val >= MIN_CONVERSATION_CACHE_FREE_MIB
+            checks.append(CheckResult("--conversation-cache-min-free-mib", "PASS" if ok_free else "FAIL", f"--conversation-cache-min-free-mib={min_free_val:g} (must be >= {MIN_CONVERSATION_CACHE_FREE_MIB} MiB for 25.50 GiB RAM cap)", min_free_val, f">= {MIN_CONVERSATION_CACHE_FREE_MIB}"))
+        except ValueError:
+            checks.append(CheckResult("--conversation-cache-min-free-mib", "FAIL", f"Invalid number for --conversation-cache-min-free-mib: {raw_min_free!r}", raw_min_free, f">= {MIN_CONVERSATION_CACHE_FREE_MIB}"))
+
+    if kind == "strata-q4-lite":
+        raw_mtp_vocab = flags.get("--mtp-vocab")
+        if raw_mtp_vocab is None or raw_mtp_vocab == "":
+            checks.append(CheckResult("--mtp-vocab", "FAIL", "Missing --mtp-vocab 0 (default 65536 cuts off Japanese BPE tokens >= 65536)", None, Q4_LITE_MTP_VOCAB_REQUIRED))
+        else:
+            try:
+                vocab_val = int(raw_mtp_vocab)
+                ok_vocab = vocab_val == Q4_LITE_MTP_VOCAB_REQUIRED
+                checks.append(CheckResult("--mtp-vocab", "PASS" if ok_vocab else "FAIL", f"--mtp-vocab={vocab_val} (must be 0 on strata-q4-lite to preserve Japanese BPE >= 65536)", vocab_val, Q4_LITE_MTP_VOCAB_REQUIRED))
+            except ValueError:
+                checks.append(CheckResult("--mtp-vocab", "FAIL", f"Invalid integer for --mtp-vocab: {raw_mtp_vocab!r}", raw_mtp_vocab, Q4_LITE_MTP_VOCAB_REQUIRED))
+
+        raw_mtp_conf = flags.get("--mtp-conf")
+        if raw_mtp_conf is None or raw_mtp_conf == "":
+            checks.append(CheckResult("--mtp-conf", "FAIL", f"Missing --mtp-conf <= {Q4_LITE_MTP_CONF_MAX:.2f} (cumulative product threshold; 0.30 optimal)", None, f"<= {Q4_LITE_MTP_CONF_MAX:.2f}"))
+        else:
+            try:
+                conf_val = float(raw_mtp_conf)
+                ok_conf = 0.0 <= conf_val <= Q4_LITE_MTP_CONF_MAX
+                checks.append(CheckResult("--mtp-conf", "PASS" if ok_conf else "FAIL", f"--mtp-conf={conf_val:g} (must be in [0.0, {Q4_LITE_MTP_CONF_MAX:.2f}]; cumulative product)", conf_val, f"<= {Q4_LITE_MTP_CONF_MAX:.2f}"))
+            except ValueError:
+                checks.append(CheckResult("--mtp-conf", "FAIL", f"Invalid float for --mtp-conf: {raw_mtp_conf!r}", raw_mtp_conf, f"<= {Q4_LITE_MTP_CONF_MAX:.2f}"))
+
+    return LaunchArgsAuditReport(ok=all(c.status != "FAIL" for c in checks), binary_kind=kind, checks=checks)
+
+
+def estimate_batch_ram_gib(
+    ctx_k: float,
+    kv_bits: float,
+    batch_size: int = 2,
+    base_ram_gib: float = DEFAULT_BATCH_BASE_RAM_GIB,
+    *,
+    ram_limit_gib: float = DEFAULT_RAM_LIMIT_GIB,
+    env: Mapping[str, str] | None = None,
+) -> BatchRamBudgetReport:
+    """Estimate host RAM for B>=1 using Round 25 Track 10's (1 + B) session formula."""
+    if ctx_k <= 0:
+        raise ValueError(f"ctx_k must be > 0, got {ctx_k}")
+    if kv_bits <= 0:
+        raise ValueError(f"kv_bits must be > 0, got {kv_bits}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if base_ram_gib < 0:
+        raise ValueError(f"base_ram_gib must be >= 0, got {base_ram_gib}")
+
+    sessions = 1 + int(batch_size)
+    eff_bits = float(kv_bits) + (0.5 if kv_bits < 16.0 else 0.0)
+    bytes_per_tok_head = (2.0 * QWEN4_GLOBAL_HEAD_DIM * eff_bits) / 8.0
+    kv_bytes_per_session = float(ctx_k) * 1024.0 * QWEN4_GLOBAL_KV_LAYERS * QWEN4_GLOBAL_KV_HEADS * bytes_per_tok_head
+    kv_per_session_gib = kv_bytes_per_session / (1024.0 ** 3)
+    gdn_per_session_gib = GDN_STATE_MIB_PER_SESSION / 1024.0
+    total_ram_gib = float(base_ram_gib) + sessions * (kv_per_session_gib + gdn_per_session_gib)
+    headroom_gib = float(ram_limit_gib) - total_ram_gib
+
+    requires_4bit_kv = batch_size >= 2 and ctx_k >= 256.0
+    required_env: dict[str, str] = {"STRATA_BATCH_MTP": "1"} if batch_size >= 2 else {}
+    reasons: list[str] = []
+    requirements: list[str] = []
+
+    if batch_size >= 2:
+        requirements.append("STRATA_BATCH_MTP=1 (Issue #8700)")
+    if requires_4bit_kv:
+        requirements.append("4-bit (Q4_0) KV cache")
+
+    if total_ram_gib > ram_limit_gib:
+        reasons.append(f"Estimated RAM {total_ram_gib:.2f} GiB > {ram_limit_gib:.2f} GiB 0-SSD cap (1 + B={batch_size} => {sessions} sessions at {ctx_k:g}K / {kv_bits:g}-bit KV)")
+    if requires_4bit_kv and kv_bits > 4.0:
+        reasons.append(f"{ctx_k:g}K with B={batch_size} requires 4-bit (Q4_0) KV cache (got {kv_bits:g}-bit)")
+    if env is not None and batch_size >= 2 and env.get("STRATA_BATCH_MTP") != "1":
+        reasons.append(f"STRATA_BATCH_MTP={env.get('STRATA_BATCH_MTP')!r} (B={batch_size} requires STRATA_BATCH_MTP=1 per Issue #8700)")
+
+    ok = not reasons
+    return BatchRamBudgetReport(
+        ok=ok,
+        status="PASS" if ok else "FAIL",
+        ctx_k=float(ctx_k),
+        kv_bits=float(kv_bits),
+        batch_size=int(batch_size),
+        sessions=sessions,
+        base_ram_gib=round(float(base_ram_gib), 4),
+        kv_per_session_gib=round(kv_per_session_gib, 4),
+        gdn_state_per_session_gib=round(gdn_per_session_gib, 4),
+        total_ram_gib=round(total_ram_gib, 4),
+        ram_limit_gib=round(float(ram_limit_gib), 4),
+        headroom_gib=round(headroom_gib, 4),
+        requires_4bit_kv=requires_4bit_kv,
+        required_env=required_env,
+        reasons=tuple(reasons),
+        requirements=tuple(requirements),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="strata_guard.py", description="RX 7800 XT Win11 25H2 safety guard")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -664,6 +886,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rb.add_argument("--profiles-dir", type=Path, required=True)
     p_rb.add_argument("--target", choices=("lkg", "golden"), default="lkg")
 
+    p_args = sub.add_parser("audit-args")
+    p_args.add_argument("--binary-kind", default="strata")
+    p_args.add_argument("launch_args", nargs=argparse.REMAINDER)
+
+    p_br = sub.add_parser("batch-ram")
+    p_br.add_argument("--ctx-k", type=float, required=True)
+    p_br.add_argument("--kv-bits", type=float, required=True)
+    p_br.add_argument("--batch-size", type=int, default=2)
+    p_br.add_argument("--base-ram-gib", type=float, default=DEFAULT_BATCH_BASE_RAM_GIB)
+    p_br.add_argument("--check-env", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "preflight":
         rep = run_preflight(vram_mib=args.vram_mib, ram_mib=args.ram_mib, pagefile_mib=args.pagefile_mib, io_read_mbps=args.io_read_mbps, sdma_mbps=args.sdma_mbps, sentinel_path=args.sentinel, require_metrics=args.require_metrics)
@@ -683,6 +916,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_rollback(args.profiles_dir, target=args.target)
         print(json.dumps(res.to_dict(), indent=2))
         return 0 if res.ok else 1
+    if args.cmd == "audit-args":
+        raw_args = list(args.launch_args)
+        if raw_args and raw_args[0] == "--":
+            raw_args = raw_args[1:]
+        rep = audit_launch_args(raw_args, binary_kind=args.binary_kind)
+        print(json.dumps(rep.to_dict(), indent=2))
+        return 0 if rep.ok else 1
+    if args.cmd == "batch-ram":
+        rep = estimate_batch_ram_gib(
+            args.ctx_k,
+            args.kv_bits,
+            args.batch_size,
+            args.base_ram_gib,
+            env=(os.environ if args.check_env else None),
+        )
+        print(json.dumps(rep.to_dict(), indent=2))
+        return 0 if rep.ok else 1
     return 2
 
 
