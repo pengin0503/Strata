@@ -33,17 +33,34 @@ TIER0_FILENAMES: tuple[str, ...] = (
 
 SOURCE_EXTS: frozenset[str] = frozenset({".cu", ".cuh", ".hip", ".hpp", ".h"})
 
+_ALIGN_ATTR_RE = (
+    r"(?:"
+    r"__align__\s*\(\s*\d+\s*\)"
+    r"|alignas\s*\(\s*[^)]+\s*\)"
+    r"|__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)"
+    r"|\bSTRATA_SHARED_ALIGN16\b"
+    r")"
+)
+
 _RE_SHARED_DECL = re.compile(
-    r"(?P<prefix>(?:__align__\s*\(\s*\d+\s*\)\s*|alignas\s*\(\s*\d+\s*\)\s*|__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)\s*)*)"
-    r"(?:extern\s+)?__shared__\s+"
-    r"(?P<mid>(?:__align__\s*\(\s*\d+\s*\)\s*|alignas\s*\(\s*\d+\s*\)\s*|__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)\s*|volatile\s+|const\s+)*)"
+    rf"(?P<prefix>(?:{_ALIGN_ATTR_RE}\s*)*)"
+    r"(?P<linkage>(?:(?:extern|static)\s+)?)"
+    r"__shared__\s+"
+    rf"(?P<mid>(?:{_ALIGN_ATTR_RE}\s*|volatile\s+|const\s+)*)"
     r"(?P<type>[A-Za-z_][A-Za-z0-9_:<>\s\*]*?)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
     r"(?P<dims>\[[^\]]*\](?:\s*\[[^\]]*\])*)"
-    r"(?P<suffix>\s*(?:__attribute__\s*\(\(\s*aligned\s*\(\s*\d+\s*\)\s*\)\)\s*)*);",
+    rf"(?P<suffix>\s*(?:{_ALIGN_ATTR_RE}\s*)*(?:=\s*\{{[^;]*\}})?);",
     re.MULTILINE,
 )
-_RE_ALIGN16 = re.compile(r"(?:(?:__align__|alignas)\s*\(\s*(16|32|64|128)\s*\)|__attribute__\s*\(\(\s*aligned\s*\(\s*(16|32|64|128)\s*\)\s*\)\))")
+_RE_ALIGN16 = re.compile(
+    r"(?:"
+    r"(?:__align__|alignas)\s*\(\s*(?:16|32|64|128|256|512)\s*\)"
+    r"|alignas\s*\(\s*(?:float4|int4|uint4|double2|long2|ulong2)\s*\)"
+    r"|__attribute__\s*\(\(\s*aligned\s*\(\s*(?:16|32|64|128|256|512)\s*\)\s*\)\)"
+    r"|\bSTRATA_SHARED_ALIGN16\b"
+    r")"
+)
 _RE_VEC16 = re.compile(r"\b(?:float4|int4|uint4|double2|ulong2|long2|ushort8|short8)\b")
 _RE_VEC8 = re.compile(r"\b(?:float2|int2|uint2|half2|__half2|__hip_bfloat162|ushort4|short4)\b")
 _RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -95,8 +112,8 @@ def audit_source_text(text: str, *, filename: str = "<memory>") -> list[SharedAl
         else:
             sev = "P2"
             reason = "Unaligned __shared__ array (missing __align__(16))"
-        extern_kw = "extern " if decl_text.lstrip().startswith("extern ") else ""
-        suggestion = f"{extern_kw}__shared__ __align__(16) {decl_type} {symbol}{match.group('dims')};"
+        linkage_kw = match.group("linkage")
+        suggestion = f"{linkage_kw}__shared__ __align__(16) {decl_type} {symbol}{match.group('dims')};"
         findings.append(SharedAlignFinding(
             file=filename,
             line=line_no,

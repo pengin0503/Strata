@@ -9,11 +9,15 @@
       2. Round 25 Track 7 build flag invariants (CXX-only -march=znver5, STRATA_PORTABLE=OFF,
          STRATA_BUILD_TESTS=OFF, gfx1101; forbids -mwavefrontsize64, global -ffast-math,
          -amdgpu-early-inline-all=true, global amdgpu-waves-per-eu, gfx11-generic)
-      3. Round 25 runtime launcher invariants (STRATA_RDNA23_SPEC unset across scripts,
+      3. Round 25 runtime launcher invariants (STRATA_RDNA23_SPEC & STRATA_DRIVE_TEMP unset across scripts,
          --conversation-spill-mib 0, --mtp-vocab 0)
       4. Python unittest suite (`python -m unittest tests/test_*.py -v`)
       5. Node.js test suite (`node --test tests/*.test.mjs`)
       6. Hardware/OS safety preflight (`tools/strata_guard.py preflight`)
+      7. All 10 patch checks (9/9 clean on v0.2.29 + pre-v0.2.29 fork note) and zero-touch checks
+         for engine/src/split/ and engine/src/inkling2/
+      8. JA/EN i18n key & placeholder parity (`app/host/src/locales/rx7800xt-{ja,en}.json`)
+      9. Static __shared__ alignment auditor (`tools/audit_shared_align.py --tier0 --fail-on P0`)
 #>
 [CmdletBinding()]
 param(
@@ -243,19 +247,23 @@ if ($r25Errors.Count -eq 0) {
 Push-Location $RepoRoot
 try {
     # Gate 4: Python unittest
-    $pyTests = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Filter "test_*.py" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    & $PythonExe -m unittest @pyTests -v
-    if ($LASTEXITCODE -eq 0) { Report-Gate "PythonUnittest" "PASS" "tests/test_*.py passed" }
-    else { Report-Gate "PythonUnittest" "FAIL" "python unittest rc=$LASTEXITCODE" }
+    $pyTests = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Filter "test_*.py" -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "tests/$($_.Name)" })
+    if ($pyTests.Count -gt 0) {
+        & $PythonExe -m unittest @pyTests -v
+        if ($LASTEXITCODE -eq 0) { Report-Gate "PythonUnittest" "PASS" "$($pyTests.Count) suite(s) in tests/test_*.py passed" }
+        else { Report-Gate "PythonUnittest" "FAIL" "python unittest rc=$LASTEXITCODE" }
+    } else {
+        Report-Gate "PythonUnittest" "FAIL" "No tests/test_*.py found"
+    }
 
     # Gate 5: Node tests
-    $mjsTests = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Filter "*.test.mjs" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $mjsTests = @(Get-ChildItem -Path (Join-Path $RepoRoot "tests") -Filter "*.test.mjs" -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "tests/$($_.Name)" })
     if ($mjsTests.Count -gt 0) {
         & $NodeExe --test @mjsTests
-        if ($LASTEXITCODE -eq 0) { Report-Gate "NodeTest" "PASS" "$($mjsTests.Count) suite(s) passed" }
+        if ($LASTEXITCODE -eq 0) { Report-Gate "NodeTest" "PASS" "$($mjsTests.Count) suite(s) in tests/*.test.mjs passed" }
         else { Report-Gate "NodeTest" "FAIL" "node --test rc=$LASTEXITCODE" }
     } else {
-        Report-Gate "NodeTest" "SKIP" "No tests/*.test.mjs found"
+        Report-Gate "NodeTest" "FAIL" "No tests/*.test.mjs found"
     }
 
     # Gate 6: strata_guard preflight
@@ -267,17 +275,47 @@ try {
         else { Report-Gate "StrataGuardPreflight" "FAIL" "strata_guard preflight rc=$LASTEXITCODE" }
     }
 
-    # Gate 7: Validate tools/patches/*.patch syntax and forbidden paths
+    # Gate 7: Validate all 10 tools/patches/*.patch (9/9 clean on v0.2.29 + pre-v0.2.29 fork note) & zero-touch split/inkling2
     $patchCheckPy = @'
 import re, subprocess, sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
 FORBIDDEN_PREFIXES = ("engine/src/split/", "engine/src/inkling2/")
+CORE_V0229_PATCHES = frozenset({
+    "phase0_rx7800xt_desktop_wiring.patch",
+    "phase0_rx7800xt_surgical.patch",
+    "rx7800xt_agent_harness_wiring.patch",
+    "rx7800xt_hip_dpp_wave32.patch",
+    "rx7800xt_k8v4_unstage_dma.patch",
+    "rx7800xt_rdna_gr_wddm_opts.patch",
+    "rx7800xt_tauri_wiring.patch",
+    "rx7800xt_tier0_shared_align.patch",
+    "rx7800xt_win11_p0_vmm_gateway.patch",
+})
+PRE_V0229_FORK_PATCHES = frozenset({
+    "rx7800xt_empty0229_think_fence.patch",  # pre-v0.2.29 fork note: already assimilated in v0.2.29
+})
+EXPECTED_PATCHES = CORE_V0229_PATCHES | PRE_V0229_FORK_PATCHES
+
 patches = sorted(Path("tools/patches").glob("*.patch"))
 if not patches:
     print("no tools/patches/*.patch files found", file=sys.stderr)
     sys.exit(1)
-hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
 errors = []
+found_names = {p.name for p in patches}
+missing_patches = sorted(EXPECTED_PATCHES - found_names)
+extra_patches = sorted(found_names - EXPECTED_PATCHES)
+if missing_patches:
+    errors.append(f"Missing expected patch(es): {missing_patches}")
+if extra_patches:
+    errors.append(f"Unexpected patch(es) not in 10-patch manifest: {extra_patches}")
+
+for forbidden in FORBIDDEN_PREFIXES:
+    if Path(forbidden.rstrip("/")).exists():
+        errors.append(f"Zero-touch violation: forbidden directory '{forbidden}' exists in overlay")
+
+hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 for patch in patches:
     lines = patch.read_text(encoding="utf-8").splitlines()
     if not (any(l.startswith("--- ") for l in lines) and any(l.startswith("+++ ") for l in lines) and any(hunk_re.match(l) for l in lines)):
@@ -288,15 +326,35 @@ for patch in patches:
         errors.append(f"{patch}: git apply --numstat failed: {proc.stderr.strip()}")
         continue
     touched = [r.split("\t", 2)[2] for r in proc.stdout.splitlines() if len(r.split("\t", 2)) == 3]
+    for line in lines:
+        if line.startswith(("--- ", "+++ ")):
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw != "/dev/null":
+                touched.append(re.sub(r"^(?:a/|b/|\./)+", "", raw))
+        elif line.startswith("diff --git "):
+            for tok in line.split()[2:4]:
+                touched.append(re.sub(r"^(?:a/|b/|\./)+", "", tok))
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            raw = line.split(" ", 2)[2].strip()
+            touched.append(re.sub(r"^(?:a/|b/|\./)+", "", raw))
+    if not touched:
+        errors.append(f"{patch}: parsed zero touched files")
+        continue
     for target in sorted(set(touched)):
         norm = target.lstrip("./")
+        if ".." in PurePosixPath(norm).parts:
+            errors.append(f"{patch}: path traversal in '{norm}'")
         for forbidden in FORBIDDEN_PREFIXES:
             if norm == forbidden.rstrip("/") or norm.startswith(forbidden):
-                errors.append(f"{patch}: touches forbidden path '{norm}'")
+                errors.append(f"{patch}: touches forbidden path '{norm}' (zero-touch rule: {forbidden})")
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print(f"validated {len(patches)} patches")
+print(
+    f"validated {len(patches)}/10 patches "
+    f"({len(CORE_V0229_PATCHES)}/9 clean on v0.2.29 + pre-v0.2.29 fork note: "
+    f"{', '.join(sorted(PRE_V0229_FORK_PATCHES))})"
+)
 '@
     $patchOut = $patchCheckPy | & $PythonExe -
     if ($LASTEXITCODE -eq 0) {
@@ -304,6 +362,69 @@ print(f"validated {len(patches)} patches")
     } else {
         Report-Gate "PatchInvariants" "FAIL" "tools/patches/*.patch validation failed rc=$LASTEXITCODE"
     }
+
+    # Gate 8: JA/EN i18n parity
+    $i18nCheckPy = @'
+import json, re, sys
+from pathlib import Path
+
+ja_path = Path("app/host/src/locales/rx7800xt-ja.json")
+en_path = Path("app/host/src/locales/rx7800xt-en.json")
+if not ja_path.is_file() or not en_path.is_file():
+    print(f"missing locale file(s): {ja_path}, {en_path}", file=sys.stderr)
+    sys.exit(1)
+
+ja = json.loads(ja_path.read_text(encoding="utf-8"))
+en = json.loads(en_path.read_text(encoding="utf-8"))
+
+def flatten(obj, prefix=""):
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else k
+            if isinstance(v, dict):
+                out.update(flatten(v, key))
+            else:
+                out[key] = v
+    return out
+
+ja_flat = flatten(ja)
+en_flat = flatten(en)
+errors = []
+only_ja = sorted(set(ja_flat) - set(en_flat))
+only_en = sorted(set(en_flat) - set(ja_flat))
+if only_ja:
+    errors.append(f"Keys missing in {en_path}: {only_ja}")
+if only_en:
+    errors.append(f"Keys missing in {ja_path}: {only_en}")
+
+placeholder_re = re.compile(r"\{\{?[^{}]+\}?\}")
+for key in sorted(set(ja_flat) & set(en_flat)):
+    jv, ev = ja_flat[key], en_flat[key]
+    if type(jv) is not type(ev):
+        errors.append(f"Type mismatch for '{key}': ja={type(jv).__name__}, en={type(ev).__name__}")
+    elif isinstance(jv, str):
+        if not jv.strip() or not ev.strip():
+            errors.append(f"Empty translation value for '{key}'")
+        if sorted(placeholder_re.findall(jv)) != sorted(placeholder_re.findall(ev)):
+            errors.append(f"Placeholder mismatch for '{key}'")
+
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+print(f"verified {len(ja_flat)} ja/en keys")
+'@
+    $i18nOut = $i18nCheckPy | & $PythonExe -
+    if ($LASTEXITCODE -eq 0) {
+        Report-Gate "I18nParity" "PASS" "$i18nOut"
+    } else {
+        Report-Gate "I18nParity" "FAIL" "JA/EN i18n parity failed rc=$LASTEXITCODE"
+    }
+
+    # Gate 9: Static __shared__ alignment auditor (ROCm/TheRock#10272)
+    & $PythonExe (Join-Path $RepoRoot "tools\audit_shared_align.py") --tier0 --fail-on P0
+    if ($LASTEXITCODE -eq 0) { Report-Gate "SharedAlignAudit" "PASS" "audit_shared_align.py --tier0 --fail-on P0 passed" }
+    else { Report-Gate "SharedAlignAudit" "FAIL" "audit_shared_align.py rc=$LASTEXITCODE" }
 } finally {
     Pop-Location
 }

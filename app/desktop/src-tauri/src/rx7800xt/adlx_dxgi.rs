@@ -14,7 +14,7 @@ pub const WDDM_VRAM_CAP_MIB: u32 = 14_848;
 pub const TJUNCTION_WARN_C: f32 = 100.0;
 pub const TJUNCTION_THROTTLE_C: f32 = 110.0;
 
-/// #7198 parity: prefer AMD junction (hotspot) over edge; reject <= 0 or > 150 C.
+/// #7198 parity: prefer AMD junction (hotspot) over edge; reject <= 0, non-finite, or > 150 C.
 pub fn pick_amd_gpu_temp_c(t_junction_c: Option<f32>, t_edge_c: Option<f32>) -> Option<f32> {
     let valid = |v: f32| v.is_finite() && v > 0.0 && v <= 150.0;
     if let Some(j) = t_junction_c.filter(|&v| valid(v)) {
@@ -44,7 +44,7 @@ pub fn classify_ladder_level(
     vram_used_mib: Option<u32>,
     dxgi_budget_mib: Option<u32>,
 ) -> HealthLevel {
-    let temp = t_mem_c.unwrap_or(0.0);
+    let temp = t_mem_c.filter(|v| v.is_finite()).unwrap_or(0.0);
     let eff_cap = dxgi_budget_mib
         .map(|b| b.min(WDDM_VRAM_CAP_MIB))
         .unwrap_or(WDDM_VRAM_CAP_MIB);
@@ -67,13 +67,21 @@ pub fn accumulate_session_jpy(
     dt_secs: f64,
     jpy_per_kwh: f64,
 ) -> f64 {
+    let base = if prev_jpy.is_finite() && prev_jpy >= 0.0 {
+        prev_jpy
+    } else {
+        0.0
+    };
+    if !dt_secs.is_finite() || !jpy_per_kwh.is_finite() || jpy_per_kwh < 0.0 {
+        return base;
+    }
     match tbp_watts {
         Some(w) if w.is_finite() && w >= 0.0 => {
             let dt = dt_secs.clamp(0.0, 10.0);
             let kwh = (w as f64) * (dt / 3_600.0) / 1_000.0;
-            prev_jpy + kwh * jpy_per_kwh
+            base + kwh * jpy_per_kwh
         }
-        _ => prev_jpy,
+        _ => base,
     }
 }
 
@@ -86,9 +94,14 @@ pub struct TelemetryCollector {
 
 impl TelemetryCollector {
     pub fn new(jpy_per_kwh: f64) -> Self {
+        let sanitized_rate = if jpy_per_kwh.is_finite() && jpy_per_kwh >= 0.0 {
+            jpy_per_kwh
+        } else {
+            DEFAULT_JPY_PER_KWH
+        };
         Self {
             backend: platform::Backend::init(),
-            jpy_per_kwh,
+            jpy_per_kwh: sanitized_rate,
             session_jpy: 0.0,
             last_poll: None,
         }
@@ -110,12 +123,12 @@ impl TelemetryCollector {
 
         TelemetrySnapshot {
             source: raw.source,
-            tbp_watts: raw.tbp_watts,
-            t_mem_c: raw.t_mem_c,
+            tbp_watts: raw.tbp_watts.filter(|v| v.is_finite()),
+            t_mem_c: raw.t_mem_c.filter(|v| v.is_finite()),
             vram_global_used_mib: raw.vram_global_used_mib.unwrap_or(0),
             dxgi_budget_mib: raw.dxgi_budget_mib.unwrap_or(WDDM_VRAM_CAP_MIB),
             ladder_state,
-            session_jpy: self.session_jpy as f32,
+            session_jpy: self.session_jpy.min(f32::MAX as f64) as f32,
         }
     }
 }
@@ -304,8 +317,8 @@ mod platform {
                 unsafe { std::mem::transmute(vtbl_slot(self.adapter3, 14)) };
             let hr = unsafe { qvmi(self.adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) };
             if hr >= 0 {
-                let used = (info.current_usage / (1024 * 1024)) as u32;
-                let budget = (info.budget / (1024 * 1024)) as u32;
+                let used = u32::try_from(info.current_usage / (1024 * 1024)).unwrap_or(u32::MAX);
+                let budget = u32::try_from(info.budget / (1024 * 1024)).unwrap_or(u32::MAX);
                 Some((used, budget))
             } else {
                 None
@@ -393,11 +406,72 @@ mod tests {
     }
 
     #[test]
+    fn session_jpy_handles_invalid_and_clamped_inputs() {
+        // dt_secs clamped to 10.0 max
+        let once = accumulate_session_jpy(0.0, Some(360.0), 99.0, 31.0);
+        let expected = 360.0 * (10.0 / 3_600.0) / 1_000.0 * 31.0;
+        assert!((once - expected).abs() < 1e-9);
+
+        // Non-finite or negative inputs preserve previous valid total
+        assert_eq!(accumulate_session_jpy(1.5, None, 5.0, 31.0), 1.5);
+        assert_eq!(accumulate_session_jpy(1.5, Some(f32::NAN), 5.0, 31.0), 1.5);
+        assert_eq!(accumulate_session_jpy(1.5, Some(-10.0), 5.0, 31.0), 1.5);
+        assert_eq!(accumulate_session_jpy(1.5, Some(200.0), f64::NAN, 31.0), 1.5);
+        assert_eq!(accumulate_session_jpy(1.5, Some(200.0), 5.0, -1.0), 1.5);
+        assert_eq!(accumulate_session_jpy(f64::NAN, None, 5.0, 31.0), 0.0);
+    }
+
+    #[test]
     fn ladder_respects_wddm_cap_and_t_mem() {
         assert_eq!(classify_ladder_level(Some(72.0), Some(12_000), Some(15_200)), HealthLevel::Green);
         assert_eq!(classify_ladder_level(Some(86.0), Some(12_000), Some(15_200)), HealthLevel::Yellow);
         assert_eq!(classify_ladder_level(Some(90.0), Some(12_000), Some(15_200)), HealthLevel::Orange);
         assert_eq!(classify_ladder_level(Some(94.0), Some(12_000), Some(15_200)), HealthLevel::Red);
         assert_eq!(classify_ladder_level(Some(72.0), Some(14_900), Some(15_200)), HealthLevel::Red);
+        // NaN temp is safely ignored rather than misclassified
+        assert_eq!(classify_ladder_level(Some(f32::NAN), Some(12_000), Some(14_848)), HealthLevel::Green);
+        // Tighter DXGI budget caps VRAM threshold below WDDM_VRAM_CAP_MIB
+        assert_eq!(classify_ladder_level(Some(70.0), Some(12_500), Some(12_000)), HealthLevel::Red);
+    }
+
+    #[test]
+    fn pick_amd_gpu_temp_c_prefers_junction_and_validates_range() {
+        assert_eq!(pick_amd_gpu_temp_c(Some(92.5), Some(71.0)), Some(92.5));
+        assert_eq!(pick_amd_gpu_temp_c(None, Some(71.0)), Some(71.0));
+        assert_eq!(pick_amd_gpu_temp_c(Some(0.0), Some(68.0)), Some(68.0));
+        assert_eq!(pick_amd_gpu_temp_c(Some(151.0), Some(68.0)), Some(68.0));
+        assert_eq!(pick_amd_gpu_temp_c(Some(f32::NAN), Some(68.0)), Some(68.0));
+        assert_eq!(pick_amd_gpu_temp_c(Some(-5.0), Some(200.0)), None);
+    }
+
+    #[test]
+    fn junction_ladder_keeps_prefill_95c_green_and_escalates_at_100_and_110() {
+        assert_eq!(
+            classify_ladder_level_with_junction(Some(78.0), Some(95.0), Some(12_000), Some(14_848)),
+            HealthLevel::Green
+        );
+        assert_eq!(
+            classify_ladder_level_with_junction(Some(78.0), Some(100.0), Some(12_000), Some(14_848)),
+            HealthLevel::Orange
+        );
+        assert_eq!(
+            classify_ladder_level_with_junction(Some(78.0), Some(110.0), Some(12_000), Some(14_848)),
+            HealthLevel::Red
+        );
+        assert_eq!(
+            classify_ladder_level_with_junction(Some(94.0), Some(88.0), Some(12_000), Some(14_848)),
+            HealthLevel::Red
+        );
+    }
+
+    #[test]
+    fn telemetry_collector_sanitizes_rate_and_polls() {
+        let mut collector = TelemetryCollector::new(f64::NAN);
+        assert_eq!(collector.jpy_per_kwh, DEFAULT_JPY_PER_KWH);
+        let snap = collector.poll_snapshot();
+        assert_eq!(snap.dxgi_budget_mib, WDDM_VRAM_CAP_MIB);
+        assert_eq!(snap.session_jpy, 0.0);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(snap.source, TelemetrySource::Unavailable);
     }
 }

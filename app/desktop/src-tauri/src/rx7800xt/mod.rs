@@ -8,11 +8,19 @@ pub mod boot_check;
 pub mod health_tray;
 pub mod tuner_bridge;
 
-pub use boot_check::{
-    verify_current_env, verify_env_with, BootCheckItem, BootCheckReport, CheckSeverity,
+pub use adlx_dxgi::{
+    accumulate_session_jpy, classify_ladder_level, classify_ladder_level_with_junction,
+    pick_amd_gpu_temp_c, TelemetryCollector, DEFAULT_JPY_PER_KWH, TJUNCTION_THROTTLE_C,
+    TJUNCTION_WARN_C, WDDM_VRAM_CAP_MIB,
 };
-pub use adlx_dxgi::{accumulate_session_jpy, classify_ladder_level, TelemetryCollector, DEFAULT_JPY_PER_KWH, WDDM_VRAM_CAP_MIB};
-pub use health_tray::{format_tray_tooltip, format_tray_tooltip_telemetry, HealthLevel, HealthSnapshot, TelemetryProvider, TelemetrySnapshot, TelemetrySource};
+pub use boot_check::{
+    verify_current_env, verify_env_with, verify_p0_extended_env_with, verify_v0229_env_with,
+    BootCheckItem, BootCheckReport, CheckSeverity,
+};
+pub use health_tray::{
+    format_tray_tooltip, format_tray_tooltip_telemetry, HealthLevel, HealthSnapshot,
+    TelemetryProvider, TelemetrySnapshot, TelemetrySource,
+};
 pub use tuner_bridge::{
     build_tuner_command_args, evaluate_sdma_shutdown, is_stop_requested, stop_flag_path,
     SdmaShutdownAction, SdmaShutdownState, TunerBridgeError, TunerLaunchConfig,
@@ -63,5 +71,18 @@ mod tests {
         assert!(diag.updater_locked_out);
         assert_eq!(diag.initial_health, HealthLevel::Green);
         assert!(diag.tray_tooltip.contains("正常"));
+        assert!(diag.boot_report.items.len() >= 14);
+    }
+
+    #[test]
+    fn startup_diagnostics_reflects_red_thermal_or_ssd_violation() {
+        let mut snapshot = HealthSnapshot::healthy_default();
+        snapshot.zero_ssd_ok = false;
+        snapshot.reboot_required = true;
+        let diag = build_startup_diagnostics(&snapshot);
+        assert_eq!(diag.initial_health, HealthLevel::Red);
+        assert!(diag.tray_tooltip.contains("要対応"));
+        assert!(diag.tray_tooltip.contains("0-SSD 超過"));
+        assert!(diag.tray_tooltip.contains("再起動推奨"));
     }
 }

@@ -30,7 +30,9 @@ pub enum SdmaShutdownAction {
 
 pub const fn evaluate_sdma_shutdown(state: SdmaShutdownState) -> SdmaShutdownAction {
     if !state.shutdown_requested {
-        return SdmaShutdownAction::RequestShutdown { endpoint: SHUTDOWN_ENDPOINT };
+        return SdmaShutdownAction::RequestShutdown {
+            endpoint: SHUTDOWN_ENDPOINT,
+        };
     }
     if state.sdma_inflight == 0 {
         return SdmaShutdownAction::SafeToExit;
@@ -96,8 +98,11 @@ pub fn is_stop_requested(base_dir: &Path) -> bool {
 }
 
 fn validate_path_text(path: &Path, field: &'static str) -> Result<String, TunerBridgeError> {
-    let text = path.to_str().ok_or(TunerBridgeError::InvalidPath(field))?.trim();
-    if text.is_empty() || text.contains('\0') || text.contains('\n') || text.contains('\r') {
+    let text = path
+        .to_str()
+        .ok_or(TunerBridgeError::InvalidPath(field))?
+        .trim();
+    if text.is_empty() || text.starts_with('-') || text.chars().any(|c| c.is_control()) {
         return Err(TunerBridgeError::InvalidPath(field));
     }
     Ok(text.to_string())
@@ -108,7 +113,12 @@ pub fn build_tuner_command_args(config: &TunerLaunchConfig) -> Result<Vec<String
     let script_path = Path::new(&root_text).join(TUNER_SCRIPT_REL_PATH);
     let script_text = validate_path_text(&script_path, "script_path")?;
     let clamped_minutes = config.minutes.clamp(MIN_TUNE_MINUTES, MAX_TUNE_MINUTES);
-    let mut args = vec![script_text, "run".to_string(), "--minutes".to_string(), clamped_minutes.to_string()];
+    let mut args = vec![
+        script_text,
+        "run".to_string(),
+        "--minutes".to_string(),
+        clamped_minutes.to_string(),
+    ];
 
     if let Some(profile) = &config.profile_path {
         args.push("--profile".to_string());
@@ -144,20 +154,44 @@ mod tests {
     #[test]
     fn sdma_shutdown_state_machine_transitions() {
         assert_eq!(
-            evaluate_sdma_shutdown(SdmaShutdownState { sdma_inflight: 2, elapsed_ms: 0, shutdown_requested: false }),
-            SdmaShutdownAction::RequestShutdown { endpoint: SHUTDOWN_ENDPOINT }
+            evaluate_sdma_shutdown(SdmaShutdownState {
+                sdma_inflight: 2,
+                elapsed_ms: 0,
+                shutdown_requested: false,
+            }),
+            SdmaShutdownAction::RequestShutdown {
+                endpoint: SHUTDOWN_ENDPOINT
+            }
         );
         assert_eq!(
-            evaluate_sdma_shutdown(SdmaShutdownState { sdma_inflight: 1, elapsed_ms: 1_200, shutdown_requested: true }),
-            SdmaShutdownAction::WaitDrain { remaining_ms: 3_300, inflight: 1 }
+            evaluate_sdma_shutdown(SdmaShutdownState {
+                sdma_inflight: 1,
+                elapsed_ms: 1_200,
+                shutdown_requested: true,
+            }),
+            SdmaShutdownAction::WaitDrain {
+                remaining_ms: 3_300,
+                inflight: 1
+            }
         );
         assert_eq!(
-            evaluate_sdma_shutdown(SdmaShutdownState { sdma_inflight: 0, elapsed_ms: 1_500, shutdown_requested: true }),
+            evaluate_sdma_shutdown(SdmaShutdownState {
+                sdma_inflight: 0,
+                elapsed_ms: 1_500,
+                shutdown_requested: true,
+            }),
             SdmaShutdownAction::SafeToExit
         );
         assert_eq!(
-            evaluate_sdma_shutdown(SdmaShutdownState { sdma_inflight: 1, elapsed_ms: SDMA_DRAIN_TIMEOUT_MS, shutdown_requested: true }),
-            SdmaShutdownAction::ForceExitWithWarning { inflight: 1, elapsed_ms: SDMA_DRAIN_TIMEOUT_MS }
+            evaluate_sdma_shutdown(SdmaShutdownState {
+                sdma_inflight: 1,
+                elapsed_ms: SDMA_DRAIN_TIMEOUT_MS,
+                shutdown_requested: true,
+            }),
+            SdmaShutdownAction::ForceExitWithWarning {
+                inflight: 1,
+                elapsed_ms: SDMA_DRAIN_TIMEOUT_MS
+            }
         );
     }
 
@@ -171,6 +205,48 @@ mod tests {
 
         let mut bad = cfg;
         bad.lever = Some("invalid_lever".to_string());
-        assert!(matches!(build_tuner_command_args(&bad), Err(TunerBridgeError::UnsupportedLever(_))));
+        let err = build_tuner_command_args(&bad).unwrap_err();
+        assert!(matches!(err, TunerBridgeError::UnsupportedLever(_)));
+        assert!(err.to_string().contains("invalid_lever"));
+    }
+
+    #[test]
+    fn clamps_minutes_and_builds_optional_flags() {
+        let mut cfg = TunerLaunchConfig::default_15m("K:\\Strata");
+        cfg.minutes = 1;
+        cfg.profile_path = Some(PathBuf::from("K:\\Strata\\ACTIVE.json"));
+        cfg.state_db_path = Some(PathBuf::from("K:\\Strata\\tune.db"));
+        cfg.stop_flag_dir = Some(PathBuf::from("K:\\Strata\\run"));
+        cfg.lever = Some("  spec_stack  ".to_string());
+
+        let args = build_tuner_command_args(&cfg).unwrap();
+        assert_eq!(args[3], MIN_TUNE_MINUTES.to_string());
+        assert!(args.windows(2).any(|w| w == ["--profile", "K:\\Strata\\ACTIVE.json"]));
+        assert!(args.windows(2).any(|w| w == ["--state-db", "K:\\Strata\\tune.db"]));
+        assert!(args.windows(2).any(|w| w[0] == "--stop-flag" && w[1].ends_with(STOP_REQUESTED_FLAG)));
+        assert!(args.windows(2).any(|w| w == ["--lever", "spec_stack"]));
+
+        cfg.minutes = 999;
+        cfg.lever = Some("moe_pin".to_string());
+        let upper = build_tuner_command_args(&cfg).unwrap();
+        assert_eq!(upper[3], MAX_TUNE_MINUTES.to_string());
+    }
+
+    #[test]
+    fn rejects_empty_control_and_flag_like_paths() {
+        for bad_path in ["", "   ", "K:\\Strata\nbad", "K:\\Strata\0bad", "--injected-flag"] {
+            let cfg = TunerLaunchConfig::default_15m(bad_path);
+            let err = build_tuner_command_args(&cfg).unwrap_err();
+            assert_eq!(err, TunerBridgeError::InvalidPath("repo_root"));
+            assert_eq!(err.to_string(), "invalid path for repo_root");
+        }
+    }
+
+    #[test]
+    fn stop_flag_path_and_existence_check() {
+        let temp_dir = std::env::temp_dir().join("strata_rx7800xt_nonexistent_dir_test");
+        let flag = stop_flag_path(&temp_dir);
+        assert!(flag.ends_with(STOP_REQUESTED_FLAG));
+        assert!(!is_stop_requested(&temp_dir));
     }
 }
