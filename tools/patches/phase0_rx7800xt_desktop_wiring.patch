@@ -1,0 +1,57 @@
+diff --git a/app/host/server/native-user-args.mjs b/app/host/server/native-user-args.mjs
+index d06557a..36125b2 100644
+--- a/app/host/server/native-user-args.mjs
++++ b/app/host/server/native-user-args.mjs
+@@ -3,7 +3,7 @@
+  *  that copy was added or changed by hand since. Every load and every write puts the person's options over the generated ones. */
+ export const USER_KEY='user_args',WRITTEN_KEY='args_written';
+ /** Options the app or setup choose from their own answers (context, KV type, pictures, draft layer, layer split): never taken from "args" as hand edits. */
+-export const CHOICE_FLAGS=new Set(['--max-context','--kv','--vision','--mtp','--spec-min-p','--batch-mtp','--layer-split']);
++export const CHOICE_FLAGS=new Set(['--max-context','--kv','--vision','--mtp','--spec-min-p','--batch-mtp','--layer-split','--native-head-gguf']);
+ 
+ export function groups(args){
+  const out=[];
+diff --git a/app/host/server/native-settings.mjs b/app/host/server/native-settings.mjs
+index 78973a5..e3511f4 100644
+--- a/app/host/server/native-settings.mjs
++++ b/app/host/server/native-settings.mjs
+@@ -28,6 +28,7 @@ export const NATIVE_FIELDS=[
+  {id:'mcp_timeout_s',label:'Tool timeout (seconds)',group:'Tools',type:'number',min:1,max:3600},
+  {id:'mcp_max_rounds',label:'Maximum tool rounds',group:'Tools',type:'number',min:1,max:100},
+  {id:'mcp_max_result_chars',label:'Maximum tool result characters',group:'Tools',type:'number',min:100,max:1000000},
++ {id:'native_head_gguf',label:'Native output head GGUF',group:'Serving',type:'string',hint:'Optional external output head (e.g. JA NoZhLeak).'}, // [RX7800XT-OPT]
+ ];
+ /** Engine environment names the app shows and edits: STRATA_*. Any other name in a model's file is kept untouched and not shown. */
+ export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
+diff --git a/app/host/server/run-config-check.mjs b/app/host/server/run-config-check.mjs
+index 8525db2..8b8c3f4 100644
+--- a/app/host/server/run-config-check.mjs
++++ b/app/host/server/run-config-check.mjs
+@@ -25,7 +25,7 @@ export const KNOWN_KEYS = new Set([
+   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
+   'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
+   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
+-  'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
++  'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s', 'native_head_gguf',
+ ]);
+ 
+ const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
+diff --git a/app/host/src/components/ChatToolbar.tsx b/app/host/src/components/ChatToolbar.tsx
+index 4074bdf..16a46b0 100644
+--- a/app/host/src/components/ChatToolbar.tsx
++++ b/app/host/src/components/ChatToolbar.tsx
+@@ -1,4 +1,5 @@
+ import {sessionTitle} from '../lib/session-title';
++import { Rx7800XtHeaderPill } from './rx7800xt/Rx7800XtHeaderPill'; // [RX7800XT-OPT]
+ import { tr } from '../lib/i18n';
+ import { useEffect, useRef, useState } from 'react';
+ import { ArtifactTabs, type ExtraPreviewTab } from './ArtifactPanel';
+@@ -139,5 +140,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
+         downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
+     </FloatingMenu> : null)}
+     <SamplingDrawer open={settings} onClose={() => setSettings(false)}/>
+-  </header>;
++        {/* [RX7800XT-OPT] */}
++      <Rx7800XtHeaderPill />
++    </header>;
+ }
