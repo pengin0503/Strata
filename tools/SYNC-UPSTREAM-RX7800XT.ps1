@@ -1,0 +1,157 @@
+<#
+.SYNOPSIS
+    RX 7800 XT 向け Strata 安全アップストリーム同期スクリプト（非プログラマ向け・ブループリント §6.4 準拠）
+.DESCRIPTION
+    以下の 5 ステップを順番に実行し、問題が起きた場合は 1 行のロールバックコマンドを表示します。
+      1. 現在のブランチを backup/pre-sync-YYYYMMDD-HHmm タグで保護
+      2. sync/upstream-YYYYMMDD 作業ブランチへ切替＋git fetch & 安全マージ確認
+      3. python tools/strata_guard.py audit-spills（存在確認付き）
+      4. app/host テスト & BUILD-CUSTOM-APP.bat 呼び出し（-SkipBuild で省略可）
+      5. .\tools\ci_phase0_invariants.ps1 -AutoEnforceEnv 実行＋失敗時の 1 行ロールバックコマンド表示
+
+    重要インバリアント:
+      - GPU_MAX_HW_QUEUES は常に未設定（削除）を維持
+      - STRATA_HC_Q8=0 / STRATA_HIP_GRAPH=0 を強制
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [string]$UpstreamRemote = "upstream",
+    [string]$UpstreamBranch = "main",
+    [switch]$SkipBuild
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
+$env:STRATA_HC_Q8 = "0"
+$env:STRATA_HIP_GRAPH = "0"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$Timestamp = Get-Date -Format "yyyyMMdd-HHmm"
+$DateStamp = Get-Date -Format "yyyyMMdd"
+$BackupTag = "backup/pre-sync-$Timestamp"
+$SyncBranch = "sync/upstream-$DateStamp"
+$OriginalBranch = ""
+$OriginalCommit = ""
+$BackupTagCreated = $false
+
+function Write-Step([string]$Message) {
+    Write-Host ""
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host " $Message" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+}
+
+function Write-Info([string]$Message) { Write-Host "[INFO] $Message" -ForegroundColor Gray }
+function Write-WarnMsg([string]$Message) { Write-Host "[WARN] $Message" -ForegroundColor Yellow }
+
+function Show-RollbackCommand {
+    Write-Host ""
+    Write-Host "同期処理が中断されました。元の安全な状態に戻すには以下を実行してください:" -ForegroundColor Red
+    if ($DryRun) {
+        Write-Host "  (DryRun モードのため、リポジトリへの変更は行われていません)" -ForegroundColor Yellow
+        return
+    }
+    $targetRef = if ($BackupTagCreated) { $BackupTag } elseif ($OriginalCommit) { $OriginalCommit } else { "HEAD" }
+    $targetBranch = if ($OriginalBranch -and $OriginalBranch -ne "HEAD") { $OriginalBranch } else { $targetRef }
+    $rollbackCmd = "git merge --abort 2>`$null; git checkout $targetBranch; git reset --hard $targetRef"
+    Write-Host "  $rollbackCmd" -ForegroundColor White -BackgroundColor DarkRed
+}
+
+function Invoke-CheckedCommand([string]$FilePath, [string[]]$Arguments, [string]$Description) {
+    $displayCmd = "$FilePath " + ($Arguments -join " ")
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] $displayCmd" -ForegroundColor Magenta
+        return
+    }
+    Write-Info "実行中: $displayCmd"
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Description に失敗しました (終了コード: $LASTEXITCODE)" }
+}
+
+Push-Location $RepoRoot
+try {
+    Write-Host "Strata RX 7800 XT 安全アップストリーム同期を開始します" -ForegroundColor Green
+    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH"
+
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw "git が見つかりません。Git for Windows をインストールして再度実行してください。"
+    }
+    $OriginalBranch = (git rev-parse --abbrev-ref HEAD).Trim()
+    $OriginalCommit = (git rev-parse --short HEAD).Trim()
+
+    $dirtyStatus = git status --porcelain
+    if ($dirtyStatus -and -not $DryRun) {
+        throw "未コミットの変更が残っています。先にコミットまたは 'git stash' で退避してから再実行してください。"
+    }
+
+    Write-Step "[1/5] バックアップタグを作成して現在の状態を保護します ($BackupTag)"
+    Invoke-CheckedCommand "git" @("tag", "-a", $BackupTag, "-m", "Pre-sync safety backup from $OriginalBranch ($OriginalCommit)") "バックアップタグ作成"
+    if (-not $DryRun) { $BackupTagCreated = $true }
+
+    Write-Step "[2/5] 作業ブランチ $SyncBranch へ切替し、$UpstreamRemote/$UpstreamBranch を安全にマージします"
+    & git remote get-url $UpstreamRemote 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0 -and -not $DryRun) {
+        throw "リモート '$UpstreamRemote' が設定されていません。'git remote add $UpstreamRemote <URL>' を実行してください。"
+    }
+    Invoke-CheckedCommand "git" @("fetch", $UpstreamRemote, $UpstreamBranch) "upstream fetch"
+    & git show-ref --verify --quiet "refs/heads/$SyncBranch"
+    if ($LASTEXITCODE -eq 0) {
+        Invoke-CheckedCommand "git" @("checkout", $SyncBranch) "既存同期ブランチ切替"
+    } else {
+        Invoke-CheckedCommand "git" @("checkout", "-b", $SyncBranch) "同期ブランチ作成"
+    }
+    Invoke-CheckedCommand "git" @("merge", "--no-ff", "--no-edit", "$UpstreamRemote/$UpstreamBranch") "安全マージ"
+
+    Write-Step "[3/5] strata_guard.py によるスピル監査を実行します"
+    $GuardScript = Join-Path $RepoRoot "tools\strata_guard.py"
+    if (Test-Path $GuardScript) {
+        $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } elseif (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { $null }
+        if (-not $PythonCmd) { throw "Python 3 が見つかりません。" }
+        if ($PythonCmd -eq "py") {
+            Invoke-CheckedCommand "py" @("-3", "tools/strata_guard.py", "audit-spills") "strata_guard.py audit-spills"
+        } else {
+            Invoke-CheckedCommand "python" @("tools/strata_guard.py", "audit-spills") "strata_guard.py audit-spills"
+        }
+    } else {
+        Write-WarnMsg "tools/strata_guard.py が見つからないためスキップしました。"
+    }
+
+    Write-Step "[4/5] app/host テストおよびカスタムアプリビルドを実行します"
+    if (Test-Path (Join-Path $RepoRoot "app\host")) {
+        if (Get-Command node -ErrorAction SilentlyContinue) {
+            Invoke-CheckedCommand "node" @("--test", "tests/rx7800xt-*.test.mjs") "app/host Node テスト"
+        }
+    }
+    if ($SkipBuild) {
+        Write-WarnMsg "-SkipBuild 指定のため BUILD-CUSTOM-APP.bat を省略しました。"
+    } else {
+        $BuildBat = Join-Path $RepoRoot "tools\BUILD-CUSTOM-APP.bat"
+        if (-not (Test-Path $BuildBat)) { throw "tools\BUILD-CUSTOM-APP.bat が見つかりません。" }
+        $buildArgs = @("/c", $BuildBat)
+        if ($DryRun) { $buildArgs += "--dry-run" }
+        Invoke-CheckedCommand "cmd.exe" $buildArgs "BUILD-CUSTOM-APP.bat"
+    }
+
+    Write-Step "[5/5] Phase 0 インバリアント検証を実行します"
+    $CiScript = Join-Path $RepoRoot "tools\ci_phase0_invariants.ps1"
+    if (-not (Test-Path $CiScript)) { throw "tools\ci_phase0_invariants.ps1 が見つかりません。" }
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] .\tools\ci_phase0_invariants.ps1 -AutoEnforceEnv" -ForegroundColor Magenta
+    } else {
+        & $CiScript -AutoEnforceEnv
+        if ($LASTEXITCODE -ne 0) { throw "ci_phase0_invariants.ps1 -AutoEnforceEnv に失敗しました (終了コード: $LASTEXITCODE)" }
+    }
+
+    Write-Host "[完了] 全 5 ステップの安全同期と検証が正常に完了しました！" -ForegroundColor Green
+}
+catch {
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    Show-RollbackCommand
+    exit 1
+}
+finally {
+    Pop-Location
+}

@@ -13,7 +13,8 @@ guards (with optional `json_repair` acceleration):
      - `SHA-256` circular-edit file hash (`H_t == H_{t-k}`).
      - Mid-session `reasoning_effort` toggle guard (prevents KV-busting Jinja mutation).
   3. Write-once deterministic ingress compactor (`compact_tool_output`).
-  4. 5-regime `ThinkingBudgetController` (`--min-think-max-tokens 32768`).
+  4. 5-regime `ThinkingBudgetController` (`--min-think-max-tokens 32768`) + `vllm#44676` guard.
+  5. `Strata#1053` single-shot recovery (`recover_unclosed_think_stop`).
 """
 from __future__ import annotations
 
@@ -73,6 +74,8 @@ class AgentHarnessConfig:
     repeat_warn_threshold: int = 2
     repeat_halt_threshold: int = 3
     block_reasoning_effort_toggle: bool = True
+    guard_tool_call_implicit_think_end: bool = False
+    recover_unclosed_think_on_empty_stop: bool = False
 
 
 @dataclass
@@ -439,11 +442,42 @@ def compact_tool_output(
     return compacted + footer
 
 
+def _has_unclosed_tool_call(text: str) -> bool:
+    """Return True if `text` contains an unclosed `<tool_call>` opening tag."""
+    if not text:
+        return False
+    last_open = text.rfind("<tool_call>")
+    if last_open == -1:
+        return False
+    return last_open > text.rfind("</tool_call>")
+
+
+def recover_unclosed_think_stop(
+    content: str | None,
+    reasoning: str | None,
+    finish_reason: str | None,
+    *,
+    already_continued: bool = False,
+) -> dict[str, Any]:
+    """Guard Strata#1053: single-shot recovery when `<think>` ends at stop with empty content."""
+    if already_continued:
+        return {"should_continue": False, "close_prefix": "", "reason": "already_continued"}
+    if finish_reason != "stop":
+        return {"should_continue": False, "close_prefix": "", "reason": "finish_reason_not_stop"}
+    if (content or "").strip():
+        return {"should_continue": False, "close_prefix": "", "reason": "content_non_empty"}
+    if not (reasoning or "").strip():
+        return {"should_continue": False, "close_prefix": "", "reason": "reasoning_empty"}
+    return {"should_continue": True, "close_prefix": "</think>\n", "reason": "unclosed_think_empty_stop"}
+
+
 class ThinkingBudgetController:
     """5-regime thinking budget classifier enforcing --min-think-max-tokens 32768."""
 
-    def __init__(self, *, min_think_max_tokens: int = DEFAULT_MIN_THINK_MAX_TOKENS) -> None:
+    def __init__(self, *, min_think_max_tokens: int = DEFAULT_MIN_THINK_MAX_TOKENS, soft_close_tokens: int | None = None) -> None:
         self.min_think_max_tokens = max(DEFAULT_MIN_THINK_MAX_TOKENS, min_think_max_tokens)
+        self._default_soft_close_tokens = soft_close_tokens
+        self._last_decision: BudgetDecision | None = None
 
     def classify(
         self,
@@ -472,4 +506,27 @@ class ThinkingBudgetController:
             regime, soft, reason = ThinkingRegime.CODE_SINGLE, 4096, "Default technical regime"
 
         enforced_max = max(self.min_think_max_tokens, requested_max_tokens or 0)
-        return BudgetDecision(regime=regime, soft_close_tokens=soft, max_tokens=enforced_max, min_think_max_tokens=self.min_think_max_tokens, reason=reason)
+        decision = BudgetDecision(regime=regime, soft_close_tokens=soft, max_tokens=enforced_max, min_think_max_tokens=self.min_think_max_tokens, reason=reason)
+        self._last_decision = decision
+        return decision
+
+    def should_force_close(
+        self,
+        think_tokens_used: int,
+        *,
+        inside_tool_call: bool = False,
+        recent_text: str = "",
+        budget: int | None = None,
+    ) -> bool:
+        """Guard vllm#44676: never force-insert `</think>` inside an active/unclosed `<tool_call>`."""
+        if inside_tool_call or _has_unclosed_tool_call(recent_text):
+            return False
+        if budget is not None:
+            threshold = budget
+        elif self._last_decision is not None:
+            threshold = self._last_decision.soft_close_tokens
+        elif self._default_soft_close_tokens is not None:
+            threshold = self._default_soft_close_tokens
+        else:
+            threshold = self.min_think_max_tokens
+        return threshold > 0 and think_tokens_used >= threshold

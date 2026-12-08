@@ -86,6 +86,25 @@ class TestAgentHarness(unittest.TestCase):
         self.assertEqual(d_dbg.regime, AH.ThinkingRegime.AGENT_DEBUG_HARD)
         self.assertEqual(d_dbg.soft_close_tokens, 24576)
 
+    def test_vllm_44676_should_force_close_guard(self) -> None:
+        ctrl = AH.ThinkingBudgetController()
+        self.assertFalse(ctrl.should_force_close(32767))
+        self.assertTrue(ctrl.should_force_close(32768))
+        ctrl.classify(prompt="next", is_agent_turn=True, last_tool_exit_code=0, last_tool_name="read_file")
+        self.assertTrue(ctrl.should_force_close(320))
+        self.assertFalse(ctrl.should_force_close(99999, inside_tool_call=True))
+        unclosed = 'Check file\n<tool_call>{"name":"read_file","arguments":{"path":"a.py'
+        self.assertFalse(ctrl.should_force_close(99999, recent_text=unclosed))
+        closed = '<tool_call>{"name":"ls","arguments":{}}</tool_call>\nStill thinking'
+        self.assertTrue(ctrl.should_force_close(320, recent_text=closed))
+
+    def test_strata_1053_recover_unclosed_think_stop(self) -> None:
+        res = AH.recover_unclosed_think_stop("", "step 1: inspect logs", "stop")
+        self.assertEqual(res, {"should_continue": True, "close_prefix": "</think>\n", "reason": "unclosed_think_empty_stop"})
+        self.assertFalse(AH.recover_unclosed_think_stop("", "reasoning", "stop", already_continued=True)["should_continue"])
+        self.assertFalse(AH.recover_unclosed_think_stop("Answer", "reasoning", "stop")["should_continue"])
+        self.assertFalse(AH.recover_unclosed_think_stop("", "reasoning", "length")["should_continue"])
+
 
 if __name__ == "__main__":
     unittest.main()
