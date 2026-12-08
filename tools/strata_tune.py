@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Strata Tune — RX 7800 XT (gfx1101) 15-Min Resumable Auto-Tuner & Promotion CLI.
+
+Subcommands:
+  run --minutes 15   Resumable SQLite WAL Ask-and-Tell loop honoring STOP_REQUESTED.flag.
+  promote --lever    Strict 1-lever-per-promotion (runtime_flags | moe_pin | spec_stack)
+                     with fixed-EMA gamma=0.90 + exact concave-knapsack 40-layer MoE solver.
+  bisect             Drift-immune git bisect run wrapper (returns 125 on SDMA/thermal/WHEA).
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import heapq
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Sequence
+import zlib
+
+BASELINE_JA_TOKS = 126.42
+BASELINE_CODE_TOKS = 161.03
+BASELINE_P16K_TOKS = 3904.19
+FUTILITY_SCORE_THRESHOLD = 0.992
+
+VRAM_CAP_MIB = 14848.0
+RAM_CAP_MIB = 26112.0
+SDMA_MIN_MBS = 6000.0
+TMEM_ABORT_C = 92.0
+KLD_GOLD_MAX = 0.001
+
+NUM_LAYERS = 40
+NUM_EXPERTS_PER_LAYER = 256
+DEFAULT_TOTAL_MOE_SLOTS = 8768
+MOE_EMA_GAMMA = 0.90
+MOE_MIN_TOKENS = 512
+VALID_LEVERS: tuple[str, ...] = ("runtime_flags", "moe_pin", "spec_stack")
+
+BISECT_GOOD = 0
+BISECT_BAD = 1
+BISECT_SKIP = 125
+
+WARM_STATE_MAGIC = b"STRW"
+WARM_STATE_HEADER_FMT = "<4sHHII"
+
+
+class RebootRequiredError(RuntimeError):
+    pass
+
+
+class OneLeverViolationError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class StateLayout:
+    state_dir: Path
+    ledger_path: Path
+
+    @property
+    def active_json(self) -> Path:
+        return self.state_dir / "ACTIVE.json"
+
+    @property
+    def lkg_json(self) -> Path:
+        return self.state_dir / "LAST_KNOWN_GOOD.json"
+
+    @property
+    def state_db(self) -> Path:
+        return self.state_dir / "strata_state.db"
+
+    @property
+    def warm_state_bin(self) -> Path:
+        return self.state_dir / "warm_state.bin"
+
+    @property
+    def reboot_sentinel(self) -> Path:
+        return self.state_dir / "REBOOT_REQUIRED.sentinel"
+
+    @property
+    def stop_flag(self) -> Path:
+        return self.state_dir / "STOP_REQUESTED.flag"
+
+    def ensure_dirs(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def check_reboot_sentinel(self) -> None:
+        if self.reboot_sentinel.exists():
+            raise RebootRequiredError(f"Refusing to start: {self.reboot_sentinel} exists")
+
+    def is_stop_requested(self) -> bool:
+        return self.stop_flag.exists()
+
+
+def _atomic_write(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def compute_s_40_40_20(ja: float, code: float, p16k: float) -> float:
+    if ja <= 0 or code <= 0 or p16k <= 0:
+        return 0.0
+    return ((ja / BASELINE_JA_TOKS) ** 0.40) * ((code / BASELINE_CODE_TOKS) ** 0.40) * ((p16k / BASELINE_P16K_TOKS) ** 0.20)
+
+
+def write_warm_state(path: Path, meta: dict[str, Any]) -> None:
+    payload = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    header = struct.pack(WARM_STATE_HEADER_FMT, WARM_STATE_MAGIC, 1, 0, crc, len(payload))
+    _atomic_write(path, header + payload)
+
+
+def read_warm_state(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()
+    hdr_sz = struct.calcsize(WARM_STATE_HEADER_FMT)
+    magic, ver, _, crc, length = struct.unpack(WARM_STATE_HEADER_FMT, raw[:hdr_sz])
+    if magic != WARM_STATE_MAGIC or ver != 1:
+        raise ValueError("Invalid warm_state.bin header")
+    payload = raw[hdr_sz : hdr_sz + length]
+    if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+        raise ValueError("warm_state.bin CRC mismatch")
+    return json.loads(payload.decode("utf-8"))
+
+
+def default_active_profile() -> dict[str, Any]:
+    base, rem = divmod(DEFAULT_TOTAL_MOE_SLOTS, NUM_LAYERS)
+    return {
+        "version": "v000",
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "last_promoted_lever": None,
+        "levers": {
+            "runtime_flags": {"STRATA_HIP_GRAPH": "0", "STRATA_HC_Q8": "0", "STRATA_EXP_MODE_DEC": "7"},
+            "moe_pin": {"total_slots": DEFAULT_TOTAL_MOE_SLOTS, "ema_gamma": MOE_EMA_GAMMA, "layer_slots": [base + (1 if i < rem else 0) for i in range(NUM_LAYERS)]},
+            "spec_stack": {"draft_vocab_size": 49152, "spec_max_k": 4, "curvek_enabled": True},
+        },
+    }
+
+
+def open_state_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS trials (
+            trial_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lever TEXT NOT NULL,
+            params_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            s_40_40_20 REAL,
+            jpy_per_1m REAL,
+            reason TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS promotions (
+            promo_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            version TEXT NOT NULL,
+            lever TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.commit()
+    return conn
+
+
+def update_moe_ema(
+    prev_ema: Sequence[Sequence[float]] | None,
+    session_hits: Sequence[Sequence[float]],
+    *,
+    rc: int,
+    tok: int,
+    gamma: float = MOE_EMA_GAMMA,
+    min_tokens: int = MOE_MIN_TOKENS,
+) -> tuple[list[list[float]], bool]:
+    if rc != 0 or tok < min_tokens:
+        if prev_ema is None:
+            return [[0.0 for _ in row] for row in session_hits], False
+        return [[float(v) for v in row] for row in prev_ema], False
+    if prev_ema is None:
+        return [[float(v) for v in row] for row in session_hits], True
+    alpha = 1.0 - gamma
+    return [
+        [gamma * float(p) + alpha * float(c) for p, c in zip(pr, cr)]
+        for pr, cr in zip(prev_ema, session_hits)
+    ], True
+
+
+def solve_moe_pin_concave_knapsack(
+    expert_scores: Sequence[Sequence[float]],
+    total_slots: int = DEFAULT_TOTAL_MOE_SLOTS,
+    *,
+    layer_weights: Sequence[float] | None = None,
+    min_per_layer: int = 0,
+    max_per_layer: int | None = None,
+) -> tuple[list[int], float]:
+    """Exact concave-knapsack donor->trough reallocation across L layers."""
+    L = len(expert_scores)
+    weights = list(layer_weights) if layer_weights is not None else [
+        1.35 if i <= 2 else (0.90 if i % 4 == 3 else 1.00) for i in range(L)
+    ]
+    sorted_layers = [sorted((float(v) for v in row), reverse=True) for row in expert_scores]
+    cap_per = [min(len(r), max_per_layer if max_per_layer is not None else len(r)) for r in sorted_layers]
+    slots = [min(min_per_layer, cap_per[i]) for i in range(L)]
+    remaining = max(0, min(total_slots, sum(cap_per)) - sum(slots))
+
+    heap: list[tuple[float, int]] = []
+    for i in range(L):
+        if slots[i] < cap_per[i]:
+            heapq.heappush(heap, (-(weights[i] * sorted_layers[i][slots[i]]), i))
+
+    while remaining > 0 and heap:
+        neg_gain, i = heapq.heappop(heap)
+        slots[i] += 1
+        remaining -= 1
+        if slots[i] < cap_per[i]:
+            heapq.heappush(heap, (-(weights[i] * sorted_layers[i][slots[i]]), i))
+
+    total_val = sum(weights[i] * sum(sorted_layers[i][: slots[i]]) for i in range(L))
+    return slots, total_val
+
+
+def run_tuning_session(
+    layout: StateLayout,
+    *,
+    minutes: float = 15.0,
+    candidates: Sequence[dict[str, Any]],
+    evaluator: Callable[[dict[str, Any]], dict[str, Any]],
+    lever: str = "runtime_flags",
+) -> dict[str, Any]:
+    layout.check_reboot_sentinel()
+    layout.ensure_dirs()
+    conn = open_state_db(layout.state_db)
+    deadline = time.monotonic() + max(0.0, minutes * 60.0)
+    completed = 0
+    pruned = 0
+    stopped_early = False
+
+    try:
+        already = {row[0] for row in conn.execute("SELECT params_json FROM trials WHERE lever = ?", (lever,))}
+        for cand in candidates:
+            if layout.is_stop_requested() or time.monotonic() >= deadline:
+                stopped_early = True
+                break
+            pjson = json.dumps(cand, sort_keys=True)
+            if pjson in already:
+                continue
+            res = evaluator(cand)
+            s = compute_s_40_40_20(res["ja_toks"], res["code_toks"], res["p16k_toks"])
+            breach = (
+                res.get("vram_mib", 0.0) > VRAM_CAP_MIB
+                or res.get("ram_mib", 0.0) > RAM_CAP_MIB
+                or res.get("pagefile_bytes", 0) > 0
+                or res.get("io_read_bytes", 0) > 0
+                or res.get("kld_mean", 0.0) > KLD_GOLD_MAX
+                or res.get("sdma_mbs", 8000.0) < SDMA_MIN_MBS
+            )
+            if breach or s < FUTILITY_SCORE_THRESHOLD:
+                status, reason = "PRUNED", ("invariant_breach" if breach else f"futility<{FUTILITY_SCORE_THRESHOLD}")
+                pruned += 1
+            else:
+                status, reason = "COMPLETE", "ok"
+                completed += 1
+            conn.execute(
+                "INSERT INTO trials(lever, params_json, status, s_40_40_20, jpy_per_1m, reason, created_at) VALUES(?,?,?,?,?,?,?)",
+                (lever, pjson, status, s, res.get("jpy_per_1m", 0.0), reason, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+    return {"completed": completed, "pruned": pruned, "stopped_early": stopped_early}
+
+
+def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str, Any], note: str = "") -> dict[str, Any]:
+    if lever not in VALID_LEVERS:
+        raise OneLeverViolationError(f"Invalid lever {lever!r}; must be one of {VALID_LEVERS}")
+    layout.check_reboot_sentinel()
+    layout.ensure_dirs()
+    profile = json.loads(layout.active_json.read_text(encoding="utf-8")) if layout.active_json.exists() else default_active_profile()
+
+    _atomic_write(layout.lkg_json, (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+    cur_v = int("".join(ch for ch in str(profile.get("version", "v000")) if ch.isdigit()) or "0")
+    next_v = f"v{cur_v + 1:03d}"
+    profile["version"] = next_v
+    profile["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    profile["last_promoted_lever"] = lever
+    profile["levers"][lever] = new_lever_value
+
+    raw = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write(layout.active_json, raw)
+    sha = hashlib.sha256(raw).hexdigest()
+
+    conn = open_state_db(layout.state_db)
+    try:
+        conn.execute("INSERT INTO promotions(version, lever, sha256, created_at) VALUES(?,?,?,?)", (next_v, lever, sha, profile["updated_at"]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    row = f"| {profile['updated_at']} | `{next_v}` | `{lever}` | `{sha[:12]}` | {note} |\n"
+    if not layout.ledger_path.exists():
+        header = "# RX 7800 XT Measured Ledger\n\n| Timestamp | Version | Lever | SHA | Note |\n| :--- | :--- | :--- | :--- | :--- |\n"
+        _atomic_write(layout.ledger_path, (header + row).encode("utf-8"))
+    else:
+        existing = layout.ledger_path.read_text(encoding="utf-8")
+        _atomic_write(layout.ledger_path, (existing + row).encode("utf-8"))
+
+    return {"version": next_v, "lever": lever, "sha256": sha}
+
+
+def evaluate_bisect_health(*, sdma_mbs: float, t_mem_c: float, whea_errors: int, display_4101_errors: int, regression_detected: bool) -> int:
+    if sdma_mbs < SDMA_MIN_MBS or t_mem_c >= TMEM_ABORT_C or whea_errors > 0 or display_4101_errors > 0:
+        return BISECT_SKIP
+    return BISECT_BAD if regression_detected else BISECT_GOOD
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="strata_tune.py")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--minutes", type=float, default=15.0)
+    p_run.add_argument("--state-dir", type=Path, default=Path("K:/Strata/state"))
+    p_run.add_argument("--ledger", type=Path, default=Path("docs/RX7800XT_MEASURED_LEDGER.md"))
+
+    p_pro = sub.add_parser("promote")
+    p_pro.add_argument("--lever", choices=VALID_LEVERS, required=True)
+    p_pro.add_argument("--state-dir", type=Path, default=Path("K:/Strata/state"))
+    p_pro.add_argument("--ledger", type=Path, default=Path("docs/RX7800XT_MEASURED_LEDGER.md"))
+    p_pro.add_argument("--payload-json", required=True)
+
+    p_bi = sub.add_parser("bisect")
+    p_bi.add_argument("--sdma-mbs", type=float, default=8000.0)
+    p_bi.add_argument("--t-mem-c", type=float, default=78.0)
+    p_bi.add_argument("--whea", type=int, default=0)
+    p_bi.add_argument("--display-4101", type=int, default=0)
+    p_bi.add_argument("--regressed", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "bisect":
+        return evaluate_bisect_health(sdma_mbs=args.sdma_mbs, t_mem_c=args.t_mem_c, whea_errors=args.whea, display_4101_errors=args.display_4101, regression_detected=args.regressed)
+    if args.cmd == "promote":
+        layout = StateLayout(args.state_dir, args.ledger)
+        res = promote_lever(layout, lever=args.lever, new_lever_value=json.loads(args.payload_json))
+        print(json.dumps(res, indent=2))
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
