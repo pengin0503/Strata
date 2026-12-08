@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use super::health_tray::{HealthLevel, TelemetrySnapshot, TelemetrySource};
+use super::health_tray::{HealthLevel, TelemetryProvider, TelemetrySnapshot, TelemetrySource};
 
 pub const DEFAULT_JPY_PER_KWH: f64 = 31.0;
 pub const WDDM_VRAM_CAP_MIB: u32 = 14_848;
@@ -89,6 +89,12 @@ impl TelemetryCollector {
             ladder_state,
             session_jpy: self.session_jpy as f32,
         }
+    }
+}
+
+impl TelemetryProvider for TelemetryCollector {
+    fn poll_snapshot(&mut self) -> TelemetrySnapshot {
+        self.poll()
     }
 }
 

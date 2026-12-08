@@ -3,6 +3,7 @@
 //! Zone-A isolated RX 7800 XT (gfx1101 / Windows 11) Tauri shell module.
 //! Compiled only when Cargo feature `rx7800xt-custom` is enabled (`std` only).
 
+pub mod adlx_dxgi;
 pub mod boot_check;
 pub mod health_tray;
 pub mod tuner_bridge;
@@ -10,7 +11,8 @@ pub mod tuner_bridge;
 pub use boot_check::{
     verify_current_env, verify_env_with, BootCheckItem, BootCheckReport, CheckSeverity,
 };
-pub use health_tray::{format_tray_tooltip, HealthLevel, HealthSnapshot};
+pub use adlx_dxgi::{accumulate_session_jpy, classify_ladder_level, TelemetryCollector, DEFAULT_JPY_PER_KWH, WDDM_VRAM_CAP_MIB};
+pub use health_tray::{format_tray_tooltip, format_tray_tooltip_telemetry, HealthLevel, HealthSnapshot, TelemetryProvider, TelemetrySnapshot, TelemetrySource};
 pub use tuner_bridge::{
     build_tuner_command_args, evaluate_sdma_shutdown, is_stop_requested, stop_flag_path,
     SdmaShutdownAction, SdmaShutdownState, TunerBridgeError, TunerLaunchConfig,

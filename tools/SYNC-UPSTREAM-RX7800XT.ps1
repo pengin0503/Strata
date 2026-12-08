@@ -26,8 +26,10 @@ $ErrorActionPreference = "Stop"
 
 Remove-Item Env:GPU_MAX_HW_QUEUES -ErrorAction SilentlyContinue
 Remove-Item Env:STRATA_RDNA23_NO_PLE_MMAP -ErrorAction SilentlyContinue
+Remove-Item Env:STRATA_RDNA23_SPEC -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8 = "0"
 $env:STRATA_HIP_GRAPH = "0"
+$env:STRATA_Q4_GRAPH = "0"
 $env:STRATA_HIP_VMM = "0"
 $env:STRATA_VERIFY_ASYNC_LAUNCH = "0"
 $env:PAL_DISABLE_SDMA = "1"
@@ -80,7 +82,7 @@ function Invoke-CheckedCommand([string]$FilePath, [string[]]$Arguments, [string]
 Push-Location $RepoRoot
 try {
     Write-Host "Strata RX 7800 XT 安全アップストリーム同期を開始します" -ForegroundColor Green
-    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH, STRATA_HIP_VMM=$env:STRATA_HIP_VMM, PAL_DISABLE_SDMA=$env:PAL_DISABLE_SDMA"
+    Write-Info "環境インバリアント: GPU_MAX_HW_QUEUES/NO_PLE_MMAP/RDNA23_SPEC=<未設定>, STRATA_HC_Q8=$env:STRATA_HC_Q8, STRATA_HIP_GRAPH=$env:STRATA_HIP_GRAPH, STRATA_Q4_GRAPH=$env:STRATA_Q4_GRAPH, STRATA_HIP_VMM=$env:STRATA_HIP_VMM, PAL_DISABLE_SDMA=$env:PAL_DISABLE_SDMA"
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw "git が見つかりません。Git for Windows をインストールして再度実行してください。"

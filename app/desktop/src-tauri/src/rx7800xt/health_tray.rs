@@ -146,7 +146,23 @@ pub struct TelemetrySnapshot {
     pub session_jpy: f32,
 }
 
+pub trait TelemetryProvider {
+    fn poll_snapshot(&mut self) -> TelemetrySnapshot;
+}
+
 impl TelemetrySnapshot {
+    pub fn from_collector<P, F>(collector: &mut P, hwinfo: F) -> Self
+    where
+        P: TelemetryProvider,
+        F: FnOnce() -> Option<Self>,
+    {
+        let primary = collector.poll_snapshot();
+        if primary.source != TelemetrySource::Unavailable {
+            return primary;
+        }
+        Self::from_providers(|| None, hwinfo)
+    }
+
     pub fn from_providers<F1, F2>(adlx_dxgi: F1, hwinfo: F2) -> Self
     where
         F1: FnOnce() -> Option<Self>,

@@ -1,0 +1,205 @@
+name: RX 7800 XT Invariants
+
+# Copy to .github/workflows/rx7800xt-invariants.yml to activate on GitHub Actions.
+# Fast, zero-GPU invariant checks (<2 min on ubuntu-24.04) for the RX 7800 XT
+# optimization stack: Python unit tests, Node 22 tests (with live node:sqlite
+# FTS5), ja/en i18n key parity, and static unified-diff validation for
+# tools/patches/*.patch (forbidding edits to engine/src/split/ and
+# engine/src/inkling2/).
+
+on:
+  push:
+    branches:
+      - rx7800xt-opt
+      - docs/reorganize-rx7800xt-blueprint
+    paths:
+      - .github/workflows/rx7800xt-invariants.yml
+      - tests/**
+      - tools/**
+      - patches/**
+      - app/host/server/rx7800xt/**
+      - app/host/server/wddm-vram-supervisor.mjs
+      - app/host/src/components/rx7800xt/**
+      - app/host/src/locales/rx7800xt-*.json
+      - app/desktop/src-tauri/src/rx7800xt/**
+      - README-RX7800XT.md
+  pull_request:
+    branches:
+      - rx7800xt-opt
+      - docs/reorganize-rx7800xt-blueprint
+    paths:
+      - .github/workflows/rx7800xt-invariants.yml
+      - tests/**
+      - tools/**
+      - patches/**
+      - app/host/server/rx7800xt/**
+      - app/host/server/wddm-vram-supervisor.mjs
+      - app/host/src/components/rx7800xt/**
+      - app/host/src/locales/rx7800xt-*.json
+      - app/desktop/src-tauri/src/rx7800xt/**
+      - README-RX7800XT.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rx7800xt-invariants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  invariants:
+    name: RX 7800 XT fast invariants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js 22 (with built-in node:sqlite FTS5)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 1. Run Python unit tests
+        run: python3 -m unittest tests/test_*.py -v
+
+      - name: 2. Run Node 22 test suite
+        run: node --test tests/*.test.mjs
+
+      - name: 3. Verify rx7800xt i18n key parity (ja vs en)
+        run: |
+          python3 - << 'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          ja_path = Path("app/host/src/locales/rx7800xt-ja.json")
+          en_path = Path("app/host/src/locales/rx7800xt-en.json")
+
+          ja = json.loads(ja_path.read_text(encoding="utf-8"))
+          en = json.loads(en_path.read_text(encoding="utf-8"))
+
+          def flatten(obj, prefix=""):
+              out = {}
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      key = f"{prefix}.{k}" if prefix else k
+                      if isinstance(v, dict):
+                          out.update(flatten(v, key))
+                      else:
+                          out[key] = v
+              return out
+
+          ja_flat = flatten(ja)
+          en_flat = flatten(en)
+
+          errors = []
+          only_ja = sorted(set(ja_flat) - set(en_flat))
+          only_en = sorted(set(en_flat) - set(ja_flat))
+          if only_ja:
+              errors.append(f"Keys missing in {en_path}: {only_ja}")
+          if only_en:
+              errors.append(f"Keys missing in {ja_path}: {only_en}")
+
+          placeholder_re = re.compile(r"\{\{?\w+\}?\}")
+          for key in sorted(set(ja_flat) & set(en_flat)):
+              jv, ev = ja_flat[key], en_flat[key]
+              if type(jv) is not type(ev):
+                  errors.append(
+                      f"Type mismatch for '{key}': ja={type(jv).__name__}, en={type(ev).__name__}"
+                  )
+              elif isinstance(jv, str):
+                  if not jv.strip() or not ev.strip():
+                      errors.append(f"Empty translation value for '{key}'")
+                  jph = sorted(placeholder_re.findall(jv))
+                  eph = sorted(placeholder_re.findall(ev))
+                  if jph != eph:
+                      errors.append(f"Placeholder mismatch for '{key}': ja={jph}, en={eph}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+
+          print(f"OK: i18n parity verified ({len(ja_flat)} keys across ja and en)")
+          PY
+
+      - name: 4. Validate tools/patches/*.patch syntax and forbidden paths
+        run: |
+          python3 - << 'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          FORBIDDEN_PREFIXES = ("engine/src/split/", "engine/src/inkling2/")
+          patches = sorted(Path("tools/patches").glob("*.patch"))
+          if not patches:
+              print("ERROR: no tools/patches/*.patch files found", file=sys.stderr)
+              sys.exit(1)
+
+          hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+          errors = []
+
+          for patch in patches:
+              lines = patch.read_text(encoding="utf-8").splitlines()
+              has_old = any(line.startswith("--- ") for line in lines)
+              has_new = any(line.startswith("+++ ") for line in lines)
+              has_hunk = any(hunk_re.match(line) for line in lines)
+              if not (has_old and has_new and has_hunk):
+                  errors.append(f"{patch}: missing unified diff headers (--- / +++ / @@)")
+                  continue
+
+              proc = subprocess.run(
+                  ["git", "apply", "--numstat", str(patch)],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  errors.append(
+                      f"{patch}: invalid unified diff (git apply --numstat failed): {proc.stderr.strip()}"
+                  )
+                  continue
+
+              touched = []
+              for row in proc.stdout.splitlines():
+                  parts = row.split("\t", 2)
+                  if len(parts) == 3:
+                      touched.append(parts[2])
+
+              for line in lines:
+                  if line.startswith(("--- ", "+++ ")):
+                      raw = line[4:].split("\t", 1)[0].strip()
+                      if raw != "/dev/null":
+                          touched.append(re.sub(r"^(?:a/|b/|\./)+", "", raw))
+                  elif line.startswith("diff --git "):
+                      for tok in line.split()[2:4]:
+                          touched.append(re.sub(r"^(?:a/|b/|\./)+", "", tok))
+
+              if not touched:
+                  errors.append(f"{patch}: parsed zero touched files")
+                  continue
+
+              for target in sorted(set(touched)):
+                  norm = target.lstrip("./")
+                  for forbidden in FORBIDDEN_PREFIXES:
+                      if norm == forbidden.rstrip("/") or norm.startswith(forbidden):
+                          errors.append(
+                              f"{patch}: touches forbidden path '{norm}' (rule: {forbidden})"
+                          )
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+
+          print(f"OK: validated {len(patches)} patches in tools/patches/*.patch (0 forbidden paths)")
+          PY

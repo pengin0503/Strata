@@ -1,31 +1,28 @@
 // engine/src/kernels/hip/hip_dpp.cuh
 // Bit-exact (0-ULP, dKLD = 0.0) Wave32 register-only XOR butterfly primitives for RDNA3 (gfx1101).
 // Descending order (M = 16 -> 8 -> 4 -> 2 -> 1):
-//   M = 16      : v_permlanex16_b32 (cross-row 16-lane swap, pure VALU, 0 LDS)
+//   M = 16     : v_permlanex16_b32 (cross-row 16-lane swap, pure VALU, 0 LDS)
 //   M = 8,4,2,1 : DPP16 row_xmask:M (dpp_ctrl = 0x160 | M, folds into v_add_f32_dpp / v_max_f32_dpp)
 //
-// Round 25 Track 2 hot sites (Niko1221/Strata@7f7dda38):
+// Opt-in default OFF: define -DSTRATA_HIP_DPP_REDUCE=1 on HIP Wave32 (e.g. gfx1101) to enable.
+// Round 25/26 hot sites (Niko1221/Strata@7f7dda38):
 //   P1: engine/src/kernels/cuda/qsa_select.cu:2063 (block_scores_multi_body)
 //   P2: engine/src/kernels/cuda/iq_kernels.cu:7128-7131 (native_gu_fused_kernel)
-//   P3: engine/src/kernels/cuda/iq_kernels.cu:2075-2078, 2124-2127, 2133-2137 (row_dot2_*_sub16)
+//   P3: engine/src/kernels/cuda/iq_kernels.cu:2075-2078, 2124-2127 (row_dot2_*_sub16)
 //   P4: engine/src/kernels/cuda/iq_kernels.cu:976-980 (warp_sum)
-//   P5: engine/src/kernels/cuda/iq_kernels.cu:1871, 1920, 1956, 1992, 2029, 6794, 6851
+//   P5: engine/src/kernels/cuda/iq_kernels.cu:1871, 1920, 1956, 1992, 2029, 6794, 6845
 #pragma once
 
 #include <cstdint>
 #include <cuda_runtime.h>
 
 #if !defined(STRATA_HIP_DPP_REDUCE)
-#  if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__) && !defined(STRATA_HIP_GFX906)
-#    define STRATA_HIP_DPP_REDUCE 1
-#  else
-#    define STRATA_HIP_DPP_REDUCE 0
-#  endif
+# define STRATA_HIP_DPP_REDUCE 0
 #endif
 
 #if STRATA_HIP_DPP_REDUCE && (!defined(__HIP_PLATFORM_AMD__) || defined(STRATA_HIP_GFX906))
-#  undef STRATA_HIP_DPP_REDUCE
-#  define STRATA_HIP_DPP_REDUCE 0
+# undef STRATA_HIP_DPP_REDUCE
+# define STRATA_HIP_DPP_REDUCE 0
 #endif
 
 namespace strata::kernels::hip_dpp {
@@ -33,7 +30,7 @@ namespace strata::kernels::hip_dpp {
 template <int M>
 __device__ __forceinline__ int xor_move_i32(int bits) {
     static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "Wave32 XOR mask must be 1,2,4,8,16");
-#if STRATA_HIP_DPP_REDUCE
+#if defined(STRATA_HIP_DPP_REDUCE) && STRATA_HIP_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__)
     if constexpr (M == 16) {
         return __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false);
     } else {
