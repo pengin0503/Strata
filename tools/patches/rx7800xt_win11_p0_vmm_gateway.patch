@@ -1,0 +1,63 @@
+# Round 24 P0 Win11 Guard Patch Bundle (RX 7800 XT / gfx1101)
+# Targets:
+#   1. engine/src/core/vmm.cpp (Issue #8720/#8666): Default STRATA_HIP_VMM OFF on _WIN32
+#      unless explicitly opted-in via STRATA_HIP_VMM=1.
+#   2. app/host/server/native-gateway.mjs (Issue #8711): Replace undici default 300s
+#      headersTimeout fetch with zero-dep node:http loopbackHttpFetch honoring
+#      STRATA_GATEWAY_HEADERS_TIMEOUT_MS (default 900000 ms, 0 = unlimited).
+#
+# ΔKLD = 0.0 (host-side memory/transport guard only; zero kernel math changes).
+# Apply on top of Niko1221/Strata@7f7dda38 (or verify offsets with `git apply --check`).
+
+--- a/engine/src/core/vmm.cpp
++++ b/engine/src/core/vmm.cpp
+@@ -222,7 +222,12 @@ void vmm_init_from_env() {
+     const char* env = std::getenv("STRATA_HIP_VMM");
++#if defined(_WIN32)
++    // PR #8720 / #8666: Win11 WDDM hipMemCreate/hipMemMap stalls or faults;
++    // keep VMM disabled by default on Windows unless explicitly set to '1'.
++    if (env == nullptr || env[0] != '1') return;
++#else
+     if (env != nullptr && env[0] == '0') return;
++#endif
+     g_vmm_enabled = true;
+ }
+--- a/app/host/server/native-gateway.mjs
++++ b/app/host/server/native-gateway.mjs
+@@ -1,6 +1,42 @@
++import http from 'node:http';
++
++const DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS = 900_000;
++
++export function resolveGatewayHeadersTimeoutMs(env = process.env) {
++  const raw = env.STRATA_GATEWAY_HEADERS_TIMEOUT_MS;
++  if (raw === undefined || raw === '') return DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS;
++  const parsed = Number(raw);
++  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_GATEWAY_HEADERS_TIMEOUT_MS;
++  return Math.floor(parsed);
++}
++
++export function loopbackHttpFetch(urlStr, init = {}, env = process.env) {
++  const target = new URL(urlStr);
++  const timeoutMs = resolveGatewayHeadersTimeoutMs(env);
++  return new Promise((resolve, reject) => {
++    const req = http.request(
++      {
++        hostname: target.hostname,
++        port: target.port || 80,
++        path: target.pathname + target.search,
++        method: init.method || 'POST',
++        headers: init.headers || {},
++      },
++      (res) => resolve(res),
++    );
++    if (timeoutMs > 0) {
++      req.setTimeout(timeoutMs, () => req.destroy(new Error(`gateway headers timeout (${timeoutMs}ms)`)));
++    } else {
++      req.setTimeout(0);
++    }
++    req.on('error', reject);
++    if (init.body) req.write(init.body);
++    req.end();
++  });
++}

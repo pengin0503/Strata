@@ -31,7 +31,13 @@ amdhsa.kernels:
 
 class TestStrataGuard(unittest.TestCase):
     def test_preflight_env_and_sdma_sentinel(self) -> None:
-        good_env = {"STRATA_HC_Q8": "0", "STRATA_HIP_GRAPH": "0"}
+        good_env = {
+            "STRATA_HC_Q8": "0",
+            "STRATA_HIP_GRAPH": "0",
+            "STRATA_HIP_VMM": "0",
+            "STRATA_VERIFY_ASYNC_LAUNCH": "0",
+            "PAL_DISABLE_SDMA": "1",
+        }
         with tempfile.TemporaryDirectory() as td:
             sent = Path(td) / "REBOOT_REQUIRED.sentinel"
             rep = SG.run_preflight(env=good_env, vram_mib=14000, ram_mib=20000, pagefile_mib=0, io_read_mbps=0, sdma_mbps=8200, sentinel_path=sent, require_metrics=True)
@@ -42,8 +48,16 @@ class TestStrataGuard(unittest.TestCase):
             self.assertFalse(bad1.ok)
             bad6 = SG.run_preflight(env={**good_env, "GPU_MAX_HW_QUEUES": "6"}, sentinel_path=sent)
             self.assertFalse(bad6.ok)
-            bad_hc = SG.run_preflight(env={"STRATA_HC_Q8": "1", "STRATA_HIP_GRAPH": "0"}, sentinel_path=sent)
+            bad_hc = SG.run_preflight(env={**good_env, "STRATA_HC_Q8": "1"}, sentinel_path=sent)
             self.assertFalse(bad_hc.ok)
+            bad_vmm = SG.run_preflight(env={**good_env, "STRATA_HIP_VMM": "1"}, sentinel_path=sent)
+            self.assertFalse(bad_vmm.ok)
+            bad_async = SG.run_preflight(env={**good_env, "STRATA_VERIFY_ASYNC_LAUNCH": "1"}, sentinel_path=sent)
+            self.assertFalse(bad_async.ok)
+            bad_sdma_env = SG.run_preflight(env={**good_env, "PAL_DISABLE_SDMA": "0"}, sentinel_path=sent)
+            self.assertFalse(bad_sdma_env.ok)
+            bad_ple = SG.run_preflight(env={**good_env, "STRATA_RDNA23_NO_PLE_MMAP": "1"}, sentinel_path=sent)
+            self.assertFalse(bad_ple.ok)
 
             deg = SG.run_preflight(env=good_env, sdma_mbps=3200, sentinel_path=sent)
             self.assertFalse(deg.ok)
@@ -71,6 +85,12 @@ class TestStrataGuard(unittest.TestCase):
         self.assertFalse(rep_red.ok)
         self.assertEqual(rep_red.worst_state, SG.WatchState.S3_RED)
         self.assertTrue(rep_red.emergency)
+
+        # Power preset ceiling check (180W + 5W tolerance = 185W)
+        pwr_json = json.dumps({"dedicated_vram_mib": 12000, "shared_vram_mib": 0, "t_mem_c": 75, "pagefile_mib": 0, "io_read_mbps": 0, "gpu_power_w": 195.0})
+        rep_pwr = SG.run_watch(pwr_json, power_preset="180w")
+        self.assertEqual(rep_pwr.worst_state, SG.WatchState.S1_YELLOW)
+        self.assertTrue(any("180w preset" in r for r in rep_pwr.evaluations[0].reasons))
 
     def test_rollback_atomic_preserves_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:

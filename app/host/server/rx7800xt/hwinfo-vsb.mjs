@@ -1,7 +1,8 @@
 /**
  * Zone-A Desktop Host telemetry helper for AMD Radeon RX 7800 XT (gfx1101).
  * Evaluates GDDR6 T_mem thermal ladder, computes wall-power cost in JPY per 1M output tokens,
- * and provides a mockable HWiNFO Virtual Sensor Bridge (VSB) poller.
+ * provides a mockable HWiNFO Virtual Sensor Bridge (VSB) poller, and normalizes the unified
+ * 6-field telemetry schema across ADLX+DXGI -> HWiNFO64 -> unavailable fallback.
  *
  * Zero external dependencies (Node ESM).
  */
@@ -13,8 +14,18 @@ export const TMEM_THRESHOLDS_C = Object.freeze({
   RED_MIN: 94,
 });
 
+export const TELEMETRY_SOURCES = Object.freeze([
+  'adlx+dxgi',
+  'hwinfo64',
+  'unavailable',
+]);
+
 function roundTo2(value) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function roundTo4(value) {
+  return Math.round((value + Number.EPSILON) * 10000) / 10000;
 }
 
 export function evaluateTmemLadder(tMemC, consecutiveAmberSessions = 0) {
@@ -68,6 +79,95 @@ export function computeJpyPer1MOut({
   const jpyPer1MOut = roundTo2(hoursPer1MOut * (rawWallW / 1000) * jpyPerKwh);
 
   return { wallW, jpyPer1MOut };
+}
+
+export function computeSessionJpyDelta({
+  tbpWatts,
+  cpuW = 20,
+  baseSystemW = 35,
+  psuEfficiency = 0.90,
+  elapsedSec = 0,
+  jpyPerKwh = 31,
+}) {
+  if (!Number.isFinite(tbpWatts) || !Number.isFinite(elapsedSec) || elapsedSec <= 0) {
+    return 0;
+  }
+  const wallW = (tbpWatts + cpuW + baseSystemW) / psuEfficiency;
+  const kwh = (wallW / 1000) * (elapsedSec / 3600);
+  return roundTo4(kwh * jpyPerKwh);
+}
+
+export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable', sessionJpy = 0 } = {}) {
+  const safeSource = TELEMETRY_SOURCES.includes(source) ? source : 'unavailable';
+  const tbpWatts = Number.isFinite(raw?.tbp_watts)
+    ? raw.tbp_watts
+    : Number.isFinite(raw?.gpuW)
+      ? raw.gpuW
+      : null;
+  const tMemC = Number.isFinite(raw?.t_mem_c)
+    ? raw.t_mem_c
+    : Number.isFinite(raw?.tMemC)
+      ? raw.tMemC
+      : null;
+  const vramGlobalUsedMib = Number.isFinite(raw?.vram_global_used_mib)
+    ? raw.vram_global_used_mib
+    : Number.isFinite(raw?.vramUsedMib)
+      ? raw.vramUsedMib
+      : null;
+  const dxgiBudgetMib = Number.isFinite(raw?.dxgi_budget_mib)
+    ? raw.dxgi_budget_mib
+    : Number.isFinite(raw?.vramBudgetMib)
+      ? raw.vramBudgetMib
+      : 14848;
+  const ladder = tMemC !== null
+    ? evaluateTmemLadder(tMemC, raw?.consecutiveAmberSessions ?? 0)
+    : { level: 'UNKNOWN', action: 'none' };
+  const ladderState = typeof raw?.ladder_state === 'string'
+    ? raw.ladder_state
+    : ladder.level;
+  const normalizedSessionJpy = Number.isFinite(raw?.session_jpy)
+    ? roundTo4(raw.session_jpy)
+    : Number.isFinite(sessionJpy)
+      ? roundTo4(sessionJpy)
+      : 0;
+
+  return {
+    source: safeSource,
+    tbp_watts: tbpWatts,
+    t_mem_c: tMemC,
+    vram_global_used_mib: vramGlobalUsedMib,
+    dxgi_budget_mib: dxgiBudgetMib,
+    ladder_state: ladderState,
+    session_jpy: normalizedSessionJpy,
+  };
+}
+
+export async function readTelemetryWithFallback({
+  adlxDxgiProvider = null,
+  hwinfoProvider = null,
+  sessionJpy = 0,
+} = {}) {
+  if (typeof adlxDxgiProvider === 'function') {
+    try {
+      const data = await adlxDxgiProvider();
+      if (data && typeof data === 'object') {
+        return normalizeTelemetrySnapshot(data, { source: 'adlx+dxgi', sessionJpy });
+      }
+    } catch {
+      // Fall through to HWiNFO64
+    }
+  }
+  if (typeof hwinfoProvider === 'function') {
+    try {
+      const data = await hwinfoProvider();
+      if (data && typeof data === 'object') {
+        return normalizeTelemetrySnapshot(data, { source: 'hwinfo64', sessionJpy });
+      }
+    } catch {
+      // Fall through to unavailable
+    }
+  }
+  return normalizeTelemetrySnapshot(null, { source: 'unavailable', sessionJpy });
 }
 
 export function createHwinfoPoller({

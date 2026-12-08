@@ -11,13 +11,16 @@
  *   - POST /api/rx7800xt/docs/search
  *   - POST /api/rx7800xt/docs/read
  * Extended lazy-loaded routes (dynamic `import()` or DI loaders):
- *   - GET  /api/rx7800xt/telemetry      -> hwinfo-vsb.mjs
- *   - POST /api/rx7800xt/security/check -> security/sandbox.mjs
- *   - POST /api/rx7800xt/vision/route   -> vision-router.mjs
- *   - GET  /api/rx7800xt/voice/status   -> voice-engine.mjs
- *   - POST /api/rx7800xt/backup/plan    -> backup-power.mjs
- *   - POST /api/rx7800xt/tune/start     -> 15-min tuner control
- *   - POST /api/rx7800xt/tune/stop      -> 15-min tuner stop
+ *   - GET  /api/rx7800xt/telemetry         -> hwinfo-vsb.mjs (unified 6-field + camelCase)
+ *   - POST /api/rx7800xt/security/check    -> security/sandbox.mjs
+ *   - POST /api/rx7800xt/vision/route      -> vision-router.mjs
+ *   - GET  /api/rx7800xt/voice/status      -> voice-engine.mjs
+ *   - POST /api/rx7800xt/voice/start       -> voice-engine.mjs (acquire + startListening)
+ *   - POST /api/rx7800xt/voice/stop        -> voice-engine.mjs (unload)
+ *   - POST /api/rx7800xt/voice/barge-in    -> voice-engine.mjs (bargeIn)
+ *   - POST /api/rx7800xt/voice/speak       -> voice-engine.mjs (startSpeaking)
+ *   - GET  /api/rx7800xt/voice/events      -> SSE voice state stream (?once=1 supported)
+ *   - POST /api/rx7800xt/backup/plan       -> backup-power.mjs
  */
 import { createRamGuard } from './ram-guard.mjs';
 import { createDocsPackEngine } from './docs-pack.mjs';
@@ -75,6 +78,7 @@ export function createRx7800xtRouter({
   healthProvider = null,
   profilesStore = null,
   telemetryProvider = null,
+  adlxDxgiProvider = null,
   tunerController = null,
   workspaceRoot = process.cwd(),
   telemetryLoader = () => import('./hwinfo-vsb.mjs'),
@@ -100,7 +104,34 @@ export function createRx7800xtRouter({
   const loadBackup = createLazyModule('backup-power', backupLoader);
 
   let voiceInstance = null;
+  const voiceEventLog = [];
+  const voiceSseClients = new Set();
   let tunerState = { running: false, minutes: 15, startedAt: null, stopRequested: false };
+
+  function broadcastVoiceEvent(eventName, data) {
+    const entry = { event: eventName, data, timestamp: new Date().toISOString() };
+    voiceEventLog.push(entry);
+    if (voiceEventLog.length > 50) voiceEventLog.shift();
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(entry)}\n\n`;
+    for (const client of voiceSseClients) {
+      try {
+        if (typeof client.write === 'function') client.write(frame);
+      } catch {
+        voiceSseClients.delete(client);
+      }
+    }
+  }
+
+  async function ensureVoiceEngine() {
+    const mod = await loadVoice();
+    if (!voiceInstance && typeof mod.createVoiceEngine === 'function') {
+      voiceInstance = mod.createVoiceEngine({
+        ramGuard,
+        onStateChange: (ev) => broadcastVoiceEvent('state', ev),
+      });
+    }
+    return { mod, engine: voiceInstance };
+  }
 
   async function readBodyOr400(req, res) {
     try {
@@ -137,10 +168,16 @@ export function createRx7800xtRouter({
     }
 
     if (method === 'GET' && path === '/api/rx7800xt/boot-check') {
+      const gwTimeoutRaw = env.STRATA_GATEWAY_HEADERS_TIMEOUT_MS;
+      const gwTimeoutNum = gwTimeoutRaw !== undefined && gwTimeoutRaw !== '' ? Number(gwTimeoutRaw) : null;
+      const gwTimeoutOk = gwTimeoutNum === null || gwTimeoutNum === 0 || (Number.isFinite(gwTimeoutNum) && gwTimeoutNum >= 60_000);
       const items = [
         { id: 'gpu_max_hw_queues', label: 'GPU_MAX_HW_QUEUES unset', ok: !env.GPU_MAX_HW_QUEUES, detail: env.GPU_MAX_HW_QUEUES || 'UNSET' },
         { id: 'strata_hc_q8', label: 'STRATA_HC_Q8=0 (#8345)', ok: env.STRATA_HC_Q8 === '0', detail: env.STRATA_HC_Q8 ?? '<unset>' },
         { id: 'strata_hip_graph', label: 'STRATA_HIP_GRAPH=0', ok: env.STRATA_HIP_GRAPH === '0', detail: env.STRATA_HIP_GRAPH ?? '<unset>' },
+        { id: 'strata_hip_vmm', label: 'STRATA_HIP_VMM!=1 (#8720)', ok: env.STRATA_HIP_VMM !== '1', detail: env.STRATA_HIP_VMM ?? '<default-off>' },
+        { id: 'strata_no_qwen4_memory_guard', label: 'STRATA_NO_QWEN4_MEMORY_GUARD!=0 (#8676)', ok: env.STRATA_NO_QWEN4_MEMORY_GUARD !== '0', detail: env.STRATA_NO_QWEN4_MEMORY_GUARD ?? '<unset>' },
+        { id: 'strata_gateway_headers_timeout_ms', label: 'STRATA_GATEWAY_HEADERS_TIMEOUT_MS >= 60s or 0 (#8711)', ok: gwTimeoutOk, detail: gwTimeoutRaw ?? '900000 (default)' },
       ];
       return sendJson(res, 200, { ok: items.every(i => i.ok), items });
     }
@@ -190,20 +227,70 @@ export function createRx7800xtRouter({
       } catch (err) {
         return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'hwinfo-vsb', detail: err.message });
       }
-      const sample = telemetryProvider ? (await telemetryProvider()) ?? {} : {};
+      let source = 'unavailable';
+      let sample = {};
+      if (typeof adlxDxgiProvider === 'function') {
+        try {
+          const adlx = await adlxDxgiProvider();
+          if (adlx && typeof adlx === 'object') {
+            sample = adlx;
+            source = 'adlx+dxgi';
+          }
+        } catch {
+          // Fall back to telemetryProvider (HWiNFO64)
+        }
+      }
+      if (source === 'unavailable' && typeof telemetryProvider === 'function') {
+        try {
+          const hw = await telemetryProvider();
+          if (hw && typeof hw === 'object') {
+            sample = hw;
+            source = 'hwinfo64';
+          }
+        } catch {
+          source = 'unavailable';
+        }
+      }
+
       const q = url.searchParams;
-      const tMemC = parseOptionalNumber(q.get('tMemC') ?? q.get('t_mem_c'), sample.tMemC ?? null);
+      const tMemC = parseOptionalNumber(q.get('tMemC') ?? q.get('t_mem_c'), sample.tMemC ?? sample.t_mem_c ?? null);
       const consecutiveAmberSessions = parseOptionalNumber(q.get('consecutiveAmberSessions'), sample.consecutiveAmberSessions ?? 0);
-      const gpuW = parseOptionalNumber(q.get('gpuW'), sample.gpuW ?? 0);
+      const gpuW = parseOptionalNumber(q.get('gpuW') ?? q.get('tbp_watts'), sample.gpuW ?? sample.tbp_watts ?? 0);
       const cpuW = parseOptionalNumber(q.get('cpuW'), sample.cpuW ?? 0);
       const decodeTokS = parseOptionalNumber(q.get('decodeTokS') ?? q.get('tps'), sample.decodeTokS ?? sample.tps ?? 0);
       const jpyPerKwh = parseOptionalNumber(q.get('jpyPerKwh') ?? q.get('yenPerKwh'), sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH);
 
       const tmemLadder = await mod.evaluateTmemLadder(tMemC, consecutiveAmberSessions);
       const power = await mod.computeJpyPer1MOut({ gpuW, cpuW, decodeTokS, jpyPerKwh });
+      const unified = typeof mod.normalizeTelemetrySnapshot === 'function'
+        ? mod.normalizeTelemetrySnapshot(
+            {
+              ...sample,
+              tbp_watts: sample.tbp_watts ?? (gpuW > 0 ? gpuW : sample.gpuW ?? null),
+              t_mem_c: tMemC,
+              ladder_state: tmemLadder?.level ?? 'UNKNOWN',
+            },
+            { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 },
+          )
+        : {
+            source,
+            tbp_watts: gpuW,
+            t_mem_c: tMemC,
+            vram_global_used_mib: sample.vram_global_used_mib ?? null,
+            dxgi_budget_mib: sample.dxgi_budget_mib ?? 14848,
+            ladder_state: tmemLadder?.level ?? 'UNKNOWN',
+            session_jpy: sample.session_jpy ?? 0,
+          };
 
       return sendJson(res, 200, {
         ok: true,
+        source: unified.source,
+        tbp_watts: unified.tbp_watts,
+        t_mem_c: unified.t_mem_c,
+        vram_global_used_mib: unified.vram_global_used_mib,
+        dxgi_budget_mib: unified.dxgi_budget_mib,
+        ladder_state: unified.ladder_state,
+        session_jpy: unified.session_jpy,
         tMemC,
         tmemLadder,
         power: { gpuW, cpuW, decodeTokS, jpyPerKwh, ...power },
@@ -263,17 +350,17 @@ export function createRx7800xtRouter({
 
     if (method === 'GET' && path === '/api/rx7800xt/voice/status') {
       let mod;
+      let engine;
       try {
-        mod = await loadVoice();
+        ({ mod, engine } = await ensureVoiceEngine());
       } catch (err) {
         return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
       }
       let voiceStatus;
       if (typeof mod.status === 'function') {
         voiceStatus = await mod.status();
-      } else if (typeof mod.createVoiceEngine === 'function') {
-        if (!voiceInstance) voiceInstance = mod.createVoiceEngine({ ramGuard });
-        voiceStatus = await voiceInstance.status();
+      } else if (engine && typeof engine.status === 'function') {
+        voiceStatus = await engine.status();
       } else {
         return sendJson(res, 503, { error: 'module_unavailable', module: 'voice-engine', detail: 'status() export not found' });
       }
@@ -283,6 +370,104 @@ export function createRx7800xtRouter({
         ...(voiceStatus && typeof voiceStatus === 'object' ? voiceStatus : { status: voiceStatus }),
         VOICE_ONNX_SESSION_OPTIONS: onnxOptions,
       });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/voice/start') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      let engine;
+      try {
+        ({ engine } = await ensureVoiceEngine());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
+      }
+      if (!engine) return sendJson(res, 503, { error: 'module_unavailable', module: 'voice-engine' });
+      const acq = engine.acquire(parsed.body ?? {});
+      if (!acq.ok) {
+        return sendJson(res, 409, { ok: false, error: 'ram_guard_denied', ...acq });
+      }
+      const listen = parsed.body?.listen === false ? { ok: true, state: engine.status().state } : engine.startListening();
+      return sendJson(res, 200, { ok: true, acquired: acq, ...listen, status: engine.status() });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/voice/stop') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      let engine;
+      try {
+        ({ engine } = await ensureVoiceEngine());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
+      }
+      if (!engine) return sendJson(res, 503, { error: 'module_unavailable', module: 'voice-engine' });
+      const resUnload = engine.unload(parsed.body?.reason ?? 'manual');
+      return sendJson(res, 200, { ...resUnload, status: engine.status() });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/voice/barge-in') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      let engine;
+      try {
+        ({ engine } = await ensureVoiceEngine());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
+      }
+      if (!engine) return sendJson(res, 503, { error: 'module_unavailable', module: 'voice-engine' });
+      const barge = engine.bargeIn();
+      return sendJson(res, barge.ok ? 200 : 409, { ...barge, status: engine.status() });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/voice/speak') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      let engine;
+      try {
+        ({ engine } = await ensureVoiceEngine());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
+      }
+      if (!engine) return sendJson(res, 503, { error: 'module_unavailable', module: 'voice-engine' });
+      if (engine.status().state === 'unloaded') {
+        const acq = engine.acquire({});
+        if (!acq.ok) return sendJson(res, 409, { ok: false, error: 'ram_guard_denied', ...acq });
+      }
+      const sp = engine.startSpeaking(parsed.body?.text ?? '', parsed.body?.chunkOptions);
+      if (!sp.ok) return sendJson(res, 400, { ok: false, reason: sp.reason, state: sp.state });
+      broadcastVoiceEvent('speak', { utteranceId: sp.utteranceId, chunks: sp.chunks });
+      return sendJson(res, 200, {
+        ok: true,
+        state: sp.state,
+        utteranceId: sp.utteranceId,
+        chunks: sp.chunks,
+        timestamp: sp.timestamp,
+      });
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/voice/events') {
+      let engine;
+      try {
+        ({ engine } = await ensureVoiceEngine());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
+      }
+      const snapshot = engine ? engine.status() : { state: 'unloaded' };
+      const initialFrame = `event: snapshot\ndata: ${JSON.stringify({ status: snapshot, recentEvents: voiceEventLog.slice(-10) })}\n\n`;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store',
+        Connection: 'keep-alive',
+      });
+      if (url.searchParams.get('once') === '1') {
+        res.end(initialFrame);
+        return;
+      }
+      if (typeof res.write === 'function') res.write(initialFrame);
+      voiceSseClients.add(res);
+      if (typeof req.on === 'function') {
+        req.on('close', () => voiceSseClients.delete(res));
+      }
+      return;
     }
 
     if (method === 'POST' && path === '/api/rx7800xt/backup/plan') {

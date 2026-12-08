@@ -36,6 +36,11 @@ PSU_EFFICIENCY: float = 0.90
 DEFAULT_JPY_PER_KWH: float = 31.0
 JPY_1M_OUT_FACTOR_AT_31: float = 8.6111
 
+POWER_PRESETS: dict[str, dict[str, float]] = {
+    "210w": {"gpu_w": 210.0, "cpu_w": 20.0, "wall_w": round((210.0 + 20.0 + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY, 2)},
+    "180w": {"gpu_w": 180.0, "cpu_w": 20.0, "wall_w": round((180.0 + 20.0 + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY, 2)},
+}
+
 DEFAULT_MIN_GAIN: float = 1.005
 DEFAULT_TRIM_FRACTION: float = 0.20
 DEFAULT_BOOTSTRAP_SAMPLES: int = 2000
@@ -51,6 +56,10 @@ KLD_DETERMINISTIC_ENV: dict[str, str] = {
     "STRATA_SPEC_FIXED": "1",
     "STRATA_HC_Q8": "0",
     "STRATA_HIP_GRAPH": "0",
+    "STRATA_HIP_VMM": "0",
+    "STRATA_VERIFY_ASYNC_LAUNCH": "0",
+    "PAL_DISABLE_SDMA": "1",
+    "STRATA_NO_QWEN4_MEMORY_GUARD": "1",
 }
 KLD_DETERMINISTIC_CLI_ARGS: tuple[str, ...] = (
     "--prompt-cache", "0",
@@ -93,6 +102,13 @@ def _get_jis_hanzi_set() -> frozenset[str]:
     return _JIS_HANZI_CACHE
 
 
+def resolve_power_preset(name: str) -> dict[str, float]:
+    key = name.strip().lower()
+    if key not in POWER_PRESETS:
+        raise ValueError(f"Unknown power preset {name!r}; expected one of {tuple(POWER_PRESETS.keys())}")
+    return dict(POWER_PRESETS[key])
+
+
 def compute_composite_score(ja_tok_s: float, code_tok_s: float, p16k_tok_s: float) -> float:
     if ja_tok_s <= 0 or code_tok_s <= 0 or p16k_tok_s <= 0:
         raise ValueError("All throughputs must be > 0")
@@ -105,6 +121,11 @@ def compute_jpy_per_1m_out(p_gpu_w: float, p_cpu_w: float, tok_s: float, *, jpy_
     p_wall = (p_gpu_w + p_cpu_w + SYSTEM_OVERHEAD_W) / PSU_EFFICIENCY
     factor = JPY_1M_OUT_FACTOR_AT_31 * (jpy_per_kwh / DEFAULT_JPY_PER_KWH)
     return p_wall, factor * p_wall / tok_s
+
+
+def compute_preset_jpy_per_1m_out(preset: str, tok_s: float, *, jpy_per_kwh: float = DEFAULT_JPY_PER_KWH) -> tuple[float, float]:
+    cfg = resolve_power_preset(preset)
+    return compute_jpy_per_1m_out(cfg["gpu_w"], cfg["cpu_w"], tok_s, jpy_per_kwh=jpy_per_kwh)
 
 
 def trimmed_median(values: Sequence[float], trim_fraction: float = DEFAULT_TRIM_FRACTION) -> float:
@@ -156,7 +177,6 @@ def evaluate_interleaved_ababab(
     boots = sorted(trimmed_median([ratios[rng.randrange(n)] for _ in range(n)]) for _ in range(n_boot))
     ci_low, ci_high = _percentile(boots, 0.025), _percentile(boots, 0.975)
 
-    # 4-look SPRT-z sequential decision
     log_r = [math.log(r) for r in ratios]
     thresh = math.log(min_gain)
     sprt_decision = "CONTINUE"
@@ -339,6 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("bench", "kld", "fast-gate", "full"), default="bench")
     parser.add_argument("--kld-deterministic", action="store_true")
     parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--power-preset", choices=tuple(POWER_PRESETS.keys()), default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--ja", type=float)
     parser.add_argument("--code", type=float)
@@ -352,9 +373,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_json(kld_deterministic_bundle(), args.out)
         return 0
     if args.baseline_only:
-        ja = args.ja if args.ja is not None else 126.42
-        code = args.code if args.code is not None else 161.03
-        p16k = args.p16k if args.p16k is not None else 3904.19
+        ja = args.ja if args.ja is not None else REF_JA_TOK_S
+        code = args.code if args.code is not None else REF_CODE_TOK_S
+        p16k = args.p16k if args.p16k is not None else REF_P16K_TOK_S
         payload: dict[str, Any] = {
             "mode": "baseline_only",
             "baseline": {
@@ -365,7 +386,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
             "kld_deterministic": kld_deterministic_bundle(),
         }
-        if args.gpu_w is not None and args.cpu_w is not None:
+        if args.power_preset is not None:
+            pw, jpy = compute_preset_jpy_per_1m_out(args.power_preset, ja)
+            payload["baseline"]["power_preset"] = args.power_preset
+            payload["baseline"]["wall_power_w"] = round(pw, 2)
+            payload["baseline"]["jpy_per_1m_out"] = round(jpy, 3)
+        elif args.gpu_w is not None and args.cpu_w is not None:
             pw, jpy = compute_jpy_per_1m_out(args.gpu_w, args.cpu_w, ja)
             payload["baseline"]["wall_power_w"] = round(pw, 2)
             payload["baseline"]["jpy_per_1m_out"] = round(jpy, 3)
@@ -375,7 +401,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         out: dict[str, Any] = {}
         if args.ja and args.code and args.p16k:
             out["s_40_40_20"] = round(compute_composite_score(args.ja, args.code, args.p16k), 5)
-        if args.gpu_w is not None and args.cpu_w is not None and args.ja:
+        if args.power_preset is not None and args.ja:
+            pw, jpy = compute_preset_jpy_per_1m_out(args.power_preset, args.ja)
+            out["power_preset"] = args.power_preset
+            out["wall_power_w"] = round(pw, 2)
+            out["jpy_per_1m_out"] = round(jpy, 3)
+        elif args.gpu_w is not None and args.cpu_w is not None and args.ja:
             pw, jpy = compute_jpy_per_1m_out(args.gpu_w, args.cpu_w, args.ja)
             out["wall_power_w"] = round(pw, 2)
             out["jpy_per_1m_out"] = round(jpy, 3)

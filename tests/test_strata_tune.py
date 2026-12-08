@@ -28,13 +28,11 @@ class TestStrataTune(unittest.TestCase):
             self.assertEqual(r1["completed"], 1)
             self.assertEqual(r1["pruned"], 1)
 
-            # Clear stop flag & resume — already-seen candidates skipped
             layout.stop_flag.unlink()
             r2 = TUNE.run_tuning_session(layout, minutes=1, candidates=cands, evaluator=eval_fn)
             self.assertFalse(r2["stopped_early"])
             self.assertEqual(r2["completed"], 1)
 
-            # Reboot sentinel blocks start
             layout.reboot_sentinel.write_text("SDMA degraded", encoding="utf-8")
             with self.assertRaises(TUNE.RebootRequiredError):
                 TUNE.run_tuning_session(layout, minutes=1, candidates=cands, evaluator=eval_fn)
@@ -45,6 +43,13 @@ class TestStrataTune(unittest.TestCase):
         self.assertEqual(sum(slots), 12)
         self.assertGreater(slots[0], slots[3])
         self.assertGreater(val, 0.0)
+
+        slots_r, val_r, ranked = TUNE.solve_moe_pin_ranked(scores, total_slots=12)
+        self.assertEqual(slots_r, slots)
+        self.assertAlmostEqual(val_r, val, places=6)
+        self.assertEqual(len(ranked), 32)
+        self.assertEqual(ranked[0][0], 0)
+        self.assertEqual(ranked[0][1], 0)
 
         ema, ok_low = TUNE.update_moe_ema(None, [[1.0, 2.0]], rc=0, tok=200)
         self.assertFalse(ok_low)
@@ -65,6 +70,36 @@ class TestStrataTune(unittest.TestCase):
 
             with self.assertRaises(TUNE.OneLeverViolationError):
                 TUNE.promote_lever(layout, lever="invalid_lever", new_lever_value={})
+
+    def test_strp_v1_roundtrip_qwen4_size_and_p0_defaults(self) -> None:
+        self.assertEqual(TUNE.STRP_QWEN4_BYTES, 81944)
+        self.assertIn("210w", TUNE.POWER_PRESETS)
+        self.assertIn("180w", TUNE.POWER_PRESETS)
+
+        prof = TUNE.default_active_profile()
+        rf = prof["levers"]["runtime_flags"]
+        self.assertEqual(rf["STRATA_HIP_VMM"], "0")
+        self.assertEqual(rf["STRATA_VERIFY_ASYNC_LAUNCH"], "0")
+        self.assertEqual(rf["PAL_DISABLE_SDMA"], "1")
+
+        # Full 40x256 Qwen4 STRP v1 binary write & read
+        entries = [(l, e, float(1000 - e)) for l in range(40) for e in range(256)]
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "moe_pin.strp"
+            nbytes = TUNE.write_strp_v1(sp, ranked_entries=entries)
+            self.assertEqual(nbytes, TUNE.STRP_QWEN4_BYTES)
+            parsed = TUNE.read_strp_v1(sp)
+            self.assertEqual(parsed["version"], 1)
+            self.assertEqual(parsed["num_layers"], 40)
+            self.assertEqual(parsed["num_experts_per_layer"], 256)
+            self.assertEqual(parsed["ranked_entries"][0], (0, 0, 1000.0))
+
+            # Corrupt 1 byte -> CRC failure
+            corrupted = bytearray(sp.read_bytes())
+            corrupted[-1] ^= 0xFF
+            sp.write_bytes(bytes(corrupted))
+            with self.assertRaises(ValueError):
+                TUNE.read_strp_v1(sp)
 
     def test_bisect_exit_codes_and_warm_state(self) -> None:
         self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=4000, t_mem_c=75, whea_errors=0, display_4101_errors=0, regression_detected=True), 125)

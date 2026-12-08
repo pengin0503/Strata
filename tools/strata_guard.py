@@ -44,6 +44,11 @@ TMEM_ORANGE_C: float = 90.0
 TMEM_RED_C: float = 94.0
 TMEM_EMERGENCY_C: float = 96.0
 
+POWER_PRESETS: dict[str, dict[str, float]] = {
+    "210w": {"tbp_w": 210.0, "tolerance_w": 5.0},
+    "180w": {"tbp_w": 180.0, "tolerance_w": 5.0},
+}
+
 SENTINEL_FILENAME: str = "REBOOT_REQUIRED.sentinel"
 ACTIVE_PROFILE_FILENAME: str = "ACTIVE.json"
 LKG_PROFILE_FILENAME: str = "LAST_KNOWN_GOOD.json"
@@ -150,6 +155,7 @@ class HealthSnapshot:
     io_read_mbps: float = 0.0
     timestamp: str | None = None
     row_index: int = 0
+    gpu_power_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +184,7 @@ class WatchReport:
     total_samples: int
     state_counts: dict[str, int]
     evaluations: list[WatchEvaluation] = field(default_factory=list)
+    power_preset: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -186,6 +193,7 @@ class WatchReport:
             "worst_state_level": int(self.worst_state),
             "emergency": self.emergency,
             "fail_on": self.fail_on.label,
+            "power_preset": self.power_preset,
             "total_samples": self.total_samples,
             "state_counts": dict(self.state_counts),
             "evaluations": [e.to_dict() for e in self.evaluations],
@@ -298,6 +306,18 @@ def run_preflight(
 
     hip_graph = env_map.get("STRATA_HIP_GRAPH")
     checks.append(CheckResult("STRATA_HIP_GRAPH", "PASS" if hip_graph == "0" else "FAIL", f"STRATA_HIP_GRAPH={hip_graph!r} (requires '0')", hip_graph, "0"))
+
+    hip_vmm = env_map.get("STRATA_HIP_VMM")
+    checks.append(CheckResult("STRATA_HIP_VMM", "PASS" if hip_vmm == "0" else "FAIL", f"STRATA_HIP_VMM={hip_vmm!r} (#8720/#8666 requires '0' on Win11)", hip_vmm, "0"))
+
+    verify_async = env_map.get("STRATA_VERIFY_ASYNC_LAUNCH")
+    checks.append(CheckResult("STRATA_VERIFY_ASYNC_LAUNCH", "PASS" if verify_async == "0" else "FAIL", f"STRATA_VERIFY_ASYNC_LAUNCH={verify_async!r} (rocm-systems#17667 requires '0')", verify_async, "0"))
+
+    pal_sdma = env_map.get("PAL_DISABLE_SDMA")
+    checks.append(CheckResult("PAL_DISABLE_SDMA", "PASS" if pal_sdma == "1" else "FAIL", f"PAL_DISABLE_SDMA={pal_sdma!r} (#12571 requires '1' for CP-DMA)", pal_sdma, "1"))
+
+    no_ple_mmap = env_map.get("STRATA_RDNA23_NO_PLE_MMAP")
+    checks.append(CheckResult("STRATA_RDNA23_NO_PLE_MMAP", "PASS" if not no_ple_mmap else "FAIL", f"STRATA_RDNA23_NO_PLE_MMAP={no_ple_mmap!r} (must be unset to avoid SSD fallback)", no_ple_mmap, "unset"))
 
     hsa_ovr = env_map.get("HSA_OVERRIDE_GFX_VERSION")
     checks.append(CheckResult("HSA_OVERRIDE_GFX_VERSION", "PASS" if not hsa_ovr else "FAIL", f"HSA_OVERRIDE_GFX_VERSION={hsa_ovr!r} (must be unset)", hsa_ovr, "unset"))
@@ -446,7 +466,12 @@ def audit_spills_text(text: str, *, target: str = DEFAULT_TARGET_ARCH, max_vgpr:
     return SpillAuditReport(ok=not violations, target=target_l, max_vgpr=max_vgpr, total_kernels=len(kernels), audited_kernels=audited, skipped_other_target=skipped, violations=violations)
 
 
-def evaluate_health_snapshot(snap: HealthSnapshot, *, vram_limit_mib: float = DEFAULT_VRAM_LIMIT_MIB) -> WatchEvaluation:
+def evaluate_health_snapshot(
+    snap: HealthSnapshot,
+    *,
+    vram_limit_mib: float = DEFAULT_VRAM_LIMIT_MIB,
+    power_preset: str | None = None,
+) -> WatchEvaluation:
     state = WatchState.S0_GREEN
     emergency = False
     reasons: list[str] = []
@@ -485,6 +510,15 @@ def evaluate_health_snapshot(snap: HealthSnapshot, *, vram_limit_mib: float = DE
         state = max(state, WatchState.S1_YELLOW)
         reasons.append(f"T_mem {snap.t_mem_c:.1f}C >= {TMEM_YELLOW_C:.0f}C")
 
+    if power_preset is not None:
+        if power_preset not in POWER_PRESETS:
+            raise ValueError(f"Unknown power_preset: {power_preset!r}")
+        cfg = POWER_PRESETS[power_preset]
+        cap = cfg["tbp_w"] + cfg["tolerance_w"]
+        if snap.gpu_power_w is not None and snap.gpu_power_w > cap:
+            state = max(state, WatchState.S1_YELLOW)
+            reasons.append(f"GPU TBP {snap.gpu_power_w:.1f}W > {cap:.1f}W ({power_preset} preset)")
+
     return WatchEvaluation(state=state, emergency=emergency, reasons=tuple(reasons), snapshot=snap)
 
 
@@ -495,8 +529,10 @@ def parse_watch_text(text: str) -> list[HealthSnapshot]:
     if stripped.startswith(("{", "[")):
         data = json.loads(stripped)
         items = data if isinstance(data, list) else [data]
-        return [
-            HealthSnapshot(
+        snaps_json: list[HealthSnapshot] = []
+        for i, d in enumerate(items):
+            raw_pwr = d.get("gpu_power_w", d.get("tbp_watts"))
+            snaps_json.append(HealthSnapshot(
                 dedicated_vram_mib=float(d.get("dedicated_vram_mib", d.get("vram_mib", 0.0))),
                 shared_vram_mib=float(d.get("shared_vram_mib", 0.0)),
                 t_mem_c=float(d.get("t_mem_c", 0.0)),
@@ -504,14 +540,14 @@ def parse_watch_text(text: str) -> list[HealthSnapshot]:
                 io_read_mbps=float(d.get("io_read_mbps", 0.0)),
                 timestamp=d.get("timestamp"),
                 row_index=i,
-            )
-            for i, d in enumerate(items)
-        ]
+                gpu_power_w=(float(raw_pwr) if raw_pwr is not None else None),
+            ))
+        return snaps_json
 
     reader = csv.DictReader(io.StringIO(stripped))
     snaps: list[HealthSnapshot] = []
 
-    def _pick(row: dict[str, str], keys: Sequence[str]) -> float:
+    def _pick(row: dict[str, str], keys: Sequence[str], default: float | None = 0.0) -> float | None:
         for k, v in row.items():
             if not k or v is None or v == "":
                 continue
@@ -521,24 +557,30 @@ def parse_watch_text(text: str) -> list[HealthSnapshot]:
                     return float(str(v).replace(",", "").strip())
                 except ValueError:
                     pass
-        return 0.0
+        return default
 
     for idx, row in enumerate(reader):
         snaps.append(HealthSnapshot(
-            dedicated_vram_mib=_pick(row, ("gpu memory allocated", "dedicated", "vram_mib")),
-            shared_vram_mib=_pick(row, ("shared", "dynamic")),
-            t_mem_c=_pick(row, ("memory junction", "t_mem", "vram temp")),
-            pagefile_mib=_pick(row, ("pagefile", "paging file")),
-            io_read_mbps=_pick(row, ("read rate", "io_read", "disk read")),
+            dedicated_vram_mib=_pick(row, ("gpu memory allocated", "dedicated", "vram_mib"), 0.0) or 0.0,
+            shared_vram_mib=_pick(row, ("shared", "dynamic"), 0.0) or 0.0,
+            t_mem_c=_pick(row, ("memory junction", "t_mem", "vram temp"), 0.0) or 0.0,
+            pagefile_mib=_pick(row, ("pagefile", "paging file"), 0.0) or 0.0,
+            io_read_mbps=_pick(row, ("read rate", "io_read", "disk read"), 0.0) or 0.0,
             timestamp=row.get("Time") or row.get("Timestamp"),
             row_index=idx,
+            gpu_power_w=_pick(row, ("total board power", "gpu power", "tbp_watts", "gpu_power_w"), None),
         ))
     return snaps
 
 
-def run_watch(text: str, *, fail_on: WatchState = WatchState.S3_RED) -> WatchReport:
+def run_watch(
+    text: str,
+    *,
+    fail_on: WatchState = WatchState.S3_RED,
+    power_preset: str | None = None,
+) -> WatchReport:
     snaps = parse_watch_text(text)
-    evals = [evaluate_health_snapshot(s) for s in snaps]
+    evals = [evaluate_health_snapshot(s, power_preset=power_preset) for s in snaps]
     counts = {st.label: 0 for st in WatchState}
     worst = WatchState.S0_GREEN
     emerg = False
@@ -548,7 +590,16 @@ def run_watch(text: str, *, fail_on: WatchState = WatchState.S3_RED) -> WatchRep
             worst = ev.state
         if ev.emergency:
             emerg = True
-    return WatchReport(ok=(worst < fail_on), worst_state=worst, emergency=emerg, fail_on=fail_on, total_samples=len(evals), state_counts=counts, evaluations=evals)
+    return WatchReport(
+        ok=(worst < fail_on),
+        worst_state=worst,
+        emergency=emerg,
+        fail_on=fail_on,
+        total_samples=len(evals),
+        state_counts=counts,
+        evaluations=evals,
+        power_preset=power_preset,
+    )
 
 
 def run_rollback(profiles_dir: Path, *, target: str = "lkg") -> RollbackResult:
@@ -573,7 +624,7 @@ def run_rollback(profiles_dir: Path, *, target: str = "lkg") -> RollbackResult:
 
     golden_before = golden_path.read_bytes() if golden_path.exists() else None
     data = src_path.read_bytes()
-    json.loads(data.decode("utf-8"))  # Validate JSON integrity before swap
+    json.loads(data.decode("utf-8"))
     method = atomic_write_bytes(active_path, data)
     golden_preserved = (golden_before is None) or (golden_path.exists() and golden_path.read_bytes() == golden_before)
     return RollbackResult(
@@ -607,6 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_wa = sub.add_parser("watch")
     p_wa.add_argument("input", nargs="?", type=Path, default=None)
+    p_wa.add_argument("--power-preset", choices=tuple(POWER_PRESETS.keys()), default=None)
 
     p_rb = sub.add_parser("rollback")
     p_rb.add_argument("--profiles-dir", type=Path, required=True)
@@ -624,7 +676,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if rep.ok else 1
     if args.cmd == "watch":
         raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.read()
-        rep = run_watch(raw)
+        rep = run_watch(raw, power_preset=args.power_preset)
         print(json.dumps(rep.to_dict(), indent=2))
         return 0 if rep.ok else 1
     if args.cmd == "rollback":

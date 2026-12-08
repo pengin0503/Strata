@@ -50,6 +50,16 @@ BISECT_SKIP = 125
 WARM_STATE_MAGIC = b"STRW"
 WARM_STATE_HEADER_FMT = "<4sHHII"
 
+STRP_MAGIC = b"STRP"
+STRP_VERSION = 1
+STRP_HEADER_FMT = "<4s5I"
+STRP_QWEN4_BYTES = 24 + 4 * (NUM_LAYERS * NUM_EXPERTS_PER_LAYER) * 2  # 81,944 B
+
+POWER_PRESETS: dict[str, dict[str, Any]] = {
+    "210w": {"tbp_w": 210.0, "label": "Balanced 210W"},
+    "180w": {"tbp_w": 180.0, "label": "Quiet/Efficiency 180W"},
+}
+
 
 class RebootRequiredError(RuntimeError):
     pass
@@ -143,14 +153,85 @@ def read_warm_state(path: Path) -> dict[str, Any]:
     return json.loads(payload.decode("utf-8"))
 
 
+def write_strp_v1(
+    path: Path,
+    *,
+    ranked_entries: Sequence[tuple[int, int, float]],
+    num_layers: int = NUM_LAYERS,
+    num_experts_per_layer: int = NUM_EXPERTS_PER_LAYER,
+    total_slots: int = DEFAULT_TOTAL_MOE_SLOTS,
+) -> int:
+    """Write STRP v1 binary MoE pin ranking table (81,944 B for 40x256 Qwen4)."""
+    expected = num_layers * num_experts_per_layer
+    if len(ranked_entries) != expected:
+        raise ValueError(f"Expected {expected} ranked entries, got {len(ranked_entries)}")
+    packed_ids = bytearray()
+    packed_scores = bytearray()
+    for layer, expert_id, score in ranked_entries:
+        if not (0 <= layer < num_layers and 0 <= expert_id < num_experts_per_layer):
+            raise ValueError(f"Out-of-range (layer={layer}, expert_id={expert_id})")
+        packed_ids.extend(struct.pack("<I", (layer << 16) | expert_id))
+        packed_scores.extend(struct.pack("<f", float(score)))
+    payload = bytes(packed_ids) + bytes(packed_scores)
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    header = struct.pack(
+        STRP_HEADER_FMT,
+        STRP_MAGIC,
+        STRP_VERSION,
+        num_layers,
+        num_experts_per_layer,
+        total_slots,
+        crc,
+    )
+    blob = header + payload
+    _atomic_write(path, blob)
+    return len(blob)
+
+
+def read_strp_v1(path: Path) -> dict[str, Any]:
+    """Read and CRC-verify an STRP v1 binary MoE pin ranking table."""
+    raw = path.read_bytes()
+    hdr_sz = struct.calcsize(STRP_HEADER_FMT)
+    if len(raw) < hdr_sz:
+        raise ValueError("STRP file too short")
+    magic, version, num_layers, num_experts, total_slots, crc = struct.unpack(STRP_HEADER_FMT, raw[:hdr_sz])
+    if magic != STRP_MAGIC or version != STRP_VERSION:
+        raise ValueError(f"Invalid STRP header: magic={magic!r}, version={version}")
+    n = num_layers * num_experts
+    payload = raw[hdr_sz:]
+    if len(payload) != n * 8:
+        raise ValueError(f"STRP payload size mismatch: expected {n * 8}, got {len(payload)}")
+    if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+        raise ValueError("STRP payload CRC mismatch")
+    ids = struct.unpack(f"<{n}I", payload[: n * 4])
+    scores = struct.unpack(f"<{n}f", payload[n * 4 :])
+    ranked = [((code >> 16) & 0xFFFF, code & 0xFFFF, float(sc)) for code, sc in zip(ids, scores)]
+    return {
+        "version": version,
+        "num_layers": num_layers,
+        "num_experts_per_layer": num_experts,
+        "total_slots": total_slots,
+        "ranked_entries": ranked,
+    }
+
+
 def default_active_profile() -> dict[str, Any]:
     base, rem = divmod(DEFAULT_TOTAL_MOE_SLOTS, NUM_LAYERS)
     return {
         "version": "v000",
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "last_promoted_lever": None,
+        "power_preset": "210w",
         "levers": {
-            "runtime_flags": {"STRATA_HIP_GRAPH": "0", "STRATA_HC_Q8": "0", "STRATA_EXP_MODE_DEC": "7"},
+            "runtime_flags": {
+                "STRATA_HIP_GRAPH": "0",
+                "STRATA_HC_Q8": "0",
+                "STRATA_HIP_VMM": "0",
+                "STRATA_VERIFY_ASYNC_LAUNCH": "0",
+                "PAL_DISABLE_SDMA": "1",
+                "STRATA_NO_QWEN4_MEMORY_GUARD": "1",
+                "STRATA_EXP_MODE_DEC": "7",
+            },
             "moe_pin": {"total_slots": DEFAULT_TOTAL_MOE_SLOTS, "ema_gamma": MOE_EMA_GAMMA, "layer_slots": [base + (1 if i < rem else 0) for i in range(NUM_LAYERS)]},
             "spec_stack": {"draft_vocab_size": 49152, "spec_max_k": 4, "curvek_enabled": True},
         },
@@ -209,6 +290,49 @@ def update_moe_ema(
     ], True
 
 
+def solve_moe_pin_ranked(
+    expert_scores: Sequence[Sequence[float]],
+    total_slots: int = DEFAULT_TOTAL_MOE_SLOTS,
+    *,
+    layer_weights: Sequence[float] | None = None,
+    min_per_layer: int = 0,
+    max_per_layer: int | None = None,
+) -> tuple[list[int], float, list[tuple[int, int, float]]]:
+    """Exact concave-knapsack reallocation preserving (layer, expert_id, weighted_score) ranking."""
+    L = len(expert_scores)
+    weights = list(layer_weights) if layer_weights is not None else [
+        1.35 if i <= 2 else (0.90 if i % 4 == 3 else 1.00) for i in range(L)
+    ]
+    indexed_layers = [
+        sorted(((eid, float(v)) for eid, v in enumerate(row)), key=lambda t: (-t[1], t[0]))
+        for row in expert_scores
+    ]
+    cap_per = [min(len(r), max_per_layer if max_per_layer is not None else len(r)) for r in indexed_layers]
+    slots = [min(min_per_layer, cap_per[i]) for i in range(L)]
+    remaining = max(0, min(total_slots, sum(cap_per)) - sum(slots))
+
+    heap: list[tuple[float, int]] = []
+    for i in range(L):
+        if slots[i] < cap_per[i]:
+            heapq.heappush(heap, (-(weights[i] * indexed_layers[i][slots[i]][1]), i))
+
+    while remaining > 0 and heap:
+        _, i = heapq.heappop(heap)
+        slots[i] += 1
+        remaining -= 1
+        if slots[i] < cap_per[i]:
+            heapq.heappush(heap, (-(weights[i] * indexed_layers[i][slots[i]][1]), i))
+
+    total_val = sum(weights[i] * sum(v for _, v in indexed_layers[i][: slots[i]]) for i in range(L))
+    ranked: list[tuple[int, int, float]] = [
+        (i, eid, weights[i] * val)
+        for i, row in enumerate(indexed_layers)
+        for eid, val in row
+    ]
+    ranked.sort(key=lambda t: (-t[2], t[0], t[1]))
+    return slots, total_val, ranked
+
+
 def solve_moe_pin_concave_knapsack(
     expert_scores: Sequence[Sequence[float]],
     total_slots: int = DEFAULT_TOTAL_MOE_SLOTS,
@@ -218,29 +342,13 @@ def solve_moe_pin_concave_knapsack(
     max_per_layer: int | None = None,
 ) -> tuple[list[int], float]:
     """Exact concave-knapsack donor->trough reallocation across L layers."""
-    L = len(expert_scores)
-    weights = list(layer_weights) if layer_weights is not None else [
-        1.35 if i <= 2 else (0.90 if i % 4 == 3 else 1.00) for i in range(L)
-    ]
-    sorted_layers = [sorted((float(v) for v in row), reverse=True) for row in expert_scores]
-    cap_per = [min(len(r), max_per_layer if max_per_layer is not None else len(r)) for r in sorted_layers]
-    slots = [min(min_per_layer, cap_per[i]) for i in range(L)]
-    remaining = max(0, min(total_slots, sum(cap_per)) - sum(slots))
-
-    # Exact greedy marginal-gain heap (globally optimal for concave piecewise-linear utilities)
-    heap: list[tuple[float, int]] = []
-    for i in range(L):
-        if slots[i] < cap_per[i]:
-            heapq.heappush(heap, (-(weights[i] * sorted_layers[i][slots[i]]), i))
-
-    while remaining > 0 and heap:
-        neg_gain, i = heapq.heappop(heap)
-        slots[i] += 1
-        remaining -= 1
-        if slots[i] < cap_per[i]:
-            heapq.heappush(heap, (-(weights[i] * sorted_layers[i][slots[i]]), i))
-
-    total_val = sum(weights[i] * sum(sorted_layers[i][: slots[i]]) for i in range(L))
+    slots, total_val, _ = solve_moe_pin_ranked(
+        expert_scores,
+        total_slots=total_slots,
+        layer_weights=layer_weights,
+        min_per_layer=min_per_layer,
+        max_per_layer=max_per_layer,
+    )
     return slots, total_val
 
 
@@ -303,10 +411,8 @@ def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str,
     layout.ensure_dirs()
     profile = json.loads(layout.active_json.read_text(encoding="utf-8")) if layout.active_json.exists() else default_active_profile()
 
-    # Backup current ACTIVE -> LAST_KNOWN_GOOD atomically
     _atomic_write(layout.lkg_json, (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
-    # Mutate strictly ONE lever
     cur_v = int("".join(ch for ch in str(profile.get("version", "v000")) if ch.isdigit()) or "0")
     next_v = f"v{cur_v + 1:03d}"
     profile["version"] = next_v
@@ -346,8 +452,16 @@ def _default_dry_run_candidates(lever: str) -> list[dict[str, Any]]:
     if lever == "moe_pin":
         return [{"moe_pin_slots": DEFAULT_TOTAL_MOE_SLOTS}]
     if lever == "spec_stack":
-        return [{"mtp_depth": 2, "top_k": 20, "min_p": 0.05}]
-    return [{"STRATA_HC_Q8": "0", "STRATA_HIP_GRAPH": "0", "STRATA_PLE_RAM_NOPIN": "1"}]
+        return [{"mtp_depth": 4, "spec_min_p": 0.5, "draft_vocab_size": 49152}]
+    return [{
+        "STRATA_HC_Q8": "0",
+        "STRATA_HIP_GRAPH": "0",
+        "STRATA_HIP_VMM": "0",
+        "STRATA_VERIFY_ASYNC_LAUNCH": "0",
+        "PAL_DISABLE_SDMA": "1",
+        "STRATA_NO_QWEN4_MEMORY_GUARD": "1",
+        "STRATA_PLE_RAM_NOPIN": "1",
+    }]
 
 
 def _dry_run_evaluator(_cand: dict[str, Any]) -> dict[str, Any]:
@@ -376,6 +490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--state-db", type=Path, default=None)
     p_run.add_argument("--stop-flag", type=Path, default=None)
     p_run.add_argument("--lever", choices=VALID_LEVERS, default="runtime_flags")
+    p_run.add_argument("--power-preset", choices=tuple(POWER_PRESETS.keys()), default="210w")
     p_run.add_argument("--dry-run", action="store_true")
 
     p_pro = sub.add_parser("promote")
@@ -415,7 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             evaluator=_dry_run_evaluator,
             lever=args.lever,
         )
-        print(json.dumps({"lever": args.lever, "dry_run": args.dry_run, **res}, indent=2))
+        print(json.dumps({"lever": args.lever, "power_preset": args.power_preset, "dry_run": args.dry_run, **res}, indent=2))
         return 0
     return 0
 

@@ -1,8 +1,10 @@
 """Unit tests for tools/strata_gate.py."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -16,6 +18,21 @@ class TestStrataGate(unittest.TestCase):
         p_wall, jpy = GATE.compute_jpy_per_1m_out(145.0, 20.0, 143.7)
         self.assertAlmostEqual(p_wall, 222.2222, places=3)
         self.assertAlmostEqual(jpy, 13.316, places=2)
+
+    def test_power_presets_210w_and_180w(self) -> None:
+        pw210, jpy210 = GATE.compute_preset_jpy_per_1m_out("210w", 150.0)
+        pw180, jpy180 = GATE.compute_preset_jpy_per_1m_out("180w", 150.0)
+        self.assertAlmostEqual(pw210, 294.4444, places=2)
+        self.assertAlmostEqual(pw180, 261.1111, places=2)
+        self.assertLess(jpy180, jpy210)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "bench.json"
+            rc = GATE.main(["--mode", "bench", "--power-preset", "180w", "--ja", "150", "--code", "180", "--p16k", "4200", "--out", str(out)])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["power_preset"], "180w")
+            self.assertAlmostEqual(data["wall_power_w"], 261.11, places=2)
 
     def test_interleaved_ababab_pass_and_reject(self) -> None:
         win_pairs = [(100.0, 99.0), (100.0, 106.0), (100.0, 107.0), (100.0, 106.5), (100.0, 107.2), (100.0, 106.8)]
@@ -42,6 +59,8 @@ class TestStrataGate(unittest.TestCase):
 
         b = GATE.kld_deterministic_bundle()
         self.assertEqual(b["env"]["STRATA_HC_Q8"], "0")
+        self.assertEqual(b["env"]["STRATA_HIP_VMM"], "0")
+        self.assertEqual(b["env"]["PAL_DISABLE_SDMA"], "1")
         self.assertIn("--pipeline-windows", b["cli_args"])
 
     def test_ja_watchdog_clean_and_violations(self) -> None:

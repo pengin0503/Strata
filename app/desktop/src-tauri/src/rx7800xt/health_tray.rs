@@ -1,6 +1,7 @@
 #![cfg(feature = "rx7800xt-custom")]
 
-//! System tray health indicator and Japanese tooltip formatter for RX 7800 XT.
+//! System tray health indicator, Japanese tooltip formatter, and unified 6-field
+//! telemetry snapshot for RX 7800 XT (ADLX+DXGI -> HWiNFO64 -> unavailable).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HealthLevel {
@@ -56,6 +57,15 @@ impl HealthLevel {
             Self::Red => "red",
         }
     }
+
+    pub const fn ladder_name(self) -> &'static str {
+        match self {
+            Self::Green => "GREEN",
+            Self::Yellow => "YELLOW",
+            Self::Orange => "ORANGE",
+            Self::Red => "RED",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +117,104 @@ pub fn format_tray_tooltip(snapshot: &HealthSnapshot) -> String {
     parts.join(" | ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetrySource {
+    AdlxDxgi,
+    Hwinfo64,
+    Unavailable,
+}
+
+impl TelemetrySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AdlxDxgi => "adlx+dxgi",
+            Self::Hwinfo64 => "hwinfo64",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Unified 6-field telemetry contract shared with Zone-A Node host (`/api/rx7800xt/telemetry`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub source: TelemetrySource,
+    pub tbp_watts: Option<f32>,
+    pub t_mem_c: Option<f32>,
+    pub vram_global_used_mib: u32,
+    pub dxgi_budget_mib: u32,
+    pub ladder_state: HealthLevel,
+    pub session_jpy: f32,
+}
+
+impl TelemetrySnapshot {
+    pub fn from_providers<F1, F2>(adlx_dxgi: F1, hwinfo: F2) -> Self
+    where
+        F1: FnOnce() -> Option<Self>,
+        F2: FnOnce() -> Option<Self>,
+    {
+        if let Some(snap) = adlx_dxgi() {
+            return Self { source: TelemetrySource::AdlxDxgi, ..snap };
+        }
+        if let Some(snap) = hwinfo() {
+            return Self { source: TelemetrySource::Hwinfo64, ..snap };
+        }
+        Self {
+            source: TelemetrySource::Unavailable,
+            tbp_watts: None,
+            t_mem_c: None,
+            vram_global_used_mib: 0,
+            dxgi_budget_mib: 14_848,
+            ladder_state: HealthLevel::Green,
+            session_jpy: 0.0,
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let tbp = match self.tbp_watts {
+            Some(v) => format!("{:.2}", v),
+            None => "null".to_string(),
+        };
+        let tmem = match self.t_mem_c {
+            Some(v) => format!("{:.2}", v),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"source\":\"{}\",\"tbp_watts\":{},\"t_mem_c\":{},\"vram_global_used_mib\":{},\"dxgi_budget_mib\":{},\"ladder_state\":\"{}\",\"session_jpy\":{:.4}}}",
+            self.source.as_str(),
+            tbp,
+            tmem,
+            self.vram_global_used_mib,
+            self.dxgi_budget_mib,
+            self.ladder_state.ladder_name(),
+            self.session_jpy
+        )
+    }
+}
+
+impl From<&TelemetrySnapshot> for HealthSnapshot {
+    fn from(t: &TelemetrySnapshot) -> Self {
+        Self {
+            vram_used_mib: t.vram_global_used_mib,
+            vram_budget_mib: t.dxgi_budget_mib,
+            zero_ssd_ok: true,
+            sdma_inflight: 0,
+            t_mem_c: t.t_mem_c,
+            jpy_per_1m_out: None,
+            reboot_required: false,
+        }
+    }
+}
+
+pub fn format_tray_tooltip_telemetry(t: &TelemetrySnapshot) -> String {
+    let base = format_tray_tooltip(&HealthSnapshot::from(t));
+    let mut extra = vec![base];
+    if let Some(w) = t.tbp_watts {
+        extra.push(format!("TBP {:.0}W", w));
+    }
+    extra.push(format!("累計 {:.2}円", t.session_jpy));
+    extra.join(" | ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +244,28 @@ mod tests {
         let mut hot = HealthSnapshot::healthy_default();
         hot.t_mem_c = Some(94.0);
         assert_eq!(HealthLevel::from_snapshot(&hot), HealthLevel::Red);
+    }
+
+    #[test]
+    fn telemetry_fallback_and_json_contract() {
+        let snap = TelemetrySnapshot::from_providers(
+            || None,
+            || {
+                Some(TelemetrySnapshot {
+                    source: TelemetrySource::Hwinfo64,
+                    tbp_watts: Some(180.0),
+                    t_mem_c: Some(82.0),
+                    vram_global_used_mib: 12_000,
+                    dxgi_budget_mib: 14_848,
+                    ladder_state: HealthLevel::Green,
+                    session_jpy: 1.25,
+                })
+            },
+        );
+        assert_eq!(snap.source, TelemetrySource::Hwinfo64);
+        let js = snap.to_json_string();
+        assert!(js.contains("\"source\":\"hwinfo64\""));
+        assert!(js.contains("\"tbp_watts\":180.00"));
+        assert!(format_tray_tooltip_telemetry(&snap).contains("TBP 180W"));
     }
 }
