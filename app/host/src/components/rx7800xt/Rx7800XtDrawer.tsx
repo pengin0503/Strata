@@ -5,6 +5,8 @@ import ja from '../../locales/rx7800xt-ja.json';
 import type { Rx7800XtHealth, Rx7800XtHealthLevel } from './Rx7800XtHeaderPill';
 
 type DrawerTab = 'health' | 'tune' | 'tools';
+type UltraKpiLevel = 'GREEN' | 'YELLOW' | 'RED' | 'UNKNOWN';
+type GovernorState = 'normal' | 'guarded' | 'degraded' | 'critical';
 
 interface ProfileItem { id: string; name: string; labelKey?: keyof typeof ja; active?: boolean; }
 interface ProfilesResponse { activeId?: string; mtpEnabled?: boolean; mtpRefreshDate?: string; profiles: ProfileItem[]; }
@@ -18,6 +20,111 @@ interface TelemetryResponse {
   dxgi_budget_mib?: number | null;
   ladder_state?: string;
   session_jpy?: number;
+}
+interface BilingualText {
+  ja: string;
+  en: string;
+}
+interface UltraTelemetryAlert {
+  id: string;
+  kpi: string;
+  code: string;
+  severity: UltraKpiLevel;
+  title: BilingualText;
+  message: BilingualText;
+  action: BilingualText;
+}
+interface UltraTelemetryResponse {
+  schemaVersion?: string;
+  overall?: {
+    level?: UltraKpiLevel;
+    scorePct?: number;
+    achievedCount?: number;
+    evaluatedCount?: number;
+    totalKpis?: number;
+    allGreen?: boolean;
+    statusLabel?: BilingualText;
+  };
+  kpis?: {
+    context?: {
+      level?: UltraKpiLevel;
+      achieved?: boolean;
+      targetCtxTokens?: number;
+      effectiveCtxTokens?: number | null;
+      activeCtxTokens?: number | null;
+      zeroSsdMaintained?: boolean;
+    };
+    cacheHit?: {
+      level?: UltraKpiLevel;
+      achieved?: boolean;
+      targetHitRatePct?: number;
+      hitRatePct?: number | null;
+      topMissReason?: string | null;
+    };
+    thinkingReduction?: {
+      level?: UltraKpiLevel;
+      achieved?: boolean;
+      targetReductionPct?: number;
+      reductionPct?: number | null;
+      nrpSavedTokens?: number | null;
+      earlyExitCount?: number;
+      qualityAlerts?: number;
+    };
+    vramPacking?: {
+      level?: UltraKpiLevel;
+      achieved?: boolean;
+      vramCapGib?: number;
+      vramCapMib?: number;
+      vramUsedGib?: number | null;
+      vramUsedMib?: number | null;
+      packingPct?: number | null;
+      expertResidencyPct?: number | null;
+      capExceeded?: boolean;
+    };
+    hostRamHeadroom?: {
+      level?: UltraKpiLevel;
+      achieved?: boolean;
+      totalRamGib?: number;
+      freeRamGib?: number | null;
+      greenMinFreeGib?: number;
+    };
+  };
+  alerts?: UltraTelemetryAlert[];
+  drawer?: {
+    level?: UltraKpiLevel;
+    achieved_kpis?: string;
+    zero_ssd_ok?: boolean;
+    ctx_tokens?: number | null;
+    cache_hit_pct?: number | null;
+    thinking_reduction_pct?: number | null;
+    vram_packing_pct?: number | null;
+    expert_residency_pct?: number | null;
+    free_ram_gib?: number | null;
+  };
+  pareto?: {
+    dominant?: boolean;
+    tier?: string;
+    label?: BilingualText;
+  };
+}
+interface GovernorStatusResponse {
+  state?: GovernorState;
+  reserveMode?: 'default' | 'heavy_dev' | string;
+  reservedFreeRamGiB?: number;
+  cpuWorkers?: number;
+  kvFormat?: string;
+  kvSwitchProposed?: boolean;
+  inferenceProcessPreserved?: boolean;
+  telemetry?: {
+    totalRamGiB?: number;
+    freeRamGiB?: number;
+    vramUsedGiB?: number;
+  };
+  invariants?: {
+    zeroSsd?: boolean;
+    vramSafe?: boolean;
+    ramHeadroomOk?: boolean;
+  };
 }
 
 const PROFILE_FALLBACK_KEYS: Record<string, keyof typeof ja> = {
@@ -38,6 +145,27 @@ function pillTone(level?: Rx7800XtHealthLevel): 'accent' | 'warn' | 'danger' | '
   if (level === 'YELLOW' || level === 'ORANGE') return 'warn';
   if (level === 'RED') return 'danger';
   return 'plain';
+}
+
+function ultraLevelTone(level?: UltraKpiLevel): 'accent' | 'warn' | 'danger' | 'plain' {
+  if (level === 'GREEN') return 'accent';
+  if (level === 'YELLOW') return 'warn';
+  if (level === 'RED') return 'danger';
+  return 'plain';
+}
+
+function governorStateLabel(state?: GovernorState): string {
+  if (state === 'normal') return ja.ultraGovernorNormal;
+  if (state === 'guarded') return ja.ultraGovernorGuarded;
+  if (state === 'degraded') return ja.ultraGovernorDegraded;
+  if (state === 'critical') return ja.ultraGovernorCritical;
+  return '—';
+}
+
+function formatTokensCompact(tokens?: number | null): string {
+  if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) return '—';
+  if (tokens >= 1000 && tokens % 1000 === 0) return `${Math.round(tokens / 1000)}K`;
+  return Math.round(tokens).toLocaleString('en-US');
 }
 
 function levelText(level?: Rx7800XtHealthLevel): string {
@@ -76,6 +204,8 @@ export function Rx7800XtDrawer({
   const [profiles, setProfiles] = useState<ProfilesResponse | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryResponse | null>(null);
   const [bootCheck, setBootCheck] = useState<BootCheckResponse | null>(null);
+  const [ultraTelemetry, setUltraTelemetry] = useState<UltraTelemetryResponse | null>(null);
+  const [governorStatus, setGovernorStatus] = useState<GovernorStatusResponse | null>(null);
 
   const loadProfiles = useCallback(async () => {
     try {
@@ -101,13 +231,34 @@ export function Rx7800XtDrawer({
     }
   }, []);
 
+  const loadUltraTelemetry = useCallback(async () => {
+    try {
+      setUltraTelemetry(await api.get<UltraTelemetryResponse>('/api/rx7800xt/ultra/telemetry'));
+    } catch {
+      setUltraTelemetry(null);
+    }
+  }, []);
+
+  const loadGovernorStatus = useCallback(async () => {
+    try {
+      setGovernorStatus(await api.get<GovernorStatusResponse>('/api/rx7800xt/governor/status'));
+    } catch {
+      setGovernorStatus(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     setNotice('');
     setError('');
-    if (tab === 'health') { void loadTelemetry(); void loadBootCheck(); }
+    if (tab === 'health') {
+      void loadTelemetry();
+      void loadBootCheck();
+      void loadUltraTelemetry();
+      void loadGovernorStatus();
+    }
     if (tab === 'tools') void loadProfiles();
-  }, [open, tab, loadBootCheck, loadProfiles, loadTelemetry]);
+  }, [open, tab, loadBootCheck, loadGovernorStatus, loadProfiles, loadTelemetry, loadUltraTelemetry]);
 
   async function runAction(fn: () => Promise<void>, okMessage: string) {
     if (busy) return;
@@ -129,6 +280,94 @@ export function Rx7800XtDrawer({
     ? (driveTempCheck.ok ? ja.metricDriveTempUnset : ja.metricDriveTempSet.replace('{0}', driveTempCheck.detail))
     : '—';
   const activeTabLabel = tab === 'health' ? ja.tabHealth : tab === 'tune' ? ja.tabTune : ja.tabTools;
+
+  const ultraCtx = ultraTelemetry?.kpis?.context;
+  const ultraCache = ultraTelemetry?.kpis?.cacheHit;
+  const ultraThinking = ultraTelemetry?.kpis?.thinkingReduction;
+  const ultraVram = ultraTelemetry?.kpis?.vramPacking;
+  const ultraRam = ultraTelemetry?.kpis?.hostRamHeadroom;
+  const ultraAlerts = ultraTelemetry?.alerts ?? [];
+
+  const ultraZeroSsdOk =
+    ultraCtx?.zeroSsdMaintained ??
+    ultraTelemetry?.drawer?.zero_ssd_ok ??
+    governorStatus?.invariants?.zeroSsd ??
+    (health?.zeroSsdOk !== false);
+
+  const effectiveCtxTokens = ultraCtx?.effectiveCtxTokens ?? ultraTelemetry?.drawer?.ctx_tokens ?? null;
+  const targetCtxTokens = ultraCtx?.targetCtxTokens ?? 512_000;
+  const ultraContextValue =
+    effectiveCtxTokens !== null
+      ? ja.ultraMetricContextValue
+          .replace('{0}', formatTokensCompact(effectiveCtxTokens))
+          .replace('{1}', formatTokensCompact(targetCtxTokens))
+          .replace('{2}', ultraZeroSsdOk ? ja.ultraZeroSsdBadgeOk : ja.ultraZeroSsdBadgeWarn)
+      : '—';
+
+  const ultraVramUsedGib = ultraVram?.vramUsedGib ?? governorStatus?.telemetry?.vramUsedGiB ?? null;
+  const ultraVramCapGib = ultraVram?.vramCapGib ?? 14.5;
+  const ultraVramPackingPct = ultraVram?.packingPct ?? ultraTelemetry?.drawer?.vram_packing_pct ?? null;
+  const ultraVramValue =
+    ultraVramUsedGib !== null
+      ? ja.ultraMetricVramValue
+          .replace('{0}', ultraVramUsedGib.toFixed(2))
+          .replace('{1}', ultraVramCapGib.toFixed(2))
+          .replace('{2}', (ultraVramPackingPct ?? (ultraVramUsedGib / ultraVramCapGib) * 100).toFixed(1))
+      : '—';
+
+  const cacheHitPct = ultraCache?.hitRatePct ?? ultraTelemetry?.drawer?.cache_hit_pct ?? null;
+  const ultraCacheValue =
+    cacheHitPct !== null
+      ? ja.ultraMetricCacheHitValue.replace('{0}', cacheHitPct.toFixed(3))
+      : '—';
+
+  const thinkingReductionPct =
+    ultraThinking?.reductionPct ?? ultraTelemetry?.drawer?.thinking_reduction_pct ?? null;
+  const thinkingQualityAlerts = ultraThinking?.qualityAlerts ?? 0;
+  const ultraThinkingValue =
+    thinkingReductionPct !== null
+      ? ja.ultraMetricThinkingValue
+          .replace('{0}', thinkingReductionPct.toFixed(1))
+          .replace('{1}', String(thinkingQualityAlerts))
+      : '—';
+
+  const govReserveMode = governorStatus?.reserveMode === 'heavy_dev' ? 'heavy_dev' : 'default';
+  const govReservedFreeGib =
+    governorStatus?.reservedFreeRamGiB ?? (govReserveMode === 'heavy_dev' ? 8.5 : 6.5);
+  const govModeLabel =
+    govReserveMode === 'heavy_dev' ? ja.ultraGovernorModeHeavyDev : ja.ultraGovernorModeDefault;
+  const ultraGovernorValue = governorStatus?.state
+    ? ja.ultraMetricGovernorValue
+        .replace('{0}', governorStateLabel(governorStatus.state))
+        .replace('{1}', govReservedFreeGib.toFixed(2))
+        .replace('{2}', govModeLabel)
+    : '—';
+
+  const freeRamGib =
+    governorStatus?.telemetry?.freeRamGiB ??
+    ultraRam?.freeRamGib ??
+    ultraTelemetry?.drawer?.free_ram_gib ??
+    null;
+  const totalRamGib = governorStatus?.telemetry?.totalRamGiB ?? ultraRam?.totalRamGib ?? 32.0;
+  const ultraRamHeadroomValue =
+    freeRamGib !== null
+      ? ja.ultraMetricRamHeadroomValue
+          .replace('{0}', freeRamGib.toFixed(2))
+          .replace('{1}', totalRamGib.toFixed(2))
+          .replace('{2}', govReservedFreeGib.toFixed(2))
+      : '—';
+
+  const ultraOverallLevel: UltraKpiLevel =
+    ultraTelemetry?.overall?.level ?? ultraTelemetry?.drawer?.level ?? 'UNKNOWN';
+  const ultraScoreBadgeText =
+    ultraTelemetry?.overall?.evaluatedCount && ultraTelemetry.overall.evaluatedCount > 0
+      ? ja.ultraScoreBadge
+          .replace('{0}', String(ultraTelemetry.overall.achievedCount ?? 0))
+          .replace('{1}', String(ultraTelemetry.overall.totalKpis ?? 5))
+      : ja.ultraAwaiting;
+
+  const paretoDominant =
+    ultraTelemetry?.pareto?.dominant ?? Boolean(ultraTelemetry?.overall?.allGreen);
 
   return (
     <Dialog
@@ -156,7 +395,12 @@ export function Rx7800XtDrawer({
             aria-busy={busy}
             onClick={() => {
               onRefreshHealth();
-              if (tab === 'health') { void loadTelemetry(); void loadBootCheck(); }
+              if (tab === 'health') {
+                void loadTelemetry();
+                void loadBootCheck();
+                void loadUltraTelemetry();
+                void loadGovernorStatus();
+              }
               if (tab === 'tools') void loadProfiles();
             }}
           >
@@ -205,6 +449,51 @@ export function Rx7800XtDrawer({
                     <MetricRow label={ja.metricTelemetrySource} value={telemetry?.source ?? '—'} />
                     <MetricRow label={ja.metricDriveTempEnv} value={driveTempValue} />
                   </dl>
+                </Panel>
+              </section>
+              <section aria-label={ja.ultraSectionTitle}>
+                <Panel pad>
+                  <div className="row row--between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <PanelHead title={ja.ultraSectionTitle} sub={ja.ultraSectionSub} icon="sparkles" />
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <Pill tone={ultraLevelTone(ultraOverallLevel)} dot>{ultraScoreBadgeText}</Pill>
+                      <Pill tone={ultraZeroSsdOk ? 'accent' : 'danger'}>
+                        {ultraZeroSsdOk ? ja.ultraZeroSsdBadgeOk : ja.ultraZeroSsdBadgeWarn}
+                      </Pill>
+                      <Pill tone={paretoDominant ? 'accent' : 'plain'}>
+                        {paretoDominant ? ja.ultraParetoBadgeDominant : ja.ultraParetoBadgePending}
+                      </Pill>
+                    </div>
+                  </div>
+                  <dl className="stack" style={{ gap: 2, marginTop: 8, marginBottom: 0 }}>
+                    <MetricRow label={ja.ultraMetricContext512k} value={ultraContextValue} />
+                    <MetricRow label={ja.ultraMetricVramCap} value={ultraVramValue} />
+                    <MetricRow label={ja.ultraMetricCacheHit} value={ultraCacheValue} />
+                    <MetricRow label={ja.ultraMetricThinkingSavings} value={ultraThinkingValue} />
+                    <MetricRow label={ja.ultraMetricGovernorState} value={ultraGovernorValue} />
+                    <MetricRow label={ja.ultraMetricRamHeadroom} value={ultraRamHeadroomValue} />
+                  </dl>
+                  <div style={{ marginTop: 10 }}>
+                    <p className="small strong" style={{ margin: '0 0 6px' }}>{ja.ultraAlertsTitle}</p>
+                    {ultraAlerts.length > 0 ? (
+                      <div className="stack" style={{ gap: 8 }} role="status" aria-live="polite">
+                        {ultraAlerts.map((alert) => (
+                          <div key={alert.id} className="stack" style={{ gap: 2 }}>
+                            <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <Pill tone={ultraLevelTone(alert.severity)}>{alert.severity}</Pill>
+                              <span className="small strong">{alert.title.ja}</span>
+                              <span className="small muted">/ {alert.title.en}</span>
+                            </div>
+                            <p className="small" style={{ margin: 0 }}>{alert.message.ja}</p>
+                            <p className="small muted" style={{ margin: 0 }}>{alert.message.en}</p>
+                            <p className="small muted" style={{ margin: 0 }}>{alert.action.ja} / {alert.action.en}</p>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="small muted" style={{ margin: 0 }}>{ja.ultraAlertsNone}</p>
+                    )}
+                  </div>
                 </Panel>
               </section>
               <section aria-label={ja.v0229StatusTitle}>
