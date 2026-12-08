@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/ci_hardware_free_all.py."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "tools" / "ci_hardware_free_all.py"
+STAGE_REPO_ROOT = Path("/tmp/strata_r31_stage")
+
+EXPECTED_GATE_IDS = (
+    "hip_prototypes",
+    "rdna3_roofline",
+    "vram_ram_packer_512k",
+    "frontier_200b_gate",
+    "spec_curvek_sam",
+    "untouched_dirs",
+    "python_unittests",
+    "node_esm_tests",
+)
+
+REQUIRED_TOP_LEVEL_KEYS = {
+    "schema_version",
+    "status",
+    "ok",
+    "repo_root",
+    "mode",
+    "elapsed_ms",
+    "summary",
+    "gates",
+}
+
+REQUIRED_SUMMARY_KEYS = {
+    "total",
+    "passed",
+    "failed",
+    "skipped",
+    "missing_gates",
+}
+
+REQUIRED_GATE_KEYS = {
+    "id",
+    "name",
+    "required",
+    "status",
+    "ok",
+    "error_code",
+    "returncode",
+    "elapsed_ms",
+    "command",
+    "message",
+    "metrics",
+    "errors",
+}
+
+
+def _load_orchestrator_module():
+    spec = importlib.util.spec_from_file_location("ci_hardware_free_all", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _create_stub_passing_repo(root: Path) -> None:
+    """Create a minimal synthetic repo where all 5 gate scripts return valid passing JSON."""
+    tools_dir = root / "tools"
+    patches_dir = tools_dir / "patches" / "hip_prototypes"
+    patches_dir.mkdir(parents=True, exist_ok=True)
+    (patches_dir / "dummy.cuh").write_text("#pragma once\n", encoding="utf-8")
+
+    (tools_dir / "verify_hip_prototypes.py").write_text(
+        "import json\n"
+        "print(json.dumps({'status': 'PASS', 'files_checked': 1, 'passed_files': 1, "
+        "'failed_files': 0, 'p0_findings': 0, 'p1_findings': 0, 'p2_findings': 0, "
+        "'check_syntax': True, 'directory_violations': []}))\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "audit_rdna3_roofline.py").write_text(
+        "import json\n"
+        "print(json.dumps({'hardware': {'arch': 'gfx1101'}, "
+        "'contexts': {'32K': {}, '256K': {}, '512K': {}}, "
+        "'static_audit': {'files_scanned': 1, 'counts': {'P0': 0, 'P1': 0, 'P2': 0}, 'findings': []}}))\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "vram_ram_packer_512k.py").write_text(
+        "import json\n"
+        "print(json.dumps({'ok': True, 'target_hardware': {'strict_zero_ssd': True}, "
+        "'summary': {'evaluated_candidates': 9, 'feasible_candidates': 3}, "
+        "'recommended': {'feasible': True, 'zero_ssd_ok': True, "
+        "'config': {'model_quant': 'IQ3_XXS', 'ple_quant': 'Q4', 'kv_format': 'Block-GTQ 3.5b'}, "
+        "'vram': {'total_vram_mib': 13500.0}, 'ram': {'free_ram_gib': 9.2}, "
+        "'moe_pin': {'residency_pct': 98.5}}}))\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "frontier_200b_benchmark_gate.py").write_text(
+        "import json\n"
+        "print(json.dumps({'passed': True, "
+        "'pareto': {'passed': True, 'candidate_name': 'Strata-Test', "
+        "'candidate_on_pareto_frontier': True, 'strictly_dominates': ['A', 'B']}, "
+        "'thinking_reduction_gate': {'passed': True, 'thinking_reduction_ratio': 0.60, "
+        "'effective_intelligence_speedup': 1.85}}))\n",
+        encoding="utf-8",
+    )
+    (tools_dir / "spec_curvek_sam.py").write_text(
+        "import json\n"
+        "print(json.dumps({'mtp_ref': 'e45bb952', 'fr_spec_48k_mib': 56.62, "
+        "'mall_budget_mib': 64, 'warm_state_lut_bytes': 448, 'auto_sam_budget_mib': 16, "
+        "'auto_sam_initial_bytes': 800096, "
+        "'phase_decisions': {'JA_ANSWER': {'k_opt': 3, 'verify_width': 4, 'tokens_per_s': 420.0}}}))\n",
+        encoding="utf-8",
+    )
+
+
+class TestCiHardwareFreeAll(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_orchestrator_module()
+
+    def _assert_valid_schema(self, payload: dict) -> None:
+        self.assertTrue(REQUIRED_TOP_LEVEL_KEYS.issubset(payload.keys()))
+        self.assertEqual(payload["schema_version"], "1.0")
+        self.assertIn(payload["status"], ("PASS", "FAIL"))
+        self.assertIsInstance(payload["ok"], bool)
+        self.assertEqual(payload["status"] == "PASS", payload["ok"])
+        self.assertIsInstance(payload["elapsed_ms"], (int, float))
+        self.assertIsInstance(payload["mode"], dict)
+        self.assertIn("quick", payload["mode"])
+        self.assertIn("strict", payload["mode"])
+
+        summary = payload["summary"]
+        self.assertTrue(REQUIRED_SUMMARY_KEYS.issubset(summary.keys()))
+        self.assertEqual(
+            summary["passed"] + summary["failed"] + summary["skipped"],
+            summary["total"],
+        )
+
+        gates = payload["gates"]
+        self.assertIsInstance(gates, list)
+        self.assertEqual(len(gates), summary["total"])
+        for gate in gates:
+            self.assertTrue(REQUIRED_GATE_KEYS.issubset(gate.keys()))
+            self.assertIn(gate["status"], ("PASS", "FAIL", "SKIPPED"))
+            self.assertIsInstance(gate["ok"], bool)
+            self.assertIsInstance(gate["command"], list)
+            self.assertIsInstance(gate["metrics"], dict)
+            self.assertIsInstance(gate["errors"], list)
+
+    @unittest.skipUnless(STAGE_REPO_ROOT.is_dir(), "Requires /tmp/strata_r31_stage checkout")
+    def test_end_to_end_quick_json_on_stage_repo(self) -> None:
+        proc = _run_cli("--repo-root", str(STAGE_REPO_ROOT), "--quick", "--json")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        payload = json.loads(proc.stdout)
+        self._assert_valid_schema(payload)
+
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["status"], "PASS")
+        self.assertTrue(payload["mode"]["quick"])
+        self.assertFalse(payload["mode"]["strict"])
+
+        gate_ids = tuple(g["id"] for g in payload["gates"])
+        self.assertEqual(gate_ids, EXPECTED_GATE_IDS)
+
+        by_id = {g["id"]: g for g in payload["gates"]}
+        for required_id in EXPECTED_GATE_IDS[:6]:
+            self.assertEqual(by_id[required_id]["status"], "PASS", msg=f"{required_id} failed")
+            self.assertTrue(by_id[required_id]["ok"])
+        self.assertEqual(by_id["python_unittests"]["status"], "SKIPPED")
+        self.assertEqual(by_id["node_esm_tests"]["status"], "SKIPPED")
+        self.assertEqual(payload["summary"]["passed"], 6)
+        self.assertEqual(payload["summary"]["failed"], 0)
+        self.assertEqual(payload["summary"]["skipped"], 2)
+        self.assertEqual(payload["summary"]["missing_gates"], 0)
+
+    @unittest.skipUnless(STAGE_REPO_ROOT.is_dir(), "Requires /tmp/strata_r31_stage checkout")
+    def test_end_to_end_quick_strict_json_on_stage_repo(self) -> None:
+        proc = _run_cli("--repo-root", str(STAGE_REPO_ROOT), "--quick", "--strict", "--json")
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        payload = json.loads(proc.stdout)
+        self._assert_valid_schema(payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["mode"]["strict"])
+        by_id = {g["id"]: g for g in payload["gates"]}
+        self.assertIn("--require-all-9", by_id["hip_prototypes"]["command"])
+        self.assertIn("--require-dominate-all", by_id["frontier_200b_gate"]["command"])
+        self.assertEqual(by_id["rdna3_roofline"]["metrics"]["fail_on"], "P1")
+
+    def test_human_readable_output_and_pass_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            proc = _run_cli("--repo-root", str(root), "--quick")
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("Unified Hardware-Free CI Verification", proc.stdout)
+            self.assertIn("Status: PASS", proc.stdout)
+            self.assertIn("hip_prototypes", proc.stdout)
+            self.assertIn("untouched_dirs", proc.stdout)
+
+    def test_missing_single_gate_detected_and_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            (root / "tools" / "spec_curvek_sam.py").unlink()
+
+            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self._assert_valid_schema(payload)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["status"], "FAIL")
+            self.assertEqual(payload["summary"]["missing_gates"], 1)
+            self.assertEqual(payload["summary"]["failed"], 1)
+
+            by_id = {g["id"]: g for g in payload["gates"]}
+            self.assertEqual(by_id["spec_curvek_sam"]["status"], "FAIL")
+            self.assertEqual(by_id["spec_curvek_sam"]["error_code"], "MISSING_GATE_SCRIPT")
+            self.assertEqual(by_id["hip_prototypes"]["status"], "PASS")
+
+    def test_all_gates_missing_in_empty_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self._assert_valid_schema(payload)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["summary"]["missing_gates"], 5)
+            self.assertEqual(payload["summary"]["failed"], 5)
+            # untouched_dirs still passes in an empty overlay
+            by_id = {g["id"]: g for g in payload["gates"]}
+            self.assertEqual(by_id["untouched_dirs"]["status"], "PASS")
+
+    def test_nonexistent_repo_root_fails_cleanly(self) -> None:
+        missing_root = Path("/tmp/nonexistent_strata_repo_r32_t4_xyz")
+        proc = _run_cli("--repo-root", str(missing_root), "--quick", "--json")
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["status"], "FAIL")
+        self.assertIn("error", payload)
+
+    def test_untouched_dir_overlay_violation_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            (root / "engine" / "src" / "split").mkdir(parents=True)
+
+            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self._assert_valid_schema(payload)
+            by_id = {g["id"]: g for g in payload["gates"]}
+            self.assertEqual(by_id["untouched_dirs"]["status"], "FAIL")
+            self.assertEqual(by_id["untouched_dirs"]["error_code"], "UNTOUCHED_DIR_VIOLATION")
+
+    def test_untouched_dir_patch_violation_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            bad_patch = root / "tools" / "patches" / "bad_touch.patch"
+            bad_patch.write_text(
+                "--- a/engine/src/inkling2/core.cpp\n"
+                "+++ b/engine/src/inkling2/core.cpp\n"
+                "@@ -1 +1 @@\n-old\n+new\n",
+                encoding="utf-8",
+            )
+
+            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            by_id = {g["id"]: g for g in payload["gates"]}
+            self.assertEqual(by_id["untouched_dirs"]["status"], "FAIL")
+            self.assertEqual(by_id["untouched_dirs"]["error_code"], "UNTOUCHED_DIR_VIOLATION")
+
+    def test_nonzero_exit_and_invalid_json_gate_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            (root / "tools" / "frontier_200b_benchmark_gate.py").write_text(
+                "import sys\nprint('not-json')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+
+            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            by_id = {g["id"]: g for g in payload["gates"]}
+            self.assertEqual(by_id["frontier_200b_gate"]["status"], "FAIL")
+            self.assertEqual(by_id["frontier_200b_gate"]["error_code"], "INVALID_JSON")
+
+    def test_full_mode_executes_python_and_node_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_stub_passing_repo(root)
+            tests_dir = root / "tests"
+            tests_dir.mkdir(parents=True)
+            (tests_dir / "test_smoke.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n",
+                encoding="utf-8",
+            )
+            if shutil.which("node"):
+                (tests_dir / "smoke.test.mjs").write_text(
+                    "import test from 'node:test';\n"
+                    "import assert from 'node:assert/strict';\n"
+                    "test('smoke', () => { assert.equal(2 + 2, 4); });\n",
+                    encoding="utf-8",
+                )
+
+            proc = _run_cli("--repo-root", str(root), "--json")
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self._assert_valid_schema(payload)
+            by_id = {g["id"]: g for g in payload["gates"]}
+            self.assertEqual(by_id["python_unittests"]["status"], "PASS")
+            self.assertEqual(by_id["python_unittests"]["metrics"]["tests_ran"], 1)
+            if shutil.which("node"):
+                self.assertEqual(by_id["node_esm_tests"]["status"], "PASS")
+
+
+if __name__ == "__main__":
+    unittest.main()
