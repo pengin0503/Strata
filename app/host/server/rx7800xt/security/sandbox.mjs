@@ -1,0 +1,323 @@
+/**
+ * Zone-A 4-Layer Local Security Sandbox for pengin0503/Strata (RX 7800 XT Blueprint)
+ *
+ * Layer 1: Cross-platform (Windows/POSIX) path normalization & structural rejection
+ * Layer 2: Immutable denylist enforcement (evaluated even inside workspaceRoot)
+ * Layer 3: Strict workspaceRoot boundary confinement
+ * Layer 4: Command risk classification (GREEN / AMBER / RED) & JSONL audit trail
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const IMMUTABLE_DENY_PATTERNS = Object.freeze([
+  Object.freeze({ id: 'ssh_dir', description: 'SSH directory (.ssh)', match: /(?:^|\/)\.ssh(?:\/|$)/i }),
+  Object.freeze({ id: 'dotenv_file', description: 'Environment secret files (.env, .env.*)', match: /(?:^|\/)\.env(?:\.[^/]+)?$/i }),
+  Object.freeze({ id: 'ssh_private_key', description: 'SSH private keys', match: /(?:^|\/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.[^/]+)?$/i }),
+  Object.freeze({ id: 'chrome_user_data', description: 'Google Chrome User Data', match: /(?:^|\/)appdata\/local\/google\/chrome\/user data(?:\/|$)/i }),
+  Object.freeze({ id: 'firefox_profiles', description: 'Mozilla Firefox Profiles', match: /(?:^|\/)appdata\/roaming\/mozilla\/firefox\/profiles(?:\/|$)/i }),
+  Object.freeze({ id: 'windows_credentials', description: 'Credentials store', match: /(?:^|\/)credentials(?:\/|$)/i }),
+  Object.freeze({ id: 'windows_system32', description: 'Windows System32', match: /(?:^|\/)windows\/system32(?:\/|$)/i }),
+  Object.freeze({ id: 'aws_dir', description: 'AWS credentials (.aws)', match: /(?:^|\/)\.aws(?:\/|$)/i }),
+  Object.freeze({ id: 'gnupg_dir', description: 'GnuPG keyring (.gnupg)', match: /(?:^|\/)\.gnupg(?:\/|$)/i }),
+  Object.freeze({ id: 'browser_cookies_sqlite', description: 'Browser cookies.sqlite', match: /(?:^|\/)cookies\.sqlite(?:-(?:wal|shm|journal))?$/i }),
+  Object.freeze({ id: 'kube_config', description: 'Kubernetes config', match: /(?:^|\/)\.kube\/config$/i }),
+  Object.freeze({ id: 'docker_config', description: 'Docker auth config', match: /(?:^|\/)\.docker\/config\.json$/i }),
+  Object.freeze({ id: 'posix_shadow', description: 'POSIX /etc/shadow', match: /^\/etc\/shadow$/i }),
+]);
+
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const UNC_OR_DEVICE_PREFIX_RE = /^(?:\\\\|\/\/)/;
+const WIN_DRIVE_ABS_RE = /^([a-zA-Z]):[\\/](.*)$/;
+const WIN_DRIVE_REL_RE = /^[a-zA-Z]:(?![\\/])/;
+
+function hasAlternateDataStream(rawPath) {
+  return rawPath.replace(/^[a-zA-Z]:/, '').includes(':');
+}
+
+function findReservedDeviceSegment(rawPath) {
+  const segments = rawPath.split(/[\\/]+/).filter(Boolean);
+  for (const seg of segments) {
+    if (/^[a-zA-Z]:$/.test(seg)) continue;
+    const cleaned = seg.replace(/[. ]+$/, '');
+    if (cleaned && WINDOWS_RESERVED_DEVICE_RE.test(cleaned)) return seg;
+  }
+  return null;
+}
+
+function parseRawPath(input) {
+  const winMatch = WIN_DRIVE_ABS_RE.exec(input);
+  if (winMatch) {
+    return { kind: 'win', drive: winMatch[1].toLowerCase(), segments: winMatch[2].split(/[\\/]+/).filter(Boolean) };
+  }
+  if (input.startsWith('/') || input.startsWith('\\')) {
+    return { kind: 'posix', drive: null, segments: input.split(/[\\/]+/).filter(Boolean) };
+  }
+  return { kind: 'rel', drive: null, segments: input.split(/[\\/]+/).filter(Boolean) };
+}
+
+function resolveSegments(baseSegments, extraSegments) {
+  const stack = [];
+  let escapedAboveRoot = false;
+  for (const seg of [...baseSegments, ...extraSegments]) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      else escapedAboveRoot = true;
+      continue;
+    }
+    stack.push(seg);
+  }
+  return { segments: stack, escapedAboveRoot };
+}
+
+function formatCanonicalPath(kind, drive, segments) {
+  return kind === 'win' ? `${drive}:/${segments.join('/')}` : `/${segments.join('/')}`;
+}
+
+function matchDenyEntry(canonicalPath, entry) {
+  if (!entry) return null;
+  if (entry instanceof RegExp) return entry.test(canonicalPath) ? entry.toString() : null;
+  if (typeof entry === 'string') {
+    const normEntry = entry.replace(/\\/g, '/').toLowerCase();
+    if (!normEntry) return null;
+    if (normEntry.includes('*')) {
+      const escaped = normEntry.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*');
+      return new RegExp(`(?:^|/)${escaped}(?:/|$)`, 'i').test(canonicalPath) ? entry : null;
+    }
+    return canonicalPath.toLowerCase().includes(normEntry) ? entry : null;
+  }
+  if (typeof entry === 'object' && entry.match instanceof RegExp) {
+    return entry.match.test(canonicalPath) ? (entry.id || entry.match.toString()) : null;
+  }
+  return null;
+}
+
+function isWithinWorkspace(targetObj, rootObj) {
+  if (targetObj.kind !== rootObj.kind) return false;
+  if (targetObj.kind === 'win' && targetObj.drive !== rootObj.drive) return false;
+  if (targetObj.segments.length < rootObj.segments.length) return false;
+  const ci = targetObj.kind === 'win';
+  for (let i = 0; i < rootObj.segments.length; i += 1) {
+    const a = ci ? targetObj.segments[i].toLowerCase() : targetObj.segments[i];
+    const b = ci ? rootObj.segments[i].toLowerCase() : rootObj.segments[i];
+    if (a !== b) return false;
+  }
+  return true;
+}
+
+export function evaluatePathAccess(targetPath, { workspaceRoot, extraDeny = [] } = {}) {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+    return { allowed: false, reason: 'invalid_path', risk: 'RED', normalizedPath: null, matchedPattern: null };
+  }
+  if (typeof workspaceRoot !== 'string' || workspaceRoot.trim().length === 0) {
+    return { allowed: false, reason: 'missing_workspace_root', risk: 'RED', normalizedPath: null, matchedPattern: null };
+  }
+  const trimmedTarget = targetPath.trim();
+  const trimmedRoot = workspaceRoot.trim();
+  if (trimmedTarget.includes('\0') || trimmedRoot.includes('\0')) {
+    return { allowed: false, reason: 'null_byte_denied', risk: 'RED', normalizedPath: null, matchedPattern: null };
+  }
+  if (UNC_OR_DEVICE_PREFIX_RE.test(trimmedTarget)) {
+    return { allowed: false, reason: 'unc_path_denied', risk: 'RED', normalizedPath: null, matchedPattern: 'unc_prefix' };
+  }
+  if (WIN_DRIVE_REL_RE.test(trimmedTarget) || hasAlternateDataStream(trimmedTarget)) {
+    return { allowed: false, reason: 'invalid_windows_path', risk: 'RED', normalizedPath: null, matchedPattern: null };
+  }
+  const rawReserved = findReservedDeviceSegment(trimmedTarget);
+  if (rawReserved) {
+    return { allowed: false, reason: 'reserved_device_name', risk: 'RED', normalizedPath: null, matchedPattern: rawReserved };
+  }
+
+  const parsedRoot = parseRawPath(trimmedRoot);
+  if (parsedRoot.kind === 'rel') {
+    return { allowed: false, reason: 'invalid_workspace_root', risk: 'RED', normalizedPath: null, matchedPattern: null };
+  }
+  const rootObj = { kind: parsedRoot.kind, drive: parsedRoot.drive, segments: resolveSegments([], parsedRoot.segments).segments };
+
+  const parsedTarget = parseRawPath(trimmedTarget);
+  const targetObj = parsedTarget.kind === 'rel'
+    ? { kind: rootObj.kind, drive: rootObj.drive, segments: resolveSegments(rootObj.segments, parsedTarget.segments).segments }
+    : { kind: parsedTarget.kind, drive: parsedTarget.drive, segments: resolveSegments([], parsedTarget.segments).segments };
+
+  const normalizedPath = formatCanonicalPath(targetObj.kind, targetObj.drive, targetObj.segments);
+  const normReserved = findReservedDeviceSegment(normalizedPath);
+  if (normReserved) {
+    return { allowed: false, reason: 'reserved_device_name', risk: 'RED', normalizedPath, matchedPattern: normReserved };
+  }
+
+  for (const pattern of IMMUTABLE_DENY_PATTERNS) {
+    const matched = matchDenyEntry(normalizedPath, pattern);
+    if (matched) {
+      return { allowed: false, reason: 'immutable_denylist', risk: 'RED', normalizedPath, matchedPattern: matched };
+    }
+  }
+  if (Array.isArray(extraDeny)) {
+    for (const pattern of extraDeny) {
+      const matched = matchDenyEntry(normalizedPath, pattern);
+      if (matched) {
+        return { allowed: false, reason: 'extra_denylist', risk: 'RED', normalizedPath, matchedPattern: matched };
+      }
+    }
+  }
+  if (!isWithinWorkspace(targetObj, rootObj)) {
+    return { allowed: false, reason: 'outside_workspace', risk: 'RED', normalizedPath, matchedPattern: null };
+  }
+  return { allowed: true, reason: 'workspace_allowed', risk: 'GREEN', normalizedPath, matchedPattern: null };
+}
+
+const RED_COMMAND_RULES = Object.freeze([
+  { id: 'rm_recursive_force', re: /\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|--force\s+--recursive)\b/i },
+  { id: 'del_recursive', re: /\b(?:del|erase)\b[^\n;&|]*\/[sqf]\b/i },
+  { id: 'rmdir_recursive', re: /\b(?:rmdir|rd)\b[^\n;&|]*\/s\b/i },
+  { id: 'disk_format', re: /(?:^|[;&|]\s*)(?:format|diskpart|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\b/i },
+  { id: 'reg_delete', re: /\breg(?:\.exe)?\s+(?:delete|add|import)\b/i },
+  { id: 'pipe_to_shell', re: /\b(?:curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b[^\n]*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell|cmd|python3?|node)\b/i },
+  { id: 'powershell_iex', re: /\b(?:invoke-expression|iex)\b/i },
+  { id: 'powershell_encoded', re: /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n;&|]*\s-(?:e|en|enc|encodedcommand)\b/i },
+  { id: 'git_force_push', re: /\bgit\s+push\b[^\n;&|]*(?:\s--force(?:-with-lease)?\b|\s-f\b)/i },
+  { id: 'git_hard_reset', re: /\bgit\s+reset\s+--hard\b/i },
+  { id: 'system_shutdown', re: /\b(?:shutdown|reboot|poweroff|halt|stop-computer|restart-computer)\b/i },
+  { id: 'privilege_escalation', re: /\b(?:sudo|su|runas|doas|icacls\s+[^\n]*\/grant|takeown)\b/i },
+  { id: 'remote_exfil_http', re: /\b(?:curl|wget)\b[^\n;&|]*(?:\s(?:-X|--request)\s*(?:POST|PUT|DELETE|PATCH)\b|\s(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form|-T|--upload-file)\b)/i },
+  { id: 'remote_exfil_ps', re: /\b(?:invoke-webrequest|iwr|invoke-restmethod|irm)\b[^\n;&|]*\s-(?:Method\s+(?:Post|Put|Delete|Patch)|Body|InFile)\b/i },
+  { id: 'command_substitution', re: /(?:\$\(|`)/ },
+  { id: 'raw_dd_write', re: /\bdd\b[^\n;&|]*\bof=/i },
+  { id: 'lolbin_download', re: /\b(?:certutil(?:\.exe)?\s+[^\n;&|]*-urlcache|bitsadmin(?:\.exe)?\s+[^\n;&|]*\/transfer)\b/i },
+]);
+
+const AMBER_COMMAND_RULES = Object.freeze([
+  { id: 'git_commit', re: /^git\s+commit(?:\s|$)/i },
+  { id: 'git_apply', re: /^git\s+apply(?:\s|$)/i },
+  { id: 'git_add', re: /^git\s+add(?:\s|$)/i },
+  { id: 'git_checkout_switch', re: /^git\s+(?:checkout|switch|stash|merge|rebase|cherry-pick)(?:\s|$)/i },
+  { id: 'npm_build_or_script', re: /^npm\s+(?:run\s+build|build|install|ci|test|run\s+test)(?:\s|$)/i },
+  { id: 'cargo_build', re: /^cargo\s+(?:build|check|test|fmt|clippy)(?:\s|$)/i },
+  { id: 'workspace_file_write', re: /^(?:mkdir|touch|cp|copy|mv|move)\s+/i },
+]);
+
+const GREEN_COMMAND_RULES = Object.freeze([
+  { id: 'git_status', re: /^git\s+status(?:\s|$)/i },
+  { id: 'git_diff', re: /^git\s+diff(?:\s|$)/i },
+  { id: 'git_log_show', re: /^git\s+(?:log|show|rev-parse)(?:\s|$)/i },
+  { id: 'ls_dir', re: /^(?:ls|dir)(?:\s|$)/i },
+  { id: 'cat_read', re: /^(?:cat|type|head|tail)(?:\s|$)/i },
+  { id: 'rg_search', re: /^(?:rg|grep|findstr)(?:\s|$)/i },
+  { id: 'python_unittest', re: /^(?:python3?|py)\s+-m\s+unittest(?:\s|$)/i },
+  { id: 'node_test', re: /^node\s+--test(?:\s|$)/i },
+  { id: 'pwd_whoami', re: /^(?:pwd|echo)(?:\s|$)/i },
+]);
+
+const RISK_RANK = Object.freeze({ GREEN: 1, AMBER: 2, RED: 3 });
+
+function splitCommandSegments(command) {
+  const segments = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    const next = command[i + 1];
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; current += ch; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; current += ch; continue; }
+    if (!inSingle && !inDouble) {
+      if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+        if (current.trim()) segments.push(current.trim());
+        current = '';
+        i += 1;
+        continue;
+      }
+      if (ch === ';' || ch === '|') {
+        if (current.trim()) segments.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+export function classifyCommandRisk(command) {
+  if (typeof command !== 'string' || command.trim().length === 0) {
+    return { risk: 'RED', reason: 'invalid_command', matchedRule: null, command: typeof command === 'string' ? command : '' };
+  }
+  const trimmed = command.trim();
+  if (/[\r\n\0]/.test(trimmed)) {
+    return { risk: 'RED', reason: 'multiline_or_null_command', matchedRule: 'control_char', command: trimmed };
+  }
+  for (const rule of RED_COMMAND_RULES) {
+    if (rule.re.test(trimmed)) {
+      return { risk: 'RED', reason: 'destructive_or_high_risk_command', matchedRule: rule.id, command: trimmed };
+    }
+  }
+  const segments = splitCommandSegments(trimmed);
+  if (segments.length === 0) {
+    return { risk: 'RED', reason: 'invalid_command', matchedRule: null, command: trimmed };
+  }
+  let highest = { risk: 'GREEN', reason: 'read_only_command', matchedRule: null };
+  for (const seg of segments) {
+    let segResult = null;
+    const hasOutputRedirect = /(?:^|[^0-9&])>{1,2}\s*\S/.test(seg);
+    for (const rule of AMBER_COMMAND_RULES) {
+      if (rule.re.test(seg)) {
+        segResult = { risk: 'AMBER', reason: 'workspace_mutation_command', matchedRule: rule.id };
+        break;
+      }
+    }
+    if (!segResult) {
+      for (const rule of GREEN_COMMAND_RULES) {
+        if (rule.re.test(seg)) {
+          segResult = hasOutputRedirect
+            ? { risk: 'AMBER', reason: 'output_redirection', matchedRule: `${rule.id}:redirect` }
+            : { risk: 'GREEN', reason: 'read_only_command', matchedRule: rule.id };
+          break;
+        }
+      }
+    }
+    if (!segResult) {
+      segResult = { risk: 'RED', reason: 'unclassified_command', matchedRule: 'default_deny' };
+    }
+    if (RISK_RANK[segResult.risk] > RISK_RANK[highest.risk] || highest.matchedRule === null) highest = segResult;
+    if (highest.risk === 'RED') break;
+  }
+  return { ...highest, command: trimmed };
+}
+
+export function createSecurityGate({ workspaceRoot, auditLogPath = null, extraDeny = [], allowAmber = false } = {}) {
+  const auditEvents = [];
+  const frozenExtraDeny = Object.freeze([...extraDeny]);
+
+  function recordAudit(event) {
+    const entry = Object.freeze({ timestamp: new Date().toISOString(), ...event });
+    auditEvents.push(entry);
+    if (typeof auditLogPath === 'string' && auditLogPath.trim().length > 0) {
+      fs.mkdirSync(path.dirname(auditLogPath), { recursive: true });
+      fs.appendFileSync(auditLogPath, `${JSON.stringify(entry)}\n`, 'utf8');
+    }
+    return entry;
+  }
+
+  function checkPath(targetPath, metadata = {}) {
+    const decision = evaluatePathAccess(targetPath, { workspaceRoot, extraDeny: frozenExtraDeny });
+    recordAudit({ kind: 'path', target: targetPath, allowed: decision.allowed, risk: decision.risk, reason: decision.reason, normalizedPath: decision.normalizedPath, matchedPattern: decision.matchedPattern, metadata });
+    return decision;
+  }
+
+  function checkCommand(command, metadata = {}) {
+    const classification = classifyCommandRisk(command);
+    const allowed = classification.risk === 'GREEN' || (classification.risk === 'AMBER' && Boolean(allowAmber));
+    const requiresApproval = classification.risk === 'AMBER' && !allowAmber;
+    const decision = { allowed, requiresApproval, ...classification };
+    recordAudit({ kind: 'command', target: command, allowed: decision.allowed, requiresApproval: decision.requiresApproval, risk: decision.risk, reason: decision.reason, matchedRule: decision.matchedRule, metadata });
+    return decision;
+  }
+
+  return Object.freeze({
+    workspaceRoot,
+    auditLogPath,
+    checkPath,
+    checkCommand,
+    getAuditEvents: () => auditEvents.map((e) => ({ ...e })),
+  });
+}

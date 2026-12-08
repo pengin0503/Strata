@@ -1,7 +1,7 @@
 /**
  * Loopback-only `/api/rx7800xt/*` router (Zone A).
  *
- * Core 3 routes:
+ * Core routes:
  *   - GET  /api/rx7800xt/health
  *   - GET  /api/rx7800xt/boot-check
  *   - GET  /api/rx7800xt/profiles
@@ -10,11 +10,18 @@
  *   - GET  /api/rx7800xt/docs/status
  *   - POST /api/rx7800xt/docs/search
  *   - POST /api/rx7800xt/docs/read
+ * Extended lazy-loaded routes (dynamic `import()` or DI loaders):
+ *   - GET  /api/rx7800xt/telemetry      -> hwinfo-vsb.mjs
+ *   - POST /api/rx7800xt/security/check -> security/sandbox.mjs
+ *   - POST /api/rx7800xt/vision/route   -> vision-router.mjs
+ *   - GET  /api/rx7800xt/voice/status   -> voice-engine.mjs
+ *   - POST /api/rx7800xt/backup/plan    -> backup-power.mjs
  */
 import { createRamGuard } from './ram-guard.mjs';
 import { createDocsPackEngine } from './docs-pack.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
+const DEFAULT_JPY_PER_KWH = 31;
 
 function isLoopbackReq(req) {
   const addr = req?.socket?.remoteAddress ?? req?.remoteAddress ?? '127.0.0.1';
@@ -35,12 +42,43 @@ async function readJsonBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
+function parseOptionalNumber(value, fallback = null) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function createLazyModule(name, loaderFn) {
+  let cachedPromise = null;
+  return async function load() {
+    if (!cachedPromise) {
+      cachedPromise = Promise.resolve()
+        .then(() => loaderFn())
+        .catch(err => {
+          cachedPromise = null;
+          const wrapped = new Error(err instanceof Error ? err.message : String(err));
+          wrapped.code = 'MODULE_UNAVAILABLE';
+          wrapped.moduleName = name;
+          throw wrapped;
+        });
+    }
+    return cachedPromise;
+  };
+}
+
 export function createRx7800xtRouter({
   env = process.env,
   ramGuard = createRamGuard(),
   docsEngine = createDocsPackEngine({ env }),
   healthProvider = null,
   profilesStore = null,
+  telemetryProvider = null,
+  workspaceRoot = process.cwd(),
+  telemetryLoader = () => import('./hwinfo-vsb.mjs'),
+  securityLoader = () => import('./security/sandbox.mjs'),
+  visionLoader = () => import('./vision-router.mjs'),
+  voiceLoader = () => import('./voice-engine.mjs'),
+  backupLoader = () => import('./backup-power.mjs'),
 } = {}) {
   const memProfiles = profilesStore ?? {
     activeId: 'balanced_40_40_20',
@@ -51,6 +89,23 @@ export function createRx7800xtRouter({
       { id: 'max_ctx_1m', name: '1M 超長文（0-SSD）', active: false },
     ],
   };
+
+  const loadTelemetry = createLazyModule('hwinfo-vsb', telemetryLoader);
+  const loadSecurity = createLazyModule('security/sandbox', securityLoader);
+  const loadVision = createLazyModule('vision-router', visionLoader);
+  const loadVoice = createLazyModule('voice-engine', voiceLoader);
+  const loadBackup = createLazyModule('backup-power', backupLoader);
+
+  let voiceInstance = null;
+
+  async function readBodyOr400(req, res) {
+    try {
+      return { ok: true, body: await readJsonBody(req) };
+    } catch {
+      sendJson(res, 400, { error: 'invalid_json' });
+      return { ok: false, body: null };
+    }
+  }
 
   return async function handleRx7800xtRoute(req, res) {
     if (!isLoopbackReq(req)) {
@@ -90,7 +145,9 @@ export function createRx7800xtRouter({
     }
 
     if (method === 'POST' && path === '/api/rx7800xt/profiles') {
-      const body = await readJsonBody(req);
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
       if (body.action === 'rollback') {
         memProfiles.activeId = 'balanced_40_40_20';
         for (const p of memProfiles.profiles) p.active = p.id === memProfiles.activeId;
@@ -110,13 +167,132 @@ export function createRx7800xtRouter({
     }
 
     if (method === 'POST' && path === '/api/rx7800xt/docs/search') {
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, await docsEngine.search(body));
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      return sendJson(res, 200, await docsEngine.search(parsed.body));
     }
 
     if (method === 'POST' && path === '/api/rx7800xt/docs/read') {
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, await docsEngine.read(body));
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      return sendJson(res, 200, await docsEngine.read(parsed.body));
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/telemetry') {
+      let mod;
+      try {
+        mod = await loadTelemetry();
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'hwinfo-vsb', detail: err.message });
+      }
+      const sample = telemetryProvider ? (await telemetryProvider()) ?? {} : {};
+      const q = url.searchParams;
+      const tMemC = parseOptionalNumber(q.get('tMemC') ?? q.get('t_mem_c'), sample.tMemC ?? null);
+      const consecutiveAmberSessions = parseOptionalNumber(q.get('consecutiveAmberSessions'), sample.consecutiveAmberSessions ?? 0);
+      const gpuW = parseOptionalNumber(q.get('gpuW'), sample.gpuW ?? 0);
+      const cpuW = parseOptionalNumber(q.get('cpuW'), sample.cpuW ?? 0);
+      const decodeTokS = parseOptionalNumber(q.get('decodeTokS') ?? q.get('tps'), sample.decodeTokS ?? sample.tps ?? 0);
+      const jpyPerKwh = parseOptionalNumber(q.get('jpyPerKwh') ?? q.get('yenPerKwh'), sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH);
+
+      const tmemLadder = await mod.evaluateTmemLadder(tMemC, consecutiveAmberSessions);
+      const power = await mod.computeJpyPer1MOut({ gpuW, cpuW, decodeTokS, jpyPerKwh });
+
+      return sendJson(res, 200, {
+        ok: true,
+        tMemC,
+        tmemLadder,
+        power: { gpuW, cpuW, decodeTokS, jpyPerKwh, ...power },
+        jpyPer1MOut: power?.jpyPer1MOut ?? null,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/security/check') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+      const targetPath = body.path ?? body.targetPath ?? null;
+      const command = body.command ?? body.cmd ?? null;
+      if (targetPath === null && command === null) {
+        return sendJson(res, 400, { error: 'missing_path_or_command' });
+      }
+      let mod;
+      try {
+        mod = await loadSecurity();
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'security/sandbox', detail: err.message });
+      }
+      const pathAccess = targetPath !== null && typeof mod.evaluatePathAccess === 'function'
+        ? await mod.evaluatePathAccess(targetPath, {
+            workspaceRoot: body.workspaceRoot ?? workspaceRoot,
+            extraDeny: Array.isArray(body.extraDeny) ? body.extraDeny : [],
+          })
+        : null;
+      const commandRisk = command !== null && typeof mod.classifyCommandRisk === 'function'
+        ? await mod.classifyCommandRisk(command)
+        : null;
+
+      const pathOk = pathAccess ? pathAccess.allowed !== false : true;
+      const cmdOk = commandRisk ? commandRisk.risk !== 'RED' : true;
+
+      return sendJson(res, 200, {
+        ok: true,
+        allowed: pathOk && cmdOk,
+        pathAccess,
+        commandRisk,
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/vision/route') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      let mod;
+      try {
+        mod = await loadVision();
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'vision-router', detail: err.message });
+      }
+      const decision = await mod.routeVisionRequest(parsed.body);
+      return sendJson(res, 200, { ok: true, ...decision });
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/voice/status') {
+      let mod;
+      try {
+        mod = await loadVoice();
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
+      }
+      let voiceStatus;
+      if (typeof mod.status === 'function') {
+        voiceStatus = await mod.status();
+      } else if (typeof mod.createVoiceEngine === 'function') {
+        if (!voiceInstance) voiceInstance = mod.createVoiceEngine({ ramGuard });
+        voiceStatus = await voiceInstance.status();
+      } else {
+        return sendJson(res, 503, { error: 'module_unavailable', module: 'voice-engine', detail: 'status() export not found' });
+      }
+      const onnxOptions = mod.VOICE_ONNX_SESSION_OPTIONS ?? voiceStatus?.onnxOptions ?? null;
+      return sendJson(res, 200, {
+        ok: true,
+        ...(voiceStatus && typeof voiceStatus === 'object' ? voiceStatus : { status: voiceStatus }),
+        VOICE_ONNX_SESSION_OPTIONS: onnxOptions,
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/backup/plan') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      let mod;
+      try {
+        mod = await loadBackup();
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'backup-power', detail: err.message });
+      }
+      const entries = Array.isArray(parsed.body?.entries) ? parsed.body.entries : [];
+      const opts = parsed.body?.maxBytes !== undefined ? { maxBytes: parsed.body.maxBytes } : {};
+      const plan = await mod.planPortableBackup(entries, opts);
+      return sendJson(res, 200, plan);
     }
 
     return sendJson(res, 404, { error: 'not_found', path });
