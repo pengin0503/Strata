@@ -11,6 +11,8 @@ export const VOICE_ONNX_SESSION_OPTIONS = Object.freeze({
 });
 
 export const VOICE_RAM_ESTIMATE_GIB = 0.68;
+export const MAX_VOICE_TEXT_CHARS = 8192;
+export const MAX_CHUNK_CHARS = 512;
 
 export const VOICE_ENGINE_STATES = Object.freeze([
   'unloaded',
@@ -29,37 +31,60 @@ function charLength(str) {
 
 function splitLongSegment(segment, minChars, maxChars) {
   const result = [];
-  let remaining = segment.trim();
-  while (charLength(remaining) > maxChars) {
-    const chars = Array.from(remaining);
+  const chars = Array.from(segment.trim());
+  let start = 0;
+  let end = chars.length;
+
+  while (start < end && (chars[start] === ' ' || chars[start] === '　')) start += 1;
+  while (end > start && (chars[end - 1] === ' ' || chars[end - 1] === '　')) end -= 1;
+
+  while (end - start > maxChars) {
     let splitIdx = -1;
-    for (let i = maxChars - 1; i >= minChars - 1; i -= 1) {
-      if (SECONDARY_DELIMITERS.has(chars[i])) { splitIdx = i + 1; break; }
-    }
-    if (splitIdx === -1) {
-      for (let i = minChars - 2; i >= 0; i -= 1) {
-        if (SECONDARY_DELIMITERS.has(chars[i])) { splitIdx = i + 1; break; }
+    for (let i = start + maxChars - 1; i >= start + minChars - 1; i -= 1) {
+      if (SECONDARY_DELIMITERS.has(chars[i])) {
+        splitIdx = i + 1;
+        break;
       }
     }
-    if (splitIdx === -1) splitIdx = maxChars;
-    const head = chars.slice(0, splitIdx).join('').trim();
-    const tail = chars.slice(splitIdx).join('').trim();
+    if (splitIdx === -1) {
+      for (let i = start + minChars - 2; i >= start; i -= 1) {
+        if (SECONDARY_DELIMITERS.has(chars[i])) {
+          splitIdx = i + 1;
+          break;
+        }
+      }
+    }
+    if (splitIdx === -1) splitIdx = start + maxChars;
+
+    const head = chars.slice(start, splitIdx).join('').trim();
     if (head.length > 0) result.push(head);
-    remaining = tail;
+    start = splitIdx;
+    while (start < end && (chars[start] === ' ' || chars[start] === '　')) start += 1;
   }
-  if (remaining.length > 0) result.push(remaining);
+
+  if (end > start) {
+    const tail = chars.slice(start, end).join('').trim();
+    if (tail.length > 0) result.push(tail);
+  }
   return result;
 }
 
-export function splitJapaneseUtteranceChunks(text, { minChars = 12, maxChars = 48 } = {}) {
+export function splitJapaneseUtteranceChunks(text, options = {}) {
   if (typeof text !== 'string') return [];
+  const { minChars = 12, maxChars = 48 } = options && typeof options === 'object' ? options : {};
   const normalized = text.replace(/\r\n?/g, '\n').replace(/[ \t\f\v]+/g, ' ').trim();
   if (normalized.length === 0) return [];
-  const safeMax = Number.isFinite(maxChars) && maxChars >= 1 ? Math.floor(maxChars) : 48;
+  const boundedChars = Array.from(normalized);
+  const bounded =
+    boundedChars.length > MAX_VOICE_TEXT_CHARS
+      ? boundedChars.slice(0, MAX_VOICE_TEXT_CHARS).join('')
+      : normalized;
+
+  const safeMax = Number.isFinite(maxChars) && maxChars >= 1 ? Math.min(MAX_CHUNK_CHARS, Math.floor(maxChars)) : 48;
   const safeMin = Number.isFinite(minChars) && minChars >= 1 ? Math.min(Math.floor(minChars), safeMax) : Math.min(12, safeMax);
 
   const rawSegments = [];
-  for (const line of normalized.split('\n')) {
+  for (const line of bounded.split('\n')) {
     const trimmedLine = line.trim();
     if (!trimmedLine) continue;
     const matches = trimmedLine.match(PRIMARY_SENTENCE_RE);
@@ -114,6 +139,7 @@ function normalizeGuardDecision(decision) {
 }
 
 export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, nowFn = Date.now, onStateChange = null } = {}) {
+  if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
   const safeIdleUnloadMs = Number.isFinite(idleUnloadMs) && idleUnloadMs >= 0 ? idleUnloadMs : 120_000;
   let state = 'unloaded';
   let loadedAt = null;
@@ -143,7 +169,8 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
     return { canceled: true, canceledUtteranceId: speech.id };
   }
 
-  function acquire({ ctxTokens = 0, workloads = [], ramUsedGiB } = {}) {
+  function acquire(opts = {}) {
+    const { ctxTokens = 0, workloads = [], ramUsedGiB } = opts && typeof opts === 'object' ? opts : {};
     const now = nowFn();
     if (ramGuard && typeof ramGuard.evaluate === 'function') {
       const rawDecision = ramGuard.evaluate({ reqGiB: VOICE_RAM_ESTIMATE_GIB, requestModality: 'voice', ctxTokens, workloads, ramUsedGiB });
@@ -178,6 +205,9 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   function startSpeaking(text, chunkOptions) {
     const now = nowFn();
     if (state === 'unloaded') return { ok: false, state, reason: 'engine_unloaded', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
+    if (typeof text === 'string' && charLength(text) > MAX_VOICE_TEXT_CHARS) {
+      return { ok: false, state, reason: 'utterance_too_long', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
+    }
     const chunks = splitJapaneseUtteranceChunks(text, chunkOptions);
     if (chunks.length === 0) return { ok: false, state, reason: 'empty_utterance', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
     if (activeSpeech) cancelActiveSpeech('superseded');

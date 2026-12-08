@@ -1,11 +1,13 @@
 /**
  * Zone-A Desktop Host telemetry helper for AMD Radeon RX 7800 XT (gfx1101).
- * Evaluates GDDR6 T_mem thermal ladder, computes wall-power cost in JPY per 1M output tokens,
- * provides a mockable HWiNFO Virtual Sensor Bridge (VSB) poller, and normalizes the unified
- * 6-field telemetry schema across ADLX+DXGI -> HWiNFO64 -> unavailable fallback.
+ * Evaluates GDDR6 T_mem thermal ladder, computes wall-power cost in JPY per 1M output tokens
+ * and tok/J efficiency, provides a mockable HWiNFO Virtual Sensor Bridge (VSB) poller,
+ * and normalizes the unified telemetry schema across ADLX+DXGI -> HWiNFO64 -> unavailable fallback.
  *
  * Zero external dependencies (Node ESM).
  */
+
+export const DEFAULT_JPY_PER_KWH = 31;
 
 export const TMEM_THRESHOLDS_C = Object.freeze({
   GREEN_MAX: 84,
@@ -43,6 +45,8 @@ export const TELEMETRY_SOURCES = Object.freeze([
   'unavailable',
 ]);
 
+const VALID_LADDER_LEVELS = new Set(['UNKNOWN', 'GREEN', 'YELLOW', 'ORANGE', 'RED']);
+
 function roundTo2(value) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -52,7 +56,7 @@ function roundTo4(value) {
 }
 
 export function evaluateTmemLadder(tMemC, consecutiveAmberSessions = 0) {
-  if (!Number.isFinite(tMemC)) {
+  if (!Number.isFinite(tMemC) || tMemC <= 0 || tMemC > 150) {
     return { level: 'UNKNOWN', action: 'none' };
   }
   if (tMemC >= TMEM_THRESHOLDS_C.RED_MIN) {
@@ -73,16 +77,27 @@ export function evaluateTmemLadder(tMemC, consecutiveAmberSessions = 0) {
   return { level: 'GREEN', action: 'none' };
 }
 
+export function computeTokPerJoule({ decodeTokS, watts } = {}) {
+  if (!Number.isFinite(decodeTokS) || decodeTokS <= 0 || !Number.isFinite(watts) || watts <= 0) {
+    return null;
+  }
+  return roundTo4(decodeTokS / watts);
+}
+
 export function computeJpyPer1MOut({
   gpuW,
   cpuW,
   decodeTokS,
   baseSystemW = 35,
   psuEfficiency = 0.90,
-  jpyPerKwh = 31,
-}) {
-  if (!Number.isFinite(gpuW) || !Number.isFinite(cpuW) || !Number.isFinite(baseSystemW)) {
-    throw new RangeError('gpuW, cpuW, and baseSystemW must be finite numbers');
+  jpyPerKwh = DEFAULT_JPY_PER_KWH,
+} = {}) {
+  if (
+    !Number.isFinite(gpuW) || gpuW < 0 ||
+    !Number.isFinite(cpuW) || cpuW < 0 ||
+    !Number.isFinite(baseSystemW) || baseSystemW < 0
+  ) {
+    throw new RangeError('gpuW, cpuW, and baseSystemW must be non-negative finite numbers');
   }
   if (!Number.isFinite(psuEfficiency) || psuEfficiency <= 0 || psuEfficiency > 1) {
     throw new RangeError('psuEfficiency must be a finite number in (0, 1]');
@@ -95,13 +110,14 @@ export function computeJpyPer1MOut({
   const wallW = roundTo2(rawWallW);
 
   if (!Number.isFinite(decodeTokS) || decodeTokS <= 0) {
-    return { wallW, jpyPer1MOut: null };
+    return { wallW, jpyPer1MOut: null, tokPerJ: null };
   }
 
   const hoursPer1MOut = 1_000_000 / decodeTokS / 3600;
   const jpyPer1MOut = roundTo2(hoursPer1MOut * (rawWallW / 1000) * jpyPerKwh);
+  const tokPerJ = computeTokPerJoule({ decodeTokS, watts: rawWallW });
 
-  return { wallW, jpyPer1MOut };
+  return { wallW, jpyPer1MOut, tokPerJ };
 }
 
 export function computeSessionJpyDelta({
@@ -110,9 +126,16 @@ export function computeSessionJpyDelta({
   baseSystemW = 35,
   psuEfficiency = 0.90,
   elapsedSec = 0,
-  jpyPerKwh = 31,
-}) {
-  if (!Number.isFinite(tbpWatts) || !Number.isFinite(elapsedSec) || elapsedSec <= 0) {
+  jpyPerKwh = DEFAULT_JPY_PER_KWH,
+} = {}) {
+  if (
+    !Number.isFinite(tbpWatts) || tbpWatts < 0 ||
+    !Number.isFinite(cpuW) || cpuW < 0 ||
+    !Number.isFinite(baseSystemW) || baseSystemW < 0 ||
+    !Number.isFinite(elapsedSec) || elapsedSec <= 0 ||
+    !Number.isFinite(psuEfficiency) || psuEfficiency <= 0 || psuEfficiency > 1 ||
+    !Number.isFinite(jpyPerKwh) || jpyPerKwh < 0
+  ) {
     return 0;
   }
   const wallW = (tbpWatts + cpuW + baseSystemW) / psuEfficiency;
@@ -122,55 +145,43 @@ export function computeSessionJpyDelta({
 
 export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable', sessionJpy = 0 } = {}) {
   const safeSource = TELEMETRY_SOURCES.includes(source) ? source : 'unavailable';
-  const tbpWatts = Number.isFinite(raw?.tbp_watts)
-    ? raw.tbp_watts
-    : Number.isFinite(raw?.gpuW)
-      ? raw.gpuW
-      : null;
-  const tMemC = Number.isFinite(raw?.t_mem_c)
-    ? raw.t_mem_c
-    : Number.isFinite(raw?.tMemC)
-      ? raw.tMemC
-      : null;
-  const vramGlobalUsedMib = Number.isFinite(raw?.vram_global_used_mib)
-    ? raw.vram_global_used_mib
-    : Number.isFinite(raw?.vramUsedMib)
-      ? raw.vramUsedMib
-      : null;
-  const dxgiBudgetMib = Number.isFinite(raw?.dxgi_budget_mib)
-    ? raw.dxgi_budget_mib
-    : Number.isFinite(raw?.vramBudgetMib)
-      ? raw.vramBudgetMib
-      : 14848;
-  const tJunctionC = Number.isFinite(raw?.t_junction_c)
-    ? raw.t_junction_c
-    : Number.isFinite(raw?.tJunctionC)
-      ? raw.tJunctionC
-      : Number.isFinite(raw?.hotspot_c)
-        ? raw.hotspot_c
-        : Number.isFinite(raw?.hotspotC)
-          ? raw.hotspotC
-          : null;
-  const tEdgeC = Number.isFinite(raw?.t_edge_c)
-    ? raw.t_edge_c
-    : Number.isFinite(raw?.tEdgeC)
-      ? raw.tEdgeC
-      : null;
-  const gpuTempC = pickAmdGpuTempC({ junctionC: tJunctionC, edgeC: tEdgeC });
+  const validTemp = (v) => (Number.isFinite(v) && v > 0 && v <= 150 ? v : null);
+  const validNonNeg = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+
+  const tbpWatts = validNonNeg(raw?.tbp_watts) ?? validNonNeg(raw?.gpuW);
+  const tMemC = validTemp(raw?.t_mem_c) ?? validTemp(raw?.tMemC);
+  const vramGlobalUsedMib = validNonNeg(raw?.vram_global_used_mib) ?? validNonNeg(raw?.vramUsedMib);
+  const dxgiBudgetMib =
+    Number.isFinite(raw?.dxgi_budget_mib) && raw.dxgi_budget_mib > 0
+      ? raw.dxgi_budget_mib
+      : Number.isFinite(raw?.vramBudgetMib) && raw.vramBudgetMib > 0
+        ? raw.vramBudgetMib
+        : 14848;
+  const tJunctionC =
+    validTemp(raw?.t_junction_c) ??
+    validTemp(raw?.tJunctionC) ??
+    validTemp(raw?.hotspot_c) ??
+    validTemp(raw?.hotspotC);
+  const tEdgeC = validTemp(raw?.t_edge_c) ?? validTemp(raw?.tEdgeC);
+  const tGpuFallbackC = validTemp(raw?.gpu_temp_c) ?? validTemp(raw?.gpuTempC);
+  const gpuTempC = pickAmdGpuTempC({ junctionC: tJunctionC, edgeC: tEdgeC, gpuC: tGpuFallbackC });
+
   const ladder = tMemC !== null
     ? evaluateTmemLadder(tMemC, raw?.consecutiveAmberSessions ?? 0)
     : { level: 'UNKNOWN', action: 'none' };
   const tjStatus = evaluateTjunctionStatus(tJunctionC);
   const rank = { UNKNOWN: 0, GREEN: 1, YELLOW: 2, ORANGE: 3, RED: 4 };
   const computedLevel = (rank[tjStatus.level] ?? 0) > (rank[ladder.level] ?? 0) ? tjStatus.level : ladder.level;
-  const ladderState = typeof raw?.ladder_state === 'string'
-    ? raw.ladder_state
-    : computedLevel;
-  const normalizedSessionJpy = Number.isFinite(raw?.session_jpy)
-    ? roundTo4(raw.session_jpy)
-    : Number.isFinite(sessionJpy)
-      ? roundTo4(sessionJpy)
-      : 0;
+  const ladderState =
+    typeof raw?.ladder_state === 'string' && VALID_LADDER_LEVELS.has(raw.ladder_state)
+      ? raw.ladder_state
+      : computedLevel;
+  const normalizedSessionJpy =
+    Number.isFinite(raw?.session_jpy) && raw.session_jpy >= 0
+      ? roundTo4(raw.session_jpy)
+      : Number.isFinite(sessionJpy) && sessionJpy >= 0
+        ? roundTo4(sessionJpy)
+        : 0;
 
   return {
     source: safeSource,
@@ -221,7 +232,7 @@ export function createHwinfoPoller({
   onError = null,
   baseSystemW = 35,
   psuEfficiency = 0.90,
-  jpyPerKwh = 31,
+  jpyPerKwh = DEFAULT_JPY_PER_KWH,
 } = {}) {
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
     throw new RangeError('intervalMs must be a positive finite number');
@@ -241,12 +252,19 @@ export function createHwinfoPoller({
     }
 
     const raw = await readVsbFn();
-    const tmem = Number.isFinite(raw?.tMemC)
+    if (!raw || typeof raw !== 'object') {
+      const unavailable = { ok: false, source: 'unavailable', timestamp, raw: null, tmem: null, power: null };
+      lastSample = unavailable;
+      if (typeof onSample === 'function') onSample(unavailable);
+      return unavailable;
+    }
+
+    const tmem = Number.isFinite(raw.tMemC)
       ? evaluateTmemLadder(raw.tMemC, raw.consecutiveAmberSessions ?? 0)
       : null;
 
     const power =
-      Number.isFinite(raw?.gpuW) && Number.isFinite(raw?.cpuW)
+      Number.isFinite(raw.gpuW) && raw.gpuW >= 0 && Number.isFinite(raw.cpuW) && raw.cpuW >= 0
         ? computeJpyPer1MOut({
             gpuW: raw.gpuW,
             cpuW: raw.cpuW,

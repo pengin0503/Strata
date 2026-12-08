@@ -12,6 +12,7 @@
  *   - POST /api/rx7800xt/docs/read
  * Extended lazy-loaded routes (dynamic `import()` or DI loaders):
  *   - GET  /api/rx7800xt/telemetry         -> hwinfo-vsb.mjs (unified 6-field + camelCase)
+ *   - GET  /api/rx7800xt/telemetry/events  -> SSE telemetry stream (?once=1 supported)
  *   - POST /api/rx7800xt/security/check    -> security/sandbox.mjs
  *   - POST /api/rx7800xt/vision/route      -> vision-router.mjs
  *   - GET  /api/rx7800xt/voice/status      -> voice-engine.mjs
@@ -22,13 +23,21 @@
  *   - GET  /api/rx7800xt/voice/events      -> SSE voice state stream (?once=1 supported)
  *   - POST /api/rx7800xt/backup/plan       -> backup-power.mjs
  */
-import { createRamGuard } from './ram-guard.mjs';
+import {
+  VRAM_CAP_GIB,
+  VRAM_CAP_MIB,
+  RAM_HARD_CAP_GIB,
+  checkMemoryCaps,
+  createRamGuard,
+} from './ram-guard.mjs';
 import { createDocsPackEngine } from './docs-pack.mjs';
 import { createSseHub, createSseStream } from './sse-guard.mjs';
 import { RX7800XT_GSQ_RCO_PROFILES } from './gsq-rco-parity.mjs';
+import { validateRx7800xtEnv } from './env-fingerprint.mjs';
 
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost']);
 const DEFAULT_JPY_PER_KWH = 31;
+const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 
 function isLoopbackReq(req) {
   const addr = req?.socket?.remoteAddress ?? req?.remoteAddress ?? '127.0.0.1';
@@ -42,12 +51,66 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-async function readJsonBody(req) {
-  if (req?.body && typeof req.body === 'object') return req.body;
+function assertPlainJsonObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    const err = new Error('JSON body must be an object');
+    err.code = 'INVALID_JSON_OBJECT';
+    throw err;
+  }
+  return value;
+}
+
+async function readJsonBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
+  if (req?.body !== undefined) {
+    if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > maxBytes) {
+        const err = new Error('Payload too large');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        throw err;
+      }
+      const trimmed = req.body.trim();
+      return trimmed ? assertPlainJsonObject(JSON.parse(trimmed)) : {};
+    }
+    return assertPlainJsonObject(req.body);
+  }
+  if (typeof req?.[Symbol.asyncIterator] !== 'function') {
+    return {};
+  }
   const chunks = [];
-  for await (const chunk of req) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      const err = new Error('Payload too large');
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(buf);
+  }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
-  return raw ? JSON.parse(raw) : {};
+  return raw ? assertPlainJsonObject(JSON.parse(raw)) : {};
+}
+
+function trackEarlyDisconnect(req, res) {
+  let disconnected = false;
+  const mark = () => { disconnected = true; };
+  req?.once?.("close", mark);
+  req?.once?.("aborted", mark);
+  res?.once?.("close", mark);
+  return {
+    get disconnected() {
+      return disconnected || Boolean(req?.aborted || res?.writableEnded || res?.destroyed || res?.closed);
+    },
+    cleanup() {
+      req?.off?.("close", mark);
+      req?.removeListener?.("close", mark);
+      req?.off?.("aborted", mark);
+      req?.removeListener?.("aborted", mark);
+      res?.off?.("close", mark);
+      res?.removeListener?.("close", mark);
+    },
+  };
 }
 
 function parseOptionalNumber(value, fallback = null) {
@@ -134,8 +197,12 @@ export function createRx7800xtRouter({
   async function readBodyOr400(req, res) {
     try {
       return { ok: true, body: await readJsonBody(req) };
-    } catch {
-      sendJson(res, 400, { error: 'invalid_json' });
+    } catch (err) {
+      if (err?.code === 'PAYLOAD_TOO_LARGE') {
+        sendJson(res, 413, { error: 'payload_too_large' });
+      } else {
+        sendJson(res, 400, { error: 'invalid_json' });
+      }
       return { ok: false, body: null };
     }
   }
@@ -144,22 +211,41 @@ export function createRx7800xtRouter({
     if (!isLoopbackReq(req)) {
       return sendJson(res, 403, { error: 'loopback_only' });
     }
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      return sendJson(res, 400, { error: 'invalid_url' });
+    }
     const path = url.pathname;
     const method = String(req.method || 'GET').toUpperCase();
 
     if (method === 'GET' && path === '/api/rx7800xt/health') {
       const ram = ramGuard.status();
-      const base = healthProvider ? await healthProvider() : {};
+      const base = healthProvider ? (await healthProvider()) ?? {} : {};
+      const vramUsedGib = parseOptionalNumber(base.vramUsedGib, 0);
+      const requestedBudget = parseOptionalNumber(base.vramBudgetGib, VRAM_CAP_GIB);
+      const vramBudgetGib = Math.min(VRAM_CAP_GIB, Math.max(0, requestedBudget));
+      const caps = checkMemoryCaps({
+        ramUsedGiB: ram.usedGiB,
+        vramUsedGib,
+        vramBudgetGib,
+      });
+      const derivedLevel = (caps.vramCapExceeded || caps.ramCapExceeded || ram.state === 'hard_refusal')
+        ? 'RED'
+        : (base.level ?? (ram.state === 'soft_pressure' ? 'YELLOW' : 'GREEN'));
       return sendJson(res, 200, {
-        level: base.level ?? (ram.state === 'hard_refusal' ? 'RED' : ram.state === 'soft_pressure' ? 'YELLOW' : 'GREEN'),
-        vramUsedGib: base.vramUsedGib ?? 0,
-        vramBudgetGib: base.vramBudgetGib ?? 14.5,
+        level: derivedLevel,
+        vramUsedGib,
+        vramBudgetGib,
+        vramCapExceeded: caps.vramCapExceeded,
         zeroSsdOk: base.zeroSsdOk ?? true,
         sdmaInflight: base.sdmaInflight ?? 0,
         tMemC: base.tMemC ?? null,
         jpyPer1MOut: base.jpyPer1MOut ?? null,
         ramUsedGib: ram.usedGiB,
+        ramCapGib: RAM_HARD_CAP_GIB,
+        ramCapExceeded: caps.ramCapExceeded,
         ramState: ram.state,
         updatedAt: new Date().toISOString(),
       });
@@ -169,10 +255,11 @@ export function createRx7800xtRouter({
       const gwTimeoutRaw = env.STRATA_GATEWAY_HEADERS_TIMEOUT_MS;
       const gwTimeoutNum = gwTimeoutRaw !== undefined && gwTimeoutRaw !== '' ? Number(gwTimeoutRaw) : null;
       const gwTimeoutOk = gwTimeoutNum === null || gwTimeoutNum === 0 || (Number.isFinite(gwTimeoutNum) && gwTimeoutNum >= 60_000);
+      const envValidation = validateRx7800xtEnv(env);
       const items = [
         { id: 'gpu_max_hw_queues', label: 'GPU_MAX_HW_QUEUES unset', ok: !env.GPU_MAX_HW_QUEUES, detail: env.GPU_MAX_HW_QUEUES || 'UNSET' },
         { id: 'strata_rdna23_spec', label: 'STRATA_RDNA23_SPEC unset', ok: !env.STRATA_RDNA23_SPEC, detail: env.STRATA_RDNA23_SPEC || 'UNSET' },
-        { id: 'strata_drive_temp', label: 'STRATA_DRIVE_TEMP unset (#7682 0-SSD guard)', ok: !(env.STRATA_DRIVE_TEMP && String(env.STRATA_DRIVE_TEMP).trim()), detail: (env.STRATA_DRIVE_TEMP && String(env.STRATA_DRIVE_TEMP).trim()) ? String(env.STRATA_DRIVE_TEMP) : 'UNSET' },
+        ...envValidation.checks,
         { id: 'strata_hc_q8', label: 'STRATA_HC_Q8=0 (#8345)', ok: env.STRATA_HC_Q8 === '0', detail: env.STRATA_HC_Q8 ?? '<unset>' },
         { id: 'strata_hip_graph', label: 'STRATA_HIP_GRAPH=0', ok: env.STRATA_HIP_GRAPH === '0', detail: env.STRATA_HIP_GRAPH ?? '<unset>' },
         { id: 'strata_hip_vmm', label: 'STRATA_HIP_VMM!=1 (#8720)', ok: env.STRATA_HIP_VMM !== '1', detail: env.STRATA_HIP_VMM ?? '<default-off>' },
@@ -195,9 +282,15 @@ export function createRx7800xtRouter({
         for (const p of memProfiles.profiles) p.active = p.id === memProfiles.activeId;
         return sendJson(res, 200, { ok: true, rolledBackTo: memProfiles.activeId });
       }
-      if (body.activeId) {
+      if (body.activeId !== undefined) {
+        if (typeof body.activeId !== 'string' || !body.activeId.trim()) {
+          return sendJson(res, 400, { error: 'invalid_profile_id' });
+        }
         const found = memProfiles.profiles.find(p => p.id === body.activeId);
         if (!found) return sendJson(res, 404, { error: 'profile_not_found' });
+        if (Number.isFinite(Number(found.vramBudgetGib)) && Number(found.vramBudgetGib) > VRAM_CAP_GIB) {
+          return sendJson(res, 400, { error: 'vram_cap_exceeded', vramCapGib: VRAM_CAP_GIB });
+        }
         memProfiles.activeId = found.id;
         for (const p of memProfiles.profiles) p.active = p.id === found.id;
       }
@@ -277,10 +370,15 @@ export function createRx7800xtRouter({
             tbp_watts: gpuW,
             t_mem_c: tMemC,
             vram_global_used_mib: sample.vram_global_used_mib ?? null,
-            dxgi_budget_mib: sample.dxgi_budget_mib ?? 14848,
+            dxgi_budget_mib: sample.dxgi_budget_mib ?? VRAM_CAP_MIB,
             ladder_state: tmemLadder?.level ?? 'UNKNOWN',
             session_jpy: sample.session_jpy ?? 0,
           };
+
+      const clampedBudgetMib = Math.min(VRAM_CAP_MIB, parseOptionalNumber(unified.dxgi_budget_mib, VRAM_CAP_MIB));
+      const vramCapExceeded = unified.vram_global_used_mib !== null &&
+        unified.vram_global_used_mib !== undefined &&
+        Number(unified.vram_global_used_mib) > VRAM_CAP_MIB;
 
       return sendJson(res, 200, {
         ok: true,
@@ -291,7 +389,8 @@ export function createRx7800xtRouter({
         t_edge_c: unified.t_edge_c ?? null,
         gpu_temp_c: unified.gpu_temp_c ?? null,
         vram_global_used_mib: unified.vram_global_used_mib,
-        dxgi_budget_mib: unified.dxgi_budget_mib,
+        dxgi_budget_mib: clampedBudgetMib,
+        vramCapExceeded,
         ladder_state: unified.ladder_state,
         session_jpy: unified.session_jpy,
         tMemC,
@@ -303,11 +402,17 @@ export function createRx7800xtRouter({
     }
 
     if (method === 'GET' && path === '/api/rx7800xt/telemetry/events') {
+      const early = trackEarlyDisconnect(req, res);
       let mod;
       try {
         mod = await loadTelemetry();
       } catch (err) {
+        early.cleanup();
         return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'hwinfo-vsb', detail: err.message });
+      }
+      if (early.disconnected) {
+        early.cleanup();
+        return;
       }
       const sampleTelemetry = async () => {
         let source = 'unavailable';
@@ -328,21 +433,34 @@ export function createRx7800xtRouter({
         const tmemLadder = await mod.evaluateTmemLadder(tMemC, sample.consecutiveAmberSessions ?? 0);
         return typeof mod.normalizeTelemetrySnapshot === 'function'
           ? mod.normalizeTelemetrySnapshot({ ...sample, t_mem_c: tMemC, ladder_state: tmemLadder?.level ?? 'UNKNOWN' }, { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 })
-          : { source, tbp_watts: sample.tbp_watts ?? null, t_mem_c: tMemC, vram_global_used_mib: sample.vram_global_used_mib ?? null, dxgi_budget_mib: sample.dxgi_budget_mib ?? 14848, ladder_state: tmemLadder?.level ?? 'UNKNOWN', session_jpy: sample.session_jpy ?? 0 };
+          : { source, tbp_watts: sample.tbp_watts ?? null, t_mem_c: tMemC, vram_global_used_mib: sample.vram_global_used_mib ?? null, dxgi_budget_mib: Math.min(VRAM_CAP_MIB, parseOptionalNumber(sample.dxgi_budget_mib, VRAM_CAP_MIB)), ladder_state: tmemLadder?.level ?? 'UNKNOWN', session_jpy: sample.session_jpy ?? 0 };
       };
       const stream = createSseStream(req, res);
+      early.cleanup();
+      if (stream.closed) return;
       if (url.searchParams.get('once') === '1') {
-        stream.end('telemetry', await sampleTelemetry());
+        const snap = await sampleTelemetry();
+        if (!stream.closed) stream.end('telemetry', snap);
         return;
       }
-      stream.send('telemetry', await sampleTelemetry());
+      const initialSnap = await sampleTelemetry();
+      if (stream.closed || stream.signal.aborted) return;
+      stream.send('telemetry', initialSnap);
+      if (stream.closed || stream.signal.aborted) return;
+
       const intervalMs = Math.max(50, Math.min(60_000, parseOptionalNumber(url.searchParams.get('intervalMs'), 1000)));
+      let inFlight = false;
       const timer = setInterval(async () => {
-        if (stream.closed) { clearInterval(timer); return; }
+        if (stream.closed || stream.signal.aborted) { clearInterval(timer); return; }
+        if (inFlight) return;
+        inFlight = true;
         try {
-          stream.send('telemetry', await sampleTelemetry());
+          const snap = await sampleTelemetry();
+          if (!stream.closed) stream.send('telemetry', snap);
         } catch {
           stream.close('telemetry_error');
+        } finally {
+          inFlight = false;
         }
       }, intervalMs);
       timer.unref?.();
@@ -496,12 +614,19 @@ export function createRx7800xtRouter({
     }
 
     if (method === 'GET' && path === '/api/rx7800xt/voice/events') {
+      const early = trackEarlyDisconnect(req, res);
       let engine;
       try {
         ({ engine } = await ensureVoiceEngine());
       } catch (err) {
+        early.cleanup();
         return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'voice-engine', detail: err.message });
       }
+      if (early.disconnected) {
+        early.cleanup();
+        return;
+      }
+      early.cleanup();
       const snapshot = engine ? engine.status() : { state: 'unloaded' };
       const payload = { status: snapshot, recentEvents: voiceEventLog.slice(-10) };
       if (url.searchParams.get('once') === '1') {

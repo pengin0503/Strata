@@ -4,9 +4,9 @@
  *
  * Designed for the RX 7800 XT Windows 11 0-SSD 32 GiB RAM cap:
  *   - Never writes to ended/destroyed/closed responses.
- *   - Respects `res.write() === false` and `res.writableLength` caps by dropping
- *     subsequent events until `'drain'` fires, preventing unbounded heap/buffer growth
- *     from slow or stalled SSE clients.
+ *   - Respects `res.write() === false`, `res.writableNeedDrain`, and `res.writableLength` caps
+ *     by dropping subsequent events until `'drain'` fires, preventing unbounded heap/buffer
+ *     growth from slow or stalled SSE clients.
  *   - Evicts chronically stalled clients after `maxConsecutiveDrops`.
  *   - Tears down listeners, timers, and `AbortController` signals cleanly on
  *     `req.on('close')`, `res.on('close')`, `res.on('finish')`, and `res.on('error')`.
@@ -25,6 +25,12 @@ export const SSE_HEADERS = Object.freeze({
 
 /** Per-ServerResponse backpressure state stored in a WeakMap so GC reclaims closed responses. */
 const resStateMap = new WeakMap();
+
+function removeEventListenerCompat(emitter, event, fn) {
+  if (!emitter) return;
+  if (typeof emitter.off === 'function') emitter.off(event, fn);
+  else if (typeof emitter.removeListener === 'function') emitter.removeListener(event, fn);
+}
 
 function getOrCreateState(res) {
   let state = resStateMap.get(res);
@@ -46,7 +52,7 @@ function clearDrainWait(state) {
   if (typeof state.drainCleanup === 'function') {
     const fn = state.drainCleanup;
     state.drainCleanup = null;
-    fn();
+    try { fn(); } catch { /* ignore */ }
   }
   state.draining = false;
 }
@@ -66,7 +72,7 @@ export function isResWritable(res) {
 /**
  * Formats an SSE frame safely:
  *   - Strips CR/LF from `event` and `id` to prevent frame injection.
- *   - Serializes non-string `data` with JSON.stringify.
+ *   - Serializes non-string `data` with JSON.stringify (with circular-reference fallback).
  *   - Splits multi-line string payloads into compliant `data: ...` lines.
  */
 export function formatSseFrame(event, data, { id, retry } = {}) {
@@ -82,7 +88,16 @@ export function formatSseFrame(event, data, { id, retry } = {}) {
   if (Number.isInteger(retry) && retry >= 0) {
     frame += `retry: ${retry}\n`;
   }
-  const serialized = typeof data === 'string' ? data : JSON.stringify(data ?? null);
+  let serialized;
+  if (typeof data === 'string') {
+    serialized = data;
+  } else {
+    try {
+      serialized = JSON.stringify(data ?? null) ?? 'null';
+    } catch {
+      serialized = JSON.stringify({ error: 'unserializable_sse_payload' });
+    }
+  }
   const lines = serialized.split(/\r\n|\r|\n/);
   for (const line of lines) {
     frame += `data: ${line}\n`;
@@ -135,10 +150,10 @@ function attachDrainListener(res, state, onDrain) {
   res.once('error', handleEnd);
 
   state.drainCleanup = () => {
-    res.off?.('drain', handleDrain);
-    res.off?.('close', handleEnd);
-    res.off?.('finish', handleEnd);
-    res.off?.('error', handleEnd);
+    removeEventListenerCompat(res, 'drain', handleDrain);
+    removeEventListenerCompat(res, 'close', handleEnd);
+    removeEventListenerCompat(res, 'finish', handleEnd);
+    removeEventListenerCompat(res, 'error', handleEnd);
   };
 }
 
@@ -179,9 +194,10 @@ export function writeSseEvent(res, event, data, options = {}) {
     typeof res.writableLength === 'number' &&
     Number.isFinite(res.writableLength) &&
     res.writableLength >= maxWritableBytes;
+  const needDrain = res.writableNeedDrain === true;
 
-  if (state.draining || bufferExceeded) {
-    if (bufferExceeded && !state.draining) {
+  if (state.draining || bufferExceeded || needDrain) {
+    if ((bufferExceeded || needDrain) && !state.draining) {
       state.draining = true;
       attachDrainListener(res, state, onDrain);
     }
@@ -303,10 +319,10 @@ export function waitForDrain(res, { signal = null, timeoutMs = 0 } = {}) {
         clearTimeout(timer);
         timer = null;
       }
-      res.off?.('drain', onDrain);
-      res.off?.('close', onClosed);
-      res.off?.('finish', onClosed);
-      res.off?.('error', onClosed);
+      removeEventListenerCompat(res, 'drain', onDrain);
+      removeEventListenerCompat(res, 'close', onClosed);
+      removeEventListenerCompat(res, 'finish', onClosed);
+      removeEventListenerCompat(res, 'error', onClosed);
       signal?.removeEventListener?.('abort', onAbort);
       resolve(result);
     };
@@ -349,10 +365,7 @@ export function createSseStream(req, res, options = {}) {
   const listenOnce = (emitter, event, fn) => {
     if (!emitter || typeof emitter.on !== 'function') return;
     emitter.on(event, fn);
-    detachFns.push(() => {
-      if (typeof emitter.off === 'function') emitter.off(event, fn);
-      else if (typeof emitter.removeListener === 'function') emitter.removeListener(event, fn);
-    });
+    detachFns.push(() => removeEventListenerCompat(emitter, event, fn));
   };
 
   function close(reason = 'closed') {
@@ -476,7 +489,18 @@ export function createSseStream(req, res, options = {}) {
       return false;
     }
     const state = getOrCreateState(res);
-    if (state.draining) return false;
+    const bufferExceeded =
+      maxWritableBytes > 0 &&
+      typeof res.writableLength === 'number' &&
+      Number.isFinite(res.writableLength) &&
+      res.writableLength >= maxWritableBytes;
+    if (state.draining || bufferExceeded || res.writableNeedDrain === true) {
+      if (!state.draining) {
+        state.draining = true;
+        attachDrainListener(res, state);
+      }
+      return false;
+    }
     const safeLine = String(text).replace(/[\r\n]+/g, ' ');
     try {
       const ok = res.write(`: ${safeLine}\n\n`);

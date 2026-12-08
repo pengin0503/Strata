@@ -14,6 +14,7 @@
 export const VISION_IDLE_UNLOAD_MS = 120_000;
 export const GARBAGE_RATIO_THRESHOLD = 0.20;
 export const MODE_A_ESTIMATED_RAM_MIB = 1044;
+export const MAX_OCR_TEXT_CHARS = 65_536;
 
 export const TIER0_ELIGIBLE_HINTS = Object.freeze(['error_dialog', 'terminal', 'log', 'hwinfo']);
 const TIER0_HINT_SET = new Set(TIER0_ELIGIBLE_HINTS);
@@ -25,7 +26,6 @@ export const STRATA_VISION_BACKENDS = Object.freeze({
   metal: true,
 });
 export const STRATA_VISION_TIERS = Object.freeze(['compact', 'balanced', 'ultra']);
-const STRATA_VISION_TIER_SET = new Set(STRATA_VISION_TIERS);
 
 export const AMD_HIP_VISION_GUARD_REASON = 'amd_hip_vision_reserve_eviction';
 export const NATIVE_VISION_CLI_FLAGS = Object.freeze([
@@ -86,7 +86,7 @@ export function stripNativeStrataVisionArgs(args) {
     const eqIdx = token.indexOf('=');
     const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
     if (NATIVE_VISION_FLAG_SET.has(flagName)) {
-      if (eqIdx < 0 && i + 1 < args.length && !String(args[i + 1] ?? '').startsWith('--')) {
+      if (eqIdx < 0 && i + 1 < args.length && !String(args[i + 1] ?? '').startsWith('-')) {
         i += 1;
       }
       continue;
@@ -122,11 +122,9 @@ export function evaluateStrataNativeVisionPolicy({
   const normalizedTier = inferTier(tier, modelPath);
   const explicitlyOff = isVisionExplicitlyOff(requestedVision);
   const hasArgs = Array.isArray(args);
-  const isStrataTier =
-    normalizedFormat === 'strata' &&
-    (normalizedTier === '' || STRATA_VISION_TIER_SET.has(normalizedTier));
+  const isStrataModel = normalizedFormat === 'strata';
 
-  if (!isStrataTier) {
+  if (!isStrataModel) {
     const allowed = !explicitlyOff;
     return {
       backend: normalizedBackend,
@@ -234,7 +232,8 @@ export function buildNoVisionRetryPlan({
 
 export function cleanWinRtOcrJapanese(text) {
   if (typeof text !== 'string' || text.length === 0) return '';
-  return text
+  const bounded = text.length > MAX_OCR_TEXT_CHARS ? text.slice(0, MAX_OCR_TEXT_CHARS) : text;
+  return bounded
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => line.replace(CJK_INTER_SPACE_RE, '').replace(/[ \t]+$/g, ''))
@@ -244,7 +243,8 @@ export function cleanWinRtOcrJapanese(text) {
 
 export function computeGarbageRatio(text) {
   if (typeof text !== 'string') return 1.0;
-  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  const bounded = text.length > MAX_OCR_TEXT_CHARS ? text.slice(0, MAX_OCR_TEXT_CHARS) : text;
+  const tokens = bounded.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return 1.0;
   let totalChars = 0;
   let garbageChars = 0;
@@ -336,6 +336,7 @@ export function createVisionRouter({
   defaultTier = '',
   allowAmdHipNativeVision = false,
 } = {}) {
+  if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
   const normalizedIdleMs = Number.isFinite(idleUnloadMs) && idleUnloadMs >= 0 ? idleUnloadMs : VISION_IDLE_UNLOAD_MS;
   let loaded = false;
   let lastUsedAt = null;
@@ -344,12 +345,13 @@ export function createVisionRouter({
   let timer = null;
 
   function evaluateNativeVisionPolicy(overrides = {}) {
+    const safeOverrides = overrides && typeof overrides === 'object' ? overrides : {};
     return evaluateStrataNativeVisionPolicy({
       backend: defaultBackend,
       modelFormat: defaultModelFormat,
       tier: defaultTier,
       allowAmdHipNativeVision,
-      ...overrides,
+      ...safeOverrides,
     });
   }
 
@@ -387,12 +389,13 @@ export function createVisionRouter({
   }
 
   function route(request = {}) {
+    const safeRequest = request && typeof request === 'object' ? request : {};
     const decision = routeVisionRequest({
       backend: defaultBackend,
       modelFormat: defaultModelFormat,
       tier: defaultTier,
       allowAmdHipNativeVision,
-      ...request,
+      ...safeRequest,
     });
     if (decision.route === 'mode_a_cpu_vision') {
       const now = nowFn();

@@ -1,18 +1,24 @@
 /**
  * RX 7800 XT Host RAM admission guard & deterministic 5-step eviction planner (Zone A).
  *
- * 1-rule admission: RAM_used_now + C_req <= 24.50 GiB (hard refusal >= 25.00 GiB).
+ * 1-rule admission: RAM_used_now + C_req <= 24.50 GiB (hard refusal >= 25.00 GiB, strict cap 25.50 GiB).
  * Soft hysteresis band: 22.50 GiB (recover) / 24.00 GiB (warn) / 24.50 GiB (ceiling).
+ * Strict VRAM cap: 14.50 GiB (14,848 MiB) on RX 7800 XT (1.50 GiB WDDM/desktop reserve).
  */
 import os from 'node:os';
 
 const GIB = 1024 ** 3;
+
+export const VRAM_CAP_GIB = 14.50;
+export const VRAM_CAP_MIB = 14848;
+export const RAM_HARD_CAP_GIB = 25.50;
 
 export const RAM_THRESHOLDS_GIB = Object.freeze({
   SOFT_RECOVER: 22.50,
   SOFT_WARN: 24.00,
   ADMISSION_MAX: 24.50,
   HARD_REFUSE: 25.00,
+  STRICT_CAP: RAM_HARD_CAP_GIB,
 });
 
 export const MUTEX_MIN_CTX_TOKENS = 512_000;
@@ -21,6 +27,13 @@ export const REFUSE_940K_CTX_TOKENS = 940_000;
 export const BLOCK_GTQ_SUGGESTION = 'Block-GTQ 3.5b';
 
 const roundGiB = n => Number(Number(n ?? 0).toFixed(2));
+
+function parseFiniteNonNegativeGiB(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return roundGiB(n);
+}
 
 export function sampleHostRamGiB() {
   const totalGiB = roundGiB(os.totalmem() / GIB);
@@ -31,9 +44,12 @@ export function sampleHostRamGiB() {
 export function evaluateHysteresis(ramUsedGiB, previousState = 'normal', thresholds = RAM_THRESHOLDS_GIB) {
   const used = Number(ramUsedGiB);
   if (!Number.isFinite(used) || used < 0) return 'normal';
-  if (used >= thresholds.HARD_REFUSE) return 'hard_refusal';
-  if (used >= thresholds.SOFT_WARN) return 'soft_pressure';
-  if ((previousState === 'soft_pressure' || previousState === 'hard_refusal') && used > thresholds.SOFT_RECOVER) {
+  const hardRefuse = Math.min(Number(thresholds?.HARD_REFUSE ?? RAM_THRESHOLDS_GIB.HARD_REFUSE), RAM_HARD_CAP_GIB);
+  const softWarn = Number(thresholds?.SOFT_WARN ?? RAM_THRESHOLDS_GIB.SOFT_WARN);
+  const softRecover = Number(thresholds?.SOFT_RECOVER ?? RAM_THRESHOLDS_GIB.SOFT_RECOVER);
+  if (used >= hardRefuse) return 'hard_refusal';
+  if (used >= softWarn) return 'soft_pressure';
+  if ((previousState === 'soft_pressure' || previousState === 'hard_refusal') && used > softRecover) {
     return 'soft_pressure';
   }
   return 'normal';
@@ -44,6 +60,35 @@ export function is940kK8v4Request({ ctxTokens = 0, kvCacheType = '', profile = '
   return Number(ctxTokens) >= REFUSE_940K_CTX_TOKENS && /k8v4/i.test(String(kvCacheType ?? ''));
 }
 
+export function checkMemoryCaps({
+  ramUsedGiB = null,
+  vramUsedGib = null,
+  vramBudgetGib = VRAM_CAP_GIB,
+  ramCapGib = RAM_HARD_CAP_GIB,
+} = {}) {
+  const effectiveVramCap = Math.min(
+    VRAM_CAP_GIB,
+    Number.isFinite(Number(vramBudgetGib)) && Number(vramBudgetGib) > 0 ? roundGiB(vramBudgetGib) : VRAM_CAP_GIB,
+  );
+  const effectiveRamCap = Math.min(
+    RAM_HARD_CAP_GIB,
+    Number.isFinite(Number(ramCapGib)) && Number(ramCapGib) > 0 ? roundGiB(ramCapGib) : RAM_HARD_CAP_GIB,
+  );
+  const vramUsed = vramUsedGib === null || vramUsedGib === undefined ? null : Number(vramUsedGib);
+  const ramUsed = ramUsedGiB === null || ramUsedGiB === undefined ? null : Number(ramUsedGiB);
+  const vramInvalid = vramUsed !== null && (!Number.isFinite(vramUsed) || vramUsed < 0);
+  const ramInvalid = ramUsed !== null && (!Number.isFinite(ramUsed) || ramUsed < 0);
+  const vramCapExceeded = vramInvalid || (vramUsed !== null && roundGiB(vramUsed) > effectiveVramCap);
+  const ramCapExceeded = ramInvalid || (ramUsed !== null && roundGiB(ramUsed) > effectiveRamCap);
+  return {
+    ok: !vramCapExceeded && !ramCapExceeded,
+    vramCapGib: effectiveVramCap,
+    ramCapGib: effectiveRamCap,
+    vramCapExceeded,
+    ramCapExceeded,
+  };
+}
+
 function deterministicSort(items) {
   return [...items].sort((a, b) => (Number(a.lastUsedAt ?? 0) - Number(b.lastUsedAt ?? 0)) || String(a.id ?? '').localeCompare(String(b.id ?? '')));
 }
@@ -51,6 +96,9 @@ function deterministicSort(items) {
 export function planEvictions({
   ramUsedGiB,
   reqGiB = 0,
+  vramUsedGiB = null,
+  vramReqGiB = 0,
+  vramBudgetGiB = VRAM_CAP_GIB,
   workloads = [],
   ctxTokens = 0,
   multiChatCount,
@@ -59,8 +107,71 @@ export function planEvictions({
   profile = '',
   thresholds = RAM_THRESHOLDS_GIB,
 } = {}) {
-  const usedNow = roundGiB(ramUsedGiB);
-  const cReq = roundGiB(Math.max(0, Number(reqGiB) || 0));
+  const usedNow = parseFiniteNonNegativeGiB(ramUsedGiB);
+  if (usedNow === null) {
+    return {
+      admitted: false,
+      code: 'invalid_ram_sample',
+      step: 5,
+      suggestion: null,
+      ramUsedNowGiB: null,
+      reqGiB: null,
+      freedGiB: 0,
+      effectiveUsedGiB: null,
+      projectedGiB: null,
+      evictions: [],
+    };
+  }
+
+  const cReq = reqGiB === undefined || reqGiB === null ? 0 : parseFiniteNonNegativeGiB(reqGiB);
+  if (cReq === null) {
+    return {
+      admitted: false,
+      code: 'invalid_ram_request',
+      step: 5,
+      suggestion: null,
+      ramUsedNowGiB: usedNow,
+      reqGiB: null,
+      freedGiB: 0,
+      effectiveUsedGiB: usedNow,
+      projectedGiB: null,
+      evictions: [],
+    };
+  }
+
+  if (vramUsedGiB !== null && vramUsedGiB !== undefined) {
+    const vramUsed = parseFiniteNonNegativeGiB(vramUsedGiB);
+    const vramReq = vramReqGiB === undefined || vramReqGiB === null ? 0 : parseFiniteNonNegativeGiB(vramReqGiB);
+    const effectiveVramCap = Math.min(
+      VRAM_CAP_GIB,
+      Number.isFinite(Number(vramBudgetGiB)) && Number(vramBudgetGiB) > 0 ? roundGiB(vramBudgetGiB) : VRAM_CAP_GIB,
+    );
+    if (vramUsed === null || vramReq === null || roundGiB(vramUsed + vramReq) > effectiveVramCap) {
+      return {
+        admitted: false,
+        code: 'vram_cap_exceeded',
+        step: 5,
+        suggestion: BLOCK_GTQ_SUGGESTION,
+        ramUsedNowGiB: usedNow,
+        reqGiB: cReq,
+        freedGiB: 0,
+        effectiveUsedGiB: usedNow,
+        projectedGiB: roundGiB(usedNow + cReq),
+        evictions: [],
+      };
+    }
+  }
+
+  const effectiveAdmissionMax = Math.min(
+    Number(thresholds?.ADMISSION_MAX ?? RAM_THRESHOLDS_GIB.ADMISSION_MAX),
+    RAM_HARD_CAP_GIB,
+  );
+  const effectiveHardRefuse = Math.min(
+    Number(thresholds?.HARD_REFUSE ?? RAM_THRESHOLDS_GIB.HARD_REFUSE),
+    RAM_HARD_CAP_GIB,
+  );
+  const effectiveSoftRecover = Number(thresholds?.SOFT_RECOVER ?? RAM_THRESHOLDS_GIB.SOFT_RECOVER);
+
   const items = Array.isArray(workloads) ? workloads : [];
   const countedMultiChat = Number.isFinite(Number(multiChatCount)) ? Number(multiChatCount) : items.filter(w => w?.kind === 'multi_chat').length;
   const modality = String(requestModality ?? '').toLowerCase();
@@ -68,45 +179,48 @@ export function planEvictions({
   const is940k = is940kK8v4Request({ ctxTokens, kvCacheType, profile });
 
   const evictions = [];
-  const evictedIds = new Set();
+  const evictedKeys = new Set();
   let freedGiB = 0;
 
   const effectiveUsed = () => roundGiB(Math.max(0, usedNow - freedGiB));
   const projected = () => roundGiB(effectiveUsed() + cReq);
-  const needsMoreRam = () => projected() > thresholds.ADMISSION_MAX;
+  const needsMoreRam = () => projected() > effectiveAdmissionMax;
   const evictItem = (item, step, reason) => {
-    if (!item || evictedIds.has(item.id)) return;
-    evictedIds.add(item.id);
-    const ram = Math.max(0, Number(item.ramGiB) || 0);
+    if (!item || typeof item !== 'object') return;
+    const key = item.id ?? item;
+    if (evictedKeys.has(key)) return;
+    evictedKeys.add(key);
+    const rawRam = Number(item.ramGiB);
+    const ram = Number.isFinite(rawRam) && rawRam > 0 ? rawRam : 0;
     freedGiB = roundGiB(freedGiB + ram);
-    evictions.push({ step, id: item.id, kind: item.kind, ramGiB: roundGiB(ram), reason });
+    evictions.push({ step, id: item.id ?? null, kind: item.kind, ramGiB: roundGiB(ram), reason });
   };
 
-  const hardRefusal = usedNow >= thresholds.HARD_REFUSE;
+  const hardRefusal = usedNow >= effectiveHardRefuse;
 
   if (needsMoreRam() || hardRefusal) {
     for (const item of deterministicSort(items.filter(w => w?.kind === 'voice' && w?.idle === true))) {
       if (!hardRefusal && !needsMoreRam()) break;
       evictItem(item, 1, 'Idle Voice session evicted first');
-      if (hardRefusal && effectiveUsed() <= thresholds.SOFT_RECOVER) break;
+      if (hardRefusal && effectiveUsed() <= effectiveSoftRecover) break;
     }
   }
-  if (needsMoreRam() || (hardRefusal && effectiveUsed() > thresholds.SOFT_RECOVER)) {
+  if (needsMoreRam() || (hardRefusal && effectiveUsed() > effectiveSoftRecover)) {
     for (const item of deterministicSort(items.filter(w => w?.kind === 'multi_chat' && w?.active !== true))) {
       if (!hardRefusal && !needsMoreRam()) break;
       evictItem(item, 2, 'Inactive Multi-Chat evicted in LRU order');
-      if (hardRefusal && effectiveUsed() <= thresholds.SOFT_RECOVER) break;
+      if (hardRefusal && effectiveUsed() <= effectiveSoftRecover) break;
     }
   }
-  if (needsMoreRam() || (hardRefusal && effectiveUsed() > thresholds.SOFT_RECOVER)) {
+  if (needsMoreRam() || (hardRefusal && effectiveUsed() > effectiveSoftRecover)) {
     for (const item of deterministicSort(items.filter(w => w?.kind === 'prewarm' || w?.kind === 'rag'))) {
       if (!hardRefusal && !needsMoreRam()) break;
       evictItem(item, 3, 'Prewarm/RAG cache evicted');
-      if (hardRefusal && effectiveUsed() <= thresholds.SOFT_RECOVER) break;
+      if (hardRefusal && effectiveUsed() <= effectiveSoftRecover) break;
     }
   }
   if (mutexActive) {
-    const live = items.filter(w => !evictedIds.has(w.id));
+    const live = items.filter(w => w && typeof w === 'object' && !evictedKeys.has(w.id ?? w));
     if (modality === 'voice') {
       for (const v of deterministicSort(live.filter(w => w.kind === 'vision'))) evictItem(v, 4, 'Voice <-> Vision mutual exclusion');
     } else if (modality === 'vision') {
@@ -118,12 +232,25 @@ export function planEvictions({
   const finalProjectedGiB = projected();
 
   if (hardRefusal) {
-    return { admitted: false, code: 'ram_hard_refusal', step: 5, suggestion: is940k ? BLOCK_GTQ_SUGGESTION : null, ramUsedNowGiB: usedNow, reqGiB: cReq, freedGiB, effectiveUsedGiB: finalUsedGiB, projectedGiB: finalProjectedGiB, evictions };
-  }
-  if (finalProjectedGiB > thresholds.ADMISSION_MAX) {
     return {
       admitted: false,
-      code: is940k ? 'refuse_940k_k8v4' : 'ram_admission_refused',
+      code: usedNow > RAM_HARD_CAP_GIB ? 'ram_cap_exceeded' : 'ram_hard_refusal',
+      step: 5,
+      suggestion: is940k ? BLOCK_GTQ_SUGGESTION : null,
+      ramUsedNowGiB: usedNow,
+      reqGiB: cReq,
+      freedGiB,
+      effectiveUsedGiB: finalUsedGiB,
+      projectedGiB: finalProjectedGiB,
+      evictions,
+    };
+  }
+  if (finalProjectedGiB > effectiveAdmissionMax) {
+    return {
+      admitted: false,
+      code: is940k
+        ? 'refuse_940k_k8v4'
+        : (finalProjectedGiB > RAM_HARD_CAP_GIB ? 'ram_cap_exceeded' : 'ram_admission_refused'),
       step: 5,
       suggestion: (is940k || Number(ctxTokens) >= REFUSE_940K_CTX_TOKENS) ? BLOCK_GTQ_SUGGESTION : null,
       ramUsedNowGiB: usedNow,
@@ -155,13 +282,23 @@ export function createRamGuard({ sampleRamFn = sampleHostRamGiB, thresholds = RA
     get state() { return state; },
     reset() { state = 'normal'; },
     status() {
-      const r = sampleRamFn();
-      const usedGiB = roundGiB(typeof r === 'number' ? r : r?.usedGiB);
-      state = evaluateHysteresis(usedGiB, state, thresholds);
-      return { usedGiB, state, thresholds };
+      let raw;
+      try {
+        raw = sampleRamFn();
+      } catch {
+        raw = null;
+      }
+      const parsed = parseFiniteNonNegativeGiB(typeof raw === 'number' ? raw : raw?.usedGiB);
+      if (parsed === null) {
+        state = 'hard_refusal';
+        return { usedGiB: RAM_HARD_CAP_GIB, state, thresholds, invalidSample: true };
+      }
+      state = evaluateHysteresis(parsed, state, thresholds);
+      return { usedGiB: parsed, state, thresholds };
     },
     evaluate(request = {}) {
-      const ramUsedGiB = Number.isFinite(Number(request.ramUsedGiB)) ? roundGiB(request.ramUsedGiB) : this.status().usedGiB;
+      const explicitUsed = parseFiniteNonNegativeGiB(request?.ramUsedGiB);
+      const ramUsedGiB = explicitUsed !== null ? explicitUsed : this.status().usedGiB;
       state = evaluateHysteresis(ramUsedGiB, state, thresholds);
       return { ...planEvictions({ ...request, ramUsedGiB, thresholds }), hysteresisState: state };
     },

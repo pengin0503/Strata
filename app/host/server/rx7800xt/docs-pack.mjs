@@ -10,6 +10,8 @@ import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
+export const MAX_DOCS_QUERY_CHARS = 512;
+
 const CJK_RUN_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
 const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9_.-]*/g;
 const FTS5_MISSING_RE = /no such module:\s*fts5/i;
@@ -68,7 +70,12 @@ export function isDocsPacksEnabled(env = process.env) {
 export function toSqliteReadOnlyUri(filePath) {
   const normalized = String(filePath).replace(/\\/g, '/');
   const prefixed = /^[a-zA-Z]:\//.test(normalized) ? `/${normalized}` : normalized;
-  const encoded = prefixed.replace(/%/g, '%25').replace(/\?/g, '%3F').replace(/#/g, '%23').replace(/ /g, '%20');
+  const encoded = prefixed
+    .replace(/%/g, '%25')
+    .replace(/\?/g, '%3F')
+    .replace(/#/g, '%23')
+    .replace(/;/g, '%3B')
+    .replace(/ /g, '%20');
   return `file:${encoded}?mode=ro&immutable=1`;
 }
 
@@ -77,7 +84,8 @@ export function toSqliteReadOnlyUri(filePath) {
  * (e.g., `docs-pack`, `STRATA_HC_Q8=0`) never raise FTS5 syntax errors.
  */
 export function sanitizeFts5Query(query) {
-  const normalized = String(query ?? '').normalize('NFKC').trim();
+  const raw = String(query ?? '').replace(/\0/g, '').normalize('NFKC').trim();
+  const normalized = raw.length > MAX_DOCS_QUERY_CHARS ? raw.slice(0, MAX_DOCS_QUERY_CHARS).trim() : raw;
   if (!normalized) return '';
   const parts = normalized.split(/\s+/).filter(Boolean);
   if (parts.length === 1 && /^[a-zA-Z0-9_]+$/.test(parts[0])) {
@@ -87,7 +95,7 @@ export function sanitizeFts5Query(query) {
 }
 
 export function tokenizeText(text) {
-  const src = String(text ?? '').normalize('NFKC').toLowerCase();
+  const src = String(text ?? '').replace(/\0/g, '').normalize('NFKC').toLowerCase();
   if (!src) return [];
   const tokens = [];
   for (const m of src.matchAll(LATIN_TOKEN_RE)) {
@@ -121,6 +129,7 @@ export class InMemoryDocsIndex {
   }
 
   addDocuments(docs = []) {
+    if (!Array.isArray(docs)) return;
     for (const raw of docs) {
       if (!raw || !raw.doc_id) continue;
       const pack = String(raw.pack ?? 'default');
@@ -144,8 +153,10 @@ export class InMemoryDocsIndex {
     this._avgLen = this._docs.length > 0 ? totalLen / this._docs.length : 1;
   }
 
-  search(query, { pack = null, limit = 5 } = {}) {
-    const qTokens = [...new Set(tokenizeText(query))];
+  search(query, options = {}) {
+    const { pack = null, limit = 5 } = options && typeof options === 'object' ? options : {};
+    const boundedQuery = String(query ?? '').slice(0, MAX_DOCS_QUERY_CHARS);
+    const qTokens = [...new Set(tokenizeText(boundedQuery))];
     if (!qTokens.length || !this._docs.length) return [];
     const k1 = 1.5;
     const b = 0.75;
@@ -166,14 +177,17 @@ export class InMemoryDocsIndex {
       }
     }
     scored.sort((a, b) => (b.score - a.score) || a.doc_id.localeCompare(b.doc_id));
-    return scored.slice(0, Math.max(1, Math.min(20, Number(limit) || 5)));
+    const maxResults = Math.max(1, Math.min(20, Math.floor(Number(limit) || 5)));
+    return scored.slice(0, maxResults);
   }
 
-  read(docId, { pack = null, offset = 0, maxChars = 4000 } = {}) {
+  read(docId, options = {}) {
+    if (typeof docId !== 'string' || docId.trim() === '') return null;
+    const { pack = null, offset = 0, maxChars = 4000 } = options && typeof options === 'object' ? options : {};
     const entry = pack ? this._byKey.get(`${pack}::${docId}`) : this._byKey.get(`*::${docId}`);
     if (!entry) return null;
-    const start = Math.max(0, Number(offset) || 0);
-    const len = Math.max(128, Math.min(16384, Number(maxChars) || 4000));
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const len = Math.max(128, Math.min(16384, Math.floor(Number(maxChars) || 4000)));
     const content = entry.body.slice(start, start + len);
     return { doc_id: entry.doc_id, pack: entry.pack, title: entry.title, url: entry.url, offset: start, length: content.length, total_chars: entry.body.length, truncated: start + content.length < entry.body.length, content };
   }
@@ -208,7 +222,7 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
       return;
     }
     // Keep total SQLite page cache across all packs bounded <= 8 MiB (well inside <20 MiB RAM cap)
-    const perPackCacheKiB = Math.max(1024, Math.floor(8192 / Math.max(1, dbFiles.length)));
+    const perPackCacheKiB = Math.max(256, Math.floor(8192 / Math.max(1, dbFiles.length)));
     const pragmas = [
       'PRAGMA query_only = ON',
       `PRAGMA cache_size = -${perPackCacheKiB}`,
@@ -246,10 +260,11 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
       await ensureInit();
       return { enabled, backend, fallbackReason, packsDir: resolvedDir };
     },
-    async search({ query, pack = null, limit = 5 } = {}) {
+    async search(options = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', results: [], total: 0 };
+      const { query, pack = null, limit = 5 } = options && typeof options === 'object' ? options : {};
       await ensureInit();
-      const maxResults = Math.max(1, Math.min(20, Number(limit) || 5));
+      const maxResults = Math.max(1, Math.min(20, Math.floor(Number(limit) || 5)));
       if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
         const qStr = sanitizeFts5Query(query);
         if (!qStr) return { enabled: true, backend, fallbackReason, results: [], total: 0 };
@@ -283,15 +298,19 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
       const results = memoryIndex.search(query, { pack, limit: maxResults });
       return { enabled: true, backend, fallbackReason, results, total: results.length };
     },
-    async read({ doc_id, pack = null, offset = 0, max_chars = 4000 } = {}) {
+    async read(options = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', document: null };
+      const { doc_id, pack = null, offset = 0, max_chars = 4000 } = options && typeof options === 'object' ? options : {};
       await ensureInit();
+      if (typeof doc_id !== 'string' || doc_id.trim() === '') {
+        return { enabled: true, backend, document: null };
+      }
       if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
-        const start = Math.max(0, Number(offset) || 0);
-        const len = Math.max(128, Math.min(16384, Number(max_chars) || 4000));
+        const start = Math.max(0, Math.floor(Number(offset) || 0));
+        const len = Math.max(128, Math.min(16384, Math.floor(Number(max_chars) || 4000)));
         for (const h of sqliteHandles) {
           if (pack && h.pack !== pack) continue;
-          const row = h.db.prepare('SELECT doc_id, title, url, body FROM docs WHERE doc_id = ? LIMIT 1').get(String(doc_id));
+          const row = h.db.prepare('SELECT doc_id, title, url, body FROM docs WHERE doc_id = ? LIMIT 1').get(doc_id);
           if (row) {
             const body = String(row.body ?? '');
             const content = body.slice(start, start + len);

@@ -25,12 +25,22 @@ const SENSITIVE_PATTERNS = Object.freeze([
   /(?:^|\/)\.env(?:\.[^/]+)?$/i,
   /\.key$/i,
   /\.pem$/i,
+  /\.(?:p12|pfx)$/i,
+  /(?:^|\/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
   /(?:^|[/._-])token(?:s)?(?:[/._-]|$)/i,
   /(?:^|[/._-])secret(?:s)?(?:[/._-]|$)/i,
   /(?:^|[/._-])credentials?(?:[/._-]|$)/i,
+  /(?:^|[/._-])api[-_]?key(?:s)?(?:[/._-]|$)/i,
 ]);
 
-const LARGE_MODEL_OR_CACHE_PATTERNS = Object.freeze([/\.gguf$/i, /\.strata$/i, /\.pack\.db$/i]);
+const LARGE_MODEL_OR_CACHE_PATTERNS = Object.freeze([
+  /\.gguf$/i,
+  /\.strata$/i,
+  /\.safetensors$/i,
+  /\.pack\.db$/i,
+]);
+
+const PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
 
 function normalizePath(rawPath) {
   return String(rawPath).replace(/\\/g, '/').replace(/^\/+/, '');
@@ -62,16 +72,42 @@ export function planPortableBackup(entries, { maxBytes = MAX_BACKUP_BYTES } = {}
   const seenPaths = new Set();
 
   entries.forEach((entry, index) => {
-    if (!entry || typeof entry.path !== 'string' || entry.path.trim() === '' || typeof entry.sizeBytes !== 'number' || !Number.isFinite(entry.sizeBytes) || entry.sizeBytes < 0) {
-      excluded.push({ path: entry?.path ?? '', sizeBytes: entry?.sizeBytes ?? 0, category: entry?.category ?? 'unknown', ...(entry?.sha256 !== undefined ? { sha256: entry.sha256 } : {}), reason: 'invalid_entry' });
+    const rawPath = typeof entry?.path === 'string' ? entry.path.trim() : '';
+    const normalized = rawPath ? normalizePath(rawPath) : '';
+    if (
+      !entry ||
+      rawPath === '' ||
+      rawPath.includes('\0') ||
+      PATH_TRAVERSAL_RE.test(normalized) ||
+      typeof entry.sizeBytes !== 'number' ||
+      !Number.isFinite(entry.sizeBytes) ||
+      entry.sizeBytes < 0
+    ) {
+      excluded.push({
+        path: entry?.path ?? '',
+        sizeBytes: entry?.sizeBytes ?? 0,
+        category: entry?.category ?? 'unknown',
+        ...(entry?.sha256 !== undefined ? { sha256: entry.sha256 } : {}),
+        reason: 'invalid_entry',
+      });
       return;
     }
-    const normalized = normalizePath(entry.path.trim());
-    const cleanEntry = { path: entry.path, sizeBytes: entry.sizeBytes, category: typeof entry.category === 'string' ? entry.category : 'unknown', ...(entry.sha256 !== undefined ? { sha256: entry.sha256 } : {}) };
-    if (seenPaths.has(normalized)) { excluded.push({ ...cleanEntry, reason: 'duplicate_path' }); return; }
+    const cleanEntry = {
+      path: rawPath,
+      sizeBytes: entry.sizeBytes,
+      category: typeof entry.category === 'string' ? entry.category : 'unknown',
+      ...(entry.sha256 !== undefined ? { sha256: entry.sha256 } : {}),
+    };
+    if (seenPaths.has(normalized)) {
+      excluded.push({ ...cleanEntry, reason: 'duplicate_path' });
+      return;
+    }
     seenPaths.add(normalized);
     const exclusionReason = detectExclusionReason(normalized);
-    if (exclusionReason !== null) { excluded.push({ ...cleanEntry, reason: exclusionReason }); return; }
+    if (exclusionReason !== null) {
+      excluded.push({ ...cleanEntry, reason: exclusionReason });
+      return;
+    }
     candidates.push({ entry: cleanEntry, index, rank: getCategoryRank(cleanEntry.category) });
   });
 
@@ -80,11 +116,21 @@ export function planPortableBackup(entries, { maxBytes = MAX_BACKUP_BYTES } = {}
   const included = [];
   let totalBytes = 0;
   for (const { entry } of candidates) {
-    if (totalBytes + entry.sizeBytes <= maxBytes) { included.push(entry); totalBytes += entry.sizeBytes; }
-    else excluded.push({ ...entry, reason: 'exceeds_budget' });
+    if (totalBytes + entry.sizeBytes <= maxBytes) {
+      included.push(entry);
+      totalBytes += entry.sizeBytes;
+    } else {
+      excluded.push({ ...entry, reason: 'exceeds_budget' });
+    }
   }
 
-  return { ok: totalBytes <= maxBytes && (candidates.length === 0 || included.length > 0), totalBytes, included, excluded, manifestVersion: 1 };
+  return {
+    ok: totalBytes <= maxBytes && (candidates.length === 0 || included.length > 0),
+    totalBytes,
+    included,
+    excluded,
+    manifestVersion: 1,
+  };
 }
 
 export function verifyBackupManifest(manifest, actualHashes) {
@@ -97,25 +143,42 @@ export function verifyBackupManifest(manifest, actualHashes) {
 
   for (const item of manifest.included) {
     const filePath = item?.path;
-    if (typeof filePath !== 'string' || filePath === '') continue;
+    if (typeof filePath !== 'string' || filePath.trim() === '') {
+      missing.push(String(filePath ?? ''));
+      continue;
+    }
     const hasHash = isMap ? actualHashes.has(filePath) : Object.prototype.hasOwnProperty.call(actualHashes, filePath);
     const actual = hasHash ? (isMap ? actualHashes.get(filePath) : actualHashes[filePath]) : undefined;
-    if (actual === undefined || actual === null || actual === '') { missing.push(filePath); continue; }
+    if (actual === undefined || actual === null || String(actual).trim() === '') {
+      missing.push(filePath);
+      continue;
+    }
     if (typeof item.sha256 === 'string' && item.sha256.length > 0) {
-      const expectedHex = item.sha256.toLowerCase();
-      const actualHex = String(actual).toLowerCase();
+      const expectedHex = item.sha256.trim().toLowerCase();
+      const actualHex = String(actual).trim().toLowerCase();
       if (expectedHex !== actualHex) mismatched.push({ path: filePath, expected: expectedHex, actual: actualHex });
     }
   }
   return { ok: missing.length === 0 && mismatched.length === 0, missing, mismatched };
 }
 
-export function createPowerSaver({ idleUnloadMs = POWER_THRESHOLDS_MS.IDLE_UNLOAD_MS, idleSleepMs = POWER_THRESHOLDS_MS.IDLE_SLEEP_MS, nowFn = Date.now } = {}) {
+export function createPowerSaver({
+  idleUnloadMs = POWER_THRESHOLDS_MS.IDLE_UNLOAD_MS,
+  idleSleepMs = POWER_THRESHOLDS_MS.IDLE_SLEEP_MS,
+  nowFn = Date.now,
+} = {}) {
   if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
   if (typeof idleUnloadMs !== 'number' || !Number.isFinite(idleUnloadMs) || idleUnloadMs < 0) throw new RangeError('idleUnloadMs must be a non-negative finite number');
   if (typeof idleSleepMs !== 'number' || !Number.isFinite(idleSleepMs) || idleSleepMs < idleUnloadMs) throw new RangeError('idleSleepMs must be a finite number >= idleUnloadMs');
 
-  let lastActivityAt = nowFn();
+  function assertTimestamp(ts, label) {
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) {
+      throw new RangeError(`${label} must be a finite number`);
+    }
+    return ts;
+  }
+
+  let lastActivityAt = assertTimestamp(nowFn(), 'nowFn()');
   let lastActivitySource = 'local';
   let activeStream = false;
 
@@ -123,24 +186,35 @@ export function createPowerSaver({ idleUnloadMs = POWER_THRESHOLDS_MS.IDLE_UNLOA
     if (!ALLOWED_ACTIVITY_SOURCES.includes(source)) {
       throw new RangeError(`Unsupported activity source "${source}". Expected one of: ${ALLOWED_ACTIVITY_SOURCES.join(', ')}`);
     }
-    lastActivityAt = at;
+    const ts = assertTimestamp(at, 'at');
+    lastActivityAt = ts;
     lastActivitySource = source;
     return { lastActivityAt, source: lastActivitySource };
   }
 
   function setActiveStream(isActive, at = nowFn()) {
+    const ts = assertTimestamp(at, 'at');
     const next = Boolean(isActive);
-    if (activeStream !== next) { activeStream = next; lastActivityAt = at; }
+    if (activeStream !== next) {
+      activeStream = next;
+      lastActivityAt = ts;
+    }
     return activeStream;
   }
 
   function evaluate(now = nowFn()) {
+    const ts = assertTimestamp(now, 'now');
     if (activeStream) return { stage: 'active', idleMs: 0, estimatedWatts: ESTIMATED_WATTS.active };
-    const idleMs = Math.max(0, now - lastActivityAt);
+    const idleMs = Math.max(0, ts - lastActivityAt);
     if (idleMs >= idleSleepMs) return { stage: 'allow_sleep', idleMs, estimatedWatts: ESTIMATED_WATTS.allow_sleep };
     if (idleMs >= idleUnloadMs) return { stage: 'unload_model', idleMs, estimatedWatts: ESTIMATED_WATTS.unload_model };
     return { stage: 'active', idleMs, estimatedWatts: ESTIMATED_WATTS.active };
   }
 
-  return { recordActivity, setActiveStream, evaluate, getState: () => ({ lastActivityAt, lastActivitySource, activeStream }) };
+  return {
+    recordActivity,
+    setActiveStream,
+    evaluate,
+    getState: () => ({ lastActivityAt, lastActivitySource, activeStream }),
+  };
 }
