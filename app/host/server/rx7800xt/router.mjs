@@ -22,6 +22,12 @@
  *   - POST /api/rx7800xt/voice/speak       -> voice-engine.mjs (startSpeaking)
  *   - GET  /api/rx7800xt/voice/events      -> SSE voice state stream (?once=1 supported)
  *   - POST /api/rx7800xt/backup/plan       -> backup-power.mjs
+ * Ultra optimization lazy-loaded routes (dynamic `import()` or DI loaders):
+ *   - GET  /api/rx7800xt/ultra/telemetry   -> ultra-telemetry.mjs (unified 5-KPI payload)
+ *   - POST /api/rx7800xt/prefix-cache/plan -> radix-prefix-cache.mjs (canonicalize + LCP plan)
+ *   - GET  /api/rx7800xt/prefix-cache/stats -> radix-prefix-cache.mjs (hit-rate & snapshot stats)
+ *   - GET  /api/rx7800xt/governor/status   -> multitask-governor.mjs (state & free-RAM headroom)
+ *   - POST /api/rx7800xt/governor/evaluate -> multitask-governor.mjs (degradation/recovery plan)
  */
 import {
   VRAM_CAP_GIB,
@@ -119,6 +125,15 @@ function parseOptionalNumber(value, fallback = null) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function parseOptionalBoolean(value, fallback = undefined) {
+  if (value === null || value === undefined || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return fallback;
+}
+
 function createLazyModule(name, loaderFn) {
   let cachedPromise = null;
   return async function load() {
@@ -145,6 +160,7 @@ export function createRx7800xtRouter({
   profilesStore = null,
   telemetryProvider = null,
   adlxDxgiProvider = null,
+  ultraTelemetryProvider = null,
   tunerController = null,
   workspaceRoot = process.cwd(),
   telemetryLoader = () => import('./hwinfo-vsb.mjs'),
@@ -152,6 +168,9 @@ export function createRx7800xtRouter({
   visionLoader = () => import('./vision-router.mjs'),
   voiceLoader = () => import('./voice-engine.mjs'),
   backupLoader = () => import('./backup-power.mjs'),
+  radixPrefixCacheLoader = () => import('./radix-prefix-cache.mjs'),
+  multitaskGovernorLoader = () => import('./multitask-governor.mjs'),
+  ultraTelemetryLoader = () => import('./ultra-telemetry.mjs'),
 } = {}) {
   const memProfiles = profilesStore ?? {
     activeId: 'balanced_40_40_20',
@@ -170,8 +189,13 @@ export function createRx7800xtRouter({
   const loadVision = createLazyModule('vision-router', visionLoader);
   const loadVoice = createLazyModule('voice-engine', voiceLoader);
   const loadBackup = createLazyModule('backup-power', backupLoader);
+  const loadRadixPrefixCache = createLazyModule('radix-prefix-cache', radixPrefixCacheLoader);
+  const loadMultitaskGovernor = createLazyModule('multitask-governor', multitaskGovernorLoader);
+  const loadUltraTelemetry = createLazyModule('ultra-telemetry', ultraTelemetryLoader);
 
   let voiceInstance = null;
+  let prefixCacheInstance = null;
+  let governorInstance = null;
   const voiceEventLog = [];
   const voiceSseHub = createSseHub();
   let tunerState = { running: false, minutes: 15, startedAt: null, stopRequested: false };
@@ -192,6 +216,34 @@ export function createRx7800xtRouter({
       });
     }
     return { mod, engine: voiceInstance };
+  }
+
+  async function ensurePrefixCache() {
+    const mod = await loadRadixPrefixCache();
+    if (!prefixCacheInstance) {
+      if (typeof mod.createRadixPrefixCache === 'function') {
+        prefixCacheInstance = mod.createRadixPrefixCache();
+      } else if (typeof mod.RadixPrefixCache === 'function') {
+        prefixCacheInstance = new mod.RadixPrefixCache();
+      }
+    }
+    return { mod, cache: prefixCacheInstance };
+  }
+
+  async function ensureMultitaskGovernor() {
+    const mod = await loadMultitaskGovernor();
+    if (!governorInstance && typeof mod.createMultitaskGovernor === 'function') {
+      governorInstance = mod.createMultitaskGovernor({
+        sampleMemoryFn: () => {
+          const ram = ramGuard.status();
+          const totalRamGiB = mod.TOTAL_DDR5_GIB ?? 32.0;
+          const ramUsedGiB = Number.isFinite(Number(ram.usedGiB)) ? Number(ram.usedGiB) : 0;
+          const freeRamGiB = Number(Math.max(0, totalRamGiB - ramUsedGiB).toFixed(2));
+          return { totalRamGiB, ramUsedGiB, freeRamGiB };
+        },
+      });
+    }
+    return { mod, governor: governorInstance };
   }
 
   async function readBodyOr400(req, res) {
@@ -466,6 +518,400 @@ export function createRx7800xtRouter({
       timer.unref?.();
       stream.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
       return;
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/ultra/telemetry') {
+      let mod;
+      try {
+        mod = await loadUltraTelemetry();
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'ultra-telemetry', detail: err.message });
+      }
+      if (typeof mod.evaluateUltraTelemetry !== 'function') {
+        return sendJson(res, 503, { error: 'module_unavailable', module: 'ultra-telemetry', detail: 'evaluateUltraTelemetry() export not found' });
+      }
+
+      let providerSample = {};
+      if (typeof ultraTelemetryProvider === 'function') {
+        try {
+          const provided = await ultraTelemetryProvider();
+          if (provided && typeof provided === 'object') providerSample = provided;
+        } catch {
+          providerSample = {};
+        }
+      }
+
+      let hwSource = 'unavailable';
+      let hwSample = {};
+      if (typeof adlxDxgiProvider === 'function') {
+        try {
+          const adlx = await adlxDxgiProvider();
+          if (adlx && typeof adlx === 'object') {
+            hwSample = adlx;
+            hwSource = 'adlx+dxgi';
+          }
+        } catch {}
+      }
+      if (hwSource === 'unavailable' && typeof telemetryProvider === 'function') {
+        try {
+          const hw = await telemetryProvider();
+          if (hw && typeof hw === 'object') {
+            hwSample = hw;
+            hwSource = 'hwinfo64';
+          }
+        } catch {}
+      }
+
+      let healthSample = {};
+      if (typeof healthProvider === 'function') {
+        try {
+          const h = await healthProvider();
+          if (h && typeof h === 'object') healthSample = h;
+        } catch {}
+      }
+
+      const ram = ramGuard.status();
+
+      let governorSnapshot = null;
+      try {
+        const { governor } = await ensureMultitaskGovernor();
+        if (governor && typeof governor.getSnapshot === 'function') {
+          governorSnapshot = governor.getSnapshot();
+        }
+      } catch {
+        governorSnapshot = null;
+      }
+
+      let prefixCacheMetrics = null;
+      try {
+        const { cache } = await ensurePrefixCache();
+        if (cache && typeof cache.getMetrics === 'function') {
+          prefixCacheMetrics = cache.getMetrics();
+        }
+      } catch {
+        prefixCacheMetrics = null;
+      }
+
+      const q = url.searchParams;
+      const totalRamGib = parseOptionalNumber(
+        q.get('totalRamGib') ?? q.get('totalRamGiB'),
+        providerSample.totalRamGib ?? providerSample.hostRamHeadroom?.totalRamGib ?? mod.KPI_TARGETS?.HOST_RAM_TOTAL_GIB ?? 32.0,
+      );
+      const usedRamGib = parseOptionalNumber(
+        q.get('usedRamGib') ?? q.get('ramUsedGiB'),
+        providerSample.usedRamGib ?? providerSample.hostRamHeadroom?.usedRamGib ?? ram.usedGiB,
+      );
+      const freeRamGib = parseOptionalNumber(
+        q.get('freeRamGib') ?? q.get('freeRamGiB'),
+        providerSample.freeRamGib ?? providerSample.hostRamHeadroom?.freeRamGib ?? Number(Math.max(0, totalRamGib - usedRamGib).toFixed(2)),
+      );
+
+      const cacheHasSamples = prefixCacheMetrics && prefixCacheMetrics.requestsProcessed > 0;
+      const rawMissReason = q.get('missReasons') ?? q.get('missReason');
+      const missReasons = rawMissReason !== null
+        ? (rawMissReason.includes(',') ? rawMissReason.split(',').map(s => s.trim()).filter(Boolean) : rawMissReason)
+        : (providerSample.missReasons ?? providerSample.missReason ?? providerSample.cacheHit?.missReasons);
+
+      const mergedSample = {
+        ...providerSample,
+        context: {
+          ...(providerSample.context && typeof providerSample.context === 'object' ? providerSample.context : {}),
+          configuredCtxTokens: parseOptionalNumber(
+            q.get('configuredCtxTokens') ?? q.get('ctxTokens'),
+            providerSample.context?.configuredCtxTokens ?? providerSample.configuredCtxTokens ?? providerSample.ctxTokens ?? null,
+          ),
+          activeCtxTokens: parseOptionalNumber(
+            q.get('activeCtxTokens'),
+            providerSample.context?.activeCtxTokens ?? providerSample.activeCtxTokens ?? null,
+          ),
+          targetCtxTokens: parseOptionalNumber(
+            q.get('targetCtxTokens'),
+            providerSample.context?.targetCtxTokens ?? providerSample.targetCtxTokens ?? null,
+          ),
+          ssdWriteBytes: parseOptionalNumber(
+            q.get('ssdWriteBytes'),
+            providerSample.context?.ssdWriteBytes ?? providerSample.ssdWriteBytes ?? 0,
+          ),
+          ssdSpillEvents: parseOptionalNumber(
+            q.get('ssdSpillEvents'),
+            providerSample.context?.ssdSpillEvents ?? providerSample.ssdSpillEvents ?? 0,
+          ),
+          pagefileSpillMib: parseOptionalNumber(
+            q.get('pagefileSpillMib'),
+            providerSample.context?.pagefileSpillMib ?? providerSample.pagefileSpillMib ?? 0,
+          ),
+          zeroSsdMaintained: parseOptionalBoolean(
+            q.get('zeroSsdMaintained'),
+            providerSample.context?.zeroSsdMaintained ?? providerSample.zeroSsdMaintained ?? healthSample.zeroSsdOk,
+          ),
+          ssdSwapActive: parseOptionalBoolean(
+            q.get('ssdSwapActive'),
+            providerSample.context?.ssdSwapActive ?? providerSample.ssdSwapActive,
+          ),
+        },
+        cacheHit: {
+          ...(providerSample.cacheHit && typeof providerSample.cacheHit === 'object' ? providerSample.cacheHit : {}),
+          totalPromptTokens: parseOptionalNumber(
+            q.get('totalPromptTokens'),
+            providerSample.cacheHit?.totalPromptTokens ?? providerSample.totalPromptTokens ?? (cacheHasSamples ? prefixCacheMetrics.totalPromptTokens : null),
+          ),
+          lcpMatchedTokens: parseOptionalNumber(
+            q.get('lcpMatchedTokens'),
+            providerSample.cacheHit?.lcpMatchedTokens ?? providerSample.lcpMatchedTokens ?? (cacheHasSamples ? prefixCacheMetrics.totalMatchedTokens : null),
+          ),
+          ...(missReasons !== undefined ? { missReasons } : {}),
+        },
+        thinkingReduction: {
+          ...(providerSample.thinkingReduction && typeof providerSample.thinkingReduction === 'object' ? providerSample.thinkingReduction : {}),
+          baselineThinkingTokens: parseOptionalNumber(
+            q.get('baselineThinkingTokens'),
+            providerSample.thinkingReduction?.baselineThinkingTokens ?? providerSample.baselineThinkingTokens ?? null,
+          ),
+          actualThinkingTokens: parseOptionalNumber(
+            q.get('actualThinkingTokens'),
+            providerSample.thinkingReduction?.actualThinkingTokens ?? providerSample.actualThinkingTokens ?? null,
+          ),
+          nrpSavedTokens: parseOptionalNumber(
+            q.get('nrpSavedTokens'),
+            providerSample.thinkingReduction?.nrpSavedTokens ?? providerSample.nrpSavedTokens ?? null,
+          ),
+          earlyExitCount: parseOptionalNumber(
+            q.get('earlyExitCount'),
+            providerSample.thinkingReduction?.earlyExitCount ?? providerSample.earlyExitCount ?? 0,
+          ),
+          qualityAlerts: parseOptionalNumber(
+            q.get('qualityAlerts'),
+            providerSample.thinkingReduction?.qualityAlerts ?? providerSample.qualityAlerts ?? 0,
+          ),
+        },
+        vramPacking: {
+          ...(providerSample.vramPacking && typeof providerSample.vramPacking === 'object' ? providerSample.vramPacking : {}),
+          vramUsedMib: parseOptionalNumber(
+            q.get('vramUsedMib') ?? q.get('vram_global_used_mib'),
+            providerSample.vramPacking?.vramUsedMib ?? providerSample.vramUsedMib ?? hwSample.vram_global_used_mib ?? null,
+          ),
+          vramUsedGib: parseOptionalNumber(
+            q.get('vramUsedGib'),
+            providerSample.vramPacking?.vramUsedGib ?? providerSample.vramUsedGib ?? healthSample.vramUsedGib ?? null,
+          ),
+          vramCapMib: parseOptionalNumber(
+            q.get('vramCapMib') ?? q.get('dxgi_budget_mib'),
+            providerSample.vramPacking?.vramCapMib ?? providerSample.vramCapMib ?? hwSample.dxgi_budget_mib ?? VRAM_CAP_MIB,
+          ),
+          residentExperts: parseOptionalNumber(
+            q.get('residentExperts'),
+            providerSample.vramPacking?.residentExperts ?? providerSample.residentExperts ?? null,
+          ),
+          totalExperts: parseOptionalNumber(
+            q.get('totalExperts'),
+            providerSample.vramPacking?.totalExperts ?? providerSample.totalExperts ?? null,
+          ),
+          expertResidencyRate: parseOptionalNumber(
+            q.get('expertResidencyRate'),
+            providerSample.vramPacking?.expertResidencyRate ?? providerSample.expertResidencyRate ?? null,
+          ),
+          expertResidencyPct: parseOptionalNumber(
+            q.get('expertResidencyPct'),
+            providerSample.vramPacking?.expertResidencyPct ?? providerSample.expertResidencyPct ?? null,
+          ),
+        },
+        hostRamHeadroom: {
+          ...(providerSample.hostRamHeadroom && typeof providerSample.hostRamHeadroom === 'object' ? providerSample.hostRamHeadroom : {}),
+          totalRamGib,
+          usedRamGib,
+          freeRamGib,
+        },
+      };
+
+      const evaluated = await mod.evaluateUltraTelemetry(mergedSample);
+      return sendJson(res, 200, {
+        ok: true,
+        ...evaluated,
+        sources: {
+          ramGuard: {
+            usedGiB: ram.usedGiB,
+            state: ram.state,
+          },
+          governor: governorSnapshot,
+          prefixCache: prefixCacheMetrics
+            ? {
+                requestsProcessed: prefixCacheMetrics.requestsProcessed,
+                totalPromptTokens: prefixCacheMetrics.totalPromptTokens,
+                totalMatchedTokens: prefixCacheMetrics.totalMatchedTokens,
+                tokenCacheHitRate: prefixCacheMetrics.tokenCacheHitRate,
+                reusablePrefixHitRate: prefixCacheMetrics.reusablePrefixHitRate,
+                cacheBustCount: prefixCacheMetrics.cacheBustCount,
+                snap: prefixCacheMetrics.snap,
+              }
+            : null,
+          telemetrySource: hwSource,
+        },
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/prefix-cache/plan') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const body = parsed.body;
+
+      let mod;
+      let cache;
+      try {
+        ({ mod, cache } = await ensurePrefixCache());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'radix-prefix-cache', detail: err.message });
+      }
+      if (!cache || typeof cache.prepareRequest !== 'function') {
+        return sendJson(res, 503, { error: 'module_unavailable', module: 'radix-prefix-cache', detail: 'prepareRequest() export not found' });
+      }
+
+      if (body.envFingerprint !== undefined && typeof cache.setEnvFingerprint === 'function') {
+        cache.setEnvFingerprint(body.envFingerprint);
+      }
+
+      const sessionId = String(body.sessionId ?? body.session_id ?? 'default').trim() || 'default';
+      const requestObj = body.request && typeof body.request === 'object' && !Array.isArray(body.request)
+        ? body.request
+        : body;
+
+      let plan;
+      try {
+        plan = cache.prepareRequest(sessionId, requestObj, {
+          prefixTokens: Array.isArray(body.prefixTokens) ? body.prefixTokens : null,
+          lock: body.lock === true,
+          pin: body.pin === true,
+          estimatedSnapBytes: parseOptionalNumber(body.estimatedSnapBytes, 0),
+          recordSnap: body.recordSnap !== false,
+        });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.code ?? 'prefix_cache_plan_failed', detail: err?.message ?? String(err) });
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        sessionId,
+        prefixHash: plan.normalized?.prefixHash ?? null,
+        systemPromptHash: plan.normalized?.systemPromptHash ?? null,
+        toolsHash: plan.normalized?.toolsHash ?? null,
+        canonicalPrefixText: plan.normalized?.canonicalPrefixText ?? '',
+        trailingVolatileSuffix: plan.normalized?.trailingVolatileSuffix ?? '',
+        volatileDeferredCount: plan.normalized?.volatileDeferredCount ?? 0,
+        guard: plan.normalized?.guard ?? null,
+        requestPayload: plan.normalized?.requestPayload ?? null,
+        tokenCount: Array.isArray(plan.tokens) ? plan.tokens.length : 0,
+        lcp: plan.lcp
+          ? {
+              matchedTokens: plan.lcp.matchedTokens,
+              totalTokens: plan.lcp.totalTokens,
+              hitRate: plan.lcp.hitRate,
+              isExact: plan.lcp.isExact,
+              matchedUnits: plan.lcp.matchedUnits,
+              matchedEdgeOffset: plan.lcp.matchedEdgeOffset,
+              nodeId: plan.lcp.node?.id ?? 0,
+            }
+          : null,
+        insert: plan.insert
+          ? {
+              nodeId: plan.insert.node?.id ?? 0,
+              insertedTokens: plan.insert.insertedTokens,
+              alreadyCachedTokens: plan.insert.alreadyCachedTokens,
+              evictedTokens: plan.insert.evictedTokens,
+              evictedNodes: plan.insert.evictedNodes,
+            }
+          : null,
+        cacheBusted: Boolean(plan.cacheBusted),
+        missReason: plan.missReason ?? 'none',
+        snapDecision: plan.snapDecision ?? null,
+        vramMiB: mod.VRAM_USAGE_MIB ?? 0,
+      });
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/prefix-cache/stats') {
+      let cache;
+      try {
+        ({ cache } = await ensurePrefixCache());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'radix-prefix-cache', detail: err.message });
+      }
+      if (!cache || typeof cache.getMetrics !== 'function') {
+        return sendJson(res, 503, { error: 'module_unavailable', module: 'radix-prefix-cache', detail: 'getMetrics() export not found' });
+      }
+      const metrics = cache.getMetrics();
+      return sendJson(res, 200, {
+        ok: true,
+        ...metrics,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (method === 'GET' && path === '/api/rx7800xt/governor/status') {
+      let mod;
+      let governor;
+      try {
+        ({ mod, governor } = await ensureMultitaskGovernor());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'multitask-governor', detail: err.message });
+      }
+      if (!governor || typeof governor.getSnapshot !== 'function') {
+        return sendJson(res, 503, { error: 'module_unavailable', module: 'multitask-governor', detail: 'getSnapshot() export not found' });
+      }
+
+      const snapshot = governor.getSnapshot();
+      const ram = ramGuard.status();
+      const totalRamGiB = mod.TOTAL_DDR5_GIB ?? 32.0;
+      const ramUsedGiB = Number.isFinite(Number(ram.usedGiB)) ? Number(ram.usedGiB) : 0;
+      const freeRamGiB = Number(Math.max(0, totalRamGiB - ramUsedGiB).toFixed(2));
+      const defaultReserveGiB = mod.DEFAULT_RESERVED_FREE_RAM_GIB ?? 6.5;
+      const heavyDevReserveGiB = mod.HEAVY_DEV_RESERVED_FREE_RAM_GIB ?? 8.5;
+      const profileParam = url.searchParams.get('profile') ?? 'auto';
+      const reserveInfo = typeof mod.resolveReservedFreeRamGiB === 'function'
+        ? mod.resolveReservedFreeRamGiB({ profile: profileParam })
+        : { mode: 'default', reservedFreeRamGiB: defaultReserveGiB };
+      const headroomGiB = Number((freeRamGiB - reserveInfo.reservedFreeRamGiB).toFixed(2));
+
+      return sendJson(res, 200, {
+        ok: true,
+        ...snapshot,
+        totalRamGiB,
+        ramUsedGiB,
+        freeRamGiB,
+        ramState: ram.state,
+        reserveMode: reserveInfo.mode,
+        reservedFreeRamGiB: reserveInfo.reservedFreeRamGiB,
+        defaultReservedFreeRamGiB: defaultReserveGiB,
+        heavyDevReservedFreeRamGiB: heavyDevReserveGiB,
+        headroomGiB,
+        vramCapGiB: mod.VRAM_CAP_GIB ?? VRAM_CAP_GIB,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/governor/evaluate') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+
+      let governor;
+      try {
+        ({ governor } = await ensureMultitaskGovernor());
+      } catch (err) {
+        return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'multitask-governor', detail: err.message });
+      }
+      if (!governor || typeof governor.evaluate !== 'function') {
+        return sendJson(res, 503, { error: 'module_unavailable', module: 'multitask-governor', detail: 'evaluate() export not found' });
+      }
+
+      let evaluation;
+      try {
+        evaluation = governor.evaluate(parsed.body);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: 'invalid_governor_input', detail: err?.message ?? String(err) });
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        ...evaluation,
+        updatedAt: new Date().toISOString(),
+      });
     }
 
     if (method === 'POST' && path === '/api/rx7800xt/security/check') {
