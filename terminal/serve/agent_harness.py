@@ -13,12 +13,12 @@ guards (with optional `json_repair` acceleration):
      - `SHA-256` circular-edit file hash (`H_t == H_{t-k}`).
      - Mid-session `reasoning_effort` toggle guard (prevents KV-busting Jinja mutation).
   3. Write-once deterministic ingress compactor (`compact_tool_output`).
-  4. 5-regime `ThinkingBudgetController` (`--min-think-max-tokens 32768`) + `vllm#44676` guard.
-  5. `Strata#1053` single-shot recovery (`recover_unclosed_think_stop`).
+  4. 5-regime `ThinkingBudgetController` (`--min-think-max-tokens 32768`).
 """
 from __future__ import annotations
 
 import copy
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -34,6 +34,9 @@ except ImportError:
 
 DEFAULT_MIN_THINK_MAX_TOKENS: int = 32768
 DEFAULT_COMPACT_MAX_TOKENS: int = 1200
+DEFAULT_MAX_TRACKED_CALLS: int = 4096
+DEFAULT_MAX_TRACKED_FILES: int = 512
+DEFAULT_MAX_HASHES_PER_FILE: int = 256
 
 _FENCED_CODE_RE = re.compile(r"```[^\n]*\n.*?```", re.DOTALL)
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
@@ -41,6 +44,7 @@ _XML_FUNC_RE = re.compile(r"<function=([A-Za-z0-9_.\-:]+)>\s*(.*?)\s*</function>
 _XML_PARAM_TAG_RE = re.compile(r"<parameter=([A-Za-z0-9_.\-:]+)>")
 _LEAKED_PARAM_MARKER_RE = re.compile(r"</parameter>|<parameter=[A-Za-z0-9_.\-:]+>")
 _CODE_FENCE_STRIP_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_LITERAL_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
 _ERROR_LINE_RE = re.compile(r"(?:^|\b)(?:error|fatal|panic|failed|exception|traceback|assertionerror|syntaxerror|typeerror|valueerror|runtimeerror|segfault|exit code [1-9])(?:\b|:)", re.IGNORECASE)
@@ -107,8 +111,26 @@ class BudgetDecision:
     reason: str
 
 
+def _sanitize_json_value(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
 def canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        _sanitize_json_value(obj),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def _strip_combinators(node: Any) -> Any:
@@ -126,6 +148,8 @@ def _strip_combinators(node: Any) -> Any:
 
 def sanitize_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Guard llama.cpp#33897: strip root oneOf/anyOf alongside properties."""
+    if not isinstance(schema, dict):
+        return {}
     cleaned = copy.deepcopy(schema)
     if cleaned.get("type") == "function" and isinstance(cleaned.get("function"), dict) and isinstance(cleaned["function"].get("parameters"), dict):
         cleaned["function"]["parameters"] = _strip_combinators(cleaned["function"]["parameters"])
@@ -168,7 +192,7 @@ def _stdlib_repair_json(raw: str) -> Any:
     idx = text.find("{")
     if idx > 0:
         text = text[idx:]
-    text = re.sub(r",\s*([}\]])", r"\1", text)
+    text = _TRAILING_COMMA_RE.sub(r"\1", text)
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -193,7 +217,7 @@ def _stdlib_repair_json(raw: str) -> Any:
             stack.pop()
     if in_str:
         text += '"'
-    text = re.sub(r",\s*([}\]])", r"\1", text + "".join(reversed(stack)))
+    text = _TRAILING_COMMA_RE.sub(r"\1", text + "".join(reversed(stack)))
     return json.loads(text)
 
 
@@ -299,6 +323,7 @@ def guard_tool_calls(
     reparsed_any = False
     cleaned = content
 
+    # llama.cpp#30078: recover <tool_call> leaked into plain content when finish_reason == "stop"
     if not calls and finish_reason == "stop" and content and "<tool_call>" in content:
         code_spans = [(m.start(), m.end()) for m in _FENCED_CODE_RE.finditer(content)]
         remove_spans: list[tuple[int, int]] = []
@@ -332,7 +357,13 @@ def guard_tool_calls(
 
     normalized_calls: list[dict[str, Any]] = []
     for tc in calls:
-        fn = tc.get("function") or {}
+        if not isinstance(tc, dict):
+            return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason="Malformed tool call entry", cleaned_content=cleaned)
+        fn = tc.get("function")
+        if fn is None:
+            fn = {}
+        if not isinstance(fn, dict):
+            return ToolCallGuardResult(tool_calls=[], rejected=True, rejection_reason="Malformed tool call function payload", cleaned_content=cleaned)
         name = str(fn.get("name", "")).strip()
         schema = schemas.get(name)
         try:
@@ -361,17 +392,34 @@ def guard_tool_calls(
 class StuckDetector:
     """Deterministic loop, circular-edit, and mid-session reasoning_effort toggle guard."""
 
-    def __init__(self, *, warn_threshold: int = 2, halt_threshold: int = 3, block_effort_toggle: bool = True) -> None:
-        self.warn_threshold = warn_threshold
-        self.halt_threshold = halt_threshold
-        self.block_effort_toggle = block_effort_toggle
+    def __init__(
+        self,
+        *,
+        warn_threshold: int = 2,
+        halt_threshold: int = 3,
+        block_effort_toggle: bool = True,
+        max_tracked_calls: int = DEFAULT_MAX_TRACKED_CALLS,
+        max_tracked_files: int = DEFAULT_MAX_TRACKED_FILES,
+        max_hashes_per_file: int = DEFAULT_MAX_HASHES_PER_FILE,
+    ) -> None:
+        self.warn_threshold = max(1, int(warn_threshold))
+        self.halt_threshold = max(self.warn_threshold, int(halt_threshold))
+        self.block_effort_toggle = bool(block_effort_toggle)
+        self.max_tracked_calls = max(1, int(max_tracked_calls))
+        self.max_tracked_files = max(1, int(max_tracked_files))
+        self.max_hashes_per_file = max(1, int(max_hashes_per_file))
         self._call_counts: dict[str, int] = {}
-        self._file_hashes: dict[str, list[str]] = {}
+        self._file_hashes: dict[str, deque[str]] = {}
         self._locked_effort: str | None = None
 
     def record_tool_call(self, tool_name: str, arguments: dict[str, Any]) -> StuckCheckResult:
         digest = hashlib.sha256(f"{tool_name}:{canonical_json(arguments)}".encode("utf-8")).hexdigest()
-        count = self._call_counts.get(digest, 0) + 1
+        if digest in self._call_counts:
+            count = self._call_counts.pop(digest) + 1
+        else:
+            while len(self._call_counts) >= self.max_tracked_calls:
+                self._call_counts.pop(next(iter(self._call_counts)))
+            count = 1
         self._call_counts[digest] = count
         if count >= self.halt_threshold:
             return StuckCheckResult(GuardAction.HALT, f"Repeated identical tool call '{tool_name}' {count}x", digest=digest, repeat_count=count)
@@ -382,9 +430,20 @@ class StuckDetector:
     def record_file_state(self, path: str, content: str | bytes) -> StuckCheckResult:
         raw = content.encode("utf-8") if isinstance(content, str) else content
         digest = hashlib.sha256(raw).hexdigest()
-        hist = self._file_hashes.setdefault(path, [])
-        if digest in hist:
-            prev_idx = len(hist) - 1 - hist[::-1].index(digest)
+        if path in self._file_hashes:
+            hist = self._file_hashes.pop(path)
+            self._file_hashes[path] = hist
+        else:
+            while len(self._file_hashes) >= self.max_tracked_files:
+                self._file_hashes.pop(next(iter(self._file_hashes)))
+            hist = deque(maxlen=self.max_hashes_per_file)
+            self._file_hashes[path] = hist
+        prev_idx = -1
+        for i in range(len(hist) - 1, -1, -1):
+            if hist[i] == digest:
+                prev_idx = i
+                break
+        if prev_idx != -1:
             cycle_len = len(hist) - prev_idx
             hist.append(digest)
             return StuckCheckResult(GuardAction.HALT, f"Circular edit detected on '{path}' (H_t == H_{{t-{cycle_len}}})", digest=digest, cycle_length=cycle_len)
@@ -412,7 +471,11 @@ def compact_tool_output(
     spool_path: str | None = None,
 ) -> str:
     """Write-once deterministic ingress compactor preserving error lines and file:line anchors."""
-    max_chars = max_tokens * chars_per_token
+    if not text:
+        return ""
+    safe_max_tokens = max(1, int(max_tokens)) if isinstance(max_tokens, (int, float)) and math.isfinite(max_tokens) else DEFAULT_COMPACT_MAX_TOKENS
+    safe_cpt = max(1, int(chars_per_token)) if isinstance(chars_per_token, (int, float)) and math.isfinite(chars_per_token) else 4
+    max_chars = safe_max_tokens * safe_cpt
     if len(text) <= max_chars:
         return text
 
@@ -475,8 +538,17 @@ class ThinkingBudgetController:
     """5-regime thinking budget classifier enforcing --min-think-max-tokens 32768."""
 
     def __init__(self, *, min_think_max_tokens: int = DEFAULT_MIN_THINK_MAX_TOKENS, soft_close_tokens: int | None = None) -> None:
-        self.min_think_max_tokens = max(DEFAULT_MIN_THINK_MAX_TOKENS, min_think_max_tokens)
-        self._default_soft_close_tokens = soft_close_tokens
+        safe_min = (
+            int(min_think_max_tokens)
+            if isinstance(min_think_max_tokens, (int, float)) and math.isfinite(min_think_max_tokens)
+            else DEFAULT_MIN_THINK_MAX_TOKENS
+        )
+        self.min_think_max_tokens = max(DEFAULT_MIN_THINK_MAX_TOKENS, safe_min)
+        self._default_soft_close_tokens = (
+            int(soft_close_tokens)
+            if isinstance(soft_close_tokens, (int, float)) and math.isfinite(soft_close_tokens)
+            else None
+        )
         self._last_decision: BudgetDecision | None = None
 
     def classify(
@@ -490,22 +562,30 @@ class ThinkingBudgetController:
         context_tokens: int = 0,
         requested_max_tokens: int | None = None,
     ) -> BudgetDecision:
+        prompt_text = prompt if isinstance(prompt, str) else ""
+        safe_retry = max(0, int(retry_count)) if isinstance(retry_count, (int, float)) and math.isfinite(retry_count) else 0
+        safe_ctx = max(0, int(context_tokens)) if isinstance(context_tokens, (int, float)) and math.isfinite(context_tokens) else 0
+        safe_req = (
+            max(0, int(requested_max_tokens))
+            if isinstance(requested_max_tokens, (int, float)) and math.isfinite(requested_max_tokens)
+            else 0
+        )
         if is_agent_turn:
             is_ro = (last_tool_name or "").lower() in {"read_file", "grep", "ls", "list_dir", "find"}
-            if last_tool_exit_code == 0 and is_ro and retry_count == 0 and not _DEBUG_HARD_RE.search(prompt):
+            if last_tool_exit_code == 0 and is_ro and safe_retry == 0 and not _DEBUG_HARD_RE.search(prompt_text):
                 regime, soft, reason = ThinkingRegime.AGENT_TOOL_ROUTINE, 320, "Read-only exit_code==0 agent turn"
             else:
                 regime, soft, reason = ThinkingRegime.AGENT_DEBUG_HARD, 24576, "Debug/edit/retry/error agent turn"
-        elif context_tokens >= 32768 or _LONG_DOC_QA_RE.search(prompt):
+        elif safe_ctx >= 32768 or _LONG_DOC_QA_RE.search(prompt_text):
             regime, soft, reason = ThinkingRegime.LONG_DOC_QA, 2048, "Long-document QA regime"
-        elif _CODE_SINGLE_RE.search(prompt) or _DEBUG_HARD_RE.search(prompt):
+        elif _CODE_SINGLE_RE.search(prompt_text) or _DEBUG_HARD_RE.search(prompt_text):
             regime, soft, reason = ThinkingRegime.CODE_SINGLE, 8192, "Single-turn coding regime"
-        elif _JA_CHAR_RE.search(prompt):
+        elif _JA_CHAR_RE.search(prompt_text):
             regime, soft, reason = ThinkingRegime.JA_CHAT, 1024, "Japanese chat regime"
         else:
             regime, soft, reason = ThinkingRegime.CODE_SINGLE, 4096, "Default technical regime"
 
-        enforced_max = max(self.min_think_max_tokens, requested_max_tokens or 0)
+        enforced_max = max(self.min_think_max_tokens, safe_req)
         decision = BudgetDecision(regime=regime, soft_close_tokens=soft, max_tokens=enforced_max, min_think_max_tokens=self.min_think_max_tokens, reason=reason)
         self._last_decision = decision
         return decision
@@ -519,10 +599,14 @@ class ThinkingBudgetController:
         budget: int | None = None,
     ) -> bool:
         """Guard vllm#44676: never force-insert `</think>` inside an active/unclosed `<tool_call>`."""
+        if not isinstance(think_tokens_used, (int, float)) or not math.isfinite(think_tokens_used) or think_tokens_used < 0:
+            return False
         if inside_tool_call or _has_unclosed_tool_call(recent_text):
             return False
         if budget is not None:
-            threshold = budget
+            if not isinstance(budget, (int, float)) or not math.isfinite(budget):
+                return False
+            threshold = int(budget)
         elif self._last_decision is not None:
             threshold = self._last_decision.soft_close_tokens
         elif self._default_soft_close_tokens is not None:
