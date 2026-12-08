@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   VISION_IDLE_UNLOAD_MS,
   GARBAGE_RATIO_THRESHOLD,
+  MAX_OCR_TEXT_CHARS,
   AMD_HIP_VISION_GUARD_REASON,
   STRATA_VISION_BACKENDS,
   cleanWinRtOcrJapanese,
@@ -14,6 +15,12 @@ import {
   routeVisionRequest,
   createVisionRouter,
 } from '../app/host/server/rx7800xt/vision-router.mjs';
+import {
+  MAX_DOCS_QUERY_CHARS,
+  InMemoryDocsIndex,
+  sanitizeFts5Query,
+  toSqliteReadOnlyUri,
+} from '../app/host/server/rx7800xt/docs-pack.mjs';
 
 describe('vision-router: WinRT CJK OCR cleanup, routing & 120s idle unload', () => {
   it('cleans WinRT CJK spaces while preserving ASCII/code spaces', () => {
@@ -56,7 +63,15 @@ describe('vision-router: WinRT CJK OCR cleanup, routing & 120s idle unload', () 
     now += 1;
     assert.equal(router.tick(), true);
     assert.equal(router.loaded, false);
+    assert.equal(router.route(null).loaded, true);
     router.dispose();
+  });
+
+  it('bounds oversized OCR text inputs and validates nowFn', () => {
+    const oversized = 'A'.repeat(MAX_OCR_TEXT_CHARS + 500);
+    assert.equal(cleanWinRtOcrJapanese(oversized).length, MAX_OCR_TEXT_CHARS);
+    assert.equal(computeGarbageRatio(oversized), 0);
+    assert.throws(() => createVisionRouter({ nowFn: 'invalid' }), TypeError);
   });
 });
 
@@ -77,7 +92,7 @@ describe('vision-router: Strata v0.2.29 AMD HIP vision guardrail (455f54978f & 6
       '--vision-reserve-mib=0',
     ];
 
-    for (const tier of ['compact', 'balanced', 'ultra']) {
+    for (const tier of ['compact', 'balanced', 'ultra', 'custom_tier']) {
       for (const requestedVision of ['yes', 'cpu', 'auto', 'no']) {
         const res = evaluateStrataNativeVisionPolicy({
           backend: 'hip',
@@ -135,5 +150,20 @@ describe('vision-router: Strata v0.2.29 AMD HIP vision guardrail (455f54978f & 6
     assert.equal(plan.persistConfig, false);
     assert.deepEqual(plan.retryArgs, ['--model', '/m/Qwen4-35B-A3B-Compact.strata']);
     assert.deepEqual(stripNativeStrataVisionArgs(['--a', '1', '--vision-reserve-mib=0']), ['--a', '1']);
+    assert.deepEqual(stripNativeStrataVisionArgs(['--vision', '-m', 'model.strata']), ['-m', 'model.strata']);
+  });
+});
+
+describe('docs-pack: input bounds & read-only URI sanitization', () => {
+  it('bounds FTS5 queries, strips null bytes, and validates read/search bounds', () => {
+    const longQ = 'a'.repeat(MAX_DOCS_QUERY_CHARS + 100);
+    assert.equal(sanitizeFts5Query(longQ).length, MAX_DOCS_QUERY_CHARS);
+    assert.equal(sanitizeFts5Query('abc\0def'), 'abcdef');
+    assert.equal(toSqliteReadOnlyUri('C:\\Strata\\packs\\a;b#1.pack.db'), 'file:/C:/Strata/packs/a%3Bb%231.pack.db?mode=ro&immutable=1');
+
+    const idx = new InMemoryDocsIndex([{ doc_id: 'd1', pack: 'core', title: 'Test', body: 'hello world' }]);
+    assert.equal(idx.read('', { pack: 'core' }), null);
+    assert.equal(idx.read(null), null);
+    assert.equal(idx.search('hello', null).length, 1);
   });
 });

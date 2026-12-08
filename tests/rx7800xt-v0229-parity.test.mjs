@@ -34,6 +34,10 @@ function mockRes() {
   };
 }
 
+function placeholdersOf(text) {
+  return [...String(text).matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
+}
+
 describe('Round 27 Strata v0.2.29 Node parity (GSQ-RCO, #7682, #7198, i18n)', () => {
   it('qwen4BuildOfConfig recognizes all three GSQ-RCO builds (65edd19ec7 parity)', () => {
     for (const build of QWEN4_GSQ_RCO_BUILDS) {
@@ -107,12 +111,87 @@ describe('Round 27 Strata v0.2.29 Node parity (GSQ-RCO, #7682, #7198, i18n)', ()
     assert.equal(snap.ladder_state, 'GREEN');
   });
 
-  it('rx7800xt-ja.json and rx7800xt-en.json maintain 100% key parity (53 keys)', () => {
+  it('rx7800xt-ja.json and rx7800xt-en.json maintain 100% key and placeholder parity', () => {
     const ja = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-ja.json'), 'utf8'));
     const en = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-en.json'), 'utf8'));
     assert.deepEqual(Object.keys(ja).sort(), Object.keys(en).sort());
-    assert.ok(Object.keys(ja).length >= 53);
+    assert.ok(Object.keys(ja).length >= 60);
+    for (const key of Object.keys(ja)) {
+      assert.equal(typeof ja[key], 'string');
+      assert.equal(typeof en[key], 'string');
+      assert.ok(ja[key].trim().length > 0, `ja.${key} must be non-empty`);
+      assert.ok(en[key].trim().length > 0, `en.${key} must be non-empty`);
+      assert.deepEqual(
+        placeholdersOf(ja[key]),
+        placeholdersOf(en[key]),
+        `placeholder mismatch for key "${key}"`,
+      );
+    }
     assert.ok(ja.mtpRefreshBadge && en.mtpRefreshBadge);
     assert.ok(ja.amdStrataVisionOffNote && en.amdStrataVisionOffNote);
+  });
+
+  it('i18n keys surface v0.2.29 status (STRATA_DRIVE_TEMP, PR #8737, Base_W9 KLD, 31 JPY/kWh, 256K VRAM-fast)', () => {
+    const ja = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-ja.json'), 'utf8'));
+    const en = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-en.json'), 'utf8'));
+
+    assert.match(ja.v0229StatusBadge, /v0\.2\.29/);
+    assert.match(en.v0229StatusBadge, /v0\.2\.29/);
+    assert.match(ja.metricDriveTempEnv, /STRATA_DRIVE_TEMP/);
+    assert.match(en.metricDriveTempEnv, /STRATA_DRIVE_TEMP/);
+    assert.match(ja.v0229Pr8737Label, /PR #8737/);
+    assert.match(en.v0229Pr8737Label, /PR #8737/);
+    assert.match(ja.v0229BaseW9KldLabel, /Base_W9 KLD/);
+    assert.match(en.v0229BaseW9KldLabel, /Base_W9 KLD/);
+    assert.match(ja.metricCost, /31 円\/kWh/);
+    assert.match(en.metricCost, /31 JPY\/kWh/);
+    assert.match(ja.metricSessionJpy, /31 円\/kWh/);
+    assert.match(en.metricSessionJpy, /31 JPY\/kWh/);
+    assert.match(ja.presetVramFast256k, /256K VRAM高速/);
+    assert.match(en.presetVramFast256k, /256K VRAM-fast/);
+    assert.match(ja.v0229VramFastLabel, /256K VRAM高速/);
+    assert.match(en.v0229VramFastLabel, /256K VRAM-fast/);
+  });
+
+  it('Rx7800XtDrawer.tsx references valid i18n keys, surfaces v0.2.29 status, and includes accessibility attributes', () => {
+    const drawer = readFileSync(join(ROOT, 'app/host/src/components/rx7800xt/Rx7800XtDrawer.tsx'), 'utf8');
+    const ja = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-ja.json'), 'utf8'));
+    const en = JSON.parse(readFileSync(join(ROOT, 'app/host/src/locales/rx7800xt-en.json'), 'utf8'));
+
+    const referencedKeys = [...drawer.matchAll(/\bja\.(?!json\b)([a-zA-Z0-9_]+)/g)].map(m => m[1]);
+    assert.ok(referencedKeys.length > 0);
+    for (const key of referencedKeys) {
+      assert.ok(Object.hasOwn(ja, key), `Missing ja.${key} referenced by Rx7800XtDrawer.tsx`);
+      assert.ok(Object.hasOwn(en, key), `Missing en.${key} referenced by Rx7800XtDrawer.tsx`);
+    }
+
+    for (const expectedKey of [
+      'v0229StatusTitle',
+      'v0229StatusBadge',
+      'v0229Pr8737Label',
+      'v0229BaseW9KldLabel',
+      'v0229VramFastLabel',
+      'presetVramFast256k',
+      'metricDriveTempEnv',
+    ]) {
+      assert.ok(drawer.includes(expectedKey), `Rx7800XtDrawer.tsx must reference ${expectedKey}`);
+    }
+
+    assert.match(drawer, /void loadBootCheck\(\)/);
+    for (const a11yAttr of [
+      'role="tabpanel"',
+      'role="status"',
+      'role="alert"',
+      'aria-live="polite"',
+      'aria-live="assertive"',
+      'aria-busy={busy}',
+      'aria-label=',
+      '<dl',
+      '<dt',
+      '<dd',
+      'tabIndex={0}',
+    ]) {
+      assert.ok(drawer.includes(a11yAttr), `Rx7800XtDrawer.tsx must include accessibility attribute ${a11yAttr}`);
+    }
   });
 });
