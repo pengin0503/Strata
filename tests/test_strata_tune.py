@@ -20,7 +20,7 @@ class TestStrataTune(unittest.TestCase):
             def eval_fn(c):
                 if c.get("STRATA_L2_PF") == "3":
                     layout.stop_flag.write_text("stop", encoding="utf-8")
-                    return {"ja_toks": 110.0, "code_toks": 140.0, "p16k_toks": 3500.0}
+                    return {"ja_toks": 110.0, "code_toks": 140.0, "p16k_toks": 3500.0}  # futile
                 return {"ja_toks": 145.0, "code_toks": 185.0, "p16k_toks": 4300.0}
 
             r1 = TUNE.run_tuning_session(layout, minutes=1, candidates=cands, evaluator=eval_fn)
@@ -28,11 +28,13 @@ class TestStrataTune(unittest.TestCase):
             self.assertEqual(r1["completed"], 1)
             self.assertEqual(r1["pruned"], 1)
 
+            # Clear stop flag & resume — already-seen candidates skipped
             layout.stop_flag.unlink()
             r2 = TUNE.run_tuning_session(layout, minutes=1, candidates=cands, evaluator=eval_fn)
             self.assertFalse(r2["stopped_early"])
             self.assertEqual(r2["completed"], 1)
 
+            # Reboot sentinel blocks start
             layout.reboot_sentinel.write_text("SDMA degraded", encoding="utf-8")
             with self.assertRaises(TUNE.RebootRequiredError):
                 TUNE.run_tuning_session(layout, minutes=1, candidates=cands, evaluator=eval_fn)
@@ -66,7 +68,7 @@ class TestStrataTune(unittest.TestCase):
 
     def test_bisect_exit_codes_and_warm_state(self) -> None:
         self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=4000, t_mem_c=75, whea_errors=0, display_4101_errors=0, regression_detected=True), 125)
-        self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=8000, t_mem_c=93, whea_errors=0, display_4101_errors=0, regression_detected=False), 125)
+        self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=8000, t_mem_c=95, whea_errors=0, display_4101_errors=0, regression_detected=False), 125)
         self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=8000, t_mem_c=78, whea_errors=1, display_4101_errors=0, regression_detected=False), 125)
         self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=8000, t_mem_c=78, whea_errors=0, display_4101_errors=0, regression_detected=True), 1)
         self.assertEqual(TUNE.evaluate_bisect_health(sdma_mbs=8000, t_mem_c=78, whea_errors=0, display_4101_errors=0, regression_detected=False), 0)

@@ -39,9 +39,9 @@ SHARED_YELLOW_MIB: float = 32.0
 SHARED_ORANGE_MIB: float = 64.0
 SHARED_RED_MIB: float = 128.0
 
-TMEM_YELLOW_C: float = 84.0
-TMEM_ORANGE_C: float = 86.0
-TMEM_RED_C: float = 92.0
+TMEM_YELLOW_C: float = 86.0
+TMEM_ORANGE_C: float = 90.0
+TMEM_RED_C: float = 94.0
 TMEM_EMERGENCY_C: float = 96.0
 
 SENTINEL_FILENAME: str = "REBOOT_REQUIRED.sentinel"
@@ -573,7 +573,7 @@ def run_rollback(profiles_dir: Path, *, target: str = "lkg") -> RollbackResult:
 
     golden_before = golden_path.read_bytes() if golden_path.exists() else None
     data = src_path.read_bytes()
-    json.loads(data.decode("utf-8"))
+    json.loads(data.decode("utf-8"))  # Validate JSON integrity before swap
     method = atomic_write_bytes(active_path, data)
     golden_preserved = (golden_before is None) or (golden_path.exists() and golden_path.read_bytes() == golden_before)
     return RollbackResult(

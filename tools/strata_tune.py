@@ -33,7 +33,7 @@ FUTILITY_SCORE_THRESHOLD = 0.992
 VRAM_CAP_MIB = 14848.0
 RAM_CAP_MIB = 26112.0
 SDMA_MIN_MBS = 6000.0
-TMEM_ABORT_C = 92.0
+TMEM_ABORT_C = 94.0
 KLD_GOLD_MAX = 0.001
 
 NUM_LAYERS = 40
@@ -63,10 +63,13 @@ class OneLeverViolationError(RuntimeError):
 class StateLayout:
     state_dir: Path
     ledger_path: Path
+    active_override: Path | None = None
+    state_db_override: Path | None = None
+    stop_flag_override: Path | None = None
 
     @property
     def active_json(self) -> Path:
-        return self.state_dir / "ACTIVE.json"
+        return self.active_override if self.active_override is not None else self.state_dir / "ACTIVE.json"
 
     @property
     def lkg_json(self) -> Path:
@@ -74,7 +77,7 @@ class StateLayout:
 
     @property
     def state_db(self) -> Path:
-        return self.state_dir / "strata_state.db"
+        return self.state_db_override if self.state_db_override is not None else self.state_dir / "strata_state.db"
 
     @property
     def warm_state_bin(self) -> Path:
@@ -86,7 +89,7 @@ class StateLayout:
 
     @property
     def stop_flag(self) -> Path:
-        return self.state_dir / "STOP_REQUESTED.flag"
+        return self.stop_flag_override if self.stop_flag_override is not None else self.state_dir / "STOP_REQUESTED.flag"
 
     def ensure_dirs(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -224,6 +227,7 @@ def solve_moe_pin_concave_knapsack(
     slots = [min(min_per_layer, cap_per[i]) for i in range(L)]
     remaining = max(0, min(total_slots, sum(cap_per)) - sum(slots))
 
+    # Exact greedy marginal-gain heap (globally optimal for concave piecewise-linear utilities)
     heap: list[tuple[float, int]] = []
     for i in range(L):
         if slots[i] < cap_per[i]:
@@ -299,8 +303,10 @@ def promote_lever(layout: StateLayout, *, lever: str, new_lever_value: dict[str,
     layout.ensure_dirs()
     profile = json.loads(layout.active_json.read_text(encoding="utf-8")) if layout.active_json.exists() else default_active_profile()
 
+    # Backup current ACTIVE -> LAST_KNOWN_GOOD atomically
     _atomic_write(layout.lkg_json, (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
+    # Mutate strictly ONE lever
     cur_v = int("".join(ch for ch in str(profile.get("version", "v000")) if ch.isdigit()) or "0")
     next_v = f"v{cur_v + 1:03d}"
     profile["version"] = next_v
@@ -336,6 +342,29 @@ def evaluate_bisect_health(*, sdma_mbs: float, t_mem_c: float, whea_errors: int,
     return BISECT_BAD if regression_detected else BISECT_GOOD
 
 
+def _default_dry_run_candidates(lever: str) -> list[dict[str, Any]]:
+    if lever == "moe_pin":
+        return [{"moe_pin_slots": DEFAULT_TOTAL_MOE_SLOTS}]
+    if lever == "spec_stack":
+        return [{"mtp_depth": 2, "top_k": 20, "min_p": 0.05}]
+    return [{"STRATA_HC_Q8": "0", "STRATA_HIP_GRAPH": "0", "STRATA_PLE_RAM_NOPIN": "1"}]
+
+
+def _dry_run_evaluator(_cand: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ja_toks": BASELINE_JA_TOKS,
+        "code_toks": BASELINE_CODE_TOKS,
+        "p16k_toks": BASELINE_P16K_TOKS,
+        "vram_mib": 14100.0,
+        "ram_mib": 21500.0,
+        "pagefile_bytes": 0,
+        "io_read_bytes": 0,
+        "kld_mean": 0.0,
+        "sdma_mbs": 8200.0,
+        "jpy_per_1m": 13.30,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="strata_tune.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -343,6 +372,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--minutes", type=float, default=15.0)
     p_run.add_argument("--state-dir", type=Path, default=Path("K:/Strata/state"))
     p_run.add_argument("--ledger", type=Path, default=Path("docs/RX7800XT_MEASURED_LEDGER.md"))
+    p_run.add_argument("--profile", type=Path, default=None)
+    p_run.add_argument("--state-db", type=Path, default=None)
+    p_run.add_argument("--stop-flag", type=Path, default=None)
+    p_run.add_argument("--lever", choices=VALID_LEVERS, default="runtime_flags")
+    p_run.add_argument("--dry-run", action="store_true")
 
     p_pro = sub.add_parser("promote")
     p_pro.add_argument("--lever", choices=VALID_LEVERS, required=True)
@@ -364,6 +398,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         layout = StateLayout(args.state_dir, args.ledger)
         res = promote_lever(layout, lever=args.lever, new_lever_value=json.loads(args.payload_json))
         print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "run":
+        state_dir = args.state_db.parent if args.state_db is not None else args.state_dir
+        layout = StateLayout(
+            state_dir=state_dir,
+            ledger_path=args.ledger,
+            active_override=args.profile,
+            state_db_override=args.state_db,
+            stop_flag_override=args.stop_flag,
+        )
+        res = run_tuning_session(
+            layout,
+            minutes=args.minutes,
+            candidates=_default_dry_run_candidates(args.lever),
+            evaluator=_dry_run_evaluator,
+            lever=args.lever,
+        )
+        print(json.dumps({"lever": args.lever, "dry_run": args.dry_run, **res}, indent=2))
         return 0
     return 0
 

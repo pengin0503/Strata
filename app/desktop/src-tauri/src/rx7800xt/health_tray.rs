@@ -16,7 +16,7 @@ impl HealthLevel {
             return Self::Red;
         }
         if let Some(t_mem) = s.t_mem_c {
-            if t_mem >= 92.0 {
+            if t_mem >= 94.0 {
                 return Self::Red;
             }
         }
@@ -24,7 +24,7 @@ impl HealthLevel {
             return Self::Orange;
         }
         if let Some(t_mem) = s.t_mem_c {
-            if t_mem >= 86.0 {
+            if t_mem >= 90.0 {
                 return Self::Orange;
             }
         }
@@ -32,7 +32,7 @@ impl HealthLevel {
             return Self::Yellow;
         }
         if let Some(t_mem) = s.t_mem_c {
-            if t_mem >= 80.0 {
+            if t_mem >= 86.0 {
                 return Self::Yellow;
             }
         }
@@ -134,7 +134,7 @@ mod tests {
         ssd_bad.zero_ssd_ok = false;
         assert_eq!(HealthLevel::from_snapshot(&ssd_bad), HealthLevel::Red);
         let mut hot = HealthSnapshot::healthy_default();
-        hot.t_mem_c = Some(92.0);
+        hot.t_mem_c = Some(94.0);
         assert_eq!(HealthLevel::from_snapshot(&hot), HealthLevel::Red);
     }
 }

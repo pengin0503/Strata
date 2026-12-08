@@ -216,12 +216,71 @@ export function createDocsPackEngine({ env = process.env, platform = process.pla
     async search({ query, pack = null, limit = 5 } = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', results: [], total: 0 };
       await ensureInit();
-      const results = memoryIndex.search(query, { pack, limit });
+      const maxResults = Math.max(1, Math.min(20, Number(limit) || 5));
+      if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
+        const qStr = String(query ?? '').trim();
+        if (!qStr) return { enabled: true, backend, fallbackReason, results: [], total: 0 };
+        const merged = [];
+        for (const h of sqliteHandles) {
+          if (pack && h.pack !== pack) continue;
+          try {
+            const rows = h.db.prepare(
+              'SELECT d.doc_id, d.title, d.url, substr(d.body, 1, 180) AS snippet, bm25(docs_fts) AS rank ' +
+              'FROM docs_fts JOIN docs d ON d.doc_id = docs_fts.doc_id ' +
+              'WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?'
+            ).all(qStr, maxResults);
+            for (const r of rows) {
+              merged.push({
+                doc_id: String(r.doc_id),
+                pack: h.pack,
+                title: String(r.title ?? r.doc_id),
+                url: r.url ?? null,
+                score: Number((-Number(r.rank ?? 0)).toFixed(4)),
+                snippet: String(r.snippet ?? ''),
+              });
+            }
+          } catch {
+            // Skip pack on malformed FTS5 syntax and let other handles/fallback proceed
+          }
+        }
+        merged.sort((a, b) => (b.score - a.score) || a.doc_id.localeCompare(b.doc_id));
+        const results = merged.slice(0, maxResults);
+        return { enabled: true, backend, fallbackReason, results, total: results.length };
+      }
+      const results = memoryIndex.search(query, { pack, limit: maxResults });
       return { enabled: true, backend, fallbackReason, results, total: results.length };
     },
     async read({ doc_id, pack = null, offset = 0, max_chars = 4000 } = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', document: null };
       await ensureInit();
+      if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
+        const start = Math.max(0, Number(offset) || 0);
+        const len = Math.max(128, Math.min(16384, Number(max_chars) || 4000));
+        for (const h of sqliteHandles) {
+          if (pack && h.pack !== pack) continue;
+          const row = h.db.prepare('SELECT doc_id, title, url, body FROM docs WHERE doc_id = ? LIMIT 1').get(String(doc_id));
+          if (row) {
+            const body = String(row.body ?? '');
+            const content = body.slice(start, start + len);
+            return {
+              enabled: true,
+              backend,
+              document: {
+                doc_id: String(row.doc_id),
+                pack: h.pack,
+                title: String(row.title ?? row.doc_id),
+                url: row.url ?? null,
+                offset: start,
+                length: content.length,
+                total_chars: body.length,
+                truncated: start + content.length < body.length,
+                content,
+              },
+            };
+          }
+        }
+        return { enabled: true, backend, document: null };
+      }
       return { enabled: true, backend, document: memoryIndex.read(doc_id, { pack, offset, maxChars: max_chars }) };
     },
     close() {

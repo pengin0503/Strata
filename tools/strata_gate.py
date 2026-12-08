@@ -156,6 +156,7 @@ def evaluate_interleaved_ababab(
     boots = sorted(trimmed_median([ratios[rng.randrange(n)] for _ in range(n)]) for _ in range(n_boot))
     ci_low, ci_high = _percentile(boots, 0.025), _percentile(boots, 0.975)
 
+    # 4-look SPRT-z sequential decision
     log_r = [math.log(r) for r in ratios]
     thresh = math.log(min_gain)
     sprt_decision = "CONTINUE"
@@ -324,10 +325,21 @@ def evaluate_ja_watchdog(text: str, *, record_id: str = "0") -> FastGateRecordRe
     )
 
 
+def _emit_json(payload: Any, out_path: Path | None) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="strata_gate.py")
-    parser.add_argument("--mode", choices=("bench", "kld", "fast-gate", "full"), required=True)
+    parser.add_argument("--mode", choices=("bench", "kld", "fast-gate", "full"), default="bench")
     parser.add_argument("--kld-deterministic", action="store_true")
+    parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--ja", type=float)
     parser.add_argument("--code", type=float)
     parser.add_argument("--p16k", type=float)
@@ -337,7 +349,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.kld_deterministic:
-        print(json.dumps(kld_deterministic_bundle(), indent=2))
+        _emit_json(kld_deterministic_bundle(), args.out)
+        return 0
+    if args.baseline_only:
+        ja = args.ja if args.ja is not None else 126.42
+        code = args.code if args.code is not None else 161.03
+        p16k = args.p16k if args.p16k is not None else 3904.19
+        payload: dict[str, Any] = {
+            "mode": "baseline_only",
+            "baseline": {
+                "ja_toks": ja,
+                "code_toks": code,
+                "p16k_toks": p16k,
+                "s_40_40_20": round(compute_composite_score(ja, code, p16k), 5),
+            },
+            "kld_deterministic": kld_deterministic_bundle(),
+        }
+        if args.gpu_w is not None and args.cpu_w is not None:
+            pw, jpy = compute_jpy_per_1m_out(args.gpu_w, args.cpu_w, ja)
+            payload["baseline"]["wall_power_w"] = round(pw, 2)
+            payload["baseline"]["jpy_per_1m_out"] = round(jpy, 3)
+        _emit_json(payload, args.out)
         return 0
     if args.mode == "bench":
         out: dict[str, Any] = {}
@@ -347,13 +379,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             pw, jpy = compute_jpy_per_1m_out(args.gpu_w, args.cpu_w, args.ja)
             out["wall_power_w"] = round(pw, 2)
             out["jpy_per_1m_out"] = round(jpy, 3)
-        print(json.dumps(out, indent=2))
+        _emit_json(out, args.out)
         return 0
     if args.mode == "fast-gate" and args.input:
         recs = [json.loads(line) for line in args.input.read_text(encoding="utf-8").splitlines() if line.strip()]
         results = [evaluate_ja_watchdog(r.get("text", ""), record_id=str(r.get("id", i))) for i, r in enumerate(recs)]
         ok = all(r.passed for r in results)
-        print(json.dumps({"passed": ok, "records": [asdict(r) for r in results]}, ensure_ascii=False, indent=2))
+        _emit_json({"passed": ok, "records": [asdict(r) for r in results]}, args.out)
         return 0 if ok else 1
     return 0
 

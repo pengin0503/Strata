@@ -16,6 +16,8 @@
  *   - POST /api/rx7800xt/vision/route   -> vision-router.mjs
  *   - GET  /api/rx7800xt/voice/status   -> voice-engine.mjs
  *   - POST /api/rx7800xt/backup/plan    -> backup-power.mjs
+ *   - POST /api/rx7800xt/tune/start     -> 15-min tuner control
+ *   - POST /api/rx7800xt/tune/stop      -> 15-min tuner stop
  */
 import { createRamGuard } from './ram-guard.mjs';
 import { createDocsPackEngine } from './docs-pack.mjs';
@@ -73,6 +75,7 @@ export function createRx7800xtRouter({
   healthProvider = null,
   profilesStore = null,
   telemetryProvider = null,
+  tunerController = null,
   workspaceRoot = process.cwd(),
   telemetryLoader = () => import('./hwinfo-vsb.mjs'),
   securityLoader = () => import('./security/sandbox.mjs'),
@@ -97,6 +100,7 @@ export function createRx7800xtRouter({
   const loadBackup = createLazyModule('backup-power', backupLoader);
 
   let voiceInstance = null;
+  let tunerState = { running: false, minutes: 15, startedAt: null, stopRequested: false };
 
   async function readBodyOr400(req, res) {
     try {
@@ -125,6 +129,7 @@ export function createRx7800xtRouter({
         zeroSsdOk: base.zeroSsdOk ?? true,
         sdmaInflight: base.sdmaInflight ?? 0,
         tMemC: base.tMemC ?? null,
+        jpyPer1MOut: base.jpyPer1MOut ?? null,
         ramUsedGib: ram.usedGiB,
         ramState: ram.state,
         updatedAt: new Date().toISOString(),
@@ -293,6 +298,29 @@ export function createRx7800xtRouter({
       const opts = parsed.body?.maxBytes !== undefined ? { maxBytes: parsed.body.maxBytes } : {};
       const plan = await mod.planPortableBackup(entries, opts);
       return sendJson(res, 200, plan);
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/tune/start') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      const minutes = Math.max(5, Math.min(60, parseOptionalNumber(parsed.body?.minutes, 15)));
+      if (tunerController && typeof tunerController.start === 'function') {
+        const result = await tunerController.start({ minutes, lever: parsed.body?.lever ?? 'runtime_flags' });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      tunerState = { running: true, minutes, startedAt: new Date().toISOString(), stopRequested: false };
+      return sendJson(res, 200, { ok: true, ...tunerState });
+    }
+
+    if (method === 'POST' && path === '/api/rx7800xt/tune/stop') {
+      const parsed = await readBodyOr400(req, res);
+      if (!parsed.ok) return;
+      if (tunerController && typeof tunerController.stop === 'function') {
+        const result = await tunerController.stop();
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+      tunerState = { ...tunerState, running: false, stopRequested: true };
+      return sendJson(res, 200, { ok: true, ...tunerState });
     }
 
     return sendJson(res, 404, { error: 'not_found', path });

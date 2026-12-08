@@ -110,10 +110,29 @@ try {
     if (Test-Path $GuardScript) {
         $PythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } elseif (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { $null }
         if (-not $PythonCmd) { throw "Python 3 が見つかりません。" }
-        if ($PythonCmd -eq "py") {
-            Invoke-CheckedCommand "py" @("-3", "tools/strata_guard.py", "audit-spills") "strata_guard.py audit-spills"
+        $ReadelfCmd = Get-Command llvm-readelf -ErrorAction SilentlyContinue
+        $BinaryCandidates = @(
+            (Join-Path $RepoRoot "build\Release\strata.exe"),
+            (Join-Path $RepoRoot "build\strata.exe"),
+            (Join-Path $RepoRoot "engine\build\Release\strata.exe")
+        )
+        $TargetBin = $BinaryCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($ReadelfCmd -and $TargetBin) {
+            if ($DryRun) {
+                Write-Host "[DRY-RUN] llvm-readelf --notes $TargetBin | $PythonCmd tools/strata_guard.py audit-spills" -ForegroundColor Magenta
+            } else {
+                Write-Info "実行中: llvm-readelf --notes $TargetBin | $PythonCmd tools/strata_guard.py audit-spills"
+                $notes = & $ReadelfCmd.Source --notes $TargetBin
+                if ($LASTEXITCODE -ne 0) { throw "llvm-readelf --notes に失敗しました (終了コード: $LASTEXITCODE)" }
+                if ($PythonCmd -eq "py") {
+                    $notes | & py -3 tools/strata_guard.py audit-spills
+                } else {
+                    $notes | & python tools/strata_guard.py audit-spills
+                }
+                if ($LASTEXITCODE -ne 0) { throw "strata_guard.py audit-spills に失敗しました (終了コード: $LASTEXITCODE)" }
+            }
         } else {
-            Invoke-CheckedCommand "python" @("tools/strata_guard.py", "audit-spills") "strata_guard.py audit-spills"
+            Write-WarnMsg "ビルド済みバイナリまたは llvm-readelf が未検出のためスピル監査をスキップしました（ビルド後に再実行可能）。"
         }
     } else {
         Write-WarnMsg "tools/strata_guard.py が見つからないためスキップしました。"
