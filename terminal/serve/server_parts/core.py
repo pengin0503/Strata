@@ -33,7 +33,7 @@ class Detokenizer:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
-        if text.endswith(""):
+        if text.endswith("\ufffd"):
             return ""
         delta, self.sent = text[self.sent:], len(text)
         return delta
