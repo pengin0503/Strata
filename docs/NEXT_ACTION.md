@@ -7,7 +7,7 @@
 **CI Status**: `RX 7800 XT Hardware-Free Invariants CI` **100% PASS**
 **Primary Model Focus**: Qwen 4 (`Qwen4-35B-A3B`) under strict **0-SSD** invariants (zero SSD paging / zero spill to disk)
 
-> **Cold-Start Entry Point**: Starting a fresh Google Antigravity (`agy`) session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up, `sysctl`/HugePages/`mlock`, & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md).
+> **Cold-Start Entry Point**: Starting a fresh Google Antigravity (`agy`) session on Ubuntu (`~/Strata`) with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For **ASUS TUF GAMING B650-PLUS WIFI** BIOS & permanent DP 1.4 swap steps, see [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md). For Wave 5 `~/Strata` bring-up & Priority 1→5 auto-pipeline, see [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md). For 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode), see [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md).
 
 ## 1. Strictly Separated OS VRAM Profiles (Never Mix Across OSes)
 
@@ -62,12 +62,12 @@ Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_S
 
 ### Pre-Flight Verification Commands (Linux `~/Strata`)
 ```bash
-# 1. Configure 0-SSD sysctl + 2 MiB HugePages + mlock unlimited (preview first)
-bash tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh --dry-run
+# 1. Check telemetry/build deps (amd-smi, sensors, rocprofv3, cmake, ninja, ccache) & apply 0-SSD sysctl
+bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh
 sudo bash tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh --apply
 
-# 2. ROCm 10.2 Env Doctor + one-click cold-start bootstrap
-bash tools/ROCM-ENV-DOCTOR-LINUX.sh
+# 2. Build Strata for gfx1101 only & run cold-start bootstrap
+bash tools/BUILD-STRATA-LINUX-ROCM102.sh --execute
 bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh
 
 # 3. Verify 9700X iGPU display + headless RX 7800 XT (15872 MiB) & 0-SSD
@@ -76,13 +76,13 @@ bash tools/ZERO-SPILL-AUDIT-LINUX.sh --json
 python3 tools/agy_pr24_readiness_report.py
 ```
 
-Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md), [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
+Detailed Linux setup guides: [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md), [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md), [`WIN11_TO_LINUX_TOOL_MATRIX.md`](WIN11_TO_LINUX_TOOL_MATRIX.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
 
 ## 4. Next Action Queue — Ubuntu Day-1 Priority Optimization (Qwen 4 Focus)
 
-Execute in strict numerical order (or run all 5 priorities + automatic ledger snippet via `python3 tools/agy_priority_pipeline_runner.py --execute --vram-cap-mib 15872`). Audit ideas with `tools/agy_dead_end_checker.py`, hunt bottlenecks with `tools/agy_bottleneck_hunter.py`, enforce KLD/Needle parity with `tools/agy_kld_regression_guard.py`, measure `31 JPY/kWh` power/thermals with `tools/rocm_power_thermal_cost.py`, and generate Win11 A/B tables with `tools/linux_vs_win11_ab_reporter.py`.
+Execute in strict numerical order (or run all 5 priorities + safe ledger append via `python3 tools/agy_priority_pipeline_runner.py --execute --vram-cap-mib 15872 --append-ledger docs/RX7800XT_MEASURED_LEDGER.md`). Audit ideas with `tools/agy_dead_end_checker.py`, hunt bottlenecks with `tools/agy_bottleneck_hunter.py`, enforce KLD/Needle parity with `tools/agy_kld_regression_guard.py`, measure `31 JPY/kWh` power/thermals with `tools/rocm_power_thermal_cost.py`, and generate Win11 A/B tables with `tools/linux_vs_win11_ab_reporter.py`.
 
-1. **Priority 1 — 9700X iGPU Headless Bring-Up (`15872 MiB`) + `SETUP-LINUX-ZERO-SSD-SYSCTL.sh`**: Route DP 1.4 permanently through the **ASUS TUF GAMING B650-PLUS WIFI** rear port (`Integrated Graphics = Force`, `UMA = 512M`), apply `0-SSD` `sysctl`/HugePages/`mlock`, confirm headless RX 7800 XT (`15872 MiB`) via `tools/DETECT-GFX1101-HEADLESS-LINUX.sh`, `tools/ZERO-SPILL-AUDIT-LINUX.sh`, & `tools/ROCM-ENV-DOCTOR-LINUX.sh`, and run `tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`.
+1. **Priority 1 — 9700X iGPU Headless Bring-Up (`15872 MiB`) + `SETUP-LINUX-ZERO-SSD-SYSCTL.sh` + `BUILD-STRATA-LINUX-ROCM102.sh`**: Route DP 1.4 permanently through the **ASUS TUF GAMING B650-PLUS WIFI** rear port (`Integrated Graphics = Force`, `UMA = 512M`), check `amd-smi`/`sensors`/`rocprofv3` via `tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, apply `0-SSD` `sysctl`/HugePages/`mlock`, build `gfx1101`, confirm headless `15872 MiB`, and run `tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`.
 2. **Priority 2 — First-Boot Linux Headless Baseline vs. Win11 A/B (`15872 MiB`, `0-SSD`)**: Run `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh`, `tools/BENCH-MULTITURN-20T-LINUX.sh`, and `tools/linux_vs_win11_ab_reporter.py` under `STRATA_HIP_SAFE_CAP_MIB=15872`, `STRATA_HIP_GRAPH=0` against preserved Win11 `2026-12-07` baselines (`ja 126.42 / 109.73`, `code 161.03`, `p16k 3,904.19`, decode `87.21`).
 3. **Priority 3 — `ROCM-HIPGRAPH-AB-LINUX.sh` (`STRATA_HIP_GRAPH=0` vs `1`) + `TUNE-HIPBLASLT-SAFE-LINUX.sh`**: Unlock native KFD HIP Graph capture/replay and safe `hipBLASLt` tuning under headless `15872 MiB` with `tools/agy_kld_regression_guard.py` (`KLD <= 0.006`, Needle `3/3`, `0-SSD`).
 4. **Priority 4 — `agy_bottleneck_hunter.py` + `rocm_verify_window_profiler.py` + `rocm_power_thermal_cost.py`**: Profile the 40-layer verify window (`GDN` / `QSA` / `MoE` / `lm_head` / `MTP`; Win11 anchor `~11.86–12.01 ms/round`), run `/linux-bottleneck-hunt` to rank optimization keys, verify 10-minute stability via `tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh`, and record `amd-smi` + `sensors -j` thermals and `31 JPY/kWh` electricity cost.
@@ -91,6 +91,7 @@ Execute in strict numerical order (or run all 5 priorities + automatic ledger sn
 ## 5. Authoritative References (Verified Links)
 
 - [`AGENTS.md`](../AGENTS.md) — Repo-wide agent contract, invariants, and workflow rules
+- [`STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`](STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md) — 5-pillar Zero-Config Auto-Tuner ("おまかせ / Auto" mode) specification
 - [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md) — Wave 5 `~/Strata` bring-up, `sysctl`/HugePages/`mlock`, & Priority 1→5 auto-pipeline
 - [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md) — Zero-history Japanese/English cold-start prompts
 - [`ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md`](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md) — Exact ASUS TUF GAMING B650-PLUS WIFI BIOS & permanent DP 1.4 guide

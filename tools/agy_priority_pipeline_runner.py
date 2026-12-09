@@ -6,8 +6,7 @@ Chains:
   2. LINUX-DAY1-FULL-SUITE.sh (Priority 1-4)
   3. LINUX-LONGCTX-NEEDLE-BENCH.sh (Priority 5: 96K/192K/256K + Needle 3/3)
   4. agy_bottleneck_hunter.py (Top 3 optimization keys, dead-end filtered)
-  5. linux_vs_win11_ab_reporter.py (Win11 2026-12-07 baseline delta)
-  6. Generates structured Markdown/JSON summary + ledger/PROGRESS.md append block.
+  5. PR #24 readiness check & optional safe --append-ledger (preserving Win11 2026-12-07 records).
 """
 
 from __future__ import annotations
@@ -34,6 +33,16 @@ def _run_cmd(cmd: list[str], cwd: Path) -> dict[str, Any]:
     }
 
 
+def append_ledger_safely(ledger_path: Path, snippet: str, timestamp_utc: str) -> bool:
+    """Append a structured run snippet without overwriting or duplicating existing entries."""
+    existing = ledger_path.read_text(encoding="utf-8") if ledger_path.is_file() else ""
+    if timestamp_utc in existing:
+        return False
+    prefix = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
+    ledger_path.write_text(existing + prefix + snippet, encoding="utf-8")
+    return True
+
+
 def run_pipeline(
     repo_root: Path,
     vram_cap_mib: int = 15872,
@@ -50,6 +59,7 @@ def run_pipeline(
 
     if execute:
         _step("p1_env_doctor", ["bash", str(repo_root / "tools" / "ROCM-ENV-DOCTOR-LINUX.sh")])
+        _step("p1_telemetry_deps", ["bash", str(repo_root / "tools" / "CHECK-TELEMETRY-DEPS-LINUX.sh"), "--json"])
         _step("p1_headless_detect", ["bash", str(repo_root / "tools" / "DETECT-GFX1101-HEADLESS-LINUX.sh")])
         _step("p1_zero_spill_audit", ["bash", str(repo_root / "tools" / "ZERO-SPILL-AUDIT-LINUX.sh"), "--json"])
     else:
@@ -115,18 +125,23 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Run Priority 1->5 Ubuntu ROCm 10.2 pipeline and emit ledger block.")
+    p = argparse.ArgumentParser(description="Run Priority 1->5 Ubuntu ROCm 10.2 pipeline and emit/append ledger block.")
     p.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     p.add_argument("--vram-cap-mib", type=int, default=15872, choices=(15360, 15872))
     p.add_argument("--execute", action="store_true", help="Execute live hardware stages (default: dry-run)")
     p.add_argument("--dry-run", action="store_true", help="Run hardware-free dry-run verification (default)")
     p.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p.add_argument("--write-ledger-snippet", type=Path, help="Optional file path to save the generated ledger snippet")
+    p.add_argument("--append-ledger", type=Path, help="Safely append the generated block to a ledger/PROGRESS.md file")
     args = p.parse_args(argv)
 
     report = run_pipeline(args.repo_root.resolve(), vram_cap_mib=args.vram_cap_mib, execute=args.execute)
     if args.write_ledger_snippet:
         args.write_ledger_snippet.write_text(report["ledger_snippet"], encoding="utf-8")
+    if args.append_ledger:
+        report["ledger_appended"] = append_ledger_safely(
+            args.append_ledger, report["ledger_snippet"], report["timestamp_utc"]
+        )
 
     if args.format == "json":
         sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")

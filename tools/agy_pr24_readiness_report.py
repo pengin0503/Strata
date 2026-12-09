@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, 13 skills, Wave 1-5 tools, and core doc link hygiene."""
+"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, 14 skills, Wave 1-6 tools, and core doc link hygiene."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ REQUIRED_SKILLS = (
     "linux-longctx",
     "linux-bottleneck-hunt",
     "linux-day1-pipeline",
+    "zero-config-autotune",
     "dead-end-audit",
     "log-result",
     "win11-build",
@@ -50,6 +51,9 @@ REQUIRED_TOOLS = (
     "tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh",
     "tools/agy_priority_pipeline_runner.py",
     "tools/LINUX-QUICKSTART-CLONE-AND-RUN.sh",
+    "tools/BUILD-STRATA-LINUX-ROCM102.sh",
+    "tools/CHECK-TELEMETRY-DEPS-LINUX.sh",
+    "tools/strata_zero_config_autotuner.py",
 )
 
 CORE_AGY_DOCS = (
@@ -61,6 +65,7 @@ CORE_AGY_DOCS = (
     "docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md",
     "docs/WIN11_TO_LINUX_TOOL_MATRIX.md",
     "docs/RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md",
+    "docs/STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md",
 )
 
 SPAN_ARTIFACT_RE = re.compile(r"\[span_\d+\]\(start_span\)")
@@ -94,7 +99,7 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     else:
         _record("dual_os_invariants", False, "dual-os-invariants.md missing")
 
-    # 3. All 13 skills with valid YAML frontmatter
+    # 3. All 14 skills with valid YAML frontmatter
     bad_skills: list[str] = []
     for sk in REQUIRED_SKILLS:
         p = repo_root / ".agents" / "skills" / sk / "SKILL.md"
@@ -105,17 +110,17 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
         if not fm or "name:" not in fm.group(1) or "description:" not in fm.group(1):
             bad_skills.append(f"{sk} (invalid frontmatter)")
     _record(
-        "agy_skills_13",
+        "agy_skills_14",
         not bad_skills,
         f"All {len(REQUIRED_SKILLS)} skills valid" if not bad_skills else f"Issues: {bad_skills}",
     )
 
-    # 4. All Wave 1-5 core tools
+    # 4. All Wave 1-6 core tools
     missing_tools = [t for t in REQUIRED_TOOLS if not (repo_root / t).is_file()]
     _record(
-        "wave1_5_tools",
+        "wave1_6_tools",
         not missing_tools,
-        f"All {len(REQUIRED_TOOLS)} Wave 1-5 tools present" if not missing_tools else f"Missing: {missing_tools}",
+        f"All {len(REQUIRED_TOOLS)} Wave 1-6 tools present" if not missing_tools else f"Missing: {missing_tools}",
     )
 
     # 5. Win11 2026-12-07 anchors preserved in docs/NEXT_ACTION.md
