@@ -91,6 +91,9 @@ struct MixMtpDrafter {
     bool has_saved_tail = false;
     bool use_graph = false;
     bool use_q4_lmhead = false;
+    bool use_frspec_48k = false;
+    int frspec_rows = 0;
+    int32_t* d_fr_ids = nullptr;
     uint8_t* d_lm_q4 = nullptr;
     uint16_t* d_lm_s4 = nullptr;
     size_t q4_lm_bytes = 0;
@@ -328,9 +331,61 @@ struct MixMtpDrafter {
         check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * kD * sizeof(float)), "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
 
+        const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
+        use_frspec_48k = (env_fr && std::atoi(env_fr) != 0);
         const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
         use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
-        if (use_q4_lmhead) {
+
+        if (use_frspec_48k) {
+            const auto& head = target->lm_head();
+            const auto& vocab = target->reader().vocab_tokens();
+            constexpr int kFrRows = 49152;  // 48K IDs -> 49.5 MiB Q4 (< 64 MiB RX 7800 XT MALL)
+            std::vector<int32_t> fr_ids;
+            fr_ids.reserve(kFrRows);
+            std::vector<uint8_t> picked(static_cast<size_t>(head.N), 0);
+            auto add_id = [&](int32_t id) {
+                if (id >= 0 && id < head.N && !picked[id] && static_cast<int>(fr_ids.size()) < kFrRows) {
+                    picked[id] = 1;
+                    fr_ids.push_back(id);
+                }
+            };
+            // 1. Top 36K BPE IDs (English, code, multi-space indents, punctuation, single bytes — BPE merge order = frequency)
+            for (int32_t id = 0; id < std::min(36864, head.N); ++id) add_id(id);
+            // 2. Chat / thinking special tokens
+            for (int32_t id = 248040; id < std::min(248080, head.N); ++id) add_id(id);
+            // 3. Japanese Kana (UTF-8 0xE3, raw or byte-level BPE 0xC3 0xA3) prioritized first so particles/inflections get 99.9% coverage
+            auto has_byte_range = [](const std::string& tok, uint8_t lo, uint8_t hi) {
+                for (size_t i = 0; i < tok.size(); ++i) {
+                    const uint8_t b0 = static_cast<uint8_t>(tok[i]);
+                    if (b0 >= lo && b0 <= hi) return true;
+                    if (b0 == 0xC3 && i + 1 < tok.size()) {
+                        const uint8_t b1 = static_cast<uint8_t>(tok[i + 1]);
+                        if (b1 >= (lo - 0x40u) && b1 <= (hi - 0x40u)) return true;
+                    }
+                }
+                return false;
+            };
+            for (int32_t id = 36864; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+                if (has_byte_range(vocab[id], 0xE3, 0xE3)) add_id(id);
+            }
+            // 4. Frequent CJK Kanji (UTF-8 0xE4..0xE9) in BPE frequency order
+            for (int32_t id = 36864; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+                if (has_byte_range(vocab[id], 0xE4, 0xE9)) add_id(id);
+            }
+            for (int32_t id = 36864; id < head.N && static_cast<int>(fr_ids.size()) < kFrRows; ++id) add_id(id);
+
+            frspec_rows = static_cast<int>(fr_ids.size());
+            const size_t ids_b = static_cast<size_t>(frspec_rows) * sizeof(int32_t);
+            const size_t q4_b = static_cast<size_t>(frspec_rows) * (head.K / 2);
+            const size_t s4_b = static_cast<size_t>(frspec_rows) * (head.K / 128) * sizeof(uint16_t);
+            check(hipMalloc(&d_fr_ids, ids_b), "mtp d_fr_ids");
+            check(hipMemcpy(d_fr_ids, fr_ids.data(), ids_b, hipMemcpyHostToDevice), "mtp fr_ids h2d");
+            check(hipMalloc(&d_lm_q4, q4_b), "mtp d_fr_q4");
+            check(hipMalloc(&d_lm_s4, s4_b), "mtp d_fr_s4");
+            q4_lm_bytes = ids_b + q4_b + s4_b;
+            strata::kernels::mix_quantize_i8_to_q4_indexed_f32(
+                head.d_codes, head.d_scale_bf16, d_fr_ids, d_lm_q4, d_lm_s4, frspec_rows, head.K, stream);
+        } else if (use_q4_lmhead) {
             const auto& head = target->lm_head();
             const size_t q4_b = static_cast<size_t>(head.N) * (head.K / 2);
             const size_t s4_b = static_cast<size_t>(head.N) * (head.K / 128) * sizeof(uint16_t);
@@ -426,12 +481,17 @@ struct MixMtpDrafter {
         if (want_next) {
             hc_read(fhc, d_Rsel, 1);
             const auto& head = target->lm_head();
-            if (use_q4_lmhead && d_lm_q4) {
+            if (use_frspec_48k && d_lm_q4 && d_fr_ids) {
+                strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, frspec_rows, head.K, stream);
+                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, frspec_rows, d_arg, 16, stream);
+                strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, stream);
+            } else if (use_q4_lmhead && d_lm_q4) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
+                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             } else {
                 strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
+                strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             }
-            strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
         }
     }
 
@@ -506,7 +566,7 @@ struct MixMtpDrafter {
             if (ref_graph[i]) (void)hipGraphExecDestroy(ref_graph[i]);
         }
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
-        freep(d_lm_q4); freep(d_lm_s4);
+        freep(d_fr_ids); freep(d_lm_q4); freep(d_lm_s4);
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);
         freep(arena);

@@ -300,6 +300,119 @@ void mix_q4_bf16g_gemv_f32(
     int K,
     void* stream);
 
+/// Zero-copy GDN gates helper for strata-mix verify window:
+/// gate = ssm_a * softplus(a + dt_bias), beta = sigmoid(b).
+void mix_gdn_gates_f32(
+    const float* d_a,
+    const float* d_b,
+    const float* d_dt_bias,
+    const float* d_ssm_a,
+    float* d_gate,
+    float* d_beta,
+    int hv,
+    int T,
+    void* stream);
+
+/// Dequantize a MIX1 v1 mix.mad1 matrix [N, K] (u2/u3/u4/u5) into row-major BF16 [N, K] for WMMA GEMM prefill.
+void mix_mad1_dequant_to_bf16_f32(
+    const uint8_t* d_codes,
+    const void* d_scale,
+    uint16_t* d_w_bf16,
+    int N,
+    int K,
+    int bits,
+    bool group_bf16_scale,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Convert float32 buffer [n] to BF16 [n] (round-to-nearest-even).
+void mix_f32_to_bf16_f32(const float* d_in, uint16_t* d_out, int n, void* stream);
+
+/// Dequantize a MIX1 v1 mix.mad1 matrix [N, K] (u2/u3/u4/u5) into row-major FP16 [N, K] for RDNA3 WMMA GEMM.
+void mix_mad1_dequant_to_f16_f32(
+    const uint8_t* d_codes,
+    const void* d_scale,
+    uint16_t* d_w_f16,
+    int N,
+    int K,
+    int bits,
+    bool group_bf16_scale,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Convert float32 buffer [n] to FP16 [n] (round-to-nearest-even).
+void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream);
+
+/// Convert BF16 buffer [n] to FP16 [n] for WMMA GEMM.
+void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream);
+
+/// Load-balanced 4-token task descriptor for batched prefill MoE (zero hot-expert stragglers).
+struct alignas(8) Mix1PrefillTask {
+    uint16_t expert;
+    uint16_t count;    // 1..4
+    int32_t offset;    // start slot in gathered [M_slots, dim]
+};
+
+/// Single-launch load-balanced grouped MoE projection for batched prefill.
+void mix_mad1_moe_prefill_tasks_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int n_tasks,
+    const float* d_in,
+    float* d_out,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Gather rows from src[*, dim] into dst[count, dim] using device indices d_idx[count].
+void mix_gather_rows_f32(const float* d_src, const int32_t* d_idx, float* d_dst, int count, int dim, void* stream);
+
+/// Scatter-add weighted expert outputs dst[d_tok[i], dim] += d_w[i] * src[i, dim] (for batched prefill MoE).
+void mix_scatter_add_weighted_f32(
+    const float* d_src,
+    const int32_t* d_tok_idx,
+    const float* d_weights,
+    float* d_dst,
+    int count,
+    int dim,
+    void* stream);
+
+/// Single-launch grouped MoE projection for batched prefill (replaces 256 serial GEMM launches/layer).
+/// d_exp_off[n_exp + 1] gives the contiguous range [eo, eo+cnt) in d_in[M_slots, K] -> d_out[M_slots, N_out].
+void mix_mad1_moe_prefill_grouped_f32(
+    const Mix1ExpertDesc* d_table,
+    const int32_t* d_exp_off,
+    const float* d_in,
+    float* d_out,
+    int n_exp,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Fused SwiGLU + FWHT128 on [count, 2*n_ff] -> [count, n_ff] (for batched prefill MoE).
+void mix_moe_swiglu_fwht128_batch_f32(const float* d_gu, float* d_h_rot, int count, int n_ff, void* stream);
+
+/// Indexed Q4 quantization for FR-Spec 48K (49,152 rows = 49.5 MiB < 64 MiB MALL):
+/// Quantizes rows d_row_ids[0..N_sub-1] of i8+BF16-Group128 [N_full, K] into compact Q4 [N_sub, K/2].
+void mix_quantize_i8_to_q4_indexed_f32(
+    const int8_t* d_i8_codes,
+    const uint16_t* d_i8_scale_bf16,
+    const int32_t* d_row_ids,
+    uint8_t* d_q4_codes,
+    uint16_t* d_q4_scale_bf16,
+    int N_sub,
+    int K,
+    void* stream);
+
+/// Remap a single device argmax index in [0..N_sub-1] back to the full vocabulary ID via d_row_ids.
+void mix_remap_token_id_f32(int32_t* d_arg, const int32_t* d_row_ids, void* stream);
+
 /// Broadcast add for MTP: R[t][c][d] = h2[t][c][d] + e2[t][d] (128-bit float4 I/O).
 void mix_add_bcast_f32(
     const float* d_h2,
