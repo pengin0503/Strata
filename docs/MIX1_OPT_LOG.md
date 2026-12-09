@@ -25,6 +25,26 @@ Persistent local scratchpad for `strata-mix` (`engine/src/mix/mix_main.cpp` + `e
 - `NUM_WAVES=4` for `K >= 1024` (1-tok): regressed `56.28 -> 55.17 tok/s`.
 - `NUM_WAVES=16` for `K >= 2048` (1-tok): regressed `58.52 -> 57.86 tok/s`.
 
+## Win11 Reference Target to Beat (`2026-12-07`, Strictly Separated from Ubuntu Profile)
+> **OS Separation Note**: The numbers below are Windows 11 (`STRATA_HIP_SAFE_CAP_MIB=14848`, TheRock ROCm 10.2, `rx7800xt-opt` Wave 21–25 + PR #20, `--mtp mtp-rt-q4 --spec 3 --kv int8`) reference records to beat on Ubuntu 24.04.5 LTS `strata-mix` (`mix-s`). Never merge or cross-apply Win11 caps/flags to Ubuntu.
+
+| Metric (Win11 `rx7800xt-opt`, `2026-12-07`) | Win11 Record (`rx7800xt-opt`) | `llama.cpp b12973` (Vulkan) | Delta |
+| --- | --- | --- | --- |
+| Decode 32K — `IQ3_XXS` (`STRATA_EXP_MODE_DEC=7`, no LoRA / GPU LoRA) | **`126.42` (ja) / `109.73` (ja + LoRA) / `161.03 tok/s` (code + LoRA)** | `36.26 / 40.85 tok/s` (MTP on) | `3.49x / 3.94x` |
+| Decode 32K — `UD-IQ3_S` (Japanese / code) | **`118.00 / 143.47 tok/s`** (peak `121.50 / 144.99`) | `36.26 / 40.85 tok/s` (MTP on) | `3.25x / 3.51x` |
+| Prefill 16K | **`3,989 tok/s`** (`--prefill 16384`: **`4,152 tok/s`**, peak `4,163`; `IQ3_XXS + LoRA`: `3,904 / 4,092`) | — | — |
+| Prefill 96K (128K ctx) | **`3,732 tok/s`**, needle `3/3` (decode `111.35`) | does not fit | — |
+| Prefill 192K (256K ctx) | **`3,271 tok/s`**, needle `3/3` (decode `96.39`) | does not fit | — |
+| System RAM | **`~24 GB`** | `29.6–30.4 GB` | `-5 to -6 GB` |
+
+### Gap to Beat on Ubuntu `strata-mix` (`mix-s`)
+- **Code**: Current `101.10 tok/s` (`--spec 2`) → Target `> 161.03 tok/s` (`+59.3%` needed)
+- **Japanese**: Current `89.56 tok/s` (`--spec 1`) → Target `> 126.42 tok/s` (`+41.2%` needed)
+- **Wave 4 Next Targets**:
+  1. Grouped/deduplicated MoE across verify tokens (`T=2..4`) so duplicate experts across tokens are loaded & decoded once.
+  2. Acceptance-rate-adaptive `--spec K` controller (auto `K=1` on JA, `K=2..3` on Code).
+  3. Batched prefill (`N=64..512`) + long-context 32K/96K/192K Needle 3/3 verification.
+
 ## `rocprofv3` Breakdown at Wave 1 (`19.84 ms/tok`, 84 steps)
 1. `mix_mad1_gemv_v2_kernel<5, true, 8>` + `<5, true, 4>`: **`8.51 ms/tok` (47%)** — `838 MiB` at only `103 GB/s` (4.3x below roofline!). Root causes: divergent `load_4codes<5>`, 32-block under-occupancy for `N=512`, serial shared expert.
 2. `moe_batched_gate_up` + `moe_batched_down_combine`: `2.73 ms/tok` (13.9%)
