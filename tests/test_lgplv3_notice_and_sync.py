@@ -18,12 +18,13 @@ def test_notice_declares_lgplv3_and_preserves_upstream_mit() -> None:
     assert "mix-s" in notice
 
 
-def test_sync_lgplv3_script_validates_headers_and_atomic_write() -> None:
+def test_sync_lgplv3_script_validates_headers_atomic_write_and_verify_only() -> None:
     script = (REPO_ROOT / "tools" / "sync_lgplv3_licenses.py").read_text(encoding="utf-8")
     assert "https://www.gnu.org/licenses/lgpl-3.0.txt" in script
     assert "https://www.gnu.org/licenses/gpl-3.0.txt" in script
     assert "expected_header" in script
     assert "tmp.replace(dest)" in script
+    assert "--verify-only" in script
 
 
 def test_mix_s_ab_benchmark_checks_vram_and_vmstat_zero_ssd() -> None:
@@ -35,15 +36,16 @@ def test_mix_s_ab_benchmark_checks_vram_and_vmstat_zero_ssd() -> None:
 
 
 def test_tauri_scripts_and_ts_declaration_hardening() -> None:
-    dts = REPO_ROOT / "app" / "host" / "src" / "lib" / "zeroConfigAutoTuner.d.ts"
-    assert dts.is_file()
-    assert "applyManualAutoTuneOverrides" in dts.read_text(encoding="utf-8")
+    dmts = REPO_ROOT / "app" / "host" / "src" / "lib" / "zeroConfigAutoTuner.d.mts"
+    assert dmts.is_file()
+    assert "applyManualAutoTuneOverrides" in dmts.read_text(encoding="utf-8")
 
     launcher = (REPO_ROOT / "tools" / "LAUNCH-TAURI-DESKTOP-LINUX.sh").read_text(encoding="utf-8")
     assert "WEBKIT_DISABLE_DMABUF_RENDERER" in launcher
+    assert "--dry-run" in launcher
 
     win_build = (REPO_ROOT / "tools" / "BUILD-TAURI-DESKTOP-WIN11.ps1").read_text(encoding="utf-8")
-    assert "-CheckOnly" in win_build or "CheckOnly" in win_build
+    assert "CheckOnly" in win_build
     assert "vswhere.exe" in win_build
 
     lin_build = (REPO_ROOT / "tools" / "BUILD-TAURI-DESKTOP-LINUX.sh").read_text(encoding="utf-8")

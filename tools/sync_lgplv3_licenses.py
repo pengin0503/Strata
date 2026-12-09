@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fetch official verbatim GNU LGPL v3 (COPYING.LESSER) and GPL v3 (COPYING) texts from gnu.org."""
+"""Fetch or verify official GNU LGPL v3 (COPYING.LESSER) and GPL v3 (COPYING) texts from gnu.org."""
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import sys
 import urllib.request
@@ -14,6 +15,14 @@ TARGETS = (
 )
 
 
+def validate_payload(filename: str, data: bytes, expected_header: str) -> None:
+    text = data.decode("utf-8", errors="strict")
+    if len(data) < 4000 or expected_header not in text[:256]:
+        raise RuntimeError(
+            f"Validation failed for {filename}: header mismatch or truncated payload ({len(data)} bytes)"
+        )
+
+
 def fetch_license(filename: str, url: str, expected_header: str) -> pathlib.Path:
     dest = REPO_ROOT / filename
     tmp = REPO_ROOT / f".{filename}.tmp"
@@ -21,17 +30,41 @@ def fetch_license(filename: str, url: str, expected_header: str) -> pathlib.Path
         url,
         headers={"User-Agent": "strata-RX7800XT-license-sync/1.0"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
-    text = data.decode("utf-8", errors="strict")
-    if len(data) < 4000 or expected_header not in text[:256]:
-        raise RuntimeError(f"Validation failed for {filename}: header mismatch or truncated payload ({len(data)} bytes)")
-    tmp.write_bytes(data)
-    tmp.replace(dest)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read()
+        validate_payload(filename, data, expected_header)
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
     return dest
 
 
-def main() -> int:
+def verify_existing() -> int:
+    missing_or_invalid = 0
+    for filename, _, expected_header in TARGETS:
+        dest = REPO_ROOT / filename
+        if not dest.is_file():
+            print(f"[sync-lgplv3] MISSING: {filename}", file=sys.stderr)
+            missing_or_invalid += 1
+            continue
+        validate_payload(filename, dest.read_bytes(), expected_header)
+        print(f"[sync-lgplv3] OK: {filename} ({dest.stat().st_size} bytes)")
+    return 1 if missing_or_invalid else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify existing COPYING.LESSER and COPYING without network access.",
+    )
+    args = parser.parse_args(argv)
+    if args.verify_only:
+        return verify_existing()
     for filename, url, expected_header in TARGETS:
         dest = fetch_license(filename, url, expected_header)
         print(f"[sync-lgplv3] Wrote {dest.name} ({dest.stat().st_size} bytes) from {url}")

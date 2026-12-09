@@ -1,4 +1,12 @@
-import React from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FC,
+} from "react";
 import {
   CONTEXT_TIERS,
   DEFAULT_INITIAL_CTX,
@@ -7,9 +15,11 @@ import {
   computeContextRingState,
   computeZeroConfigAutoTune,
   formatCtxK,
-  type ManualAutoTuneOverrides,
-  type OsProfileId,
-  type ZeroConfigAutoTuneResult,
+} from "../../lib/zeroConfigAutoTuner.mjs";
+import type {
+  ManualAutoTuneOverrides,
+  OsProfileId,
+  ZeroConfigAutoTuneResult,
 } from "../../lib/zeroConfigAutoTuner.mjs";
 
 export type { ManualAutoTuneOverrides, OsProfileId };
@@ -38,7 +48,7 @@ const TONE_COLORS: Record<string, string> = {
  * Displays dynamic 0-SSD context growth on hover with zero toast popups,
  * and opens a compact manual-override popover on click (dismissible via Escape or outside click).
  */
-export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
+export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   usedTokens,
   promptText = "",
   promptTokens = 0,
@@ -50,12 +60,13 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
   onOverridesChange,
   onInspect,
 }) => {
-  const [popoverOpen, setPopoverOpen] = React.useState(false);
+  const [popoverOpen, setPopoverOpen] = useState(false);
   const [localOverrides, setLocalOverrides] =
-    React.useState<ManualAutoTuneOverrides | null>(null);
-  const wrapRef = React.useRef<HTMLDivElement | null>(null);
+    useState<ManualAutoTuneOverrides | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverId = useId();
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (!popoverOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -78,7 +89,7 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
   const activeOverrides =
     controlledOverrides !== undefined ? controlledOverrides : localOverrides;
 
-  const updateOverrides = React.useCallback(
+  const updateOverrides = useCallback(
     (next: ManualAutoTuneOverrides | null) => {
       if (controlledOverrides === undefined) {
         setLocalOverrides(next);
@@ -88,7 +99,7 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
     [controlledOverrides, onOverridesChange]
   );
 
-  const baseAutoTune = React.useMemo(
+  const baseAutoTune = useMemo(
     () =>
       computeZeroConfigAutoTune({
         promptText,
@@ -110,18 +121,18 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
     ]
   );
 
-  const effectiveTune = React.useMemo(
+  const effectiveTune = useMemo(
     () => applyManualAutoTuneOverrides(baseAutoTune, activeOverrides),
     [baseAutoTune, activeOverrides]
   );
 
-  const ring = React.useMemo(
+  const ring = useMemo(
     () => computeContextRingState({ usedTokens, autoTune: effectiveTune, radius: 8 }),
     [usedTokens, effectiveTune]
   );
 
   const strokeColor = TONE_COLORS[ring.tone] ?? TONE_COLORS.calm;
-  const allowedTiers = React.useMemo(
+  const allowedTiers = useMemo(
     () => CONTEXT_TIERS.filter((tier) => tier <= effectiveTune.maxCtx),
     [effectiveTune.maxCtx]
   );
@@ -143,6 +154,7 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
         title={ring.tooltipText}
         aria-label={ring.ariaLabel}
         aria-expanded={popoverOpen}
+        aria-controls={popoverOpen ? popoverId : undefined}
         onClick={() => {
           setPopoverOpen((prev) => !prev);
           onInspect?.(effectiveTune);
@@ -194,7 +206,9 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
 
       {popoverOpen && (
         <div
+          id={popoverId}
           role="dialog"
+          aria-modal="false"
           aria-label="RX 7800 XT Auto-Tune Inspector"
           data-testid="rx7800xt-context-popover"
           style={{
@@ -333,7 +347,7 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
                 opacity: effectiveTune.isOverridden ? 1 : 0.45,
               }}
             >
-              Auto に戻す
+              Reset to Auto
             </button>
           </div>
         </div>
