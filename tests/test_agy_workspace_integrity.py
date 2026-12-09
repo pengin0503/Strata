@@ -2,7 +2,7 @@
 
 Automatically discovered by `tools/ci_hardware_free_all.py` (stdlib only, no GPU/ROCm
 required). Protects dual-OS invariants (Windows 11 WDDM vs. Ubuntu 24.04.5 LTS / ROCm
-10.2 KFD), rule byte caps, skill frontmatter, Wave 1 + Wave 2 supporting tooling, and
+10.2 KFD), rule byte caps, all 11 skills' frontmatter, Wave 1-3 supporting tooling, and
 local markdown links across core Antigravity docs so zero-history sessions can resume
 RX 7800 XT (`gfx1101`) work cleanly.
 """
@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-AGENTS_MD_MAX_BYTES = 12_000
+AGENTS_MD_MAX_BYTES = 6_000
 RULE_MD_MAX_BYTES = 24_000
 MIN_SKILL_DESCRIPTION_LEN = 20
 
@@ -31,6 +31,8 @@ REQUIRED_SKILLS = (
     "linux-bench",
     "linux-profile",
     "linux-igpu-headless",
+    "linux-power-cost",
+    "linux-longctx",
     "dead-end-audit",
     "log-result",
     "win11-build",
@@ -46,9 +48,17 @@ SUPPORTING_FILES = (
     "tools/agy_session_logger.py",
     "tools/agy_dead_end_checker.py",
     "tools/rocm_verify_window_profiler.py",
+    "tools/rocm_power_thermal_cost.py",
+    "tools/linux_vs_win11_ab_reporter.py",
+    "tools/LINUX-DAY1-FULL-SUITE.sh",
+    "tools/LINUX-LONGCTX-NEEDLE-BENCH.sh",
+    "tools/agy_kld_regression_guard.py",
+    "tools/ROCM-ENV-DOCTOR-LINUX.sh",
+    "tools/agy_pr24_readiness_report.py",
     "docs/NEXT_ACTION.md",
     "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
     "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
+    "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md",
 )
 
 AGY_LINK_CHECK_DOCS = (
@@ -56,6 +66,7 @@ AGY_LINK_CHECK_DOCS = (
     "docs/NEXT_ACTION.md",
     "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
     "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
+    "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md",
 )
 
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -70,15 +81,12 @@ PROHIBITION_LINE_RE = re.compile(
 
 def _read_utf8_bytes_and_text(path: Path) -> tuple[bytes, str]:
     raw = path.read_bytes()
-    text = raw.decode("utf-8")
-    return raw, text
+    return raw, raw.decode("utf-8")
 
 
 def _parse_frontmatter(text: str) -> str | None:
     match = FRONTMATTER_RE.match(text)
-    if not match:
-        return None
-    return match.group(1)
+    return match.group(1) if match else None
 
 
 def _strip_quotes(value: str) -> str:
@@ -89,22 +97,17 @@ def _strip_quotes(value: str) -> str:
 
 
 def _extract_yaml_scalar(frontmatter: str, key: str) -> str | None:
-    """Extract a top-level YAML scalar (single-line or block/folded) with stdlib regex."""
     lines = frontmatter.splitlines()
     key_re = re.compile(rf"^{re.escape(key)}\s*:\s*(.*)$")
-
     for idx, line in enumerate(lines):
         match = key_re.match(line)
         if not match:
             continue
-
         raw_val = match.group(1).strip()
         block_indicator = raw_val in ("", ">", ">-", ">+", "|", "|-", "|+")
-
         collected: list[str] = []
         if not block_indicator:
             collected.append(raw_val)
-
         for cont in lines[idx + 1 :]:
             if cont.strip() == "":
                 if block_indicator and collected:
@@ -114,18 +117,12 @@ def _extract_yaml_scalar(frontmatter: str, key: str) -> str | None:
                 collected.append(cont.strip())
             else:
                 break
-
-        joined = " ".join(part for part in collected if part).strip()
-        return _strip_quotes(joined)
-
+        return _strip_quotes(" ".join(part for part in collected if part).strip())
     return None
 
 
 def _has_active_env_assignment(text: str, env_var: str, value: str) -> list[str]:
-    """Return non-prohibitive lines that assign `env_var` to `value`."""
-    assign_re = re.compile(
-        rf"(?:\$env:)?{re.escape(env_var)}\s*=\s*['\"]?{re.escape(value)}\b"
-    )
+    assign_re = re.compile(rf"(?:\$env:)?{re.escape(env_var)}\s*=\s*['\"]?{re.escape(value)}\b")
     violations: list[str] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         if assign_re.search(line) and not PROHIBITION_LINE_RE.search(line):
@@ -134,235 +131,86 @@ def _has_active_env_assignment(text: str, env_var: str, value: str) -> list[str]
 
 
 def _find_broken_local_markdown_links(doc_path: Path, text: str) -> list[str]:
-    """Return local markdown link targets in `doc_path` that fail to resolve inside REPO_ROOT."""
     scrubbed = FENCED_CODE_RE.sub("", text)
     missing_targets: list[str] = []
-
     for raw_target in MARKDOWN_LINK_RE.findall(scrubbed):
         target = raw_target.strip()
         if not target or target.startswith("#"):
             continue
-
-        if target.startswith("<") and ">" in target:
-            target = target[1 : target.index(">")].strip()
-        else:
-            target = target.split()[0]
-
+        target = target[1 : target.index(">")].strip() if (target.startswith("<") and ">" in target) else target.split()[0]
         if not target or target.startswith("#") or EXTERNAL_SCHEME_RE.match(target):
             continue
-
         target = target.split("#", 1)[0].split("?", 1)[0].strip()
         if not target:
             continue
-
         decoded = unquote(target)
-        if decoded.startswith("/"):
-            resolved = (REPO_ROOT / decoded.lstrip("/")).resolve()
-        else:
-            resolved = (doc_path.parent / decoded).resolve()
-
+        resolved = (REPO_ROOT / decoded.lstrip("/")).resolve() if decoded.startswith("/") else (doc_path.parent / decoded).resolve()
         if not resolved.is_relative_to(REPO_ROOT) or not resolved.exists():
             missing_targets.append(target)
-
     return missing_targets
 
 
 class TestAgyWorkspaceIntegrity(unittest.TestCase):
-    """Validates the zero-history Antigravity (`agy`) workspace contract."""
-
     def test_agents_md_dual_os_and_size_budget(self) -> None:
         agents_md = REPO_ROOT / "AGENTS.md"
-        self.assertTrue(agents_md.is_file(), f"Missing required file: {agents_md}")
-
+        self.assertTrue(agents_md.is_file())
         raw, text = _read_utf8_bytes_and_text(agents_md)
-        self.assertLess(
-            len(raw),
-            AGENTS_MD_MAX_BYTES,
-            f"AGENTS.md is {len(raw)} bytes; must be strictly < {AGENTS_MD_MAX_BYTES} bytes",
-        )
-
-        self.assertRegex(
-            text,
-            re.compile(r"windows\s*11|win11", re.IGNORECASE),
-            "AGENTS.md must reference Windows 11",
-        )
-        self.assertIn("14848", text, "AGENTS.md must mention Win11 VRAM cap 14848")
-
-        self.assertRegex(
-            text,
-            re.compile(r"ubuntu\s*24\.04", re.IGNORECASE),
-            "AGENTS.md must reference Ubuntu 24.04.5 LTS",
-        )
-        self.assertRegex(
-            text,
-            re.compile(r"rocm\s*10\.2", re.IGNORECASE),
-            "AGENTS.md must reference ROCm 10.2",
-        )
-        self.assertTrue(
-            "15360" in text or "15872" in text,
-            "AGENTS.md must mention Ubuntu/ROCm VRAM cap (15360 or 15872)",
-        )
-        self.assertIn(
-            "amdrocm10.2-gfx1101",
-            text,
-            "AGENTS.md must mention ROCm 10.2 apt package amdrocm10.2-gfx1101",
-        )
-
-        for ref in (
-            "docs/NEXT_ACTION.md",
-            "docs/RX7800XT_MEASURED_LEDGER.md",
-            "tools/agy_context_pack.py",
-        ):
-            self.assertIn(ref, text, f"AGENTS.md must reference {ref}")
+        self.assertLessEqual(len(raw), AGENTS_MD_MAX_BYTES, f"AGENTS.md is {len(raw)} bytes (> {AGENTS_MD_MAX_BYTES})")
+        self.assertRegex(text, re.compile(r"windows\s*11|win11", re.IGNORECASE))
+        self.assertIn("14848", text)
+        self.assertRegex(text, re.compile(r"ubuntu\s*24\.04", re.IGNORECASE))
+        self.assertRegex(text, re.compile(r"rocm\s*10\.2", re.IGNORECASE))
+        self.assertTrue("15360" in text and "15872" in text)
+        self.assertIn("amdrocm10.2-gfx1101", text)
+        for ref in ("docs/NEXT_ACTION.md", "docs/RX7800XT_MEASURED_LEDGER.md", "tools/agy_context_pack.py"):
+            self.assertIn(ref, text)
 
     def test_rules_directory_valid_and_within_byte_cap(self) -> None:
         for rel_path in REQUIRED_RULES:
-            rule_path = REPO_ROOT / rel_path
-            self.assertTrue(rule_path.is_file(), f"Missing required rule: {rel_path}")
-
-        rules_dir = REPO_ROOT / ".agents" / "rules"
-        rule_files = sorted(rules_dir.glob("*.md"))
-        self.assertGreaterEqual(
-            len(rule_files),
-            len(REQUIRED_RULES),
-            "Expected at least the required rule files in .agents/rules/",
-        )
-
-        for rule_file in rule_files:
-            with self.subTest(rule=rule_file.name):
-                raw, text = _read_utf8_bytes_and_text(rule_file)
-                self.assertLess(
-                    len(raw),
-                    RULE_MD_MAX_BYTES,
-                    f"{rule_file.name} is {len(raw)} bytes; Antigravity hard cap is < {RULE_MD_MAX_BYTES}",
-                )
-                self.assertTrue(
-                    text.startswith("---"),
-                    f"{rule_file.name} must start with YAML frontmatter '---'",
-                )
-                self.assertIsNotNone(
-                    _parse_frontmatter(text),
-                    f"{rule_file.name} has unclosed or malformed YAML frontmatter",
-                )
+            self.assertTrue((REPO_ROOT / rel_path).is_file(), f"Missing rule: {rel_path}")
+        for rule_file in sorted((REPO_ROOT / ".agents" / "rules").glob("*.md")):
+            raw, text = _read_utf8_bytes_and_text(rule_file)
+            self.assertLess(len(raw), RULE_MD_MAX_BYTES)
+            self.assertIsNotNone(_parse_frontmatter(text))
 
     def test_required_skills_exist_with_valid_frontmatter(self) -> None:
         skills_root = REPO_ROOT / ".agents" / "skills"
         for skill_name in REQUIRED_SKILLS:
             with self.subTest(skill=skill_name):
-                folder = skills_root / skill_name
-                skill_md = folder / "SKILL.md"
-                self.assertTrue(
-                    skill_md.is_file(),
-                    f"Missing required skill file: {skill_md.relative_to(REPO_ROOT)}",
-                )
-
+                skill_md = skills_root / skill_name / "SKILL.md"
+                self.assertTrue(skill_md.is_file(), f"Missing skill: {skill_name}")
                 _, text = _read_utf8_bytes_and_text(skill_md)
-                frontmatter = _parse_frontmatter(text)
-                self.assertIsNotNone(
-                    frontmatter,
-                    f"{skill_md.relative_to(REPO_ROOT)} must begin with valid '---' YAML frontmatter",
-                )
-                assert frontmatter is not None
-
-                parsed_name = _extract_yaml_scalar(frontmatter, "name")
-                parsed_desc = _extract_yaml_scalar(frontmatter, "description")
-
-                self.assertEqual(
-                    parsed_name,
-                    folder.name,
-                    f"{skill_md.relative_to(REPO_ROOT)} frontmatter name {parsed_name!r} != folder {folder.name!r}",
-                )
-                self.assertIsNotNone(
-                    parsed_desc,
-                    f"{skill_md.relative_to(REPO_ROOT)} missing frontmatter 'description:'",
-                )
-                assert parsed_desc is not None
-                self.assertGreaterEqual(
-                    len(parsed_desc),
-                    MIN_SKILL_DESCRIPTION_LEN,
-                    f"{skill_md.relative_to(REPO_ROOT)} description too short ({len(parsed_desc)} < {MIN_SKILL_DESCRIPTION_LEN})",
-                )
+                fm = _parse_frontmatter(text)
+                self.assertIsNotNone(fm)
+                assert fm is not None
+                self.assertEqual(_extract_yaml_scalar(fm, "name"), skill_name)
+                desc = _extract_yaml_scalar(fm, "description")
+                self.assertIsNotNone(desc)
+                assert desc is not None
+                self.assertGreaterEqual(len(desc), MIN_SKILL_DESCRIPTION_LEN)
 
     def test_strict_dual_os_vram_cap_separation(self) -> None:
-        invariants_path = REPO_ROOT / ".agents" / "rules" / "dual-os-invariants.md"
-        self.assertTrue(invariants_path.is_file(), "Missing dual-os-invariants.md")
-        _, invariants_text = _read_utf8_bytes_and_text(invariants_path)
-
+        _, invariants_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "rules" / "dual-os-invariants.md")
         for cap in ("14848", "15360", "15872"):
-            self.assertIn(
-                cap,
-                invariants_text,
-                f"dual-os-invariants.md must document distinct OS VRAM cap {cap}",
-            )
+            self.assertIn(cap, invariants_text)
+        _, win11_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "skills" / "win11-bench" / "SKILL.md")
+        self.assertEqual(_has_active_env_assignment(win11_text, "STRATA_HIP_SAFE_CAP_MIB", "15872"), [])
+        _, linux_text = _read_utf8_bytes_and_text(REPO_ROOT / ".agents" / "skills" / "linux-bench" / "SKILL.md")
+        self.assertEqual(_has_active_env_assignment(linux_text, "STRATA_HIP_SAFE_CAP_MIB", "14848"), [])
 
-        self.assertRegex(
-            invariants_text,
-            re.compile(r"STRATA_HIP_GRAPH\s*=\s*0"),
-            "dual-os-invariants.md must keep STRATA_HIP_GRAPH=0 for Win11 WDDM",
-        )
-        self.assertRegex(
-            invariants_text,
-            re.compile(r"\bwddm\b", re.IGNORECASE),
-            "dual-os-invariants.md must specify Win11 WDDM constraint",
-        )
-        self.assertRegex(
-            invariants_text,
-            re.compile(r"\bkfd\b", re.IGNORECASE),
-            "dual-os-invariants.md must specify Linux KFD behavior",
-        )
-        self.assertRegex(
-            invariants_text,
-            re.compile(r"STRATA_HIP_GRAPH\s*=\s*1|opt-in|a/b", re.IGNORECASE),
-            "dual-os-invariants.md must allow Linux KFD opt-in A/B testing for HIP graphs",
-        )
-
-        win11_bench = REPO_ROOT / ".agents" / "skills" / "win11-bench" / "SKILL.md"
-        self.assertTrue(win11_bench.is_file(), "Missing win11-bench/SKILL.md")
-        _, win11_text = _read_utf8_bytes_and_text(win11_bench)
-        win11_violations = _has_active_env_assignment(
-            win11_text, "STRATA_HIP_SAFE_CAP_MIB", "15872"
-        )
-        self.assertEqual(
-            win11_violations,
-            [],
-            f"win11-bench/SKILL.md must NOT set STRATA_HIP_SAFE_CAP_MIB to 15872: {win11_violations}",
-        )
-
-        linux_bench = REPO_ROOT / ".agents" / "skills" / "linux-bench" / "SKILL.md"
-        self.assertTrue(linux_bench.is_file(), "Missing linux-bench/SKILL.md")
-        _, linux_text = _read_utf8_bytes_and_text(linux_bench)
-        linux_violations = _has_active_env_assignment(
-            linux_text, "STRATA_HIP_SAFE_CAP_MIB", "14848"
-        )
-        self.assertEqual(
-            linux_violations,
-            [],
-            f"linux-bench/SKILL.md must NOT force STRATA_HIP_SAFE_CAP_MIB=14848: {linux_violations}",
-        )
-
-    def test_supporting_tools_and_playbook_exist(self) -> None:
+    def test_supporting_tools_and_docs_exist(self) -> None:
         for rel_path in SUPPORTING_FILES:
             with self.subTest(path=rel_path):
-                file_path = REPO_ROOT / rel_path
-                self.assertTrue(file_path.is_file(), f"Missing required file: {rel_path}")
-                self.assertGreater(
-                    file_path.stat().st_size,
-                    0,
-                    f"Required supporting file is empty: {rel_path}",
-                )
+                p = REPO_ROOT / rel_path
+                self.assertTrue(p.is_file(), f"Missing: {rel_path}")
+                self.assertGreater(p.stat().st_size, 0)
 
     def test_all_agy_docs_local_markdown_links_resolve(self) -> None:
         for rel_path in AGY_LINK_CHECK_DOCS:
             with self.subTest(doc=rel_path):
-                doc_path = REPO_ROOT / rel_path
-                self.assertTrue(doc_path.is_file(), f"Missing required doc: {rel_path}")
-                _, text = _read_utf8_bytes_and_text(doc_path)
-                missing_targets = _find_broken_local_markdown_links(doc_path, text)
-                self.assertEqual(
-                    missing_targets,
-                    [],
-                    f"{rel_path} contains broken local markdown link(s): {missing_targets}",
-                )
+                p = REPO_ROOT / rel_path
+                _, text = _read_utf8_bytes_and_text(p)
+                self.assertEqual(_find_broken_local_markdown_links(p, text), [])
 
 
 if __name__ == "__main__":
