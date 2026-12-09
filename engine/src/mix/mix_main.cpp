@@ -145,7 +145,7 @@ struct MixRuntime {
     static constexpr int kPleDim = 2048;
     static constexpr int kPleConvK = 4;
     static constexpr int kNgram = 3;
-    static constexpr int kMaxN = 4;
+    static constexpr int kMaxN = 5;
     static constexpr float kEps = 1e-6f;
 
     strata::core::Mix1GpuModel model;
@@ -269,7 +269,7 @@ struct MixRuntime {
         // Reserve enough VRAM for GDN/QSA states + KV cache + prefill scratch (+ MTP if enabled).
         // Scales automatically with max_ctx so 32K stays 100% VRAM resident while 96K/192K elastically fit without OOM.
         const uint64_t kv_res_mib = static_cast<uint64_t>(enable_spec ? 1200 : 700) +
-                                    static_cast<uint64_t>(max_ctx / 1024) * 32ULL;
+                                    static_cast<uint64_t>(max_ctx / 1024) * 20ULL;
         model.load(mix_path, cap_mib, kv_res_mib);
 
         if (!ple_path.empty()) {
@@ -1241,8 +1241,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] --ids <id1,id2,...> [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
         return 2;
     }
-    if (!spec_auto && (spec_k < 0 || spec_k > 3)) {
-        std::fprintf(stderr, "ERROR: --spec must be 0..3 or auto\n");
+    if (!spec_auto && (spec_k < 0 || spec_k > 4)) {
+        std::fprintf(stderr, "ERROR: --spec must be 0..4 or auto\n");
         return 2;
     }
     const bool enable_spec = ((spec_k > 0 || spec_auto) && !mtp_path.empty());
@@ -1342,7 +1342,7 @@ int main(int argc, char** argv) {
     // Prefill: batched WMMA chunked prefill when prompt is large (or --prefill-chunk > 0 without MTP)
     const auto tp0 = std::chrono::steady_clock::now();
     int next_tok = -1;
-    int32_t draft[4] = {};
+    int32_t draft[5] = {};
     const bool use_batch_prefill =
         (prefill_chunk > 0) &&
         (prompt_ids.size() > 1) &&
@@ -1386,7 +1386,7 @@ int main(int argc, char** argv) {
     long spec_rounds = 0;
     long spec_drafted = 0;
     long spec_accepted = 0;
-    long spec_k_hist[4] = {};
+    long spec_k_hist[5] = {};
     int cur_k = spec_k;
     float ema_acc = 0.65f;
 
@@ -1424,8 +1424,8 @@ int main(int argc, char** argv) {
         bool stopped = (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id);
         while (!stopped && static_cast<int>(gen_ids.size()) < max_tokens) {
             const int N = cur_k + 1;
-            int32_t win[4] = {next_tok, draft[0], draft[1], draft[2]};
-            int32_t am[4] = {};
+            int32_t win[5] = {next_tok, draft[0], draft[1], draft[2], draft[3]};
+            int32_t am[5] = {};
             int keep = 1;
             const int pos_before = rt.pos;
             rt.verify_step(win, N, am, keep);
@@ -1456,10 +1456,14 @@ int main(int argc, char** argv) {
                     cur_k = 2;
                 } else if (cur_k == 2 && ema_acc > 0.78f) {
                     cur_k = 3;
+                } else if (cur_k == 3 && ema_acc > 0.92f) {
+                    cur_k = 4;
                 } else if (cur_k == 2 && ema_acc < 0.56f) {
                     cur_k = 1;
                 } else if (cur_k == 3 && ema_acc < 0.66f) {
                     cur_k = 2;
+                } else if (cur_k == 4 && ema_acc < 0.84f) {
+                    cur_k = 3;
                 }
             }
 
@@ -1494,8 +1498,8 @@ int main(int argc, char** argv) {
                 1000.0 * decode_steps / std::max(1e-6, decode_ms));
     if (enable_spec && spec_rounds > 0) {
         if (spec_auto) {
-            std::printf("Spec    : K=auto(k1=%ld,k2=%ld,k3=%ld), rounds=%ld, avg_tok/round=%.2f, accept=%.1f%% (%ld/%ld)\n",
-                        spec_k_hist[1], spec_k_hist[2], spec_k_hist[3], spec_rounds,
+            std::printf("Spec    : K=auto(k1=%ld,k2=%ld,k3=%ld,k4=%ld), rounds=%ld, avg_tok/round=%.2f, accept=%.1f%% (%ld/%ld)\n",
+                        spec_k_hist[1], spec_k_hist[2], spec_k_hist[3], spec_k_hist[4], spec_rounds,
                         static_cast<double>(spec_rounds + spec_accepted) / spec_rounds,
                         100.0 * spec_accepted / std::max(1L, spec_drafted),
                         spec_accepted, spec_drafted);

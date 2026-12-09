@@ -229,18 +229,18 @@ void mix_moe_add_shared_hc_inject_batch_f32(
     int D,
     void* stream);
 
-/// One deduplicated expert group (16 bytes, single 128-bit load/store).
+/// One deduplicated expert group (16 bytes, single 128-bit load/store; supports T <= 5).
 struct alignas(16) Mix1DedupGroup {
     int32_t eid;
     uint8_t count;
-    uint8_t pad[3];
-    uint8_t slots[4];
-    uint8_t toks[4];
+    uint8_t pad;
+    uint8_t slots[5];
+    uint8_t toks[5];
 };
 
-/// Device-side plan for deduplicated batched MoE across T <= 4 tokens (M = T * top_k <= 32).
+/// Device-side plan for deduplicated batched MoE across T <= 5 tokens (M = T * top_k <= 40).
 struct Mix1DedupPlan {
-    Mix1DedupGroup groups[32];
+    Mix1DedupGroup groups[40];
 };
 
 /// Deduplicated batched top-K MoE for T = 2..4 (M = T * top_k <= 32):
