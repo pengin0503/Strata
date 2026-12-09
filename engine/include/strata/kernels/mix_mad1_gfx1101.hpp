@@ -102,6 +102,18 @@ void mix_moe_add_shared_f32(
     int n,
     void* stream);
 
+/// Fused routed + gated shared expert merge directly into HC residual streams:
+/// h[c*D + d] += (routed[d] + sigmoid(sg[0]) * shared[d]) * 2 * sigmoid(raw[c] / hc).
+void mix_moe_add_shared_hc_inject_f32(
+    float* d_h,
+    const float* d_routed,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int hc,
+    int D,
+    void* stream);
+
 /// Fused HC down (BF16 [hc_rank, hc*D]) + silu(t / hc) + optional inject (BF16 [hc, hc*D])
 /// in a single Wave32 kernel launch using 128-bit uint4 BF16 loads.
 void mix_hc_down_inject_bf16_f32(

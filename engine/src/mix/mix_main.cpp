@@ -175,6 +175,7 @@ struct MixRuntime {
     float* d_raw = nullptr;      // [hc]
     float* d_x = nullptr;        // [D]
     float* d_xr = nullptr;       // [D]
+    float* d_xr_moe = nullptr;   // [D]
     float* d_y = nullptr;        // [D]
     float* d_qkv = nullptr;      // [8192]
     float* d_z = nullptr;        // [4096]
@@ -217,11 +218,17 @@ struct MixRuntime {
     int* h_argmax_pinned = nullptr;
 
     hipStream_t stream = nullptr;
+    hipStream_t stream2 = nullptr;
+    hipEvent_t ev_fork = nullptr;
+    hipEvent_t ev_join = nullptr;
     int pos = 0;
 
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib) {
         max_ctx = ((ctx_len + 3) / 4) * 4;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
+        check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
+        check_hip(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "ev_fork");
+        check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
 
         // Reserve enough VRAM for GDN/QSA states + KV cache + activations
         model.load(mix_path, cap_mib, /*kv_reserve_mib=*/1024);
@@ -305,6 +312,7 @@ struct MixRuntime {
         alloc_f(&d_raw, kHc, "d_raw");
         alloc_f(&d_x, kD, "d_x");
         alloc_f(&d_xr, kD, "d_xr");
+        alloc_f(&d_xr_moe, kD, "d_xr_moe");
         alloc_f(&d_y, kD, "d_y");
         alloc_f(&d_qkv, 8192, "d_qkv");
         alloc_f(&d_z, 4096, "d_z");
@@ -430,29 +438,35 @@ struct MixRuntime {
             strata::q4lite::gpu::hc_inject(d_h, d_y, d_raw, 1, kHc, kD, stream);
 
             hc_read(L.hc_mlp);
+            strata::kernels::mix_fwht128_f32(d_x, d_xr, kD, stream);
+
+            // Fork shared expert onto stream2 in parallel with router + routed top-8 MoE on stream
+            (void)hipEventRecord(ev_fork, stream);
+            (void)hipStreamWaitEvent(stream2, ev_fork, 0);
+
+            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_gate.d_codes, L.moe.sh_gate.d_scale, d_xr, d_sh_g,
+                                               L.moe.sh_gate.N, L.moe.sh_gate.K, L.moe.sh_gate.bits,
+                                               L.moe.sh_gate.group_bf16, kMadA, kMadB, stream2);
+            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_up.d_codes, L.moe.sh_up.d_scale, d_xr, d_sh_u,
+                                               L.moe.sh_up.N, L.moe.sh_up.K, L.moe.sh_up.bits,
+                                               L.moe.sh_up.group_bf16, kMadA, kMadB, stream2);
+            strata::kernels::mix_swiglu_mul_f32(d_sh_g, d_sh_u, d_sh_a, kIShared, stream2);
+            strata::kernels::mix_fwht128_f32(d_sh_a, d_sh_ar, kIShared, stream2);
+            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_down.d_codes, L.moe.sh_down.d_scale, d_sh_ar, d_sh_y,
+                                               L.moe.sh_down.N, L.moe.sh_down.K, L.moe.sh_down.bits,
+                                               L.moe.sh_down.group_bf16, kMadA, kMadB, stream2);
+            (void)hipEventRecord(ev_join, stream2);
 
             strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
                                               kNExp, kD, kTopK, /*norm_topk=*/true, 1,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
 
             strata::kernels::mix_mad1_moe_topk_f32(L.d_gate_up_table, L.d_down_table,
-                                                   d_ridx, d_rw, d_x, d_xr, d_gu, d_hrot, d_moe_out,
+                                                   d_ridx, d_rw, /*d_x=*/nullptr, d_xr, d_gu, d_hrot, d_moe_out,
                                                    kTopK, kD, kIMoe, kMadA, kMadB, stream);
 
-            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_gate.d_codes, L.moe.sh_gate.d_scale, d_xr, d_sh_g,
-                                               L.moe.sh_gate.N, L.moe.sh_gate.K, L.moe.sh_gate.bits,
-                                               L.moe.sh_gate.group_bf16, kMadA, kMadB, stream);
-            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_up.d_codes, L.moe.sh_up.d_scale, d_xr, d_sh_u,
-                                               L.moe.sh_up.N, L.moe.sh_up.K, L.moe.sh_up.bits,
-                                               L.moe.sh_up.group_bf16, kMadA, kMadB, stream);
-            strata::kernels::mix_swiglu_mul_f32(d_sh_g, d_sh_u, d_sh_a, kIShared, stream);
-            strata::kernels::mix_fwht128_f32(d_sh_a, d_sh_ar, kIShared, stream);
-            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_down.d_codes, L.moe.sh_down.d_scale, d_sh_ar, d_sh_y,
-                                               L.moe.sh_down.N, L.moe.sh_down.K, L.moe.sh_down.bits,
-                                               L.moe.sh_down.group_bf16, kMadA, kMadB, stream);
-
-            strata::kernels::mix_moe_add_shared_f32(d_moe_out, d_sh_y, d_sg, d_y, kD, stream);
-            strata::q4lite::gpu::hc_inject(d_h, d_y, d_raw, 1, kHc, kD, stream);
+            (void)hipStreamWaitEvent(stream, ev_join, 0);
+            strata::kernels::mix_moe_add_shared_hc_inject_f32(d_h, d_moe_out, d_sh_y, d_sg, d_raw, kHc, kD, stream);
         }
 
         if (want_next) {
@@ -520,12 +534,15 @@ struct MixRuntime {
 
     ~MixRuntime() {
         if (decode_graph_exec) (void)hipGraphExecDestroy(decode_graph_exec);
+        if (ev_fork) (void)hipEventDestroy(ev_fork);
+        if (ev_join) (void)hipEventDestroy(ev_join);
+        if (stream2) (void)hipStreamDestroy(stream2);
         if (stream) (void)hipStreamDestroy(stream);
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
         freep(d_gdn_state_buf); freep(d_gdn_scratch_buf);
         freep(d_attn_state_buf); freep(d_attn_scratch_buf); freep(d_attn_dec_buf);
         freep(d_embed); freep(d_h); freep(d_hn); freep(d_t); freep(d_u); freep(d_raw);
-        freep(d_x); freep(d_xr); freep(d_y);
+        freep(d_x); freep(d_xr); freep(d_xr_moe); freep(d_y);
         freep(d_qkv); freep(d_z); freep(d_a); freep(d_b); freep(d_mix_out); freep(d_mix_rot);
         freep(d_k); freep(d_v); freep(d_ixqk);
         freep(d_rlog); freep(d_rw); freep(d_sg); freep(d_ridx); freep(d_rctr);

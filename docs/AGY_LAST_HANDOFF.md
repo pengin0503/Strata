@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-09T07:28:04+00:00`
+- **Timestamp (UTC)**: `2026-12-09T07:40:31+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `docs/reorganize-rx7800xt-blueprint`
-- **HEAD**: `7362254f7`
-- **Dirty Files**: `4`
+- **HEAD**: `43f8df4c5`
+- **Dirty Files**: `5`
 - **Recent Commits**:
+  - `43f8df4c5 perf(rx7800xt): fused BF16 HC + 32-bit u5 loads + 40L HIP Graph in strata-mix (42.5 -> 50.4 tok/s, 1-tok)`
   - `7362254f7 feat(rx7800xt): end-to-end native strata-mix text generation for Qwen4-35B-A3B-mix-s (100% VRAM, 1.5s load, 0-SSD)`
   - `9ac2f8efb feat(rx7800xt): add batched top-8 MIX1 MoE, i8 lm_head, and 40-layer elastic VRAM Mix1GpuModel`
   - `1d47af073 feat(rx7800xt): resolve PR #24 Gates 1-3 and add native gfx1101 MIX1 (mix-s) reader & Wave32 HIP kernel`
   - `bb4f1250f fix(agy-rules): change gfx1101-kernels.md frontmatter globs from YAML sequence to string and add regression test`
-  - `cdaa5c7f1 feat(agy): add autonomous real-hardware & upstream-CI autofix skill and gate runner (Wave 14)`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)

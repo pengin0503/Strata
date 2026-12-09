@@ -29,33 +29,44 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
 }
 
 __device__ __forceinline__ float mad1_decode_q(uint32_t state, uint32_t mad_a, uint32_t mad_b) {
-    const uint32_t p = (state & 0xFFFFFFu) * (mad_a & 0xFFFFFFu) + mad_b;
+    // RDNA 3 full-rate decode (zero quarter-rate 32-bit integer multiplies!):
+    // v_mad_u32_u24 + v_and_b32 + v_sad_u8(m, 0, -126) fuses the -126 bias into v_sad_u8!
+    const uint32_t p = __umul24(state, mad_a) + mad_b;
     const uint32_t m = p & 0x3F3F3F3Fu;
-    const int q = static_cast<int>((m * 0x01010101u) >> 24) - 126;
+    const int q = static_cast<int>(__builtin_amdgcn_sad_u8(m, 0u, static_cast<uint32_t>(-126)));
     return static_cast<float>(q);
 }
 
 template <int B>
 __device__ __forceinline__ uint32_t load_4codes(const uint8_t* __restrict__ blk_row_ptr, int lane) {
-    const uint32_t bit_pos = static_cast<uint32_t>(lane) * (4u * B);
-    const uint32_t byte_off = bit_pos >> 3;
-    const uint32_t bit_shift = bit_pos & 7u;
     if constexpr (B == 2) {
-        return static_cast<uint32_t>(blk_row_ptr[byte_off]);
+        // 32 bytes/row = 8 aligned uint32_t; 1 byte per lane (already coalesced).
+        return static_cast<uint32_t>(blk_row_ptr[lane]);
     } else if constexpr (B == 4) {
-        return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(blk_row_ptr + byte_off));
+        // 64 bytes/row = 32 aligned uint16_t (already coalesced).
+        return static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(blk_row_ptr)[lane]);
+    } else if constexpr (B == 3) {
+        // 48 bytes/row = 12 aligned uint32_t: 12 lanes issue 1 coalesced dword load, share via __shfl + alignbit.
+        const uint32_t w_raw = (lane < 12) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
+        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 12u;
+        const int wi = static_cast<int>(bit_pos >> 5);
+        const uint32_t sh = bit_pos & 31u;
+        const uint32_t w0 = __shfl(w_raw, wi, 32);
+        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
+        return __builtin_amdgcn_alignbit(w1, w0, sh);
     } else if constexpr (B == 5) {
-        // 5-bit codes: 20 bits per lane; read aligned 32-bit word(s) instead of 3 byte loads.
-        const uint32_t aligned = byte_off & ~3u;
-        const uint32_t sub = (byte_off & 3u) * 8u + bit_shift;
-        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(blk_row_ptr + aligned);
-        if (sub <= 12u) {
-            return w0 >> sub;
-        } else {
-            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(blk_row_ptr + aligned + 4u);
-            return (w0 >> sub) | (w1 << (32u - sub));
-        }
+        // 80 bytes/row = 20 aligned uint32_t: 20 lanes issue 1 coalesced dword load, zero branch divergence!
+        const uint32_t w_raw = (lane < 20) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
+        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 20u;
+        const int wi = static_cast<int>(bit_pos >> 5);
+        const uint32_t sh = bit_pos & 31u;
+        const uint32_t w0 = __shfl(w_raw, wi, 32);
+        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
+        return __builtin_amdgcn_alignbit(w1, w0, sh);
     } else {
+        const uint32_t bit_pos = static_cast<uint32_t>(lane) * (4u * B);
+        const uint32_t byte_off = bit_pos >> 3;
+        const uint32_t bit_shift = bit_pos & 7u;
         uint32_t word = static_cast<uint32_t>(blk_row_ptr[byte_off]) |
                         (static_cast<uint32_t>(blk_row_ptr[byte_off + 1]) << 8);
         return word >> bit_shift;
@@ -125,9 +136,9 @@ moe_swiglu_fwht128_kernel(const float* __restrict__ d_gu, float* __restrict__ d_
     reinterpret_cast<float4*>(d_h_rot + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] = out4;
 }
 
-// Reusable device helper: computes 16-row chunk [chunk_base..chunk_base+15] of mix.mad1 GEMV.
-template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES>
-__device__ __forceinline__ void mix_mad1_chunk16_device(
+// Reusable device helper: computes CHUNK_ROWS-row chunk [chunk_base..chunk_base+CHUNK_ROWS-1] of mix.mad1 GEMV.
+template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int CHUNK_ROWS = kChunkRows>
+__device__ __forceinline__ void mix_mad1_chunk_device(
     const uint8_t* __restrict__ codes,
     const void* __restrict__ scale_ptr,
     const float* __restrict__ x_rot,
@@ -135,7 +146,7 @@ __device__ __forceinline__ void mix_mad1_chunk16_device(
     int K,
     uint32_t mad_a,
     uint32_t mad_b,
-    float (&smem)[NUM_WAVES][kChunkRows],
+    float (&smem)[NUM_WAVES][CHUNK_ROWS],
     float& out_val,
     int tid) {
     const int run_base = (chunk_base / kRunRows) * kRunRows;
@@ -152,9 +163,9 @@ __device__ __forceinline__ void mix_mad1_chunk16_device(
     const float* f32_scale = GROUP_BF16_SCALE ? nullptr : static_cast<const float*>(scale_ptr);
     const uint16_t* bf16_scale = GROUP_BF16_SCALE ? static_cast<const uint16_t*>(scale_ptr) : nullptr;
 
-    float row_acc[kChunkRows];
+    float row_acc[CHUNK_ROWS];
 #pragma unroll
-    for (int r = 0; r < kChunkRows; ++r) row_acc[r] = 0.0f;
+    for (int r = 0; r < CHUNK_ROWS; ++r) row_acc[r] = 0.0f;
 
     for (int blk_k = wave_id; blk_k < nkb; blk_k += NUM_WAVES) {
         const size_t blk_byte_off = static_cast<size_t>(blk_k) * kBlkBytes;
@@ -174,7 +185,7 @@ __device__ __forceinline__ void mix_mad1_chunk16_device(
         }
 
 #pragma unroll
-        for (int r = 0; r < kChunkRows; ++r) {
+        for (int r = 0; r < CHUNK_ROWS; ++r) {
             const int row = chunk_base + r;
             const uint8_t* rp = codes + static_cast<size_t>(row) * row_bytes + blk_byte_off;
             const uint32_t c4 = load_4codes<B>(rp, lane);
@@ -189,27 +200,30 @@ __device__ __forceinline__ void mix_mad1_chunk16_device(
             acc = fmaf(mad1_decode_q(s2, mad_a, mad_b), x2, acc);
             acc = fmaf(mad1_decode_q(s3, mad_a, mad_b), x3, acc);
 
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc += __shfl_xor(acc, off, 32);
-            }
-
-            if (lane == 0) {
-                if constexpr (GROUP_BF16_SCALE) {
-                    acc *= bf16_to_f32(bf16_scale[static_cast<size_t>(row) * nkb + blk_k]);
-                }
+            // Deferred Wave32 reduction: multiply by group scale per-lane (uniform scalar load!)
+            // and defer __shfl_xor until after the entire K-block loop (2x-4x fewer shuffles!).
+            if constexpr (GROUP_BF16_SCALE) {
+                const float gs = bf16_to_f32(bf16_scale[static_cast<size_t>(row) * nkb + blk_k]);
+                row_acc[r] = fmaf(acc, gs, row_acc[r]);
+            } else {
                 row_acc[r] += acc;
             }
         }
     }
 
-    if (lane == 0) {
+    // Reduce across Wave32 ONCE per output row after all K-blocks are accumulated.
 #pragma unroll
-        for (int r = 0; r < kChunkRows; ++r) smem[wave_id][r] = row_acc[r];
+    for (int r = 0; r < CHUNK_ROWS; ++r) {
+        float acc = row_acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_xor(acc, off, 32);
+        }
+        if (lane == 0) smem[wave_id][r] = acc;
     }
     __syncthreads();
 
-    if (tid < kChunkRows) {
+    if (tid < CHUNK_ROWS) {
         float sum = 0.0f;
 #pragma unroll
         for (int w = 0; w < NUM_WAVES; ++w) sum += smem[w][tid];
@@ -221,6 +235,22 @@ __device__ __forceinline__ void mix_mad1_chunk16_device(
 }
 
 template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES>
+__device__ __forceinline__ void mix_mad1_chunk16_device(
+    const uint8_t* __restrict__ codes,
+    const void* __restrict__ scale_ptr,
+    const float* __restrict__ x_rot,
+    int chunk_base,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    float (&smem)[NUM_WAVES][kChunkRows],
+    float& out_val,
+    int tid) {
+    mix_mad1_chunk_device<B, GROUP_BF16_SCALE, NUM_WAVES, kChunkRows>(
+        codes, scale_ptr, x_rot, chunk_base, K, mad_a, mad_b, smem, out_val, tid);
+}
+
+template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int CHUNK_ROWS = kChunkRows>
 __global__ void __launch_bounds__(NUM_WAVES * 32)
 mix_mad1_gemv_v2_kernel(
     const uint8_t* __restrict__ codes,
@@ -230,17 +260,17 @@ mix_mad1_gemv_v2_kernel(
     int K,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[NUM_WAVES][kChunkRows];
-    const int chunk_base = blockIdx.x * kChunkRows;
+    __shared__ float smem[NUM_WAVES][CHUNK_ROWS];
+    const int chunk_base = blockIdx.x * CHUNK_ROWS;
     const int tid = threadIdx.x;
     float val = 0.0f;
-    mix_mad1_chunk16_device<B, GROUP_BF16_SCALE, NUM_WAVES>(
+    mix_mad1_chunk_device<B, GROUP_BF16_SCALE, NUM_WAVES, CHUNK_ROWS>(
         codes, scale_ptr, x_rot, chunk_base, K, mad_a, mad_b, smem, val, tid);
-    if (tid < kChunkRows) y[chunk_base + tid] = val;
+    if (tid < CHUNK_ROWS) y[chunk_base + tid] = val;
 }
 
 // Batched top-K heterogeneous-bitwidth gate_up kernel:
-// Grid: (2*n_ff / 16, top_k), Block: 256 threads (8 Wave32s).
+// Grid: (2*n_ff / 16, top_k), Block: 256 threads (8 Wave32s for max K-block latency hiding).
 __global__ void __launch_bounds__(256)
 moe_batched_gate_up_kernel(
     const Mix1ExpertDesc* __restrict__ table,
@@ -357,15 +387,14 @@ mix_i8_bf16g_gemv_kernel(
         acc = fmaf(static_cast<float>(c2), xv.z, acc);
         acc = fmaf(static_cast<float>(c3), xv.w, acc);
 
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            acc += __shfl_xor(acc, off, 32);
-        }
-        if (lane == 0) {
-            sum = fmaf(acc, bf16_to_f32(row_s[blk]), sum);
-        }
+        // Deferred Wave32 reduction: multiply by uniform block scale per-lane (16x fewer shuffles!)
+        sum = fmaf(acc, bf16_to_f32(row_s[blk]), sum);
     }
 
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor(sum, off, 32);
+    }
     if (lane == 0) {
         y[row] = sum;
     }
@@ -552,21 +581,65 @@ __global__ void mix_moe_add_shared_kernel(
     int n) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float s = 1.0f / (1.0f + expf(-sg[0]));
+    const float s = 1.0f / (1.0f + __expf(-sg[0]));
     y[i] = routed[i] + s * shared[i];
+}
+
+__global__ void __launch_bounds__(256)
+mix_moe_add_shared_hc_inject_kernel(
+    float* __restrict__ h,
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ raw,
+    int hc,
+    int D) {
+    const int d4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int D4 = D >> 2;
+    if (d4 >= D4) return;
+    const float s = 1.0f / (1.0f + __expf(-sg[0]));
+    const float4 rv = reinterpret_cast<const float4*>(routed)[d4];
+    const float4 sv = reinterpret_cast<const float4*>(shared)[d4];
+    const float y0 = rv.x + s * sv.x;
+    const float y1 = rv.y + s * sv.y;
+    const float y2 = rv.z + s * sv.z;
+    const float y3 = rv.w + s * sv.w;
+    float4* h4 = reinterpret_cast<float4*>(h);
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float w = 2.0f / (1.0f + __expf(-raw[c] * inv_hc));
+        const size_t idx = static_cast<size_t>(c) * D4 + d4;
+        float4 hv = h4[idx];
+        hv.x = fmaf(y0, w, hv.x);
+        hv.y = fmaf(y1, w, hv.y);
+        hv.z = fmaf(y2, w, hv.z);
+        hv.w = fmaf(y3, w, hv.w);
+        h4[idx] = hv;
+    }
 }
 
 template <int B, bool GROUP_BF16_SCALE>
 void launch_v2(
     const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
     int N, int K, uint32_t mad_a, uint32_t mad_b, hipStream_t s) {
-    const dim3 grid(static_cast<unsigned>(N / kChunkRows));
     const int nkb = K / kBlockK;
+    if (N <= 1024 && (N & 7) == 0) {
+        const dim3 grid(static_cast<unsigned>(N / 8));
+        if (nkb <= 4) {
+            hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 4, 8>), grid, dim3(4 * 32), 0, s,
+                               d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
+        } else {
+            hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 8, 8>), grid, dim3(8 * 32), 0, s,
+                               d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
+        }
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>(N / kChunkRows));
     if (nkb <= 4) {
-        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 4>), grid, dim3(4 * 32), 0, s,
+        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 4, kChunkRows>), grid, dim3(4 * 32), 0, s,
                            d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
     } else {
-        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 8>), grid, dim3(8 * 32), 0, s,
+        hipLaunchKernelGGL((mix_mad1_gemv_v2_kernel<B, GROUP_BF16_SCALE, 8, kChunkRows>), grid, dim3(8 * 32), 0, s,
                            d_codes, d_scale, d_x_rot, d_y, K, mad_a, mad_b);
     }
 }
@@ -635,15 +708,17 @@ void mix_mad1_moe_topk_f32(
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int n_gu = 2 * n_ff;
 
-    // 1. FWHT128(x) once for all top_k experts
-    hipLaunchKernelGGL(
-        fwht128_vec_kernel,
-        dim3(static_cast<unsigned>(n_embd / kBlockK)),
-        dim3(32),
-        0, s,
-        d_x, d_x_rot);
+    // 1. FWHT128(x) once for all top_k experts (skipped when d_x == nullptr, meaning d_x_rot is pre-rotated)
+    if (d_x != nullptr) {
+        hipLaunchKernelGGL(
+            fwht128_vec_kernel,
+            dim3(static_cast<unsigned>(n_embd / kBlockK)),
+            dim3(32),
+            0, s,
+            d_x, d_x_rot);
+    }
 
-    // 2. Batched top-K gate_up (heterogeneous u2/u3/u4 in one launch)
+    // 2. Batched top-K gate_up (heterogeneous u2/u3/u4 in one launch, 8 Wave32s/block)
     hipLaunchKernelGGL(
         moe_batched_gate_up_kernel,
         dim3(static_cast<unsigned>(n_gu / kChunkRows), static_cast<unsigned>(top_k)),
@@ -724,6 +799,22 @@ void mix_moe_add_shared_f32(
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((n + 255) / 256));
     hipLaunchKernelGGL(mix_moe_add_shared_kernel, grid, dim3(256), 0, s, d_routed, d_shared, d_sg, d_y, n);
+}
+
+void mix_moe_add_shared_hc_inject_f32(
+    float* d_h,
+    const float* d_routed,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int hc,
+    int D,
+    void* stream) {
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int D4 = D >> 2;
+    const dim3 grid(static_cast<unsigned>((D4 + 255) / 256));
+    hipLaunchKernelGGL(mix_moe_add_shared_hc_inject_kernel, grid, dim3(256), 0, s,
+                       d_h, d_routed, d_shared, d_sg, d_raw, hc, D);
 }
 
 void mix_hc_down_inject_bf16_f32(

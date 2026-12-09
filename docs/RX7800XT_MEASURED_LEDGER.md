@@ -315,4 +315,11 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
       - **Code (Eager `--graph 0`)**: **`48.02 tok/s`** (`20.82 ms/tok`, +13.1%, bit-identical output).
       - **Code (HIP Graph `--graph 1`)**: **`50.40 tok/s`** (`19.84 ms/tok`, **+18.7%**, bit-identical output, `0-SSD PASS`).
       - **Japanese (HIP Graph `--graph 1`)**: **`50.02 tok/s`** (`19.99 ms/tok`, **+18.8%**, `0-SSD PASS`).
-    - **Next Optimization Targets (`50 tok/s → 65+ tok/s → 130+ tok/s`)**: (1) `u5` dense GEMV 8-row/LDS optimization (`7.5 ms → ~3.5 ms/tok`), (2) MTP speculative decoding (`Qwen4-35B-A3B-MTP.strata`, 358 MiB, fits easily in `3.5 GiB` free VRAM) + `T=4` batched `mix.mad1` verify kernel.
+    - **Wave 2 RDNA 3 Microarchitecture Optimization (Single-Token, No MTP)**:
+      - Eliminated quarter-rate 32-bit integer multiplies (`v_mul_lo_u32`) in `mad1_decode_q` via full-rate RDNA 3 **`__umul24` (`v_mad_u32_u24`) + `__builtin_amdgcn_sad_u8(m, 0, -126)`** (fuses `-126` bias directly into `v_sad_u8`).
+      - Replaced divergent `u5`/`u3` loads with branch-free coalesced 20-lane/12-lane `uint32_t` loads + `__shfl` + `__builtin_amdgcn_alignbit`.
+      - Deferred Wave32 `__shfl_xor` reductions out of the K-block loop in both `mix.mad1` and `lm_head` (`lm_head` jumped **`1.460 ms → 0.899 ms` = `548 GB/s`, 88% of RX 7800 XT peak GDDR6 bandwidth!**).
+      - Added 8-row chunk path for `N <= 1024` (saturating all 60 CUs), dual-stream `stream2` shared/MoE overlap inside HIP Graph, fused `mix_moe_add_shared_hc_inject_f32`, and removed duplicate MoE FWHT.
+      - **Code (`--graph 1`, 160 tok)**: **`62.54 tok/s`** (`15.99 ms/tok`, **+47.3%** over baseline, bit-identical, `0-SSD PASS`).
+      - **Japanese (`--graph 1`, 160 tok)**: **`63.09 tok/s`** (`15.85 ms/tok`, **+49.9%** over baseline, bit-identical, `0-SSD PASS`).
+    - **Next Stage (Wave 3 — MTP Speculative Decoding `--spec 3`)**: Load `Qwen4-35B-A3B-MTP.strata` (358 MiB, fits in `3.5 GiB` free VRAM) + add `T=4` batched `mix.mad1` verify kernel to push `63 tok/s → 130–165+ tok/s`.
