@@ -4,7 +4,7 @@
 **Motherboard**: **ASUS TUF GAMING B650-PLUS WIFI** (Socket AM5, AMD B650, UEFI AMI BIOS)  
 **CPU / iGPU**: AMD Ryzen 7 9700X (integrated Radeon Graphics `gfx1036`, 2 CUs)  
 **dGPU (Compute Target)**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB VRAM)  
-**Goal**: Move the DisplayPort monitor cable from the RX 7800 XT to the motherboard rear **DisplayPort 1.4** port so Ubuntu 24.04.5 LTS drives the desktop on the 9700X iGPU and dedicates **`15872 MiB` (`15.50 GiB`)** of headless VRAM to Strata on the RX 7800 XT.
+**Confirmed Operating Policy**: Permanent motherboard **DisplayPort 1.4** wiring (no PC gaming currently planned) + Ubuntu 24.04.5 LTS default workspace `~/Strata`, dedicating **`15872 MiB` (`15.50 GiB`)** of headless VRAM to Strata on the RX 7800 XT.
 
 ---
 
@@ -12,7 +12,7 @@
 
 According to the official ASUS TUF GAMING B650-PLUS WIFI specifications ([Tech Specs](https://www.asus.com/motherboards-components/motherboards/tuf-gaming/tuf-gaming-b650-plus-wifi/techspec/)), the rear I/O panel provides:
 
-- **1 x DisplayPort 1.4** (supports up to 8K@60Hz) — **recommended port for your DP cable swap**
+- **1 x DisplayPort 1.4** (supports up to 8K@60Hz) — **recommended permanent port for your DP cable**
 - **1 x HDMI 2.1** (supports up to 4K@60Hz)
 
 ### Safe Physical Swap Sequence
@@ -49,20 +49,22 @@ On ASUS AM5 B650 boards, installing a discrete GPU (RX 7800 XT) can auto-disable
 
 ## 3. Dual-Boot Impact (Windows 11 vs. Ubuntu 24.04.5 LTS)
 
-| OS | Behavior with DP on Motherboard (9700X iGPU) | Recommended Strata Cap | Notes |
+| OS | Behavior with Permanent DP on Motherboard (9700X iGPU) | Recommended Strata Cap | Notes |
 | :--- | :--- | :---: | :--- |
-| **Ubuntu 24.04.5 LTS (ROCm 10.2)** | Desktop renders on 9700X iGPU; RX 7800 XT is **100% headless compute** | **`15872 MiB` (`15.50 GiB`)** | Preferred Day-1 target (`[Linux-ROCm10.2-headless]`) |
-| **Windows 11 (WDDM)** | Desktop renders on iGPU; WDDM still handles dGPU compute/games via GPU preference | **`14848 MiB` (`14.50 GiB`)** | Keep Win11 WDDM safe cap unchanged; if gaming on Win11, you can either use Windows Hybrid Graphics or swap the DP cable back to the RX 7800 XT |
+| **Ubuntu 24.04.5 LTS (ROCm 10.2)** | Desktop renders on 9700X iGPU; RX 7800 XT is **100% headless compute** | **`15872 MiB` (`15.50 GiB`)** | Preferred permanent Day-1 target (`[Linux-ROCm10.2-headless]`, `~/Strata`) |
+| **Windows 11 (WDDM)** | Desktop renders on iGPU; no cable swap needed for everyday use | **`14848 MiB` (`14.50 GiB`)** | Keep Win11 WDDM safe cap unchanged; if gaming resumes later, move DP back to RX 7800 XT or use Win11 GPU preference |
 
 > **Important**: Never cross-apply `15872 MiB` to Windows 11 WDDM, and never benchmark Ubuntu headless under `14848 MiB` unless running a controlled A/B baseline.
 
 ---
 
-## 4. Ubuntu 24.04.5 LTS Post-Swap Verification
+## 4. Ubuntu 24.04.5 LTS Post-Swap Verification (`~/Strata`)
 
 After booting into Ubuntu 24.04.5 LTS, verify that the RX 7800 XT (`gfx1101`) is detected as a headless compute device with zero display allocations:
 
 ```bash
+cd ~/Strata
+
 # 1. Confirm ROCm 10.2 environment and Agent 2 = gfx1101
 bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 
@@ -86,4 +88,4 @@ Expected result from `tools/DETECT-GFX1101-HEADLESS-LINUX.sh`:
 
 - **Black screen on motherboard DP after swapping**: Power off, move DP back to RX 7800 XT once, enter BIOS (`Del`), set `Integrated Graphics = Force`, `UMA Frame Buffer Size = 512M`, `Primary Video Device = IGFX Video`, press `F10`, power off, then move DP to the motherboard DisplayPort 1.4 port.
 - **Ubuntu picks RX 7800 XT for GNOME/Wayland anyway**: Verify `Primary Video Device = IGFX Video` in BIOS and check `lspci -nn | grep -E "VGA|Display"`. Ensure no dummy plug or secondary cable is attached to the RX 7800 XT.
-- **Cross-Reference**: See [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) and [`NEXT_ACTION.md`](NEXT_ACTION.md).
+- **Cross-Reference**: See [`RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md`](RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md), [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), and [`NEXT_ACTION.md`](NEXT_ACTION.md).
