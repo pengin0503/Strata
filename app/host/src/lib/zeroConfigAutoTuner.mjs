@@ -213,6 +213,52 @@ export function computeZeroConfigAutoTune({
     nUbatch: batch.nUbatch,
     draftN: draft.draftN,
     ewmaAcceptanceRate: draft.ewmaAcceptanceRate,
+    isOverridden: false,
+  };
+}
+
+/**
+ * Applies optional manual overrides from the desktop context-ring popover
+ * while enforcing Dual-OS 0-SSD ceilings and safe parameter bounds.
+ */
+export function applyManualAutoTuneOverrides(autoTune, overrides = null) {
+  if (!overrides || typeof overrides !== "object") {
+    return { ...autoTune, isOverridden: false };
+  }
+
+  const profileId =
+    overrides.osProfile && OS_PROFILES[overrides.osProfile]
+      ? overrides.osProfile
+      : autoTune.osProfile;
+  const profile = OS_PROFILES[profileId] ?? OS_PROFILES.ubuntu_2404_headless;
+
+  const hasTemp = overrides.temperature !== undefined && overrides.temperature !== null;
+  const hasCtx = overrides.nCtx !== undefined && overrides.nCtx !== null;
+  const hasDraft = overrides.draftN !== undefined && overrides.draftN !== null;
+  const hasProfile = Boolean(overrides.osProfile && OS_PROFILES[overrides.osProfile]);
+
+  const temperature = hasTemp
+    ? Number(Math.min(2, Math.max(0, Number(overrides.temperature))).toFixed(2))
+    : autoTune.temperature;
+
+  const requestedCtx = hasCtx ? Math.floor(Number(overrides.nCtx)) : autoTune.nCtx;
+  const nCtx = Math.min(profile.maxCtxTokens, Math.max(CONTEXT_TIERS[0], requestedCtx));
+
+  const draftN = hasDraft
+    ? Math.min(6, Math.max(0, Math.round(Number(overrides.draftN))))
+    : autoTune.draftN;
+
+  const isOverridden = hasTemp || hasCtx || hasDraft || hasProfile;
+
+  return {
+    ...autoTune,
+    osProfile: profile.id,
+    vramBudgetMib: profile.vramBudgetMib,
+    maxCtx: profile.maxCtxTokens,
+    temperature,
+    nCtx,
+    draftN,
+    isOverridden,
   };
 }
 
@@ -248,8 +294,9 @@ export function computeContextRingState({
   const temp = (autoTune?.temperature ?? 0.6).toFixed(2);
   const draftN = autoTune?.draftN ?? 4;
   const zeroSsdTag = autoTune?.zeroSsdGuaranteed === false ? "SSD-Guard" : "0-SSD";
+  const modePrefix = autoTune?.isOverridden ? "Manual" : "Auto";
 
-  const tooltipText = `Auto: ${intentLabel} | T=${temp} | ${percent}% (${tierLabel}) | MTP n=${draftN} | ${zeroSsdTag}`;
+  const tooltipText = `${modePrefix}: ${intentLabel} | T=${temp} | ${percent}% (${tierLabel}) | MTP n=${draftN} | ${zeroSsdTag}`;
   const ariaLabel = `Context usage ${percent} percent, window ${tierLabel}, ${intentLabel} profile`;
 
   return {
