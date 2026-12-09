@@ -454,7 +454,7 @@ export function Rx7800XtDrawer({
               <section aria-label={ja.ultraSectionTitle}>
                 <Panel pad>
                   <div className="row row--between" style={{ gap: 8, flexWrap: 'wrap' }}>
-                    <PanelHead title={ja.ultraSectionTitle} sub={ja.ultraSectionSub} icon="sparkles" />
+                    <PanelHead title={ja.ultraSectionTitle} sub={ja.ultraSectionSub} icon="bolt" />
                     <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                       <Pill tone={ultraLevelTone(ultraOverallLevel)} dot>{ultraScoreBadgeText}</Pill>
                       <Pill tone={ultraZeroSsdOk ? 'accent' : 'danger'}>
@@ -512,7 +512,7 @@ export function Rx7800XtDrawer({
               </section>
               <section aria-label={ja.rollbackTitle}>
                 <Panel pad>
-                  <PanelHead title={ja.rollbackTitle} sub={ja.rollbackSub} icon="rotate-ccw" />
+                  <PanelHead title={ja.rollbackTitle} sub={ja.rollbackSub} icon="refresh" />
                   <div style={{ marginTop: 10 }}>
                     <Btn
                       disabled={busy}
@@ -590,7 +590,7 @@ export function Rx7800XtDrawer({
               </section>
               <section aria-label={ja.addonsTitle}>
                 <Panel pad>
-                  <PanelHead title={ja.addonsTitle} sub={ja.addonsSub} icon="sparkles" />
+                  <PanelHead title={ja.addonsTitle} sub={ja.addonsSub} icon="bolt" />
                   <div className="row" style={{ gap: 8, marginTop: 10 }}>
                     <Btn size="sm" variant="primary" disabled={busy} aria-busy={busy} aria-label={ja.voiceStart} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/start', {}); }, ja.voiceStart)}>{ja.voiceStart}</Btn>
                     <Btn size="sm" disabled={busy} aria-busy={busy} aria-label={ja.voiceBargeIn} onClick={() => void runAction(async () => { await api.post('/api/rx7800xt/voice/barge-in', {}); }, ja.voiceBargeIn)}>{ja.voiceBargeIn}</Btn>
