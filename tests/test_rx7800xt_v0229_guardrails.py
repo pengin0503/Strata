@@ -28,7 +28,12 @@ sys.path.insert(0, str(ROOT / "terminal"))
 
 import strata_guard as SG  # noqa: E402
 import strata_tune as TUNE  # noqa: E402
-from serve.frontend import OutputParser  # noqa: E402
+_SERVE_IMPORT_ERROR: ModuleNotFoundError | None = None
+try:
+    from serve.frontend import OutputParser  # noqa: E402
+except ModuleNotFoundError as exc:
+    OutputParser = None  # type: ignore[assignment]
+    _SERVE_IMPORT_ERROR = exc
 
 GOOD_V0229_ENV = {
     "STRATA_HC_Q8": "0",
@@ -48,6 +53,8 @@ BASE_Q4_LITE_ARGS = [
 
 
 def _feed_chunks(text: str, chunks: list[str]) -> tuple[str, str]:
+    if OutputParser is None:
+        raise unittest.SkipTest(f"Optional serve dependency unavailable: {_SERVE_IMPORT_ERROR}")
     parser = OutputParser(thinking=True)
     content, reasoning = [], []
     for ch in chunks:

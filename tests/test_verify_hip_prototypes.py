@@ -234,7 +234,8 @@ namespace strata {
         self.assertEqual(data_missing["directory_violations"][0]["code"], "DIRECTORY_NOT_FOUND")
 
     def test_all_9_round31_prototypes_batch_with_require_all_9(self) -> None:
-        for filename, macro in vhp.ROUND31_PROTOTYPES.items():
+        for filename, spec in vhp.ROUND31_PROTOTYPES.items():
+            macro = spec.guard_macro if hasattr(spec, "guard_macro") else str(spec)
             stub = (
                 "#pragma once\n"
                 f"#ifndef {macro}\n"

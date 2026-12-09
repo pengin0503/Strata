@@ -14,17 +14,25 @@ _TERMINAL_DIR = str(Path(__file__).resolve().parents[1] / "terminal")
 if _TERMINAL_DIR not in sys.path:
     sys.path.insert(0, _TERMINAL_DIR)
 
-from serve.server_parts.core import (  # noqa: E402
-    THINKING_BUDGET_V2_ENV,
-    ThinkSplit,
-    create_thinking_budget_v2_controller,
-    request_timings,
-    think_split_metrics,
-    thinking_budget_v2_enabled,
-    thinking_budget_v2_summary,
+_SERVE_IMPORT_ERROR: ModuleNotFoundError | None = None
+try:
+    from serve.server_parts.core import (  # noqa: E402
+        THINKING_BUDGET_V2_ENV,
+        ThinkSplit,
+        create_thinking_budget_v2_controller,
+        request_timings,
+        think_split_metrics,
+        thinking_budget_v2_enabled,
+        thinking_budget_v2_summary,
+    )
+except ModuleNotFoundError as exc:
+    _SERVE_IMPORT_ERROR = exc
+
+
+@unittest.skipIf(
+    _SERVE_IMPORT_ERROR is not None,
+    f"Optional serve dependency unavailable: {_SERVE_IMPORT_ERROR}",
 )
-
-
 class CoreThinkingBudgetV2WiringTests(unittest.TestCase):
     def test_default_off_zero_overhead_and_parity(self):
         env_off = {THINKING_BUDGET_V2_ENV: "0"}
