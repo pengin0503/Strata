@@ -1,28 +1,72 @@
 ---
 name: log-result
-description: Persist measured benchmark wins or failures to docs/RX7800XT_MEASURED_LEDGER.md, refresh docs/NEXT_ACTION.md, and push cleanly on Windows 11.
+description: Record every measured Strata RX 7800 XT benchmark win, neutral result, regression, or dead end across Dual-OS (Ubuntu 24.04.5 LTS and Windows 11), refresh zero-history handoff state, run hardware-free CI, and push safely.
 ---
 
-# Session Persistence & Git Push Procedure
+# Log Measured Result (Dual-OS: Ubuntu 24.04.5 LTS + Windows 11)
 
-Use this at the end of a benchmark or optimization cycle so the next chat inherits every measured win and dead end.
+Use this skill immediately after any benchmark, KLD gate check, or optimization experiment on `pengin0503/Strata` so zero-history `agy` sessions never lose verified data or conflate OS profiles.
 
-## 1. Update Ledger (`docs/RX7800XT_MEASURED_LEDGER.md`)
-- Record both **wins** and **confirmed failures/regressions** with:
-  - Date, model/stack, exact flags, context length
-  - Measured `tok/s`, `wait for rings` / `pool` ms, VRAM MiB, and KLD/needle status
-  - Clear verdict (`Adopted opt-in`, `Keep OFF`, or `Reverted`)
+## Strict OS-Tagging Rule
 
-## 2. Refresh Active State (`docs/NEXT_ACTION.md`)
-- Update **Current Records**, **Recommended Opt-In Flags** (if a new flag won), and the **Next Action Queue**.
-- Do **not** edit `AGENTS.md` for routine score updates (keeping `AGENTS.md` static preserves prompt caching).
+Every entry appended to `docs/RX7800XT_MEASURED_LEDGER.md` **MUST** include exactly one OS profile tag:
 
-## 3. Commit & Push on Windows 11
-Use OpenSSL SSL backend to avoid Windows schannel `SEC_E_UNTRUSTED_ROOT (0x80090325)`:
+- `[Linux-ROCm10.2-display]` — Ubuntu 24.04.5 LTS with active desktop/display compositor
+- `[Linux-ROCm10.2-headless]` — Ubuntu 24.04.5 LTS headless / no display compositor
+- `[Win11-WDDM-ROCm10.2]` — Windows 11 WDDM ROCm 10.2 stack
 
-```powershell
-git status -s
-git add docs/RX7800XT_MEASURED_LEDGER.md docs/NEXT_ACTION.md
-git commit -m "docs(ledger): log <short summary of measured result>"
-git -c http.sslBackend=openssl push origin rx7800xt-opt
+**NEVER conflate OS numbers.** A/B deltas (`baseline` vs `candidate`) must share the exact same OS tag. Never compare a Linux KFD measurement against a Win11 WDDM baseline (or display against headless) to claim a speedup or regression.
+
+## Required Workflow
+
+### 1. Append Entry to `docs/RX7800XT_MEASURED_LEDGER.md`
+Record all of the following fields concisely:
+- **Date & OS Tag**: `YYYY-MM-DD` + `[Linux-ROCm10.2-display]` / `[Linux-ROCm10.2-headless]` / `[Win11-WDDM-ROCm10.2]`
+- **Branch & Commit**: current branch + short SHA
+- **Experiment**: kernel / env flag / technique tested + exact model/quant
+- **A/B Metrics**: same-OS baseline vs candidate (`pp` tok/s, `tg` tok/s, VRAM / 0-SSD status, and KLD/quality gate result if run)
+- **Verdict & Scope**: `WIN`, `NEUTRAL`, `REGRESSION`, or `DEAD-END`
+  - For `REGRESSION` or `DEAD-END`, explicitly label scope as **`OS-agnostic (permanent)`** or **`OS-specific (<OS tag> only)`** so `dead-end-audit` knows whether cross-OS A/B re-testing is valid.
+
+### 2. Update `docs/NEXT_ACTION.md`
+- Remove or mark complete the experiment you just logged.
+- Update the current best verified baseline for the relevant OS tag without overwriting the other OS's baseline.
+- State the single next concrete action and target branch.
+
+### 3. Regenerate the Zero-History Handoff Pack
+Run immediately after updating the ledger and `docs/NEXT_ACTION.md`:
+```bash
+python3 tools/agy_context_pack.py --write-handoff
 ```
+This guarantees the next zero-history chat boots with the exact latest measured state.
+
+### 4. Run Hardware-Free Pre-Commit CI
+Run before staging or committing any changes:
+```bash
+python3 tools/ci_hardware_free_all.py --quick
+```
+Fix any failures before committing. Do not commit on a red quick-CI run.
+
+### 5. Commit and Push (Dual-OS)
+Check the active branch first (`git branch --show-current`):
+- **Primary optimization branch**: `rx7800xt-opt`
+- **Active stacked PR #24**: `docs/reorganize-rx7800xt-blueprint`
+
+Commit only the intended ledger, handoff, and code files with an OS-tagged summary message, then push using the OS-appropriate command:
+
+- **Ubuntu 24.04.5 LTS (Linux)**:
+  ```bash
+  git push origin <branch>
+  ```
+- **Windows 11** (OpenSSL backend required):
+  ```powershell
+  git -c http.sslBackend=openssl push origin <branch>
+  ```
+
+## Completion Gate
+Do not mark the task done until all 5 checks pass:
+- [ ] `docs/RX7800XT_MEASURED_LEDGER.md` updated with exact OS tag and scope
+- [ ] `docs/NEXT_ACTION.md` updated with next step
+- [ ] `python3 tools/agy_context_pack.py --write-handoff` executed cleanly
+- [ ] `python3 tools/ci_hardware_free_all.py --quick` passed (exit 0)
+- [ ] Committed and pushed to the intended branch (`rx7800xt-opt` or stacked PR #24 `docs/reorganize-rx7800xt-blueprint`)
