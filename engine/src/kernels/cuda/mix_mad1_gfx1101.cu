@@ -2711,6 +2711,111 @@ mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, 
     reinterpret_cast<uint2*>(out)[i] = make_uint2(f32x2_to_f16x2(v.x, v.y), f32x2_to_f16x2(v.z, v.w));
 }
 
+// Native RDNA 3 (gfx1101) WMMA FP16 GEMM: Y[M, N] = X[M, K] * W[N, K]^T.
+// Block tile: BM=64 (tokens), BN=64 (N), BK=32 (K); 4 Wave32s (128 threads), each wave computes 32x32 (2x2 WMMA tiles).
+typedef _Float16 mix_h16 __attribute__((ext_vector_type(16)));
+typedef float mix_f8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ mix_h16 mix_wmma_ld16(const uint16_t* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
+    const uint4 ab[2] = {a, b};
+    return __builtin_bit_cast(mix_h16, ab);
+}
+
+__global__ void __launch_bounds__(128)
+mix_f16_wmma_gemm_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K) {
+    constexpr int BM = 64, BN = 64, BK = 32, PAD = 8;
+    constexpr int STRIDE = BK + PAD;  // 40 halfs = 80 bytes (16-byte aligned, bank-conflict-free)
+    __shared__ __align__(16) uint16_t sX[BM][STRIDE];
+    __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int sub = lane & 15;      // 0..15
+    const int half = lane >> 4;     // 0 or 1
+
+    const int wm = wave_id >> 1;    // 0 or 1 (covers 32 rows of M)
+    const int wn = wave_id & 1;     // 0 or 1 (covers 32 cols of N)
+
+    mix_f8 acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    // Loader mapping: 128 threads load 64x32 = 2048 halfs = 256 uint4s -> 2 uint4 loads/thread per matrix
+    const int ld_col = (tid & 3) * 8;      // 0, 8, 16, 24
+    const int ld_row0 = tid >> 2;          // 0..31
+    const int ld_row1 = ld_row0 + 32;      // 32..63
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int gm0 = m0 + ld_row0;
+        const int gm1 = m0 + ld_row1;
+        *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
+            (gm0 < M) ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
+            (gm1 < M) ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+
+        const int gn0 = n0 + ld_row0;
+        const int gn1 = n0 + ld_row1;
+        *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
+            (gn0 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
+            (gn1 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
+
+        __syncthreads();
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const mix_h16 a0 = mix_wmma_ld16(&sX[wm * 32 + sub][kk]);
+            const mix_h16 a1 = mix_wmma_ld16(&sX[wm * 32 + 16 + sub][kk]);
+            const mix_h16 b0 = mix_wmma_ld16(&sW[wn * 32 + sub][kk]);
+            const mix_h16 b1 = mix_wmma_ld16(&sW[wn * 32 + 16 + sub][kk]);
+
+            // Note: on gfx11 WMMA, c[2*v + half, sub] = sum_k a_lane[sub, k] * b_lane[col, k].
+            // Wait: in v_wmma_f32_16x16x16_f16_w32(A, B, C), A's row = (2*v + half) and B's col = sub!
+            // Specifically: lane l provides A[l & 15, 0..15] and B[l & 15, 0..15], and produces C[row = 2*v + (l>>4), col = l & 15].
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+        }
+#endif
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int col = n0 + wn * 32 + ni * 16 + sub;
+            if (col < N) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int row = m0 + wm * 32 + mi * 16 + 2 * v + half;
+                    if (row < M) {
+                        Y[static_cast<size_t>(row) * N + col] = acc[mi][ni][v];
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256)
 mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int n4) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2823,6 +2928,25 @@ void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream)
         dim3(256),
         0, s,
         d_in, d_out, n4);
+}
+
+void mix_f16_wmma_gemm_f32(
+    const uint16_t* d_x_f16,
+    const uint16_t* d_w_f16,
+    float* d_y_f32,
+    int M,
+    int N,
+    int K,
+    void* stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
+    hipLaunchKernelGGL(
+        mix_f16_wmma_gemm_kernel,
+        grid,
+        dim3(128),
+        0, s,
+        d_x_f16, d_w_f16, d_y_f32, M, N, K);
 }
 
 void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream) {

@@ -345,6 +345,17 @@ void mix_mad1_dequant_to_f16_f32(
 /// Convert float32 buffer [n] to FP16 [n] (round-to-nearest-even).
 void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream);
 
+/// Native RDNA 3 (gfx1101) WMMA FP16->FP32 GEMM: Y[M, N] = X[M, K] * W[N, K]^T (all row-major, N%64==0, K%32==0).
+/// Uses __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 directly (avoids rocBLAS non-WMMA fallback on gfx1101).
+void mix_f16_wmma_gemm_f32(
+    const uint16_t* d_x_f16,
+    const uint16_t* d_w_f16,
+    float* d_y_f32,
+    int M,
+    int N,
+    int K,
+    void* stream);
+
 /// Convert BF16 buffer [n] to FP16 [n] for WMMA GEMM.
 void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream);
 

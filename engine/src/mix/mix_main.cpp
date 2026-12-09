@@ -256,8 +256,11 @@ struct MixRuntime {
         check_hip(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "ev_fork");
         check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
 
-        // Reserve enough VRAM for GDN/QSA states + KV cache + activations (+ MTP if enabled)
-        model.load(mix_path, cap_mib, /*kv_reserve_mib=*/enable_spec ? 1600 : 1024);
+        // Reserve enough VRAM for GDN/QSA states + KV cache + prefill scratch (+ MTP if enabled).
+        // Scales automatically with max_ctx so 32K stays 100% VRAM resident while 96K/192K elastically fit without OOM.
+        const uint64_t kv_res_mib = static_cast<uint64_t>(enable_spec ? 1200 : 700) +
+                                    static_cast<uint64_t>(max_ctx / 1024) * 32ULL;
+        model.load(mix_path, cap_mib, kv_res_mib);
 
         if (!ple_path.empty()) {
             std::string err;
@@ -894,6 +897,10 @@ struct MixRuntime {
         const float alpha = 1.0f, beta = 0.0f;
         auto f16_gemm = [&](const uint16_t* d_w_f16, const float* d_in_f32, float* d_out_f32, int M_rows, int N_out, int K_in) {
             strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
+            if (N_out >= 64 && (N_out & 63) == 0 && (K_in & 31) == 0) {
+                strata::kernels::mix_f16_wmma_gemm_f32(p_x_bf16, d_w_f16, d_out_f32, M_rows, N_out, K_in, stream);
+                return;
+            }
             hipblasStatus_t st = hipblasGemmEx(
                 blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                 N_out, M_rows, K_in, &alpha,
@@ -1025,6 +1032,7 @@ struct MixRuntime {
                 h_tasks.clear();
                 for (int e = 0; e < kNExp; ++e) {
                     const int cnt = exp_cnt[e];
+                    if (cnt == 0 || cnt >= 16) continue;
                     const int eo = exp_off[e];
                     for (int t0 = 0; t0 < cnt; t0 += 4) {
                         strata::kernels::Mix1PrefillTask tk{};
@@ -1037,16 +1045,55 @@ struct MixRuntime {
                 const int n_tasks = static_cast<int>(h_tasks.size());
                 check_hip(hipMemcpyAsync(p_gather, h_gather_idx.data(), static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf gather H2D");
                 check_hip(hipMemcpyAsync(p_scatter_w, h_scatter_w.data(), static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyHostToDevice, stream), "pf sw H2D");
-                check_hip(hipMemcpyAsync(p_tasks, h_tasks.data(), static_cast<size_t>(n_tasks) * sizeof(strata::kernels::Mix1PrefillTask), hipMemcpyHostToDevice, stream), "pf tasks H2D");
+                if (n_tasks > 0) {
+                    check_hip(hipMemcpyAsync(p_tasks, h_tasks.data(), static_cast<size_t>(n_tasks) * sizeof(strata::kernels::Mix1PrefillTask), hipMemcpyHostToDevice, stream), "pf tasks H2D");
+                }
 
                 strata::kernels::mix_gather_rows_f32(p_xr, p_gather, p_moe_in, M_slots, kD, stream);
-                strata::kernels::mix_mad1_moe_prefill_tasks_f32(
-                    L.d_gate_up_table, p_tasks, n_tasks, p_moe_in, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
+                if (n_tasks > 0) {
+                    strata::kernels::mix_mad1_moe_prefill_tasks_f32(
+                        L.d_gate_up_table, p_tasks, n_tasks, p_moe_in, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
+                }
+                // Heavy experts (cnt >= 16): native RDNA3 WMMA FP16 GEMM (zero rocBLAS overhead)
+                bool converted_gu = false;
+                for (int e = 0; e < kNExp; ++e) {
+                    const int cnt = exp_cnt[e];
+                    if (cnt < 16) continue;
+                    if (!converted_gu) {
+                        strata::kernels::mix_f32_to_f16_f32(p_moe_in, p_x_bf16, M_slots * kD, stream);
+                        converted_gu = true;
+                    }
+                    const int eo = exp_off[e];
+                    const auto& desc = h_gu[il][e];
+                    strata::kernels::mix_mad1_dequant_to_f16_f32(
+                        desc.codes, desc.scale, p_w_bf16, 2 * kIMoe, kD, desc.bits, false, kMadA, kMadB, stream);
+                    strata::kernels::mix_f16_wmma_gemm_f32(
+                        p_x_bf16 + static_cast<size_t>(eo) * kD, p_w_bf16,
+                        p_gu + static_cast<size_t>(eo) * (2 * kIMoe), cnt, 2 * kIMoe, kD, stream);
+                }
 
                 strata::kernels::mix_moe_swiglu_fwht128_batch_f32(p_gu, p_hrot, M_slots, kIMoe, stream);
                 check_hip(hipMemsetAsync(p_moe_out, 0, static_cast<size_t>(n) * kD * sizeof(float), stream), "pf moe_out 0");
-                strata::kernels::mix_mad1_moe_prefill_tasks_f32(
-                    L.d_down_table, p_tasks, n_tasks, p_hrot, p_dn_out, kD, kIMoe, kMadA, kMadB, stream);
+                if (n_tasks > 0) {
+                    strata::kernels::mix_mad1_moe_prefill_tasks_f32(
+                        L.d_down_table, p_tasks, n_tasks, p_hrot, p_dn_out, kD, kIMoe, kMadA, kMadB, stream);
+                }
+                bool converted_dn = false;
+                for (int e = 0; e < kNExp; ++e) {
+                    const int cnt = exp_cnt[e];
+                    if (cnt < 16) continue;
+                    if (!converted_dn) {
+                        strata::kernels::mix_f32_to_f16_f32(p_hrot, p_x_bf16, M_slots * kIMoe, stream);
+                        converted_dn = true;
+                    }
+                    const int eo = exp_off[e];
+                    const auto& desc = h_dn[il][e];
+                    strata::kernels::mix_mad1_dequant_to_f16_f32(
+                        desc.codes, desc.scale, p_w_bf16, kD, kIMoe, desc.bits, false, kMadA, kMadB, stream);
+                    strata::kernels::mix_f16_wmma_gemm_f32(
+                        p_x_bf16 + static_cast<size_t>(eo) * kIMoe, p_w_bf16,
+                        p_dn_out + static_cast<size_t>(eo) * kD, cnt, kD, kIMoe, stream);
+                }
                 strata::kernels::mix_scatter_add_weighted_f32(p_dn_out, p_gather, p_scatter_w, p_moe_out, M_slots, kD, stream);
                 strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(p_h, p_moe_out, p_shy, p_sg, p_raw, n, kHc, kD, stream);
             }
