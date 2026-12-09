@@ -206,6 +206,11 @@ public:
     const std::vector<Mix1Encoding>& encodings() const { return encodings_; }
     const std::vector<Mix1Entry>& entries() const { return entries_; }
     const std::vector<Mix1ProfileEntry>& profile() const { return profile_; }
+    const std::vector<std::string>& vocab_tokens() const { return vocab_tokens_; }
+    int32_t vocab_bos() const { return vocab_bos_; }
+    int32_t vocab_eos() const { return vocab_eos_; }
+    int32_t vocab_eot() const { return vocab_eot_; }
+    int32_t vocab_pad() const { return vocab_pad_; }
 
     const Mix1Entry* find(const std::string& name) const {
         auto it = by_name_.find(name);
@@ -361,6 +366,31 @@ private:
             by_name_.emplace(e.name, i);
         }
 
+        // Parse vocab (section 5)
+        vocab_tokens_.clear();
+        vocab_bos_ = -1;
+        vocab_eos_ = 248046;
+        vocab_eot_ = 248046;
+        vocab_pad_ = 248044;
+        const uint64_t voff = sec_off[5];
+        const uint64_t vbytes = sec_cnt[5];
+        if (vbytes >= 128 && voff <= size_ && vbytes <= size_ - voff) {
+            const uint32_t nt = read_at<uint32_t>(voff + 4);
+            const uint64_t tok_text_off = read_at<uint64_t>(voff + 16);
+            vocab_bos_ = read_at<int32_t>(voff + 56);
+            vocab_eos_ = read_at<int32_t>(voff + 60);
+            vocab_eot_ = read_at<int32_t>(voff + 64);
+            vocab_pad_ = read_at<int32_t>(voff + 68);
+            if (nt > 0 && tok_text_off > 0 && tok_text_off <= size_ &&
+                static_cast<uint64_t>(nt) * 8u <= size_ - tok_text_off) {
+                vocab_tokens_.resize(nt);
+                for (uint32_t i = 0; i < nt; ++i) {
+                    const uint64_t rel = read_at<uint64_t>(tok_text_off + static_cast<uint64_t>(i) * 8u);
+                    vocab_tokens_[i] = str_at(rel);
+                }
+            }
+        }
+
         // Parse profile (section 6)
         const uint64_t prof_off = sec_off[6];
         const uint64_t prof_cnt = sec_cnt[6];
@@ -397,6 +427,11 @@ private:
     std::vector<Mix1Entry> entries_;
     std::vector<Mix1ProfileEntry> profile_;
     std::unordered_map<std::string, uint64_t> by_name_;
+    std::vector<std::string> vocab_tokens_;
+    int32_t vocab_bos_ = -1;
+    int32_t vocab_eos_ = 248046;
+    int32_t vocab_eot_ = 248046;
+    int32_t vocab_pad_ = 248044;
 };
 
 }  // namespace strata::artifact

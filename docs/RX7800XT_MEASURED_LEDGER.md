@@ -300,3 +300,14 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
   - **Full 40-Layer Elastic VRAM `Mix1GpuModel` + Real-Weights Forward Benchmark (`engine/include/strata/core/mix1_gpu_model.hpp`, `engine/tests/mix1_full40l_vram_bench.cpp`)**:
     - Elastic profile-ranked placement under `STRATA_HIP_SAFE_CAP_MIB=15360` (with 3.99 GiB pre-occupied VRAM): **`10.367 GiB VRAM` + `1.571 GiB pinned-RAM`** (`8,564 / 10,240` experts = `83.6%` VRAM resident; `100%` on clean boot/headless `15,872 MiB`), **`1,614 MiB` VRAM free**, **`0-SSD` (`pswpin=0, pswpout=0`)**.
     - Full 40-layer forward pass (`250 dense u5` + `40× top-8 MoE u2/u3/u4` + `lm_head i8`, 1-tok floor without MTP): **Eager (`HIP_GRAPH=0`) `18.48 ms/tok` (`54.1 tok/s`)** vs **Graph (`HIP_GRAPH=1`) `23.95 ms/tok` (`41.8 tok/s`, `0.77×`)** — confirming `HIP_GRAPH=0` is faster on mixed VRAM+mapped-host ~450-node graphs.
+  - **Post-Reboot 100% VRAM-Resident 40-Layer Benchmark (`mix1_full40l_vram_bench.cpp`, `linux-display`, `STRATA_HIP_SAFE_CAP_MIB=15360`)**:
+    - Loaded **`11.938 GiB VRAM + 0.000 GiB pinned-RAM` (`10,240 / 10,240` experts = `100.0%` VRAM resident)** in `5.02 s` (`3,782 MiB` VRAM free).
+    - Full 40-layer real-weights forward (1-tok floor, no MTP): **Eager (`HIP_GRAPH=0`) `13.46 ms/tok` (`74.3 tok/s`)**, **Graph (`HIP_GRAPH=1`) `13.20 ms/tok` (`75.8 tok/s`, `1.02×` speedup)** — confirming `HIP_GRAPH=1` wins once 100% VRAM resident!
+  - **First End-to-End Native `strata-mix` Text Generation (`engine/src/mix/mix_main.cpp`, `Qwen4-35B-A3B-mix-s.mix` + `Qwen4-35B-A3B-PLE-IQ4_NL.gguf`)**:
+    - Reused `libq4lite_gpu.a` (GDN, QSA, HC, Router, PLE) and `libq4lite_core.a` (`PleTable`) read-only without modifying `engine/src/q4lite/`.
+    - Fixed `STRATA_GDN_QH(head, h_k, h_v)` grouped Q/K→V head pairing in `engine/src/kernels/cuda/fused_gdn.cu` (default-OFF when `STRATA_GDN_PAIR_GROUPED` is unset; active for Qwen4 `q4_lite` / `strata-mix` builds).
+    - **100% VRAM resident (`11.988 GiB VRAM`, `0.000 GiB` pinned-RAM, `10,240 / 10,240` experts = `100.0%`)**, **`1.50–1.52 s` model load**, **`3,558–3,574 MiB` free VRAM**, **`0-SSD` (`pswpin_delta=0, pswpout_delta=0`, PASS)**.
+    - **Unoptimized Eager Baseline (1-tok decode, no HIP Graph, no fused HC/dense, no MTP)**:
+      - **Code (`Write a Python function to merge two sorted linked lists.`)**: coherent `ListNode` + `merge_two_lists` Python code at **`42.47 tok/s`** (`23.55 ms/tok`, prefill `44.9 tok/s`).
+      - **Japanese (`大規模言語モデルの仕組みを800字程度で説明してください。`)**: fluent structured Japanese explanation at **`42.10 tok/s`** (`23.75 ms/tok`, prefill `45.0 tok/s`).
+    - **Next Optimization Targets (`42 tok/s → 70+ tok/s → 140+ tok/s`)**: (1) HIP Graph capture (`attn_decode_dev`), (2) fused BF16 HC kernel (81 blocks/tok), (3) fused dense `u5` projections (`qkv+z`, `sh_gate+sh_up`), (4) MTP speculative decoding (`--spec 3`, fits easily in `3.5 GiB` free VRAM).

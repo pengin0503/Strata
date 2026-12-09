@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-09T06:51:51+00:00`
+- **Timestamp (UTC)**: `2026-12-09T07:18:37+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `docs/reorganize-rx7800xt-blueprint`
-- **HEAD**: `1d47af073`
-- **Dirty Files**: `6`
+- **HEAD**: `9ac2f8efb`
+- **Dirty Files**: `7`
 - **Recent Commits**:
+  - `9ac2f8efb feat(rx7800xt): add batched top-8 MIX1 MoE, i8 lm_head, and 40-layer elastic VRAM Mix1GpuModel`
   - `1d47af073 feat(rx7800xt): resolve PR #24 Gates 1-3 and add native gfx1101 MIX1 (mix-s) reader & Wave32 HIP kernel`
   - `bb4f1250f fix(agy-rules): change gfx1101-kernels.md frontmatter globs from YAML sequence to string and add regression test`
   - `cdaa5c7f1 feat(agy): add autonomous real-hardware & upstream-CI autofix skill and gate runner (Wave 14)`
   - `c7ac54961 fix(adversarial-review-r3): fail-safe OS fallback, null-safe vswhere, set-u bash array, early bench validation, clean verify errors (Wave 13)`
-  - `4393a971a fix(adversarial-review-r2): add .d.mts declarations, clean React imports, atomic cleanup, dry-run/verify-only modes (Wave 12)`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)
@@ -26,7 +26,7 @@
 ## Linux Live Probes
 - **ROCm**: available=`True`, hipcc=`/usr/bin/hipcc`, dirs=`['/opt/rocm']`
 - **Model Mount (`/mnt/win-k-models`)**: mounted=`False`, read_only=`False`, fstype=`None`
-- **Swap (0-SSD Check)**: ok=`True`, swappiness=`0`, active_swaps=`[]`
+- **Swap (0-SSD Check)**: ok=`False`, swappiness=`0`, active_swaps=`['/swap.img']`
 
 ## Hard Invariants
 - **0-SSD**: Zero SSD swap, zero pagefile spill, zero disk-backed KV/weight offload.

@@ -74,4 +74,32 @@ void mix_i8_bf16g_gemv_f32(
     int K,
     void* stream);
 
+/// Wave32 HIP GEMV for MIX1 v1 plain BF16 matrices (HC down/up/inject, indexer, PLE).
+/// Supports arbitrary N >= 1 and K divisible by 4.
+void mix_bf16_gemv_f32(
+    const uint16_t* d_w_bf16,
+    const float* d_x,
+    float* d_y,
+    int N,
+    int K,
+    void* stream);
+
+/// Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i].
+void mix_swiglu_mul_f32(
+    const float* d_gate,
+    const float* d_up,
+    float* d_out,
+    int n,
+    void* stream);
+
+/// Add gated shared expert output into routed MoE output:
+/// y[i] = routed[i] + sigmoid(sg[0]) * shared[i].
+void mix_moe_add_shared_f32(
+    const float* d_routed,
+    const float* d_shared,
+    const float* d_sg,
+    float* d_y,
+    int n,
+    void* stream);
+
 }  // namespace strata::kernels

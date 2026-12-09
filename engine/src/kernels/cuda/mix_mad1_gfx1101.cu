@@ -363,6 +363,62 @@ mix_i8_bf16g_gemv_kernel(
     }
 }
 
+// Vectorized Wave32 BF16 GEMV: 4 rows per 128-thread block (1 Wave32 per row), 4 bf16/lane/iter.
+__global__ void mix_bf16_gemv_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int N,
+    int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (row >= N) return;
+
+    const uint2* row_w4 = reinterpret_cast<const uint2*>(w_bf16 + static_cast<size_t>(row) * K);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const int k4 = K >> 2;
+    float sum = 0.0f;
+    for (int i = lane; i < k4; i += 32) {
+        const uint2 w = row_w4[i];
+        const float4 xv = x4[i];
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)), xv.x, sum);
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xv.y, sum);
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xv.z, sum);
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xv.w, sum);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor(sum, off, 32);
+    }
+    if (lane == 0) {
+        y[row] = sum;
+    }
+}
+
+__global__ void mix_swiglu_mul_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+__global__ void mix_moe_add_shared_kernel(
+    const float* __restrict__ routed,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    float* __restrict__ y,
+    int n) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float s = 1.0f / (1.0f + expf(-sg[0]));
+    y[i] = routed[i] + s * shared[i];
+}
+
 template <int B, bool GROUP_BF16_SCALE>
 void launch_v2(
     const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
@@ -491,6 +547,46 @@ void mix_i8_bf16g_gemv_f32(
         dim3(128),
         0, s,
         d_codes, d_scale_bf16, d_x, d_y, N, K);
+}
+
+void mix_bf16_gemv_f32(
+    const uint16_t* d_w_bf16,
+    const float* d_x,
+    float* d_y,
+    int N,
+    int K,
+    void* stream) {
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    hipLaunchKernelGGL(
+        mix_bf16_gemv_kernel,
+        grid,
+        dim3(128),
+        0, s,
+        d_w_bf16, d_x, d_y, N, K);
+}
+
+void mix_swiglu_mul_f32(
+    const float* d_gate,
+    const float* d_up,
+    float* d_out,
+    int n,
+    void* stream) {
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((n + 255) / 256));
+    hipLaunchKernelGGL(mix_swiglu_mul_kernel, grid, dim3(256), 0, s, d_gate, d_up, d_out, n);
+}
+
+void mix_moe_add_shared_f32(
+    const float* d_routed,
+    const float* d_shared,
+    const float* d_sg,
+    float* d_y,
+    int n,
+    void* stream) {
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((n + 255) / 256));
+    hipLaunchKernelGGL(mix_moe_add_shared_kernel, grid, dim3(256), 0, s, d_routed, d_shared, d_sg, d_y, n);
 }
 
 }  // namespace strata::kernels
