@@ -229,6 +229,77 @@ void mix_moe_add_shared_hc_inject_batch_f32(
     int D,
     void* stream);
 
+/// One deduplicated expert group (16 bytes, single 128-bit load/store).
+struct alignas(16) Mix1DedupGroup {
+    int32_t eid;
+    uint8_t count;
+    uint8_t pad[3];
+    uint8_t slots[4];
+    uint8_t toks[4];
+};
+
+/// Device-side plan for deduplicated batched MoE across T <= 4 tokens (M = T * top_k <= 32).
+struct Mix1DedupPlan {
+    Mix1DedupGroup groups[32];
+};
+
+/// Deduplicated batched top-K MoE for T = 2..4 (M = T * top_k <= 32):
+/// Deduplicates experts shared across verify tokens so each unique expert's gate_up and down
+/// weights are loaded and decoded ONCE, writing per-slot down outputs to d_down_tmp[M, n_embd].
+/// Follow with mix_moe_combine_shared_hc_inject_batch_f32 for bit-exact weighted sum + HC inject.
+void mix_mad1_moe_topk_dedup_batch_f32(
+    const Mix1ExpertDesc* d_gate_up_table,
+    const Mix1ExpertDesc* d_down_table,
+    const int32_t* d_top_ids,
+    const float* d_x,
+    float* d_x_rot,
+    float* d_gu,
+    float* d_h_rot,
+    float* d_down_tmp,
+    Mix1DedupPlan* d_plan,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Fused per-slot weighted MoE combine (bit-exact order 0..top_k-1) + gated shared + HC inject.
+void mix_moe_combine_shared_hc_inject_batch_f32(
+    float* d_h,
+    const float* d_down_tmp,
+    const float* d_top_weights,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int T,
+    int top_k,
+    int hc,
+    int D,
+    void* stream);
+
+/// Quantize i8+BF16-Group128 matrix [N, K] on GPU into 4-bit symmetric Group128 [N, K/2] + BF16 scale [N, K/128]
+/// for fast MTP speculative draft lm_head (target verification still uses full i8 lm_head -> exact match).
+void mix_quantize_i8_to_q4_f32(
+    const int8_t* d_i8_codes,
+    const uint16_t* d_i8_scale_bf16,
+    uint8_t* d_q4_codes,
+    uint16_t* d_q4_scale_bf16,
+    int N,
+    int K,
+    void* stream);
+
+/// Wave32 HIP GEMV for 4-bit symmetric Group128 matrix [N, K] (2x lower bandwidth for MTP draft lm_head).
+void mix_q4_bf16g_gemv_f32(
+    const uint8_t* d_q4_codes,
+    const uint16_t* d_q4_scale_bf16,
+    const float* d_x,
+    float* d_y,
+    int N,
+    int K,
+    void* stream);
+
 /// Broadcast add for MTP: R[t][c][d] = h2[t][c][d] + e2[t][d] (128-bit float4 I/O).
 void mix_add_bcast_f32(
     const float* d_h2,

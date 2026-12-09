@@ -90,6 +90,10 @@ struct MixMtpDrafter {
     float* d_ix_tail_saved = nullptr;
     bool has_saved_tail = false;
     bool use_graph = false;
+    bool use_q4_lmhead = false;
+    uint8_t* d_lm_q4 = nullptr;
+    uint16_t* d_lm_s4 = nullptr;
+    size_t q4_lm_bytes = 0;
     hipGraphExec_t chain_graph = nullptr;
     bool chain_warmed = false;
     hipGraphExec_t ref_graph[kMaxN + 1] = {};
@@ -323,6 +327,19 @@ struct MixMtpDrafter {
         }
         check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * kD * sizeof(float)), "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
+
+        const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
+        use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
+        if (use_q4_lmhead) {
+            const auto& head = target->lm_head();
+            const size_t q4_b = static_cast<size_t>(head.N) * (head.K / 2);
+            const size_t s4_b = static_cast<size_t>(head.N) * (head.K / 128) * sizeof(uint16_t);
+            check(hipMalloc(&d_lm_q4, q4_b), "mtp d_lm_q4");
+            check(hipMalloc(&d_lm_s4, s4_b), "mtp d_lm_s4");
+            q4_lm_bytes = q4_b + s4_b;
+            strata::kernels::mix_quantize_i8_to_q4_f32(
+                head.d_codes, head.d_scale_bf16, d_lm_q4, d_lm_s4, head.N, head.K, stream);
+        }
         check(hipStreamSynchronize(stream), "mtp init sync");
 
         load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -409,7 +426,11 @@ struct MixMtpDrafter {
         if (want_next) {
             hc_read(fhc, d_Rsel, 1);
             const auto& head = target->lm_head();
-            strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
+            if (use_q4_lmhead && d_lm_q4) {
+                strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
+            } else {
+                strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
+            }
             strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
         }
     }
@@ -477,7 +498,7 @@ struct MixMtpDrafter {
 
     const float* last_stream() const { return d_Rsel; }
 
-    double total_mib() const { return (w_bytes + expert_bytes + arena_bytes) / 1048576.0; }
+    double total_mib() const { return (w_bytes + expert_bytes + arena_bytes + q4_lm_bytes) / 1048576.0; }
 
     ~MixMtpDrafter() {
         if (chain_graph) (void)hipGraphExecDestroy(chain_graph);
@@ -485,6 +506,7 @@ struct MixMtpDrafter {
             if (ref_graph[i]) (void)hipGraphExecDestroy(ref_graph[i]);
         }
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+        freep(d_lm_q4); freep(d_lm_s4);
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);
         freep(arena);

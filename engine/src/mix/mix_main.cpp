@@ -213,6 +213,9 @@ struct MixRuntime {
     float* d_gu = nullptr;       // [8 * 1024]
     float* d_hrot = nullptr;     // [8 * 512]
     float* d_moe_out = nullptr;  // [D]
+    float* d_down_tmp = nullptr; // [N * 8 * D] for deduplicated batched MoE
+    strata::kernels::Mix1DedupPlan* d_dedup_plan = nullptr;
+    bool use_dedup_moe = false;
     float* d_sh_g = nullptr;     // [512]
     float* d_sh_u = nullptr;     // [512]
     float* d_sh_a = nullptr;     // [512]
@@ -379,6 +382,12 @@ struct MixRuntime {
         alloc_f(&d_gu, N * kTopK * 2 * kIMoe, "d_gu");
         alloc_f(&d_hrot, N * kTopK * kIMoe, "d_hrot");
         alloc_f(&d_moe_out, N * kD, "d_moe_out");
+        if (enable_spec) {
+            alloc_f(&d_down_tmp, N * kTopK * kD, "d_down_tmp");
+            check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
+            const char* env_dedup = std::getenv("STRATA_MIX_DEDUP_MOE");
+            use_dedup_moe = (env_dedup && std::atoi(env_dedup) != 0);
+        }
         alloc_f(&d_sh_g, N * kIShared, "d_sh_g");
         alloc_f(&d_sh_u, N * kIShared, "d_sh_u");
         alloc_f(&d_sh_a, N * kIShared, "d_sh_a");
@@ -511,12 +520,22 @@ struct MixRuntime {
                                               kNExp, kD, kTopK, /*norm_topk=*/true, N,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
 
-            strata::kernels::mix_mad1_moe_topk_batch_f32(L.d_gate_up_table, L.d_down_table,
-                                                         d_ridx, d_rw, /*d_x=*/nullptr, d_xr, d_gu, d_hrot, d_moe_out,
-                                                         N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
+            if (use_dedup_moe && N >= 2 && N <= 4) {
+                strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
+                    L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
+                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
 
-            (void)hipStreamWaitEvent(stream, ev_join, 0);
-            strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(d_h, d_moe_out, d_sh_y, d_sg, d_raw, N, kHc, kD, stream);
+                (void)hipStreamWaitEvent(stream, ev_join, 0);
+                strata::kernels::mix_moe_combine_shared_hc_inject_batch_f32(
+                    d_h, d_down_tmp, d_rw, d_sh_y, d_sg, d_raw, N, kTopK, kHc, kD, stream);
+            } else {
+                strata::kernels::mix_mad1_moe_topk_batch_f32(L.d_gate_up_table, L.d_down_table,
+                                                             d_ridx, d_rw, /*d_x=*/nullptr, d_xr, d_gu, d_hrot, d_moe_out,
+                                                             N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
+
+                (void)hipStreamWaitEvent(stream, ev_join, 0);
+                strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(d_h, d_moe_out, d_sh_y, d_sg, d_raw, N, kHc, kD, stream);
+            }
         }
 
         // Final mixer + lm_head + argmax + greedy accept on device
@@ -812,6 +831,7 @@ int main(int argc, char** argv) {
     int max_tokens = 64;
     int max_ctx = 4096;
     int spec_k = 0;
+    bool spec_auto = false;
     uint64_t cap_mib = 0;
     bool debug = false;
     bool use_graph = false;
@@ -821,7 +841,15 @@ int main(int argc, char** argv) {
         if (a == "--mix" && i + 1 < argc) mix_path = argv[++i];
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
-        else if (a == "--spec" && i + 1 < argc) spec_k = std::stoi(argv[++i]);
+        else if (a == "--spec" && i + 1 < argc) {
+            const std::string sv = argv[++i];
+            if (sv == "auto") {
+                spec_auto = true;
+                spec_k = 2;
+            } else {
+                spec_k = std::stoi(sv);
+            }
+        }
         else if (a == "--ids" && i + 1 < argc) ids_csv = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
@@ -830,14 +858,14 @@ int main(int argc, char** argv) {
         else if (a == "--debug") debug = true;
     }
     if (mix_path.empty() || ids_csv.empty()) {
-        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 3] --ids <id1,id2,...> [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
+        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] --ids <id1,id2,...> [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
         return 2;
     }
-    if (spec_k < 0 || spec_k > 3) {
-        std::fprintf(stderr, "ERROR: --spec must be 0..3\n");
+    if (!spec_auto && (spec_k < 0 || spec_k > 3)) {
+        std::fprintf(stderr, "ERROR: --spec must be 0..3 or auto\n");
         return 2;
     }
-    const bool enable_spec = (spec_k > 0 && !mtp_path.empty());
+    const bool enable_spec = ((spec_k > 0 || spec_auto) && !mtp_path.empty());
 
     const auto prompt_ids = parse_csv_ids(ids_csv);
     if (prompt_ids.empty()) {
@@ -924,6 +952,9 @@ int main(int argc, char** argv) {
     long spec_rounds = 0;
     long spec_drafted = 0;
     long spec_accepted = 0;
+    long spec_k_hist[4] = {};
+    int cur_k = spec_k;
+    float ema_acc = 0.65f;
     const auto td0 = std::chrono::steady_clock::now();
     if (!enable_spec) {
         for (int g = 0; g < max_tokens; ++g) {
@@ -946,14 +977,15 @@ int main(int argc, char** argv) {
         }
         bool stopped = (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id);
         while (!stopped && static_cast<int>(gen_ids.size()) < max_tokens) {
-            const int N = spec_k + 1;
+            const int N = cur_k + 1;
             int32_t win[4] = {next_tok, draft[0], draft[1], draft[2]};
             int32_t am[4] = {};
             int keep = 1;
             const int pos_before = rt.pos;
             rt.verify_step(win, N, am, keep);
             ++spec_rounds;
-            spec_drafted += spec_k;
+            ++spec_k_hist[cur_k];
+            spec_drafted += cur_k;
             spec_accepted += (keep - 1);
 
             for (int j = 0; j < keep; ++j) {
@@ -969,9 +1001,24 @@ int main(int argc, char** argv) {
                 }
             }
             if (stopped) break;
+
+            if (spec_auto) {
+                const float r = static_cast<float>(keep - 1) / static_cast<float>(cur_k);
+                ema_acc = 0.78f * ema_acc + 0.22f * r;
+                if (cur_k == 1 && ema_acc > 0.74f) {
+                    cur_k = 2;
+                } else if (cur_k == 2 && ema_acc > 0.78f) {
+                    cur_k = 3;
+                } else if (cur_k == 2 && ema_acc < 0.56f) {
+                    cur_k = 1;
+                } else if (cur_k == 3 && ema_acc < 0.66f) {
+                    cur_k = 2;
+                }
+            }
+
             next_tok = am[keep - 1];
             draft[0] = mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/true);
-            for (int j = 1; j < spec_k; ++j) {
+            for (int j = 1; j < cur_k; ++j) {
                 draft[j] = mtp.step(mtp.last_stream(), &draft[j - 1], 1,
                                     pos_before + keep + j - 1,
                                     /*commit_kv=*/false, /*want_next=*/true);
@@ -992,11 +1039,19 @@ int main(int argc, char** argv) {
                 gen_ids.size(), decode_steps, decode_ms, decode_ms / decode_steps,
                 1000.0 * decode_steps / std::max(1e-6, decode_ms));
     if (enable_spec && spec_rounds > 0) {
-        std::printf("Spec    : K=%d, rounds=%ld, avg_tok/round=%.2f, accept=%.1f%% (%ld/%ld)\n",
-                    spec_k, spec_rounds,
-                    static_cast<double>(spec_rounds + spec_accepted) / spec_rounds,
-                    100.0 * spec_accepted / std::max(1L, spec_drafted),
-                    spec_accepted, spec_drafted);
+        if (spec_auto) {
+            std::printf("Spec    : K=auto(k1=%ld,k2=%ld,k3=%ld), rounds=%ld, avg_tok/round=%.2f, accept=%.1f%% (%ld/%ld)\n",
+                        spec_k_hist[1], spec_k_hist[2], spec_k_hist[3], spec_rounds,
+                        static_cast<double>(spec_rounds + spec_accepted) / spec_rounds,
+                        100.0 * spec_accepted / std::max(1L, spec_drafted),
+                        spec_accepted, spec_drafted);
+        } else {
+            std::printf("Spec    : K=%d, rounds=%ld, avg_tok/round=%.2f, accept=%.1f%% (%ld/%ld)\n",
+                        spec_k, spec_rounds,
+                        static_cast<double>(spec_rounds + spec_accepted) / spec_rounds,
+                        100.0 * spec_accepted / std::max(1L, spec_drafted),
+                        spec_accepted, spec_drafted);
+        }
     }
     std::printf("0-SSD   : pswpin_delta=%llu, pswpout_delta=%llu (%s)\n",
                 static_cast<unsigned long long>(sw_in1 - sw_in0),
