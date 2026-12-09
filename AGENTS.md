@@ -8,9 +8,9 @@
 ## Target Hardware (Stock-Clocked)
 
 - **GPU**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL / Infinity Cache, 16 GB VRAM)
-- **CPU**: AMD Ryzen 7 9700X (8C/16T Zen 5, AVX-512, integrated Radeon iGPU `gfx1036`)
+- **CPU / Board**: AMD Ryzen 7 9700X (8C/16T Zen 5, iGPU `gfx1036`) on **ASUS TUF GAMING B650-PLUS WIFI**
 - **System RAM**: 32 GB DDR5-5600
-- **Preferred Ubuntu Target**: Display on Ryzen 7 9700X iGPU + **headless RX 7800 XT (`STRATA_HIP_SAFE_CAP_MIB=15872`, `15.50 GiB`)**
+- **Preferred Ubuntu Target**: Display on 9700X iGPU (board DP 1.4) + **headless RX 7800 XT (`STRATA_HIP_SAFE_CAP_MIB=15872`, `15.50 GiB`)**
 
 ## Zero-History Cold-Start Protocol (100% Repo-Backed)
 
@@ -19,8 +19,8 @@ Execute these steps in order at the start of every fresh session before planning
 1. Run `python3 tools/agy_context_pack.py --compact` (or invoke `/session-resume`).
 2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`.
 3. Run `bash tools/ROCM-ENV-DOCTOR-LINUX.sh` and `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh` (or `/linux-igpu-headless`).
-4. Audit any candidate idea with `python3 tools/agy_dead_end_checker.py` (or `/dead-end-audit`) — **never retry confirmed dead ends**.
-5. Validate KLD/Needle/0-SSD with `python3 tools/agy_kld_regression_guard.py` and persist results with `python3 tools/agy_session_logger.py` (or `/log-result`).
+4. Hunt bottlenecks via `python3 tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas with `python3 tools/agy_dead_end_checker.py` (`/dead-end-audit`) — **never retry confirmed dead ends**.
+5. Validate KLD/Needle/0-SSD with `python3 tools/agy_kld_regression_guard.py` and persist results with `python3 tools/agy_session_logger.py` (`/log-result`).
 
 ## Dual-OS Operating Summary (Strictly Separated)
 
@@ -47,10 +47,11 @@ Numeric caps, driver assumptions, and benchmark baselines are **strictly separat
 - `.agents/rules/dual-os-invariants.md` (`always_on`) — Dual-OS caps, ROCm 10.2 setup, shared invariants.
 - `.agents/rules/gfx1101-kernels.md` (`glob: engine/**`) — RDNA 3 (`gfx1101`) Wave32, MALL, LDS, HIP constraints.
 
-### Skills (11)
+### Skills (12)
 - `/session-resume` — Cold-start context pack & recovery
 - `/linux-igpu-headless` — 9700X iGPU display + headless RX 7800 XT (`15872 MiB`)
 - `/linux-build` / `/linux-bench` / `/linux-profile` — Ubuntu ROCm 10.2 build, A/B bench, `rocprofv3`
+- `/linux-bottleneck-hunt` — Automated kernel bottleneck & optimization-key hunter (98 reusable `.py` tools + `rocprofv3`)
 - `/linux-power-cost` — `amd-smi` + `sensors -j` thermal gate & `31 JPY/kWh` cost
 - `/linux-longctx` — Priority 5 `96K/192K/256K` VRAM-Fast + Needle `3/3` + `0-SSD`
 - `/dead-end-audit` / `/log-result` — Pre-flight dead-end guard & ledger persistence
@@ -59,6 +60,7 @@ Numeric caps, driver assumptions, and benchmark baselines are **strictly separat
 ### Core Helper Tools (`tools/`)
 - `tools/ROCM-ENV-DOCTOR-LINUX.sh` & `tools/DETECT-GFX1101-HEADLESS-LINUX.sh` — Env & headless detector
 - `tools/LINUX-DAY1-FULL-SUITE.sh` & `tools/LINUX-LONGCTX-NEEDLE-BENCH.sh` — Priority 1–4 & Priority 5 runners
-- `tools/rocm_power_thermal_cost.py` & `tools/linux_vs_win11_ab_reporter.py` — Power/cost & Dual-OS A/B
+- `tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh`, `tools/BENCH-MULTITURN-20T-LINUX.sh`, `tools/ZERO-SPILL-AUDIT-LINUX.sh`, `tools/TUNE-HIPBLASLT-SAFE-LINUX.sh` — Wave 4 Linux ports
+- `tools/agy_bottleneck_hunter.py`, `tools/rocm_power_thermal_cost.py`, `tools/linux_vs_win11_ab_reporter.py` — Bottleneck, power/cost & Dual-OS A/B
 - `tools/agy_kld_regression_guard.py`, `tools/agy_dead_end_checker.py`, `tools/agy_pr24_readiness_report.py` — Quality & PR #24 gates
-- `tools/agy_context_pack.py` & `tools/agy_session_logger.py` — Cold-start pack & session logger
+- `tools/agy_context_pack.py` & `tools/agy_session_logger.py` — Cold-start pack & session logger (see `docs/WIN11_TO_LINUX_TOOL_MATRIX.md`)

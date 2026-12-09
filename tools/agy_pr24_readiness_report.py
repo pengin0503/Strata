@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, 11 skills, Wave 1-3 tools, and link hygiene."""
+"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, 12 skills, Wave 1-4 tools, and core doc link hygiene."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ REQUIRED_SKILLS = (
     "linux-igpu-headless",
     "linux-power-cost",
     "linux-longctx",
+    "linux-bottleneck-hunt",
     "dead-end-audit",
     "log-result",
     "win11-build",
@@ -40,6 +41,11 @@ REQUIRED_TOOLS = (
     "tools/agy_kld_regression_guard.py",
     "tools/ROCM-ENV-DOCTOR-LINUX.sh",
     "tools/agy_pr24_readiness_report.py",
+    "tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh",
+    "tools/BENCH-MULTITURN-20T-LINUX.sh",
+    "tools/ZERO-SPILL-AUDIT-LINUX.sh",
+    "tools/TUNE-HIPBLASLT-SAFE-LINUX.sh",
+    "tools/agy_bottleneck_hunter.py",
 )
 
 CORE_AGY_DOCS = (
@@ -48,6 +54,8 @@ CORE_AGY_DOCS = (
     "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
     "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
     "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md",
+    "docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md",
+    "docs/WIN11_TO_LINUX_TOOL_MATRIX.md",
 )
 
 SPAN_ARTIFACT_RE = re.compile(r"\[span_\d+\]\(start_span\)")
@@ -60,6 +68,7 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     def _record(name: str, passed: bool, detail: str) -> None:
         checks.append({"name": name, "passed": passed, "detail": detail})
 
+    # 1. AGENTS.md <= 6000 bytes
     agents_md = repo_root / "AGENTS.md"
     if agents_md.is_file():
         sz = agents_md.stat().st_size
@@ -67,14 +76,20 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     else:
         _record("agents_md_size", False, "AGENTS.md missing")
 
+    # 2. Dual-OS invariants rule
     rule_path = repo_root / ".agents" / "rules" / "dual-os-invariants.md"
     if rule_path.is_file():
         txt = rule_path.read_text(encoding="utf-8")
         missing_caps = [c for c in ("14848", "15360", "15872") if c not in txt]
-        _record("dual_os_invariants", not missing_caps, "All caps (14848/15360/15872) present" if not missing_caps else f"Missing caps: {missing_caps}")
+        _record(
+            "dual_os_invariants",
+            not missing_caps,
+            "All caps (14848/15360/15872) present" if not missing_caps else f"Missing caps: {missing_caps}",
+        )
     else:
         _record("dual_os_invariants", False, "dual-os-invariants.md missing")
 
+    # 3. All 12 skills with valid YAML frontmatter
     bad_skills: list[str] = []
     for sk in REQUIRED_SKILLS:
         p = repo_root / ".agents" / "skills" / sk / "SKILL.md"
@@ -84,29 +99,51 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
         fm = FRONTMATTER_RE.match(p.read_text(encoding="utf-8"))
         if not fm or "name:" not in fm.group(1) or "description:" not in fm.group(1):
             bad_skills.append(f"{sk} (invalid frontmatter)")
-    _record("agy_skills_11", not bad_skills, f"All {len(REQUIRED_SKILLS)} skills valid" if not bad_skills else f"Issues: {bad_skills}")
+    _record(
+        "agy_skills_12",
+        not bad_skills,
+        f"All {len(REQUIRED_SKILLS)} skills valid" if not bad_skills else f"Issues: {bad_skills}",
+    )
 
+    # 4. All Wave 1-4 core tools
     missing_tools = [t for t in REQUIRED_TOOLS if not (repo_root / t).is_file()]
-    _record("wave1_3_tools", not missing_tools, f"All {len(REQUIRED_TOOLS)} Wave 1-3 tools present" if not missing_tools else f"Missing: {missing_tools}")
+    _record(
+        "wave1_4_tools",
+        not missing_tools,
+        f"All {len(REQUIRED_TOOLS)} Wave 1-4 tools present" if not missing_tools else f"Missing: {missing_tools}",
+    )
 
+    # 5. Win11 2026-12-07 anchors preserved in docs/NEXT_ACTION.md
     next_action = repo_root / "docs" / "NEXT_ACTION.md"
     if next_action.is_file():
         ntxt = next_action.read_text(encoding="utf-8")
         missing_anchors = [a for a in ("2026-12-07", "126.42", "161.03", "3,904.19") if a not in ntxt]
-        _record("win11_anchors_preserved", not missing_anchors, "Win11 2026-12-07 anchors preserved" if not missing_anchors else f"Missing: {missing_anchors}")
+        _record(
+            "win11_anchors_preserved",
+            not missing_anchors,
+            "Win11 2026-12-07 anchors preserved" if not missing_anchors else f"Missing: {missing_anchors}",
+        )
     else:
         _record("win11_anchors_preserved", False, "docs/NEXT_ACTION.md missing")
 
-    dirty_core: list[str] = []
+    # 6. Zero [span_N](start_span) artifacts across core agy docs
+    dirty_docs: list[str] = []
+    missing_docs: list[str] = []
     for rel in CORE_AGY_DOCS:
         p = repo_root / rel
-        if p.is_file() and SPAN_ARTIFACT_RE.search(p.read_text(encoding="utf-8", errors="ignore")):
-            dirty_core.append(rel)
-    _record(
-        "docs_span_artifact_clean",
-        not dirty_core,
-        "Zero [span_N] artifacts in core agy docs" if not dirty_core else f"Dirty core docs: {dirty_core}",
-    )
+        if not p.is_file():
+            missing_docs.append(rel)
+            continue
+        if SPAN_ARTIFACT_RE.search(p.read_text(encoding="utf-8", errors="ignore")):
+            dirty_docs.append(rel)
+    if missing_docs:
+        _record("docs_span_artifact_clean", False, f"Missing core docs: {missing_docs}")
+    else:
+        _record(
+            "docs_span_artifact_clean",
+            not dirty_docs,
+            f"Zero [span_N] artifacts across {len(CORE_AGY_DOCS)} core agy docs" if not dirty_docs else f"Dirty: {dirty_docs}",
+        )
 
     passed_count = sum(1 for c in checks if c["passed"])
     ready = passed_count == len(checks)
