@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""PR #24 Readiness Dashboard verifying AGENTS.md, rules, 11 skills, Wave 1-3 tools, and link hygiene."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+REQUIRED_SKILLS = (
+    "session-resume",
+    "linux-build",
+    "linux-bench",
+    "linux-profile",
+    "linux-igpu-headless",
+    "linux-power-cost",
+    "linux-longctx",
+    "dead-end-audit",
+    "log-result",
+    "win11-build",
+    "win11-bench",
+)
+
+REQUIRED_TOOLS = (
+    "tools/agy_context_pack.py",
+    "tools/SETUP-AGY-LINUX.sh",
+    "tools/DETECT-GFX1101-HEADLESS-LINUX.sh",
+    "tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh",
+    "tools/ROCM-HIPGRAPH-AB-LINUX.sh",
+    "tools/agy_session_logger.py",
+    "tools/agy_dead_end_checker.py",
+    "tools/rocm_verify_window_profiler.py",
+    "tools/rocm_power_thermal_cost.py",
+    "tools/linux_vs_win11_ab_reporter.py",
+    "tools/LINUX-DAY1-FULL-SUITE.sh",
+    "tools/LINUX-LONGCTX-NEEDLE-BENCH.sh",
+    "tools/agy_kld_regression_guard.py",
+    "tools/ROCM-ENV-DOCTOR-LINUX.sh",
+    "tools/agy_pr24_readiness_report.py",
+)
+
+SPAN_ARTIFACT_RE = re.compile(r"\[span_\d+\]\(start_span\)")
+FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+
+
+def evaluate_repo(repo_root: Path) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+
+    def _record(name: str, passed: bool, detail: str) -> None:
+        checks.append({"name": name, "passed": passed, "detail": detail})
+
+    agents_md = repo_root / "AGENTS.md"
+    if agents_md.is_file():
+        sz = agents_md.stat().st_size
+        _record("agents_md_size", sz <= 6000, f"AGENTS.md is {sz} bytes (cap <= 6000)")
+    else:
+        _record("agents_md_size", False, "AGENTS.md missing")
+
+    rule_path = repo_root / ".agents" / "rules" / "dual-os-invariants.md"
+    if rule_path.is_file():
+        txt = rule_path.read_text(encoding="utf-8")
+        missing_caps = [c for c in ("14848", "15360", "15872") if c not in txt]
+        _record("dual_os_invariants", not missing_caps, "All caps (14848/15360/15872) present" if not missing_caps else f"Missing caps: {missing_caps}")
+    else:
+        _record("dual_os_invariants", False, "dual-os-invariants.md missing")
+
+    bad_skills: list[str] = []
+    for sk in REQUIRED_SKILLS:
+        p = repo_root / ".agents" / "skills" / sk / "SKILL.md"
+        if not p.is_file():
+            bad_skills.append(f"{sk} (missing)")
+            continue
+        fm = FRONTMATTER_RE.match(p.read_text(encoding="utf-8"))
+        if not fm or "name:" not in fm.group(1) or "description:" not in fm.group(1):
+            bad_skills.append(f"{sk} (invalid frontmatter)")
+    _record("agy_skills_11", not bad_skills, f"All {len(REQUIRED_SKILLS)} skills valid" if not bad_skills else f"Issues: {bad_skills}")
+
+    missing_tools = [t for t in REQUIRED_TOOLS if not (repo_root / t).is_file()]
+    _record("wave1_3_tools", not missing_tools, f"All {len(REQUIRED_TOOLS)} Wave 1-3 tools present" if not missing_tools else f"Missing: {missing_tools}")
+
+    next_action = repo_root / "docs" / "NEXT_ACTION.md"
+    if next_action.is_file():
+        ntxt = next_action.read_text(encoding="utf-8")
+        missing_anchors = [a for a in ("2026-12-07", "126.42", "161.03", "3,904.19") if a not in ntxt]
+        _record("win11_anchors_preserved", not missing_anchors, "Win11 2026-12-07 anchors preserved" if not missing_anchors else f"Missing: {missing_anchors}")
+    else:
+        _record("win11_anchors_preserved", False, "docs/NEXT_ACTION.md missing")
+
+    docs_dir = repo_root / "docs"
+    dirty_docs: list[str] = []
+    if docs_dir.is_dir():
+        for md in sorted(docs_dir.glob("*.md")):
+            if SPAN_ARTIFACT_RE.search(md.read_text(encoding="utf-8", errors="ignore")):
+                dirty_docs.append(md.name)
+    _record("docs_span_artifact_clean", not dirty_docs, "Zero [span_N] broken link artifacts in docs/*.md" if not dirty_docs else f"Dirty: {dirty_docs}")
+
+    passed_count = sum(1 for c in checks if c["passed"])
+    ready = passed_count == len(checks)
+    return {
+        "ready": ready,
+        "checks_passed": passed_count,
+        "checks_total": len(checks),
+        "details": checks,
+    }
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    status = "READY" if report["ready"] else "NOT_READY"
+    lines = [
+        f"# PR #24 Readiness Dashboard — {status} ({report['checks_passed']}/{report['checks_total']})",
+        "",
+        "| Check | Status | Detail |",
+        "| --- | --- | --- |",
+    ]
+    for c in report["details"]:
+        lines.append(f"| `{c['name']}` | {'PASS' if c['passed'] else 'FAIL'} | {c['detail']} |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="PR #24 readiness report.")
+    p.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
+    p.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    args = p.parse_args(argv)
+    report = evaluate_repo(args.repo_root.resolve())
+    if args.format == "json":
+        sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(render_markdown(report))
+    return 0 if report["ready"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

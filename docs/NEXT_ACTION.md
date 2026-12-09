@@ -7,7 +7,7 @@
 **CI Status**: `RX 7800 XT Hardware-Free Invariants CI` **100% PASS**
 **Primary Model Focus**: Qwen 4 (`Qwen4-35B-A3B`) under strict **0-SSD** invariants (zero SSD paging / zero spill to disk)
 
-> **Cold-Start Entry Point**: Starting a fresh Google Antigravity (`agy`) session on Ubuntu with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For 9700X iGPU headless wiring and bring-up, see [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md).
+> **Cold-Start Entry Point**: Starting a fresh Google Antigravity (`agy`) session on Ubuntu with zero prior chat history? Start with [`AGENTS.md`](../AGENTS.md), run `python3 tools/agy_context_pack.py --compact` (or `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`), and follow this runbook. For copy-paste Japanese prompts, see [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md). For 9700X iGPU headless wiring, see [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md). For Wave 3 Day-1→Priority 5 operations & `31 JPY/kWh` telemetry, see [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md).
 
 ## 1. Strictly Separated OS VRAM Profiles (Never Mix Across OSes)
 
@@ -62,35 +62,37 @@ Full historical detail: [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_S
 
 ### Pre-Flight Verification Commands (Linux)
 ```bash
-# 1. One-click cold-start bootstrap (iGPU headless check, ROCm 10.2, RO mount, context pack)
+# 1. ROCm 10.2 Env Doctor + one-click cold-start bootstrap
+bash tools/ROCM-ENV-DOCTOR-LINUX.sh
 bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh
 
-# 2. Verify 9700X iGPU display + headless RX 7800 XT (15872 MiB) & ROCm Agent 2 = gfx1101
+# 2. Verify 9700X iGPU display + headless RX 7800 XT (15872 MiB)
 bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh
-rocminfo | grep -E "Agent [0-9]|Name:|Marketing Name:"
+python3 tools/agy_pr24_readiness_report.py
 
-# 3. Verify branch & hardware-free invariants before benchmarking
+# 3. Verify branch & links before benchmarking
 git status -sb
 python3 tools/check_links.py
 ```
 
-Detailed Linux setup guides: [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
+Detailed Linux setup guides: [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md), [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md), and [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md).
 
 ## 4. Next Action Queue — Ubuntu Day-1 Priority Optimization (Qwen 4 Focus)
 
-Execute in strict numerical order. Audit any new optimization idea with `python3 tools/agy_dead_end_checker.py` before running, and log every verified run (command, commit SHA, OS profile, `STRATA_HIP_SAFE_CAP_MIB`, `STRATA_HIP_GRAPH`, tok/s, needle score, and `0-SSD` confirmation) via `python3 tools/agy_session_logger.py` into [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md).
+Execute in strict numerical order (or chain Priority 1→4 via `bash tools/LINUX-DAY1-FULL-SUITE.sh --execute --stage all`). Audit ideas with `tools/agy_dead_end_checker.py`, enforce KLD/Needle parity with `tools/agy_kld_regression_guard.py`, measure `31 JPY/kWh` power/thermals with `tools/rocm_power_thermal_cost.py`, and generate Win11 A/B tables with `tools/linux_vs_win11_ab_reporter.py`.
 
-1. **Priority 1 — 9700X iGPU Headless Bring-Up (`15872 MiB`) + `AGY-LINUX-ONECLICK-BOOTSTRAP.sh`**: Follow [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) to route display output through the Ryzen 7 9700X iGPU, confirm headless RX 7800 XT (`15872 MiB` / `15.50 GiB`) via `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh`, and run `bash tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh` (verifies `Agent 2 = gfx1101`, read-only `/mnt/win-k-models` mount, `0-SSD` settings, and repo context pack).
-2. **Priority 2 — First-Boot Linux Headless Baseline vs. Win11 A/B (`15872 MiB`, `0-SSD`)**: Run `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh` and `tools/rx7800xt_dual_os_ab.py` under `STRATA_HIP_SAFE_CAP_MIB=15872`, `STRATA_HIP_GRAPH=0`, verifying `0-SSD` and comparing against preserved Win11 `2026-12-07` baselines (`ja 126.42 / 109.73`, `code 161.03`, `p16k 3,904.19`, decode `87.21`).
-3. **Priority 3 — `ROCM-HIPGRAPH-AB-LINUX.sh` (`STRATA_HIP_GRAPH=0` vs `1`)**: Unlock native KFD HIP Graph capture/replay (blocked on Win11 WDDM) by running `bash tools/ROCM-HIPGRAPH-AB-LINUX.sh` under headless `15872 MiB`, toggling only `STRATA_HIP_GRAPH=0` vs `1` with fixed-baseline KLD parity and `0-SSD` verification.
-4. **Priority 4 — `rocm_verify_window_profiler.py` (`rocprofv3` 40-Layer Breakdown)**: Run `python3 tools/rocm_verify_window_profiler.py` (`rocprofv3`) to break down the 40-layer verify window (`GDN` / `QSA` / `MoE` / `lm_head` / `MTP`; Win11 anchor `~11.86–12.01 ms/round`, MTP `3.0 ms/round`) and rank the top wall-clock hotspots for next-wave kernel optimization.
-5. **Priority 5 — Long-Context 96K / 192K / 256K VRAM-Fast + Needle `3/3` under `15872 MiB`**: Validate `IQ3_XXS + PLE Q5_1 + GPU LoRA` (and `UD-IQ3_S` parity) across `96K`, `192K`, and `256K` under headless `15872 MiB` (`+512 MiB` over dGPU-display / `+1,024 MiB` over Win11 WDDM) with strict `0-SSD` and exact needle `3/3`.
+1. **Priority 1 — 9700X iGPU Headless Bring-Up (`15872 MiB`) + `ROCM-ENV-DOCTOR-LINUX.sh`**: Route display output through the Ryzen 7 9700X iGPU, confirm headless RX 7800 XT (`15872 MiB`) via `tools/DETECT-GFX1101-HEADLESS-LINUX.sh` & `tools/ROCM-ENV-DOCTOR-LINUX.sh`, and run `tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh`.
+2. **Priority 2 — First-Boot Linux Headless Baseline vs. Win11 A/B (`15872 MiB`, `0-SSD`)**: Run `tools/BENCH-GSQ-RCO-IQ3XXS-LINUX.sh` and `tools/linux_vs_win11_ab_reporter.py` under `STRATA_HIP_SAFE_CAP_MIB=15872`, `STRATA_HIP_GRAPH=0` against preserved Win11 `2026-12-07` baselines (`ja 126.42 / 109.73`, `code 161.03`, `p16k 3,904.19`, decode `87.21`).
+3. **Priority 3 — `ROCM-HIPGRAPH-AB-LINUX.sh` (`STRATA_HIP_GRAPH=0` vs `1`)**: Unlock native KFD HIP Graph capture/replay under headless `15872 MiB` with `tools/agy_kld_regression_guard.py` (`KLD <= 0.006`, Needle `3/3`, `0-SSD`).
+4. **Priority 4 — `rocm_verify_window_profiler.py` + `rocm_power_thermal_cost.py`**: Profile the 40-layer verify window (`GDN` / `QSA` / `MoE` / `lm_head` / `MTP`; Win11 anchor `~11.86–12.01 ms/round`) and record `amd-smi` + `sensors -j` thermals and `31 JPY/kWh` electricity cost.
+5. **Priority 5 — `LINUX-LONGCTX-NEEDLE-BENCH.sh` (`96K / 192K / 256K` VRAM-Fast + Needle `3/3`)**: Validate `IQ3_XXS + PLE Q5_1 + GPU LoRA` and `UD-IQ3_S` across `96K`, `192K`, and `256K` under headless `15872 MiB` with `/proc/vmstat` `0-SSD` and Needle `3/3`.
 
 ## 5. Authoritative References (Verified Links)
 
 - [`AGENTS.md`](../AGENTS.md) — Repo-wide agent contract, invariants, and workflow rules
 - [`AGY_LINUX_COLDSTART_PLAYBOOK.md`](AGY_LINUX_COLDSTART_PLAYBOOK.md) — Zero-history Japanese/English cold-start prompts
 - [`RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) — Ryzen 7 9700X iGPU display + headless RX 7800 XT (`15872 MiB`) guide
+- [`RX7800XT_WAVE3_OPERATIONS_GUIDE.md`](RX7800XT_WAVE3_OPERATIONS_GUIDE.md) — Day-1→Priority 5 operations & `31 JPY/kWh` telemetry runbook
 - [`RX7800XT_MEASURED_LEDGER.md`](RX7800XT_MEASURED_LEDGER.md) — Canonical Win11 & Linux benchmark ledger
 - [`RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`](RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md) — Ubuntu 24.04.5 LTS + apt ROCm 10.2 setup & dual-OS guide
 - [`RX7800XT_2026-12-07_SUMMARY.md`](RX7800XT_2026-12-07_SUMMARY.md) — Preserved Win11 `2026-12-07` milestone summary
