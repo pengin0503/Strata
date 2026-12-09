@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Latest Verified State (Always Overwrite — Updated `2026-12-09`, Wave 7A)
+## 1. Latest Verified State (Always Overwrite — Updated `2026-12-09`, Wave 7C)
 
 ### Hardware, OS & Locked Model Stack
 - **GPU / CPU / RAM**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 16 GB VRAM) + Ryzen 7 9700X + 32 GB DDR5-5600
@@ -21,10 +21,10 @@
 ### Current Best vs. Win11 Reference Targets (`2026-12-07`, Strictly OS-Separated)
 | Workload | Ubuntu `strata-mix` (`mix-s`, Latest) | Win11 `q4lite` Reference (`IQ3_XXS` / `UD-IQ3_S`) | Gap to Beat | Quality / 0-SSD |
 | --- | ---: | ---: | ---: | :---: |
-| **Code Decode (`160 tok`)** | **`136.15 tok/s`** (`--spec 3`, `7.34 ms/tok`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / Linux `strata` **`161.53`** | `+18.3%` vs Win11 (`+5.4%` vs `UD-IQ3_S`) | `ΔKLD=0.000`, `0-SSD PASS` |
-| **JA Decode (`160 tok`)** | **`95.88 tok/s`** (`--spec 1`) / `85.75` (`+LoRA`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+31.9%` / `+28.0%` | `ΔKLD=0.000`, `0-SSD PASS` |
-| **16K Prefill** | **`1,666.4 tok/s`** (`chunk=2048`, `9.83 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `2.49×` | `0-SSD PASS` |
-| **32K Prefill + Needle** | **`1,572.2 tok/s`** (`20.8 s`), decode `103.89` | — | — | **Needle 3/3 PASS**, `0-SSD PASS` |
+| **Code Decode (`160 tok`)** | **`136.15 tok/s`** (`--spec 3`, `7.34 ms/tok`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | `+18.3%` vs Win11 (`+5.4%` vs `UD-IQ3_S`) | `ΔKLD=0.000`, `0-SSD PASS` |
+| **JA Decode (`160 tok`)** | **`97.41 tok/s`** (`--spec 1`) / `85.75` (`+LoRA`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+29.8%` / `+28.0%` | `ΔKLD=0.000`, `0-SSD PASS` |
+| **16K Prefill** | **`1,788.6 tok/s`** (`chunk=2048`, `9.16 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `2.32×` | `0-SSD PASS` |
+| **32K Prefill + Needle** | **`1,707.8 tok/s`** (`19.2 s`), decode **`115.66`** | — | — | **Needle 3/3 PASS**, `0-SSD PASS` |
 | **96K Prefill + Needle** | **`1,096.6 tok/s`** (`89.6 s`), decode **`93.45`** | `3,732 tok/s`, decode `111.35` | `3.40×` / `+19.2%` | **Needle 3/3 PASS** (`95.9%` VRAM) |
 | **192K Prefill + Needle** | **`465.4 tok/s`** (`424 s`), decode `34.89` | `3,271 tok/s`, decode `96.39` | `7.03×` / `2.76×` | **Needle 3/3 PASS**, `0-SSD PASS` |
 
@@ -42,10 +42,10 @@ ENV="STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_Q4_SPEC_WAVE32=1 STRATA_HC_Q8=0 STRATA
 # Code Decode Best (136.15 tok/s, Exact Match):
 env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 3 --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
 
-# JA Decode Best (95.88 tok/s no LoRA; add --lora "$LORA" for 85.75 tok/s JA LoRA):
+# JA Decode Best (97.41 tok/s no LoRA; add --lora "$LORA" for 85.75 tok/s JA LoRA):
 env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 1 --ids "248045,846,198,95779,113652,247443,174635,15303,195946,28452,23,15,15,96356,98020,15685,247206,172808,1710,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
 
-# 16K Prefill Best (1,666.4 tok/s):
+# 16K Prefill Best (1,788.6 tok/s):
 env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 16384 --prefill-chunk 2048 --max-tokens 16 --max-ctx 16640
 ```
 
@@ -81,7 +81,7 @@ env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "24
 | **HC Tail-Effect Fix (`260`-block `hc_down` + 4-col `hc_up`)** | **ADOPT** | `+1.29 tok/s` (`131.4 → 132.7 tok/s`) | `0.000` | Kills 65-block / 60-CU tail |
 | **MTP-1207 (`e45bb952`) + FR-Spec 48K MALL (`STRATA_MTP_FRSPEC_48K=1`)** | **ADOPT (opt-in)** | `49.5 MiB < 64 MiB MALL` (`-212 MiB` VRAM), `+2.5 tok/s` | `0.000` | Draft-only; target stays `i8` |
 | **Fused Dense Projections (`STRATA_MIX_FUSE_DENSE_PROJ=1`)** | **ADOPT (opt-in)** | Code `+2.3%` (`133.1 → 136.15`), JA `+1.3%` (`94.6 → 95.88`) | `0.000` | `-90` launches/rnd (`qkv+z`, `q+k+v`, `sh_g+u`) |
-| **Native RDNA 3 WMMA FP16 (`128×128` Dense + Fused `BM=32` MoE)** | **ADOPT** | **16K Prefill `575 → 1,666 tok/s` (+190%)** | `0.000` | Bypasses rocBLAS non-WMMA |
+| **Native RDNA 3 WMMA FP16 (`128×128` Dense + Fused `BM=32` MoE `191`-VGPR)** | **ADOPT** | **16K `575 → 1,788.6 tok/s` (+211%), 32K `1,707.8` (3/3)** | `0.000` | Bypasses rocBLAS non-WMMA |
 | **Dynamic Long-Ctx `kv_res_mib` (`20 MiB/1K`)** | **ADOPT** | **96K Prefill `+29.5%`, Decode `+40.5%`** | `0.000` | `95.9%` VRAM @ 96K; 192K 3/3 PASS |
 | **GPU `lm_head` LoRA (`--lora *.lhl`)** | **OPT-IN** | `17.67 MiB` VRAM, JA `85.75 tok/s` | Adapter | Clean JA prose |
 | **Auto-SAM (`STRATA_MTP_AUTOSAM=1`)** | **OPT-IN (repetitive)** | `2.8 MiB` RAM; short Code `-8.2%` @ `min_match=3` | `0.000` | Use `min_match>=4` on JSON/copy-edit |
@@ -106,7 +106,8 @@ env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "24
 | Wave 5B–5C | `8b552efb5` | `131.43` | `94.33` | Auto-SAM + GPU LoRA + 4-deep pipelined MAD1/MoE decode |
 | **Wave 5D** | `bf11261c9` | **`132.72`** | `94.88` | HC 260-block tail fix + 4-col `hc_up` + CurveK `K=4` audit |
 | Wave 6E | `2073fd823` | `132.44` | `95.02` | `moe_dedup` `CHUNK_ROWS=16` (`C=1,2`, 1/2 warmup) + Win11 `VEC2`/`PERMLANE` (`ΔKLD=0`) |
-| **Wave 7A** | `HEAD` | **`136.15`** | **`95.88`** | Bit-exact dense projection fusion (`STRATA_MIX_FUSE_DENSE_PROJ=1`, `-90` launches/rnd, `ΔKLD=0`) |
+| Wave 7A | `6a0f7bc28` | **`136.15`** | `95.88` | Bit-exact dense projection fusion (`STRATA_MIX_FUSE_DENSE_PROJ=1`, `-90` launches/rnd, `ΔKLD=0`) |
+| **Wave 7B–7C** | `HEAD` | `135.44` | **`97.41`** | `moe_dedup<MAX_C>` VGPR `145→112` (+1.6% JA) + MoE prefill WMMA VGPR `230→191` (`ΔKLD=0`) |
 
 ### Prefill & Long-Context Needle Timeline (`0-SSD PASS`)
 | Wave | Commit | 16K (`tok/s`) | 32K + Needle | 96K + Needle | 192K + Needle |
@@ -114,7 +115,8 @@ env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "24
 | Wave 4E | `122d982f3` | `575.2` | `575` (3/3) | — | — |
 | Wave 5A | `12c4bf62a` | `926.2` | `891.7` (3/3, dec `97.4`) | `700.1` (3/3, dec `63.2`) | — |
 | Wave 5C | `8b552efb5` | `1,576.7` | `1,305.9` (3/3, dec `105.8`) | `846.8` (3/3, dec `66.5`) | — |
-| **Wave 5E** | `bf11261c9` | **`1,666.4`** | **`1,572.2`** (3/3, dec `103.9`) | **`1,096.6`** (3/3, dec **`93.45`**) | **`465.4`** (3/3, dec `34.89`) |
+| Wave 5E | `bf11261c9` | `1,666.4` | `1,572.2` (3/3, dec `103.9`) | **`1,096.6`** (3/3, dec **`93.45`**) | **`465.4`** (3/3, dec `34.89`) |
+| **Wave 7C** | `HEAD` | **`1,788.6`** | **`1,707.8`** (3/3, dec **`115.66`**) | — | — |
 
 ---
 
@@ -126,3 +128,4 @@ env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "24
 - `hipblasGemmEx` per-expert MoE prefill loop (`20,480` launches): bottlenecked 16K prefill to `359.4 tok/s`.
 - `CurveK K=4` (`--spec 4`) as default on `mix-s`: regressed `131.95 → 116.95 tok/s` (`T=5` VGPR + chain cost).
 - **Re-quantizing 5-bit MAD1 dense weights or `i8` target `lm_head` on GPU (Wave 6A/6B/6D)**: compounding quantization noise across 40L failed the `< 0.01` KLD gate on full `V=248,320` teacher-forced logits — `dense_i8` (`mean_ΔKLD=0.041`, `113.55 tok/s`), `dense_q5_g32` (`mean_ΔKLD=0.072–0.089`, `116.18 tok/s`), `dense_q4` (`mean_ΔKLD=0.117–0.173`, `141.87 tok/s`), `lmhead_q4` (`+0.019 ΔKLD`). Reverted; never re-quantize `mix.mad1` dense weights.
+- **8-col `mix_hc_up_mix_bf16_batch_kernel` (`256` blocks, Wave 7B-2)**: regressed Code `135.44 → 133.00 tok/s` and JA `97.41 → 94.22 tok/s` (doubled `s_acc` LDS, cut `w_up` wave latency hiding). Reverted to 4-col (`512` blocks).

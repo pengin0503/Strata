@@ -2209,6 +2209,7 @@ __device__ __forceinline__ void dispatch_dedup_bits(
     }
 }
 
+template <int MAX_C>
 __global__ void __launch_bounds__(128)
 moe_dedup_gate_up_batch_kernel(
     const Mix1ExpertDesc* __restrict__ table,
@@ -2225,7 +2226,7 @@ moe_dedup_gate_up_batch_kernel(
     if (cnt == 0) return;
 
     __shared__ float smem16[4][16][2];
-    __shared__ float smem8[4][8][5];
+    __shared__ float smem8[4][8][MAX_C >= 3 ? MAX_C : 1];
     const int chunk_base = static_cast<int>(blockIdx.x) * 16;
     const int tid = threadIdx.x;
     const Mix1ExpertDesc desc = table[grp.eid];
@@ -2237,7 +2238,7 @@ moe_dedup_gate_up_batch_kernel(
         if (tid < 16) {
             d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + tid] = out_vals[0];
         }
-    } else if (cnt == 2) {
+    } else if (cnt == 2 || MAX_C <= 2) {
         const float* x_ptrs[2] = {
             x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
             x_rot + static_cast<size_t>(grp.toks[1]) * n_embd};
@@ -2247,60 +2248,65 @@ moe_dedup_gate_up_batch_kernel(
             d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + tid] = out_vals[0];
             d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + tid] = out_vals[1];
         }
-    } else if (cnt == 3) {
-        const float* x_ptrs[3] = {
-            x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[2]) * n_embd};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[3];
-            dispatch_dedup_bits<4, 8, 3>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-                d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
+    } else if constexpr (MAX_C >= 3) {
+        if (cnt == 3 || MAX_C == 3) {
+            const float* x_ptrs[3] = {
+                x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
+                x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
+                x_rot + static_cast<size_t>(grp.toks[2]) * n_embd};
+            for (int sub = 0; sub < 2; ++sub) {
+                float out_vals[3];
+                dispatch_dedup_bits<4, 8, 3>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
+                if (tid < 8) {
+                    d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
+                    d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
+                    d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
+                }
+                if (sub == 0) __syncthreads();
             }
-            if (sub == 0) __syncthreads();
-        }
-    } else if (cnt == 4) {
-        const float* x_ptrs[4] = {
-            x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[2]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[3]) * n_embd};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[4];
-            dispatch_dedup_bits<4, 8, 4>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-                d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
-                d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
+        } else if constexpr (MAX_C >= 4) {
+            if (cnt == 4 || MAX_C == 4) {
+                const float* x_ptrs[4] = {
+                    x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[2]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[3]) * n_embd};
+                for (int sub = 0; sub < 2; ++sub) {
+                    float out_vals[4];
+                    dispatch_dedup_bits<4, 8, 4>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
+                    if (tid < 8) {
+                        d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
+                        d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
+                        d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
+                        d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
+                    }
+                    if (sub == 0) __syncthreads();
+                }
+            } else if constexpr (MAX_C >= 5) {
+                const float* x_ptrs[5] = {
+                    x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[2]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[3]) * n_embd,
+                    x_rot + static_cast<size_t>(grp.toks[4]) * n_embd};
+                for (int sub = 0; sub < 2; ++sub) {
+                    float out_vals[5];
+                    dispatch_dedup_bits<4, 8, 5>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
+                    if (tid < 8) {
+                        d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
+                        d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
+                        d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
+                        d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
+                        d_gu[static_cast<size_t>(grp.slots[4]) * n_out + chunk_base + sub * 8 + tid] = out_vals[4];
+                    }
+                    if (sub == 0) __syncthreads();
+                }
             }
-            if (sub == 0) __syncthreads();
-        }
-    } else {
-        const float* x_ptrs[5] = {
-            x_rot + static_cast<size_t>(grp.toks[0]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[1]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[2]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[3]) * n_embd,
-            x_rot + static_cast<size_t>(grp.toks[4]) * n_embd};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[5];
-            dispatch_dedup_bits<4, 8, 5>(desc, x_ptrs, chunk_base + sub * 8, n_embd, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_gu[static_cast<size_t>(grp.slots[0]) * n_out + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
-                d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
-                d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
-                d_gu[static_cast<size_t>(grp.slots[4]) * n_out + chunk_base + sub * 8 + tid] = out_vals[4];
-            }
-            if (sub == 0) __syncthreads();
         }
     }
 }
 
+template <int MAX_C>
 __global__ void __launch_bounds__(128)
 moe_dedup_down_batch_kernel(
     const Mix1ExpertDesc* __restrict__ table,
@@ -2317,7 +2323,7 @@ moe_dedup_down_batch_kernel(
     if (cnt == 0) return;
 
     __shared__ float smem16[4][16][2];
-    __shared__ float smem8[4][8][5];
+    __shared__ float smem8[4][8][MAX_C >= 3 ? MAX_C : 1];
     const int chunk_base = static_cast<int>(blockIdx.x) * 16;
     const int tid = threadIdx.x;
     const Mix1ExpertDesc desc = table[grp.eid];
@@ -2330,7 +2336,7 @@ moe_dedup_down_batch_kernel(
         if (tid < 16) {
             d_down_tmp[s0 * n_embd + chunk_base + tid] = out_vals[0];
         }
-    } else if (cnt == 2) {
+    } else if (cnt == 2 || MAX_C <= 2) {
         const size_t s0 = grp.slots[0];
         const size_t s1 = grp.slots[1];
         const float* x_ptrs[2] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff};
@@ -2340,56 +2346,60 @@ moe_dedup_down_batch_kernel(
             d_down_tmp[s0 * n_embd + chunk_base + tid] = out_vals[0];
             d_down_tmp[s1 * n_embd + chunk_base + tid] = out_vals[1];
         }
-    } else if (cnt == 3) {
-        const size_t s0 = grp.slots[0];
-        const size_t s1 = grp.slots[1];
-        const size_t s2 = grp.slots[2];
-        const float* x_ptrs[3] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[3];
-            dispatch_dedup_bits<4, 8, 3>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-                d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
+    } else if constexpr (MAX_C >= 3) {
+        if (cnt == 3 || MAX_C == 3) {
+            const size_t s0 = grp.slots[0];
+            const size_t s1 = grp.slots[1];
+            const size_t s2 = grp.slots[2];
+            const float* x_ptrs[3] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff};
+            for (int sub = 0; sub < 2; ++sub) {
+                float out_vals[3];
+                dispatch_dedup_bits<4, 8, 3>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
+                if (tid < 8) {
+                    d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
+                    d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
+                    d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
+                }
+                if (sub == 0) __syncthreads();
             }
-            if (sub == 0) __syncthreads();
-        }
-    } else if (cnt == 4) {
-        const size_t s0 = grp.slots[0];
-        const size_t s1 = grp.slots[1];
-        const size_t s2 = grp.slots[2];
-        const size_t s3 = grp.slots[3];
-        const float* x_ptrs[4] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff, d_h_rot + s3 * n_ff};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[4];
-            dispatch_dedup_bits<4, 8, 4>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-                d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
-                d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
+        } else if constexpr (MAX_C >= 4) {
+            if (cnt == 4 || MAX_C == 4) {
+                const size_t s0 = grp.slots[0];
+                const size_t s1 = grp.slots[1];
+                const size_t s2 = grp.slots[2];
+                const size_t s3 = grp.slots[3];
+                const float* x_ptrs[4] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff, d_h_rot + s3 * n_ff};
+                for (int sub = 0; sub < 2; ++sub) {
+                    float out_vals[4];
+                    dispatch_dedup_bits<4, 8, 4>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
+                    if (tid < 8) {
+                        d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
+                        d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
+                        d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
+                        d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
+                    }
+                    if (sub == 0) __syncthreads();
+                }
+            } else if constexpr (MAX_C >= 5) {
+                const size_t s0 = grp.slots[0];
+                const size_t s1 = grp.slots[1];
+                const size_t s2 = grp.slots[2];
+                const size_t s3 = grp.slots[3];
+                const size_t s4 = grp.slots[4];
+                const float* x_ptrs[5] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff, d_h_rot + s3 * n_ff, d_h_rot + s4 * n_ff};
+                for (int sub = 0; sub < 2; ++sub) {
+                    float out_vals[5];
+                    dispatch_dedup_bits<4, 8, 5>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
+                    if (tid < 8) {
+                        d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
+                        d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
+                        d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
+                        d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
+                        d_down_tmp[s4 * n_embd + chunk_base + sub * 8 + tid] = out_vals[4];
+                    }
+                    if (sub == 0) __syncthreads();
+                }
             }
-            if (sub == 0) __syncthreads();
-        }
-    } else {
-        const size_t s0 = grp.slots[0];
-        const size_t s1 = grp.slots[1];
-        const size_t s2 = grp.slots[2];
-        const size_t s3 = grp.slots[3];
-        const size_t s4 = grp.slots[4];
-        const float* x_ptrs[5] = {d_h_rot + s0 * n_ff, d_h_rot + s1 * n_ff, d_h_rot + s2 * n_ff, d_h_rot + s3 * n_ff, d_h_rot + s4 * n_ff};
-        for (int sub = 0; sub < 2; ++sub) {
-            float out_vals[5];
-            dispatch_dedup_bits<4, 8, 5>(desc, x_ptrs, chunk_base + sub * 8, n_ff, mad_a, mad_b, smem8, out_vals, tid);
-            if (tid < 8) {
-                d_down_tmp[s0 * n_embd + chunk_base + sub * 8 + tid] = out_vals[0];
-                d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
-                d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
-                d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
-                d_down_tmp[s4 * n_embd + chunk_base + sub * 8 + tid] = out_vals[4];
-            }
-            if (sub == 0) __syncthreads();
         }
     }
 }
@@ -2484,12 +2494,30 @@ void mix_mad1_moe_topk_dedup_batch_f32(
         0, s,
         d_top_ids, d_plan, T, top_k);
 
-    hipLaunchKernelGGL(
-        moe_dedup_gate_up_batch_kernel,
-        dim3(static_cast<unsigned>(n_gu / 16), static_cast<unsigned>(M)),
-        dim3(128),
-        0, s,
-        d_gate_up_table, d_plan, d_x_rot, d_gu, n_gu, n_embd, mad_a, mad_b);
+    auto launch_gu = [&](auto max_c_tag) {
+        constexpr int MC = decltype(max_c_tag)::value;
+        hipLaunchKernelGGL(
+            (moe_dedup_gate_up_batch_kernel<MC>),
+            dim3(static_cast<unsigned>(n_gu / 16), static_cast<unsigned>(M)),
+            dim3(128),
+            0, s,
+            d_gate_up_table, d_plan, d_x_rot, d_gu, n_gu, n_embd, mad_a, mad_b);
+    };
+    auto launch_dn = [&](auto max_c_tag) {
+        constexpr int MC = decltype(max_c_tag)::value;
+        hipLaunchKernelGGL(
+            (moe_dedup_down_batch_kernel<MC>),
+            dim3(static_cast<unsigned>(n_embd / 16), static_cast<unsigned>(M)),
+            dim3(128),
+            0, s,
+            d_down_table, d_plan, d_h_rot, d_down_tmp, n_embd, n_ff, mad_a, mad_b);
+    };
+    switch (T) {
+        case 2: launch_gu(std::integral_constant<int, 2>{}); break;
+        case 3: launch_gu(std::integral_constant<int, 3>{}); break;
+        case 4: launch_gu(std::integral_constant<int, 4>{}); break;
+        default: launch_gu(std::integral_constant<int, 5>{}); break;
+    }
 
     hipLaunchKernelGGL(
         moe_swiglu_fwht128_kernel,
@@ -2498,12 +2526,12 @@ void mix_mad1_moe_topk_dedup_batch_f32(
         0, s,
         d_gu, d_h_rot, n_ff);
 
-    hipLaunchKernelGGL(
-        moe_dedup_down_batch_kernel,
-        dim3(static_cast<unsigned>(n_embd / 16), static_cast<unsigned>(M)),
-        dim3(128),
-        0, s,
-        d_down_table, d_plan, d_h_rot, d_down_tmp, n_embd, n_ff, mad_a, mad_b);
+    switch (T) {
+        case 2: launch_dn(std::integral_constant<int, 2>{}); break;
+        case 3: launch_dn(std::integral_constant<int, 3>{}); break;
+        case 4: launch_dn(std::integral_constant<int, 4>{}); break;
+        default: launch_dn(std::integral_constant<int, 5>{}); break;
+    }
 }
 
 void mix_moe_combine_shared_hc_inject_batch_f32(
@@ -3188,7 +3216,7 @@ mix_f16_wmma_gemm_kernel(
 }
 
 // High-intensity 128x128x32 RDNA 3 WMMA FP16 GEMM (8 Wave32s = 256 threads, 2x4 WMMA tiles/wave, 20 KiB LDS)
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 mix_f16_wmma_gemm_128x128_kernel(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ W,
@@ -3848,7 +3876,7 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     }
 }
 
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 3)
 mix_mad1_moe_prefill_wmma_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const Mix1PrefillTask* __restrict__ tasks,
@@ -3910,9 +3938,7 @@ mix_mad1_moe_prefill_wmma_kernel(
         switch (desc.bits) {
             case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
             case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            case 4: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            case 5: dequant_mad1_run16_to_lds<5>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
-            default: break;
+            default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
         }
         __syncthreads();
 
