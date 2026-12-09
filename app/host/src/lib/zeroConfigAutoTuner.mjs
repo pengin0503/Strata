@@ -1,6 +1,8 @@
 // Zero-latency 5-pillar Zero-Config Auto-Tuner & agy-style circular context ring math
 // Designed for Strata's Tauri native desktop app (app/desktop/src-tauri + app/host/src).
 
+export const DEFAULT_INITIAL_CTX = 32768;
+
 export const OS_PROFILES = Object.freeze({
   windows_11_wddm: Object.freeze({
     id: "windows_11_wddm",
@@ -73,6 +75,11 @@ const ANALYSIS_REGEX =
 const CREATIVE_REGEX =
   /(story|poem|novel|lyrics|brainstorm|roleplay|imagine|rewrite creatively|小説|物語|詩|歌詞|ブレスト|アイデア出し|創作|キャラクター)/i;
 
+function finiteNumber(value, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
 /**
  * 0-latency heuristic intent classifier (runs synchronously in <0.1ms on the desktop UI thread).
  */
@@ -97,17 +104,18 @@ export function resolveDynamicContext({
 } = {}) {
   const profile = OS_PROFILES[osProfile] ?? OS_PROFILES.ubuntu_2404_headless;
   const maxCtx = profile.maxCtxTokens;
-  const safeUsed = Math.max(0, Math.floor(Number(usedTokens) || 0));
+  const safeUsed = Math.max(0, Math.floor(finiteNumber(usedTokens, 0)));
   const safeCurrent = Math.min(
     maxCtx,
-    Math.max(CONTEXT_TIERS[0], Math.floor(Number(currentCtx) || CONTEXT_TIERS[0]))
+    Math.max(CONTEXT_TIERS[0], Math.floor(finiteNumber(currentCtx, CONTEXT_TIERS[0])))
   );
+  const safeRatio = Math.min(0.95, Math.max(0.25, finiteNumber(growThresholdRatio, 0.75)));
 
   const allowedTiers = CONTEXT_TIERS.filter((tier) => tier <= maxCtx);
   let targetCtx =
     allowedTiers.find((tier) => tier >= safeCurrent) ?? allowedTiers[allowedTiers.length - 1];
 
-  const requiredCapacity = Math.ceil(safeUsed / growThresholdRatio);
+  const requiredCapacity = Math.ceil(safeUsed / safeRatio);
   if (requiredCapacity > targetCtx) {
     targetCtx =
       allowedTiers.find((tier) => tier >= requiredCapacity) ??
@@ -128,7 +136,7 @@ export function resolveDynamicContext({
  * Pillar 3: Prompt-length-adaptive n_batch / n_ubatch sizing.
  */
 export function resolveBatchSizes(promptTokens = 0) {
-  const tokens = Math.max(0, Math.floor(Number(promptTokens) || 0));
+  const tokens = Math.max(0, Math.floor(finiteNumber(promptTokens, 0)));
   if (tokens <= 512) {
     return { nBatch: 512, nUbatch: 256 };
   }
@@ -149,11 +157,12 @@ export function resolveAdaptiveDraftN({
   previousEwma = null,
   alpha = 0.3,
 } = {}) {
-  const clampedObs = Math.min(1, Math.max(0, Number(observedAcceptanceRate) || 0));
-  const ewma =
-    previousEwma === null || previousEwma === undefined
-      ? clampedObs
-      : alpha * clampedObs + (1 - alpha) * Math.min(1, Math.max(0, Number(previousEwma) || 0));
+  const clampedObs = Math.min(1, Math.max(0, finiteNumber(observedAcceptanceRate, 0.65)));
+  const safeAlpha = Math.min(1, Math.max(0.05, finiteNumber(alpha, 0.3)));
+  const hasPrev = previousEwma !== null && previousEwma !== undefined && Number.isFinite(Number(previousEwma));
+  const ewma = !hasPrev
+    ? clampedObs
+    : safeAlpha * clampedObs + (1 - safeAlpha) * Math.min(1, Math.max(0, Number(previousEwma)));
 
   let draftN = 4;
   if (ewma < 0.25) {
@@ -175,7 +184,7 @@ export function resolveAdaptiveDraftN({
 }
 
 export function formatCtxK(tokens) {
-  const k = Math.round((Number(tokens) || 0) / 1024);
+  const k = Math.round(Math.max(0, finiteNumber(tokens, 0)) / 1024);
   return `${k}K`;
 }
 
@@ -219,7 +228,7 @@ export function computeZeroConfigAutoTune({
 
 /**
  * Applies optional manual overrides from the desktop context-ring popover
- * while enforcing Dual-OS 0-SSD ceilings and safe parameter bounds.
+ * while enforcing Dual-OS 0-SSD ceilings and safe finite parameter bounds.
  */
 export function applyManualAutoTuneOverrides(autoTune, overrides = null) {
   if (!overrides || typeof overrides !== "object") {
@@ -232,9 +241,18 @@ export function applyManualAutoTuneOverrides(autoTune, overrides = null) {
       : autoTune.osProfile;
   const profile = OS_PROFILES[profileId] ?? OS_PROFILES.ubuntu_2404_headless;
 
-  const hasTemp = overrides.temperature !== undefined && overrides.temperature !== null;
-  const hasCtx = overrides.nCtx !== undefined && overrides.nCtx !== null;
-  const hasDraft = overrides.draftN !== undefined && overrides.draftN !== null;
+  const hasTemp =
+    overrides.temperature !== undefined &&
+    overrides.temperature !== null &&
+    Number.isFinite(Number(overrides.temperature));
+  const hasCtx =
+    overrides.nCtx !== undefined &&
+    overrides.nCtx !== null &&
+    Number.isFinite(Number(overrides.nCtx));
+  const hasDraft =
+    overrides.draftN !== undefined &&
+    overrides.draftN !== null &&
+    Number.isFinite(Number(overrides.draftN));
   const hasProfile = Boolean(overrides.osProfile && OS_PROFILES[overrides.osProfile]);
 
   const temperature = hasTemp
@@ -271,15 +289,16 @@ export function computeContextRingState({
   autoTune,
   radius = 8,
 } = {}) {
-  const activeCtx = Math.max(1, autoTune?.nCtx ?? 8192);
-  const maxCtx = Math.max(activeCtx, autoTune?.maxCtx ?? 262144);
-  const safeUsed = Math.max(0, Math.floor(Number(usedTokens) || 0));
+  const activeCtx = Math.max(1, finiteNumber(autoTune?.nCtx, 8192));
+  const maxCtx = Math.max(activeCtx, finiteNumber(autoTune?.maxCtx, 262144));
+  const safeUsed = Math.max(0, Math.floor(finiteNumber(usedTokens, 0)));
+  const safeRadius = Math.max(2, finiteNumber(radius, 8));
 
   const rawRatio = safeUsed / activeCtx;
   const clampedRatio = Math.min(1, Math.max(0, rawRatio));
   const percent = Math.round(clampedRatio * 100);
 
-  const circumference = Number((2 * Math.PI * radius).toFixed(2));
+  const circumference = Number((2 * Math.PI * safeRadius).toFixed(2));
   const strokeDashoffset = Number((circumference * (1 - clampedRatio)).toFixed(2));
 
   let tone = "calm";
@@ -291,8 +310,8 @@ export function computeContextRingState({
 
   const tierLabel = `${formatCtxK(activeCtx)}/${formatCtxK(maxCtx)}`;
   const intentLabel = autoTune?.intentLabel ?? "Chat";
-  const temp = (autoTune?.temperature ?? 0.6).toFixed(2);
-  const draftN = autoTune?.draftN ?? 4;
+  const temp = finiteNumber(autoTune?.temperature, 0.6).toFixed(2);
+  const draftN = Math.min(6, Math.max(0, Math.round(finiteNumber(autoTune?.draftN, 4))));
   const zeroSsdTag = autoTune?.zeroSsdGuaranteed === false ? "SSD-Guard" : "0-SSD";
   const modePrefix = autoTune?.isOverridden ? "Manual" : "Auto";
 
@@ -304,7 +323,7 @@ export function computeContextRingState({
     activeCtx,
     maxCtx,
     percent,
-    radius,
+    radius: safeRadius,
     circumference,
     strokeDashoffset,
     tone,

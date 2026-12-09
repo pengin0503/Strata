@@ -1,24 +1,18 @@
 import React from "react";
 import {
   CONTEXT_TIERS,
+  DEFAULT_INITIAL_CTX,
   OS_PROFILES,
   applyManualAutoTuneOverrides,
   computeContextRingState,
   computeZeroConfigAutoTune,
   formatCtxK,
+  type ManualAutoTuneOverrides,
+  type OsProfileId,
+  type ZeroConfigAutoTuneResult,
 } from "../../lib/zeroConfigAutoTuner.mjs";
 
-export type OsProfileId =
-  | "windows_11_wddm"
-  | "ubuntu_2404_display"
-  | "ubuntu_2404_headless";
-
-export interface ManualAutoTuneOverrides {
-  temperature?: number | null;
-  nCtx?: number | null;
-  draftN?: number | null;
-  osProfile?: OsProfileId | null;
-}
+export type { ManualAutoTuneOverrides, OsProfileId };
 
 export interface Rx7800XtContextRingProps {
   usedTokens: number;
@@ -30,7 +24,7 @@ export interface Rx7800XtContextRingProps {
   previousEwma?: number | null;
   overrides?: ManualAutoTuneOverrides | null;
   onOverridesChange?: (next: ManualAutoTuneOverrides | null) => void;
-  onInspect?: (state: ReturnType<typeof applyManualAutoTuneOverrides>) => void;
+  onInspect?: (state: ZeroConfigAutoTuneResult) => void;
 }
 
 const TONE_COLORS: Record<string, string> = {
@@ -42,13 +36,13 @@ const TONE_COLORS: Record<string, string> = {
 /**
  * agy-style silent circular context ring for Strata's Tauri native desktop composer bar.
  * Displays dynamic 0-SSD context growth on hover with zero toast popups,
- * and opens a compact manual-override popover on click.
+ * and opens a compact manual-override popover on click (dismissible via Escape or outside click).
  */
 export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
   usedTokens,
   promptText = "",
   promptTokens = 0,
-  currentCtx = 8192,
+  currentCtx = DEFAULT_INITIAL_CTX,
   osProfile = "ubuntu_2404_headless",
   observedAcceptanceRate = 0.72,
   previousEwma = null,
@@ -59,6 +53,27 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
   const [popoverOpen, setPopoverOpen] = React.useState(false);
   const [localOverrides, setLocalOverrides] =
     React.useState<ManualAutoTuneOverrides | null>(null);
+  const wrapRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!popoverOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPopoverOpen(false);
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setPopoverOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("mousedown", handlePointerDown);
+    };
+  }, [popoverOpen]);
 
   const activeOverrides =
     controlledOverrides !== undefined ? controlledOverrides : localOverrides;
@@ -113,6 +128,7 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
 
   return (
     <div
+      ref={wrapRef}
       className="strata-composer-context-ring-wrap"
       style={{ position: "relative", display: "inline-flex", alignItems: "center" }}
     >
@@ -207,7 +223,9 @@ export const Rx7800XtContextRing: React.FC<Rx7800XtContextRingProps> = ({
             }}
           >
             <span>
-              {effectiveTune.isOverridden ? "Manual Override" : `Auto (${effectiveTune.intentLabel})`}
+              {effectiveTune.isOverridden
+                ? "Manual Override"
+                : `Auto (${effectiveTune.intentLabel})`}
             </span>
             <span style={{ opacity: 0.75 }}>
               {ring.percent}% · {ring.tierLabel}

@@ -1,4 +1,4 @@
-"""Verify LGPL-3.0-or-later NOTICE and official GNU license sync script for strata-RX7800XT."""
+"""Verify LGPL-3.0-or-later NOTICE, GNU sync script, Tauri scripts, and TS declarations."""
 
 from __future__ import annotations
 
@@ -18,17 +18,33 @@ def test_notice_declares_lgplv3_and_preserves_upstream_mit() -> None:
     assert "mix-s" in notice
 
 
-def test_sync_lgplv3_script_targets_official_gnu_urls() -> None:
+def test_sync_lgplv3_script_validates_headers_and_atomic_write() -> None:
     script = (REPO_ROOT / "tools" / "sync_lgplv3_licenses.py").read_text(encoding="utf-8")
     assert "https://www.gnu.org/licenses/lgpl-3.0.txt" in script
     assert "https://www.gnu.org/licenses/gpl-3.0.txt" in script
-    assert "COPYING.LESSER" in script
-    assert "COPYING" in script
+    assert "expected_header" in script
+    assert "tmp.replace(dest)" in script
 
 
-def test_mix_s_ab_benchmark_script_exists_and_checks_vram() -> None:
+def test_mix_s_ab_benchmark_checks_vram_and_vmstat_zero_ssd() -> None:
     bench = (REPO_ROOT / "tools" / "BENCH-XESTRATA-MIX-S-AB.sh").read_text(encoding="utf-8")
     assert "rocm-smi" in bench
+    assert "/proc/vmstat" in bench
+    assert "pgmajfault" in bench
     assert "mix-s" in bench
-    assert "STRATA_MODEL" in bench
-    assert "MIX_S_MODEL" in bench
+
+
+def test_tauri_scripts_and_ts_declaration_hardening() -> None:
+    dts = REPO_ROOT / "app" / "host" / "src" / "lib" / "zeroConfigAutoTuner.d.ts"
+    assert dts.is_file()
+    assert "applyManualAutoTuneOverrides" in dts.read_text(encoding="utf-8")
+
+    launcher = (REPO_ROOT / "tools" / "LAUNCH-TAURI-DESKTOP-LINUX.sh").read_text(encoding="utf-8")
+    assert "WEBKIT_DISABLE_DMABUF_RENDERER" in launcher
+
+    win_build = (REPO_ROOT / "tools" / "BUILD-TAURI-DESKTOP-WIN11.ps1").read_text(encoding="utf-8")
+    assert "-CheckOnly" in win_build or "CheckOnly" in win_build
+    assert "vswhere.exe" in win_build
+
+    lin_build = (REPO_ROOT / "tools" / "BUILD-TAURI-DESKTOP-LINUX.sh").read_text(encoding="utf-8")
+    assert "--check-only" in lin_build

@@ -10,6 +10,7 @@
 [CmdletBinding()]
 param(
   [switch]$SkipFrontendInstall,
+  [switch]$CheckOnly,
   [ValidateSet("nsis", "msi", "all")]
   [string]$Bundles = "nsis"
 )
@@ -27,7 +28,20 @@ foreach ($cmd in @("node", "npm", "cargo", "rustc")) {
   }
 }
 
-Write-Host "[strata-desktop-win11] Node: $(node -v) | Rust: $(rustc --version)"
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+$hasMsvc = (Get-Command cl.exe -ErrorAction SilentlyContinue) -or (
+  (Test-Path $vswhere) -and (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+)
+if (-not $hasMsvc) {
+  throw "MSVC C++ Build Tools were not detected. Install Visual Studio Build Tools ('Desktop development with C++') before running Tauri build."
+}
+
+Write-Host "[strata-desktop-win11] Node: $(node -v) | Rust: $(rustc --version) | MSVC: OK"
+
+if ($CheckOnly) {
+  Write-Host "[strata-desktop-win11] -CheckOnly preflight passed." -ForegroundColor Green
+  return
+}
 
 Push-Location $HostDir
 try {

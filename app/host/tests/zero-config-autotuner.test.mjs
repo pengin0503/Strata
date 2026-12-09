@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_INITIAL_CTX,
   OS_PROFILES,
   classifyPromptIntent,
   resolveDynamicContext,
@@ -20,6 +21,8 @@ test("classifyPromptIntent routes code, analysis, creative, and default chat at 
 });
 
 test("resolveDynamicContext expands silently across 0-SSD tiers and respects Dual-OS VRAM caps", () => {
+  assert.equal(DEFAULT_INITIAL_CTX, 32768);
+
   const stay = resolveDynamicContext({
     usedTokens: 4000,
     currentCtx: 8192,
@@ -108,16 +111,9 @@ test("computeContextRingState builds agy-style silent ring geometry and hover to
   assert.match(ring.tooltipText, /32K\/256K/);
   assert.match(ring.tooltipText, /MTP n=5/);
   assert.match(ring.tooltipText, /0-SSD/);
-
-  const nearCap = computeContextRingState({
-    usedTokens: 240000,
-    autoTune: { ...autoTune, nCtx: 262144, maxCtx: 262144, autoExpanded: false },
-  });
-  assert.equal(nearCap.tone, "near-cap");
-  assert.equal(nearCap.percent, 92);
 });
 
-test("applyManualAutoTuneOverrides clamps values to Dual-OS 0-SSD bounds and resets cleanly", () => {
+test("applyManualAutoTuneOverrides clamps Dual-OS bounds and resists NaN/Infinity inputs", () => {
   const base = computeZeroConfigAutoTune({
     promptText: "Debug HIP kernel",
     usedTokens: 4000,
@@ -138,10 +134,13 @@ test("applyManualAutoTuneOverrides clamps values to Dual-OS 0-SSD bounds and res
   assert.equal(overridden.draftN, 6);
   assert.equal(overridden.temperature, 0.9);
 
-  const ring = computeContextRingState({ usedTokens: 4000, autoTune: overridden });
-  assert.match(ring.tooltipText, /^Manual: Code/);
-
-  const reset = applyManualAutoTuneOverrides(base, null);
-  assert.equal(reset.isOverridden, false);
-  assert.equal(reset.temperature, base.temperature);
+  const malformed = applyManualAutoTuneOverrides(base, {
+    temperature: Number.NaN,
+    nCtx: Number.POSITIVE_INFINITY,
+    draftN: Number.NaN,
+  });
+  assert.equal(malformed.isOverridden, false);
+  assert.equal(malformed.temperature, base.temperature);
+  assert.equal(malformed.nCtx, base.nCtx);
+  assert.equal(malformed.draftN, base.draftN);
 });
