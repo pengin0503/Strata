@@ -6,18 +6,24 @@ Persistent local scratchpad for `strata-mix` (`engine/src/mix/mix_main.cpp` + `e
 - **GPU**: RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 16 GB VRAM)
 - **OS**: Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`linux-display`, `STRATA_HIP_SAFE_CAP_MIB=15360`)
 - **Models**:
-  - `/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` (12.437 GiB, 100% VRAM resident = 11.988 GiB, 1.50 s load, 3,574 MiB free)
-  - `/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-IQ4_NL.gguf` (10.73 GiB)
-  - MTP (Stage 2): `/mnt/k-drive/Models/Qwen4-35B-A3B-Balanced/Qwen4-35B-A3B-MTP.strata` (358 MiB)
+  - `/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix` (12.437 GiB, 100% VRAM resident = 11.988 GiB, 1.50 s load)
+  - `/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-PLE-IQ4_NL.gguf` (10.73 GiB, host mmap, 0-SSD)
+  - `/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-MTP.strata` (358 MiB -> 386.3 MiB VRAM with BF16 trunk + 256 experts, 0.18 s load; total VRAM 13,228 MiB, 3,140 MiB free)
 - **Build**: `build-linux-q4lite-hip/strata-mix` (links `libq4lite_gpu.a` + `libq4lite_core.a` read-only)
 - **Hard Invariant**: `pswpin_delta == 0 && pswpout_delta == 0` (0-SSD PASS), exact output parity.
 
-## Progress Timeline (Single-Token, No MTP)
+## Progress Timeline (`160 tok`, `linux-display`, `STRATA_HIP_SAFE_CAP_MIB=15360`)
 | Stage | Key Changes | Code (`160 tok`) | JA (`160 tok`) | Notes |
 | --- | --- | --- | --- | --- |
 | Baseline (`7362254f7`) | First E2E eager `strata-mix` + `fused_gdn.cu` `STRATA_GDN_QH` fix | `42.47 tok/s` (`23.55 ms`) | `42.10 tok/s` (`23.75 ms`) | 100% VRAM, 0-SSD PASS |
 | Wave 1 (`43f8df4c5`) | `STRATA_Q4_SPEC_WAVE32=1` + fused BF16 HC (`down_inject`, `up_mix`) + 40L HIP Graph (`--graph 1`) | `50.40 tok/s` (`19.84 ms`, +18.7%) | `50.02 tok/s` (`19.99 ms`, +18.8%) | Bit-identical, 0-SSD PASS |
-| Wave 2 (RDNA 3 microarch) | Coalesced 20-lane `u5`/12-lane `u3` + `alignbit`, deferred Wave32 shuffles (`mix.mad1` + `lm_head` 548 GB/s!), full-rate `v_mad_u32_u24` + `v_sad_u8(..., -126)`, 8-row `N<=1024`, dual-stream `stream2` shared/MoE overlap, fused `moe_add_shared_hc_inject`, skip duplicate FWHT | **`62.54 tok/s`** (`15.99 ms`, **+47.3%**) | **`63.09 tok/s`** (`15.85 ms`, **+49.9%**) | Bit-identical, 0-SSD PASS |
+| Wave 2 (`cf89d56bc`) | Coalesced 20-lane `u5`/12-lane `u3` + `alignbit`, deferred Wave32 shuffles (`mix.mad1` + `lm_head` 548 GB/s!), full-rate `v_mad_u32_u24` + `v_sad_u8(..., -126)`, 8-row `N<=1024`, dual-stream `stream2` shared/MoE overlap, fused `moe_add_shared_hc_inject`, skip duplicate FWHT | `62.54 tok/s` (`15.99 ms`, +47.3%) | `63.09 tok/s` (`15.85 ms`, +49.9%) | Bit-identical, 0-SSD PASS |
+| Wave 3 (MTP Speculative) | `verify_kernels.cu` `STRATA_GDN_QH` fix (4 sites), `T=1..4` weight-reusing batched kernels (0 VGPR spills), `MixMtpDrafter` (BF16 trunk + `q4lite::gpu::fwht128` + shared `i8 lm_head` + Refresh/Chain HIP Graph), `moe_down_combine` 8-row (`16 waves/SIMD`), 40L Verify+Accept+Commit single HIP Graph | **`101.10 tok/s`** (`--spec 2`, `9.89 ms/tok`, `2.50 tok/rnd`, `75.0%` acc, **2.38×**) | **`89.56 tok/s`** (`--spec 1`, `11.17 ms/tok`, `1.77 tok/rnd`, `76.7%` acc, **2.13×**) | **EXACT MATCH** vs `--spec 0`, 0-SSD PASS |
+
+## Confirmed Dead Ends in `strata-mix` (Do Not Retry)
+- `mix_mad1_gemv_batch_kernel` `CHUNK_ROWS=16` for `T=2,3`: regressed Code `--spec 2` `96.47 -> 86.91 tok/s` (VGPR pressure dropped occupancy). Keep `CHUNK_ROWS=8`.
+- `NUM_WAVES=4` for `K >= 1024` (1-tok): regressed `56.28 -> 55.17 tok/s`.
+- `NUM_WAVES=16` for `K >= 2048` (1-tok): regressed `58.52 -> 57.86 tok/s`.
 
 ## `rocprofv3` Breakdown at Wave 1 (`19.84 ms/tok`, 84 steps)
 1. `mix_mad1_gemv_v2_kernel<5, true, 8>` + `<5, true, 4>`: **`8.51 ms/tok` (47%)** — `838 MiB` at only `103 GB/s` (4.3x below roofline!). Root causes: divergent `load_4codes<5>`, 32-block under-occupancy for `N=512`, serial shared expert.

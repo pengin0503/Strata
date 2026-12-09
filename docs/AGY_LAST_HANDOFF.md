@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-09T07:40:31+00:00`
+- **Timestamp (UTC)**: `2026-12-09T08:05:11+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `docs/reorganize-rx7800xt-blueprint`
-- **HEAD**: `43f8df4c5`
-- **Dirty Files**: `5`
+- **HEAD**: `cf89d56bc`
+- **Dirty Files**: `7`
 - **Recent Commits**:
+  - `cf89d56bc perf(rx7800xt): RDNA3 v_mad_u32_u24+v_sad_u8, coalesced u5/u3, deferred shuffles (lm_head 548 GB/s), dual-stream MoE -> 63.09 tok/s 1-tok`
   - `43f8df4c5 perf(rx7800xt): fused BF16 HC + 32-bit u5 loads + 40L HIP Graph in strata-mix (42.5 -> 50.4 tok/s, 1-tok)`
   - `7362254f7 feat(rx7800xt): end-to-end native strata-mix text generation for Qwen4-35B-A3B-mix-s (100% VRAM, 1.5s load, 0-SSD)`
   - `9ac2f8efb feat(rx7800xt): add batched top-8 MIX1 MoE, i8 lm_head, and 40-layer elastic VRAM Mix1GpuModel`
   - `1d47af073 feat(rx7800xt): resolve PR #24 Gates 1-3 and add native gfx1101 MIX1 (mix-s) reader & Wave32 HIP kernel`
-  - `bb4f1250f fix(agy-rules): change gfx1101-kernels.md frontmatter globs from YAML sequence to string and add regression test`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)
@@ -57,6 +57,7 @@
 - **`STRATA_L2_PF=2`** | `+0.26 tok/s` (noise), `KLD = 0.006608` (> 0.004) | **REJECTED** (Wave 15). Also `const volatile` bypasses RDNA3 MALL (`glc=1 dlc=1`); test `STRATA_L2_PF=3` instead.
 - PR #10 Wave 3–4 kernels: **Measured & rejected/reverted in Steps 11–12** (see Section 6).
 - **CONFIRMED REJECTED / DO-NOT-RETRY (measured slower on RX 7800 XT):**
+- **Rejected**: `mix_mad1_gemv_batch_kernel` `CHUNK_ROWS=16` for `T=2,3` regressed Code `--spec 2` `96.47 → 86.91 tok/s` (occupancy drop); reverted to `CHUNK_ROWS=8`.
 
 ## Available Skills
 - `dead-end-audit` (`.agents/skills/dead-end-audit`): Mandatory pre-flight audit BEFORE implementing, toggling, or benchmarking any new Strata RX 7800 XT optimization hypothesis. Checks historical ledgers, permanent dead ends, and OS-specific failure boundaries so zero-history agy sessions never waste GPU time retrying confirmed regressions.

@@ -139,4 +139,104 @@ void mix_hc_up_mix_bf16_f32(
     int hc_rank,
     void* stream);
 
+// ---- Batched T-token (T = 1..4) kernels for MTP speculative verify windows ----
+// All batched inputs/outputs are row-major [T, dim]. When T == 1, they delegate to the 1-token kernels.
+
+void mix_fwht128_batch_f32(const float* d_x, float* d_x_rot, int T, int K, void* stream);
+
+void mix_mad1_gemv_batch_f32(
+    const uint8_t* d_codes,
+    const void* d_scale,
+    const float* d_x_rot,
+    float* d_y,
+    int T,
+    int N,
+    int K,
+    int bits,
+    bool group_bf16_scale,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+void mix_mad1_moe_topk_batch_f32(
+    const Mix1ExpertDesc* d_gate_up_table,
+    const Mix1ExpertDesc* d_down_table,
+    const int32_t* d_top_ids,
+    const float* d_top_weights,
+    const float* d_x,
+    float* d_x_rot,
+    float* d_gu,
+    float* d_h_rot,
+    float* d_out,
+    int T,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+void mix_i8_bf16g_gemv_batch_f32(
+    const int8_t* d_codes,
+    const uint16_t* d_scale_bf16,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N,
+    int K,
+    void* stream);
+
+void mix_bf16_gemv_batch_f32(
+    const uint16_t* d_w_bf16,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N,
+    int K,
+    void* stream);
+
+void mix_hc_down_inject_bf16_batch_f32(
+    const uint16_t* d_w_down,
+    const uint16_t* d_w_inject,
+    const float* d_hn,
+    float* d_t,
+    float* d_raw,
+    int T,
+    int hc_rank,
+    int hc,
+    int D,
+    void* stream);
+
+void mix_hc_up_mix_bf16_batch_f32(
+    const uint16_t* d_w_up,
+    const float* d_t,
+    const float* d_hn,
+    float* d_x,
+    int T,
+    int hc,
+    int D,
+    int hc_rank,
+    void* stream);
+
+void mix_moe_add_shared_hc_inject_batch_f32(
+    float* d_h,
+    const float* d_routed,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int T,
+    int hc,
+    int D,
+    void* stream);
+
+/// Broadcast add for MTP: R[t][c][d] = h2[t][c][d] + e2[t][d] (128-bit float4 I/O).
+void mix_add_bcast_f32(
+    const float* d_h2,
+    const float* d_e2,
+    float* d_R,
+    int T,
+    int hc,
+    int D,
+    void* stream);
+
 }  // namespace strata::kernels

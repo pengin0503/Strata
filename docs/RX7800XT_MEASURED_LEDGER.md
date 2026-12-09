@@ -322,4 +322,11 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
       - Added 8-row chunk path for `N <= 1024` (saturating all 60 CUs), dual-stream `stream2` shared/MoE overlap inside HIP Graph, fused `mix_moe_add_shared_hc_inject_f32`, and removed duplicate MoE FWHT.
       - **Code (`--graph 1`, 160 tok)**: **`62.54 tok/s`** (`15.99 ms/tok`, **+47.3%** over baseline, bit-identical, `0-SSD PASS`).
       - **Japanese (`--graph 1`, 160 tok)**: **`63.09 tok/s`** (`15.85 ms/tok`, **+49.9%** over baseline, bit-identical, `0-SSD PASS`).
-    - **Next Stage (Wave 3 — MTP Speculative Decoding `--spec 3`)**: Load `Qwen4-35B-A3B-MTP.strata` (358 MiB, fits in `3.5 GiB` free VRAM) + add `T=4` batched `mix.mad1` verify kernel to push `63 tok/s → 130–165+ tok/s`.
+    - **Wave 3 MTP Speculative Decoding (`--mtp Qwen4-35B-A3B-MTP.strata --spec 1..3 --graph 1`, `linux-display`, `15360 MiB`)**:
+      - Fixed remaining `head % h_k` → `STRATA_GDN_QH(head, h_k, h_v)` at 4 sites in `engine/src/kernels/cuda/verify_kernels.cu` (required for `gdn_verify`/`gdn_commit_dev` parity under `-DSTRATA_GDN_PAIR_GROUPED=1`).
+      - Added zero-spill (`0 B/lane`) `T=1..4` weight-reusing batched kernels in `mix_mad1_gfx1101.cu` (`mix_mad1_gemv_batch_f32`, `mix_i8_bf16g_gemv_batch_f32`, `mix_hc_down_inject/up_mix_bf16_batch_f32`, `mix_mad1_moe_topk_batch_f32` with 8-row `down_combine` at `16 waves/SIMD`).
+      - Implemented `engine/src/mix/mix_mtp_drafter.hpp` (`MixMtpDrafter`: BF16 trunk weights, 256 `S_K` experts with normalized `q4lite::gpu::fwht128`, shared `mix-s` `embed_row_f32` + `i8 lm_head`, Refresh/Chain HIP Graph capture; `386.3 MiB` VRAM, `0.18 s` load; total `13,228 MiB` VRAM used, `3,140 MiB` free).
+      - Captured full 40-layer Verify + `spec_accept` + PLE/GDN/QSA Commit in a single HIP Graph.
+      - **Code (`160 tok`, `--graph 1`, EXACT MATCH vs `--spec 0`, `0-SSD PASS`)**: **`101.10 tok/s`** (`--spec 2`, `9.89 ms/tok`, `2.50 tok/rnd`, `75.0%` acc, **2.38×** vs baseline `42.47` / **+61.7%** vs Wave 2 `62.54`); `--spec 1` `93.91 tok/s` (`88.2%` acc); `--spec 3` `88.31 tok/s` (`60.8%` acc).
+      - **Japanese (`160 tok`, `--graph 1`, EXACT MATCH vs `--spec 0`, `0-SSD PASS`)**: **`89.56 tok/s`** (`--spec 1`, `11.17 ms/tok`, `1.77 tok/rnd`, `76.7%` acc, **2.13×** vs baseline `42.10` / **+42.0%** vs Wave 2 `63.09`); `--spec 2` `83.92 tok/s` (`51.9%` acc).
+      - **Rejected**: `mix_mad1_gemv_batch_kernel` `CHUNK_ROWS=16` for `T=2,3` regressed Code `--spec 2` `96.47 → 86.91 tok/s` (occupancy drop); reverted to `CHUNK_ROWS=8`.
