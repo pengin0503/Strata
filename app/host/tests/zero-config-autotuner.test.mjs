@@ -7,6 +7,7 @@ import {
   resolveBatchSizes,
   resolveAdaptiveDraftN,
   computeZeroConfigAutoTune,
+  applyManualAutoTuneOverrides,
   computeContextRingState,
 } from "../src/lib/zeroConfigAutoTuner.mjs";
 
@@ -114,4 +115,33 @@ test("computeContextRingState builds agy-style silent ring geometry and hover to
   });
   assert.equal(nearCap.tone, "near-cap");
   assert.equal(nearCap.percent, 92);
+});
+
+test("applyManualAutoTuneOverrides clamps values to Dual-OS 0-SSD bounds and resets cleanly", () => {
+  const base = computeZeroConfigAutoTune({
+    promptText: "Debug HIP kernel",
+    usedTokens: 4000,
+    osProfile: "ubuntu_2404_headless",
+  });
+
+  const overridden = applyManualAutoTuneOverrides(base, {
+    temperature: 0.9,
+    nCtx: 262144,
+    draftN: 9,
+    osProfile: "windows_11_wddm",
+  });
+
+  assert.equal(overridden.isOverridden, true);
+  assert.equal(overridden.osProfile, "windows_11_wddm");
+  assert.equal(overridden.vramBudgetMib, 14848);
+  assert.equal(overridden.nCtx, 196608);
+  assert.equal(overridden.draftN, 6);
+  assert.equal(overridden.temperature, 0.9);
+
+  const ring = computeContextRingState({ usedTokens: 4000, autoTune: overridden });
+  assert.match(ring.tooltipText, /^Manual: Code/);
+
+  const reset = applyManualAutoTuneOverrides(base, null);
+  assert.equal(reset.isOverridden, false);
+  assert.equal(reset.temperature, base.temperature);
 });
