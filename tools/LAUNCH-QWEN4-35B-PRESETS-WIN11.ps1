@@ -175,7 +175,7 @@ switch ($Preset) {
         }
         $envMap['STRATA_GDN_DECAY_SCALE']          = '1.5'   # Opt-in GDN decay scaling (1.0=OFF, 1.5-2.0 shorter CoT)
         $envMap['STRATA_THINK_HESITATION_PENALTY'] = '-2.0'
-        $envMap['STRATA_THINK_DEFAULT_BUDGET']     = '4096'
+        $envMap['STRATA_THINK_DEFAULT_BUDGET']     = '768'
         $envMap['STRATA_PLE_CP2_PATH']             = $PleCp2Path
         $envMap['STRATA_PLE_RAM_NOPIN']            = '1'
         $envMap['STRATA_WDDM_VRAM_SUPERVISOR']     = '1'

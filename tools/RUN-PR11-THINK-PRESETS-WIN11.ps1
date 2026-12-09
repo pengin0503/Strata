@@ -43,10 +43,10 @@ switch ($Preset) {
     'ThinkEfficient' {
         # Qwen4-35B-A3B primary: cut quantized overthinking errors, cap </think>, enable Win11 experts.bin PVM
         $env:STRATA_THINK_HESITATION_PENALTY = '-2.0'
-        $env:STRATA_THINK_DEFAULT_BUDGET     = '4096'
+        $env:STRATA_THINK_DEFAULT_BUDGET     = '768'
         $env:STRATA_IO_PF_SORT_CONF          = '1'
         $env:STRATA_WIN32_PVM_BLOB           = '1'
-        Write-Host '[PR12] Preset=ThinkEfficient (hesitation=-2.0, budget=4096, win32_pvm_blob=1, VRAM_cap=14848 MiB)' -ForegroundColor Green
+        Write-Host '[PR12] Preset=ThinkEfficient (hesitation=-2.0, budget=768, win32_pvm_blob=1, VRAM_cap=14848 MiB)' -ForegroundColor Green
     }
     'AdaptiveLoop' {
         # Dormant asset for future natively loop-pretrained models (ineffective on current Qwen4-35B-A3B; mutually exclusive with MTP/DFlash2)
@@ -55,7 +55,7 @@ switch ($Preset) {
         $env:STRATA_ALESHA_V3_NT_LOADS       = '1'
         $env:STRATA_WIN32_PVM_BLOB           = '1'
         $env:STRATA_THINK_HESITATION_PENALTY = '-2.0'
-        $env:STRATA_THINK_DEFAULT_BUDGET     = '4096'
+        $env:STRATA_THINK_DEFAULT_BUDGET     = '768'
         Write-Host '[PR12] Preset=AdaptiveLoop (dormant asset; see RX7800XT_MEASURED_LEDGER.md)' -ForegroundColor Cyan
     }
     'Flash32GB' {
@@ -64,7 +64,7 @@ switch ($Preset) {
         $env:STRATA_IO_PF_SORT_CONF          = '1'
         $env:STRATA_WIN32_PVM_BLOB           = '1'
         $env:STRATA_THINK_HESITATION_PENALTY = '-2.0'
-        $env:STRATA_THINK_DEFAULT_BUDGET     = '4096'
+        $env:STRATA_THINK_DEFAULT_BUDGET     = '768'
         Write-Host '[PR12] Preset=Flash32GB (32GB+NVMe win32_pvm_blob=1 + confidence-sorted prefetch + think controls)' -ForegroundColor Magenta
     }
 }
