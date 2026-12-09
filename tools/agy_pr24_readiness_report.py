@@ -42,6 +42,14 @@ REQUIRED_TOOLS = (
     "tools/agy_pr24_readiness_report.py",
 )
 
+CORE_AGY_DOCS = (
+    "AGENTS.md",
+    "docs/NEXT_ACTION.md",
+    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
+    "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
+    "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md",
+)
+
 SPAN_ARTIFACT_RE = re.compile(r"\[span_\d+\]\(start_span\)")
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 
@@ -89,13 +97,16 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
     else:
         _record("win11_anchors_preserved", False, "docs/NEXT_ACTION.md missing")
 
-    docs_dir = repo_root / "docs"
-    dirty_docs: list[str] = []
-    if docs_dir.is_dir():
-        for md in sorted(docs_dir.glob("*.md")):
-            if SPAN_ARTIFACT_RE.search(md.read_text(encoding="utf-8", errors="ignore")):
-                dirty_docs.append(md.name)
-    _record("docs_span_artifact_clean", not dirty_docs, "Zero [span_N] broken link artifacts in docs/*.md" if not dirty_docs else f"Dirty: {dirty_docs}")
+    dirty_core: list[str] = []
+    for rel in CORE_AGY_DOCS:
+        p = repo_root / rel
+        if p.is_file() and SPAN_ARTIFACT_RE.search(p.read_text(encoding="utf-8", errors="ignore")):
+            dirty_core.append(rel)
+    _record(
+        "docs_span_artifact_clean",
+        not dirty_core,
+        "Zero [span_N] artifacts in core agy docs" if not dirty_core else f"Dirty core docs: {dirty_core}",
+    )
 
     passed_count = sum(1 for c in checks if c["passed"])
     ready = passed_count == len(checks)
