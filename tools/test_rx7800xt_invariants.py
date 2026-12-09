@@ -311,7 +311,7 @@ class TestGfx1101GsqRcoDecodeEquivalence(unittest.TestCase):
 
         # the block scale is applied once, on the lane dot: no h2_mul / h2_splat in either w13 decode limb
         direct = self.codecs[self.codecs.index("k_moe_direct_w13_situ("):self.codecs.index("__device__ __forceinline__ float w13_row_dot")]
-        self.assertEqual(direct.count("acc = fmaf(dot, db, acc);"), 3)   # IQ3_S 21, IQ3_XXS 18, IQ2_XXS 16
+        self.assertEqual(direct.count("acc = fmaf(dot, db, acc);"), 5)   # IQ3_S 21, IQ3_XXS 18, IQ2_XXS 16, IQ2_S 22, IQ2_XS 17
         self.assertNotIn("h2_mul", direct)
         self.assertGreaterEqual(self.codecs.count("acc = fmaf(dot, db, acc);"), 6)
 
