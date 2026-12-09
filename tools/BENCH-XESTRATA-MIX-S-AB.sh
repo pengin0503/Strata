@@ -12,16 +12,9 @@ PROMPT_TOKENS="${PROMPT_TOKENS:-1024}"
 GEN_TOKENS="${GEN_TOKENS:-256}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/bench-results/mix-s-ab}"
 
-mkdir -p "${OUT_DIR}"
-TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
-REPORT="${OUT_DIR}/ab_${TIMESTAMP}.txt"
-
-echo "[mix-s-ab] RX 7800 XT (gfx1101) A/B Benchmark — ${TIMESTAMP}" | tee "${REPORT}"
-echo "[mix-s-ab] Config: prompt=${PROMPT_TOKENS} tok, gen=${GEN_TOKENS} tok" | tee -a "${REPORT}"
-
 if [[ -z "${STRATA_MODEL}" || -z "${MIX_S_MODEL}" ]]; then
-  echo "[mix-s-ab] Usage:" | tee -a "${REPORT}"
-  echo "  STRATA_MODEL=/path/to/qwen4-strata.gguf MIX_S_MODEL=/path/to/qwen4-mix-s.mix bash tools/BENCH-XESTRATA-MIX-S-AB.sh" | tee -a "${REPORT}"
+  echo "[mix-s-ab] Usage:" >&2
+  echo "  STRATA_MODEL=/path/to/qwen4-strata.gguf MIX_S_MODEL=/path/to/qwen4-mix-s.mix bash tools/BENCH-XESTRATA-MIX-S-AB.sh" >&2
   exit 2
 fi
 
@@ -34,6 +27,13 @@ if [[ ! -x "${XESTRATA_BIN}" ]]; then
   echo "[mix-s-ab] ERROR: XESTRATA_BIN not executable: ${XESTRATA_BIN}" >&2
   exit 1
 fi
+
+mkdir -p "${OUT_DIR}"
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+REPORT="${OUT_DIR}/ab_${TIMESTAMP}.txt"
+
+echo "[mix-s-ab] RX 7800 XT (gfx1101) A/B Benchmark — ${TIMESTAMP}" | tee "${REPORT}"
+echo "[mix-s-ab] Config: prompt=${PROMPT_TOKENS} tok, gen=${GEN_TOKENS} tok" | tee -a "${REPORT}"
 
 sample_telemetry() {
   if command -v rocm-smi >/dev/null 2>&1; then

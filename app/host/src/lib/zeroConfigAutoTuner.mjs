@@ -80,6 +80,13 @@ function finiteNumber(value, fallback) {
   return Number.isFinite(num) ? num : fallback;
 }
 
+function resolveProfileFailSafe(osProfile) {
+  if (osProfile === undefined || osProfile === null) {
+    return OS_PROFILES.ubuntu_2404_headless;
+  }
+  return OS_PROFILES[osProfile] ?? OS_PROFILES.windows_11_wddm;
+}
+
 /**
  * 0-latency heuristic intent classifier (runs synchronously in <0.1ms on the desktop UI thread).
  */
@@ -102,7 +109,7 @@ export function resolveDynamicContext({
   osProfile = "ubuntu_2404_headless",
   growThresholdRatio = 0.75,
 } = {}) {
-  const profile = OS_PROFILES[osProfile] ?? OS_PROFILES.ubuntu_2404_headless;
+  const profile = resolveProfileFailSafe(osProfile);
   const maxCtx = profile.maxCtxTokens;
   const safeUsed = Math.max(0, Math.floor(finiteNumber(usedTokens, 0)));
   const safeCurrent = Math.min(
@@ -239,7 +246,7 @@ export function applyManualAutoTuneOverrides(autoTune, overrides = null) {
     overrides.osProfile && OS_PROFILES[overrides.osProfile]
       ? overrides.osProfile
       : autoTune.osProfile;
-  const profile = OS_PROFILES[profileId] ?? OS_PROFILES.ubuntu_2404_headless;
+  const profile = resolveProfileFailSafe(profileId);
 
   const hasTemp =
     overrides.temperature !== undefined &&

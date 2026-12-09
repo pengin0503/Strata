@@ -20,7 +20,7 @@ test("classifyPromptIntent routes code, analysis, creative, and default chat at 
   assert.equal(classifyPromptIntent("").id, "chat");
 });
 
-test("resolveDynamicContext expands silently across 0-SSD tiers and respects Dual-OS VRAM caps", () => {
+test("resolveDynamicContext expands silently across 0-SSD tiers and fails safe on unknown OS profile", () => {
   assert.equal(DEFAULT_INITIAL_CTX, 32768);
 
   const stay = resolveDynamicContext({
@@ -50,14 +50,14 @@ test("resolveDynamicContext expands silently across 0-SSD tiers and respects Dua
   assert.equal(winCap.maxCtx, 196608);
   assert.equal(winCap.vramBudgetMib, 14848);
 
-  const linuxCap = resolveDynamicContext({
+  const unknownProfile = resolveDynamicContext({
     usedTokens: 220000,
     currentCtx: 65536,
-    osProfile: "ubuntu_2404_headless",
+    osProfile: "corrupted_profile_name",
   });
-  assert.equal(linuxCap.activeCtx, 262144);
-  assert.equal(linuxCap.maxCtx, 262144);
-  assert.equal(linuxCap.vramBudgetMib, 15872);
+  assert.equal(unknownProfile.osProfile, "windows_11_wddm");
+  assert.equal(unknownProfile.vramBudgetMib, 14848);
+  assert.equal(unknownProfile.activeCtx, 196608);
 });
 
 test("resolveBatchSizes scales n_batch and n_ubatch with prompt length", () => {

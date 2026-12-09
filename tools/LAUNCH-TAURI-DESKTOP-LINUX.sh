@@ -46,4 +46,4 @@ if [[ -z "${APP_BIN}" || ! -x "${APP_BIN}" ]]; then
   exit 1
 fi
 
-exec "${APP_BIN}" "${PASS_ARGS[@]}"
+exec "${APP_BIN}" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}

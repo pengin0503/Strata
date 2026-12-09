@@ -50,7 +50,12 @@ def verify_existing() -> int:
             print(f"[sync-lgplv3] MISSING: {filename}", file=sys.stderr)
             missing_or_invalid += 1
             continue
-        validate_payload(filename, dest.read_bytes(), expected_header)
+        try:
+            validate_payload(filename, dest.read_bytes(), expected_header)
+        except (RuntimeError, UnicodeDecodeError) as exc:
+            print(f"[sync-lgplv3] INVALID: {exc}", file=sys.stderr)
+            missing_or_invalid += 1
+            continue
         print(f"[sync-lgplv3] OK: {filename} ({dest.stat().st_size} bytes)")
     return 1 if missing_or_invalid else 0
 

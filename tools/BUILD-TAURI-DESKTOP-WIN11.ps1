@@ -28,10 +28,17 @@ foreach ($cmd in @("node", "npm", "cargo", "rustc")) {
   }
 }
 
-$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-$hasMsvc = (Get-Command cl.exe -ErrorAction SilentlyContinue) -or (
-  (Test-Path $vswhere) -and (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-)
+$hasMsvc = [bool](Get-Command cl.exe -ErrorAction SilentlyContinue)
+if (-not $hasMsvc) {
+  $pf86 = ${env:ProgramFiles(x86)}
+  if (-not [string]::IsNullOrWhiteSpace($pf86)) {
+    $vswhere = Join-Path $pf86 "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+      $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      $hasMsvc = -not [string]::IsNullOrWhiteSpace($vsPath)
+    }
+  }
+}
 if (-not $hasMsvc) {
   throw "MSVC C++ Build Tools were not detected. Install Visual Studio Build Tools ('Desktop development with C++') before running Tauri build."
 }
