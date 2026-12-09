@@ -2,8 +2,9 @@
 
 Automatically discovered by `tools/ci_hardware_free_all.py` (stdlib only, no GPU/ROCm
 required). Protects dual-OS invariants (Windows 11 WDDM vs. Ubuntu 24.04.5 LTS / ROCm
-10.2 KFD), rule byte caps, skill frontmatter, supporting tooling, and local links so
-zero-history Antigravity sessions can resume RX 7800 XT (`gfx1101`) work cleanly.
+10.2 KFD), rule byte caps, skill frontmatter, Wave 1 + Wave 2 supporting tooling, and
+local markdown links across core Antigravity docs so zero-history sessions can resume
+RX 7800 XT (`gfx1101`) work cleanly.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import unittest
+from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -28,6 +30,7 @@ REQUIRED_SKILLS = (
     "linux-build",
     "linux-bench",
     "linux-profile",
+    "linux-igpu-headless",
     "dead-end-audit",
     "log-result",
     "win11-build",
@@ -37,13 +40,28 @@ REQUIRED_SKILLS = (
 SUPPORTING_FILES = (
     "tools/agy_context_pack.py",
     "tools/SETUP-AGY-LINUX.sh",
+    "tools/DETECT-GFX1101-HEADLESS-LINUX.sh",
+    "tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh",
+    "tools/ROCM-HIPGRAPH-AB-LINUX.sh",
+    "tools/agy_session_logger.py",
+    "tools/agy_dead_end_checker.py",
+    "tools/rocm_verify_window_profiler.py",
     "docs/NEXT_ACTION.md",
     "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
+    "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
+)
+
+AGY_LINK_CHECK_DOCS = (
+    "AGENTS.md",
+    "docs/NEXT_ACTION.md",
+    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
+    "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
 )
 
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 PROHIBITION_LINE_RE = re.compile(
     r"\b(?:never|do\s+not|don't|forbid(?:den)?|must\s+not|not\s+use|avoid|prohibited|wrong)\b",
     re.IGNORECASE,
@@ -113,6 +131,40 @@ def _has_active_env_assignment(text: str, env_var: str, value: str) -> list[str]
         if assign_re.search(line) and not PROHIBITION_LINE_RE.search(line):
             violations.append(f"line {lineno}: {line.strip()}")
     return violations
+
+
+def _find_broken_local_markdown_links(doc_path: Path, text: str) -> list[str]:
+    """Return local markdown link targets in `doc_path` that fail to resolve inside REPO_ROOT."""
+    scrubbed = FENCED_CODE_RE.sub("", text)
+    missing_targets: list[str] = []
+
+    for raw_target in MARKDOWN_LINK_RE.findall(scrubbed):
+        target = raw_target.strip()
+        if not target or target.startswith("#"):
+            continue
+
+        if target.startswith("<") and ">" in target:
+            target = target[1 : target.index(">")].strip()
+        else:
+            target = target.split()[0]
+
+        if not target or target.startswith("#") or EXTERNAL_SCHEME_RE.match(target):
+            continue
+
+        target = target.split("#", 1)[0].split("?", 1)[0].strip()
+        if not target:
+            continue
+
+        decoded = unquote(target)
+        if decoded.startswith("/"):
+            resolved = (REPO_ROOT / decoded.lstrip("/")).resolve()
+        else:
+            resolved = (doc_path.parent / decoded).resolve()
+
+        if not resolved.is_relative_to(REPO_ROOT) or not resolved.exists():
+            missing_targets.append(target)
+
+    return missing_targets
 
 
 class TestAgyWorkspaceIntegrity(unittest.TestCase):
@@ -299,37 +351,18 @@ class TestAgyWorkspaceIntegrity(unittest.TestCase):
                     f"Required supporting file is empty: {rel_path}",
                 )
 
-    def test_agents_md_local_markdown_links_resolve(self) -> None:
-        agents_md = REPO_ROOT / "AGENTS.md"
-        self.assertTrue(agents_md.is_file(), "Missing AGENTS.md")
-        _, text = _read_utf8_bytes_and_text(agents_md)
-
-        scrubbed = FENCED_CODE_RE.sub("", text)
-        missing_targets: list[str] = []
-
-        for raw_target in MARKDOWN_LINK_RE.findall(scrubbed):
-            target = raw_target.strip()
-            if not target or target.startswith(("#", "http://", "https://", "mailto:")):
-                continue
-
-            if target.startswith("<") and ">" in target:
-                target = target[1 : target.index(">")].strip()
-            else:
-                target = target.split()[0]
-
-            target = target.split("#", 1)[0].strip()
-            if not target:
-                continue
-
-            resolved = (REPO_ROOT / target).resolve()
-            if not resolved.exists():
-                missing_targets.append(target)
-
-        self.assertEqual(
-            missing_targets,
-            [],
-            f"AGENTS.md contains broken local markdown link(s): {missing_targets}",
-        )
+    def test_all_agy_docs_local_markdown_links_resolve(self) -> None:
+        for rel_path in AGY_LINK_CHECK_DOCS:
+            with self.subTest(doc=rel_path):
+                doc_path = REPO_ROOT / rel_path
+                self.assertTrue(doc_path.is_file(), f"Missing required doc: {rel_path}")
+                _, text = _read_utf8_bytes_and_text(doc_path)
+                missing_targets = _find_broken_local_markdown_links(doc_path, text)
+                self.assertEqual(
+                    missing_targets,
+                    [],
+                    f"{rel_path} contains broken local markdown link(s): {missing_targets}",
+                )
 
 
 if __name__ == "__main__":
