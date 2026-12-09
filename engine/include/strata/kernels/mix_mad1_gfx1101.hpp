@@ -102,4 +102,29 @@ void mix_moe_add_shared_f32(
     int n,
     void* stream);
 
+/// Fused HC down (BF16 [hc_rank, hc*D]) + silu(t / hc) + optional inject (BF16 [hc, hc*D])
+/// in a single Wave32 kernel launch using 128-bit uint4 BF16 loads.
+void mix_hc_down_inject_bf16_f32(
+    const uint16_t* d_w_down,
+    const uint16_t* d_w_inject,
+    const float* d_hn,
+    float* d_t,
+    float* d_raw,
+    int hc_rank,
+    int hc,
+    int D,
+    void* stream);
+
+/// Fused HC up (BF16 [hc*D, hc_rank]) + hc_mix (mean_c sigmoid(u[c,d]) * hn[c,d])
+/// with LDS-cached t[hc_rank] and single 128-bit uint4 BF16 load per lane (hc_rank == 256).
+void mix_hc_up_mix_bf16_f32(
+    const uint16_t* d_w_up,
+    const float* d_t,
+    const float* d_hn,
+    float* d_x,
+    int hc,
+    int D,
+    int hc_rank,
+    void* stream);
+
 }  // namespace strata::kernels

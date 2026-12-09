@@ -310,4 +310,9 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
     - **Unoptimized Eager Baseline (1-tok decode, no HIP Graph, no fused HC/dense, no MTP)**:
       - **Code (`Write a Python function to merge two sorted linked lists.`)**: coherent `ListNode` + `merge_two_lists` Python code at **`42.47 tok/s`** (`23.55 ms/tok`, prefill `44.9 tok/s`).
       - **Japanese (`大規模言語モデルの仕組みを800字程度で説明してください。`)**: fluent structured Japanese explanation at **`42.10 tok/s`** (`23.75 ms/tok`, prefill `45.0 tok/s`).
-    - **Next Optimization Targets (`42 tok/s → 70+ tok/s → 140+ tok/s`)**: (1) HIP Graph capture (`attn_decode_dev`), (2) fused BF16 HC kernel (81 blocks/tok), (3) fused dense `u5` projections (`qkv+z`, `sh_gate+sh_up`), (4) MTP speculative decoding (`--spec 3`, fits easily in `3.5 GiB` free VRAM).
+    - **Wave 1 Optimization (`STRATA_Q4_SPEC_WAVE32=1` + Fused BF16 HC `mix_hc_down_inject_bf16_f32`/`mix_hc_up_mix_bf16_f32` + 32-bit `load_4codes<5>` + Full 40L HIP Graph `--graph 1` via `attn_decode_dev`)**:
+      - `rocprofv3` identified top-2 bottlenecks: `mix_mad1_gemv_v2_kernel<5>` (`7.68 ms/tok`, 32.5%) and `mix_bf16_gemv_kernel` (`4.59 ms/tok`, 19.4%).
+      - **Code (Eager `--graph 0`)**: **`48.02 tok/s`** (`20.82 ms/tok`, +13.1%, bit-identical output).
+      - **Code (HIP Graph `--graph 1`)**: **`50.40 tok/s`** (`19.84 ms/tok`, **+18.7%**, bit-identical output, `0-SSD PASS`).
+      - **Japanese (HIP Graph `--graph 1`)**: **`50.02 tok/s`** (`19.99 ms/tok`, **+18.8%**, `0-SSD PASS`).
+    - **Next Optimization Targets (`50 tok/s → 65+ tok/s → 130+ tok/s`)**: (1) `u5` dense GEMV 8-row/LDS optimization (`7.5 ms → ~3.5 ms/tok`), (2) MTP speculative decoding (`Qwen4-35B-A3B-MTP.strata`, 358 MiB, fits easily in `3.5 GiB` free VRAM) + `T=4` batched `mix.mad1` verify kernel.

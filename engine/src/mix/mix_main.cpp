@@ -160,6 +160,11 @@ struct MixRuntime {
     strata::q4lite::GdnScratch gdn_scratch{};
     strata::q4lite::AttnState attn_states[kLayers];
     strata::q4lite::AttnScratch attn_scratch{};
+    uint8_t* d_attn_dec_buf = nullptr;
+    strata::q4lite::AttnDecodeDev attn_dec_dev{};
+    bool use_graph = false;
+    hipGraphExec_t decode_graph_exec = nullptr;
+    bool decode_warmed = false;
 
     // Per-step activations (N = 1)
     float* d_embed = nullptr;    // [D]
@@ -287,6 +292,8 @@ struct MixRuntime {
         const size_t a_scb = strata::q4lite::attn_scratch_bytes(attn_shape, 1, max_ctx);
         check_hip(hipMalloc(&d_attn_scratch_buf, a_scb), "attn_scratch");
         strata::q4lite::attn_scratch_assign(attn_shape, 1, max_ctx, d_attn_scratch_buf, attn_scratch);
+        check_hip(hipMalloc(&d_attn_dec_buf, strata::q4lite::attn_decode_dev_bytes()), "attn_dec_dev");
+        strata::q4lite::attn_decode_dev_assign(d_attn_dec_buf, attn_dec_dev);
 
         // Allocate activation buffers
         auto alloc_f = [](float** p, size_t n, const char* w) { check_hip(hipMalloc(p, n * sizeof(float)), w); };
@@ -344,62 +351,22 @@ struct MixRuntime {
 
     void hc_read(const strata::core::Mix1HcWeights& hw) {
         strata::q4lite::gpu::hc_norm(d_h, hw.norm, 1, kHc, kD, kEps, d_hn, stream);
-        strata::kernels::mix_bf16_gemv_f32(hw.down.d_w, d_hn, d_t, hw.down.N, hw.down.K, stream);
-        strata::q4lite::gpu::hc_down_act(d_t, 1, kHcRank, kHc, stream);
-        strata::kernels::mix_bf16_gemv_f32(hw.up.d_w, d_t, d_u, hw.up.N, hw.up.K, stream);
-        strata::q4lite::gpu::hc_mix(d_u, d_hn, 1, kHc, kD, d_x, stream);
-        if (hw.inject.d_w) {
-            strata::kernels::mix_bf16_gemv_f32(hw.inject.d_w, d_hn, d_raw, hw.inject.N, hw.inject.K, stream);
-        }
+        strata::kernels::mix_hc_down_inject_bf16_f32(
+            hw.down.d_w, hw.inject.d_w, d_hn, d_t, d_raw, kHcRank, kHc, kD, stream);
+        strata::kernels::mix_hc_up_mix_bf16_f32(
+            hw.up.d_w, d_t, d_hn, d_x, kHc, kD, kHcRank, stream);
     }
 
-    int step(int32_t token_id, bool want_next, bool debug = false) {
+    void enqueue_40l_body(bool use_dev_pos, bool want_next) {
         std::string err;
-        auto dbg = [&](const char* tag, const float* d_ptr, int n) {
-            if (!debug) return;
-            check_hip(hipStreamSynchronize(stream), "dbg sync");
-            std::vector<float> h(n);
-            check_hip(hipMemcpy(h.data(), d_ptr, n * sizeof(float), hipMemcpyDeviceToHost), "dbg D2H");
-            double s2 = 0.0;
-            float mn = h[0], mx = h[0];
-            int nans = 0;
-            for (int i = 0; i < n; ++i) {
-                if (!std::isfinite(h[i])) { ++nans; continue; }
-                s2 += static_cast<double>(h[i]) * h[i];
-                if (h[i] < mn) mn = h[i];
-                if (h[i] > mx) mx = h[i];
-            }
-            std::printf("  [DBG] %-18s rms=%.5f min=%.4f max=%.4f nans=%d first3=(%.4f, %.4f, %.4f)\n",
-                        tag, std::sqrt(s2 / std::max(1, n - nans)), mn, mx, nans,
-                        n > 0 ? h[0] : 0.f, n > 1 ? h[1] : 0.f, n > 2 ? h[2] : 0.f);
-        };
-        // 1. Host embed dequant + H2D (plain domain) -> hc_repeat
-        model.embed_row_f32(token_id, h_embed_pinned);
-        check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, kD * sizeof(float), hipMemcpyHostToDevice, stream), "embed H2D");
         strata::q4lite::gpu::hc_repeat(d_embed, 1, kHc, kD, d_h, stream);
-        dbg("embed", d_embed, kD);
 
-        // 2. Host PLE gather (if enabled)
-        if (has_ple) {
-            uint32_t rows16[16];
-            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
-            if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
-                std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
-                std::exit(1);
-            }
-            ple_ctx[0] = ple_ctx[1];
-            ple_ctx[1] = token_id;
-            check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "ple H2D");
-        }
-
-        // 3. 40 transformer layers
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
         constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
 
         for (int il = 0; il < kLayers; ++il) {
             const auto& L = model.layers()[il];
 
-            // PLE (layer 1)
             if (L.ple.present && has_ple) {
                 strata::kernels::mix_bf16_gemv_f32(L.ple.key.d_w, d_ple_emb, d_ple_key, L.ple.key.N, L.ple.key.K, stream);
                 strata::q4lite::gpu::hc_norm(d_ple_key, L.ple.norm_key, 1, kHc, kD, kEps, d_ple_kn, stream);
@@ -411,13 +378,10 @@ struct MixRuntime {
                                                   1, kHD, kPleConvK, kNgram, stream);
             }
 
-            // Attention / GDN hyper-connection read
             hc_read(L.hc_attn);
-            if (debug && il == 0) { dbg("L0.hn_attn", d_hn, kHD); dbg("L0.x_attn", d_x, kD); dbg("L0.raw_attn", d_raw, kHc); }
             strata::kernels::mix_fwht128_f32(d_x, d_xr, kD, stream);
 
             if (!L.is_qsa) {
-                // GDN layer
                 strata::kernels::mix_mad1_gemv_f32(L.gdn.qkv.d_codes, L.gdn.qkv.d_scale, d_xr, d_qkv,
                                                    L.gdn.qkv.N, L.gdn.qkv.K, L.gdn.qkv.bits, L.gdn.qkv.group_bf16,
                                                    kMadA, kMadB, stream);
@@ -425,7 +389,6 @@ struct MixRuntime {
                                                    L.gdn.z.N, L.gdn.z.K, L.gdn.z.bits, L.gdn.z.group_bf16,
                                                    kMadA, kMadB, stream);
                 strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, 1, d_a, d_b, stream);
-                if (debug && il == 0) { dbg("L0.qkv", d_qkv, 8192); dbg("L0.z", d_z, 4096); dbg("L0.b", d_b, 32); }
 
                 strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
                 if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], gdn_scratch,
@@ -433,14 +396,11 @@ struct MixRuntime {
                     std::fprintf(stderr, "ERROR: gdn_run L%d: %s\n", il, err.c_str());
                     std::exit(1);
                 }
-                if (debug && il == 0) { dbg("L0.gdn_mix", d_mix_out, 4096); }
                 strata::kernels::mix_fwht128_f32(d_mix_out, d_mix_rot, 4096, stream);
                 strata::kernels::mix_mad1_gemv_f32(L.gdn.out.d_codes, L.gdn.out.d_scale, d_mix_rot, d_y,
                                                    L.gdn.out.N, L.gdn.out.K, L.gdn.out.bits, L.gdn.out.group_bf16,
                                                    kMadA, kMadB, stream);
-                if (debug && il == 0) { dbg("L0.y_gdn", d_y, kD); }
             } else {
-                // QSA full attention layer
                 strata::kernels::mix_mad1_gemv_f32(L.attn.q.d_codes, L.attn.q.d_scale, d_xr, d_qkv,
                                                    L.attn.q.N, L.attn.q.K, L.attn.q.bits, L.attn.q.group_bf16,
                                                    kMadA, kMadB, stream);
@@ -453,22 +413,14 @@ struct MixRuntime {
                 strata::kernels::mix_bf16_gemv_f32(L.attn.ix_qk.d_w, d_x, d_ixqk, L.attn.ix_qk.N, L.attn.ix_qk.K, stream);
 
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
-                if (!strata::q4lite::attn_run(attn_shape, aw, attn_states[il], attn_scratch,
-                                              d_qkv, d_k, d_v, d_ixqk, 1, pos, d_mix_out, stream, err)) {
-                    std::fprintf(stderr, "ERROR: attn_run L%d: %s\n", il, err.c_str());
+                const bool ok = use_dev_pos
+                    ? strata::q4lite::attn_decode_dev(attn_shape, aw, attn_states[il], attn_scratch, attn_dec_dev,
+                                                      d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, err)
+                    : strata::q4lite::attn_run(attn_shape, aw, attn_states[il], attn_scratch,
+                                               d_qkv, d_k, d_v, d_ixqk, 1, pos, d_mix_out, stream, err);
+                if (!ok) {
+                    std::fprintf(stderr, "ERROR: attn L%d: %s\n", il, err.c_str());
                     std::exit(1);
-                }
-                if (debug && il == 3) {
-                    dbg("L3.q", d_qkv, 8192);
-                    dbg("L3.k", d_k, 512);
-                    dbg("L3.v", d_v, 512);
-                    dbg("L3.ixqk", d_ixqk, 640);
-                    dbg("L3.attn_out", d_mix_out, 4096);
-                    int sel_h[24];
-                    check_hip(hipMemcpy(sel_h, attn_scratch.sel_ids, 24 * sizeof(int), hipMemcpyDeviceToHost), "sel D2H");
-                    std::printf("  [DBG] L3.sel_ids(pos=%d) =", pos);
-                    for (int k = 0; k < std::min(20, pos + 1); ++k) std::printf(" %d", sel_h[k]);
-                    std::printf("\n");
                 }
                 strata::kernels::mix_fwht128_f32(d_mix_out, d_mix_rot, 4096, stream);
                 strata::kernels::mix_mad1_gemv_f32(L.attn.o.d_codes, L.attn.o.d_scale, d_mix_rot, d_y,
@@ -477,31 +429,16 @@ struct MixRuntime {
             }
             strata::q4lite::gpu::hc_inject(d_h, d_y, d_raw, 1, kHc, kD, stream);
 
-            // MLP hyper-connection read
             hc_read(L.hc_mlp);
 
-            // Router + shared expert gate dot in 1 launch
             strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
                                               kNExp, kD, kTopK, /*norm_topk=*/true, 1,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
-            if (debug && il == 0) {
-                dbg("L0.x_mlp", d_x, kD);
-                dbg("L0.raw_mlp", d_raw, kHc);
-                dbg("L0.rlog", d_rlog, kNExp);
-                dbg("L0.rw", d_rw, kTopK);
-                dbg("L0.sg", d_sg, 1);
-                int ridx_h[8];
-                check_hip(hipMemcpy(ridx_h, d_ridx, 8 * sizeof(int), hipMemcpyDeviceToHost), "ridx D2H");
-                std::printf("  [DBG] L0.ridx            = (%d, %d, %d, %d, %d, %d, %d, %d)\n",
-                            ridx_h[0], ridx_h[1], ridx_h[2], ridx_h[3], ridx_h[4], ridx_h[5], ridx_h[6], ridx_h[7]);
-            }
 
-            // Routed top-8 MoE (also writes d_xr = fwht128(d_x))
             strata::kernels::mix_mad1_moe_topk_f32(L.d_gate_up_table, L.d_down_table,
                                                    d_ridx, d_rw, d_x, d_xr, d_gu, d_hrot, d_moe_out,
                                                    kTopK, kD, kIMoe, kMadA, kMadB, stream);
 
-            // Shared expert (uses d_xr already computed by mix_mad1_moe_topk_f32)
             strata::kernels::mix_mad1_gemv_f32(L.moe.sh_gate.d_codes, L.moe.sh_gate.d_scale, d_xr, d_sh_g,
                                                L.moe.sh_gate.N, L.moe.sh_gate.K, L.moe.sh_gate.bits,
                                                L.moe.sh_gate.group_bf16, kMadA, kMadB, stream);
@@ -514,41 +451,79 @@ struct MixRuntime {
                                                L.moe.sh_down.N, L.moe.sh_down.K, L.moe.sh_down.bits,
                                                L.moe.sh_down.group_bf16, kMadA, kMadB, stream);
 
-            // Merge routed + gated shared expert -> hc_inject
             strata::kernels::mix_moe_add_shared_f32(d_moe_out, d_sh_y, d_sg, d_y, kD, stream);
             strata::q4lite::gpu::hc_inject(d_h, d_y, d_raw, 1, kHc, kD, stream);
-            if (debug && (il == 0 || il == 1 || il == 3 || il == 39)) {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "L%d.moe_out", il); dbg(buf, d_moe_out, kD);
-                std::snprintf(buf, sizeof(buf), "L%d.sh_y", il); dbg(buf, d_sh_y, kD);
-                std::snprintf(buf, sizeof(buf), "L%d.h_post", il); dbg(buf, d_h, kHD);
-            }
         }
 
-        ++pos;
+        if (want_next) {
+            hc_read(model.mixer());
+            const auto& head = model.lm_head();
+            strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_logits, head.N, head.K, stream);
+            strata::q4lite::gpu::argmax_rows_q4(d_logits, 1, kV, d_argmax, 0, stream);
+        }
+    }
 
+    int step(int32_t token_id, bool want_next, bool debug = false) {
+        std::string err;
+        // 1. Host embed dequant + H2D
+        model.embed_row_f32(token_id, h_embed_pinned);
+        check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, kD * sizeof(float), hipMemcpyHostToDevice, stream), "embed H2D");
+
+        // 2. Host PLE gather + H2D (if enabled)
+        if (has_ple) {
+            uint32_t rows16[16];
+            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
+            if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
+                std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
+                std::exit(1);
+            }
+            ple_ctx[0] = ple_ctx[1];
+            ple_ctx[1] = token_id;
+            check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "ple H2D");
+        }
+
+        // Fast HIP Graph decode path (opt-in --graph 1, want_next == true, !debug)
+        if (use_graph && want_next && !debug) {
+            strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
+            if (!decode_warmed) {
+                enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
+                decode_warmed = true;
+            } else {
+                if (!decode_graph_exec) {
+                    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "graph begin");
+                    enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
+                    hipGraph_t g = nullptr;
+                    check_hip(hipStreamEndCapture(stream, &g), "graph end");
+                    check_hip(hipGraphInstantiate(&decode_graph_exec, g, nullptr, nullptr, 0), "graph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check_hip(hipGraphLaunch(decode_graph_exec, stream), "graph launch");
+            }
+            ++pos;
+            check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
+            check_hip(hipStreamSynchronize(stream), "graph step sync");
+            return *h_argmax_pinned;
+        }
+
+        // Eager path (prefill or --graph 0)
+        (void)debug;
+        enqueue_40l_body(/*use_dev_pos=*/false, want_next);
+        ++pos;
         if (!want_next) {
             check_hip(hipStreamSynchronize(stream), "prefill step sync");
             return -1;
         }
-
-        // 4. Final hyper-connection mixer -> lm_head (i8 + bf16g, plain domain) -> argmax
-        hc_read(model.mixer());
-        dbg("final_x", d_x, kD);
-        const auto& head = model.lm_head();
-        strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_logits, head.N, head.K, stream);
-        dbg("logits", d_logits, kV);
-        strata::q4lite::gpu::argmax_rows_q4(d_logits, 1, kV, d_argmax, 0, stream);
         check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
         check_hip(hipStreamSynchronize(stream), "step sync");
         return *h_argmax_pinned;
     }
 
     ~MixRuntime() {
+        if (decode_graph_exec) (void)hipGraphExecDestroy(decode_graph_exec);
         if (stream) (void)hipStreamDestroy(stream);
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
         freep(d_gdn_state_buf); freep(d_gdn_scratch_buf);
-        freep(d_attn_state_buf); freep(d_attn_scratch_buf);
+        freep(d_attn_state_buf); freep(d_attn_scratch_buf); freep(d_attn_dec_buf);
         freep(d_embed); freep(d_h); freep(d_hn); freep(d_t); freep(d_u); freep(d_raw);
         freep(d_x); freep(d_xr); freep(d_y);
         freep(d_qkv); freep(d_z); freep(d_a); freep(d_b); freep(d_mix_out); freep(d_mix_rot);
@@ -576,6 +551,7 @@ int main(int argc, char** argv) {
     int max_ctx = 4096;
     uint64_t cap_mib = 0;
     bool debug = false;
+    bool use_graph = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -585,6 +561,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
         else if (a == "--cap-mib" && i + 1 < argc) cap_mib = std::stoull(argv[++i]);
+        else if (a == "--graph" && i + 1 < argc) use_graph = (std::stoi(argv[++i]) != 0);
         else if (a == "--debug") debug = true;
     }
     if (mix_path.empty() || ids_csv.empty()) {
@@ -607,6 +584,7 @@ int main(int argc, char** argv) {
                 (total0 - free0) / 1048576.0, free0 / 1048576.0, total0 / 1048576.0);
 
     MixRuntime rt;
+    rt.use_graph = use_graph;
     rt.init(mix_path, ple_path, max_ctx, cap_mib);
 
     size_t free1 = 0, total1 = 0;
