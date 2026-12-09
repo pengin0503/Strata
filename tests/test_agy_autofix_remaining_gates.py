@@ -34,3 +34,18 @@ def test_runner_reports_all_four_gates_cleanly() -> None:
     ]
     for gate in report["gates"]:
         assert gate["autofix_cmd"]
+
+
+def test_agy_rules_frontmatter_globs_are_strings_not_yaml_sequences() -> None:
+    rules_dir = REPO_ROOT / ".agents" / "rules"
+    for rule_file in sorted(rules_dir.glob("*.md")):
+        lines = rule_file.read_text(encoding="utf-8").splitlines()
+        if not lines or lines[0].strip() != "---":
+            continue
+        for idx, line in enumerate(lines[1:], start=2):
+            if line.strip() == "---":
+                break
+            if line.lstrip().startswith("globs:"):
+                val = line.split(":", 1)[1].strip()
+                assert not val.startswith("["), f"{rule_file.name}:{idx} globs must be a string, not a YAML sequence"
+                assert val != "", f"{rule_file.name}:{idx} globs must be an inline string, not a multiline YAML sequence"
