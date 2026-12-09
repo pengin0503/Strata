@@ -1,31 +1,46 @@
-# Strata — RX 7800 XT (`gfx1101`) Fork Agent Guide (`pengin0503/Strata`)
+# Strata — RX 7800 XT (`gfx1101`) Agent Operating Guide
 
-## Start Here (2 Authoritative Files)
-1. **[`docs/NEXT_ACTION.md`](docs/NEXT_ACTION.md)** — Current records, verified local `K:\` / `D:\` paths, and the active next-action queue (single source of truth for mutable session state).
-2. **[`docs/RX7800XT_MEASURED_LEDGER.md`](docs/RX7800XT_MEASURED_LEDGER.md)** — Measured wins, confirmed dead ends (do-not-retry list), and build/runtime lessons.
+- **Repository**: `pengin0503/Strata` (Ubuntu default clone: `~/Strata`)
+- **Primary Branch**: `rx7800xt-opt` | **Active Stacked PR**: `#24` (`docs/reorganize-rx7800xt-blueprint`, 2026-12-09)
+- **Build Scope**: HIP/ROCm `gfx1101` only (`GGML_CUDA=OFF`, `GGML_SYCL=OFF`, `GGML_METAL=OFF`). No GitHub Releases or tags.
 
-## Fixed Target Environment (Stock-Clocked)
-- **GPU:** AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, 64 MiB Infinity Cache, 16 GB VRAM, Windows WDDM safe HIP cap `14848 MiB` = `14.50 GiB`)
-- **CPU / RAM:** AMD Ryzen 7 9700X (8C/16T Zen 5, AVX-512; iGPU handles display) / 32 GB DDR5-5600 (strict 0-SSD spill)
-- **OS / Toolchain:** Windows 11 + TheRock ROCm 10.2 (`K:\Strata\.rocm-win`)
-- **Primary Branch:** `rx7800xt-opt` (consolidated PR workflow; no GitHub Releases or git tags; no need to build CUDA/SYCL/Metal)
+## Target Hardware (Stock-Clocked)
 
-## Hard Guardrails (Keep Strict — Everything Else Is Flexible)
-1. **`GPU_MAX_HW_QUEUES` MUST stay UNSET** for Qwen4-35B-A3B (`=1` degrades 16K prefill by `-38.1%`; never `=6`).
-2. **Windows 11 WDDM safety:** Keep `STRATA_HIP_GRAPH=0` (`STRATA_MTP_HIP_GRAPH` stays decoupled) and `STRATA_HIP_SAFE_CAP_MIB=14848`. **Never force-kill `strata.exe` mid-run** (degrades WDDM SDMA until reboot).
-3. **Opt-in + Accuracy Gate:** New optimization flags default **OFF** until proven faster on real hardware with `ΔKLD = 0` (exact paths) or `ΔKLD ≤ 0.004` (non-exact, hard cap `0.006`).
-4. **Zero-Spill & Scope Protection:** Avoid AMDGPU flat-scratch register spills and keep `0 B` extra SSD wear. Leave `ink_*` / `inkling2` files untouched unless explicitly requested. Preserve multi-GPU `engine/src/split/`.
-5. **No Re-Testing Dead Ends:** Check `docs/RX7800XT_MEASURED_LEDGER.md` before testing an optimization idea (do not retry confirmed regressions without a new architectural reason).
-6. **Persist State Outside `AGENTS.md`:** Log measured wins and failures to `docs/RX7800XT_MEASURED_LEDGER.md` and update `docs/NEXT_ACTION.md` at session end. Keep this `AGENTS.md` stable unless a permanent guardrail changes (maximizes prompt-cache hit rate).
+- **GPU**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 16 GB VRAM)
+- **CPU / Board / RAM**: Ryzen 7 9700X (iGPU `gfx1036`) on **ASUS TUF GAMING B650-PLUS WIFI**, 32 GB DDR5-5600
+- **Preferred Ubuntu Target**: Permanent 9700X iGPU display (board DP 1.4) + **headless RX 7800 XT (`STRATA_HIP_SAFE_CAP_MIB=15872`, `15.50 GiB`)**
 
-## Agent Autonomy (How to Work Best Here)
-- **Choose your own implementation:** The guardrails above define *what must hold*, not *how* to code. You are free to pick kernel designs, profiling strategies, and refactoring boundaries.
-- **Explore freely:** Reading any part of the repo (including other backends or `q4lite`) for ideas is encouraged.
-- **Parallelize independent work:** When researching multiple files, hypotheses, or logs, feel free to fan out parallel read-only subagents; avoid assigning concurrent edits to the same file.
-- **Verify with real measurements:** State measured numbers with exact flags/context; mark code-only findings clearly as unverified static analysis.
+## Zero-History Cold-Start Protocol (100% Repo-Backed)
 
-## On-Demand Rules & Skills (`.agents/`)
-- **Auto-loaded C++/HIP rule:** `.agents/rules/gfx1101-kernels.md` (activates automatically via `glob` when editing `engine/` C++/HIP files)
-- **`/win11-build`** (`.agents/skills/win11-build/SKILL.md`) — Win11 ROCm 10.2 `PATH`, `mt.exe`, and `ninja` build steps
-- **`/win11-bench`** (`.agents/skills/win11-bench/SKILL.md`) — Standard RX 7800 XT A/B benchmark & KLD verification
-- **`/log-result`** (`.agents/skills/log-result/SKILL.md`) — Persist measured wins/failures and push via OpenSSL git backend
+1. Run `python3 tools/agy_context_pack.py --compact` (`/session-resume`).
+2. Read `docs/NEXT_ACTION.md` and `docs/RX7800XT_MEASURED_LEDGER.md`.
+3. Run `bash tools/ROCM-ENV-DOCTOR-LINUX.sh`, `bash tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, and `bash tools/DETECT-GFX1101-HEADLESS-LINUX.sh`.
+4. Hunt bottlenecks via `tools/agy_bottleneck_hunter.py` (`/linux-bottleneck-hunt`) and screen ideas via `tools/agy_dead_end_checker.py` — **never retry confirmed dead ends**.
+5. Run Priority 1→5 via `tools/agy_priority_pipeline_runner.py` (`/linux-day1-pipeline`), validate KLD/Needle/0-SSD with `tools/agy_kld_regression_guard.py`, and log via `tools/agy_session_logger.py`.
+
+## Dual-OS Operating Summary (Strictly Separated)
+
+Never merge or cross-apply numeric caps between OSes. See `.agents/rules/dual-os-invariants.md`.
+
+- **Ubuntu 24.04.5 LTS + apt ROCm 10.2** (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`; never `amdgpu-install`; verify `Agent 2 = gfx1101`):
+  - Native KFD/amdgpu (no WDDM 2s TDR).
+  - **VRAM cap**: `15872 MiB` (`15.50 GiB`) headless (preferred) / `15360 MiB` (`15.00 GiB`) display fallback.
+  - `STRATA_HIP_GRAPH`: opt-in A/B testable (`0` vs `1`).
+  - Host memory: `vm.swappiness=0`, Swap=`0`, 2 MiB HugePages / `mlock` (`tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh`); Windows `K:\Models` RO-mounted at `/mnt/win-k-models`.
+- **Windows 11 + TheRock ROCm 10.2** (`K:\Strata\.rocm-win`):
+  - WDDM cap: `STRATA_HIP_SAFE_CAP_MIB=14848` (`14.50 GiB`), `STRATA_HIP_GRAPH=0`, `GPU_MAX_HW_QUEUES` UNSET, `HSA_OVERRIDE_GFX_VERSION` UNSET, graceful exit only.
+
+## Shared Hard Invariants
+
+- **Zero SSD Spill**: Strict `0 B` SSD spill; keep `STRATA_DRIVE_TEMP` UNSET.
+- **Precision Locks**: `STRATA_HC_Q8=0` and `STRATA_KV_FP8=0`.
+- **Gated Optimizations**: Default **OFF** until proven faster on `gfx1101` and passing KLD (`<= 0.006`) + Needle `3/3`.
+- **Protected Paths**: Leave `engine/src/split/` and `engine/src/inkling2/` untouched. Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.
+
+## Rules, Skills (14) & Helper Tools
+
+- **Rules**: `.agents/rules/dual-os-invariants.md` (`always_on`), `.agents/rules/gfx1101-kernels.md` (`glob: engine/**`)
+- **Skills (14)**: `/session-resume`, `/linux-igpu-headless`, `/linux-day1-pipeline`, `/linux-build`, `/linux-bench`, `/linux-profile`, `/linux-bottleneck-hunt`, `/linux-power-cost`, `/linux-longctx`, `/zero-config-autotune`, `/dead-end-audit`, `/log-result`, `/win11-build`, `/win11-bench`
+- **Build & Env**: `tools/BUILD-STRATA-LINUX-ROCM102.sh`, `tools/CHECK-TELEMETRY-DEPS-LINUX.sh`, `tools/ROCM-ENV-DOCTOR-LINUX.sh`, `tools/DETECT-GFX1101-HEADLESS-LINUX.sh`, `tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh`, `tools/LINUX-QUICKSTART-CLONE-AND-RUN.sh`
+- **Pipelines & Auto-Tuner**: `tools/agy_priority_pipeline_runner.py`, `tools/strata_zero_config_autotuner.py`, `tools/LINUX-DAY1-FULL-SUITE.sh`, `tools/LINUX-LONGCTX-NEEDLE-BENCH.sh`
+- **Wave 4 Ports & Gates**: `tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh`, `tools/BENCH-MULTITURN-20T-LINUX.sh`, `tools/ZERO-SPILL-AUDIT-LINUX.sh`, `tools/TUNE-HIPBLASLT-SAFE-LINUX.sh`, `tools/agy_bottleneck_hunter.py`, `tools/rocm_power_thermal_cost.py`, `tools/linux_vs_win11_ab_reporter.py`, `tools/agy_kld_regression_guard.py`, `tools/agy_dead_end_checker.py`, `tools/agy_pr24_readiness_report.py`, `tools/agy_context_pack.py`, `tools/agy_session_logger.py`

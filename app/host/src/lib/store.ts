@@ -23,6 +23,7 @@ import { applyPlanFrame, applyQueueFrame, planApprove, queueMessage } from './pl
 import { forkFields, isForkJob, TIME_SKIP_DURATION, timeSkipPrompt, timeSkipTabId, withTimeSkipResult, type TimeSkipFile, type TimeSkipJob, type TimeSkipRun, type TimeSkipVersion } from './time-skip';
 import { PREVIEW_EXAMPLES, type PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
+import { applyManualAutoTuneOverrides, computeZeroConfigAutoTune, type OsProfileId } from './zeroConfigAutoTuner.mjs';
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
@@ -2442,6 +2443,32 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         thinkingBudget:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinkingBudget??0,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
         mode:state.sessions.find(s=>s.id===sessionId)?.preferences?.mode??'manual',
+        ...((() => {
+          if (state.remoteModel) return {};
+          const cur = state.sessions.find(s => s.id === sessionId);
+          const osProfile: OsProfileId = state.hardware?.host?.platform === 'win32'
+            ? 'windows_11_wddm'
+            : 'ubuntu_2404_display';
+          const tuned = applyManualAutoTuneOverrides(
+            computeZeroConfigAutoTune({
+              promptText: body,
+              usedTokens: (cur?.tokensIn ?? 0) + (cur?.tokensOut ?? 0),
+              promptTokens: Math.ceil(body.length / 4),
+              osProfile,
+            }),
+            cur?.preferences?.rx7800xtOverrides ?? null,
+          );
+          return {
+            rx7800xtAutoTune: {
+              temperature: tuned.temperature,
+              n_ctx: tuned.nCtx,
+              n_batch: tuned.nBatch,
+              n_ubatch: tuned.nUbatch,
+              draft_n: tuned.draftN,
+              os_profile: tuned.osProfile,
+            },
+          };
+        })()),
         // So a skill narrowed to another workspace does not fire here.
         workspaceId: workspaceIdForSession(state.workspaces, state.sessions.find(s => s.id === sessionId)) ?? state.activeWorkspace,
       },

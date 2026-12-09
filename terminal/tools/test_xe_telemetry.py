@@ -17,7 +17,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1].parent / "engine" / "sycl" / "serve"))
-import xe_telemetry  # noqa: E402
+try:
+    import xe_telemetry  # noqa: E402
+except ModuleNotFoundError:
+    import pytest  # noqa: E402
+    pytest.skip("engine/sycl/serve/xe_telemetry.py is omitted in HIP-only RX 7800 XT checkout", allow_module_level=True)
 
 PCI = "0000:03:00.0"
 

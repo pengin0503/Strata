@@ -3,6 +3,7 @@ import { modelFamilyIcon } from '../lib/model-icons';
 import { useEffect, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
 import { DictationControl } from './DictationControl';
+import { Rx7800XtContextRing, type OsProfileId } from './rx7800xt/Rx7800XtContextRing';
 import { ModeDuotoneIcon } from './ModeDuotoneIcon';
 import { Btn, Dialog, Icon, ErrorNotice, type IconName } from './ui';
 import { MOD } from '../lib/commands';
@@ -43,6 +44,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     onSlash: () => void;
 }) {
     const remoteModel = useStore(s => s.remoteModel);
+    const hardwarePlatform = useStore(s => s.hardware?.host?.platform);
     const defaultMode = useStore(s => s.chatDefaults.mode);
     const native = useNative();
     const nativeModel = native?.instances.find(i => i.id === native.defaultId);
@@ -87,6 +89,11 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
     const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isHy4Active ? 'High' : isInklingActive ? 'Low' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
+    const usedTokens = (session?.tokensIn ?? 0) + (session?.tokensOut ?? 0);
+    const promptTokens = draft ? Math.ceil(draft.length / 4) : 0;
+    const defaultOsProfile: OsProfileId = hardwarePlatform === 'win32'
+        ? 'windows_11_wddm'
+        : 'ubuntu_2404_display';
     const shortcut = MOD === '⌘' ? '⌘⇧A' : 'Ctrl+Shift+A';
     async function openFile(selected: File | undefined) {
         if (!selected)
@@ -198,6 +205,16 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     <span className="spacer"/>
     {tr(!remoteModel && nativeModel?.metrics?.mcp?.servers?.length ? <button className="composer-choice" aria-label={tr("Use connected MCP tools")} aria-pressed={session?.preferences?.useTools === true} onClick={() => session?.preferences?.useTools ? setChatPreferences(session.id, { useTools: false }) : setToolsOpen(true)}><Icon name="skills" size={16}/>{tr("Tools")}{tr(session?.preferences?.useTools ? ' on' : '')}</button> : null)}
     <DictationControl draft={draft} onDraft={onDraft} sessionId={session?.id} disabled={streaming}/>
+    {!remoteModel && (
+      <Rx7800XtContextRing
+        usedTokens={usedTokens}
+        promptText={draft}
+        promptTokens={promptTokens}
+        osProfile={defaultOsProfile}
+        overrides={session?.preferences?.rx7800xtOverrides ?? null}
+        onOverridesChange={next => setChatPreferences(session?.id, { rx7800xtOverrides: next })}
+      />
+    )}
     {tr(menu ? <FloatingMenu anchor={trigger.current} title={tr("Add or open")} width={292} onClose={() => setMenu(false)}>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); files.current?.click(); }}><Icon name="attach"/><span>{tr("Add files or photos")}</span><kbd className="menu-shortcut">{tr(shortcut)}</kbd></button>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); folder.current?.click(); }}><Icon name="folder-plus"/>{tr("Add folder")}</button>

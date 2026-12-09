@@ -1,0 +1,850 @@
+diff --git a/terminal/tools/strata_tokenizer.py b/terminal/tools/strata_tokenizer.py
+index 0b378df..78d0777 100644
+--- a/terminal/tools/strata_tokenizer.py
++++ b/terminal/tools/strata_tokenizer.py
+@@ -21,7 +21,9 @@ if sys.platform == "win32":
+     sys.modules["_wmi"] = None
+ 
+ import bisect
++import heapq
+ import json
++import os
+ import pathlib
+ import sys
+ import threading
+@@ -171,6 +173,16 @@ def pre_tokenizer_kind(pre) -> str | None:
+     return None
+ 
+ 
++def _bpe_heap_min_from_env(default: int = 16) -> int:
++    raw = os.environ.get("STRATA_BPE_HEAP_MIN")
++    if raw is None or not raw.strip():
++        return default
++    try:
++        return max(0, int(raw))
++    except ValueError:
++        return default
++
++
+ class Tokenizer:
+     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
+                  pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None):
+@@ -266,6 +278,8 @@ class Tokenizer:
+         self._bytes_cache: dict[int, bytes] = {}
+         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
+         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
++        if "STRATA_BPE_HEAP_MIN" in os.environ:
++            self.HEAP_MIN = _bpe_heap_min_from_env(type(self).HEAP_MIN)
+ 
+     @staticmethod
+     def _alt(literals: list[str]):
+@@ -362,7 +376,7 @@ class Tokenizer:
+             parts[best:best + 2] = [parts[best] + parts[best + 1]]
+         return parts
+ 
+-    HEAP_MIN = 64       # words up to this many symbols keep the scan above, unchanged
++    HEAP_MIN = _bpe_heap_min_from_env(16)  # words up to this many symbols keep the scan above; override via STRATA_BPE_HEAP_MIN
+ 
+     def _bpe_heap(self, word: str) -> list[str]:
+         """_bpe's result in O(n log n): the symbols as a linked list, every adjacent pair with a rank in a heap
+@@ -370,7 +384,6 @@ class Tokenizer:
+         scan picks (its strict `<` keeps the leftmost of equal ranks), and a symbol's position is where it starts
+         in the word, which only its left neighbour's merge can change - so a popped pair whose two symbols are
+         no longer the ones it was pushed with is stale and skipped."""
+-        import heapq
+         parts = list(word)
+         n = len(parts)
+         nxt = list(range(1, n)) + [-1]
+diff --git a/terminal/serve/server_parts/core.py b/terminal/serve/server_parts/core.py
+index aef8cb9..ec35f35 100644
+--- a/terminal/serve/server_parts/core.py
++++ b/terminal/serve/server_parts/core.py
+@@ -404,6 +404,89 @@ def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> flo
+     return None
+ 
+ 
++def _tok_s(tokens: int | None, ms: float | None, min_tokens: int = 1) -> float | None:
++    if tokens is None or ms is None or tokens < min_tokens or ms <= 0:
++        return None
++    return round(tokens / (ms / 1000.0), 1)
++
++
++def think_split_metrics(last: dict, generated: int = 0, wall_s: float | None = None) -> dict:
++    """Separate raw decode speed from thinking vs. visible-answer speed and time-to-first-answer-token (`ttfa_ms`).
++    Backward-compatible with legacy DONE dicts that omit split keys (treated as pure answer without `<think>`)."""
++    last = last or {}
++    produced, decode_ms, prompt_ms = last.get("generated"), last.get("decode_ms"), last.get("prompt_ms")
++    think_tokens, answer_tokens = last.get("think_tokens"), last.get("answer_tokens")
++    think_ms, answer_ms = last.get("think_ms"), last.get("answer_ms")
++    has_split = any(v is not None for v in (think_tokens, answer_tokens, think_ms, answer_ms))
++
++    if produced is not None:
++        total_tokens = int(produced)
++    elif think_tokens is not None or answer_tokens is not None:
++        total_tokens = max(0, int(think_tokens or 0)) + max(0, int(answer_tokens or 0))
++    else:
++        total_tokens = int(generated or 0)
++
++    if decode_ms is not None:
++        total_decode_ms = float(decode_ms)
++    elif think_ms is not None or answer_ms is not None:
++        total_decode_ms = max(0.0, float(think_ms or 0.0)) + max(0.0, float(answer_ms or 0.0))
++    else:
++        total_decode_ms = None
++
++    if has_split:
++        if think_tokens is None and answer_tokens is not None:
++            think_tokens = max(0, total_tokens - max(0, int(answer_tokens)))
++        if answer_tokens is None and think_tokens is not None:
++            answer_tokens = max(0, total_tokens - max(0, int(think_tokens)))
++        if think_ms is None and answer_ms is not None and total_decode_ms is not None:
++            think_ms = max(0.0, total_decode_ms - max(0.0, float(answer_ms)))
++        if answer_ms is None and think_ms is not None and total_decode_ms is not None:
++            answer_ms = max(0.0, total_decode_ms - max(0.0, float(think_ms)))
++    else:
++        think_tokens, think_ms = 0, 0.0
++        answer_tokens, answer_ms = total_tokens, total_decode_ms
++
++    decode_tok_s = answer_speed(last, total_tokens, wall_s)
++    if decode_tok_s is None and produced is None and total_decode_ms is not None:
++        decode_tok_s = _tok_s(total_tokens, total_decode_ms, min_tokens=2)
++
++    min_answer = 1 if has_split else 2
++    think_tok_s = _tok_s(think_tokens, think_ms, min_tokens=1)
++    answer_tok_s = _tok_s(answer_tokens, answer_ms, min_tokens=min_answer)
++    if answer_tok_s is None and not has_split and total_decode_ms is None and answer_tokens and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
++        answer_tok_s = round(answer_tokens / wall_s, 1)
++
++    if answer_tokens is not None and answer_tokens >= 0 and total_decode_ms is not None and total_decode_ms > 0:
++        if answer_tokens == 0:
++            effective_answer_tok_s = 0.0
++        elif answer_tokens < min_answer:
++            effective_answer_tok_s = None
++        else:
++            effective_answer_tok_s = round(answer_tokens / (total_decode_ms / 1000.0), 1)
++    elif answer_tokens is not None and answer_tokens > 0 and total_decode_ms is None and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
++        effective_answer_tok_s = round(answer_tokens / wall_s, 1)
++    else:
++        effective_answer_tok_s = None
++
++    explicit_ttfa = last.get("ttfa_ms")
++    if answer_tokens == 0:
++        ttfa_ms = None
++    elif explicit_ttfa is not None and float(explicit_ttfa) >= 0:
++        ttfa_ms = round(float(explicit_ttfa), 1)
++    elif answer_tokens is not None and answer_tokens > 0:
++        if prompt_ms is not None and float(prompt_ms) >= 0:
++            ttfa_ms = round(float(prompt_ms) + max(0.0, float(think_ms or 0.0)), 1)
++        elif has_split and think_ms is not None and float(think_ms) >= 0:
++            ttfa_ms = round(float(think_ms), 1)
++        else:
++            ttfa_ms = None
++    else:
++        ttfa_ms = None
++
++    return {"decode_tok_s": decode_tok_s, "think_tok_s": think_tok_s, "answer_tok_s": answer_tok_s,
++            "effective_answer_tok_s": effective_answer_tok_s, "ttfa_ms": ttfa_ms}
++
++
+ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:
+     """One request's `timings` in llama.cpp's names (what its clients show as speed), from the engine's own clock
+     (StrataEngine.last): prompt_n is what was read, cache_n what the conversation cache already held.  None when the
+@@ -423,6 +506,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
+             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
+             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded and decode_ms is not None else None,
+             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
++            **think_split_metrics(last, generated),
+             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
+             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
+                if last.get("drafts_offered") is not None else {})}
+@@ -438,12 +522,16 @@ def request_stats(segments: list[dict]) -> dict:
+             result[key] = segments[0][key]
+         else:
+             result.pop(key, None)
+-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
++    for key in ("prompt_ms", "decode_ms", "generated", "think_tokens", "answer_tokens", "think_ms", "answer_ms",
++                "drafts_offered", "drafts_accepted",
+                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
+         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
+             result[key] = None
+         elif any(segment.get(key) is not None for segment in segments):
+             result[key] = sum(segment.get(key) or 0 for segment in segments)
++    ttfas = [segment["ttfa_ms"] for segment in segments if segment.get("ttfa_ms") is not None]
++    if ttfas:
++        result["ttfa_ms"] = ttfas[0]
+     return result
+ 
+ 
+diff --git a/app/host/server/cognitive-memory.mjs b/app/host/server/cognitive-memory.mjs
+index 30ac929..f8e81be 100644
+--- a/app/host/server/cognitive-memory.mjs
++++ b/app/host/server/cognitive-memory.mjs
+@@ -119,10 +119,46 @@ export function cosineInt8(a, b) {
+   return dot / Math.sqrt(na * nb);
+ }
+ 
+-function toFtsQuery(query) {
+-  const terms = [...new Set(tokenize(query).map(t => t.replace(/[^a-z0-9_]/gi, '')).filter(t => t.length >= 2))].slice(0, 16);
++const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u30fc]+/gu;
++const NON_CJK_TOKEN_RE = /(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u30fc])[\p{L}\p{N}_]){2,}/gu;
++const FTS5_MAX_TERMS = 24;
++
++export function toFtsQuery(query) {
++  const normalized = String(query ?? '').normalize('NFKC').toLowerCase();
++  const terms = [];
++  const seen = new Set();
++  const addTerm = raw => {
++    const clean = raw.replace(/[^\p{L}\p{N}_]/gu, '');
++    if (!clean || seen.has(clean)) return;
++    seen.add(clean);
++    terms.push(clean);
++  };
++
++  for (const m of normalized.matchAll(NON_CJK_TOKEN_RE)) {
++    addTerm(m[0]);
++    if (terms.length >= FTS5_MAX_TERMS) break;
++  }
++
++  for (const m of normalized.matchAll(CJK_RUN_RE)) {
++    const chars = [...m[0]];
++    for (let i = 0; i <= chars.length - 2 && terms.length < FTS5_MAX_TERMS; i++) {
++      addTerm(chars.slice(i, i + 2).join(''));
++      if (i <= chars.length - 3 && terms.length < FTS5_MAX_TERMS) {
++        addTerm(chars.slice(i, i + 3).join(''));
++      }
++    }
++    if (terms.length >= FTS5_MAX_TERMS) break;
++  }
++
++  if (!terms.length) {
++    for (const m of normalized.matchAll(CJK_RUN_RE)) {
++      if ([...m[0]].length === 1) addTerm(m[0]);
++      if (terms.length >= FTS5_MAX_TERMS) break;
++    }
++  }
++
+   if (!terms.length) return '';
+-  return terms.map(t => `"${t}"*`).join(' OR ');
++  return terms.slice(0, FTS5_MAX_TERMS).map(t => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
+ }
+ 
+ function snapshotFileCitation(filePath, workspacePath) {
+diff --git a/app/host/server/skill-files.mjs b/app/host/server/skill-files.mjs
+index 75d22a1..4097425 100644
+--- a/app/host/server/skill-files.mjs
++++ b/app/host/server/skill-files.mjs
+@@ -6,6 +6,7 @@
+  * list (bundled, written, added, edited, switched on or off) into one folder the Harness is told to scan (`materializeSkills`), every time
+  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
+  */
++import { createHash } from 'node:crypto';
+ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+ import { basename, dirname, join } from 'node:path';
+ 
+@@ -61,7 +62,15 @@ export function copySkillExtras(from, to, limits = SKILL_EXTRAS_LIMITS) {
+ 
+ /** The kebab-case name the Harness requires, from what a person typed ("Directory opener" -> "directory-opener"). */
+ export function skillSlug(name) {
+-  return String(name ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
++  const raw = String(name ?? '').trim();
++  if (!raw || !/[\p{L}\p{N}]/u.test(raw)) return '';
++  const nfkd = raw.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
++  const ascii = nfkd.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
++  const hasNonAsciiLetterOrNum = /(?=[^\x00-\x7f])[\p{L}\p{N}]/u.test(nfkd);
++  if (!hasNonAsciiLetterOrNum) return ascii.slice(0, 60);
++  const hash = createHash('sha256').update(raw.normalize('NFKC').toLowerCase()).digest('hex').slice(0, 8);
++  const prefix = ascii.slice(0, 51).replace(/-+$/g, '');
++  return prefix ? `${prefix}-${hash}` : `skill-${hash}`;
+ }
+ 
+ const yamlText = value => JSON.stringify(String(value ?? '').replace(/\s+/g, ' ').trim());
+diff --git a/app/host/server/skill-selection.mjs b/app/host/server/skill-selection.mjs
+index 8261120..d81dace 100644
+--- a/app/host/server/skill-selection.mjs
++++ b/app/host/server/skill-selection.mjs
+@@ -7,34 +7,56 @@ const STOPWORDS = new Set([
+ ]);
+ 
+ const INTENT_SYNONYMS = [
+-  ['review', 'audit', 'inspect', 'correctness', 'defect', 'defects', 'bug', 'bugs', 'leak', 'leaks', 'boundary'],
+-  ['readme', 'documentation', 'docstring', 'docstrings', 'changelog', 'guide'],
+-  ['commit', 'commits', 'git', 'conventional'],
+-  ['refactor', 'cleanup', 'simplify', 'restructure', 'modularize'],
+-  ['test', 'tests', 'testing', 'spec', 'fuzz', 'invariant', 'invariants', 'coverage'],
++  ['review', 'audit', 'inspect', 'correctness', 'defect', 'defects', 'bug', 'bugs', 'leak', 'leaks', 'boundary', 'レビュー', '監査', 'バグ', '不具合', '欠陥', 'リーク'],
++  ['readme', 'documentation', 'docstring', 'docstrings', 'changelog', 'guide', 'ドキュメント', '説明書', '変更履歴', 'ガイド'],
++  ['commit', 'commits', 'git', 'conventional', 'コミット'],
++  ['refactor', 'cleanup', 'simplify', 'restructure', 'modularize', 'リファクタ', 'リファクタリング', '整理', '簡素化'],
++  ['test', 'tests', 'testing', 'spec', 'fuzz', 'invariant', 'invariants', 'coverage', 'テスト', '検証', 'カバレッジ'],
+ ];
+ 
+ const INTENT_MAP = new Map();
++const JA_INTENT_ENTRIES = [];
+ INTENT_SYNONYMS.forEach((group, idx) => {
+-  for (const w of group) INTENT_MAP.set(w, `intent:${idx}`);
++  const tag = `intent:${idx}`;
++  for (const w of group) {
++    INTENT_MAP.set(w, tag);
++    if (/[^\x00-\x7f]/.test(w)) JA_INTENT_ENTRIES.push([w, tag]);
++  }
+ });
+ 
++const JA_CONTENT_RUN_RE = /[\p{Script=Han}\p{Script=Katakana}\u30fc]{2,}/gu;
++const LATIN_WORD_RE = /(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u30fc])[\p{L}\p{N}_]){3,}/gu;
++
+ function stemToken(w) {
+   if (w.length <= 4) return w;
+   return w.replace(/(?:ing|tion|sion|ment|ness)$/u, '').replace(/(?:ies)$/u, 'y').replace(/(?:es|ed|s)$/u, '');
+ }
+ 
+ function contentFeatures(text) {
+-  const words = (String(text ?? '').toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? [])
+-    .filter(w => !STOPWORDS.has(w));
++  const normalized = String(text ?? '').normalize('NFKC').toLowerCase();
++  const words = (normalized.match(LATIN_WORD_RE) ?? []).filter(w => !STOPWORDS.has(w));
+   const features = new Set();
++  let wordCount = words.length;
+   for (const w of words) {
+     const stem = stemToken(w);
+     if (!STOPWORDS.has(stem)) features.add(`s:${stem}`);
+     const intent = INTENT_MAP.get(w) ?? INTENT_MAP.get(stem);
+     if (intent) features.add(intent);
+   }
+-  return { wordCount: words.length, features };
++  for (const m of normalized.matchAll(JA_CONTENT_RUN_RE)) {
++    const run = m[0];
++    const chars = [...run];
++    wordCount += chars.length >= 6 ? Math.ceil(chars.length / 3) : 1;
++    features.add(`ja:${run}`);
++    for (let i = 0; i <= chars.length - 2 && i < 12; i++) {
++      features.add(`ja2:${chars.slice(i, i + 2).join('')}`);
++      if (i <= chars.length - 3) features.add(`ja3:${chars.slice(i, i + 3).join('')}`);
++    }
++  }
++  for (const [kw, tag] of JA_INTENT_ENTRIES) {
++    if (normalized.includes(kw)) features.add(tag);
++  }
++  return { wordCount, features };
+ }
+ 
+ function matchesSkillSemantically(skill, msgInfo) {
+@@ -55,12 +77,12 @@ function matchesSkillSemantically(skill, msgInfo) {
+ 
+ /** Match enabled instructions within their saved workspace scope (exact trigger substring first, then deterministic semantic+lexical overlap). */
+ export function selectSkills(skills, message, workspaceId) {
+-  const text = String(message ?? '').toLowerCase();
++  const text = String(message ?? '').normalize('NFKC').toLowerCase();
+   const msgInfo = contentFeatures(text);
+   return skills.filter(skill => {
+     if (!skill.enabled || (skill.onlyIn && skill.onlyIn !== workspaceId)) return false;
+     if (typeof skill.body !== 'string' || !skill.body.trim()) return false;
+-    const exactTrigger = skill.triggers?.some(trigger => trigger && text.includes(String(trigger).toLowerCase()));
++    const exactTrigger = skill.triggers?.some(trigger => trigger && text.includes(String(trigger).normalize('NFKC').toLowerCase()));
+     if (exactTrigger) return true;
+     return matchesSkillSemantically(skill, msgInfo);
+   });
+diff --git a/app/host/src/lib/store.ts b/app/host/src/lib/store.ts
+index a99f42b..596ff15 100644
+--- a/app/host/src/lib/store.ts
++++ b/app/host/src/lib/store.ts
+@@ -2423,18 +2423,36 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
+      and ran out of memory. The pieces are gathered and applied together about ten times a second; any other frame, the end and a failure
+      apply what is waiting first, so the order the person sees is the order it was written. */
+   const waiting: ['reasoning' | 'delta', string][] = [];
+-  let waitingTimer: ReturnType<typeof setTimeout> | null = null;
++  // [RX7800XT-OPT START] Leading-edge first-token & reasoning->delta flush + rAF coalescing (32 ms fallback when hidden/no-rAF)
++  let cancelScheduled: (() => void) | null = null;
++  let hasFlushedFirst = false;
++  let lastKind: 'reasoning' | 'delta' | null = null;
+   const applyReasoning = (text: string) => patchAssistant((m) => ({ ...m, reasoning: (m.reasoning ?? '') + text, reasoningStartedAt: m.reasoningStartedAt ?? Date.now() }));
+   const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Date.now() - m.reasoningStartedAt }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??Math.ceil((body.length+prior.reduce((n,p)=>n+p.content.length,0))/4),usageSource:'estimated'}; });
+   const flushWaiting = () => {
+-    if (waitingTimer !== null) { clearTimeout(waitingTimer); waitingTimer = null; }
++    if (cancelScheduled !== null) { const cancel = cancelScheduled; cancelScheduled = null; cancel(); }
+     for (const [kind, text] of waiting.splice(0)) if (kind === 'delta') applyDelta(text); else applyReasoning(text);
+   };
++  const scheduleFlush = () => {
++    if (cancelScheduled !== null) return;
++    if (typeof requestAnimationFrame === 'function' && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
++      const id = requestAnimationFrame(() => { cancelScheduled = null; flushWaiting(); });
++      cancelScheduled = () => { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id); };
++    } else {
++      const id = setTimeout(() => { cancelScheduled = null; flushWaiting(); }, 32);
++      cancelScheduled = () => clearTimeout(id);
++    }
++  };
+   const queueText = (kind: 'reasoning' | 'delta', text: string) => {
++    if (!text) return;
+     const last = waiting[waiting.length - 1];
+     if (last && last[0] === kind) last[1] += text; else waiting.push([kind, text]);
+-    waitingTimer ??= setTimeout(flushWaiting, 90);
++    const leading = !hasFlushedFirst || (lastKind === 'reasoning' && kind === 'delta');
++    hasFlushedFirst = true;
++    lastKind = kind;
++    if (leading) flushWaiting(); else scheduleFlush();
+   };
++  // [RX7800XT-OPT END]
+   try {
+     await streamPost(
+       reattach ? '/api/chat/attach' : planStart ? '/api/plan/start-goal' : '/api/chat/stream',
+diff --git a/tests/test_ja_bpe_tokenizer.py b/tests/test_ja_bpe_tokenizer.py
+new file mode 100644
+index 0000000..48502ae
+--- /dev/null
++++ b/tests/test_ja_bpe_tokenizer.py
+@@ -0,0 +1,204 @@
++"""Unit tests and micro-benchmark for BPE heap threshold lowering (HEAP_MIN 64 -> 16).
++
++Run from repository root:
++    python -m unittest tests/test_ja_bpe_tokenizer.py -v
++"""
++from __future__ import annotations
++
++import os
++import random
++import re
++import sys
++import time
++import types
++import unittest
++from pathlib import Path
++from unittest import mock
++
++REPO_ROOT = Path(__file__).resolve().parents[1]
++TOOLS_DIR = REPO_ROOT / "terminal" / "tools"
++if str(TOOLS_DIR) not in sys.path:
++    sys.path.insert(0, str(TOOLS_DIR))
++
++try:
++    import regex  # noqa: F401
++except ModuleNotFoundError:
++    _stub = types.ModuleType("regex")
++    _stub.compile = lambda pat, *a, **kw: re.compile(r".")
++    _stub.escape = re.escape
++    sys.modules["regex"] = _stub
++
++import strata_tokenizer as ST  # noqa: E402
++
++
++def to_byte_mapped(text: str) -> str:
++    return "".join(ST.BYTE_TO_UNICODE[b] for b in text.encode("utf-8"))
++
++
++def make_tokenizer_with_ranks(ranks: dict[tuple[str, str], int], heap_min: int | None = None) -> ST.Tokenizer:
++    tok = ST.Tokenizer.__new__(ST.Tokenizer)
++    tok.ranks = dict(ranks)
++    if heap_min is not None:
++        tok.HEAP_MIN = heap_min
++    return tok
++
++
++def make_full_tokenizer(merges: list[str] | None = None) -> ST.Tokenizer:
++    tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
++    seen = set(tokens)
++    clean_merges: list[str] = []
++    for m in merges or []:
++        a, b = m.split(" ")
++        ab = a + b
++        if ab not in seen:
++            tokens.append(ab)
++            seen.add(ab)
++        clean_merges.append(m)
++    return ST.Tokenizer(tokens, clean_merges, [1] * len(tokens))
++
++
++def build_realistic_ranks(corpus: list[str]) -> dict[tuple[str, str], int]:
++    ranks: dict[tuple[str, str], int] = {}
++    next_rank = 0
++
++    def add(left: str, right: str) -> str:
++        nonlocal next_rank
++        pair = (left, right)
++        if pair not in ranks:
++            ranks[pair] = next_rank
++            next_rank += 1
++        return left + right
++
++    for text in corpus:
++        mapped = to_byte_mapped(text)
++        for i in range(0, len(mapped) - 1, 2):
++            add(mapped[i], mapped[i + 1])
++        for i in range(0, len(mapped) - 2, 3):
++            p2 = add(mapped[i], mapped[i + 1])
++            add(p2, mapped[i + 2])
++        for i in range(0, len(mapped) - 5, 3):
++            add(mapped[i:i + 3], mapped[i + 3:i + 6])
++        for i in range(0, len(mapped) - 3, 4):
++            add(mapped[i:i + 2], mapped[i + 2:i + 4])
++    return ranks
++
++
++def run_scan(tok: ST.Tokenizer, word: str) -> list[str]:
++    prev = tok.HEAP_MIN
++    tok.HEAP_MIN = max(len(word) + 1, 10**9)
++    try:
++        return tok._bpe(word)
++    finally:
++        tok.HEAP_MIN = prev
++
++
++JA_CLAUSES = [
++    "あ",
++    "日本語",
++    "自然言語処",
++    "自然言語処理",
++    "バイトペア符号化",
++    "東京都渋谷区道玄坂一丁目",
++    "日本語の自然言語処理における高速化検証",
++    "カタカナとひらがなと漢字が混在する長文テスト",
++    "日本語の自然言語処理におけるバイトペア符号化の高速化検証を行います。",
++    "混在テスト: Qwen4-35B-A3B の VRAM 帯域と UTF-8 トークナイザ検証",
++    "絵文字と結合文字: 😀🚀🇯🇵 e\u0301 か\u3099 テスト",
++]
++
++CODE_AND_ASCII = [
++    "def compute_bpe_merges(word: str) -> list[str]: return list(word)",
++    "for (int i = 0; i < n; ++i) { acc += weights[i] * x[i]; }",
++    '{"model":"qwen4","ctx":262144,"heap_min":16,"kv_cache":"q8_0"}',
++    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++    "abababababababababababababababababababababababababababababababab",
++]
++
++
++class TestBpeHeapEquivalence(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls) -> None:
++        cls.ranks = build_realistic_ranks(JA_CLAUSES + CODE_AND_ASCII)
++        cls.tok = make_tokenizer_with_ranks(cls.ranks, heap_min=16)
++
++    def _assert_bit_exact(self, tok: ST.Tokenizer, word: str, label: str = "") -> None:
++        expected_scan = run_scan(tok, word)
++        actual_heap = tok._bpe_heap(word)
++        self.assertEqual(actual_heap, expected_scan, f"diverged ({label}, len={len(word)})")
++        prev = tok.HEAP_MIN
++        tok.HEAP_MIN = 16
++        try:
++            actual_dispatch = tok._bpe(word)
++        finally:
++            tok.HEAP_MIN = prev
++        self.assertEqual(actual_dispatch, expected_scan)
++        self.assertEqual("".join(actual_heap), word)
++
++    def test_edge_lengths(self) -> None:
++        for w in ["", "a", "ab", "a" * 15, "a" * 16, "a" * 17, "a" * 32, "a" * 63, "a" * 64, "a" * 65, "ab" * 8, "ab" * 32]:
++            self._assert_bit_exact(self.tok, w, label=f"len_{len(w)}")
++
++    def test_japanese_multibyte_clauses(self) -> None:
++        for clause in JA_CLAUSES:
++            self._assert_bit_exact(self.tok, to_byte_mapped(clause), label=clause[:10])
++
++    def test_code_and_ascii_tokens(self) -> None:
++        for sample in CODE_AND_ASCII:
++            self._assert_bit_exact(self.tok, to_byte_mapped(sample), label=sample[:12])
++
++    def test_repeated_bigrams_and_tie_breaking(self) -> None:
++        tok_run = make_tokenizer_with_ranks({("a", "a"): 0, ("aa", "a"): 1, ("aa", "aa"): 2}, heap_min=16)
++        for length in list(range(0, 20)) + [32, 63, 64, 65]:
++            self._assert_bit_exact(tok_run, "a" * length, label=f"run_{length}")
++        tok_tie = make_tokenizer_with_ranks({("a", "b"): 0, ("b", "a"): 0, ("ab", "a"): 1, ("ba", "b"): 1}, heap_min=16)
++        self._assert_bit_exact(tok_tie, "ababababababababab", label="tie")
++
++    def test_randomized_fuzz(self) -> None:
++        rng = random.Random(20261208)
++        alphabet = list("abcdefgh")
++        for mode in ("unique", "colliding"):
++            for trial in range(150):
++                syms = list(alphabet)
++                rks: dict[tuple[str, str], int] = {}
++                for rank_idx in range(rng.randint(5, 25)):
++                    a, b = rng.choice(syms), rng.choice(syms)
++                    if (a, b) not in rks:
++                        rks[(a, b)] = rank_idx if mode == "unique" else rng.randint(0, 4)
++                        if len(a + b) <= 8:
++                            syms.append(a + b)
++                tok = make_tokenizer_with_ranks(rks, heap_min=16)
++                w = "".join(rng.choice(alphabet) for _ in range(rng.choice([0, 1, 15, 16, 17, 32, 63, 64, 65])))
++                self._assert_bit_exact(tok, w, label=f"fuzz_{mode}_{trial}")
++
++
++class TestHeapMinEnvConfig(unittest.TestCase):
++    def test_default_and_env_overrides(self) -> None:
++        with mock.patch.dict(os.environ, {}, clear=False):
++            os.environ.pop("STRATA_BPE_HEAP_MIN", None)
++            self.assertEqual(ST._bpe_heap_min_from_env(), 16)
++            self.assertEqual(make_full_tokenizer().HEAP_MIN, 16)
++        for raw, expected in [("64", 64), ("16", 16), ("0", 0), ("-5", 0), ("", 16), ("bad", 16)]:
++            with mock.patch.dict(os.environ, {"STRATA_BPE_HEAP_MIN": raw}, clear=False):
++                self.assertEqual(ST._bpe_heap_min_from_env(), expected)
++                self.assertEqual(make_full_tokenizer().HEAP_MIN, expected)
++
++    def test_japanese_clause_speedup(self) -> None:
++        base_ja = "日本語の自然言語処理におけるバイトペア符号化の高速化検証を行います"
++        tok = make_tokenizer_with_ranks(build_realistic_ranks([base_ja]), heap_min=16)
++        word = to_byte_mapped(base_ja[:16])  # 48 UTF-8 bytes
++        iters = 400
++        tok.HEAP_MIN = 64
++        t0 = time.perf_counter()
++        for _ in range(iters):
++            tok._bpe(word)
++        scan_s = time.perf_counter() - t0
++        tok.HEAP_MIN = 16
++        t0 = time.perf_counter()
++        for _ in range(iters):
++            tok._bpe(word)
++        heap_s = time.perf_counter() - t0
++        self.assertGreater(scan_s / max(heap_s, 1e-9), 1.0)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/tests/test_core_think_split.py b/tests/test_core_think_split.py
+new file mode 100644
+index 0000000..8af4624
+--- /dev/null
++++ b/tests/test_core_think_split.py
+@@ -0,0 +1,107 @@
++"""Unit tests for thinking vs. answer token speed accounting in serve.server_parts.core.
++
++Run from repo root:
++    python -m unittest tests/test_core_think_split.py -v
++"""
++from __future__ import annotations
++
++from pathlib import Path
++import sys
++import unittest
++
++_TERMINAL_DIR = str(Path(__file__).resolve().parents[1] / "terminal")
++if _TERMINAL_DIR not in sys.path:
++    sys.path.insert(0, _TERMINAL_DIR)
++
++from serve.server_parts.core import (  # noqa: E402
++    answer_speed,
++    request_stats,
++    request_timings,
++    think_split_metrics,
++)
++
++
++class CoreThinkSplitTests(unittest.TestCase):
++    def test_pure_answer_legacy_done_dict_backward_compatible(self):
++        last = {
++            "generated": 73,
++            "decode_ms": 1108.0,
++            "prompt_ms": 1212.0,
++            "drafts_accepted": 45,
++            "drafts_offered": 68,
++        }
++        split = think_split_metrics(last, 73)
++        self.assertEqual(split["decode_tok_s"], 65.9)
++        self.assertIsNone(split["think_tok_s"])
++        self.assertEqual(split["answer_tok_s"], 65.9)
++        self.assertEqual(split["effective_answer_tok_s"], 65.9)
++        self.assertEqual(split["ttfa_ms"], 1212.0)
++
++        timings = request_timings(308, 73, last)
++        self.assertIsNotNone(timings)
++        self.assertEqual(timings["predicted_per_second"], answer_speed(last, 73))
++        self.assertEqual(timings["decode_tok_s"], 65.9)
++        self.assertEqual(timings["effective_answer_tok_s"], 65.9)
++
++    def test_think_then_answer_split_rates_and_derived_ttfa(self):
++        last = {
++            "generated": 200,
++            "decode_ms": 4500.0,
++            "prompt_ms": 250.0,
++            "think_tokens": 120,
++            "answer_tokens": 80,
++            "think_ms": 2000.0,
++            "answer_ms": 2500.0,
++        }
++        timings = request_timings(512, 200, last)
++        self.assertEqual(timings["decode_tok_s"], 44.4)
++        self.assertEqual(timings["think_tok_s"], 60.0)
++        self.assertEqual(timings["answer_tok_s"], 32.0)
++        self.assertEqual(timings["effective_answer_tok_s"], 17.8)
++        self.assertEqual(timings["ttfa_ms"], 2250.0)
++
++    def test_think_then_answer_multi_segment_request_stats(self):
++        seg_think = {"prompt_ms": 300.0, "decode_ms": 2400.0, "generated": 120, "think_tokens": 120, "answer_tokens": 0, "think_ms": 2400.0, "answer_ms": 0.0}
++        seg_answer = {"prompt_ms": 20.0, "decode_ms": 1600.0, "generated": 80, "think_tokens": 0, "answer_tokens": 80, "think_ms": 0.0, "answer_ms": 1600.0, "ttfa_ms": 2740.0}
++        total = request_stats([seg_think, seg_answer])
++        timings = request_timings(1024, 200, total)
++        self.assertEqual(timings["decode_tok_s"], 50.0)
++        self.assertEqual(timings["think_tok_s"], 50.0)
++        self.assertEqual(timings["answer_tok_s"], 50.0)
++        self.assertEqual(timings["effective_answer_tok_s"], 20.0)
++        self.assertEqual(timings["ttfa_ms"], 2740.0)
++
++    def test_truncated_inside_think_zero_answer_tokens(self):
++        last = {
++            "generated": 150,
++            "decode_ms": 3000.0,
++            "prompt_ms": 400.0,
++            "think_tokens": 150,
++            "answer_tokens": 0,
++            "think_ms": 3000.0,
++            "answer_ms": 0.0,
++            "ttfa_ms": 1800.0,
++        }
++        split = think_split_metrics(last, 150)
++        self.assertEqual(split["decode_tok_s"], 50.0)
++        self.assertEqual(split["think_tok_s"], 50.0)
++        self.assertIsNone(split["answer_tok_s"])
++        self.assertEqual(split["effective_answer_tok_s"], 0.0)
++        self.assertIsNone(split["ttfa_ms"])
++
++    def test_zero_division_and_degenerate_cases(self):
++        for last in [
++            {"generated": 0, "decode_ms": 0.0, "prompt_ms": 50.0},
++            {"generated": 50, "decode_ms": 0.0, "think_tokens": 25, "answer_tokens": 25, "think_ms": 0.0, "answer_ms": 0.0},
++            {"generated": 10, "decode_ms": -5.0, "think_tokens": 5, "answer_tokens": 5, "think_ms": -2.0, "answer_ms": -3.0},
++            {},
++        ]:
++            split = think_split_metrics(last, last.get("generated") or 0)
++            self.assertIsNone(split["decode_tok_s"])
++            self.assertIsNone(split["think_tok_s"])
++            self.assertIsNone(split["answer_tok_s"])
++            self.assertIsNone(split["effective_answer_tok_s"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/ja-memory-skill.test.mjs b/tests/ja-memory-skill.test.mjs
+new file mode 100644
+index 0000000..735e120
+--- /dev/null
++++ b/tests/ja-memory-skill.test.mjs
+@@ -0,0 +1,132 @@
++import { describe, it } from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++import {
++  skillSlug,
++  skillFileText,
++  parseSkillFile,
++  writeCreatedSkill,
++  materializeSkills,
++} from '../app/host/server/skill-files.mjs';
++import { selectSkills } from '../app/host/server/skill-selection.mjs';
++
++async function loadCognitiveMemoryModule() {
++  try {
++    const mod = await import('../app/host/server/cognitive-memory.mjs');
++    return { mod, hasSqlite: true };
++  } catch (err) {
++    if (err?.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw err;
++    const filePath = fileURLToPath(new URL('../app/host/server/cognitive-memory.mjs', import.meta.url));
++    const src = readFileSync(filePath, 'utf8').replace(
++      /import\s*\{\s*DatabaseSync\s*\}\s*from\s*['"]node:sqlite['"];?/,
++      'class DatabaseSync { constructor() { throw new Error("node:sqlite unavailable"); } }',
++    );
++    const dataUrl = `data:text/javascript;base64,${Buffer.from(src, 'utf8').toString('base64')}`;
++    const mod = await import(dataUrl);
++    return { mod, hasSqlite: false };
++  }
++}
++
++const { mod: cognitiveMemory, hasSqlite } = await loadCognitiveMemoryModule();
++const { toFtsQuery, createCognitiveMemoryStore } = cognitiveMemory;
++const SAFE_FTS_TERM_RE = /^"[\p{L}\p{N}_]+"\*$/u;
++
++function assertSafeFtsQuery(ftsQuery) {
++  assert.equal(typeof ftsQuery, 'string');
++  if (!ftsQuery) return;
++  const parts = ftsQuery.split(' OR ');
++  assert.ok(parts.length >= 1 && parts.length <= 24);
++  for (const part of parts) assert.match(part, SAFE_FTS_TERM_RE);
++}
++
++describe('cognitive-memory: toFtsQuery()', () => {
++  it('preserves English and Unicode tokens and generates CJK 2/3-grams', () => {
++    assert.equal(toFtsQuery('cache LRU eviction_policy'), '"cache"* OR "lru"* OR "eviction_policy"*');
++    assert.equal(toFtsQuery('最適化'), '"最適"* OR "最適化"* OR "適化"*');
++    assert.equal(toFtsQuery('猫'), '"猫"*');
++    const mixed = toFtsQuery('ＲＸ７８００ＸＴのVRAM最適化ﾃｽﾄ');
++    assert.ok(mixed.includes('"rx7800xt"*'));
++    assert.ok(mixed.includes('"vram"*'));
++    assert.ok(mixed.includes('"最適化"*'));
++    assert.ok(mixed.includes('"テスト"*'));
++    assertSafeFtsQuery(mixed);
++  });
++
++  it('blocks all FTS5 syntax injection payloads', () => {
++    for (const p of ['"hello" "world"', 'NEAR(foo bar, 5)', 'alpha OR beta NOT gamma', '日本語" OR title:* NEAR(テスト メモ) -- ; DROP TABLE memories;', '""""" ***** () : ^ -', '', null]) {
++      assertSafeFtsQuery(toFtsQuery(p));
++    }
++    assert.equal(toFtsQuery('""""" ***** () : ^ -'), '');
++  });
++
++  it('executes live SQLite FTS5 BM25 recall on Node 22.5+', { skip: !hasSqlite }, () => {
++    const dir = mkdtempSync(join(tmpdir(), 'strata-ja-mem-'));
++    const store = createCognitiveMemoryStore({ dataDir: dir });
++    try {
++      store.remember({ title: 'RX7800XT VRAM最適化', content: 'WDDM環境ではVRAM使用量を監視する。', kind: 'convention', scope: 'global' });
++      const hits = store.recall({ query: 'VRAM最適化の監視', limit: 3 });
++      assert.ok(hits.length >= 1);
++      assert.doesNotThrow(() => store.recall({ query: '" OR NOT NEAR(a b) * title:x' }));
++    } finally {
++      store.close();
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++describe('skill-files: skillSlug() and Japanese skill persistence', () => {
++  it('handles ASCII, Japanese, mixed, and empty titles deterministically', () => {
++    assert.equal(skillSlug('Directory opener'), 'directory-opener');
++    assert.equal(skillSlug('Café Helper'), 'cafe-helper');
++    assert.equal(skillSlug(''), '');
++    assert.equal(skillSlug('!!!---...'), '');
++    const s1 = skillSlug('日本語レビュー');
++    const s2 = skillSlug('日本語要約');
++    assert.match(s1, /^skill-[a-f0-9]{8}$/);
++    assert.notEqual(s1, s2);
++    assert.equal(skillSlug(s1), s1);
++    const m1 = skillSlug('AI 要約');
++    const m2 = skillSlug('AI 翻訳');
++    assert.match(m1, /^ai-[a-f0-9]{8}$/);
++    assert.notEqual(m1, m2);
++    assert.ok(skillSlug(`${'a'.repeat(80)} 日本語`).length <= 60);
++  });
++
++  it('writes and materializes Japanese skills on disk', () => {
++    const root = mkdtempSync(join(tmpdir(), 'strata-ja-skill-'));
++    try {
++      const id = writeCreatedSkill(root, { name: 'コードレビュー支援', description: '日本語でレビュー', body: 'バグを報告してください。' });
++      assert.match(id, /^skill-[a-f0-9]{8}$/);
++      assert.ok(existsSync(join(root, id, 'SKILL.md')));
++      const parsed = parseSkillFile(readFileSync(join(root, id, 'SKILL.md'), 'utf8'));
++      assert.equal(parsed.name, id);
++      assert.equal(parsed.title, 'コードレビュー支援');
++      const written = materializeSkills(join(root, 'agent-skills'), [
++        { id: 'my-ja-1', name: 'AI 要約', description: '要約', body: '本文', enabled: true },
++        { id: '', name: 'AI 翻訳', description: '翻訳', body: '本文', enabled: true },
++      ]);
++      assert.equal(new Set(written).size, 2);
++      assert.match(skillFileText({ name: '日本語スキル', title: '日本語スキル', description: 'テスト', body: '本文' }), /^---\nname: skill-[a-f0-9]{8}\n/);
++    } finally {
++      rmSync(root, { recursive: true, force: true });
++    }
++  });
++});
++
++describe('skill-selection: selectSkills() Japanese fallback', () => {
++  const skills = [
++    { id: 'review-ja', name: 'コードレビュー支援', description: 'バグや不具合を検出し品質を監査する', triggers: ['コードレビュー'], body: '報告してください。', enabled: true },
++    { id: 'test-en', name: 'Unit Test Author', description: 'Write thorough unit tests with edge-case coverage', triggers: ['unit test'], body: 'Use node:test.', enabled: true },
++  ];
++
++  it('matches NFKC triggers, Japanese semantic fallback, and mixed intent', () => {
++    assert.deepEqual(selectSkills(skills, 'このPRのｺｰﾄﾞﾚﾋﾞｭｰをお願いします', 'ws-1').map(s => s.id), ['review-ja']);
++    assert.deepEqual(selectSkills(skills, 'この関数のバグや不具合を確認して品質を監査してください', 'ws-1').map(s => s.id), ['review-ja']);
++    assert.deepEqual(selectSkills(skills, 'このモジュールのテストとcoverage検証を追加してください', 'ws-1').map(s => s.id), ['test-en']);
++    assert.deepEqual(selectSkills(skills, '今日の天気について教えてください', 'ws-1'), []);
++  });
++});

@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Unit test suite for tools/universal_rx7800xt_packer.py (stdlib only)."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+import unittest
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+import universal_rx7800xt_packer as packer
+
+
+class TestHardwareAndRooflineInvariants(unittest.TestCase):
+    def test_win11_rx7800xt_budget_constants(self) -> None:
+        hw = packer.DEFAULT_HW
+        self.assertAlmostEqual(hw.vram_cap_gib, 14.50, places=6)
+        self.assertAlmostEqual(hw.vram_cap_mib, 14848.0, places=6)
+        self.assertAlmostEqual(hw.ram_cap_gib, 25.50, places=6)
+        self.assertAlmostEqual(hw.vram_peak_bw_gbs, 624.0, places=6)
+        self.assertAlmostEqual(hw.ram_bw_gbs, 55.0, places=6)
+        self.assertAlmostEqual(hw.wmma_peak_tflops, 74.6, places=6)
+        self.assertAlmostEqual(hw.ridge_point_flops_per_byte, 74600.0 / 624.0, places=4)
+
+    def test_parse_ctx_tokens(self) -> None:
+        self.assertEqual(packer.parse_ctx_tokens("128K"), 131072)
+        self.assertEqual(packer.parse_ctx_tokens("256k"), 262144)
+        self.assertEqual(packer.parse_ctx_tokens("512K"), 524288)
+        self.assertEqual(packer.parse_ctx_tokens("1M"), 1048576)
+        self.assertEqual(packer.parse_ctx_tokens(262144), 262144)
+        with self.assertRaises(ValueError):
+            packer.parse_ctx_tokens(0)
+
+    def test_win11_env_guardrails(self) -> None:
+        spec = packer.MODEL_CATALOG["qwen4-35b-a3b"]
+        v = packer.pack_model(spec, "IQ3_XXS", 262144, kv_format="k8v4", ple_quant="Q5_1")
+        self.assertEqual(v.recommended_env["STRATA_HIP_GRAPH"], "0")
+        self.assertEqual(v.recommended_env["STRATA_HIP_VMM"], "0")
+        for forbidden in packer.UNSET_ENV_GUARDRAILS:
+            self.assertNotIn(forbidden, v.recommended_env)
+            self.assertIn(forbidden, v.unset_env_vars)
+
+
+class TestQwen4Packing(unittest.TestCase):
+    def setUp(self) -> None:
+        self.spec = packer.MODEL_CATALOG["qwen4-35b-a3b"]
+
+    def test_iq3_xxs_with_ple_q5_1_passes_zero_ssd(self) -> None:
+        v = packer.pack_model(self.spec, "IQ3_XXS", 262144, kv_format="k8v4", ple_quant="Q5_1")
+        self.assertEqual(v.verdict, "PASS")
+        self.assertTrue(v.zero_ssd_ok)
+        self.assertLessEqual(v.vram_used_gib, 14.50)
+        self.assertLessEqual(v.ram_used_gib, 25.50)
+        self.assertEqual(v.ssd_spill_gib, 0.0)
+        self.assertGreater(v.moe_pin.residency_pct, 90.0)
+        self.assertGreater(v.roofline.decode_toks_roofline_peak, v.roofline.decode_toks_sustained)
+
+    def test_compact_and_iq2_s_pass_512k_with_ple_q4_and_q5_1(self) -> None:
+        for quant in ("IQ2_S", "Compact"):
+            for ple in ("Q4", "Q5_1"):
+                v = packer.pack_model(self.spec, quant, 524288, kv_format="block_gtq_3.5b", ple_quant=ple)
+                self.assertEqual(v.verdict, "PASS", f"{quant}+{ple} should pass at 512K")
+                self.assertTrue(v.zero_ssd_ok)
+                self.assertEqual(v.moe_pin.residency_pct, 100.0)
+                self.assertTrue(any("KLD_POLICY_WARNING" in w for w in v.warnings))
+
+    def test_strict_kld_gate_blocks_iq2_s_and_compact(self) -> None:
+        v = packer.pack_model(self.spec, "IQ2_S", 262144, ple_quant="Q5_1", strict_kld_gate=True)
+        self.assertEqual(v.verdict, "FAIL")
+        self.assertTrue(any("KLD_POLICY_WARNING" in viol for viol in v.violations))
+
+    def test_ple_q8_0_triggers_ram_overflow_fail_at_512k(self) -> None:
+        # 20.27 GiB PLE + 2.45 GiB OS + 512K KV + cold experts > 25.50 GiB RAM cap
+        v = packer.pack_model(self.spec, "IQ3_XXS", 524288, kv_format="k8v4", ple_quant="Q8_0")
+        self.assertEqual(v.verdict, "FAIL")
+        self.assertFalse(v.ram_ok)
+        self.assertFalse(v.zero_ssd_ok)
+        self.assertGreater(v.ssd_spill_gib, 0.0)
+        self.assertTrue(any("RAM_CAP_EXCEEDED" in viol for viol in v.violations))
+
+    def test_nonuniform_moe_pinning_properties(self) -> None:
+        plan = packer.allocate_moe_slots(self.spec, 8000)
+        self.assertEqual(plan.pinned_slots, 8000)
+        self.assertEqual(plan.cold_slots, 10240 - 8000)
+        self.assertEqual(sum(plan.layer_slots), 8000)
+        # Zipf hit rate must strictly exceed uniform residency fraction (8000/10240 = 0.78125)
+        self.assertGreater(plan.expected_vram_hit_rate, 8000 / 10240.0)
+        # Early layers (0..2, weight 1.35) get more slots than QSA donor layers (i%4==3, weight 0.90)
+        self.assertGreater(plan.layer_slots[0], plan.layer_slots[3])
+
+
+class TestGemma4Packing(unittest.TestCase):
+    def test_gemma4_12b_unified_100_pct_vram_resident(self) -> None:
+        spec = packer.MODEL_CATALOG["gemma4-12b-unified"]
+        v = packer.pack_model(spec, "Q4_0", 262144, kv_format="q8_0")
+        self.assertEqual(v.verdict, "PASS")
+        self.assertEqual(v.placement_mode, "100%_VRAM_ALL_RESIDENT")
+        self.assertEqual(v.ram_weights_gib, 0.0)
+        self.assertEqual(v.roofline.decode_bottleneck, "VRAM_BW")
+        self.assertEqual(v.roofline.prefill_bottleneck, "WMMA_COMPUTE")
+
+    def test_gemma4_26b_a4b_moe_hybrid_zero_ssd(self) -> None:
+        spec = packer.MODEL_CATALOG["gemma4-26b-a4b"]
+        v_q4 = packer.pack_model(spec, "Q4_0", 262144, kv_format="q8_0")
+        self.assertEqual(v_q4.verdict, "PASS")
+        self.assertEqual(v_q4.placement_mode, "MOE_HYBRID_VRAM_HOT_EXPERTS")
+        self.assertLessEqual(v_q4.vram_used_gib, 14.50)
+        self.assertLessEqual(v_q4.ram_used_gib, 25.50)
+        # Gemma 4 K=V global attention keeps 256K q8_0 KV compact (< 2 GiB)
+        self.assertLess(v_q4.kv.total_kv_mib / 1024.0, 2.0)
+
+        v_q8 = packer.pack_model(spec, "Q8_0", 131072, kv_format="q8_0")
+        self.assertEqual(v_q8.verdict, "PASS")
+        self.assertGreater(v_q8.ram_weights_gib, 0.0)
+
+    def test_gemma4_31b_dense_tiers(self) -> None:
+        spec = packer.MODEL_CATALOG["gemma4-31b-dense"]
+        v_iq3 = packer.pack_model(spec, "IQ3_S", 131072, kv_format="k8v4")
+        self.assertEqual(v_iq3.verdict, "PASS")
+        self.assertLessEqual(v_iq3.vram_used_gib, 14.50)
+
+        v_q4 = packer.pack_model(spec, "Q4_0", 131072, kv_format="q8_0")
+        self.assertEqual(v_q4.verdict, "PASS")
+        self.assertEqual(v_q4.placement_mode, "DENSE_LAYER_SPLIT_DDR5")
+        self.assertEqual(v_q4.roofline.decode_bottleneck, "RAM_BW")
+        self.assertLess(v_q4.roofline.decode_toks_sustained, v_iq3.roofline.decode_toks_sustained)
+
+        # Q8_0 (30.50 GiB) + OS baseline overflows 14.50 VRAM + 25.50 RAM -> FAIL
+        v_q8 = packer.pack_model(spec, "Q8_0", 262144, kv_format="q8_0")
+        self.assertEqual(v_q8.verdict, "FAIL")
+        self.assertFalse(v_q8.zero_ssd_ok)
+
+
+class TestGemma5MoeTemplate(unittest.TestCase):
+    def test_parameter_bounds_enforced(self) -> None:
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(total_params_b=20.0)
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(total_params_b=50.0)
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(active_params_b=2.5)
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(active_params_b=4.5)
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(native_ctx=65536)
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(native_ctx=2097152)
+        with self.assertRaises(ValueError):
+            packer.build_gemma5_moe_spec(kv_mode="mla")
+
+    def test_hybrid_swa_vs_gqa_kv_scaling_128k_to_1m(self) -> None:
+        hybrid = packer.build_gemma5_moe_spec(total_params_b=35.0, active_params_b=3.5, kv_mode="hybrid_swa")
+        gqa = packer.build_gemma5_moe_spec(total_params_b=35.0, active_params_b=3.5, kv_mode="gqa")
+
+        _, _, h_1m = packer.compute_kv_mib(hybrid, 1048576, "k8v4")
+        _, _, g_1m = packer.compute_kv_mib(gqa, 1048576, "k8v4")
+        self.assertLess(h_1m, g_1m * 0.25)
+
+        v_hybrid_1m = packer.pack_model(hybrid, "IQ3_XXS", 1048576, kv_format="k8v4")
+        self.assertEqual(v_hybrid_1m.verdict, "PASS")
+        self.assertTrue(v_hybrid_1m.zero_ssd_ok)
+
+        # Pure GQA at 1M k8v4 produces massive KV (~65 GiB) -> must FAIL 0-SSD
+        v_gqa_1m = packer.pack_model(gqa, "IQ3_XXS", 1048576, kv_format="k8v4")
+        self.assertEqual(v_gqa_1m.verdict, "FAIL")
+        self.assertFalse(v_gqa_1m.zero_ssd_ok)
+
+    def test_optional_ple_and_fp8_rejection(self) -> None:
+        spec_ple = packer.build_gemma5_moe_spec(
+            total_params_b=40.0, active_params_b=4.0, kv_mode="hybrid_swa", ple_params_b=16.0
+        )
+        v_q4_ple = packer.pack_model(spec_ple, "IQ3_XXS", 262144, kv_format="k8v4", ple_quant="Q4")
+        self.assertTrue(any("PLE_FLOOR_WARNING" in w for w in v_q4_ple.warnings))
+
+        v_fp8 = packer.pack_model(spec_ple, "FP8", 131072, kv_format="k8v4", ple_quant="none")
+        self.assertEqual(v_fp8.verdict, "FAIL")
+        self.assertTrue(any("REJECTED_ON_GFX1101" in viol for viol in v_fp8.violations))
+
+
+class TestCliInterface(unittest.TestCase):
+    def test_cli_json_output_and_exit_codes(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = packer.main(["--model", "gemma4-12b-unified", "--quant", "Q4_0", "--ctx", "256K", "--kv", "q8_0", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["verdict"], "PASS")
+        self.assertTrue(payload["zero_ssd_ok"])
+
+        buf_g5 = io.StringIO()
+        with redirect_stdout(buf_g5):
+            rc_g5 = packer.main([
+                "--model", "gemma5-moe-template",
+                "--gemma5-total-b", "32",
+                "--gemma5-active-b", "3.5",
+                "--gemma5-kv-mode", "hybrid_swa",
+                "--gemma5-ple-b", "12",
+                "--quant", "IQ3_XXS",
+                "--ple", "Q5_1",
+                "--ctx", "512K",
+                "--json",
+            ])
+        self.assertEqual(rc_g5, 0)
+        payload_g5 = json.loads(buf_g5.getvalue())
+        self.assertEqual(payload_g5["verdict"], "PASS")
+        self.assertLessEqual(payload_g5["vram_used_gib"], 14.50)
+        self.assertLessEqual(payload_g5["ram_used_gib"], 25.50)
+
+        # Infeasible config returns exit code 2
+        buf_fail = io.StringIO()
+        with redirect_stdout(buf_fail):
+            rc_fail = packer.main(["--model", "gemma4-31b-dense", "--quant", "Q8_0", "--ctx", "256K", "--json"])
+        self.assertEqual(rc_fail, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

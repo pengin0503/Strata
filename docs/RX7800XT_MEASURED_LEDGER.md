@@ -263,3 +263,95 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
         - `q4lite_balanced_ja.log`: `64.79 tok/s` (`verify 40.1 ms/round, mtp 7.3 ms/round`, no PLE).
         - `q4lite_balanced_code.log`: `68.54 tok/s` (`verify 25.4 ms/round, mtp 7.2 ms/round`).
         - **Verdict:** `SC117 GSQ-RCO IQ3_XXS + PLE Q5_1 + GPU LoRA` on `strata.exe` (`118.71 / 161.03 tok/s`, 85.6% VRAM resident, 10.5 GB) decisively outperforms the 22.6 GB Balanced `.strata` pack on 16 GB RX 7800 XT.
+
+
+---
+
+## 10. Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`) Real-Hardware Bring-Up & Native MIX1 (`mix-s`) Verification (`2026-12-09`)
+
+- **OS / Driver Profile (Strictly Separated from Win11 WDDM)**:
+  - **OS**: Ubuntu 24.04.5 LTS, apt ROCm 10.2 (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`, Clang 24.0.0)
+  - **Display Topology**: `linux-display` (`STRATA_HIP_SAFE_CAP_MIB=15360`, `15.00 GiB`), `Agent 2 = gfx1101`, `Agent 3 = gfx1036`
+  - **0-SSD Invariant**: `vm.swappiness=0`, `SwapTotal=0`, `pswpin_delta=0`, `pswpout_delta=0` across all runs
+- **PR #24 Real-HW & Upstream CI Gates Resolved**:
+  - **Gate 1 (`lgplv3_licenses`)**: Synced official `COPYING.LESSER` (7,652 B) and `COPYING` (35,149 B) via `tools/sync_lgplv3_licenses.py` (preserving upstream MIT `LICENSE` and `NOTICE`).
+  - **Gate 2 (`composer_ring_wiring`)**: Wired `Rx7800XtContextRing` into `app/host/src/components/ComposerControls.tsx` and connected `rx7800xtOverrides` / `rx7800xtAutoTune` (`temperature`, `n_ctx`, `n_batch`, `n_ubatch`, `draft_n`, `os_profile`) in `app/host/src/lib/types.ts` and `app/host/src/lib/store.ts`.
+  - **Gate 3 (`cmake-cpu` & `py-tools`)**: Restored `engine/src/image/vae/safetensors_lite.hpp`, added repo-root `WORKING_DIRECTORY` to `pr19_*` CTest entries in `engine/CMakeLists.txt` and `engine/tests/CMakeLists.txt`, fixed `GgufFile` header cache collision in `engine/include/strata/artifact/gguf_reader.hpp` (added 4 KiB FNV-1a prefix hash), and guarded SYCL-only `terminal/tools/test_xe_telemetry.py`. Result: **`cmake-cpu` 221/221 PASS (0 FAIL, 3 SKIP)**.
+- **First Ubuntu 24.04.5 LTS + ROCm 10.2 (`linux-display`, `15360 MiB`, KFD HIP Graph ON) Real-HW Baseline (`IQ3_XXS + PLE Q5_1`, NVMe)**:
+  - Built `build-linux-gfx1101-q4lite/strata` (`-DSTRATA_GEOMETRY=q4_lite`, `gfx1101`).
+  - Native KFD HIP Graph capture succeeded cleanly (`1-token` in `16.1 ms`, `3-token` in `3.8 ms`), expert pre-fill `12,096 MB/s` (+42% vs Win11 `8,484 MB/s`), `PCIe 28.5 GB/s`, `0-SSD` verified.
+  - `iq3xxs_ja_nolora_nvme_hg1.log` (`ja` 32K, no LoRA, `--ple-io ram`, `RLIMIT_MEMLOCK=3.8 GiB`): **`93.58 tok/s`** (`2,735.6 ms`, `wait for rings 13.925 ms`, `host 3.942 ms/round` due to 25.6 GiB RAM pressure on 32 GB host without `--mmap-experts --resident-cpu-experts`).
+  - `iq3xxs_code_nolora_nvme_hg1.log` (`code` 32K, no LoRA, `--ple-io ram`): **`149.71 tok/s`** (`1,710.0 ms`, `3.43 tok/round`, `0.910` acceptance, `host 1.929 ms/round`).
+  - **32 GB Linux RAM Boundary Finding**: Locking full 14.3 GiB PLE (`ulimit -l unlimited`) + 11.28 GiB full expert arena (25.6 GiB total) exceeds safe headroom on 32 GB desktop Linux. Use `--mmap-experts --resident-cpu-experts` (~1.7 GiB CPU experts + 14.3 GiB PLE = ~16 GiB RAM) or 100%-VRAM-resident `MIX1` (`mix-s`).
+- **Native `MIX1 v1` (`Qwen4-35B-A3B-mix-s.mix`, 12.437 GiB) C++17 Reader & RDNA 3 (`gfx1101`) Wave32 HIP `mix.mad1` Kernel Verification**:
+  - Audited `Qwen4-35B-A3B-mix-s.mix` (0BSD `MIX1 v1` ABI): **20,480 MoE expert tensors = `9.872 GiB`** + 250 `u5` dense projections (`0.838 GiB`) + `lm_head` (`0.481 GiB`) + norms/routers (`0.751 GiB`) = **`11.94 GiB` VRAM for 100% resident weights** (zero CPU experts, ~3.06–3.56 GiB VRAM headroom for KV + MTP).
+  - Implemented `engine/include/strata/artifact/mix1_reader.hpp` (`Mix1Reader`), `engine/include/strata/kernels/mix_mad1_gfx1101.hpp`, `engine/src/kernels/cuda/mix_mad1_gfx1101.cu` (zero-LUT ALU decode `((m * 0x01010101u) >> 24) - 126`, 16-row sub-run parallel Wave32 GEMV, zero `atomicAdd`), and `engine/tests/mix1_gfx1101_parity_bench.cpp`.
+  - **Real RX 7800 XT (`gfx1101`) Parity & Latency Results (7/7 PASS, `cos = 1.00000000`, `max_err <= 1.31e-7`)**:
+    - `in_proj_qkv` (`u5 bf16g`, `8192×2048`): `230.77 us` (v1) → **`84.42 us` (`127.8 GB/s`, 2.7×)**
+    - `experts.0.gate_up` (`u2 rowf32`, `1024×2048`): `190.49 us` → **`14.69 us` (13.0×)**
+    - `experts.8.gate_up` (`u3 rowf32`, `1024×2048`): `193.06 us` → **`17.30 us` (11.2×)**
+    - `experts.9.gate_up` (`u4 rowf32`, `1024×2048`): `190.94 us` → **`14.42 us` (13.2×)**
+    - `experts.24.down` (`u2 rowf32`, `2048×512`): `190.47 us` → **`9.00 us` (21.2×)**
+    - `experts.0.down` (`u3 rowf32`, `2048×512`): `193.09 us` → **`8.79 us` (22.0×)**
+    - `experts.8.down` (`u4 rowf32`, `2048×512`): `189.71 us` → **`8.86 us` (21.4×)**
+  - **Batched Top-8 Heterogeneous MoE + Full `lm_head` (`i8`) Real-HW Verification (`mix1_gfx1101_parity_bench.cpp`)**:
+    - Batched top-8 MoE (`u2/u3/u4` mixed, 8.34 MiB active, `gate_up` + fused `SwiGLU+FWHT128` + weighted `down` combine, zero `atomicAdd`): **`89.53 us/layer` (`3.58 ms` for 40 layers, `97.7 GB/s`, `cos = 1.00000000`, `max_err = 3.87e-9`)**.
+    - Full `lm_head.weight` (`248320×2048`, `i8 + bf16g`, 492.6 MiB): **`1.66 ms` (`311.0 GB/s`, `cos = 1.00000000`, `max_err = 5.17e-8`)**.
+  - **Full 40-Layer Elastic VRAM `Mix1GpuModel` + Real-Weights Forward Benchmark (`engine/include/strata/core/mix1_gpu_model.hpp`, `engine/tests/mix1_full40l_vram_bench.cpp`)**:
+    - Elastic profile-ranked placement under `STRATA_HIP_SAFE_CAP_MIB=15360` (with 3.99 GiB pre-occupied VRAM): **`10.367 GiB VRAM` + `1.571 GiB pinned-RAM`** (`8,564 / 10,240` experts = `83.6%` VRAM resident; `100%` on clean boot/headless `15,872 MiB`), **`1,614 MiB` VRAM free**, **`0-SSD` (`pswpin=0, pswpout=0`)**.
+    - Full 40-layer forward pass (`250 dense u5` + `40× top-8 MoE u2/u3/u4` + `lm_head i8`, 1-tok floor without MTP): **Eager (`HIP_GRAPH=0`) `18.48 ms/tok` (`54.1 tok/s`)** vs **Graph (`HIP_GRAPH=1`) `23.95 ms/tok` (`41.8 tok/s`, `0.77×`)** — confirming `HIP_GRAPH=0` is faster on mixed VRAM+mapped-host ~450-node graphs.
+  - **Post-Reboot 100% VRAM-Resident 40-Layer Benchmark (`mix1_full40l_vram_bench.cpp`, `linux-display`, `STRATA_HIP_SAFE_CAP_MIB=15360`)**:
+    - Loaded **`11.938 GiB VRAM + 0.000 GiB pinned-RAM` (`10,240 / 10,240` experts = `100.0%` VRAM resident)** in `5.02 s` (`3,782 MiB` VRAM free).
+    - Full 40-layer real-weights forward (1-tok floor, no MTP): **Eager (`HIP_GRAPH=0`) `13.46 ms/tok` (`74.3 tok/s`)**, **Graph (`HIP_GRAPH=1`) `13.20 ms/tok` (`75.8 tok/s`, `1.02×` speedup)** — confirming `HIP_GRAPH=1` wins once 100% VRAM resident!
+  - **First End-to-End Native `strata-mix` Text Generation (`engine/src/mix/mix_main.cpp`, `Qwen4-35B-A3B-mix-s.mix` + `Qwen4-35B-A3B-PLE-IQ4_NL.gguf`)**:
+    - Reused `libq4lite_gpu.a` (GDN, QSA, HC, Router, PLE) and `libq4lite_core.a` (`PleTable`) read-only without modifying `engine/src/q4lite/`.
+    - Fixed `STRATA_GDN_QH(head, h_k, h_v)` grouped Q/K→V head pairing in `engine/src/kernels/cuda/fused_gdn.cu` (default-OFF when `STRATA_GDN_PAIR_GROUPED` is unset; active for Qwen4 `q4_lite` / `strata-mix` builds).
+    - **100% VRAM resident (`11.988 GiB VRAM`, `0.000 GiB` pinned-RAM, `10,240 / 10,240` experts = `100.0%`)**, **`1.50–1.52 s` model load**, **`3,558–3,574 MiB` free VRAM**, **`0-SSD` (`pswpin_delta=0, pswpout_delta=0`, PASS)**.
+    - **Unoptimized Eager Baseline (1-tok decode, no HIP Graph, no fused HC/dense, no MTP)**:
+      - **Code (`Write a Python function to merge two sorted linked lists.`)**: coherent `ListNode` + `merge_two_lists` Python code at **`42.47 tok/s`** (`23.55 ms/tok`, prefill `44.9 tok/s`).
+      - **Japanese (`大規模言語モデルの仕組みを800字程度で説明してください。`)**: fluent structured Japanese explanation at **`42.10 tok/s`** (`23.75 ms/tok`, prefill `45.0 tok/s`).
+    - **Wave 1 Optimization (`STRATA_Q4_SPEC_WAVE32=1` + Fused BF16 HC `mix_hc_down_inject_bf16_f32`/`mix_hc_up_mix_bf16_f32` + 32-bit `load_4codes<5>` + Full 40L HIP Graph `--graph 1` via `attn_decode_dev`)**:
+      - `rocprofv3` identified top-2 bottlenecks: `mix_mad1_gemv_v2_kernel<5>` (`7.68 ms/tok`, 32.5%) and `mix_bf16_gemv_kernel` (`4.59 ms/tok`, 19.4%).
+      - **Code (Eager `--graph 0`)**: **`48.02 tok/s`** (`20.82 ms/tok`, +13.1%, bit-identical output).
+      - **Code (HIP Graph `--graph 1`)**: **`50.40 tok/s`** (`19.84 ms/tok`, **+18.7%**, bit-identical output, `0-SSD PASS`).
+      - **Japanese (HIP Graph `--graph 1`)**: **`50.02 tok/s`** (`19.99 ms/tok`, **+18.8%**, `0-SSD PASS`).
+    - **Wave 2 RDNA 3 Microarchitecture Optimization (Single-Token, No MTP)**:
+      - Eliminated quarter-rate 32-bit integer multiplies (`v_mul_lo_u32`) in `mad1_decode_q` via full-rate RDNA 3 **`__umul24` (`v_mad_u32_u24`) + `__builtin_amdgcn_sad_u8(m, 0, -126)`** (fuses `-126` bias directly into `v_sad_u8`).
+      - Replaced divergent `u5`/`u3` loads with branch-free coalesced 20-lane/12-lane `uint32_t` loads + `__shfl` + `__builtin_amdgcn_alignbit`.
+      - Deferred Wave32 `__shfl_xor` reductions out of the K-block loop in both `mix.mad1` and `lm_head` (`lm_head` jumped **`1.460 ms → 0.899 ms` = `548 GB/s`, 88% of RX 7800 XT peak GDDR6 bandwidth!**).
+      - Added 8-row chunk path for `N <= 1024` (saturating all 60 CUs), dual-stream `stream2` shared/MoE overlap inside HIP Graph, fused `mix_moe_add_shared_hc_inject_f32`, and removed duplicate MoE FWHT.
+      - **Code (`--graph 1`, 160 tok)**: **`62.54 tok/s`** (`15.99 ms/tok`, **+47.3%** over baseline, bit-identical, `0-SSD PASS`).
+      - **Japanese (`--graph 1`, 160 tok)**: **`63.09 tok/s`** (`15.85 ms/tok`, **+49.9%** over baseline, bit-identical, `0-SSD PASS`).
+    - **Wave 3 MTP Speculative Decoding (`--mtp Qwen4-35B-A3B-MTP.strata --spec 1..3 --graph 1`, `linux-display`, `15360 MiB`)**:
+      - Fixed remaining `head % h_k` → `STRATA_GDN_QH(head, h_k, h_v)` at 4 sites in `engine/src/kernels/cuda/verify_kernels.cu` (required for `gdn_verify`/`gdn_commit_dev` parity under `-DSTRATA_GDN_PAIR_GROUPED=1`).
+      - Added zero-spill (`0 B/lane`) `T=1..4` weight-reusing batched kernels in `mix_mad1_gfx1101.cu` (`mix_mad1_gemv_batch_f32`, `mix_i8_bf16g_gemv_batch_f32`, `mix_hc_down_inject/up_mix_bf16_batch_f32`, `mix_mad1_moe_topk_batch_f32` with 8-row `down_combine` at `16 waves/SIMD`).
+      - Implemented `engine/src/mix/mix_mtp_drafter.hpp` (`MixMtpDrafter`: BF16 trunk weights, 256 `S_K` experts with normalized `q4lite::gpu::fwht128`, shared `mix-s` `embed_row_f32` + `i8 lm_head`, Refresh/Chain HIP Graph capture; `386.3 MiB` VRAM, `0.18 s` load; total `13,228 MiB` VRAM used, `3,140 MiB` free).
+      - Captured full 40-layer Verify + `spec_accept` + PLE/GDN/QSA Commit in a single HIP Graph.
+      - **Code (`160 tok`, `--graph 1`, EXACT MATCH vs `--spec 0`, `0-SSD PASS`)**: **`101.10 tok/s`** (`--spec 2`, `9.89 ms/tok`, `2.50 tok/rnd`, `75.0%` acc, **2.38×** vs baseline `42.47` / **+61.7%** vs Wave 2 `62.54`); `--spec 1` `93.91 tok/s` (`88.2%` acc); `--spec 3` `88.31 tok/s` (`60.8%` acc).
+      - **Japanese (`160 tok`, `--graph 1`, EXACT MATCH vs `--spec 0`, `0-SSD PASS`)**: **`89.56 tok/s`** (`--spec 1`, `11.17 ms/tok`, `1.77 tok/rnd`, `76.7%` acc, **2.13×** vs baseline `42.10` / **+42.0%** vs Wave 2 `63.09`); `--spec 2` `83.92 tok/s` (`51.9%` acc).
+      - **Rejected**: `mix_mad1_gemv_batch_kernel` `CHUNK_ROWS=16` for `T=2,3` regressed Code `--spec 2` `96.47 → 86.91 tok/s` (occupancy drop); reverted to `CHUNK_ROWS=8`.
+    - **Wave 4–7A `strata-mix` (`mix-s` + `PLE-Q5_1` + `MTP-1207 e45bb952`, `linux-display`, `15360 MiB`, `0-SSD PASS`, combined `ΔKLD = 0.000`)**:
+      - **ADOPTED Wins**:
+        - Wave 4A–4E (`6fc4436a9` / `122d982f3`): `PLE-Q5_1` + `MTP-1207` + Deduplicated Batched MoE (`STRATA_MIX_DEDUP_MOE=1`) + `NUM_WAVES=4` (`T>=4, N>=2048`) + Zero-Copy GDN Verify (`-60` D2D copies/rnd) + FR-Spec 48K MALL (`STRATA_MTP_FRSPEC_48K=1`, `49.5 MiB < 64 MiB MALL`, `-212 MiB` VRAM) → Code `116.45 tok/s`.
+        - Wave 5B–5E (`8b552efb5` / `bf11261c9`): 4-deep software-pipelined MAD1/MoE decode (`+12.9%`), HC 260-block tail-effect fix (`65 → 260` blocks), native RDNA 3 WMMA FP16 (`128×128` Dense + Fused `BM=32` MoE), GPU `lm_head` LoRA (`--lora *.lhl`, `17.67 MiB`, JA `85.75 tok/s`), Auto-SAM (`STRATA_MTP_AUTOSAM=1`, opt-in for repetitive workloads), dynamic long-ctx `kv_res_mib=20 MiB/1K` → **16K Prefill `1,666.4 tok/s`**, **32K Needle 3/3 `1,572.2 tok/s`**, **96K Needle 3/3 `1,096.6 tok/s` (decode `93.45`, `95.9%` VRAM)**, **192K Needle 3/3 `465.4 tok/s` (decode `34.89`, `0-SSD PASS`)**.
+        - Wave 6E (`2073fd823`): `moe_dedup` `CHUNK_ROWS=16` (`C=1,2`) + Win11 `STRATA_GDN_STATE_VEC2=1` / `STRATA_QSA_DECODE_PERMLANE=1` → JA `95.02 tok/s`.
+        - **Wave 7A (Bit-Exact Dense Projection Fusion, `STRATA_MIX_FUSE_DENSE_PROJ=1`, opt-in default OFF)**: Fused `qkv+z` (30 GDN layers), `q+k+v` (10 QSA layers), and `sh_gate+sh_up` (40 layers) via `mix_mad1_gemv_pair_batch_f32` / `mix_mad1_gemv_triple_batch_f32` (`-90` launches/round, eliminates 64-block/60-CU tail waste, zero VGPR spill, **`ΔKLD = 0.000` Exact Match**) → **Code `133.09 → 136.15 tok/s` (+2.3%)**, **JA `94.62 → 95.88 tok/s` (+1.3%)**.
+        - **Wave 7B-1 (`moe_dedup<MAX_C>` Template VGPR Cut)**: Eliminated unreachable `cnt > T` branches (`VGPR 145 → 112/115` for `T=2`, `124/126` for `T=4`, `SPILL=0`, `ΔKLD = 0.000`) → **JA `95.88 → 97.41 tok/s` (+1.6%)**, Code `135.44 tok/s`.
+        - **Wave 7C (MoE Prefill WMMA VGPR Cut)**: Removed dead `case 5` from `mix_mad1_moe_prefill_wmma_kernel` + `__launch_bounds__(128, 3)` (`VGPR 230 → 191`, `SPILL=0`, `ΔKLD = 0.000`) → **16K Prefill `1,666.4 → 1,788.6 tok/s` (+7.3%)**, **32K Prefill `1,572.2 → 1,707.8 tok/s` (+8.6%) + post-32K Decode `103.89 → 115.66 tok/s` (+11.3%, Needle `3/3 PASS`, `0-SSD PASS`)**.
+      - **CONFIRMED DEAD ENDS (Do Not Retry on `mix-s`)**:
+        - Re-quantizing `mix-s` 5-bit MAD1 dense weights (`dense_i8`, `dense_q5_g32`, `dense_q4`) or target `i8 lm_head` (`lmhead_q4`): ALL failed full-vocab teacher-forced KLD gate (`mean_ΔKLD = 0.019–0.228 > 0.01`); reverted.
+        - `CurveK K=4` (`--spec 4`, `N=5`) as default: Code regressed `131.95 → 116.95 tok/s` (`-11.4%`); capped `--spec auto` at `K=3` unless `ema_acc > 0.92`.
+        - `Auto-SAM` with `min_match=3` on short 160-tok Code: regressed `116.78 → 107.24 tok/s` (`-8.2%`); keep opt-in (`min_match>=4` for repetitive/JSON).
+        - 8-col `mix_hc_up_mix_bf16_batch_kernel` (`256` blocks, Wave 7B-2): regressed Code `135.44 → 133.00` and JA `97.41 → 94.22` (LDS bloat + halved grid latency hiding); reverted to 4-col (`512` blocks).
+    - **Ubuntu 24.04.5 LTS + ROCm 10.2 (`linux-display`, `15360 MiB`) `strata` Main Binary (`IQ3_XXS + PLE Q5_1`, `--resident-experts --ple-io mmap`, `0-SSD PASS`) — BEATS WIN11 CODE RECORD**:
+      - **Env**: `STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_EXP_MODE_DEC=7 STRATA_DECODE_MEGA_FUSE=1 STRATA_QSA_DECODE_PERMLANE=1 STRATA_GDN_STATE_VEC2=1 STRATA_PF_HC_FUSE=1 STRATA_GDN_CHUNKED=1 STRATA_GDN_FUSE_GFX11=1 STRATA_WMMA_SPLITK_HINTS=1 STRATA_IQ3S_MT1=1 STRATA_PF_MOE_FUSED_DEQUANT=1 STRATA_ZEN5_6WORKERS=1`.
+      - **`STRATA_HIP_GRAPH=0` vs `1` A/B (`--expert-cache 7650` → `8,768 slots`, `0-SSD PASS`) — Native KFD HIP Graph WINS 4/4**:
+        - **Code (no LoRA)**: `HG=0` `159.25 tok/s` → **`HG=1` `161.53 tok/s`** (`1,584.8 ms`, `pool 1.101 ms`, `host 0.327 ms`, **BEATS Win11 all-time Code record `161.03 tok/s`!**)
+        - **Code (+GPU LoRA)**: `HG=0` `127.86 tok/s` → **`HG=1` `129.06 tok/s`**
+        - **JA (no LoRA)**: `HG=0` `109.45 tok/s` → **`HG=1` `111.52 tok/s`** (`pool 0.548 ms`, `host 0.103 ms`)
+        - **JA (+GPU LoRA)**: `HG=0` `96.47 tok/s` → **`HG=1` `97.59 tok/s`**
+      - **High-Residency Linux `15360 MiB` Cap (`--expert-cache 8700` → `9,949 / 10,240` experts = `97.2%` VRAM resident, `0.00–0.01 CPU exp/layer`)**:
+        - **JA (+GPU LoRA, `STRATA_EXP_MODE=7`)**: **`108.51 tok/s`** (`wait 13.848 ms`, matches Win11 `109.73` within `1.1%`).
+        - **16K Prefill (`--prefill 16384`, `--expert-cache 8200`)**: **`3,866.58 tok/s`** (`4,237.1 ms`, `0-SSD PASS`, `2.32×` faster than `strata-mix`).
+        - **Cap Limit Recorded**: `--expert-cache 9000` (`4,110 + 11,548 = 15,658 MiB`) cleanly rejected by `15360 MiB` guard (`rc=1`); max safe `linux-display` value is `8700` (`9,949 slots`).
+      - **`rocprofv3` Bottleneck Profile (`wait for rings 13.87 ms` vs Win11 `12.00 ms`)**: `native_gu_lds_kernel<21/22>` & `native_down_lds_kernel<21>` confirmed active; top non-MoE decode hotspots on Linux ROCm 10.2 are `native_q6_k_packed_kernel` (`2.79 ms/rnd` verify+MTP), `rdna_gr_up/down` (`2.22 ms/rnd`), `router_top10_fast_kernel` (`1.30 ms/rnd`), and `copy_rows_from_mapped_kernel` (`0.81 ms/rnd`).

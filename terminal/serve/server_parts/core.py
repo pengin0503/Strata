@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import codecs
+from collections.abc import Mapping, Sequence
 import os
 import re
 from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
@@ -32,7 +33,7 @@ class Detokenizer:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
-        if text.endswith("�"):
+        if text.endswith("\ufffd"):
             return ""
         delta, self.sent = text[self.sent:], len(text)
         return delta
@@ -404,7 +405,547 @@ def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> flo
     return None
 
 
-def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:
+def _tok_s(tokens: int | None, ms: float | None, min_tokens: int = 1) -> float | None:
+    if tokens is None or ms is None or tokens < min_tokens or ms <= 0:
+        return None
+    return round(tokens / (ms / 1000.0), 1)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Thinking Budget Controller v2 wiring (STRATA_THINKING_BUDGET_V2=0 default OFF)
+# ---------------------------------------------------------------------------
+
+THINKING_BUDGET_V2_ENV = "STRATA_THINKING_BUDGET_V2"
+_BUDGET_V2_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_BUDGET_V2_FALSY = frozenset({"0", "false", "no", "off", ""})
+
+
+def _parse_budget_v2_flag(value) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in _BUDGET_V2_TRUTHY:
+            return True
+        if norm in _BUDGET_V2_FALSY:
+            return False
+        return None
+    if isinstance(value, Mapping):
+        if "enabled" in value:
+            parsed = _parse_budget_v2_flag(value["enabled"])
+            return True if parsed is None else parsed
+        return True
+    return None
+
+
+def thinking_budget_v2_enabled(
+    req: Mapping | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True only when explicitly opted in via `req["thinking_budget_v2"]` or `STRATA_THINKING_BUDGET_V2=1`.
+    Defaults to OFF (False) with zero imports or allocations."""
+    if isinstance(req, Mapping) and "thinking_budget_v2" in req and req["thinking_budget_v2"] is not None:
+        req_flag = _parse_budget_v2_flag(req["thinking_budget_v2"])
+        if req_flag is not None:
+            return req_flag
+    source_env = os.environ if env is None else env
+    env_flag = _parse_budget_v2_flag(source_env.get(THINKING_BUDGET_V2_ENV))
+    return bool(env_flag)
+
+
+def _extract_preserve_thinking(req: Mapping | None) -> bool:
+    """Read `preserve_thinking` without mutating `req`; defaults to True to uphold the Qwen4/Strata invariant."""
+    if not isinstance(req, Mapping):
+        return True
+    if isinstance(req.get("preserve_thinking"), bool):
+        return req["preserve_thinking"]
+    kwargs = req.get("chat_template_kwargs")
+    if isinstance(kwargs, Mapping) and isinstance(kwargs.get("preserve_thinking"), bool):
+        return kwargs["preserve_thinking"]
+    return True
+
+
+def _extract_reasoning_effort(req: Mapping | None) -> str | None:
+    """Read `reasoning_effort` lock value without mutating `req`."""
+    if not isinstance(req, Mapping):
+        return None
+    effort = req.get("reasoning_effort")
+    if not effort and isinstance(req.get("reasoning"), Mapping):
+        effort = req["reasoning"].get("effort")
+    if not effort and isinstance(req.get("chat_template_kwargs"), Mapping):
+        effort = req["chat_template_kwargs"].get("reasoning_effort")
+    if isinstance(effort, str):
+        norm = effort.strip().lower()
+        return norm or None
+    return None
+
+
+def _extract_request_prompt(req: Mapping | None, cfg: Mapping) -> str:
+    if isinstance(cfg.get("prompt"), str):
+        return cfg["prompt"]
+    if not isinstance(req, Mapping):
+        return ""
+    if isinstance(req.get("prompt"), str):
+        return req["prompt"]
+    messages = req.get("messages")
+    if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+        for msg in reversed(messages):
+            if not isinstance(msg, Mapping) or msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                parts = [
+                    str(part.get("text", ""))
+                    for part in content
+                    if isinstance(part, Mapping) and part.get("type") == "text"
+                ]
+                if parts:
+                    return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _infer_is_agent_turn(req: Mapping | None) -> bool:
+    if not isinstance(req, Mapping):
+        return False
+    messages = req.get("messages")
+    if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+        if any(isinstance(m, Mapping) and m.get("role") == "tool" for m in messages):
+            return True
+    return False
+
+
+def create_thinking_budget_v2_controller(
+    req: Mapping | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    skill_memory=None,
+):
+    """Zero-overhead opt-in factory for `ThinkingBudgetControllerV2`.
+
+    Returns `None` immediately when disabled (default OFF unless `STRATA_THINKING_BUDGET_V2=1`
+    or `req.get("thinking_budget_v2")` opts in). Never mutates `req`, preserving `preserve_thinking=true`
+    and `reasoning_effort` lock invariants.
+    """
+    if not thinking_budget_v2_enabled(req, env=env):
+        return None
+
+    from serve.thinking_budget_v2 import (
+        DEFAULT_CLOSE_SEQUENCE,
+        DEFAULT_MIN_THINK_MAX_TOKENS,
+        ThinkingBudgetControllerV2,
+        ThinkingRegime,
+    )
+
+    cfg = (
+        req["thinking_budget_v2"]
+        if isinstance(req, Mapping) and isinstance(req.get("thinking_budget_v2"), Mapping)
+        else {}
+    )
+
+    min_think_raw = cfg.get("min_think_max_tokens", DEFAULT_MIN_THINK_MAX_TOKENS)
+    min_think_max_tokens = (
+        int(min_think_raw)
+        if isinstance(min_think_raw, int) and not isinstance(min_think_raw, bool)
+        else DEFAULT_MIN_THINK_MAX_TOKENS
+    )
+    close_seq = str(cfg.get("close_sequence", DEFAULT_CLOSE_SEQUENCE))
+
+    controller = ThinkingBudgetControllerV2(
+        min_think_max_tokens=min_think_max_tokens,
+        skill_memory=skill_memory,
+        close_sequence=close_seq,
+    )
+
+    regime_raw = cfg.get("regime_override", cfg.get("regime"))
+    regime_override = None
+    if isinstance(regime_raw, ThinkingRegime):
+        regime_override = regime_raw
+    elif isinstance(regime_raw, str) and regime_raw.strip():
+        regime_override = ThinkingRegime(regime_raw.strip().upper())
+
+    req_max = cfg.get("requested_max_tokens")
+    if req_max is None and isinstance(req, Mapping):
+        req_max = req.get("max_completion_tokens")
+        if req_max is None:
+            req_max = req.get("max_tokens")
+    requested_max_tokens = (
+        int(req_max) if isinstance(req_max, int) and not isinstance(req_max, bool) and req_max > 0 else None
+    )
+
+    is_agent_turn = (
+        bool(cfg["is_agent_turn"]) if "is_agent_turn" in cfg else _infer_is_agent_turn(req)
+    )
+    last_tool_exit_code = cfg.get("last_tool_exit_code")
+    if isinstance(last_tool_exit_code, bool) or not isinstance(last_tool_exit_code, int):
+        last_tool_exit_code = None
+    last_tool_name = cfg.get("last_tool_name") if isinstance(cfg.get("last_tool_name"), str) else None
+    retry_count = int(cfg.get("retry_count", 0)) if isinstance(cfg.get("retry_count", 0), int) and not isinstance(cfg.get("retry_count", 0), bool) else 0
+    context_tokens = int(cfg.get("context_tokens", 0)) if isinstance(cfg.get("context_tokens", 0), int) and not isinstance(cfg.get("context_tokens", 0), bool) else 0
+    enable_trs = bool(cfg.get("enable_trs", True))
+
+    controller.prepare_turn(
+        prompt=_extract_request_prompt(req, cfg),
+        is_agent_turn=is_agent_turn,
+        last_tool_exit_code=last_tool_exit_code,
+        last_tool_name=last_tool_name,
+        retry_count=retry_count,
+        context_tokens=context_tokens,
+        requested_max_tokens=requested_max_tokens,
+        regime_override=regime_override,
+        enable_trs=enable_trs,
+    )
+
+    # Record immutable invariant snapshots on the controller without touching `req`
+    controller.preserve_thinking = _extract_preserve_thinking(req)
+    controller.locked_reasoning_effort = _extract_reasoning_effort(req)
+    return controller
+
+
+def thinking_budget_v2_summary(
+    budget_v2,
+    *,
+    last_decision=None,
+    preserve_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+) -> dict | None:
+    """Build compact JSON-serializable DECS/EAT/TRS summary metadata, or None when OFF."""
+    if budget_v2 is None:
+        return None
+    if isinstance(budget_v2, Mapping):
+        return dict(budget_v2)
+    if hasattr(budget_v2, "budget_v2_summary") and callable(budget_v2.budget_v2_summary):
+        return budget_v2.budget_v2_summary()
+
+    plan = getattr(budget_v2, "current_plan", None)
+    dec = last_decision if last_decision is not None else getattr(budget_v2, "last_decision", None)
+    decs_state = getattr(getattr(budget_v2, "_decs", None), "state", None)
+    eat_state = getattr(getattr(budget_v2, "_eat", None), "state", None)
+
+    trs_skills = [
+        {
+            "skill_id": rs.skill.skill_id,
+            "title": rs.skill.title,
+            "score": rs.score,
+        }
+        for rs in (plan.retrieved_skills if plan is not None else ())
+    ]
+    return {
+        "enabled": True,
+        "regime": plan.regime.value if plan is not None else None,
+        "base_soft_close_tokens": plan.base_soft_close_tokens if plan is not None else None,
+        "effective_soft_close_tokens": plan.effective_soft_close_tokens if plan is not None else None,
+        "max_tokens": plan.max_tokens if plan is not None else None,
+        "min_think_max_tokens": plan.min_think_max_tokens if plan is not None else None,
+        "preserve_thinking": (
+            preserve_thinking
+            if preserve_thinking is not None
+            else bool(getattr(budget_v2, "preserve_thinking", True))
+        ),
+        "reasoning_effort": (
+            reasoning_effort
+            if reasoning_effort is not None
+            else getattr(budget_v2, "locked_reasoning_effort", None)
+        ),
+        "nrp_reached": (
+            bool(dec.nrp_reached)
+            if dec is not None
+            else bool(decs_state.nrp_reached) if decs_state is not None else False
+        ),
+        "post_nrp_redundant_markers": (
+            int(dec.post_nrp_redundant_markers)
+            if dec is not None
+            else int(decs_state.post_nrp_redundant_markers) if decs_state is not None else 0
+        ),
+        "eat_converged": (
+            bool(dec.eat_converged)
+            if dec is not None
+            else bool(eat_state.converged) if eat_state is not None else False
+        ),
+        "eat_entropy_ema": (
+            dec.eat_entropy_ema
+            if dec is not None
+            else (eat_state.ema_mean if eat_state is not None else None)
+        ),
+        "eat_variance_ema": (
+            dec.eat_variance_ema
+            if dec is not None
+            else (eat_state.plateau_var if eat_state is not None and eat_state.steps > 0 else None)
+        ),
+        "early_stopped": bool(dec.should_close) if dec is not None else False,
+        "stop_reason": dec.reason if (dec is not None and dec.should_close) else None,
+        "close_sequence": dec.close_sequence if (dec is not None and dec.should_close) else "",
+        "trs_skills_used": trs_skills,
+        "trs_skill_count": len(trs_skills),
+        "trs_injection_active": bool(plan is not None and plan.skill_injection_prompt),
+    }
+
+
+class ThinkSplit:
+    """Streaming helper separating `<think>...</think>` reasoning from visible answer text,
+    with optional zero-overhead `ThinkingBudgetControllerV2` integration.
+
+    When `budget_v2` is None (default OFF), behaves as a pure `<think>`/`</think>` splitter
+    with zero controller overhead and never emits an early-stop signal.
+    """
+
+    def __init__(
+        self,
+        *,
+        in_think: bool = False,
+        open_tag: str = "<think>",
+        close_tag: str = "</think>",
+        budget_v2=None,
+        req: Mapping | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        if budget_v2 is None and req is not None:
+            budget_v2 = create_thinking_budget_v2_controller(req, env=env)
+        self.in_think = in_think
+        self.open_tag = open_tag
+        self.close_tag = close_tag
+        self.budget_v2 = budget_v2
+        self.think_parts: list[str] = []
+        self.answer_parts: list[str] = []
+        self.think_tokens: int = 0
+        self.answer_tokens: int = 0
+        self.last_decision = None
+        self.early_stopped: bool = False
+        self.close_sequence: str = ""
+        self.stop_reason: str | None = None
+        self.preserve_thinking: bool = (
+            _extract_preserve_thinking(req)
+            if req is not None
+            else bool(getattr(budget_v2, "preserve_thinking", True))
+        )
+        self.locked_reasoning_effort: str | None = (
+            _extract_reasoning_effort(req)
+            if req is not None
+            else getattr(budget_v2, "locked_reasoning_effort", None)
+        )
+
+    def check_invariants(self, req: Mapping | None = None) -> tuple[bool, str]:
+        """Verify `preserve_thinking=true` and `reasoning_effort` lock invariants have not drifted."""
+        if req is not None:
+            if self.preserve_thinking and not _extract_preserve_thinking(req):
+                return False, "preserve_thinking_violation"
+            new_effort = _extract_reasoning_effort(req)
+            if self.locked_reasoning_effort is not None and new_effort is not None and new_effort != self.locked_reasoning_effort:
+                return False, f"reasoning_effort_locked:{self.locked_reasoning_effort}!={new_effort}"
+        return True, "ok"
+
+    def push(
+        self,
+        text: str,
+        *,
+        tokens: int | None = None,
+        entropy: float | None = None,
+        logprobs: Sequence[float] | None = None,
+        confidence: float | None = None,
+        inside_tool_call: bool = False,
+    ) -> dict:
+        """Split one streamed chunk into thinking vs answer text and optionally step `budget_v2`."""
+        think_chunks: list[str] = []
+        answer_chunks: list[str] = []
+        rest = text or ""
+        while rest:
+            if self.in_think:
+                idx = rest.find(self.close_tag)
+                if idx < 0:
+                    think_chunks.append(rest)
+                    rest = ""
+                else:
+                    if idx > 0:
+                        think_chunks.append(rest[:idx])
+                    self.in_think = False
+                    rest = rest[idx + len(self.close_tag):]
+            else:
+                idx = rest.find(self.open_tag)
+                if idx < 0:
+                    answer_chunks.append(rest)
+                    rest = ""
+                else:
+                    if idx > 0:
+                        answer_chunks.append(rest[:idx])
+                    self.in_think = True
+                    rest = rest[idx + len(self.open_tag):]
+
+        think_delta = "".join(think_chunks)
+        answer_delta = "".join(answer_chunks)
+        if think_delta:
+            self.think_parts.append(think_delta)
+        if answer_delta:
+            self.answer_parts.append(answer_delta)
+
+        if tokens is not None:
+            tok_n = max(0, int(tokens))
+            if think_delta and answer_delta:
+                t_len, a_len = len(think_delta), len(answer_delta)
+                t_share = int(round(tok_n * (t_len / (t_len + a_len))))
+                self.think_tokens += t_share
+                self.answer_tokens += max(0, tok_n - t_share)
+            elif think_delta or self.in_think:
+                self.think_tokens += tok_n
+            else:
+                self.answer_tokens += tok_n
+        else:
+            if think_delta:
+                self.think_tokens += max(1, len(think_delta.split()))
+            if answer_delta:
+                self.answer_tokens += max(1, len(answer_delta.split()))
+
+        if self.budget_v2 is None:
+            return {
+                "think": think_delta,
+                "answer": answer_delta,
+                "should_close": False,
+                "close_sequence": "",
+                "reason": None,
+                "decision": None,
+            }
+
+        dec = None
+        if think_delta and not self.early_stopped:
+            dec = self.budget_v2.step(
+                chunk_text=think_delta,
+                think_tokens_used=self.think_tokens,
+                entropy=entropy,
+                logprobs=logprobs,
+                confidence=confidence,
+                inside_tool_call=inside_tool_call,
+            )
+            self.last_decision = dec
+            if dec.should_close:
+                self.early_stopped = True
+                self.close_sequence = dec.close_sequence
+                self.stop_reason = dec.reason
+
+        return {
+            "think": think_delta,
+            "answer": answer_delta,
+            "should_close": bool(dec is not None and dec.should_close),
+            "close_sequence": dec.close_sequence if (dec is not None and dec.should_close) else "",
+            "reason": dec.reason if dec is not None else None,
+            "decision": dec,
+        }
+
+    def think_text(self) -> str:
+        return "".join(self.think_parts)
+
+    def answer_text(self) -> str:
+        return "".join(self.answer_parts)
+
+    def budget_v2_summary(self) -> dict | None:
+        if self.budget_v2 is None:
+            return None
+        return thinking_budget_v2_summary(
+            self.budget_v2,
+            last_decision=self.last_decision,
+            preserve_thinking=self.preserve_thinking,
+            reasoning_effort=self.locked_reasoning_effort,
+        )
+
+
+def think_split_metrics(
+    last: dict,
+    generated: int = 0,
+    wall_s: float | None = None,
+    *,
+    budget_v2=None,
+) -> dict:
+    """Separate raw decode speed from thinking vs. visible-answer speed and time-to-first-answer-token (`ttfa_ms`).
+    Backward-compatible with legacy DONE dicts that omit split keys (treated as pure answer without `<think>`)."""
+    last = last or {}
+    produced, decode_ms, prompt_ms = last.get("generated"), last.get("decode_ms"), last.get("prompt_ms")
+    think_tokens, answer_tokens = last.get("think_tokens"), last.get("answer_tokens")
+    think_ms, answer_ms = last.get("think_ms"), last.get("answer_ms")
+    has_split = any(v is not None for v in (think_tokens, answer_tokens, think_ms, answer_ms))
+
+    if produced is not None:
+        total_tokens = int(produced)
+    elif think_tokens is not None or answer_tokens is not None:
+        total_tokens = max(0, int(think_tokens or 0)) + max(0, int(answer_tokens or 0))
+    else:
+        total_tokens = int(generated or 0)
+
+    if decode_ms is not None:
+        total_decode_ms = float(decode_ms)
+    elif think_ms is not None or answer_ms is not None:
+        total_decode_ms = max(0.0, float(think_ms or 0.0)) + max(0.0, float(answer_ms or 0.0))
+    else:
+        total_decode_ms = None
+
+    if has_split:
+        if think_tokens is None and answer_tokens is not None:
+            think_tokens = max(0, total_tokens - max(0, int(answer_tokens)))
+        if answer_tokens is None and think_tokens is not None:
+            answer_tokens = max(0, total_tokens - max(0, int(think_tokens)))
+        if think_ms is None and answer_ms is not None and total_decode_ms is not None:
+            think_ms = max(0.0, total_decode_ms - max(0.0, float(answer_ms)))
+        if answer_ms is None and think_ms is not None and total_decode_ms is not None:
+            answer_ms = max(0.0, total_decode_ms - max(0.0, float(think_ms)))
+    else:
+        think_tokens, think_ms = 0, 0.0
+        answer_tokens, answer_ms = total_tokens, total_decode_ms
+
+    decode_tok_s = answer_speed(last, total_tokens, wall_s)
+    if decode_tok_s is None and produced is None and total_decode_ms is not None:
+        decode_tok_s = _tok_s(total_tokens, total_decode_ms, min_tokens=2)
+
+    min_answer = 1 if has_split else 2
+    think_tok_s = _tok_s(think_tokens, think_ms, min_tokens=1)
+    answer_tok_s = _tok_s(answer_tokens, answer_ms, min_tokens=min_answer)
+    if answer_tok_s is None and not has_split and total_decode_ms is None and answer_tokens and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
+        answer_tok_s = round(answer_tokens / wall_s, 1)
+
+    if answer_tokens is not None and answer_tokens >= 0 and total_decode_ms is not None and total_decode_ms > 0:
+        if answer_tokens == 0:
+            effective_answer_tok_s = 0.0
+        elif answer_tokens < min_answer:
+            effective_answer_tok_s = None
+        else:
+            effective_answer_tok_s = round(answer_tokens / (total_decode_ms / 1000.0), 1)
+    elif answer_tokens is not None and answer_tokens > 0 and total_decode_ms is None and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
+        effective_answer_tok_s = round(answer_tokens / wall_s, 1)
+    else:
+        effective_answer_tok_s = None
+
+    explicit_ttfa = last.get("ttfa_ms")
+    if answer_tokens == 0:
+        ttfa_ms = None
+    elif explicit_ttfa is not None and float(explicit_ttfa) >= 0:
+        ttfa_ms = round(float(explicit_ttfa), 1)
+    elif answer_tokens is not None and answer_tokens > 0:
+        if prompt_ms is not None and float(prompt_ms) >= 0:
+            ttfa_ms = round(float(prompt_ms) + max(0.0, float(think_ms or 0.0)), 1)
+        elif has_split and think_ms is not None and float(think_ms) >= 0:
+            ttfa_ms = round(float(think_ms), 1)
+        else:
+            ttfa_ms = None
+    else:
+        ttfa_ms = None
+
+    out = {"decode_tok_s": decode_tok_s, "think_tok_s": think_tok_s, "answer_tok_s": answer_tok_s,
+           "effective_answer_tok_s": effective_answer_tok_s, "ttfa_ms": ttfa_ms}
+    if budget_v2 is not None:
+        summary = thinking_budget_v2_summary(budget_v2)
+        if summary is not None:
+            out["thinking_budget_v2"] = summary
+    return out
+
+
+def request_timings(
+    prompt_tokens: int,
+    generated: int,
+    last: dict,
+    *,
+    budget_v2=None,
+) -> dict | None:
     """One request's `timings` in llama.cpp's names (what its clients show as speed), from the engine's own clock
     (StrataEngine.last): prompt_n is what was read, cache_n what the conversation cache already held.  None when the
     engine keeps no clock (MockEngine)."""
@@ -423,6 +964,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded and decode_ms is not None else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
+            **think_split_metrics(last, generated, budget_v2=budget_v2),
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
@@ -438,12 +980,16 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    for key in ("prompt_ms", "decode_ms", "generated", "think_tokens", "answer_tokens", "think_ms", "answer_ms",
+                "drafts_offered", "drafts_accepted",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    ttfas = [segment["ttfa_ms"] for segment in segments if segment.get("ttfa_ms") is not None]
+    if ttfas:
+        result["ttfa_ms"] = ttfas[0]
     return result
 
 

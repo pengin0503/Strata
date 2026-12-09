@@ -486,18 +486,25 @@ private:
         if (cache_on) {
             struct CachedHeader {
                 uint64_t size = 0;
+                uint64_t prefix_hash = 0;
                 uint32_t version = 0;
                 uint64_t data_start = 0;
                 uint64_t alignment = 32;
                 std::vector<TensorInfo> tensors;
                 std::map<std::string, MetaValue> meta;
             };
+            const uint64_t prefix_len = size_ < 4096 ? size_ : 4096;
+            uint64_t prefix_hash = 14695981039346656037ULL;
+            for (uint64_t i = 0; i < prefix_len; ++i) {
+                prefix_hash ^= (uint64_t)base_[i];
+                prefix_hash *= 1099511628211ULL;
+            }
             static std::mutex cache_mu;
             static std::unordered_map<std::string, CachedHeader> header_cache;
             {
                 std::lock_guard<std::mutex> lk(cache_mu);
                 auto it = header_cache.find(path_);
-                if (it != header_cache.end() && it->second.size == size_) {
+                if (it != header_cache.end() && it->second.size == size_ && it->second.prefix_hash == prefix_hash) {
                     version_ = it->second.version;
                     data_start_ = it->second.data_start;
                     alignment_ = it->second.alignment;
@@ -508,7 +515,7 @@ private:
             }
             parse();
             std::lock_guard<std::mutex> lk(cache_mu);
-            header_cache[path_] = CachedHeader{size_, version_, data_start_, alignment_, tensors_, meta_};
+            header_cache[path_] = CachedHeader{size_, prefix_hash, version_, data_start_, alignment_, tensors_, meta_};
             return;
         }
         parse();

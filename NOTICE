@@ -1,0 +1,30 @@
+strata-RX7800XT — License Notice and Additional Permissions
+
+1. Combined Work License (LGPL-3.0-or-later)
+   Original additions and modifications authored for strata-RX7800XT, as well as
+   strata-RX7800XT as a combined work (including integrations of GNU LGPL v3
+   components such as XeStrata MIX1 / mix-s trellis loaders and decoders), are
+   distributed under the GNU Lesser General Public License, version 3 or (at your
+   option) any later version (see COPYING.LESSER and COPYING).
+
+   Run `python3 tools/sync_lgplv3_licenses.py` to fetch the official verbatim
+   COPYING.LESSER (lgpl-3.0.txt) and COPYING (gpl-3.0.txt) texts from gnu.org
+   into the repository root if not yet materialized.
+
+2. Upstream MIT Components Preserved
+   - Upstream Strata (Niko1221 and Strata contributors): MIT License (see LICENSE).
+   - ggml / llama.cpp: MIT License.
+   - Components under notices/ or third_party/: retain their respective original licenses.
+   All original copyright and permission notices from upstream MIT components are
+   preserved intact.
+
+3. Additional Permission under GNU GPL v3 Section 7 (Vendor Math & OS Runtimes)
+   As a special exception under Section 7 of the GNU General Public License
+   version 3 (as incorporated by the GNU Lesser General Public License version 3),
+   permission is granted to link strata-RX7800XT with GPU and CPU vendor compute
+   or math libraries published for their processors (including AMD ROCm, HIP,
+   rocBLAS, hipBLASLt, MIOpen, and compatible driver runtimes) as well as
+   operating system C and C++ standard runtime libraries (such as glibc, libstdc++,
+   Microsoft Universal C Runtime, and Visual C++ Redistributable), and to
+   distribute the resulting linked executables, provided that all other terms of
+   the GNU LGPL v3 or later are satisfied for the covered work itself.
