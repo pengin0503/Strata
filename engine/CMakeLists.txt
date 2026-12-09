@@ -1002,7 +1002,7 @@ if(STRATA_BUILD_TESTS)
         )
       endif()
       target_link_libraries(${_strata_pr_test} PRIVATE Threads::Threads)
-      add_test(NAME ${_strata_pr_test} COMMAND ${_strata_pr_test})
+      add_test(NAME ${_strata_pr_test} COMMAND ${_strata_pr_test} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
     endif()
   endforeach()
   # Breakthrough Phase B/C/E/F & Waves O-Y host C++17 tests in tests/core/

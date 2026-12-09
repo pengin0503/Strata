@@ -263,3 +263,34 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
         - `q4lite_balanced_ja.log`: `64.79 tok/s` (`verify 40.1 ms/round, mtp 7.3 ms/round`, no PLE).
         - `q4lite_balanced_code.log`: `68.54 tok/s` (`verify 25.4 ms/round, mtp 7.2 ms/round`).
         - **Verdict:** `SC117 GSQ-RCO IQ3_XXS + PLE Q5_1 + GPU LoRA` on `strata.exe` (`118.71 / 161.03 tok/s`, 85.6% VRAM resident, 10.5 GB) decisively outperforms the 22.6 GB Balanced `.strata` pack on 16 GB RX 7800 XT.
+
+
+---
+
+## 10. Ubuntu 24.04.5 LTS + apt ROCm 10.2 (`gfx1101`) Real-Hardware Bring-Up & Native MIX1 (`mix-s`) Verification (`2026-12-09`)
+
+- **OS / Driver Profile (Strictly Separated from Win11 WDDM)**:
+  - **OS**: Ubuntu 24.04.5 LTS, apt ROCm 10.2 (`amdrocm10.2-gfx1101`, `amdrocm-core-sdk10.2-gfx1101`, Clang 24.0.0)
+  - **Display Topology**: `linux-display` (`STRATA_HIP_SAFE_CAP_MIB=15360`, `15.00 GiB`), `Agent 2 = gfx1101`, `Agent 3 = gfx1036`
+  - **0-SSD Invariant**: `vm.swappiness=0`, `SwapTotal=0`, `pswpin_delta=0`, `pswpout_delta=0` across all runs
+- **PR #24 Real-HW & Upstream CI Gates Resolved**:
+  - **Gate 1 (`lgplv3_licenses`)**: Synced official `COPYING.LESSER` (7,652 B) and `COPYING` (35,149 B) via `tools/sync_lgplv3_licenses.py` (preserving upstream MIT `LICENSE` and `NOTICE`).
+  - **Gate 2 (`composer_ring_wiring`)**: Wired `Rx7800XtContextRing` into `app/host/src/components/ComposerControls.tsx` and connected `rx7800xtOverrides` / `rx7800xtAutoTune` (`temperature`, `n_ctx`, `n_batch`, `n_ubatch`, `draft_n`, `os_profile`) in `app/host/src/lib/types.ts` and `app/host/src/lib/store.ts`.
+  - **Gate 3 (`cmake-cpu` & `py-tools`)**: Restored `engine/src/image/vae/safetensors_lite.hpp`, added repo-root `WORKING_DIRECTORY` to `pr19_*` CTest entries in `engine/CMakeLists.txt` and `engine/tests/CMakeLists.txt`, fixed `GgufFile` header cache collision in `engine/include/strata/artifact/gguf_reader.hpp` (added 4 KiB FNV-1a prefix hash), and guarded SYCL-only `terminal/tools/test_xe_telemetry.py`. Result: **`cmake-cpu` 221/221 PASS (0 FAIL, 3 SKIP)**.
+- **First Ubuntu 24.04.5 LTS + ROCm 10.2 (`linux-display`, `15360 MiB`, KFD HIP Graph ON) Real-HW Baseline (`IQ3_XXS + PLE Q5_1`, NVMe)**:
+  - Built `build-linux-gfx1101-q4lite/strata` (`-DSTRATA_GEOMETRY=q4_lite`, `gfx1101`).
+  - Native KFD HIP Graph capture succeeded cleanly (`1-token` in `16.1 ms`, `3-token` in `3.8 ms`), expert pre-fill `12,096 MB/s` (+42% vs Win11 `8,484 MB/s`), `PCIe 28.5 GB/s`, `0-SSD` verified.
+  - `iq3xxs_ja_nolora_nvme_hg1.log` (`ja` 32K, no LoRA, `--ple-io ram`, `RLIMIT_MEMLOCK=3.8 GiB`): **`93.58 tok/s`** (`2,735.6 ms`, `wait for rings 13.925 ms`, `host 3.942 ms/round` due to 25.6 GiB RAM pressure on 32 GB host without `--mmap-experts --resident-cpu-experts`).
+  - `iq3xxs_code_nolora_nvme_hg1.log` (`code` 32K, no LoRA, `--ple-io ram`): **`149.71 tok/s`** (`1,710.0 ms`, `3.43 tok/round`, `0.910` acceptance, `host 1.929 ms/round`).
+  - **32 GB Linux RAM Boundary Finding**: Locking full 14.3 GiB PLE (`ulimit -l unlimited`) + 11.28 GiB full expert arena (25.6 GiB total) exceeds safe headroom on 32 GB desktop Linux. Use `--mmap-experts --resident-cpu-experts` (~1.7 GiB CPU experts + 14.3 GiB PLE = ~16 GiB RAM) or 100%-VRAM-resident `MIX1` (`mix-s`).
+- **Native `MIX1 v1` (`Qwen4-35B-A3B-mix-s.mix`, 12.437 GiB) C++17 Reader & RDNA 3 (`gfx1101`) Wave32 HIP `mix.mad1` Kernel Verification**:
+  - Audited `Qwen4-35B-A3B-mix-s.mix` (0BSD `MIX1 v1` ABI): **20,480 MoE expert tensors = `9.872 GiB`** + 250 `u5` dense projections (`0.838 GiB`) + `lm_head` (`0.481 GiB`) + norms/routers (`0.751 GiB`) = **`11.94 GiB` VRAM for 100% resident weights** (zero CPU experts, ~3.06–3.56 GiB VRAM headroom for KV + MTP).
+  - Implemented `engine/include/strata/artifact/mix1_reader.hpp` (`Mix1Reader`), `engine/include/strata/kernels/mix_mad1_gfx1101.hpp`, `engine/src/kernels/cuda/mix_mad1_gfx1101.cu` (zero-LUT ALU decode `((m * 0x01010101u) >> 24) - 126`, 16-row sub-run parallel Wave32 GEMV, zero `atomicAdd`), and `engine/tests/mix1_gfx1101_parity_bench.cpp`.
+  - **Real RX 7800 XT (`gfx1101`) Parity & Latency Results (7/7 PASS, `cos = 1.00000000`, `max_err <= 1.31e-7`)**:
+    - `in_proj_qkv` (`u5 bf16g`, `8192×2048`): `230.77 us` (v1) → **`84.42 us` (`127.8 GB/s`, 2.7×)**
+    - `experts.0.gate_up` (`u2 rowf32`, `1024×2048`): `190.49 us` → **`14.69 us` (13.0×)**
+    - `experts.8.gate_up` (`u3 rowf32`, `1024×2048`): `193.06 us` → **`17.30 us` (11.2×)**
+    - `experts.9.gate_up` (`u4 rowf32`, `1024×2048`): `190.94 us` → **`14.42 us` (13.2×)**
+    - `experts.24.down` (`u2 rowf32`, `2048×512`): `190.47 us` → **`9.00 us` (21.2×)**
+    - `experts.0.down` (`u3 rowf32`, `2048×512`): `193.09 us` → **`8.79 us` (22.0×)**
+    - `experts.8.down` (`u4 rowf32`, `2048×512`): `189.71 us` → **`8.86 us` (21.4×)**

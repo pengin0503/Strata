@@ -15,7 +15,7 @@ function(_strata_configure_cpp17_test _target)
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
   )
   target_link_libraries(${_target} PRIVATE Threads::Threads)
-  add_test(NAME ${_target} COMMAND ${_target})
+  add_test(NAME ${_target} COMMAND ${_target} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 endfunction()
 
 # Wave 1 link fixup
