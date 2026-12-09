@@ -158,6 +158,23 @@ void mix_mad1_gemv_batch_f32(
     uint32_t mad_b,
     void* stream);
 
+// Bit-exact fused 2-matrix and 3-matrix batched GEMV sharing x_rot [T, K].
+// Eliminates per-projection launch gaps and 64-block tail waste on 60-CU gfx1101 (Delta-KLD = 0.000).
+void mix_mad1_gemv_pair_batch_f32(
+    const uint8_t* d_codes0, const void* d_scale0, float* d_y0, int N0,
+    const uint8_t* d_codes1, const void* d_scale1, float* d_y1, int N1,
+    const float* d_x_rot,
+    int T, int K, int bits, bool group_bf16_scale,
+    uint32_t mad_a, uint32_t mad_b, void* stream);
+
+void mix_mad1_gemv_triple_batch_f32(
+    const uint8_t* d_codes0, const void* d_scale0, float* d_y0, int N0,
+    const uint8_t* d_codes1, const void* d_scale1, float* d_y1, int N1,
+    const uint8_t* d_codes2, const void* d_scale2, float* d_y2, int N2,
+    const float* d_x_rot,
+    int T, int K, int bits, bool group_bf16_scale,
+    uint32_t mad_a, uint32_t mad_b, void* stream);
+
 void mix_mad1_moe_topk_batch_f32(
     const Mix1ExpertDesc* d_gate_up_table,
     const Mix1ExpertDesc* d_down_table,

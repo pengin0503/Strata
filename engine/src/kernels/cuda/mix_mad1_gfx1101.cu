@@ -1025,6 +1025,187 @@ mix_mad1_gemv_batch_kernel(
     }
 }
 
+struct Mix1GemvMultiArgs {
+    const uint8_t* codes[3];
+    const void* scale[3];
+    float* y[3];
+    int N[3];
+    int blk_end[3];
+};
+
+template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int CHUNK_ROWS, int T, int NUM_MATS>
+__global__ void __launch_bounds__(NUM_WAVES * 32)
+mix_mad1_gemv_multi_batch_kernel(
+    Mix1GemvMultiArgs args,
+    const float* __restrict__ x_rot,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b) {
+    __shared__ float smem[NUM_WAVES][CHUNK_ROWS][T];
+    const int bidx = static_cast<int>(blockIdx.x);
+    int mid = 0;
+    int blk_off = 0;
+    if constexpr (NUM_MATS >= 2) {
+        if (bidx >= args.blk_end[0]) {
+            mid = 1;
+            blk_off = args.blk_end[0];
+            if constexpr (NUM_MATS >= 3) {
+                if (bidx >= args.blk_end[1]) {
+                    mid = 2;
+                    blk_off = args.blk_end[1];
+                }
+            }
+        }
+    }
+
+    const uint8_t* __restrict__ codes = args.codes[mid];
+    const void* __restrict__ scale_ptr = args.scale[mid];
+    float* __restrict__ y = args.y[mid];
+    const int N = args.N[mid];
+    const int chunk_base = (bidx - blk_off) * CHUNK_ROWS;
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int run_base = (chunk_base / kRunRows) * kRunRows;
+    const int chunk_in_run = chunk_base - run_base;
+    const int nkb = K / kBlockK;
+    const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
+    constexpr size_t kBlkBytes = (kBlockK * B) / 8;
+    constexpr uint32_t kCodeMask = (1u << B) - 1u;
+    constexpr int kSpan = (12 + B - 1) / B;
+
+    const float* f32_scale = GROUP_BF16_SCALE ? nullptr : static_cast<const float*>(scale_ptr);
+    const uint16_t* bf16_scale = GROUP_BF16_SCALE ? static_cast<const uint16_t*>(scale_ptr) : nullptr;
+
+    float row_acc[CHUNK_ROWS][T];
+#pragma unroll
+    for (int r = 0; r < CHUNK_ROWS; ++r) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) row_acc[r][t] = 0.0f;
+    }
+
+    for (int blk_k = wave_id; blk_k < nkb; blk_k += NUM_WAVES) {
+        const size_t blk_byte_off = static_cast<size_t>(blk_k) * kBlkBytes;
+        float4 xv[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            xv[t] = reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(t) * K + blk_k * kBlockK)[lane];
+        }
+
+        uint32_t w_warm[kSpan > 1 ? (kSpan - 1) : 1];
+#pragma unroll
+        for (int m = kSpan - 1; m >= 1; --m) {
+            const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
+            const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
+            w_warm[kSpan - 1 - m] = load_raw_word<B>(rp, lane);
+        }
+        uint32_t w_pipe[4];
+        uint16_t gs_pipe[4];
+#pragma unroll
+        for (int p = 0; p < 4 && p < CHUNK_ROWS; ++p) {
+            const int row = chunk_base + p;
+            w_pipe[p] = load_raw_word<B>(codes + static_cast<size_t>(row) * row_bytes + blk_byte_off, lane);
+            if constexpr (GROUP_BF16_SCALE) {
+                gs_pipe[p] = bf16_scale[static_cast<size_t>(row) * nkb + blk_k];
+            }
+        }
+
+        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#pragma unroll
+        for (int m = 0; m < kSpan - 1; ++m) {
+            const uint32_t c4 = unpack_4codes<B>(w_warm[m], lane);
+            s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
+            s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
+            s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
+            s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
+        }
+
+#pragma unroll
+        for (int r = 0; r < CHUNK_ROWS; ++r) {
+            const uint32_t c4 = unpack_4codes<B>(w_pipe[r & 3], lane);
+            float gs = 1.0f;
+            if constexpr (GROUP_BF16_SCALE) {
+                gs = bf16_to_f32(gs_pipe[r & 3]);
+            }
+            if (r + 4 < CHUNK_ROWS) {
+                const int nxt = chunk_base + r + 4;
+                w_pipe[r & 3] = load_raw_word<B>(codes + static_cast<size_t>(nxt) * row_bytes + blk_byte_off, lane);
+                if constexpr (GROUP_BF16_SCALE) {
+                    gs_pipe[r & 3] = bf16_scale[static_cast<size_t>(nxt) * nkb + blk_k];
+                }
+            }
+
+            s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
+            s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
+            s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
+            s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
+
+            const float q0 = mad1_decode_q(s0, mad_a, mad_b);
+            const float q1 = mad1_decode_q(s1, mad_a, mad_b);
+            const float q2 = mad1_decode_q(s2, mad_a, mad_b);
+            const float q3 = mad1_decode_q(s3, mad_a, mad_b);
+
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float acc = q0 * xv[t].x;
+                acc = fmaf(q1, xv[t].y, acc);
+                acc = fmaf(q2, xv[t].z, acc);
+                acc = fmaf(q3, xv[t].w, acc);
+                if constexpr (GROUP_BF16_SCALE) {
+                    row_acc[r][t] = fmaf(acc, gs, row_acc[r][t]);
+                } else {
+                    row_acc[r][t] += acc;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < CHUNK_ROWS; ++r) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float acc = row_acc[r][t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_xor(acc, off, 32);
+            }
+            if (lane == 0) smem[wave_id][r][t] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (tid < CHUNK_ROWS * T) {
+        const int r = tid / T;
+        const int t = tid % T;
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NUM_WAVES; ++w) sum += smem[w][r][t];
+        if constexpr (!GROUP_BF16_SCALE) {
+            sum *= f32_scale[chunk_base + r];
+        }
+        y[static_cast<size_t>(t) * N + chunk_base + r] = sum;
+    }
+}
+
+template <int T, int NUM_MATS>
+void launch_multi_u5_bf16_t(
+    const Mix1GemvMultiArgs& args, const float* d_x_rot,
+    int total_blks, int total_N, int K, uint32_t mad_a, uint32_t mad_b, hipStream_t s) {
+    constexpr int kBatchChunk = 8;
+    const int nkb = K / kBlockK;
+    const dim3 grid(static_cast<unsigned>(total_blks));
+    if (nkb <= 4 || (T >= 4 && total_N >= 2048)) {
+        hipLaunchKernelGGL((mix_mad1_gemv_multi_batch_kernel<5, true, 4, kBatchChunk, T, NUM_MATS>),
+                           grid, dim3(4 * 32), 0, s,
+                           args, d_x_rot, K, mad_a, mad_b);
+    } else {
+        hipLaunchKernelGGL((mix_mad1_gemv_multi_batch_kernel<5, true, 8, kBatchChunk, T, NUM_MATS>),
+                           grid, dim3(8 * 32), 0, s,
+                           args, d_x_rot, K, mad_a, mad_b);
+    }
+}
+
 template <int B, bool GROUP_BF16_SCALE, int T>
 void launch_batch_t(
     const uint8_t* d_codes, const void* d_scale, const float* d_x_rot, float* d_y,
@@ -1532,6 +1713,63 @@ void mix_mad1_gemv_batch_f32(
             case 5: launch_batch<5, false>(d_codes, d_scale, d_x_rot, d_y, T, N, K, mad_a, mad_b, s); break;
             default: break;
         }
+    }
+}
+
+void mix_mad1_gemv_pair_batch_f32(
+    const uint8_t* d_codes0, const void* d_scale0, float* d_y0, int N0,
+    const uint8_t* d_codes1, const void* d_scale1, float* d_y1, int N1,
+    const float* d_x_rot,
+    int T, int K, int bits, bool group_bf16_scale,
+    uint32_t mad_a, uint32_t mad_b, void* stream) {
+    if (bits != 5 || !group_bf16_scale || T < 1 || T > 5 || (N0 & 7) != 0 || (N1 & 7) != 0) {
+        mix_mad1_gemv_batch_f32(d_codes0, d_scale0, d_x_rot, d_y0, T, N0, K, bits, group_bf16_scale, mad_a, mad_b, stream);
+        mix_mad1_gemv_batch_f32(d_codes1, d_scale1, d_x_rot, d_y1, T, N1, K, bits, group_bf16_scale, mad_a, mad_b, stream);
+        return;
+    }
+    Mix1GemvMultiArgs args{};
+    args.codes[0] = d_codes0; args.scale[0] = d_scale0; args.y[0] = d_y0; args.N[0] = N0; args.blk_end[0] = N0 / 8;
+    args.codes[1] = d_codes1; args.scale[1] = d_scale1; args.y[1] = d_y1; args.N[1] = N1; args.blk_end[1] = (N0 + N1) / 8;
+    const int total_blks = args.blk_end[1];
+    const int total_N = N0 + N1;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    switch (T) {
+        case 1: launch_multi_u5_bf16_t<1, 2>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 2: launch_multi_u5_bf16_t<2, 2>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 3: launch_multi_u5_bf16_t<3, 2>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 4: launch_multi_u5_bf16_t<4, 2>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 5: launch_multi_u5_bf16_t<5, 2>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        default: break;
+    }
+}
+
+void mix_mad1_gemv_triple_batch_f32(
+    const uint8_t* d_codes0, const void* d_scale0, float* d_y0, int N0,
+    const uint8_t* d_codes1, const void* d_scale1, float* d_y1, int N1,
+    const uint8_t* d_codes2, const void* d_scale2, float* d_y2, int N2,
+    const float* d_x_rot,
+    int T, int K, int bits, bool group_bf16_scale,
+    uint32_t mad_a, uint32_t mad_b, void* stream) {
+    if (bits != 5 || !group_bf16_scale || T < 1 || T > 5 || (N0 & 7) != 0 || (N1 & 7) != 0 || (N2 & 7) != 0) {
+        mix_mad1_gemv_batch_f32(d_codes0, d_scale0, d_x_rot, d_y0, T, N0, K, bits, group_bf16_scale, mad_a, mad_b, stream);
+        mix_mad1_gemv_batch_f32(d_codes1, d_scale1, d_x_rot, d_y1, T, N1, K, bits, group_bf16_scale, mad_a, mad_b, stream);
+        mix_mad1_gemv_batch_f32(d_codes2, d_scale2, d_x_rot, d_y2, T, N2, K, bits, group_bf16_scale, mad_a, mad_b, stream);
+        return;
+    }
+    Mix1GemvMultiArgs args{};
+    args.codes[0] = d_codes0; args.scale[0] = d_scale0; args.y[0] = d_y0; args.N[0] = N0; args.blk_end[0] = N0 / 8;
+    args.codes[1] = d_codes1; args.scale[1] = d_scale1; args.y[1] = d_y1; args.N[1] = N1; args.blk_end[1] = (N0 + N1) / 8;
+    args.codes[2] = d_codes2; args.scale[2] = d_scale2; args.y[2] = d_y2; args.N[2] = N2; args.blk_end[2] = (N0 + N1 + N2) / 8;
+    const int total_blks = args.blk_end[2];
+    const int total_N = N0 + N1 + N2;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    switch (T) {
+        case 1: launch_multi_u5_bf16_t<1, 3>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 2: launch_multi_u5_bf16_t<2, 3>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 3: launch_multi_u5_bf16_t<3, 3>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 4: launch_multi_u5_bf16_t<4, 3>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        case 5: launch_multi_u5_bf16_t<5, 3>(args, d_x_rot, total_blks, total_N, K, mad_a, mad_b, s); break;
+        default: break;
     }
 }
 
