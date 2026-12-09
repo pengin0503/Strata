@@ -294,3 +294,9 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
     - `experts.24.down` (`u2 rowf32`, `2048×512`): `190.47 us` → **`9.00 us` (21.2×)**
     - `experts.0.down` (`u3 rowf32`, `2048×512`): `193.09 us` → **`8.79 us` (22.0×)**
     - `experts.8.down` (`u4 rowf32`, `2048×512`): `189.71 us` → **`8.86 us` (21.4×)**
+  - **Batched Top-8 Heterogeneous MoE + Full `lm_head` (`i8`) Real-HW Verification (`mix1_gfx1101_parity_bench.cpp`)**:
+    - Batched top-8 MoE (`u2/u3/u4` mixed, 8.34 MiB active, `gate_up` + fused `SwiGLU+FWHT128` + weighted `down` combine, zero `atomicAdd`): **`89.53 us/layer` (`3.58 ms` for 40 layers, `97.7 GB/s`, `cos = 1.00000000`, `max_err = 3.87e-9`)**.
+    - Full `lm_head.weight` (`248320×2048`, `i8 + bf16g`, 492.6 MiB): **`1.66 ms` (`311.0 GB/s`, `cos = 1.00000000`, `max_err = 5.17e-8`)**.
+  - **Full 40-Layer Elastic VRAM `Mix1GpuModel` + Real-Weights Forward Benchmark (`engine/include/strata/core/mix1_gpu_model.hpp`, `engine/tests/mix1_full40l_vram_bench.cpp`)**:
+    - Elastic profile-ranked placement under `STRATA_HIP_SAFE_CAP_MIB=15360` (with 3.99 GiB pre-occupied VRAM): **`10.367 GiB VRAM` + `1.571 GiB pinned-RAM`** (`8,564 / 10,240` experts = `83.6%` VRAM resident; `100%` on clean boot/headless `15,872 MiB`), **`1,614 MiB` VRAM free**, **`0-SSD` (`pswpin=0, pswpout=0`)**.
+    - Full 40-layer forward pass (`250 dense u5` + `40× top-8 MoE u2/u3/u4` + `lm_head i8`, 1-tok floor without MTP): **Eager (`HIP_GRAPH=0`) `18.48 ms/tok` (`54.1 tok/s`)** vs **Graph (`HIP_GRAPH=1`) `23.95 ms/tok` (`41.8 tok/s`, `0.77×`)** — confirming `HIP_GRAPH=0` is faster on mixed VRAM+mapped-host ~450-node graphs.

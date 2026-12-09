@@ -1,19 +1,19 @@
 # AGY Last Handoff
 
-- **Timestamp (UTC)**: `2026-12-09T06:44:10+00:00`
+- **Timestamp (UTC)**: `2026-12-09T06:51:51+00:00`
 - **Repository**: `/home/pengin0503/Strata`
 
 ## Git State
 - **Available**: `True`
 - **Branch**: `docs/reorganize-rx7800xt-blueprint`
-- **HEAD**: `bb4f1250f`
-- **Dirty Files**: `15`
+- **HEAD**: `1d47af073`
+- **Dirty Files**: `6`
 - **Recent Commits**:
+  - `1d47af073 feat(rx7800xt): resolve PR #24 Gates 1-3 and add native gfx1101 MIX1 (mix-s) reader & Wave32 HIP kernel`
   - `bb4f1250f fix(agy-rules): change gfx1101-kernels.md frontmatter globs from YAML sequence to string and add regression test`
   - `cdaa5c7f1 feat(agy): add autonomous real-hardware & upstream-CI autofix skill and gate runner (Wave 14)`
   - `c7ac54961 fix(adversarial-review-r3): fail-safe OS fallback, null-safe vswhere, set-u bash array, early bench validation, clean verify errors (Wave 13)`
   - `4393a971a fix(adversarial-review-r2): add .d.mts declarations, clean React imports, atomic cleanup, dry-run/verify-only modes (Wave 12)`
-  - `305394cf6 fix(adversarial-review): add TS declarations, harden NaN bounds, add Linux Tauri launcher, vmstat 0-SSD check, and preflight flags (Wave 11)`
 
 ## OS Profile
 - **Profile ID**: `linux-display` (simulated: `False`)

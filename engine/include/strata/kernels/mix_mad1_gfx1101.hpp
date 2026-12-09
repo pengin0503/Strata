@@ -2,23 +2,29 @@
 // SPDX-License-Identifier: 0BSD AND LGPL-3.0-or-later
 //
 // engine/include/strata/kernels/mix_mad1_gfx1101.hpp
-// Opt-in RDNA 3 (gfx1101) Wave32 HIP kernels for MIX1 v1 mix.mad1 (FWHT128 + L=12 trellis).
+// Opt-in RDNA 3 (gfx1101) Wave32 HIP kernels for MIX1 v1:
+// - FWHT128 vector transform
+// - mix.mad1 (u2/u3/u4/u5, L=12, run_rows=256) dense & expert GEMV
+// - Batched top-K heterogeneous-bitwidth MoE (gate_up -> fused SwiGLU+FWHT128 -> weighted down)
+// - i8 + BF16 Group128 GEMV (lm_head.weight 248320 x 2048)
 #pragma once
 
 #include <cstdint>
 
 namespace strata::kernels {
 
+/// Device-side descriptor for one MIX1 v1 mix.mad1 expert matrix (RowF32 scale).
+struct Mix1ExpertDesc {
+    const uint8_t* codes;  // device pointer to packed uB codes [N, K]
+    const float* scale;    // device pointer to float32 row scales [N]
+    int32_t bits;          // 2, 3, or 4
+    int32_t pad;
+};
+
 /// Unnormalized 128-point Fast Walsh-Hadamard Transform on a vector x[K] (K % 128 == 0).
-/// Matches mix_quant.abi._fwht_rows so (W_rot * F) * x == W_rot * (F * x).
 void mix_fwht128_f32(const float* d_x, float* d_x_rot, int K, void* stream);
 
-/// Streaming column-state Wave32 GEMV for MIX1 v1 mix.mad1 (run_rows=256, L=12, g=1).
-/// Computes y[N] = (W_rot * x_rot) where x_rot = fwht128(x).
-/// - bits: 2, 3, 4, or 5
-/// - group_bf16_scale: false => d_scale is float[N] (MoE RowF32);
-///                     true  => d_scale is uint16_t[N * (K/128)] (Dense BF16 Group128).
-/// - d_y must be zero-initialized before launch (or zeroed by caller).
+/// Streaming sub-run parallel Wave32 GEMV for MIX1 v1 mix.mad1 (run_rows=256, L=12, g=1).
 void mix_mad1_gemv_f32(
     const uint8_t* d_codes,
     const void* d_scale,
@@ -30,6 +36,42 @@ void mix_mad1_gemv_f32(
     bool group_bf16_scale,
     uint32_t mad_a,
     uint32_t mad_b,
+    void* stream);
+
+/// Batched top-K MoE layer for MIX1 v1 (handles mixed u2/u3/u4 experts in one launch per phase):
+/// 1) d_x_rot[n_embd] = fwht128(d_x)
+/// 2) d_gu[top_k, 2*n_ff] = gate_up(d_x_rot) for d_top_ids[0..top_k-1]
+/// 3) d_h_rot[top_k, n_ff] = fwht128(silu(gate) * up)
+/// 4) d_out[n_embd] = sum_{s=0..top_k-1} d_top_weights[s] * down(d_h_rot[s])
+/// Scratch requirements:
+///   d_x_rot : n_embd floats
+///   d_gu    : top_k * 2 * n_ff floats
+///   d_h_rot : top_k * n_ff floats
+void mix_mad1_moe_topk_f32(
+    const Mix1ExpertDesc* d_gate_up_table,
+    const Mix1ExpertDesc* d_down_table,
+    const int32_t* d_top_ids,
+    const float* d_top_weights,
+    const float* d_x,
+    float* d_x_rot,
+    float* d_gu,
+    float* d_h_rot,
+    float* d_out,
+    int top_k,
+    int n_embd,
+    int n_ff,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Wave32 HIP GEMV for MIX1 v1 i8 + BF16 Group128 scale (e.g., lm_head.weight 248320 x 2048).
+void mix_i8_bf16g_gemv_f32(
+    const int8_t* d_codes,
+    const uint16_t* d_scale_bf16,
+    const float* d_x,
+    float* d_y,
+    int N,
+    int K,
     void* stream);
 
 }  // namespace strata::kernels
