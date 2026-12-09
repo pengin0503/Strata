@@ -101,7 +101,17 @@ struct MixMtpDrafter {
     bool chain_warmed = false;
     hipGraphExec_t ref_graph[kMaxN + 1] = {};
     bool ref_warmed[kMaxN + 1] = {};
+    hipGraphExec_t ref_nohead_graph[kMaxN + 1] = {};
+    bool ref_nohead_warmed[kMaxN + 1] = {};
     int *d_ridx = nullptr, *d_arg = nullptr;
+
+    // Optional shared GPU lm_head LoRA (non-owning d_lora_A / d_lora_B, owning d_lora_B_fr / d_lora_z)
+    const uint16_t* d_lora_A = nullptr;
+    const uint16_t* d_lora_B = nullptr;
+    uint16_t* d_lora_B_fr = nullptr;
+    float* d_lora_z = nullptr;
+    int lora_rank = 0;
+    float lora_eff_scale = 0.0f;
 
     float* h_embed_pinned = nullptr;
     int* h_arg_pinned = nullptr;
@@ -402,6 +412,24 @@ struct MixMtpDrafter {
         return true;
     }
 
+    void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
+        if (!d_A || !d_B || rank <= 0 || rank > 64 || eff_scale == 0.0f) return;
+        const char* env_ml = std::getenv("STRATA_MTP_LORA");
+        if (env_ml && std::atoi(env_ml) == 0) return;
+        d_lora_A = d_A;
+        d_lora_B = d_B;
+        lora_rank = rank;
+        lora_eff_scale = eff_scale;
+        check(hipMalloc(&d_lora_z, static_cast<size_t>(rank) * sizeof(float)), "mtp d_lora_z");
+        if (use_frspec_48k && d_fr_ids && frspec_rows > 0) {
+            const size_t b_fr_bytes = static_cast<size_t>(frspec_rows) * static_cast<size_t>(rank) * sizeof(uint16_t);
+            check(hipMalloc(&d_lora_B_fr, b_fr_bytes), "mtp d_lora_B_fr");
+            strata::kernels::mix_gather_f16_rows_f32(d_B, d_fr_ids, d_lora_B_fr, frspec_rows, rank, stream);
+            q4_lm_bytes += b_fr_bytes;
+            check(hipStreamSynchronize(stream), "mtp lora gather sync");
+        }
+    }
+
     void hc_read(const HcBf16& hw, const float* R, int n) {
         strata::q4lite::gpu::hc_norm(R, hw.norm, n, kHc, kD, kEps, d_hn, stream);
         strata::kernels::mix_hc_down_inject_bf16_batch_f32(
@@ -483,13 +511,25 @@ struct MixMtpDrafter {
             const auto& head = target->lm_head();
             if (use_frspec_48k && d_lm_q4 && d_fr_ids) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, frspec_rows, head.K, stream);
+                if (d_lora_A && d_lora_B_fr && lora_rank > 0) {
+                    strata::kernels::mix_lm_head_lora_add_f16_f32(
+                        d_lora_A, d_lora_B_fr, d_x, d_lora_z, d_lg, 1, frspec_rows, lora_rank, head.K, lora_eff_scale, stream);
+                }
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, frspec_rows, d_arg, 16, stream);
                 strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, stream);
             } else if (use_q4_lmhead && d_lm_q4) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
+                if (d_lora_A && d_lora_B && lora_rank > 0) {
+                    strata::kernels::mix_lm_head_lora_add_f16_f32(
+                        d_lora_A, d_lora_B, d_x, d_lora_z, d_lg, 1, head.N, lora_rank, head.K, lora_eff_scale, stream);
+                }
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             } else {
                 strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
+                if (d_lora_A && d_lora_B && lora_rank > 0) {
+                    strata::kernels::mix_lm_head_lora_add_f16_f32(
+                        d_lora_A, d_lora_B, d_x, d_lora_z, d_lg, 1, head.N, lora_rank, head.K, lora_eff_scale, stream);
+                }
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             }
         }
@@ -538,6 +578,23 @@ struct MixMtpDrafter {
                 }
                 check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
             }
+        } else if (use_graph && !want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
+            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
+            strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
+            if (!ref_nohead_warmed[n]) {
+                enqueue_body(d_R_in, n, true, true, pos0, false);
+                ref_nohead_warmed[n] = true;
+            } else {
+                if (!ref_nohead_graph[n]) {
+                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
+                    enqueue_body(d_R_in, n, true, true, pos0, false);
+                    hipGraph_t g = nullptr;
+                    check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
+                    check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
+            }
         } else {
             if (!commit_kv) {
                 strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
@@ -564,8 +621,10 @@ struct MixMtpDrafter {
         if (chain_graph) (void)hipGraphExecDestroy(chain_graph);
         for (int i = 0; i <= kMaxN; ++i) {
             if (ref_graph[i]) (void)hipGraphExecDestroy(ref_graph[i]);
+            if (ref_nohead_graph[i]) (void)hipGraphExecDestroy(ref_nohead_graph[i]);
         }
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+        freep(d_lora_B_fr); freep(d_lora_z);
         freep(d_fr_ids); freep(d_lm_q4); freep(d_lm_s4);
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);

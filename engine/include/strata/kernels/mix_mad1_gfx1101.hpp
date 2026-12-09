@@ -434,4 +434,55 @@ void mix_add_bcast_f32(
     int D,
     void* stream);
 
+/// GPU FP16 rank-R lm_head LoRA add (single-token or batched T <= 4, R <= 64):
+///   z[t, r] = dot(A_f16[r, :], x[t, :])
+///   logits[t, v] += eff_scale * dot(B_f16[v, :], z[t, :])
+/// Reads B_f16 once across all T tokens in the batch.
+void mix_lm_head_lora_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_logits,
+    int T,
+    int V,
+    int R,
+    int D,
+    float eff_scale,
+    void* stream);
+
+/// Gather FP16 rows dst[i, 0..cols-1] = src[d_ids[i], 0..cols-1] (for FR-Spec 48K LoRA B slice).
+void mix_gather_f16_rows_f32(
+    const uint16_t* d_src,
+    const int32_t* d_ids,
+    uint16_t* d_dst,
+    int n_rows,
+    int cols,
+    void* stream);
+
+/// Small-N BF16 GEMM (N <= 16, e.g., hc.inject N=4, K=8192) to avoid slow rocBLAS fallback in prefill.
+void mix_bf16_gemm_small_n_f32(
+    const uint16_t* d_w_bf16,
+    const float* d_x_f32,
+    float* d_y_f32,
+    int M,
+    int N,
+    int K,
+    void* stream);
+
+/// Single-launch Fused MAD1-dequant-to-LDS + RDNA3 WMMA FP16 Grouped MoE Prefill:
+/// Replaces all per-expert dequant + WMMA + scalar task launches with 1 kernel launch per layer.
+/// Each Mix1PrefillTask has count in 1..16 (exact BM=16 WMMA tile).
+void mix_mad1_moe_prefill_wmma_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
 }  // namespace strata::kernels

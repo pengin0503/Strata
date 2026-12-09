@@ -39,31 +39,15 @@ __device__ __forceinline__ float mad1_decode_q(uint32_t state, uint32_t mad_a, u
 }
 
 template <int B>
-__device__ __forceinline__ uint32_t load_4codes(const uint8_t* __restrict__ blk_row_ptr, int lane) {
+__device__ __forceinline__ uint32_t load_raw_word(const uint8_t* __restrict__ blk_row_ptr, int lane) {
     if constexpr (B == 2) {
-        // 32 bytes/row = 8 aligned uint32_t; 1 byte per lane (already coalesced).
         return static_cast<uint32_t>(blk_row_ptr[lane]);
     } else if constexpr (B == 4) {
-        // 64 bytes/row = 32 aligned uint16_t (already coalesced).
         return static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(blk_row_ptr)[lane]);
     } else if constexpr (B == 3) {
-        // 48 bytes/row = 12 aligned uint32_t: 12 lanes issue 1 coalesced dword load, share via __shfl + alignbit.
-        const uint32_t w_raw = (lane < 12) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
-        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 12u;
-        const int wi = static_cast<int>(bit_pos >> 5);
-        const uint32_t sh = bit_pos & 31u;
-        const uint32_t w0 = __shfl(w_raw, wi, 32);
-        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
-        return __builtin_amdgcn_alignbit(w1, w0, sh);
+        return (lane < 12) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
     } else if constexpr (B == 5) {
-        // 80 bytes/row = 20 aligned uint32_t: 20 lanes issue 1 coalesced dword load, zero branch divergence!
-        const uint32_t w_raw = (lane < 20) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
-        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 20u;
-        const int wi = static_cast<int>(bit_pos >> 5);
-        const uint32_t sh = bit_pos & 31u;
-        const uint32_t w0 = __shfl(w_raw, wi, 32);
-        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
-        return __builtin_amdgcn_alignbit(w1, w0, sh);
+        return (lane < 20) ? reinterpret_cast<const uint32_t*>(blk_row_ptr)[lane] : 0u;
     } else {
         const uint32_t bit_pos = static_cast<uint32_t>(lane) * (4u * B);
         const uint32_t byte_off = bit_pos >> 3;
@@ -72,6 +56,32 @@ __device__ __forceinline__ uint32_t load_4codes(const uint8_t* __restrict__ blk_
                         (static_cast<uint32_t>(blk_row_ptr[byte_off + 1]) << 8);
         return word >> bit_shift;
     }
+}
+
+template <int B>
+__device__ __forceinline__ uint32_t unpack_4codes(uint32_t w_raw, int lane) {
+    if constexpr (B == 3) {
+        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 12u;
+        const int wi = static_cast<int>(bit_pos >> 5);
+        const uint32_t sh = bit_pos & 31u;
+        const uint32_t w0 = __shfl(w_raw, wi, 32);
+        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
+        return __builtin_amdgcn_alignbit(w1, w0, sh);
+    } else if constexpr (B == 5) {
+        const uint32_t bit_pos = static_cast<uint32_t>(lane) * 20u;
+        const int wi = static_cast<int>(bit_pos >> 5);
+        const uint32_t sh = bit_pos & 31u;
+        const uint32_t w0 = __shfl(w_raw, wi, 32);
+        const uint32_t w1 = __shfl(w_raw, wi + 1, 32);
+        return __builtin_amdgcn_alignbit(w1, w0, sh);
+    } else {
+        return w_raw;
+    }
+}
+
+template <int B>
+__device__ __forceinline__ uint32_t load_4codes(const uint8_t* __restrict__ blk_row_ptr, int lane) {
+    return unpack_4codes<B>(load_raw_word<B>(blk_row_ptr, lane), lane);
 }
 
 __device__ __forceinline__ void fwht128_wave32_inplace(float& a0, float& a1, float& a2, float& a3, int lane) {
@@ -919,12 +929,29 @@ mix_mad1_gemv_batch_kernel(
             xv[t] = reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(t) * K + blk_k * kBlockK)[lane];
         }
 
-        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        // Software-pipelined 4-deep VRAM prefetch across warmup + CHUNK_ROWS (hides global load latency)
+        uint32_t w_warm[kSpan > 1 ? (kSpan - 1) : 1];
 #pragma unroll
         for (int m = kSpan - 1; m >= 1; --m) {
             const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
             const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
-            const uint32_t c4 = load_4codes<B>(rp, lane);
+            w_warm[kSpan - 1 - m] = load_raw_word<B>(rp, lane);
+        }
+        uint32_t w_pipe[4];
+        uint16_t gs_pipe[4];
+#pragma unroll
+        for (int p = 0; p < 4 && p < CHUNK_ROWS; ++p) {
+            const int row = chunk_base + p;
+            w_pipe[p] = load_raw_word<B>(codes + static_cast<size_t>(row) * row_bytes + blk_byte_off, lane);
+            if constexpr (GROUP_BF16_SCALE) {
+                gs_pipe[p] = bf16_scale[static_cast<size_t>(row) * nkb + blk_k];
+            }
+        }
+
+        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#pragma unroll
+        for (int m = 0; m < kSpan - 1; ++m) {
+            const uint32_t c4 = unpack_4codes<B>(w_warm[m], lane);
             s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
             s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
             s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
@@ -933,9 +960,18 @@ mix_mad1_gemv_batch_kernel(
 
 #pragma unroll
         for (int r = 0; r < CHUNK_ROWS; ++r) {
-            const int row = chunk_base + r;
-            const uint8_t* rp = codes + static_cast<size_t>(row) * row_bytes + blk_byte_off;
-            const uint32_t c4 = load_4codes<B>(rp, lane);
+            const uint32_t c4 = unpack_4codes<B>(w_pipe[r & 3], lane);
+            float gs = 1.0f;
+            if constexpr (GROUP_BF16_SCALE) {
+                gs = bf16_to_f32(gs_pipe[r & 3]);
+            }
+            if (r + 4 < CHUNK_ROWS) {
+                const int nxt = chunk_base + r + 4;
+                w_pipe[r & 3] = load_raw_word<B>(codes + static_cast<size_t>(nxt) * row_bytes + blk_byte_off, lane);
+                if constexpr (GROUP_BF16_SCALE) {
+                    gs_pipe[r & 3] = bf16_scale[static_cast<size_t>(nxt) * nkb + blk_k];
+                }
+            }
 
             s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
             s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
@@ -946,11 +982,6 @@ mix_mad1_gemv_batch_kernel(
             const float q1 = mad1_decode_q(s1, mad_a, mad_b);
             const float q2 = mad1_decode_q(s2, mad_a, mad_b);
             const float q3 = mad1_decode_q(s3, mad_a, mad_b);
-
-            float gs = 1.0f;
-            if constexpr (GROUP_BF16_SCALE) {
-                gs = bf16_to_f32(bf16_scale[static_cast<size_t>(row) * nkb + blk_k]);
-            }
 
 #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -1795,12 +1826,24 @@ __device__ __forceinline__ void mix_mad1_chunk_multi_device(
             xv[c] = reinterpret_cast<const float4*>(x_ptrs[c] + blk_k * kBlockK)[lane];
         }
 
-        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        // Software-pipelined 4-deep VRAM prefetch across warmup + CHUNK_ROWS
+        uint32_t w_warm[kSpan > 1 ? (kSpan - 1) : 1];
 #pragma unroll
         for (int m = kSpan - 1; m >= 1; --m) {
             const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
             const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
-            const uint32_t c4 = load_4codes<B>(rp, lane);
+            w_warm[kSpan - 1 - m] = load_raw_word<B>(rp, lane);
+        }
+        uint32_t w_pipe[4];
+#pragma unroll
+        for (int p = 0; p < 4 && p < CHUNK_ROWS; ++p) {
+            w_pipe[p] = load_raw_word<B>(codes + static_cast<size_t>(chunk_base + p) * row_bytes + blk_byte_off, lane);
+        }
+
+        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#pragma unroll
+        for (int m = 0; m < kSpan - 1; ++m) {
+            const uint32_t c4 = unpack_4codes<B>(w_warm[m], lane);
             s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
             s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
             s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
@@ -1809,9 +1852,10 @@ __device__ __forceinline__ void mix_mad1_chunk_multi_device(
 
 #pragma unroll
         for (int r = 0; r < CHUNK_ROWS; ++r) {
-            const int row = chunk_base + r;
-            const uint8_t* rp = codes + static_cast<size_t>(row) * row_bytes + blk_byte_off;
-            const uint32_t c4 = load_4codes<B>(rp, lane);
+            const uint32_t c4 = unpack_4codes<B>(w_pipe[r & 3], lane);
+            if (r + 4 < CHUNK_ROWS) {
+                w_pipe[r & 3] = load_raw_word<B>(codes + static_cast<size_t>(chunk_base + r + 4) * row_bytes + blk_byte_off, lane);
+            }
 
             s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
             s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
@@ -3122,6 +3166,399 @@ void mix_add_bcast_f32(
         dim3(256),
         0, s,
         d_h2, d_e2, d_R, hc, D);
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256)
+mix_lm_head_lora_stage1_f16_kernel(
+    const uint16_t* __restrict__ A_f16,
+    const float* __restrict__ x,
+    float* __restrict__ z,
+    int R,
+    int D) {
+    const int r = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint16_t* a_row = A_f16 + static_cast<size_t>(r) * D;
+    const float* x_row = x + static_cast<size_t>(t) * D;
+    float sum = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        sum = fmaf(__half2float(__ushort_as_half(a_row[d])), x_row[d], sum);
+    }
+    // Wave32 reduction
+    sum += __shfl_xor(sum, 16, 32);
+    sum += __shfl_xor(sum, 8, 32);
+    sum += __shfl_xor(sum, 4, 32);
+    sum += __shfl_xor(sum, 2, 32);
+    sum += __shfl_xor(sum, 1, 32);
+    __shared__ float s_wave[8];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_wave[wid] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_wave[w];
+        z[t * R + r] = tot;
+    }
+}
+
+template <int T_CONST>
+__global__ void __launch_bounds__(256)
+mix_lm_head_lora_stage2_f16_kernel(
+    const uint16_t* __restrict__ B_f16,
+    const float* __restrict__ z,
+    float* __restrict__ logits,
+    int V,
+    int R,
+    float eff_scale) {
+    __shared__ float s_z[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int tr = T_CONST * R;
+    if (tid < tr) {
+        s_z[tid] = z[tid];
+    }
+    __syncthreads();
+
+    const int v = static_cast<int>(blockIdx.x) * 256 + tid;
+    if (v >= V) return;
+
+    const uint16_t* b_row = B_f16 + static_cast<size_t>(v) * R;
+    float acc[T_CONST];
+#pragma unroll
+    for (int t = 0; t < T_CONST; ++t) acc[t] = 0.0f;
+
+    for (int r = 0; r < R; ++r) {
+        const float b = __half2float(__ushort_as_half(b_row[r]));
+#pragma unroll
+        for (int t = 0; t < T_CONST; ++t) {
+            acc[t] = fmaf(b, s_z[t * R + r], acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T_CONST; ++t) {
+        logits[static_cast<size_t>(t) * V + v] = fmaf(eff_scale, acc[t], logits[static_cast<size_t>(t) * V + v]);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mix_gather_f16_rows_kernel(
+    const uint16_t* __restrict__ src,
+    const int32_t* __restrict__ ids,
+    uint16_t* __restrict__ dst,
+    int n_rows,
+    int cols) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = static_cast<size_t>(n_rows) * cols;
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / cols);
+    const int c = static_cast<int>(idx % cols);
+    const int src_r = ids[r];
+    dst[idx] = src[static_cast<size_t>(src_r) * cols + c];
+}
+
+}  // namespace
+
+void mix_lm_head_lora_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_logits,
+    int T,
+    int V,
+    int R,
+    int D,
+    float eff_scale,
+    void* stream) {
+    if (T <= 0 || T > 4 || R <= 0 || R > 64 || eff_scale == 0.0f) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_lm_head_lora_stage1_f16_kernel,
+        dim3(static_cast<unsigned>(R), static_cast<unsigned>(T)),
+        dim3(256),
+        0, s,
+        d_A_f16, d_x, d_z, R, D);
+    const dim3 grid2(static_cast<unsigned>((V + 255) / 256));
+    switch (T) {
+        case 1:
+            hipLaunchKernelGGL(mix_lm_head_lora_stage2_f16_kernel<1>, grid2, dim3(256), 0, s, d_B_f16, d_z, d_logits, V, R, eff_scale);
+            break;
+        case 2:
+            hipLaunchKernelGGL(mix_lm_head_lora_stage2_f16_kernel<2>, grid2, dim3(256), 0, s, d_B_f16, d_z, d_logits, V, R, eff_scale);
+            break;
+        case 3:
+            hipLaunchKernelGGL(mix_lm_head_lora_stage2_f16_kernel<3>, grid2, dim3(256), 0, s, d_B_f16, d_z, d_logits, V, R, eff_scale);
+            break;
+        case 4:
+            hipLaunchKernelGGL(mix_lm_head_lora_stage2_f16_kernel<4>, grid2, dim3(256), 0, s, d_B_f16, d_z, d_logits, V, R, eff_scale);
+            break;
+        default:
+            break;
+    }
+}
+
+void mix_gather_f16_rows_f32(
+    const uint16_t* d_src,
+    const int32_t* d_ids,
+    uint16_t* d_dst,
+    int n_rows,
+    int cols,
+    void* stream) {
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const size_t total = static_cast<size_t>(n_rows) * cols;
+    const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+    hipLaunchKernelGGL(mix_gather_f16_rows_kernel, grid, dim3(256), 0, s, d_src, d_ids, d_dst, n_rows, cols);
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256)
+mix_bf16_gemm_small_n_kernel(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N,
+    int K) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int n = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint16_t* w_row = W + static_cast<size_t>(n) * K;
+    const float* x_row = X + static_cast<size_t>(m) * K;
+    float sum = 0.0f;
+    const int K4 = K >> 2;
+    for (int i = tid; i < K4; i += 256) {
+        const uint2 wb = reinterpret_cast<const uint2*>(w_row)[i];
+        const float4 xv = reinterpret_cast<const float4*>(x_row)[i];
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(wb.x & 0xFFFFu)), xv.x, sum);
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(wb.x >> 16)), xv.y, sum);
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(wb.y & 0xFFFFu)), xv.z, sum);
+        sum = fmaf(bf16_to_f32(static_cast<uint16_t>(wb.y >> 16)), xv.w, sum);
+    }
+    sum += __shfl_xor(sum, 16, 32);
+    sum += __shfl_xor(sum, 8, 32);
+    sum += __shfl_xor(sum, 4, 32);
+    sum += __shfl_xor(sum, 2, 32);
+    sum += __shfl_xor(sum, 1, 32);
+    __shared__ float s_w[8];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_w[wid] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_w[w];
+        Y[static_cast<size_t>(m) * N + n] = tot;
+    }
+}
+
+template <int B>
+__device__ __forceinline__ void dequant_mad1_run16_to_lds(
+    const uint8_t* __restrict__ codes,
+    int row_base,
+    int blk_k,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    int lane,
+    uint16_t sW_wave[16][136]) {
+    const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
+    constexpr size_t kBlkBytes = (kBlockK * B) / 8;
+    constexpr uint32_t kCodeMask = (1u << B) - 1u;
+    constexpr int kSpan = (12 + B - 1) / B;
+    const size_t blk_byte_off = static_cast<size_t>(blk_k) * kBlkBytes;
+
+    const int run_base = (row_base / kRunRows) * kRunRows;
+    const int chunk_in_run = row_base - run_base;
+    uint32_t w_warm[kSpan > 1 ? (kSpan - 1) : 1];
+#pragma unroll
+    for (int m = kSpan - 1; m >= 1; --m) {
+        const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
+        const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
+        w_warm[kSpan - 1 - m] = load_raw_word<B>(rp, lane);
+    }
+    uint32_t w_pipe[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        w_pipe[p] = load_raw_word<B>(codes + static_cast<size_t>(row_base + p) * row_bytes + blk_byte_off, lane);
+    }
+
+    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#pragma unroll
+    for (int m = 0; m < kSpan - 1; ++m) {
+        const uint32_t c4 = unpack_4codes<B>(w_warm[m], lane);
+        s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
+        s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
+        s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
+        s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
+    }
+
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        const uint32_t c4 = unpack_4codes<B>(w_pipe[r & 3], lane);
+        if (r + 4 < 16) {
+            w_pipe[r & 3] = load_raw_word<B>(codes + static_cast<size_t>(row_base + r + 4) * row_bytes + blk_byte_off, lane);
+        }
+        s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
+        s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
+        s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
+        s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
+
+        reinterpret_cast<uint2*>(&sW_wave[r][lane * 4])[0] = make_uint2(
+            f32x2_to_f16x2(mad1_decode_q(s0, mad_a, mad_b), mad1_decode_q(s1, mad_a, mad_b)),
+            f32x2_to_f16x2(mad1_decode_q(s2, mad_a, mad_b), mad1_decode_q(s3, mad_a, mad_b)));
+    }
+}
+
+__global__ void __launch_bounds__(128)
+mix_mad1_moe_prefill_wmma_kernel(
+    const Mix1ExpertDesc* __restrict__ table,
+    const Mix1PrefillTask* __restrict__ tasks,
+    const uint16_t* __restrict__ X_f16,
+    float* __restrict__ Y_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b) {
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int STRIDE = 136;  // 128 halfs + 8 half pad (16-byte aligned, bank-conflict-free)
+    __shared__ __align__(16) uint16_t sX[BM][STRIDE];
+    __shared__ __align__(16) uint16_t sW[4][16][STRIDE];
+
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const Mix1PrefillTask tk = tasks[blockIdx.y];
+    const Mix1ExpertDesc desc = table[tk.expert];
+    const int eo = tk.offset;
+    const int m_len = tk.count;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid >> 5;  // 0..3 (each wave owns 16 rows)
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int half = lane >> 4;
+    const int wave_row_base = n0 + wave_id * 16;
+
+    // Loader mapping for sX[32][128]: 128 threads -> 16 rows x 8 threads/row, 2 passes (r0=0..15, r1=16..31)
+    const int x_row0 = tid >> 3;        // 0..15
+    const int x_row1 = x_row0 + 16;     // 16..31
+    const int x_col = (tid & 7) * 16;   // 0, 16, ..., 112
+
+    mix_f8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    mix_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int nkb = K / kBlockK;
+
+    for (int blk_k = 0; blk_k < nkb; ++blk_k) {
+        const int k0 = blk_k * kBlockK;
+        if (x_row0 < m_len) {
+            const uint16_t* src = X_f16 + static_cast<size_t>(eo + x_row0) * K + k0 + x_col;
+            *reinterpret_cast<uint4*>(&sX[x_row0][x_col])     = *reinterpret_cast<const uint4*>(src);
+            *reinterpret_cast<uint4*>(&sX[x_row0][x_col + 8]) = *reinterpret_cast<const uint4*>(src + 8);
+        } else {
+            *reinterpret_cast<uint4*>(&sX[x_row0][x_col])     = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sX[x_row0][x_col + 8]) = make_uint4(0, 0, 0, 0);
+        }
+        if (m_len > 16) {
+            if (x_row1 < m_len) {
+                const uint16_t* src = X_f16 + static_cast<size_t>(eo + x_row1) * K + k0 + x_col;
+                *reinterpret_cast<uint4*>(&sX[x_row1][x_col])     = *reinterpret_cast<const uint4*>(src);
+                *reinterpret_cast<uint4*>(&sX[x_row1][x_col + 8]) = *reinterpret_cast<const uint4*>(src + 8);
+            } else {
+                *reinterpret_cast<uint4*>(&sX[x_row1][x_col])     = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sX[x_row1][x_col + 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+
+        switch (desc.bits) {
+            case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 4: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 5: dequant_mad1_run16_to_lds<5>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            default: break;
+        }
+        __syncthreads();
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        if (m_len > 16) {
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                const mix_h16 b = mix_wmma_ld16(&sW[wave_id][sub][kk]);
+                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][kk]);
+                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][kk]);
+                const mix_h16 b = mix_wmma_ld16(&sW[wave_id][sub][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+            }
+        }
+#endif
+        __syncthreads();
+    }
+
+    const int col = wave_row_base + sub;
+    if (col < N_out) {
+        const float sc = desc.scale[col];
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int m0 = 2 * v + half;
+            if (m0 < m_len) {
+                Y_f32[static_cast<size_t>(eo + m0) * N_out + col] = acc0[v] * sc;
+            }
+            if (m_len > 16) {
+                const int m1 = 16 + 2 * v + half;
+                if (m1 < m_len) {
+                    Y_f32[static_cast<size_t>(eo + m1) * N_out + col] = acc1[v] * sc;
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void mix_bf16_gemm_small_n_f32(
+    const uint16_t* d_w_bf16,
+    const float* d_x_f32,
+    float* d_y_f32,
+    int M,
+    int N,
+    int K,
+    void* stream) {
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_bf16_gemm_small_n_kernel,
+        dim3(static_cast<unsigned>(M), static_cast<unsigned>(N)),
+        dim3(256),
+        0, s,
+        d_w_bf16, d_x_f32, d_y_f32, N, K);
+}
+
+void mix_mad1_moe_prefill_wmma_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream) {
+    if (n_tasks <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
+    hipLaunchKernelGGL(
+        mix_mad1_moe_prefill_wmma_kernel,
+        grid,
+        dim3(128),
+        0, s,
+        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b);
 }
 
 }  // namespace strata::kernels
