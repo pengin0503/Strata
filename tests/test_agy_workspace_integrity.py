@@ -2,7 +2,7 @@
 
 Automatically discovered by `tools/ci_hardware_free_all.py` (stdlib only, no GPU/ROCm
 required). Protects dual-OS invariants (Windows 11 WDDM vs. Ubuntu 24.04.5 LTS / ROCm
-10.2 KFD), rule byte caps, all 12 skills' frontmatter, Wave 1-4 supporting tooling, and
+10.2 KFD), rule byte caps, all 13 skills' frontmatter, Wave 1-5 supporting tooling, and
 local markdown links across core Antigravity docs so zero-history sessions can resume
 RX 7800 XT (`gfx1101`) work cleanly.
 """
@@ -34,6 +34,7 @@ REQUIRED_SKILLS = (
     "linux-power-cost",
     "linux-longctx",
     "linux-bottleneck-hunt",
+    "linux-day1-pipeline",
     "dead-end-audit",
     "log-result",
     "win11-build",
@@ -61,12 +62,16 @@ SUPPORTING_FILES = (
     "tools/ZERO-SPILL-AUDIT-LINUX.sh",
     "tools/TUNE-HIPBLASLT-SAFE-LINUX.sh",
     "tools/agy_bottleneck_hunter.py",
+    "tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh",
+    "tools/agy_priority_pipeline_runner.py",
+    "tools/LINUX-QUICKSTART-CLONE-AND-RUN.sh",
     "docs/NEXT_ACTION.md",
     "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md",
     "docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md",
     "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md",
     "docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md",
     "docs/WIN11_TO_LINUX_TOOL_MATRIX.md",
+    "docs/RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md",
 )
 
 AGY_LINK_CHECK_DOCS = (
@@ -77,6 +82,7 @@ AGY_LINK_CHECK_DOCS = (
     "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md",
     "docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md",
     "docs/WIN11_TO_LINUX_TOOL_MATRIX.md",
+    "docs/RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md",
 )
 
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
