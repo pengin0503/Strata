@@ -137,6 +137,44 @@ def _summarize_failure_tail(stderr: str, stdout: str, max_lines: int = 4) -> str
     return " | ".join(line.strip() for line in combined[-max_lines:] if line.strip())
 
 
+def _extract_unittest_failures(stderr: str, stdout: str, max_items: int = 20) -> list[str]:
+    """Extract FAIL/ERROR test headers and their root exception lines from unittest output."""
+    text = f"{stderr}\n{stdout}"
+    blocks = re.split(r"(?m)^={40,}\s*$", text)
+    items: list[str] = []
+    for block in blocks:
+        lines = [ln.rstrip() for ln in block.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        header = lines[0].strip()
+        if not (header.startswith("FAIL: ") or header.startswith("ERROR: ")):
+            continue
+        detail = ""
+        for ln in reversed(lines[1:]):
+            s = ln.strip()
+            if s.startswith("---") or s.startswith("Ran ") or s.startswith("FAILED"):
+                continue
+            detail = s
+            break
+        entry = f"{header} :: {detail}" if detail else header
+        items.append(entry[:300])
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def _parse_unittest_counts(stderr: str) -> dict[str, int]:
+    counts: dict[str, int] = {"tests_ran": 0, "failures": 0, "errors": 0, "skipped": 0}
+    ran_match = re.search(r"Ran\s+(\d+)\s+test", stderr)
+    if ran_match:
+        counts["tests_ran"] = int(ran_match.group(1))
+    for key in ("failures", "errors", "skipped"):
+        m = re.search(rf"\b{key}=(\d+)", stderr)
+        if m:
+            counts[key] = int(m.group(1))
+    return counts
+
+
 def run_hip_prototypes_gate(
     repo_root: Path,
     *,
@@ -939,9 +977,12 @@ def _run_tool_unittest_file_gate(
             errors=[stderr.strip() or err_code],
         )
 
-    ran_match = re.search(r"Ran\s+(\d+)\s+test", stderr)
-    tests_ran = int(ran_match.group(1)) if ran_match else 0
+    counts = _parse_unittest_counts(stderr)
+    tests_ran = counts["tests_ran"]
     ok = rc == 0
+    failed_items = [] if ok else _extract_unittest_failures(stderr, stdout)
+    tail_summary = _summarize_failure_tail(stderr, stdout)
+    failure_summary = "; ".join(failed_items[:3]) if failed_items else tail_summary
     return GateResult(
         id=gate_id,
         name=name,
@@ -955,10 +996,17 @@ def _run_tool_unittest_file_gate(
         message=(
             f"Ran {tests_ran} unittest(s) in {rel_test_path}: PASS"
             if ok
-            else f"{rel_test_path} failed (rc={rc}): {_summarize_failure_tail(stderr, stdout)}"
+            else f"{rel_test_path} failed (rc={rc}): {failure_summary}"
         ),
-        metrics={"test_file": str(test_script), "tests_ran": tests_ran},
-        errors=[] if ok else [_summarize_failure_tail(stderr, stdout)],
+        metrics={
+            "test_file": str(test_script),
+            "tests_ran": tests_ran,
+            "failures": counts["failures"],
+            "errors": counts["errors"],
+            "skipped": counts["skipped"],
+            "failed_tests": failed_items,
+        },
+        errors=[] if ok else (failed_items + [tail_summary]),
     )
 
 
@@ -1080,10 +1128,13 @@ def run_python_unittests_gate(
             errors=[stderr.strip() or err_code],
         )
 
-    # Parse unittest "Ran N tests in ..." summary from stderr
-    ran_match = re.search(r"Ran\s+(\d+)\s+test", stderr)
-    tests_ran = int(ran_match.group(1)) if ran_match else 0
+    # Parse unittest "Ran N tests in ..." summary and extract failing test names from stderr
+    counts = _parse_unittest_counts(stderr)
+    tests_ran = counts["tests_ran"]
     ok = rc == 0
+    failed_items = [] if ok else _extract_unittest_failures(stderr, stdout)
+    tail_summary = _summarize_failure_tail(stderr, stdout)
+    failure_summary = "; ".join(failed_items[:3]) if failed_items else tail_summary
     return GateResult(
         id=gate_id,
         name=name,
@@ -1097,10 +1148,17 @@ def run_python_unittests_gate(
         message=(
             f"Ran {tests_ran} Python unittest(s) across {len(test_files)} file(s): PASS"
             if ok
-            else f"Python unittests failed (rc={rc}): {_summarize_failure_tail(stderr, stdout)}"
+            else f"Python unittests failed (rc={rc}, failures={counts['failures']}, errors={counts['errors']}): {failure_summary}"
         ),
-        metrics={"test_files": len(test_files), "tests_ran": tests_ran},
-        errors=[] if ok else [_summarize_failure_tail(stderr, stdout)],
+        metrics={
+            "test_files": len(test_files),
+            "tests_ran": tests_ran,
+            "failures": counts["failures"],
+            "errors": counts["errors"],
+            "skipped": counts["skipped"],
+            "failed_tests": failed_items,
+        },
+        errors=[] if ok else (failed_items + [tail_summary]),
     )
 
 
@@ -1299,8 +1357,12 @@ def format_human_report(report: Mapping[str, Any]) -> str:
         ms = g.get("elapsed_ms", 0.0)
         lines.append(f"  [{tag:7s}] {g['id']:24s} ({ms:7.1f} ms) - {g['message']}")
         if tag == "FAIL":
-            for err in g.get("errors", [])[:3]:
+            errs = g.get("errors", [])
+            max_show = 15
+            for err in errs[:max_show]:
                 lines.append(f"            -> {err}")
+            if len(errs) > max_show:
+                lines.append(f"            -> ... (+{len(errs) - max_show} more)")
     return "\n".join(lines)
 
 
