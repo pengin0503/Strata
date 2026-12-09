@@ -210,3 +210,18 @@ chmod +x tools/*.sh
 ./tools/SERVE-RX7800XT-LINUX.sh --profile 256k-coding --host 127.0.0.1 --port 8080
 ./tools/INSTALL-SYSTEMD-USER-SERVICE.sh --profile 256k-coding --host 127.0.0.1 --port 8080 --enable
 ```
+
+## 7. Tier S/A Universal Core & Dual-OS (Win11 / Ubuntu ROCm)
+
+Qwen4-35B-A3B 向け最適化資産を 2027 年以降の次世代モデル（Gemma 5 / Qwen 5 等）へそのまま継承するための **Tier S（モデル非依存 100% 汎用）/ Tier A（アーキテクチャ系汎用）コア群** および **Win11 / Ubuntu ROCm Dual-OS 運用索引** です（全エンジンヘッダは opt-in 既定 OFF）。
+
+| 区分 | ファイル | 役割・対象 |
+|---|---|---|
+| **設計・ガバナンス** | [`docs/RX7800XT_COMMON_CORE_ARCHITECTURE.md`](docs/RX7800XT_COMMON_CORE_ARCHITECTURE.md) | Tier S / A / B 3 階層ポータビリティ基準・Stop-Line 定義 |
+| **統合ブループリント** | [`docs/RX7800XT_WORLD_COMBINATION_SYNTHESIS_R32.md`](docs/RX7800XT_WORLD_COMBINATION_SYNTHESIS_R32.md) | Round 32 最適化合成ブループリント（TurboQuant / DuoAttention / SpecVocab / MoE 先読み） |
+| **Dual-OS 移行ガイド** | [`docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md`](docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md) | Native Ubuntu 24.04.5 + ROCm 10.2.0 (KFD) vs Win11 WDDM 3.2 比較・`D:`/`K:` モデル共有移行ガイド |
+| **Tier S (L1–L5)** | [`engine/src/kernels/hip/gfx1101_fused_dequant_gemv.cuh`](engine/src/kernels/hip/gfx1101_fused_dequant_gemv.cuh) / [`gfx1101_universal_wmma_prefill.cuh`](engine/src/kernels/hip/gfx1101_universal_wmma_prefill.cuh) / [`gfx1101_kv_k8v4_hadamard.cuh`](engine/src/kernels/hip/gfx1101_kv_k8v4_hadamard.cuh) / [`gfx1101_spec_verify_smallbatch.cuh`](engine/src/kernels/hip/gfx1101_spec_verify_smallbatch.cuh) / [`win11_wddm_fixed_arena.hpp`](engine/src/platform/win11_wddm_fixed_arena.hpp) | `gfx1101` Wave32 融合 dequant-GEMV、ダブルバッファ WMMA プリフィル、汎用 `k8v4` Hadamard KV & 60-CU Split-KV、`K=2..4` 投機検証、Win11 WDDM 3.2 固定プールアリーナ |
+| **Tier A (L7–L8)** | [`engine/src/ngram/zen5_avx512_table_lookup.hpp`](engine/src/ngram/zen5_avx512_table_lookup.hpp) / [`engine/src/kernels/hip/gfx1101_hybrid_attn_traits.cuh`](engine/src/kernels/hip/gfx1101_hybrid_attn_traits.cuh) | Zen 5 AVX-512 汎用 RAM テーブル & CP-DMA、ハイブリッド Linear (GDN/Mamba-2/GLA) + Sparse (QSA/CSA2) Wave32 `v_dot4_i32_i8` トレイト |
+| **自動パッカー (L6)** | [`tools/universal_rx7800xt_packer.py`](tools/universal_rx7800xt_packer.py) | モデル非依存 `14.50 GiB` VRAM / `25.50 GiB` RAM 厳密 0-SSD 自動バジェット算出・検証 |
+| **Day-0 評価・CI (L9–L10)** | [`tools/day0_universal_eval_harness.py`](tools/day0_universal_eval_harness.py) / [`tools/verify_hip_prototypes.py`](tools/verify_hip_prototypes.py) / [`tools/ci_hardware_free_all.py`](tools/ci_hardware_free_all.py) | Day-0 KLD/Roofline/電力評価、Tier S/A/B ガバナンス検証、統一ハードウェア非依存 CI オーケストレータ |
+| **シミュレータ・ログ** | [`tools/spec_vocab_optimizer.py`](tools/spec_vocab_optimizer.py) / [`tools/ddr5_moe_prefetch_sim.py`](tools/ddr5_moe_prefetch_sim.py) / [`PROGRESS.md`](PROGRESS.md) | SpecVocab 検証コスト最適化、DDR5→VRAM MoE 先読みシミュレータ、Wave 1〜Round 33 全開発履歴 |

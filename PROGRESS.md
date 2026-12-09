@@ -417,3 +417,32 @@ Branch: `rx7800xt-opt` (unified with `origin/ink-opt/all` at `8e168a467`, remote
   - ① `wait for rings` (GPU 40 層計算): **11.31 ms (70.7%)**
   - ② `mtp` (ドラフト 1 層 × 2): **3.13 ms (19.6%)**
   - ③ `pool` (CPU MoE): **1.44 ms (9.0%)**
+
+---
+
+# Round 32 & Round 33 — Tier S/A/B Universal Core & Dual-OS Tooling (`docs/reorganize-rx7800xt-blueprint`)
+
+### 2026-12-08 / 2026-12-09 Round 32 — Tier S/A/B Universal Core 10-Lane Sprint & World-Combination Synthesis
+- **ガバナンス・設計仕様**: `docs/RX7800XT_COMMON_CORE_ARCHITECTURE.md`（Tier S/A/B 3 階層ポータビリティ基準）および `docs/RX7800XT_WORLD_COMBINATION_SYNTHESIS_R32.md` を策定。
+- **Tier S（モデル非依存 100% 汎用コア・全 opt-in 既定 OFF）**:
+  - **L1**: `engine/src/kernels/hip/gfx1101_fused_dequant_gemv.cuh`（`gfx1101` Wave32 融合 dequant-GEMV コア）
+  - **L2**: `engine/src/kernels/hip/gfx1101_universal_wmma_prefill.cuh`（汎用ダブルバッファ WMMA プリフィルコア）
+  - **L3**: `engine/src/kernels/hip/gfx1101_kv_k8v4_hadamard.cuh`（汎用 `k8v4` Hadamard KV ＆ 60-CU Split-KV コア）
+  - **L4**: `engine/src/kernels/hip/gfx1101_spec_verify_smallbatch.cuh`（Wave32 小バッチ `K=2..4` 投機検証コア）
+  - **L5**: `engine/src/platform/win11_wddm_fixed_arena.hpp`（Win11 WDDM 3.2 固定プール ゼロ再割当アリーナ）
+  - **L6**: `tools/universal_rx7800xt_packer.py` + `tools/test_universal_rx7800xt_packer.py`（モデル非依存 `14.50 GiB` VRAM / `25.50 GiB` RAM 厳密 0-SSD 自動パッカー）
+- **Tier A（アーキテクチャ系汎用コア・全 opt-in 既定 OFF）**:
+  - **L7**: `engine/src/ngram/zen5_avx512_table_lookup.hpp`（Zen 5 AVX-512 汎用 RAM テーブル ＆ CP-DMA パイプライン）
+  - **L8**: `engine/src/kernels/hip/gfx1101_hybrid_attn_traits.cuh`（ハイブリッド Linear Attention [GDN/Mamba-2/GLA] + Sparse Attention [QSA/CSA2] Wave32 `v_dot4_i32_i8` 抽象トレイト）
+  - **L9**: `tools/day0_universal_eval_harness.py` + `tools/test_day0_universal_eval_harness.py`（Day-0 モデル非依存 KLD / Roofline / 電力評価ハーネス）
+  - **L10**: `tools/verify_hip_prototypes.py`（Tier S/A/B ガバナンス検証 ＆ `.hpp` サポート追加）
+- **合成プロトタイプ・シミュレータ・CI・ランタイム堅牢化**:
+  - `tools/ci_hardware_free_all.py`（統一ハードウェア非依存 CI オーケストレータ）、`tools/spec_vocab_optimizer.py`（SpecVocab + MLSys 2026 検証コスト優先最適化）、`tools/ddr5_moe_prefetch_sim.py`（DDR5→VRAM 先読み MoE プリフェッチシミュレータ）を追加。
+  - TurboQuant (`PolarQuant+QJL` 3.5-bit KV) および DuoAttention + KVzip + LOCKS QSA の `gfx1101` HIP プロトタイプを追加。
+  - Desktop Router / `Rx7800XtDrawer`（Ultra 5-KPI・Governor UI・JA/EN ロケール）および `terminal/serve`（`thinking_budget_v2`）を配線し、`radix-prefix-cache.mjs` / `multitask-governor.mjs` / `sse-guard.mjs` / `ram-guard.mjs` / `agent_harness.py` の有界 LRU・fail-closed 堅牢化と E2E テストを完了。
+
+### 2026-12-09 Round 33 — Non-Engine CI, Dual-OS Linux ROCm Tooling, Presets, Power/Report Analyzers & Wiring Blueprint
+- **方針**: C++/HIP エンジンファイル無改変（Non-Engine 10 レーン並列スプリント）で、ハードウェア非依存 CI・Dual-OS 運用性・プリセット・電力/レポート解析・配線設計書を整備。
+- **Dual-OS 移行・比較ガイド (L9)**: `docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md` を追加（Native Ubuntu 24.04.5 + ROCm 10.2.0 / KFD vs Win11 WDDM 3.2 比較、`D:` / `K:` モデル共有・移行手順）。
+- **非エンジン運用基盤 (L1–L8 並列整備)**: ハードウェア非依存 CI 検証拡充、Linux ROCm 10.2 ツールチェーン補完、Win11/Linux サービングプリセット整理、HWiNFO64 / `rocm-smi` 電力・ベンチマークレポート解析器、および Tier S/A コアの次期エンジン配線ブループリントを整備。
+- **ドキュメント同期 (L10)**: `PROGRESS.md` への Round 32 / Round 33 追記（既存履歴の完全保持）および `README-RX7800XT.md` への Section 7「Tier S/A Universal Core & Dual-OS (Win11 / Ubuntu ROCm)」クイックリンク索引の追加を完了。
