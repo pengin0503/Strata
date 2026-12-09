@@ -2,14 +2,16 @@
 """Unified Hardware-Free CI Verification Orchestrator for RX 7800 XT (gfx1101).
 
 Single-command hardware-free CI runner that orchestrates and summarizes:
-  1. HIP prototype unified gate (`tools/verify_hip_prototypes.py --check-syntax`)
+  1. HIP & Universal Core prototype gate (`tools/verify_hip_prototypes.py --include-hpp --forbid-new-tier-b --check-syntax`, plus `--require-all-9 --enforce-tiers` under `--strict`)
   2. RDNA 3 roofline static audit (`tools/audit_rdna3_roofline.py`)
   3. 512K 0-SSD VRAM/RAM packer invariant check (`tools/vram_ram_packer_512k.py`)
   4. Sub-200B Frontier Pareto quality gate (`tools/frontier_200b_benchmark_gate.py`)
   5. Speculative CurveK/SAM invariant check (`tools/spec_curvek_sam.py`)
   6. Untouched directory check (`engine/src/split/`, `engine/src/inkling2/`)
-  7. Optional full Python unittest suite (`tests/test_*.py`, skipped with `--quick`)
-  8. Optional full Node ESM test suite (`tests/*.test.mjs`, skipped with `--quick`)
+  7. Universal RX 7800 XT packer unittests (`tools/test_universal_rx7800xt_packer.py`)
+  8. Day-0 universal eval harness unittests (`tools/test_day0_universal_eval_harness.py`)
+  9. Optional full Python unittest suite (`tests/test_*.py`, skipped with `--quick`)
+  10. Optional full Node ESM test suite (`tests/*.test.mjs`, skipped with `--quick`)
 
 Exit codes:
   0 - All executed gates passed (and no required gate was missing or failed).
@@ -153,11 +155,13 @@ def run_hip_prototypes_gate(
         str(script),
         "--dir",
         str(proto_dir),
+        "--include-hpp",
+        "--forbid-new-tier-b",
         "--check-syntax",
         "--json",
     ]
     if strict:
-        cmd.append("--require-all-9")
+        cmd.extend(["--require-all-9", "--enforce-tiers"])
 
     rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(
         cmd, cwd=repo_root, timeout_sec=timeout_sec
@@ -200,6 +204,17 @@ def run_hip_prototypes_gate(
     p1 = int(payload.get("p1_findings", 0))
     p2 = int(payload.get("p2_findings", 0))
     status_str = str(payload.get("status", "FAIL"))
+    raw_tier_counts = payload.get("tier_counts")
+    tier_counts: dict[str, int] = (
+        {
+            "S": int(raw_tier_counts.get("S", 0)),
+            "A": int(raw_tier_counts.get("A", 0)),
+            "B": int(raw_tier_counts.get("B", 0)),
+            "UNSPECIFIED": int(raw_tier_counts.get("UNSPECIFIED", 0)),
+        }
+        if isinstance(raw_tier_counts, Mapping)
+        else {}
+    )
 
     errors: list[str] = []
     if rc != 0:
@@ -216,6 +231,11 @@ def run_hip_prototypes_gate(
         if isinstance(dv, Mapping):
             errors.append(f"{dv.get('code', 'DIR_ERR')}: {dv.get('message', '')}")
 
+    tier_suffix = (
+        f", tiers=S:{tier_counts['S']}/A:{tier_counts['A']}/B:{tier_counts['B']}"
+        if tier_counts
+        else ""
+    )
     ok = len(errors) == 0
     return GateResult(
         id=gate_id,
@@ -229,7 +249,7 @@ def run_hip_prototypes_gate(
         command=cmd,
         message=(
             f"{passed_files}/{files_checked} prototypes PASS "
-            f"(P0={p0}, P1={p1}, P2={p2}, syntax=ON)"
+            f"(P0={p0}, P1={p1}, P2={p2}{tier_suffix}, syntax=ON)"
             if ok
             else "; ".join(errors[:3])
         ),
@@ -240,6 +260,10 @@ def run_hip_prototypes_gate(
             "p0_findings": p0,
             "p1_findings": p1,
             "p2_findings": p2,
+            "tier_counts": tier_counts,
+            "include_hpp": bool(payload.get("include_hpp", True)),
+            "forbid_new_tier_b": bool(payload.get("forbid_new_tier_b", True)),
+            "enforce_tiers": bool(payload.get("enforce_tiers", strict)),
             "check_syntax": bool(payload.get("check_syntax", False)),
         },
         errors=errors,
@@ -844,6 +868,132 @@ def run_untouched_dirs_gate(
     )
 
 
+def _run_tool_unittest_file_gate(
+    repo_root: Path,
+    *,
+    gate_id: str,
+    name: str,
+    rel_test_path: str,
+    strict: bool = False,
+    timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC,
+) -> GateResult:
+    """Run a single hardware-free unittest file under `tools/`, skipping in non-strict mode if absent."""
+    test_script = repo_root / rel_test_path
+    if not test_script.is_file():
+        if strict:
+            msg = f"Required test script not found: {test_script}"
+            return GateResult(
+                id=gate_id,
+                name=name,
+                required=True,
+                status="FAIL",
+                ok=False,
+                error_code="MISSING_TEST_SUITE",
+                returncode=1,
+                elapsed_ms=0.0,
+                command=[],
+                message=msg,
+                metrics={"test_file": str(test_script), "tests_ran": 0},
+                errors=[msg],
+            )
+        return GateResult(
+            id=gate_id,
+            name=name,
+            required=False,
+            status="SKIPPED",
+            ok=True,
+            error_code=None,
+            returncode=0,
+            elapsed_ms=0.0,
+            command=[],
+            message=f"Test script not found (skipped in non-strict mode): {rel_test_path}",
+            metrics={"test_file": str(test_script), "tests_ran": 0, "skipped_reason": "absent"},
+        )
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        str(test_script.parent),
+        "-p",
+        test_script.name,
+    ]
+    rc, stdout, stderr, elapsed_ms, err_code = _run_subprocess(
+        cmd, cwd=repo_root, timeout_sec=timeout_sec
+    )
+    if err_code is not None:
+        return GateResult(
+            id=gate_id,
+            name=name,
+            required=True,
+            status="FAIL",
+            ok=False,
+            error_code=err_code,
+            returncode=rc,
+            elapsed_ms=elapsed_ms,
+            command=cmd,
+            message=f"Execution failed ({err_code}): {stderr.strip()}",
+            metrics={"test_file": str(test_script), "tests_ran": 0},
+            errors=[stderr.strip() or err_code],
+        )
+
+    ran_match = re.search(r"Ran\s+(\d+)\s+test", stderr)
+    tests_ran = int(ran_match.group(1)) if ran_match else 0
+    ok = rc == 0
+    return GateResult(
+        id=gate_id,
+        name=name,
+        required=True,
+        status="PASS" if ok else "FAIL",
+        ok=ok,
+        error_code=None if ok else "NONZERO_EXIT",
+        returncode=rc,
+        elapsed_ms=elapsed_ms,
+        command=cmd,
+        message=(
+            f"Ran {tests_ran} unittest(s) in {rel_test_path}: PASS"
+            if ok
+            else f"{rel_test_path} failed (rc={rc}): {_summarize_failure_tail(stderr, stdout)}"
+        ),
+        metrics={"test_file": str(test_script), "tests_ran": tests_ran},
+        errors=[] if ok else [_summarize_failure_tail(stderr, stdout)],
+    )
+
+
+def run_universal_packer_tests_gate(
+    repo_root: Path,
+    *,
+    strict: bool = False,
+    timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC,
+) -> GateResult:
+    return _run_tool_unittest_file_gate(
+        repo_root,
+        gate_id="universal_packer_tests",
+        name="Universal RX 7800 XT Packer Unittests",
+        rel_test_path="tools/test_universal_rx7800xt_packer.py",
+        strict=strict,
+        timeout_sec=timeout_sec,
+    )
+
+
+def run_day0_eval_harness_tests_gate(
+    repo_root: Path,
+    *,
+    strict: bool = False,
+    timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC,
+) -> GateResult:
+    return _run_tool_unittest_file_gate(
+        repo_root,
+        gate_id="day0_eval_harness_tests",
+        name="Day-0 Universal Eval Harness Unittests",
+        rel_test_path="tools/test_day0_universal_eval_harness.py",
+        strict=strict,
+        timeout_sec=timeout_sec,
+    )
+
+
 def run_python_unittests_gate(
     repo_root: Path,
     *,
@@ -1089,6 +1239,10 @@ def run_all_gates(
         run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
         run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
         run_untouched_dirs_gate(resolved_root, strict=strict),
+        run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec),
+        run_day0_eval_harness_tests_gate(
+            resolved_root, strict=strict, timeout_sec=gate_timeout_sec
+        ),
         run_python_unittests_gate(
             resolved_root, quick=quick, strict=strict, timeout_sec=test_timeout_sec
         ),
@@ -1143,11 +1297,17 @@ def format_human_report(report: Mapping[str, Any]) -> str:
     for g in report.get("gates", []):
         tag = g["status"]
         ms = g.get("elapsed_ms", 0.0)
-        lines.append(f"  [{tag:7s}] {g['id']:22s} ({ms:7.1f} ms) - {g['message']}")
+        lines.append(f"  [{tag:7s}] {g['id']:24s} ({ms:7.1f} ms) - {g['message']}")
         if tag == "FAIL":
             for err in g.get("errors", [])[:3]:
                 lines.append(f"            -> {err}")
     return "\n".join(lines)
+
+
+def _write_json_out(path: Path, report: Mapping[str, Any]) -> None:
+    """Persist structured JSON CI report to `path`, creating parent directories if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1169,6 +1329,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON summary",
     )
     parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write the structured JSON CI report to PATH",
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         help="Skip full Python unittest and Node ESM test suites",
@@ -1176,7 +1342,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Enable strict enforcement (require all 9 HIP prototypes, fail on P1, require dominate-all)",
+        help=(
+            "Enable strict enforcement (require all 9 HIP prototypes, enforce Tier S/A/B "
+            "metadata, fail on P1, require dominate-all, require Round 32 tool unittests)"
+        ),
     )
     return parser
 
@@ -1198,6 +1367,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "gates": [],
             "error": f"Repository root does not exist or is not a directory: {repo_root}",
         }
+        if args.json_out is not None:
+            _write_json_out(args.json_out, err_report)
         if args.as_json:
             print(json.dumps(err_report, indent=2))
         else:
@@ -1205,6 +1376,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     report = run_all_gates(repo_root, quick=args.quick, strict=args.strict)
+    if args.json_out is not None:
+        _write_json_out(args.json_out, report)
     if args.as_json:
         print(json.dumps(report, indent=2))
     else:
