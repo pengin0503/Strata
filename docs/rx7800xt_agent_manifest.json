@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.7.0",
+  "schema_version": "1.8.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -72,6 +72,8 @@
     "k8v4_256k_gib": 1.92
   },
   "agy_pack": {
+    "external_context_hub": "docs/agy/EXTERNAL_CONTEXT_HUB.md",
+    "session_external_context": "docs/agy/SESSION_EXTERNAL_CONTEXT.md",
     "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "external_candidates_2026_12_10": "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
     "priority_1_4_2_details": "docs/agy/PRIORITY_1_4_2_IMPLEMENTATION_DETAILS.md",
@@ -91,8 +93,19 @@
     "tauri_and_cli_launch_map": "docs/agy/TAURI_AND_CLI_LAUNCH_MAP.md",
     "desktop_and_serve_wiring": "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md"
   },
+  "pc_recorded_external_contexts": [
+    "docs/MIX1_OPT_LOG.md",
+    "docs/AGY_LAST_HANDOFF.md",
+    "docs/NEXT_ACTION.md",
+    "docs/RX7800XT_MEASURED_LEDGER.md",
+    "PROGRESS.md",
+    "docs/RESEARCH_RUNS.md",
+    "docs/TERMINAL_TELEMETRY_FIELDS.md"
+  ],
   "ssot_entry_docs": [
     "docs/rx7800xt_agent_manifest.json",
+    "docs/agy/EXTERNAL_CONTEXT_HUB.md",
+    "docs/agy/SESSION_EXTERNAL_CONTEXT.md",
     "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
     "docs/agy/PRIORITY_1_4_2_IMPLEMENTATION_DETAILS.md",

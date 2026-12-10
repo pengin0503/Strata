@@ -1,7 +1,8 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "updated_at": "2026-12-10",
-  "purpose": "Complete machine-readable registry of every measurable metric, probe, profiler, and telemetry hook already present in strata-RX7800XT for agy (Neon).",
+  "purpose": "Complete machine-readable registry of 12 measurable metric domains (M1-M12) covering speed, quality, cache hit, speculative decoding, 0-SSD, power/cost, ISA/roofline, serve/UI, LoRA A/B, gfx1101 hardware counters, CPU/PLE bus, and long-context scaling.",
+  "telemetry_field_spec": "docs/TERMINAL_TELEMETRY_FIELDS.md",
   "domains": [
     {
       "id": "M1_THROUGHPUT_AND_LATENCY",
@@ -199,11 +200,83 @@
       "repo_implementations": [
         "terminal/serve/prometheus.py",
         "terminal/serve/telemetry.py",
+        "docs/TERMINAL_TELEMETRY_FIELDS.md",
         "terminal/serve/test_prometheus.py",
         "terminal/serve/test_parallel.py",
         "terminal/serve/test_abort_sync.py",
         "tests/store-raf-flush.test.mjs",
         "app/desktop/scripts/ui-flows.mjs"
+      ]
+    },
+    {
+      "id": "M9_LORA_AB_QUALITY_AND_OVERHEAD",
+      "name": "LoRA Adapter A/B (Quality Gain, Japanese Fluency, VRAM & Speed Overhead)",
+      "metrics": [
+        "lora_adapter_id",
+        "lora_rank",
+        "lora_scale",
+        "lora_vram_overhead_mib",
+        "lora_decode_overhead_pct",
+        "lora_prefill_overhead_pct",
+        "lora_delta_kld_vs_base",
+        "lora_ja_fluency_score",
+        "lora_instruction_follow_score"
+      ],
+      "design_ref": "docs/agy/LORA_ON_MIX_S_DESIGN_NOTES.md",
+      "notes": "Compare base mix-s vs base+LoRA under identical seed/prompt/context; track net quality gain against speed/VRAM cost."
+    },
+    {
+      "id": "M10_GPU_MEMORY_HIERARCHY_AND_STALLS",
+      "name": "gfx1101 Hardware Counters (L1/L2/MALL Hit Rate, VALU/WMMA Util, LDS Bank Conflicts, GDDR6 BW, Launch Gap)",
+      "metrics": [
+        "l2_hit_rate_pct",
+        "mall_64mb_hit_rate_pct",
+        "gddr6_effective_bw_gbs",
+        "valu_wmma_busy_pct",
+        "lds_bank_conflict_pct",
+        "inter_kernel_launch_gap_us"
+      ],
+      "probe_tools": [
+        "rocprofv3 / rocprof (ROCm 10.2 hardware counters)",
+        "/opt/rocm/llvm/bin/llvm-objdump -d --mcpu=gfx1101",
+        "tools/audit_rdna3_roofline.py"
+      ],
+      "reference_ceilings": {
+        "gddr6_theoretical_bw_gbs": 624.0,
+        "l2_mib": 4,
+        "mall_mib": 64
+      }
+    },
+    {
+      "id": "M11_CPU_HOST_AND_PLE_BUS_BOTTLENECK",
+      "name": "Host CPU (Ryzen 7 9700X) + DDR5-5600 PLE Bus & Tokenizer Overhead",
+      "metrics": [
+        "ple_ram_bw_gbs",
+        "pcie_h2d_d2h_time_ms",
+        "tokenizer_detok_cpu_ms",
+        "hugepage_2m_hit_rate_pct",
+        "cpu_thread_contention_pct"
+      ],
+      "probe_tools": [
+        "/proc/meminfo (AnonHugePages / HugePages)",
+        "perf stat / pidstat",
+        "terminal/serve/cpu_affinity.py",
+        "terminal/serve/test_detok.py"
+      ]
+    },
+    {
+      "id": "M12_LONGCTX_SCALING_AND_MULTI_TURN_STATE",
+      "name": "Context Scaling Curve (4K->256K), Dynamic ubatch & Multi-Turn RESUME n Reuse",
+      "metrics": [
+        "ctx_scaling_points_tok_s",
+        "dynamic_ubatch_selected",
+        "resume_strict_prefix_hit_rate_pct",
+        "gdn_state_drift_l2"
+      ],
+      "probe_tools": [
+        "bash tools/LINUX-LONGCTX-NEEDLE-BENCH.sh",
+        "engine/src/prefill/gdn_rec_parity.cu",
+        "engine/src/prefill/qsa_nr_parity.cu"
       ]
     }
   ]

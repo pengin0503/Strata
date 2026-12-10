@@ -1,7 +1,7 @@
 {
-  "schema_version": "1.2.0",
+  "schema_version": "1.3.0",
   "updated_at": "2026-12-10",
-  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs aligned 1-to-1 with docs/agy/METRICS_AND_PROBES_REGISTRY.json (M1-M8).",
+  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs aligned 1-to-1 with docs/agy/METRICS_AND_PROBES_REGISTRY.json (M1-M12).",
   "required_fields": [
     "run_id",
     "timestamp_iso",
@@ -52,6 +52,37 @@
       "wg_per_cu_min": 2.0,
       "gdn_launch_count": 39,
       "prometheus_endpoint_ok": true
+    },
+    "lora_ab": {
+      "enabled": false,
+      "lora_adapter_id": null,
+      "lora_rank": 0,
+      "lora_scale": 0.0,
+      "lora_vram_overhead_mib": 0.0,
+      "lora_decode_overhead_pct": 0.0,
+      "lora_prefill_overhead_pct": 0.0,
+      "lora_delta_kld_vs_base": null,
+      "lora_ja_fluency_score": null,
+      "lora_instruction_follow_score": null
+    },
+    "gpu_hw_counters": {
+      "l2_hit_rate_pct": null,
+      "mall_64mb_hit_rate_pct": null,
+      "gddr6_effective_bw_gbs": null,
+      "valu_wmma_busy_pct": null,
+      "lds_bank_conflict_pct": null,
+      "inter_kernel_launch_gap_us": null
+    },
+    "host_ple_metrics": {
+      "ple_ram_bw_gbs": null,
+      "pcie_h2d_d2h_time_ms": null,
+      "tokenizer_detok_cpu_ms": null,
+      "hugepage_2m_hit_rate_pct": null
+    },
+    "longctx_scaling": {
+      "dynamic_ubatch_selected": 1024,
+      "resume_strict_prefix_hit_rate_pct": null,
+      "gdn_state_drift_l2": null
     },
     "invariants": {
       "pswpin_delta": 0,
