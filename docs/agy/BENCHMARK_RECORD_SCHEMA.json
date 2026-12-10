@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.4.0",
+  "schema_version": "1.4.1",
   "updated_at": "2026-12-10",
   "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs aligned 1-to-1 with docs/agy/METRICS_AND_PROBES_REGISTRY.json (M1-M16) with explicit overhead_tier isolation.",
   "required_fields": [
@@ -56,10 +56,10 @@
     },
     "lora_ab": {
       "enabled": true,
-      "lora_adapter_id": "existing_ja_improvement_lora",
+      "lora_adapter_id": "os_software_heretic_v2_ja_fix_lora",
       "lora_rank": 16,
       "lora_scale": 1.0,
-      "lora_vram_overhead_mib": 0.0,
+      "lora_vram_overhead_mib": 240.2,
       "lora_decode_overhead_pct": 0.0,
       "lora_prefill_overhead_pct": 0.0,
       "lora_delta_kld_vs_base": null,
@@ -97,7 +97,7 @@
       "vram_kv_cache_mib": 123,
       "vram_prefill_scratch_peak_mib": 980,
       "vram_decode_scratch_peak_mib": 210,
-      "vram_lora_mib": 64,
+      "vram_lora_mib": 240,
       "vram_headroom_to_os_cap_mib": 728,
       "hipmalloc_stall_count": 0,
       "allocator_fragmentation_pct": 1.2

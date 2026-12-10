@@ -1,20 +1,24 @@
 {
-  "schema_version": "2.1.0",
+  "schema_version": "2.2.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
   "open_pr": {
     "number": 25,
     "branch": "feat/phase-c-stage4-hardware-free",
-    "head_sha": "67092d4c63e3e59eda3af8b7b6da3adb2b4e59b6",
-    "status": "ci_green_ready_for_merge",
+    "head_sha": "60e7b43f66454e0f9fe84b638dd6c3b0c616d6ae",
+    "status": "adversarial_review_fixes_pushed_ci_pending",
     "adds_or_updates": [
       "app/host/src/lib/mixServeDesktopBridge.mjs",
       "app/host/src/lib/mixServeDesktopBridge.d.mts",
+      "app/host/src/lib/mixServeDesktopBridge.d.ts",
       "app/host/src/components/rx7800xt/Rx7800XtMixDesktopBar.tsx",
       "app/host/src/components/rx7800xt/Rx7800XtThinkingPanel.tsx",
       "app/host/src/components/rx7800xt/Rx7800XtContextRing.tsx",
-      "app/host/src/lib/store.ts",
+      "app/host/tests/mix-serve-desktop-bridge.test.mjs",
+      "terminal/serve/mix_serve_adapter.py",
+      "tools/BENCH-PHASE-C-WAVE8-11-LINUX.sh",
+      "tools/phase_c_gate_checker.py",
       "tests/test_mix_serve_adapter.py",
       "tests/test_phase_c_wave8_11_gates.py",
       "tests/test_mix_serve_desktop_parity.py"
@@ -65,6 +69,8 @@
     ]
   },
   "verified_baselines": {
+    "mix_s_vram_weights_gib": 12.437,
+    "ple_q5_1_ram_gib": 14.31,
     "mix_s_decode_code_tok_s": 136.15,
     "mix_s_decode_ja_tok_s": 97.41,
     "mix_s_prefill_16k_tok_s": 1788.6,
@@ -75,6 +81,8 @@
   "agy_pack": {
     "user_operating_preferences": "docs/agy/USER_OPERATING_PREFERENCES.json",
     "multi_model_budget_matrix": "docs/agy/MULTI_MODEL_BUDGET_MATRIX.md",
+    "mix_s_1m_hybrid_kv_design": "docs/agy/MIX_S_1M_HYBRID_KV_DESIGN.md",
+    "lora_selection_and_ab_policy": "docs/agy/LORA_SELECTION_AND_AB_POLICY.md",
     "external_context_hub": "docs/agy/EXTERNAL_CONTEXT_HUB.md",
     "session_external_context": "docs/agy/SESSION_EXTERNAL_CONTEXT.md",
     "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
@@ -117,6 +125,8 @@
     "docs/rx7800xt_agent_manifest.json",
     "docs/agy/USER_OPERATING_PREFERENCES.json",
     "docs/agy/MULTI_MODEL_BUDGET_MATRIX.md",
+    "docs/agy/MIX_S_1M_HYBRID_KV_DESIGN.md",
+    "docs/agy/LORA_SELECTION_AND_AB_POLICY.md",
     "docs/agy/EXTERNAL_CONTEXT_HUB.md",
     "docs/agy/SESSION_EXTERNAL_CONTEXT.md",
     "docs/agy/LIVE_STATE_SNAPSHOT.json",
@@ -363,6 +373,7 @@
       "engine/src/tp/",
       "engine/src/ling32/",
       "engine/src/image/",
+      "engine/src/quant/arm/",
       "engine/src/core/nv_defaults.cpp",
       "terminal/strata_control/intel_*.py",
       "terminal/strata_control/mac_fit.py",

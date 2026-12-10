@@ -7,27 +7,28 @@
 
 ## 1. PR #25（`feat/phase-c-stage4-hardware-free`）で配線済みの範囲
 
-PR #25（HEAD `67092d4c`）マージ後、以下はすでに実装・CI パス済み：
+PR #25（最新 HEAD `60e7b43f`）マージ後、以下はすでに実装・テスト済み（`app/host/src/lib/store.ts` は PR #25 では未改変のため、イベント受信配線は §2 で実施）：
 
 | レイヤ | ファイル | 実装済み内容 |
 | --- | --- | --- |
-| **Bridge / 永続化** | `app/host/src/lib/mixServeDesktopBridge.mjs`（+ `.d.mts`） | Ubuntu 既定 OS プロファイル、思考上限スライダー（`256–4096 step 128`）・温度スライダー（`0.00–1.20 step 0.05`）・`+512`/`2x` 延長、`alwaysShowMixBar` 永続化、前回モデル保存（`saveLastLoadedModel` / `loadLastLoadedModel` / `clearLastLoadedModel`） |
-| **入力欄バー** | `app/host/src/components/rx7800xt/Rx7800XtMixDesktopBar.tsx` | 入力欄上部に展開される設定バー、トグルボタン（`Rx7800XtMixBarToggleButton`）、再ロードトリガー |
+| **Bridge / 永続化** | `app/host/src/lib/mixServeDesktopBridge.mjs`（+ `.d.mts` / `.d.ts`） | Ubuntu 既定 OS プロファイル、`mix-s` 実測重み `12.437 GiB` 基準の VRAM 予算、思考上限スライダー（`256–4096 step 128`）・温度スライダー（`0.00–1.20 step 0.05`）・`+512`/`2x` 延長、`alwaysShowMixBar` 永続化、前回モデル保存（`saveLastLoadedModel` / `loadLastLoadedModel` / `clearLastLoadedModel`） |
+| **入力欄バー** | `app/host/src/components/rx7800xt/Rx7800XtMixDesktopBar.tsx` | 入力欄上部に展開される設定バー、トグルボタン（`Rx7800XtMixBarToggleButton`）、再ロードトリガー（`onApplyConfig` は `useRef` 経由で再描画ループ防止済み） |
 | **思考パネル** | `app/host/src/components/rx7800xt/Rx7800XtThinkingPanel.tsx` | 折りたたみ可能な `<think>` パネル、ライブ思考トークン数、`+512`/`2x` 延長アクション |
-| **送信ボタン横マウント** | `app/host/src/components/rx7800xt/Rx7800XtContextRing.tsx` | `ComposerControls.tsx` 経由で `DictationControl` / 送信ボタン横にすでにマウント済み。`Rx7800XtMixBarToggleButton` と `Rx7800XtMixDesktopBar` を内包 |
-| **状態同期** | `app/host/src/lib/store.ts` | `mixServeDesktopBridge` からの設定オーバーライドをストアへ同期 |
+| **送信ボタン横マウント** | `app/host/src/components/rx7800xt/Rx7800XtContextRing.tsx` | `ComposerControls.tsx` 経由で `DictationControl` / 送信ボタン横にすでにマウント済み。`Rx7800XtMixBarToggleButton` と `Rx7800XtMixDesktopBar` を内包し、`strata:rx7800xt-mix-config` / `strata:rx7800xt-reload-model` カスタムイベントを送出 |
+| **`--serve` アダプタ & ゲートツール** | `terminal/serve/mix_serve_adapter.py`, `tools/phase_c_gate_checker.py`, `tools/BENCH-PHASE-C-WAVE8-11-LINUX.sh` | `strata-mix --serve` 起動計画・動的 prefill chunk、`pgmajfault_delta == 0` 含む 0-SSD ゲート、OS プロファイル別名解決、Q5_1 PLE 既定ベンチスクリプト、単体・パリティテスト群 |
 
 ---
 
 ## 2. 残りの Ubuntu Desktop 最終接続（3 箇所）
 
-### 2.1 前回ロードしたモデルの自動記憶＆再ロード受信
+### 2.1 前回ロードしたモデルの自動記憶＆再ロード受信（+ `store.ts` リスナ接続）
 - **対象ファイル**:
   - `app/host/src/components/NativeModels.tsx`（49 KB — モデル選択画面からのロード起点）
   - `app/host/src/components/ChatModelPicker.tsx`（12 KB — チャット画面ピッカーからの切替起点）
+  - `app/host/src/lib/store.ts`（150 KB — `strata:rx7800xt-mix-config` / `strata:rx7800xt-reload-model` 受信先）
   - `app/host/src/screens/Models.tsx`（10 KB） / `app/host/src/screens/ModelRun.tsx`（40 KB）
 - **接続仕様**:
-  1. モデルロード成功時に `saveLastLoadedModel({ modelPath, modelId, displayName, quant, loadedAt })` を呼び出して永続化する。
+  1. モデルロード成功時に `saveLastLoadedModel({ path, name, plePath, format, loadedAt })` を呼び出して永続化する。
   2. アプリ起動時または再ロードボタン押下時に `loadLastLoadedModel()` を参照し、毎回ファイル選択ダイアログを開かずワンクリックで再ロードできるようにする（存在しないパスなら静かにクリアしてモデル選択画面へフォールバック）。
 
 ### 2.2 `<think>` 折りたたみパネルの実メッセージ表示への接続

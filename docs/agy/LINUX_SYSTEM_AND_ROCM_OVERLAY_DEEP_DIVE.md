@@ -1,12 +1,12 @@
 # Linux（Ubuntu 24.04.5 LTS）固有最適化 & ROCm 10.2 プロセス限定オーバーレイ深掘りガイド
 
 - **最終更新**: `2026-12-10`
-- **対象構成**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB) + Ryzen 7 9700X (8C/16T 単一 CCD, 32 MiB L3, 内蔵 iGPU) + 32 GB DDR5-5600 + Ubuntu 24.04.5 LTS + apt ROCm 10.2
-- **ユーザー運用境界（`docs/agy/USER_OPERATING_PREFERENCES.json` 準拠）**:
+- **対象構成**: AMD Radeon RX 7800 XT (`gfx1101`, 16 GiB, 実測安定済 `1050 mV` 低電圧) + Ryzen 7 9700X (8C/16T 単一 CCD, 32 MiB L3, 内蔵 iGPU) + 32 GB DDR5-5600 + Ubuntu 24.04.5 LTS + apt ROCm 10.2
+- **ユーザー運用境界（`docs/agy/USER_OPERATING_PREFERENCES.json` v1.2.0 準拠）**:
   - システム `/opt/rocm` やカーネルドライバ（`amdgpu.ko`）は改変しない。
-  - **Ubuntu 標準基準は Display（安全天井 `14,848 MiB`）**。BIOS/ケーブル変更を伴う iGPU Headless 切替は起動時に自動設定できない限り実施しない。
+  - **Ubuntu 標準基準は Display（安全天井 `14,848 MiB`）**。複雑な BIOS チューニングは避けつつ、**マザーボード／9700X iGPU 側へのシンプルなケーブル差し替えによる Headless 化（`+512 MiB` → 安全天井 `15,360 MiB`）は許容**。
   - **`0-SSD`** は `mix-s` 等の収まるモデルでは厳守し、物理的に不可能な超巨大モデルでは無理に固執せず許容する。
-  - **GPU 電力・電圧変更は保守的に運用**（危険な低電圧・OC・`ppfeaturemask` 手動編集は避け、終了時に自動復元される標準 `COMPUTE` プロファイル程度にとどめる）。
+  - **GPU 電力・電圧変更は安全範囲で運用**: すでに安定実績のある **`1050 mV` 低電圧設定は維持**し、それ以上の低電圧化や過度な OC は避ける。推論時プロファイルは終了時に自動復元される標準 `COMPUTE` プロファイルにとどめる。
 
 ## 1. ROCm 10.2 ユーザー空間オーバーレイ深掘り（推論プロセス限定）
 
@@ -52,5 +52,9 @@ STRATA_HIPBLASLT_TUNING="$HOME/strata-rocm-overlay/gfx1101-hipblaslt.txt" \
 - **`amd_pstate=active` + `EPP=performance`（推論中のみ）**: トークン毎の HIP ディスパッチやデトークナイズ時の CPU クロック立ち上がりジッタを排除（終了時に `balance_performance` へ自動復元）。
 - **物理コアピン留め（`taskset`）+ `nice -n -10`**: 単一 CCD（全 8 コアで 32 MiB L3 共有）の物理コアへディスパッチ・PLE 読出しを配置し、SMT 競合やデスクトップ常駐ノイズを隔離。
 
-### 2.4 GPU 電力プロファイル（安全範囲のみ・危険な OC/低電圧は非実施）
-- **標準 `COMPUTE` プロファイル（`pp_power_profile_mode = 5`）のみ起動時 A/B**: 終了時に `trap` で必ず `0` + `auto` へ自動復元する安全な範囲に限定。`amdgpu.ppfeaturemask=0xffffffff` を用いた低電圧・手動周波数カーブ編集は不安定化リスクがあるため行わない。
+### 2.4 VRAM +512 MiB 解放（シンプルなケーブル差し替え iGPU Headless・任意）
+- **マザーボード／9700X iGPU へのケーブル差し替え**: 複雑な BIOS チューニングは不要な範囲で、画面出力を iGPU へ逃がすと RX 7800 XT の VRAM 安全天井が `14,848 -> 15,360 MiB`（上限 `15,872 MiB`）へ `+512 MiB` 拡大し、`256K` `k8v4`（`chunk=256`）が 512 MiB 安全マージン内に収まる（`tools/DETECT-GFX1101-HEADLESS-LINUX.sh` で自動判定）。
+
+### 2.5 GPU 電力プロファイル（実測安定 `1050 mV` 維持・危険な追加低電圧/OC は非実施）
+- **既存の安定低電圧 `1050 mV` を維持**: この個体の RX 7800 XT で安定確認済みの `1050 mV` を下回る追加低電圧化や過度な OC は行わない。
+- **標準 `COMPUTE` プロファイル（`pp_power_profile_mode = 5`）のみ起動時 A/B**: 終了時に `trap` で必ず `0` + `auto` へ自動復元する安全な範囲に限定する。

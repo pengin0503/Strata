@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "updated_at": "2026-12-10",
   "purpose": "Explicit practical operating boundaries confirmed directly by the user so agy (Neon) aligns optimization tradeoffs with real-world usage without wasting effort.",
   "autonomy": {
@@ -29,12 +29,16 @@
     ]
   },
   "lora_policy": {
-    "current_state": "existing_japanese_improvement_lora_in_use",
+    "policy_ref": "docs/agy/LORA_SELECTION_AND_AB_POLICY.md",
+    "primary_adapter": "OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA (heretic-v2/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf, 240.2 MB)",
+    "retired_adapter": "LPFchan/Qwen4-35B-A3B-abliterated-lora (do NOT stack with OS-Software integrated LoRA)",
+    "speed_fallback": "lilcheaty/Qwen4-35B-A3B-Uncensored-Control-Vector-GGUF (321 KB, ~0% speed overhead if LoRA drops below 100 tok/s gate)",
+    "speed_gate_tok_s": 100.0,
     "new_lora_training_planned": false,
-    "focus": "M9 A/B measurement of base mix-s vs base+existing JA LoRA (quality, fluency, side effects, VRAM/speed overhead)."
+    "focus": "M9 A/B measurement of base mix-s vs OS-Software integrated Heretic-v2-Japanese-Fix LoRA (and lilcheaty Control Vector fallback if decode < 100 tok/s)."
   },
   "future_model_targets": [
-    "Qwen4-35B-A3B-mix-s (primary daily driver, 100% VRAM + Q5_1 PLE RAM, strict 0-SSD)",
+    "Qwen4-35B-A3B-mix-s (primary daily driver, 100% VRAM + Q5_1 PLE RAM, strict 0-SSD, 256K/1M hybrid KV roadmap)",
     "Future Qwen4-Flash (MoE hybrid VRAM+DDR5 RAM target; 0-SSD if total <= ~40-44 GiB, pragmatic NVMe fallback if larger)",
     "27B Dense class (viable only if quantized to ~3.2-3.5 bpw / <= 12.2 GiB to stay 100% VRAM-resident)"
   ],
