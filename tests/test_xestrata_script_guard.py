@@ -6,12 +6,12 @@ ported from MistVVK/XeStrata (tag xe0.2.23-3, HEAD 4fab388)."""
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
+import unittest
 from pathlib import Path
-from typing import Iterator
-
-import pytest
+from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = REPO_ROOT / "engine" / "include"
@@ -421,16 +421,62 @@ int main(int argc, char** argv) {
 """
 
 
-@pytest.fixture(scope="module")
-def compiled_asan_binary() -> Iterator[tuple[Path, Path]]:
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="xestrata_script_guard_") as td:
-        tmp_path = Path(td)
-        src_path = tmp_path / "test_script_guard.cpp"
-        bin_path = tmp_path / "test_script_guard"
+
+def _compiler_supports_sanitizers(gpp: Optional[str]) -> bool:
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory(prefix="strata_san_probe_") as td:
+        ext = ".exe" if os.name == "nt" else ""
+        src = Path(td) / "probe.cpp"
+        binary = Path(td) / f"probe{ext}"
+        src.write_text("int main() { return 0; }\n", encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                str(src),
+                "-o",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
+
+
+class TestXeStrataScriptGuard(unittest.TestCase):
+    gpp: Optional[str] = None
+    san_ok: bool = False
+    temp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+    bin_path: Optional[Path] = None
+    tmp_path: Optional[Path] = None
+    compile_proc: Optional[subprocess.CompletedProcess[str]] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        if not cls.gpp:
+            return
+        cls.san_ok = _compiler_supports_sanitizers(cls.gpp)
+        if not cls.san_ok:
+            return
+        cls.temp_dir = tempfile.TemporaryDirectory(prefix="xestrata_script_guard_")
+        cls.tmp_path = Path(cls.temp_dir.name)
+        ext = ".exe" if os.name == "nt" else ""
+        src_path = cls.tmp_path / "test_script_guard.cpp"
+        cls.bin_path = cls.tmp_path / f"test_script_guard{ext}"
         src_path.write_text(CPP_TEST_SOURCE, encoding="utf-8")
 
         compile_cmd = [
-            "g++",
+            cls.gpp,
             "-std=c++17",
             "-O2",
             "-Wall",
@@ -441,66 +487,75 @@ def compiled_asan_binary() -> Iterator[tuple[Path, Path]]:
             f"-I{INCLUDE_DIR}",
             str(src_path),
             "-o",
-            str(bin_path),
+            str(cls.bin_path),
         ]
-        proc = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, (
-            f"C++17 ASan/UBSan compilation failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        cls.compile_proc = subprocess.run(compile_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.temp_dir is not None:
+            cls.temp_dir.cleanup()
+
+    def _require_compiled(self) -> tuple[Path, Path]:
+        if not self.gpp:
+            self.skipTest("g++ not available on this host")
+        if not self.san_ok or self.compile_proc is None or self.bin_path is None or self.tmp_path is None:
+            self.skipTest("ASan/UBSan not supported by host g++")
+        self.assertEqual(
+            self.compile_proc.returncode,
+            0,
+            f"C++17 ASan/UBSan compilation failed:\nSTDOUT:\n{self.compile_proc.stdout}\nSTDERR:\n{self.compile_proc.stderr}",
         )
-        assert proc.stderr.strip() == "", f"Expected zero compiler warnings, got:\n{proc.stderr}"
-        yield bin_path, tmp_path
+        self.assertEqual(
+            self.compile_proc.stderr.strip(),
+            "",
+            f"Expected zero compiler warnings, got:\n{self.compile_proc.stderr}",
+        )
+        return self.bin_path, self.tmp_path
+
+    def _run_case(self, case_name: str) -> str:
+        binary, tmp_dir = self._require_compiled()
+        env = os.environ.copy()
+        env.setdefault("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        proc = subprocess.run(
+            [str(binary), case_name, str(tmp_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"ASan/UBSan test '{case_name}' failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn(f"[{case_name}] OK", proc.stdout)
+        return proc.stdout
+
+    def test_header_exists_and_compiles_cleanly_with_asan_ubsan(self) -> None:
+        self.assertTrue((INCLUDE_DIR / "strata" / "core" / "script_guard.hpp").is_file())
+        binary, _ = self._require_compiled()
+        self.assertTrue(binary.is_file())
+
+    def test_opt_in_default_off_semantics(self) -> None:
+        self._run_case("opt_in_default_off")
+
+    def test_japanese_cjk_latin_mixed_allowed_and_script_drift_detected(self) -> None:
+        self._run_case("ja_cjk_latin_drift")
+
+    def test_table_bans_and_utf8_byte_completion_masks(self) -> None:
+        self._run_case("table_bans_utf8_mask")
+
+    def test_v2_soft_bias_and_fenced_code_block_tracking(self) -> None:
+        self._run_case("v2_soft_bias_code_fence")
+
+    def test_malformed_table_and_error_handling(self) -> None:
+        self._run_case("error_handling")
 
 
-def _run_case(compiled: tuple[Path, Path], case_name: str) -> str:
-    binary, tmp_dir = compiled
-    env = os.environ.copy()
-    env.setdefault("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
-    env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-    proc = subprocess.run(
-        [str(binary), case_name, str(tmp_dir)],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"ASan/UBSan test '{case_name}' failed (rc={proc.returncode}):\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert f"[{case_name}] OK" in proc.stdout
-    return proc.stdout
-
-
-def test_header_exists_and_compiles_cleanly_with_asan_ubsan(
-    compiled_asan_binary: tuple[Path, Path],
-) -> None:
-    assert (INCLUDE_DIR / "strata" / "core" / "script_guard.hpp").is_file()
-    assert compiled_asan_binary[0].is_file()
-
-
-def test_opt_in_default_off_semantics(compiled_asan_binary: tuple[Path, Path]) -> None:
-    _run_case(compiled_asan_binary, "opt_in_default_off")
-
-
-def test_japanese_cjk_latin_mixed_allowed_and_script_drift_detected(
-    compiled_asan_binary: tuple[Path, Path],
-) -> None:
-    _run_case(compiled_asan_binary, "ja_cjk_latin_drift")
-
-
-def test_table_bans_and_utf8_byte_completion_masks(
-    compiled_asan_binary: tuple[Path, Path],
-) -> None:
-    _run_case(compiled_asan_binary, "table_bans_utf8_mask")
-
-
-def test_v2_soft_bias_and_fenced_code_block_tracking(
-    compiled_asan_binary: tuple[Path, Path],
-) -> None:
-    _run_case(compiled_asan_binary, "v2_soft_bias_code_fence")
-
-
-def test_malformed_table_and_error_handling(
-    compiled_asan_binary: tuple[Path, Path],
-) -> None:
-    _run_case(compiled_asan_binary, "error_handling")
+if __name__ == "__main__":
+    unittest.main()

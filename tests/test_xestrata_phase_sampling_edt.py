@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -529,14 +530,41 @@ class TestXeStrataPhaseSamplingEdt(unittest.TestCase):
                 f"Forbidden Intel SYCL/Xe token found in {hdr.name}",
             )
 
+    @staticmethod
+    def _compiler_supports_sanitizers() -> bool:
+        gpp = shutil.which("g++")
+        if not gpp:
+            return False
+        with tempfile.TemporaryDirectory(prefix="strata_phase_san_") as td:
+            ext = ".exe" if os.name == "nt" else ""
+            src = Path(td) / "probe.cpp"
+            exe = Path(td) / f"probe{ext}"
+            src.write_text("int main() { return 0; }\n", encoding="utf-8")
+            comp = subprocess.run(
+                [gpp, "-std=c++17", "-fsanitize=address,undefined", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if comp.returncode != 0:
+                return False
+            run = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            return run.returncode == 0
+
     def _compile_and_run(self, extra_flags: list[str], env_overrides: dict[str, str] | None = None) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="strata_phase_edt_") as td:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        with tempfile.TemporaryDirectory(prefix="strata_phase_edt_") as td:
+            ext = ".exe" if os.name == "nt" else ""
             src = Path(td) / "test_phase_edt.cpp"
-            exe = Path(td) / "test_phase_edt"
+            exe = Path(td) / f"test_phase_edt{ext}"
             src.write_text(CPP_TEST_DRIVER, encoding="utf-8")
 
             cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-Wall",
                 "-Wextra",
@@ -547,7 +575,7 @@ class TestXeStrataPhaseSamplingEdt(unittest.TestCase):
                 "-o",
                 str(exe),
             ]
-            comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             self.assertEqual(
                 comp.returncode,
                 0,
@@ -558,7 +586,7 @@ class TestXeStrataPhaseSamplingEdt(unittest.TestCase):
             run_env = os.environ.copy()
             if env_overrides:
                 run_env.update(env_overrides)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, env=run_env, check=False)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env, check=False)
             self.assertEqual(
                 run.returncode,
                 0,
@@ -570,6 +598,10 @@ class TestXeStrataPhaseSamplingEdt(unittest.TestCase):
         self._compile_and_run(["-O2"])
 
     def test_cpp17_asan_ubsan(self) -> None:
+        if not shutil.which("g++"):
+            self.skipTest("g++ not available on this host")
+        if not self._compiler_supports_sanitizers():
+            self.skipTest("ASan/UBSan not supported by host g++")
         self._compile_and_run(
             ["-O1", "-g", "-fsanitize=address,undefined"],
             env_overrides={

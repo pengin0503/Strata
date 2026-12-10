@@ -6,12 +6,12 @@ ported into strata_repo and adapted for AMD Radeon RX 7800 XT (16 GiB VRAM, gfx1
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
+import unittest
 from pathlib import Path
-from typing import Iterator
-
-import pytest
+from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = REPO_ROOT / "engine" / "include"
@@ -406,16 +406,61 @@ int main(int argc, char** argv) {
 """
 
 
-@pytest.fixture(scope="module")
-def compiled_asan_binary() -> Iterator[Path]:
-    with tempfile.TemporaryDirectory(prefix="strata_vision_loan_asan_") as tmpdir:
-        tmp = Path(tmpdir)
+
+def _compiler_supports_sanitizers(gpp: Optional[str]) -> bool:
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory(prefix="strata_san_probe_") as td:
+        ext = ".exe" if os.name == "nt" else ""
+        src = Path(td) / "probe.cpp"
+        binary = Path(td) / f"probe{ext}"
+        src.write_text("int main() { return 0; }\n", encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                str(src),
+                "-o",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
+
+
+class TestXeStrataVisionLoan(unittest.TestCase):
+    gpp: Optional[str] = None
+    san_ok: bool = False
+    temp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+    bin_path: Optional[Path] = None
+    compile_proc: Optional[subprocess.CompletedProcess[str]] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        if not cls.gpp:
+            return
+        cls.san_ok = _compiler_supports_sanitizers(cls.gpp)
+        if not cls.san_ok:
+            return
+        cls.temp_dir = tempfile.TemporaryDirectory(prefix="strata_vision_loan_asan_")
+        tmp = Path(cls.temp_dir.name)
+        ext = ".exe" if os.name == "nt" else ""
         src_path = tmp / "test_xestrata_vision_loan.cpp"
-        bin_path = tmp / "test_xestrata_vision_loan"
+        cls.bin_path = tmp / f"test_xestrata_vision_loan{ext}"
         src_path.write_text(CPP_TEST_SOURCE, encoding="utf-8")
 
         compile_cmd = [
-            "g++",
+            cls.gpp,
             "-std=c++17",
             "-O2",
             "-Wall",
@@ -426,52 +471,70 @@ def compiled_asan_binary() -> Iterator[Path]:
             f"-I{INCLUDE_DIR}",
             str(src_path),
             "-o",
-            str(bin_path),
+            str(cls.bin_path),
         ]
-        proc = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, (
-            f"C++17 ASan/UBSan compilation failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        cls.compile_proc = subprocess.run(compile_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.temp_dir is not None:
+            cls.temp_dir.cleanup()
+
+    def _require_compiled(self) -> Path:
+        if not self.gpp:
+            self.skipTest("g++ not available on this host")
+        if not self.san_ok or self.compile_proc is None or self.bin_path is None:
+            self.skipTest("ASan/UBSan not supported by host g++")
+        self.assertEqual(
+            self.compile_proc.returncode,
+            0,
+            f"C++17 ASan/UBSan compilation failed:\nSTDOUT:\n{self.compile_proc.stdout}\nSTDERR:\n{self.compile_proc.stderr}",
         )
-        assert proc.stderr.strip() == "", f"Expected zero compiler warnings, got:\n{proc.stderr}"
-        yield bin_path
+        self.assertEqual(
+            self.compile_proc.stderr.strip(),
+            "",
+            f"Expected zero compiler warnings, got:\n{self.compile_proc.stderr}",
+        )
+        return self.bin_path
+
+    def _run_case(self, case_name: str, extra_env: dict[str, str] | None = None) -> str:
+        binary = self._require_compiled()
+        env = os.environ.copy()
+        env.setdefault("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run([str(binary), case_name], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"ASan/UBSan test '{case_name}' failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn(f"[{case_name}] OK", proc.stdout)
+        return proc.stdout
+
+    def test_headers_exist_and_compile_asan_ubsan_cleanly(self) -> None:
+        self.assertTrue((INCLUDE_DIR / "strata" / "core" / "vision_loan.hpp").is_file())
+        self.assertTrue((INCLUDE_DIR / "strata" / "core" / "vision_preprocess.hpp").is_file())
+        binary = self._require_compiled()
+        self.assertTrue(binary.is_file())
+
+    def test_lend_floor_and_layer_split_rows(self) -> None:
+        self._run_case("lend_floor")
+
+    def test_pack_arena_blocks_and_plan_slots(self) -> None:
+        self._run_case("pack_and_plan")
+
+    def test_rx7800xt_16gib_budget_profiles_and_opt_in_default_off(self) -> None:
+        self._run_case("rx7800xt_budgets")
+
+    def test_rx7800xt_loan_reclaim_reject_boundaries(self) -> None:
+        self._run_case("state_machine")
+
+    def test_vision_preprocess_reader_size_bicubic_and_sve1(self) -> None:
+        self._run_case("vision_preprocess")
 
 
-def _run_case(binary: Path, case_name: str, extra_env: dict[str, str] | None = None) -> str:
-    env = os.environ.copy()
-    env.setdefault("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
-    env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-    if extra_env:
-        env.update(extra_env)
-    proc = subprocess.run([str(binary), case_name], capture_output=True, text=True, env=env, check=False)
-    assert proc.returncode == 0, (
-        f"ASan/UBSan test '{case_name}' failed (rc={proc.returncode}):\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-    assert f"[{case_name}] OK" in proc.stdout
-    return proc.stdout
-
-
-def test_headers_exist_and_compile_asan_ubsan_cleanly(compiled_asan_binary: Path) -> None:
-    assert (INCLUDE_DIR / "strata" / "core" / "vision_loan.hpp").is_file()
-    assert (INCLUDE_DIR / "strata" / "core" / "vision_preprocess.hpp").is_file()
-    assert compiled_asan_binary.is_file()
-
-
-def test_lend_floor_and_layer_split_rows(compiled_asan_binary: Path) -> None:
-    _run_case(compiled_asan_binary, "lend_floor")
-
-
-def test_pack_arena_blocks_and_plan_slots(compiled_asan_binary: Path) -> None:
-    _run_case(compiled_asan_binary, "pack_and_plan")
-
-
-def test_rx7800xt_16gib_budget_profiles_and_opt_in_default_off(compiled_asan_binary: Path) -> None:
-    _run_case(compiled_asan_binary, "rx7800xt_budgets")
-
-
-def test_rx7800xt_loan_reclaim_reject_boundaries(compiled_asan_binary: Path) -> None:
-    _run_case(compiled_asan_binary, "state_machine")
-
-
-def test_vision_preprocess_reader_size_bicubic_and_sve1(compiled_asan_binary: Path) -> None:
-    _run_case(compiled_asan_binary, "vision_preprocess")
+if __name__ == "__main__":
+    unittest.main()
