@@ -78,6 +78,8 @@ def _run_subprocess(
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )
@@ -847,6 +849,27 @@ def run_untouched_dirs_gate(
                 errors.append(f"Git working tree touches forbidden path: {ln.strip()}")
         elif strict:
             errors.append(f"git status check failed: {stderr.strip() or err_code}")
+
+        ref_rc, _, _, _, ref_err = _run_subprocess(
+            ["git", "rev-parse", "--verify", "--quiet", "origin/rx7800xt-opt"],
+            cwd=repo_root,
+            timeout_sec=timeout_sec,
+        )
+        if ref_err is None and ref_rc == 0:
+            diff_rc, diff_out, diff_err, _, diff_err_code = _run_subprocess(
+                ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *targets],
+                cwd=repo_root,
+                timeout_sec=timeout_sec,
+            )
+            if diff_err_code is None and diff_rc == 0:
+                git_checked = True
+                for ln in diff_out.splitlines():
+                    if ln.strip():
+                        errors.append(
+                            f"Git diff origin/rx7800xt-opt..HEAD touches forbidden path: {ln.strip()}"
+                        )
+            elif strict:
+                errors.append(f"git diff check failed: {diff_err.strip() or diff_err_code}")
     else:
         # In an overlay/staged directory, forbidden directories must not exist at all
         for forbidden in FORBIDDEN_UNTOUCHED_DIRS:
@@ -1315,7 +1338,7 @@ def run_all_gates(
     skipped = sum(1 for g in gates if g.status == "SKIPPED")
     missing_gates = sum(1 for g in gates if g.error_code == "MISSING_GATE_SCRIPT")
 
-    overall_ok = failed == 0
+    overall_ok = (failed == 0) and all(g.ok for g in gates)
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "PASS" if overall_ok else "FAIL",
@@ -1444,7 +1467,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(format_human_report(report))
-    return 0 if report["ok"] else 1
+    any_failed = any(
+        (not g.get("ok", False)) or g.get("status") == "FAIL"
+        for g in report.get("gates", [])
+    )
+    return 0 if (report["ok"] and not any_failed) else 1
 
 
 if __name__ == "__main__":

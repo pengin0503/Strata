@@ -90,6 +90,24 @@ def _safe_float(val: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _safe_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if (math.isfinite(val) and val.is_integer()) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
 def _normalize_adapter_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", name.strip().lower())
 
@@ -563,12 +581,17 @@ def _audit_track1_record(
 
     needle = record.get("needle_256k_q4_0")
     if isinstance(needle, dict):
-        n_pass = needle.get("passed")
-        n_tot = needle.get("total")
-        if n_pass is None or n_tot is None:
+        raw_pass = needle.get("passed")
+        raw_tot = needle.get("total")
+        n_pass = _safe_int(raw_pass)
+        n_tot = _safe_int(raw_tot)
+        if raw_pass is None or raw_tot is None:
             gate_flags["needle_ok"] = False
             block_reasons.append("incomplete_track1_needle")
-        elif int(n_tot) < 3 or int(n_pass) < 3:
+        elif n_pass is None or n_tot is None:
+            gate_flags["needle_ok"] = False
+            reject_reasons.append(f"invalid_track1_needle:{raw_pass}/{raw_tot}")
+        elif n_tot < 3 or n_pass < 3:
             gate_flags["needle_ok"] = False
             reject_reasons.append(f"track1_needle={n_pass}/{n_tot}")
 
@@ -687,13 +710,18 @@ def audit_bundle(
 
         elif kind == KIND_NEEDLE:
             ver = record.get("verification") or {}
-            passed = ver.get("passed")
-            total = ver.get("total")
+            raw_passed = ver.get("passed")
+            raw_total = ver.get("total")
+            passed = _safe_int(raw_passed)
+            total = _safe_int(raw_total)
             status = str(ver.get("status", ""))
-            if passed is None or total is None:
+            if raw_passed is None or raw_total is None:
                 gate_flags["needle_ok"] = False
                 block_reasons.append("needle_incomplete")
-            elif int(passed) != 3 or int(total) != 3 or status != "3/3 PASS":
+            elif passed is None or total is None:
+                gate_flags["needle_ok"] = False
+                reject_reasons.append(f"needle_invalid:{raw_passed}/{raw_total}")
+            elif passed != 3 or total != 3 or status != "3/3 PASS":
                 gate_flags["needle_ok"] = False
                 reject_reasons.append(f"needle_failed:{status or f'{passed}/{total}'}")
 
@@ -786,7 +814,16 @@ def format_compact_json(
         "verdict": trimmed.get("verdict", "BLOCKED"),
         "reasons": [str(r)[:40] for r in (trimmed.get("reasons") or [])[:2]],
     }
-    return json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)[:max_chars]
+    encoded = json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) <= max_chars:
+        return encoded
+    ultra_minimal = {"verdict": trimmed.get("verdict", "BLOCKED")}
+    encoded = json.dumps(ultra_minimal, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) <= max_chars:
+        return encoded
+    raise ValueError(
+        f"Cannot serialize valid compact JSON within max_chars={max_chars} (minimum {len(encoded)} chars)"
+    )
 
 
 def _format_summary_cell(kind: str, summary: Dict[str, Any]) -> str:
@@ -1049,6 +1086,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not treat rocpd zero-read trap as BLOCKED when no profiling claim depends on it.",
     )
+    p_aud.add_argument(
+        "--fail-on-reject",
+        action="store_true",
+        default=False,
+        help="Exit non-zero when the audit verdict is not ACCEPT (e.g., REJECT/BLOCKED/DEAD_END).",
+    )
     p_aud.add_argument("--output", "-o", default=None, help="Optional output file path.")
 
     # render-md
@@ -1110,6 +1153,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             Path(args.output).write_text(compact + "\n", encoding="utf-8")
         else:
             print(compact)
+        if args.fail_on_reject and res.get("verdict") != "ACCEPT":
+            return 1
         return 0
 
     if args.command == "render-md":
