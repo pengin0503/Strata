@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -70,11 +70,22 @@
     "k8v4_192k_gib": 1.44,
     "k8v4_256k_gib": 1.92
   },
+  "agy_pack": {
+    "execution_dag": "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
+    "ab_gates_and_triage": "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
+    "isa_checklist": "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md",
+    "control_and_platform_map": "docs/agy/STRATA_CONTROL_AND_PLATFORM_MAP.md",
+    "desktop_and_serve_wiring": "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md"
+  },
   "ssot_entry_docs": [
     "docs/rx7800xt_agent_manifest.json",
     "docs/RX7800XT_MASTER_INDEX.md",
     "docs/RX7800XT_CODE_AND_TOOLS_MAP.md",
     "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md",
+    "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
+    "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
+    "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md",
+    "docs/agy/STRATA_CONTROL_AND_PLATFORM_MAP.md",
     "docs/MIX1_WAVE8_10_DESIGN.md",
     "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md",
     "docs/RX7800XT_MEASURED_LEDGER.md",
@@ -218,7 +229,7 @@
       "name": "ROCm 10.2 ISA/llvm-objdump & hipfire Audit",
       "status": "audit_checklist_ready",
       "target_files": ["tools/audit_rdna3_roofline.py", "tools/ROCM-ENV-DOCTOR-LINUX.sh"],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-8"
+      "spec_ref": "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md"
     },
     {
       "track": 9,
@@ -259,8 +270,11 @@
     "engine/src/core/mtp.cpp": 160,
     "app/host/src/lib/store.ts": 150,
     "terminal/strata_cli/cli.py": 141,
+    "terminal/strata_control/updater.py": 135,
+    "terminal/strata_control/drafting.py": 130,
     "engine/src/core/layer.cpp": 129,
-    "tools/cuda_spill_baseline.json": 108
+    "tools/cuda_spill_baseline.json": 108,
+    "terminal/strata_control/runtime.py": 95
   },
   "usually_out_of_scope_hints": {
     "windows_only": [
@@ -269,7 +283,9 @@
       "tools/win11_hwinfo_telemetry.py",
       "tests/wddm_vram_supervisor_test.mjs",
       ".agents/skills/win11-*",
-      "terminal/serve/winjob.py"
+      "terminal/serve/winjob.py",
+      "terminal/strata_control/winproc.py",
+      "engine/src/platform/win11_wddm_fixed_arena.hpp"
     ],
     "upstream_other_vendors": [
       "docs/INTEL*.md",
@@ -283,7 +299,11 @@
       "engine/src/tp/",
       "engine/src/ling32/",
       "engine/src/image/",
-      "engine/src/core/nv_defaults.cpp"
+      "engine/src/quant/arm/",
+      "engine/src/core/nv_defaults.cpp",
+      "terminal/strata_control/intel_*.py",
+      "terminal/strata_control/mac_fit.py",
+      "terminal/strata_control/amd_four_card.py"
     ]
   }
 }
