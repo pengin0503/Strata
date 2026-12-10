@@ -42,14 +42,18 @@ class SpliceStore:
             path = self._path(scope, stem)
             if not stat.S_ISREG(path.lstat().st_mode):
                 return 0
+            corrupt = False
             with path.open("rb") as f:
                 n, size = self._info(f)
                 if not (0 < size <= self.budget and os.fstat(f.fileno()).st_size == size + 32):
-                    return self._forget(path)
-                f.seek(0)
-                data = f.read(size)
-                if len(data) != size or hashlib.sha256(data).digest() != f.read(32):
-                    return self._forget(path)
+                    corrupt = True
+                else:
+                    f.seek(0)
+                    data = f.read(size)
+                    if len(data) != size or hashlib.sha256(data).digest() != f.read(32):
+                        corrupt = True
+            if corrupt:
+                return self._forget(path)
             out.write_bytes(data)  # the caller holds the hot-cache lock; publish only after the copy finishes
             with contextlib.suppress(OSError):
                 os.utime(path)
