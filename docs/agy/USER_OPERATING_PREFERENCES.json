@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.2.0",
+  "schema_version": "1.3.0",
   "updated_at": "2026-12-10",
   "purpose": "Explicit practical operating boundaries confirmed directly by the user so agy (Neon) aligns optimization tradeoffs with real-world usage without wasting effort.",
   "autonomy": {
@@ -46,5 +46,23 @@
     "speed_bench_error_budget_pct": "< 1.0% (target < 0.1% via Tier 0 passive probes)",
     "heavy_profilers": "Isolate rocprofv3/perf/--hip-trace to separate Tier 1 single-shot diagnostic runs.",
     "agy_token_budget": "Index-first lazy load + compact aggregated JSON (<= 400 tokens/run); keep raw trace CSVs on disk."
+  },
+  "kld_and_execution_policy": {
+    "provisional_cumulative_delta_kld_cap": 0.01,
+    "baseline_reference": "Fixed all-OFF exact strata-mix baseline",
+    "hard_locks": [
+      "STRATA_HC_Q8=0",
+      "STRATA_KV_FP8=0",
+      "0-SSD strict on mix-s",
+      "No re-quantization of MAD1 dense weights",
+      "Single LoRA adapter only (never stack two Japanese LoRAs)"
+    ],
+    "approved_implementation_order": [
+      "Track 1: P0/P1 Hardening + Cumulative ΔKLD + Zero-Code A/B",
+      "Track 2: Prefill 3,000+ tok/s (conv_l2 + bm64<B> + BF16 + phase-aliased VRAM)",
+      "Track 3: Fundamental Quality & Decode JA/UX (min-p + lossless T>0 spec + <think> guard + auto-lang LoRA + suffix-v3 + --serve)",
+      "Track 4: True Filled-512K/1M Production (YaRN RoPE + ix_pooled LeanSparse + 512K bilingual Needle 3/3)"
+    ],
+    "master_design_ref": "docs/agy/MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md"
   }
 }

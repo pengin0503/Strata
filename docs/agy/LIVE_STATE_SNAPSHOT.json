@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T17:52:00+09:00",
+  "updated_at": "2026-12-10T18:05:00+09:00",
   "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
   "branch": "rx7800xt-opt",
   "open_pr": null,
@@ -10,6 +10,12 @@
     "docs/agy/WAVE11_ROOFLINE_AND_ADVERSARIAL_REVIEW_2026_12_10.md"
   ],
   "provisional_cumulative_kld_cap": 0.01,
+  "approved_execution_order": [
+    "Track 1: P0/P1 Hardening + Single-Shot Cumulative ΔKLD + Zero-Code A/B (STRATA_ATTN_RDNA3_DPP=1, pp_power_profile_mode=5 COMPUTE, ROCm env vars, -march=znver5, -Wl,--enable-new-dtags, 256K 100%-VRAM --kv q4_0 Needle 3/3)",
+    "Track 2: Prefill 3,000+ tok/s (temporal-tiled conv_l2, bm64<B> bits=2/3/4 2 WG/CU, BF16 prefill intermediates, phase-aliased VRAM lending)",
+    "Track 3: Fundamental Quality & Decode JA/UX (min-p/top-p/T/DRY + lossless T>0 spec decode, <think> loop guard, --lora-auto-lang single OS-Software LoRA + M9 scale sweep, suffix-v3 + adaptive K=1..3, JSON/GBNF grammar, --serve persistent + RESUME n + 40-slab startup)",
+    "Track 4: True Filled-512K/1M Production (YaRN RoPE --yarn-orig-ctx 262144, LeanSparse ix_pooled 4-bit/INT8 compression, filled 512K bilingual Needle 3/3)"
+  ],
   "completed_nodes": [
     "N0_MERGE_PR25",
     "N1_FIX_SERVER_IMPORT_RANDOM",
@@ -31,13 +37,13 @@
     "WAVE10B_ZERO_ATOMIC_PF_COMBINE_AND_256K_NEEDLE_3_OF_3",
     "WAVE11A_N4_L2_SWIZZLE_MLP4_AND_ADVERSARIAL_REVIEW"
   ],
-  "active_node": "AWAITING_USER_PRIORITY_POST_ADVERSARIAL_REVIEW",
+  "active_node": "TRACK1_READY_USER_APPROVED_ORDER_1_TO_4",
   "next_ready_hw_free_nodes": [],
   "next_ready_real_hw_nodes": [
-    "P0_P1_HARDENING_CUMULATIVE_KLD_YARN_AND_GUARDS",
-    "ROCM_OS_COMPUTE_PROFILE_ZNVER5_AB",
-    "BM64_BIT_TEMPLATED_2WGCU_PREFILL_3000",
-    "SUFFIX_V3_COMPOSITE_DRAFTER_AND_ADAPTIVE_K"
+    "TRACK1_P0_P1_HARDENING_CUMULATIVE_KLD_AND_ZERO_CODE_AB",
+    "TRACK2_PREFILL_3000_CONV_L2_BM64_BF16_VRAM_LENDING",
+    "TRACK3_FUNDAMENTAL_QUALITY_MINP_LOSSLESS_SPEC_SUFFIX_V3_SERVE",
+    "TRACK4_FILLED_512K_1M_YARN_LEANSPARSE_NEEDLE"
   ],
   "latest_verified_metrics": {
     "os_profile": "ubuntu_2404_display",
