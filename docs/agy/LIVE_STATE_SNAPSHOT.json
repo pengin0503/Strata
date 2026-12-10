@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T17:20:00+09:00",
+  "updated_at": "2026-12-10T17:42:00+09:00",
   "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
   "branch": "rx7800xt-opt",
   "open_pr": null,
@@ -22,14 +22,16 @@
     "M9_OS_SOFTWARE_GGUF_LORA_AB_PASS",
     "WAVE10_AVALON_DYNAMIC_UBATCH_AND_PREFILL_LORA",
     "WAVE10_1M_HYBRID_KV_STEP1_AND_STEP2",
-    "WAVE10B_ZERO_ATOMIC_PF_COMBINE_AND_256K_NEEDLE_3_OF_3"
+    "WAVE10B_ZERO_ATOMIC_PF_COMBINE_AND_256K_NEEDLE_3_OF_3",
+    "WAVE11A_N4_L2_SWIZZLE_MLP4_AND_ADVERSARIAL_REVIEW"
   ],
-  "active_node": "WAVE11_DECODE_150_AND_PREFILL_3000_HUNT",
+  "active_node": "AWAITING_USER_PRIORITY_POST_ADVERSARIAL_REVIEW",
   "next_ready_hw_free_nodes": [],
   "next_ready_real_hw_nodes": [
-    "WAVE11_DECODE_150_AND_PREFILL_3000_HUNT",
-    "SUSTAINED_10M_THERMAL_POWER_COST_AUDIT",
-    "HEADLESS_IGPU_15872_MIGRATION_WHEN_APPROVED"
+    "P0_P1_HARDENING_CUMULATIVE_KLD_YARN_AND_GUARDS",
+    "ROCM_OS_COMPUTE_PROFILE_ZNVER5_AB",
+    "BM64_BIT_TEMPLATED_2WGCU_PREFILL_3000",
+    "SUFFIX_V3_COMPOSITE_DRAFTER_AND_ADAPTIVE_K"
   ],
   "latest_verified_metrics": {
     "os_profile": "ubuntu_2404_display",
