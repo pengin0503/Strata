@@ -1,7 +1,7 @@
 {
-  "schema_version": "1.3.0",
+  "schema_version": "1.4.0",
   "updated_at": "2026-12-10",
-  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs aligned 1-to-1 with docs/agy/METRICS_AND_PROBES_REGISTRY.json (M1-M12).",
+  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs aligned 1-to-1 with docs/agy/METRICS_AND_PROBES_REGISTRY.json (M1-M16) with explicit overhead_tier isolation.",
   "required_fields": [
     "run_id",
     "timestamp_iso",
@@ -12,6 +12,7 @@
     "model_id",
     "kv_mode",
     "ctx_len",
+    "overhead_tier",
     "metrics",
     "invariants",
     "verdict"
@@ -26,6 +27,7 @@
     "model_id": "qwen4-35b-a3b-mix-s",
     "kv_mode": "k8v4",
     "ctx_len": 16384,
+    "overhead_tier": "tier0_always_on_lt_0_1pct",
     "metrics": {
       "decode_code_tok_s": 136.15,
       "decode_ja_tok_s": 97.41,
@@ -38,8 +40,7 @@
       "delta_kld": 0.0012,
       "needle_score": "3/3",
       "ja_quality_pass": true,
-      "bit_exact_profile_verified": true,
-      "prefix_cache_hit_rate_pct": 85.0,
+      "prefix_cache_hit_rate_pct": 82.0,
       "expert_cache_hit_rate_pct": 100.0,
       "draft_accept_rate_pct": 68.5,
       "sustained_10m_drift_pct": 1.1,
@@ -54,10 +55,10 @@
       "prometheus_endpoint_ok": true
     },
     "lora_ab": {
-      "enabled": false,
-      "lora_adapter_id": null,
-      "lora_rank": 0,
-      "lora_scale": 0.0,
+      "enabled": true,
+      "lora_adapter_id": "existing_ja_improvement_lora",
+      "lora_rank": 16,
+      "lora_scale": 1.0,
       "lora_vram_overhead_mib": 0.0,
       "lora_decode_overhead_pct": 0.0,
       "lora_prefill_overhead_pct": 0.0,
@@ -84,6 +85,38 @@
       "resume_strict_prefix_hit_rate_pct": null,
       "gdn_state_drift_l2": null
     },
+    "dispatch_sync": {
+      "total_hip_launches_per_tok": null,
+      "host_dispatch_gap_pct": null,
+      "hip_sync_stall_ms": null,
+      "hipgraph_replay_overhead_us": null,
+      "stream_overlap_ratio_pct": null
+    },
+    "vram_phase_watermark": {
+      "vram_weights_mib": 12738,
+      "vram_kv_cache_mib": 123,
+      "vram_prefill_scratch_peak_mib": 980,
+      "vram_decode_scratch_peak_mib": 210,
+      "vram_lora_mib": 64,
+      "vram_headroom_to_os_cap_mib": 728,
+      "hipmalloc_stall_count": 0,
+      "allocator_fragmentation_pct": 1.2
+    },
+    "moe_routing_balance": {
+      "active_experts_per_batch_mean": 8.0,
+      "expert_load_gini_coeff": null,
+      "max_to_mean_expert_tokens_ratio": null,
+      "unique_experts_touched_per_step": null,
+      "token_drop_or_pad_waste_pct": null
+    },
+    "clock_thermal_stability": {
+      "sclk_mhz_min_avg_max": [2150, 2380, 2430],
+      "mclk_mhz_min_avg_max": [1218, 1218, 1218],
+      "throttle_event_count": 0,
+      "tbp_limit_hit_pct": 0.0,
+      "vram_junction_temp_max_c": 78.0,
+      "pcie_gen_width_current": "Gen4x16"
+    },
     "invariants": {
       "pswpin_delta": 0,
       "pswpout_delta": 0,
@@ -99,7 +132,12 @@
       "prefill_16k_pct": 74.4
     },
     "verdict": "ACCEPT",
-    "notes": "Post-MIX1 FWHT128+L=12 FP16/BF16 M>5 WMMA 64x32; BK+8=40 halfs LDS padding; f32 WMMA accum; 60-CU re-swept."
+    "notes": "BK+8=40 halfs LDS padding eliminated bank conflicts; f32 WMMA accum preserved KLD."
   },
+  "overhead_tier_enum": [
+    "tier0_always_on_lt_0_1pct",
+    "tier1_on_demand_diagnostic",
+    "tier2_offline_quality_eval"
+  ],
   "verdict_enum": ["ACCEPT", "REJECT", "DEAD_END", "BLOCKED"]
 }
