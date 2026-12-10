@@ -1334,6 +1334,13 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
         raise ValueError("Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state).")
 
     # 2. Validate any Track 1-4 environment variables already present in base_env.
+    if "STRATA_HC_Q8" in out and _parse_track14_bool(out["STRATA_HC_Q8"], "STRATA_HC_Q8"):
+        raise ValueError("Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0).")
+    if "STRATA_KV_FP8" in out and _parse_track14_bool(out["STRATA_KV_FP8"], "STRATA_KV_FP8"):
+        raise ValueError("Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0).")
+    if out.get("STRATA_DRIVE_TEMP") is not None and str(out.get("STRATA_DRIVE_TEMP")).strip():
+        raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
+
     for env_key in set(TRACK14_BOOL_FLAG_MAP.values()):
         if env_key in out:
             _parse_track14_bool(out[env_key], env_key)
@@ -1369,6 +1376,10 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
         if _has_lpfchan_os_software_conflict(env_adapters):
             raise ValueError(
                 "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
+            )
+        elif len(env_adapters) > 1:
+            raise ValueError(
+                "Hard lock violation: single-LoRA invariant violated (at most 1 adapter allowed)."
             )
 
     # 3. Opt-in Track 1-4 feature flags (default OFF: leave env untouched unless enabled).
@@ -1418,6 +1429,10 @@ def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
         if _has_lpfchan_os_software_conflict(adapters):
             raise ValueError(
                 "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
+            )
+        elif len(adapters) > 1:
+            raise ValueError(
+                "Hard lock violation: single-LoRA invariant violated (at most 1 adapter allowed)."
             )
         if adapters:
             out["STRATA_LORA_ADAPTERS"] = ",".join(adapters)
