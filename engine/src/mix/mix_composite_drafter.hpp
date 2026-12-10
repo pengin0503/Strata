@@ -27,12 +27,16 @@ class SuffixV3Drafter {
   static constexpr std::size_t kDefaultMaxMatchLen = 32;
   static constexpr std::size_t kDefaultMaxDraftLen = 3;
   static constexpr std::size_t kDefaultBucketCap = 64;
+  static constexpr std::size_t kDefaultMaxHistoryLen = 262144;
+  static constexpr std::size_t kDefaultMaxIndexKeys = 131072;
 
   struct Config {
     std::size_t min_match_len = kAbsoluteMinMatchLen;
     std::size_t max_match_len = kDefaultMaxMatchLen;
     std::size_t max_draft_len = kDefaultMaxDraftLen;
     std::size_t bucket_cap = kDefaultBucketCap;
+    std::size_t max_history_len = kDefaultMaxHistoryLen;
+    std::size_t max_index_keys = kDefaultMaxIndexKeys;
   };
 
   struct MatchResult {
@@ -54,9 +58,31 @@ class SuffixV3Drafter {
   void reserve(std::size_t capacity) { history_.reserve(capacity); }
 
   void append_token(TokenId token) {
+    if (config_.max_history_len > 0 && history_.size() >= config_.max_history_len) {
+      compact_history_and_rebuild_index();
+    }
     const std::size_t pos = history_.size();
     history_.push_back(token);
     if (history_.size() >= config_.min_match_len) {
+      if (config_.max_index_keys > 0 && ngram_index_.size() >= config_.max_index_keys) {
+        const uint64_t key = hash_suffix_ending_at(pos);
+        if (ngram_index_.find(key) == ngram_index_.end()) {
+          compact_history_and_rebuild_index();
+          const std::size_t new_pos = history_.size() - 1;
+          if (history_.size() >= config_.min_match_len) {
+            const uint64_t new_key = hash_suffix_ending_at(new_pos);
+            if (ngram_index_.size() < config_.max_index_keys ||
+                ngram_index_.find(new_key) != ngram_index_.end()) {
+              auto& bucket = ngram_index_[new_key];
+              bucket.push_back(new_pos);
+              if (config_.bucket_cap > 0 && bucket.size() > config_.bucket_cap) {
+                bucket.erase(bucket.begin());
+              }
+            }
+          }
+          return;
+        }
+      }
       const uint64_t key = hash_suffix_ending_at(pos);
       auto& bucket = ngram_index_[key];
       bucket.push_back(pos);
@@ -70,7 +96,14 @@ class SuffixV3Drafter {
     if (tokens == nullptr || count == 0) {
       return;
     }
-    history_.reserve(history_.size() + count);
+    const std::size_t reserve_cap =
+        (config_.max_history_len > 0)
+            ? std::min(config_.max_history_len,
+                       history_.size() + std::min(count, config_.max_history_len))
+            : (history_.size() + count);
+    if (reserve_cap > history_.capacity()) {
+      history_.reserve(reserve_cap);
+    }
     for (std::size_t i = 0; i < count; ++i) {
       append_token(tokens[i]);
     }
@@ -181,6 +214,34 @@ class SuffixV3Drafter {
       cfg.max_match_len = cfg.min_match_len;
     }
     return cfg;
+  }
+
+  void compact_history_and_rebuild_index() {
+    const std::size_t keep = std::max(
+        config_.min_match_len,
+        (config_.max_history_len > 0) ? (config_.max_history_len / 2) : (history_.size() / 2));
+    if (history_.size() > keep) {
+      const std::size_t drop = history_.size() - keep;
+      history_.erase(history_.begin(),
+                     history_.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    ngram_index_.clear();
+    if (history_.size() < config_.min_match_len) {
+      return;
+    }
+    const std::size_t max_keys = config_.max_index_keys;
+    const std::size_t start_pos =
+        (max_keys > 0 && history_.size() > max_keys)
+            ? std::max(config_.min_match_len - 1, history_.size() - max_keys)
+            : (config_.min_match_len - 1);
+    for (std::size_t p = start_pos; p < history_.size(); ++p) {
+      const uint64_t k = hash_suffix_ending_at(p);
+      auto& bucket = ngram_index_[k];
+      bucket.push_back(p);
+      if (config_.bucket_cap > 0 && bucket.size() > config_.bucket_cap) {
+        bucket.erase(bucket.begin());
+      }
+    }
   }
 
   uint64_t hash_suffix_ending_at(std::size_t end_pos) const noexcept {
@@ -306,8 +367,13 @@ class CompositeDrafterPolicy {
           "Tree-Verify is explicitly disallowed (kAllowTreeVerify == false) "
           "due to 30-layer GDN 61.4 MiB recurrent state.");
     }
-    if (config_.ema_beta <= 0.0 || config_.ema_beta > 1.0) {
-      throw std::invalid_argument("ema_beta must be in (0, 1].");
+    if (!std::isfinite(config_.ema_beta) || config_.ema_beta <= 0.0 ||
+        config_.ema_beta > 1.0) {
+      throw std::invalid_argument("ema_beta must be finite and in (0, 1].");
+    }
+    if (!std::isfinite(config_.min_speedup_to_speculate) ||
+        config_.min_speedup_to_speculate < 0.0) {
+      throw std::invalid_argument("min_speedup_to_speculate must be finite and >= 0.");
     }
     reset();
   }
@@ -325,18 +391,26 @@ class CompositeDrafterPolicy {
     }
     const double a = clamp_alpha(alpha);
     const double one_minus_a = 1.0 - a;
-    if (one_minus_a < 1e-7) {
-      // Direct geometric series evaluation: sum_{i=0}^{K} alpha^i.
-      // Exact to machine precision as alpha -> 1 (gives K + 1 at alpha == 1).
-      double sum = 1.0;
-      double term = 1.0;
-      for (int i = 1; i <= K; ++i) {
-        term *= a;
-        sum += term;
-      }
-      return sum;
+    if (one_minus_a == 0.0) {
+      return static_cast<double>(K) + 1.0;
     }
-    return (1.0 - std::pow(a, static_cast<double>(K + 1))) / one_minus_a;
+    if (one_minus_a < 1e-7) {
+      if (K <= 1024) {
+        // Direct geometric series evaluation: sum_{i=0}^{K} alpha^i.
+        // Exact to machine precision as alpha -> 1.
+        double sum = 1.0;
+        double term = 1.0;
+        for (int i = 1; i <= K; ++i) {
+          term *= a;
+          sum += term;
+        }
+        return sum;
+      }
+      // O(1) cancellation-free form for huge K as alpha -> 1.
+      const double kp1 = static_cast<double>(K) + 1.0;
+      return -std::expm1(kp1 * std::log1p(-one_minus_a)) / one_minus_a;
+    }
+    return (1.0 - std::pow(a, static_cast<double>(K) + 1.0)) / one_minus_a;
   }
 
   // Net speedup relative to single-token autoregressive decode:
@@ -345,8 +419,12 @@ class CompositeDrafterPolicy {
                             double alpha,
                             double c_draft,
                             double c_verify) noexcept {
+    if (!std::isfinite(c_draft) || !std::isfinite(c_verify) ||
+        c_draft < 0.0 || c_verify < 0.0) {
+      return 0.0;
+    }
     const double total_cost = c_draft + c_verify;
-    if (total_cost <= 0.0) {
+    if (!std::isfinite(total_cost) || total_cost <= 0.0) {
       return 0.0;
     }
     return expected_accepted_tokens(K, alpha) / total_cost;

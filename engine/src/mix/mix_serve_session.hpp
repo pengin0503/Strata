@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -61,7 +62,7 @@ class GdnTurnCheckpointRing {
     // Evict oldest entries until both turn count and RAM budget are satisfied.
     while (!entries_.empty() &&
            (entries_.size() >= max_turns_ ||
-            current_ram_bytes_ + bytes.size() > max_ram_bytes_)) {
+            bytes.size() > max_ram_bytes_ - current_ram_bytes_)) {
       current_ram_bytes_ -= entries_.front().state_bytes.size();
       entries_.pop_front();
       ++evicted_count_;
@@ -353,6 +354,13 @@ class StartupSlabCoalescer {
         placed.offset_bytes = aligned_offset;
         placed.size_bytes = desc.size_bytes;
 
+        if (desc.size_bytes > std::numeric_limits<std::size_t>::max() - aligned_offset) {
+          throw std::overflow_error("slab cursor overflow");
+        }
+        if (desc.size_bytes > std::numeric_limits<std::size_t>::max() - result.total_payload_bytes) {
+          throw std::overflow_error("total_payload_bytes overflow");
+        }
+
         slab.tensors.push_back(placed);
         result.placements[upload_idx] = placed;
         result.total_payload_bytes += desc.size_bytes;
@@ -361,6 +369,9 @@ class StartupSlabCoalescer {
       }
 
       slab.total_bytes = align_up(cursor, alignment_bytes_);
+      if (slab.total_bytes > std::numeric_limits<std::size_t>::max() - result.total_slab_bytes) {
+        throw std::overflow_error("total_slab_bytes overflow");
+      }
       result.total_slab_bytes += slab.total_bytes;
 
       if (pack_buffers && slab.total_bytes > 0) {
@@ -392,8 +403,12 @@ class StartupSlabCoalescer {
 
  private:
   static std::size_t align_up(std::size_t value,
-                              std::size_t alignment) noexcept {
-    return (value + (alignment - 1)) & ~(alignment - 1);
+                              std::size_t alignment) {
+    const std::size_t mask = alignment - 1;
+    if (value > std::numeric_limits<std::size_t>::max() - mask) {
+      throw std::overflow_error("align_up overflow");
+    }
+    return (value + mask) & ~mask;
   }
 
   std::uint32_t max_layers_;

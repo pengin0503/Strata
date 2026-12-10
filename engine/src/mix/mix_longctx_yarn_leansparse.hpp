@@ -130,8 +130,15 @@ inline YarnRopeSchedule compute_yarn_inv_freqs(const YarnRopeConfig& cfg) {
     if (cfg.orig_ctx == 0 || cfg.target_ctx == 0) {
         throw std::invalid_argument("YarnRopeConfig context lengths must be positive");
     }
-    if (cfg.rope_theta <= 1.0) {
-        throw std::invalid_argument("YarnRopeConfig::rope_theta must be > 1.0");
+    if (!std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 1.0) {
+        throw std::invalid_argument("YarnRopeConfig::rope_theta must be finite and > 1.0");
+    }
+    if (!std::isfinite(cfg.beta_fast) || cfg.beta_fast <= 0.0 ||
+        !std::isfinite(cfg.beta_slow) || cfg.beta_slow <= 0.0) {
+        throw std::invalid_argument("YarnRopeConfig beta_fast/beta_slow must be finite and > 0");
+    }
+    if (!std::isfinite(cfg.mscale_coeff)) {
+        throw std::invalid_argument("YarnRopeConfig::mscale_coeff must be finite");
     }
 
     const uint32_t half_dim = cfg.dim / 2u;
@@ -189,8 +196,11 @@ inline void apply_yarn_rope_inplace(float* vec,
                                     uint32_t position,
                                     const YarnRopeSchedule& sched,
                                     bool apply_mscale = true) {
-    if (dim != sched.inv_freqs.size() * 2u) {
-        throw std::invalid_argument("apply_yarn_rope_inplace: dim mismatch with schedule");
+    if (dim == 0 || (dim % 2u) != 0u || dim != sched.inv_freqs.size() * 2u) {
+        throw std::invalid_argument("apply_yarn_rope_inplace: invalid dim or mismatch with schedule");
+    }
+    if (vec == nullptr) {
+        throw std::invalid_argument("apply_yarn_rope_inplace: null vector pointer");
     }
     const uint32_t half_dim = dim / 2u;
     const float ms = apply_mscale ? static_cast<float>(sched.mscale) : 1.0f;
@@ -288,18 +298,33 @@ public:
             const size_t start = g * eff_group;
             const size_t end = std::min(start + eff_group, dim);
             float max_abs = 0.0f;
+            bool has_inf = false;
             for (size_t i = start; i < end; ++i) {
-                max_abs = std::max(max_abs, std::fabs(src[i]));
+                if (std::isfinite(src[i])) {
+                    max_abs = std::max(max_abs, std::fabs(src[i]));
+                } else if (std::isinf(src[i])) {
+                    has_inf = true;
+                }
             }
-            const float raw_scale = (max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f;
+            const float raw_scale = has_inf ? 65504.0f
+                                            : ((max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f);
             const uint16_t h_scale = float_to_fp16(raw_scale);
             out.scales[g] = h_scale;
             const float scale = fp16_to_float(h_scale);
             const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
 
             for (size_t i = start; i < end; ++i) {
-                const float qf = std::round(src[i] * inv_scale);
-                const int qi = std::max(-127, std::min(127, static_cast<int>(qf)));
+                const float v = src[i];
+                int qi = 0;
+                if (std::isnan(v)) {
+                    qi = 0;
+                } else if (std::isinf(v)) {
+                    qi = (v > 0.0f) ? 127 : -127;
+                } else {
+                    const float scaled = v * inv_scale;
+                    const float clamped = std::max(-127.0f, std::min(127.0f, std::round(scaled)));
+                    qi = static_cast<int>(clamped);
+                }
                 out.data[i] = static_cast<int8_t>(qi);
             }
         }
@@ -307,11 +332,20 @@ public:
     }
 
     static std::vector<float> dequantize_int8(const QuantizedInt8Vector& qvec) {
+        if (qvec.dim == 0) {
+            return {};
+        }
+        if (qvec.data.size() < qvec.dim) {
+            throw std::invalid_argument("dequantize_int8: data buffer smaller than dim");
+        }
         std::vector<float> out(qvec.dim, 0.0f);
         const size_t eff_group = qvec.group_size > 0 ? qvec.group_size : qvec.dim;
         const size_t num_groups = qvec.scales.size();
         for (size_t g = 0; g < num_groups; ++g) {
             const size_t start = g * eff_group;
+            if (start >= qvec.dim) {
+                break;
+            }
             const size_t end = std::min(start + eff_group, qvec.dim);
             const float scale = fp16_to_float(qvec.scales[g]);
             for (size_t i = start; i < end; ++i) {
@@ -322,11 +356,23 @@ public:
     }
 
     static float dot_int8(const float* query, const QuantizedInt8Vector& qvec) {
+        if (qvec.dim == 0) {
+            return 0.0f;
+        }
+        if (query == nullptr) {
+            throw std::invalid_argument("dot_int8: null query pointer");
+        }
+        if (qvec.data.size() < qvec.dim) {
+            throw std::invalid_argument("dot_int8: data buffer smaller than dim");
+        }
         const size_t eff_group = qvec.group_size > 0 ? qvec.group_size : qvec.dim;
         const size_t num_groups = qvec.scales.size();
         double total = 0.0;
         for (size_t g = 0; g < num_groups; ++g) {
             const size_t start = g * eff_group;
+            if (start >= qvec.dim) {
+                break;
+            }
             const size_t end = std::min(start + eff_group, qvec.dim);
             float group_acc = 0.0f;
             for (size_t i = start; i < end; ++i) {
@@ -356,19 +402,34 @@ public:
             const size_t start = g * eff_group;
             const size_t end = std::min(start + eff_group, dim);
             float max_abs = 0.0f;
+            bool has_inf = false;
             for (size_t i = start; i < end; ++i) {
-                max_abs = std::max(max_abs, std::fabs(src[i]));
+                if (std::isfinite(src[i])) {
+                    max_abs = std::max(max_abs, std::fabs(src[i]));
+                } else if (std::isinf(src[i])) {
+                    has_inf = true;
+                }
             }
             // Symmetric 4-bit range [-7, 7], biased by +8 into [1, 15]
-            const float raw_scale = (max_abs > 0.0f) ? (max_abs / 7.0f) : 1.0f;
+            const float raw_scale = has_inf ? 65504.0f
+                                            : ((max_abs > 0.0f) ? (max_abs / 7.0f) : 1.0f);
             const uint16_t h_scale = float_to_fp16(raw_scale);
             out.scales[g] = h_scale;
             const float scale = fp16_to_float(h_scale);
             const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
 
             for (size_t i = start; i < end; ++i) {
-                const float qf = std::round(src[i] * inv_scale);
-                const int qi = std::max(-7, std::min(7, static_cast<int>(qf)));
+                const float v = src[i];
+                int qi = 0;
+                if (std::isnan(v)) {
+                    qi = 0;
+                } else if (std::isinf(v)) {
+                    qi = (v > 0.0f) ? 7 : -7;
+                } else {
+                    const float scaled = v * inv_scale;
+                    const float clamped = std::max(-7.0f, std::min(7.0f, std::round(scaled)));
+                    qi = static_cast<int>(clamped);
+                }
                 const uint8_t nibble = static_cast<uint8_t>(qi + 8) & 0x0Fu;
                 if ((i & 1u) == 0u) {
                     out.packed[i >> 1] = static_cast<uint8_t>((out.packed[i >> 1] & 0xF0u) | nibble);
@@ -382,11 +443,20 @@ public:
     }
 
     static std::vector<float> dequantize_int4(const QuantizedInt4Vector& qvec) {
+        if (qvec.dim == 0) {
+            return {};
+        }
+        if (qvec.packed.size() < (qvec.dim + 1u) / 2u) {
+            throw std::invalid_argument("dequantize_int4: packed buffer smaller than dim");
+        }
         std::vector<float> out(qvec.dim, 0.0f);
         const size_t eff_group = qvec.group_size > 0 ? qvec.group_size : qvec.dim;
         const size_t num_groups = qvec.scales.size();
         for (size_t g = 0; g < num_groups; ++g) {
             const size_t start = g * eff_group;
+            if (start >= qvec.dim) {
+                break;
+            }
             const size_t end = std::min(start + eff_group, qvec.dim);
             const float scale = fp16_to_float(qvec.scales[g]);
             for (size_t i = start; i < end; ++i) {
@@ -400,11 +470,23 @@ public:
     }
 
     static float dot_int4(const float* query, const QuantizedInt4Vector& qvec) {
+        if (qvec.dim == 0) {
+            return 0.0f;
+        }
+        if (query == nullptr) {
+            throw std::invalid_argument("dot_int4: null query pointer");
+        }
+        if (qvec.packed.size() < (qvec.dim + 1u) / 2u) {
+            throw std::invalid_argument("dot_int4: packed buffer smaller than dim");
+        }
         const size_t eff_group = qvec.group_size > 0 ? qvec.group_size : qvec.dim;
         const size_t num_groups = qvec.scales.size();
         double total = 0.0;
         for (size_t g = 0; g < num_groups; ++g) {
             const size_t start = g * eff_group;
+            if (start >= qvec.dim) {
+                break;
+            }
             const size_t end = std::min(start + eff_group, qvec.dim);
             float group_acc = 0.0f;
             size_t i = start;
@@ -441,7 +523,8 @@ public:
         const size_t eff_group = (group_size == 0 || group_size > dim) ? dim : group_size;
         acc.group_size = eff_group;
         acc.raw_fp32_bytes = num_vectors * dim * sizeof(float);
-        const size_t num_groups = (dim + eff_group - 1u) / eff_group;
+        const size_t num_groups =
+            (dim > 0 && eff_group > 0) ? ((dim + eff_group - 1u) / eff_group) : 0u;
         const size_t per_vec_payload =
             (mode == LeanSparseMode::Int8Symmetric) ? dim : ((dim + 1u) / 2u);
         const size_t per_vec_scales = num_groups * sizeof(uint16_t);
@@ -504,6 +587,9 @@ public:
 
     // Normalized in-place Fast Walsh-Hadamard Transform for N = 64 (orthogonal: H^T H = I)
     static void fwht64_inplace(float* x) noexcept {
+        if (x == nullptr) {
+            return;
+        }
         for (size_t len = 1; len < 64u; len <<= 1u) {
             for (size_t i = 0; i < 64u; i += (len << 1u)) {
                 for (size_t j = 0; j < len; ++j) {
@@ -529,18 +615,33 @@ public:
 
         // 1. Protect RoPE 64d at 5-bit symmetric [-15, 15] -> biased [1, 31]
         float rope_max = 0.0f;
+        bool rope_has_inf = false;
         for (size_t i = 0; i < kRopeDim; ++i) {
-            rope_max = std::max(rope_max, std::fabs(kv_256d[i]));
+            if (std::isfinite(kv_256d[i])) {
+                rope_max = std::max(rope_max, std::fabs(kv_256d[i]));
+            } else if (std::isinf(kv_256d[i])) {
+                rope_has_inf = true;
+            }
         }
-        const float rope_raw_scale = (rope_max > 0.0f) ? (rope_max / 15.0f) : 1.0f;
+        const float rope_raw_scale = rope_has_inf ? 65504.0f
+                                                  : ((rope_max > 0.0f) ? (rope_max / 15.0f) : 1.0f);
         out.rope_scale_fp16 = float_to_fp16(rope_raw_scale);
         const float rope_scale = fp16_to_float(out.rope_scale_fp16);
         const float rope_inv_scale = (rope_scale > 0.0f) ? (1.0f / rope_scale) : 0.0f;
 
         std::array<uint8_t, kRopeDim> rope_codes{};
         for (size_t i = 0; i < kRopeDim; ++i) {
-            const float qf = std::round(kv_256d[i] * rope_inv_scale);
-            const int qi = std::max(-15, std::min(15, static_cast<int>(qf)));
+            const float v = kv_256d[i];
+            int qi = 0;
+            if (std::isnan(v)) {
+                qi = 0;
+            } else if (std::isinf(v)) {
+                qi = (v > 0.0f) ? 15 : -15;
+            } else {
+                const float scaled = v * rope_inv_scale;
+                const float clamped = std::max(-15.0f, std::min(15.0f, std::round(scaled)));
+                qi = static_cast<int>(clamped);
+            }
             rope_codes[i] = static_cast<uint8_t>(qi + 16); // [1, 31] fits in 5 bits
         }
         pack_5bit_64(rope_codes.data(), out.rope_packed.data());
@@ -550,7 +651,33 @@ public:
         for (size_t b = 0; b < ColdKvCompressedVector::kNopeBlocks; ++b) {
             std::array<float, 64> block{};
             const float* src_block = kv_256d + kRopeDim + b * 64u;
-            std::copy(src_block, src_block + 64u, block.begin());
+            double pre_max = 0.0;
+            constexpr float kClampInf = 65504.0f;
+            for (size_t i = 0; i < 64u; ++i) {
+                float v = src_block[i];
+                if (std::isnan(v)) {
+                    v = 0.0f;
+                } else if (std::isinf(v)) {
+                    v = (v > 0.0f) ? kClampInf : -kClampInf;
+                }
+                block[i] = v;
+                pre_max = std::max(pre_max, static_cast<double>(std::fabs(v)));
+            }
+
+            if (pre_max <= 1e-12 || !std::isfinite(pre_max)) {
+                out.nope_norm_scales_fp16[b] = float_to_fp16(0.0f);
+                for (size_t i = 0; i < 64u; ++i) {
+                    nope_codes[b * 64u + i] = 0u;
+                }
+                continue;
+            }
+
+            // Pre-scale to [-1, 1] before FWHT so extreme finite outliers (e.g. FLT_MAX)
+            // never overflow float additions inside fwht64_inplace.
+            const float inv_pre = static_cast<float>(1.0 / pre_max);
+            for (size_t i = 0; i < 64u; ++i) {
+                block[i] *= inv_pre;
+            }
 
             fwht64_inplace(block.data());
 
@@ -560,8 +687,8 @@ public:
                 energy += static_cast<double>(block[i]) * static_cast<double>(block[i]);
                 max_abs = std::max(max_abs, std::fabs(block[i]));
             }
-            const double norm_y = std::sqrt(energy);
-            if (norm_y <= 1e-12) {
+            const double norm_y_scaled = std::sqrt(energy);
+            if (norm_y_scaled <= 1e-12 || !std::isfinite(norm_y_scaled)) {
                 out.nope_norm_scales_fp16[b] = float_to_fp16(0.0f);
                 for (size_t i = 0; i < 64u; ++i) {
                     nope_codes[b * 64u + i] = 0u;
@@ -569,7 +696,7 @@ public:
                 continue;
             }
 
-            const float rms = static_cast<float>(norm_y / 8.0); // sqrt(energy / 64)
+            const float rms = static_cast<float>(norm_y_scaled / 8.0); // sqrt(energy / 64)
             // Full 8-level symmetric 3-bit mid-riser levels: {-3.5, -2.5, -1.5, -0.5, +0.5, +1.5, +2.5, +3.5}
             const std::array<float, 5> step_candidates = {
                 0.48f * rms,
@@ -581,10 +708,11 @@ public:
 
             double best_cos = -2.0;
             double best_norm_q = 1.0;
+            bool found_candidate = false;
             std::array<uint8_t, 64> best_codes{};
 
             for (float step : step_candidates) {
-                if (step <= 1e-12f) {
+                if (!std::isfinite(step) || step <= 1e-12f) {
                     continue;
                 }
                 const float inv_step = 1.0f / step;
@@ -592,8 +720,9 @@ public:
                 double dot_yq = 0.0;
                 double norm_q2 = 0.0;
                 for (size_t i = 0; i < 64u; ++i) {
-                    const int idx = std::max(
-                        0, std::min(7, static_cast<int>(std::floor(block[i] * inv_step + 4.0f))));
+                    const float qpos = std::floor(block[i] * inv_step + 4.0f);
+                    const float clamped = std::max(0.0f, std::min(7.0f, qpos));
+                    const int idx = static_cast<int>(clamped);
                     const double qval = static_cast<double>(idx) - 3.5;
                     cand_codes[i] = static_cast<uint8_t>(idx);
                     dot_yq += static_cast<double>(block[i]) * qval;
@@ -601,8 +730,9 @@ public:
                 }
                 if (norm_q2 > 0.0) {
                     const double norm_q = std::sqrt(norm_q2);
-                    const double cos_sim = dot_yq / (norm_y * norm_q);
-                    if (cos_sim > best_cos) {
+                    const double cos_sim = dot_yq / (norm_y_scaled * norm_q);
+                    if (!found_candidate || cos_sim > best_cos) {
+                        found_candidate = true;
                         best_cos = cos_sim;
                         best_norm_q = norm_q;
                         best_codes = cand_codes;
@@ -610,8 +740,21 @@ public:
                 }
             }
 
+            if (!found_candidate) {
+                out.nope_norm_scales_fp16[b] = float_to_fp16(0.0f);
+                for (size_t i = 0; i < 64u; ++i) {
+                    nope_codes[b * 64u + i] = 0u;
+                }
+                continue;
+            }
+
             // Norm-preserving dequantization scale: ||scale * q||_2 == ||y||_2
-            const float norm_preserving_scale = static_cast<float>(norm_y / best_norm_q);
+            const double norm_y = norm_y_scaled * pre_max;
+            const double scale_d = norm_y / best_norm_q;
+            const float norm_preserving_scale =
+                (std::isfinite(scale_d) && scale_d <= 65504.0)
+                    ? static_cast<float>(scale_d)
+                    : 65504.0f;
             out.nope_norm_scales_fp16[b] = float_to_fp16(norm_preserving_scale);
 
             for (size_t i = 0; i < 64u; ++i) {
@@ -658,6 +801,9 @@ public:
     };
 
     static TieredKvEntry store_token(const float* kv_256d, KvTier tier) {
+        if (kv_256d == nullptr) {
+            throw std::invalid_argument("store_token: null input pointer");
+        }
         TieredKvEntry entry;
         entry.tier = tier;
         if (tier == KvTier::Hot) {

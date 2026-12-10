@@ -102,7 +102,8 @@ public:
         const std::vector<int32_t>& history,
         float repeat_penalty,
         int repeat_last_n = 64) {
-        if (logits.empty() || history.empty() || repeat_penalty == 1.0f) {
+        if (logits.empty() || history.empty() || !std::isfinite(repeat_penalty) ||
+            repeat_penalty <= 0.0f || repeat_penalty == 1.0f) {
             return;
         }
         const size_t vocab_size = logits.size();
@@ -119,6 +120,9 @@ public:
         }
         for (int32_t tid : seen) {
             float& score = logits[static_cast<size_t>(tid)];
+            if (!std::isfinite(score)) {
+                continue;
+            }
             if (score > 0.0f) {
                 score /= repeat_penalty;
             } else {
@@ -135,14 +139,18 @@ public:
         int dry_allowed_length = 2,
         int dry_penalty_last_n = 256,
         const std::vector<int32_t>& sequence_breakers = {}) {
-        if (logits.empty() || dry_multiplier <= 0.0f || history.size() < 2) {
+        if (logits.empty() || !std::isfinite(dry_multiplier) || dry_multiplier <= 0.0f ||
+            !std::isfinite(dry_base) || dry_base <= 0.0f || history.size() < 2) {
             return;
         }
+        const int eff_allowed = std::max(1, dry_allowed_length);
+        static constexpr size_t kMaxDryWindow = 4096;
+        const size_t eff_window = (dry_penalty_last_n > 0)
+                                      ? std::min(static_cast<size_t>(dry_penalty_last_n), kMaxDryWindow)
+                                      : kMaxDryWindow;
         const size_t vocab_size = logits.size();
         const size_t window_start =
-            (dry_penalty_last_n > 0 && history.size() > static_cast<size_t>(dry_penalty_last_n))
-                ? (history.size() - static_cast<size_t>(dry_penalty_last_n))
-                : 0;
+            (history.size() > eff_window) ? (history.size() - eff_window) : 0;
         const size_t end_idx = history.size() - 1;
         const int32_t last_token = history[end_idx];
 
@@ -179,7 +187,7 @@ public:
                 ++match_len;
             }
 
-            if (match_len >= dry_allowed_length) {
+            if (match_len >= eff_allowed) {
                 auto it = max_match_len.find(next_tok);
                 if (it == max_match_len.end() || match_len > it->second) {
                     max_match_len[next_tok] = match_len;
@@ -187,12 +195,20 @@ public:
             }
         }
 
+        constexpr double kMaxPenalty = 1e30;
         for (const auto& kv : max_match_len) {
             const int32_t tid = kv.first;
-            const int exponent = kv.second - dry_allowed_length;
-            const float penalty =
-                dry_multiplier * std::pow(dry_base, static_cast<float>(exponent));
-            logits[static_cast<size_t>(tid)] -= penalty;
+            const int exponent = kv.second - eff_allowed;
+            const double raw_penalty =
+                static_cast<double>(dry_multiplier) *
+                std::pow(static_cast<double>(dry_base), static_cast<double>(exponent));
+            const float penalty = (!std::isfinite(raw_penalty) || raw_penalty > kMaxPenalty)
+                                      ? static_cast<float>(kMaxPenalty)
+                                      : static_cast<float>(raw_penalty);
+            float& score = logits[static_cast<size_t>(tid)];
+            if (std::isfinite(score)) {
+                score -= penalty;
+            }
         }
     }
 
@@ -216,8 +232,14 @@ public:
             config.dry_sequence_breakers);
 
         const size_t vocab_size = logits.size();
+        const float kNegInf = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < vocab_size; ++i) {
+            if (std::isnan(logits[i])) {
+                logits[i] = kNegInf;
+            }
+        }
 
-        if (config.temperature <= 0.0f) {
+        if (std::isnan(config.temperature) || config.temperature <= 0.0f) {
             int32_t best_id = 0;
             float best_logit = logits[0];
             for (size_t i = 1; i < vocab_size; ++i) {
@@ -236,7 +258,12 @@ public:
         }
 
         auto cmp_desc = [](const TokenCandidate& a, const TokenCandidate& b) {
-            if (a.logit != b.logit) {
+            const bool a_nan = std::isnan(a.logit);
+            const bool b_nan = std::isnan(b.logit);
+            if (a_nan != b_nan) {
+                return !a_nan;
+            }
+            if (!a_nan && a.logit != b.logit) {
                 return a.logit > b.logit;
             }
             return a.id < b.id;
@@ -251,25 +278,70 @@ public:
 
         // Temperature-scaled numerically stable softmax.
         const double max_logit = static_cast<double>(candidates[0].logit);
-        const double inv_temp = 1.0 / static_cast<double>(config.temperature);
         std::vector<double> probs_d(candidates.size(), 0.0);
-        double sum_exp = 0.0;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            const double val = std::exp((static_cast<double>(candidates[i].logit) - max_logit) * inv_temp);
-            probs_d[i] = val;
-            sum_exp += val;
-        }
-        if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) {
-            candidates.resize(1);
-            candidates[0].prob = 1.0f;
-            return candidates;
-        }
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            probs_d[i] /= sum_exp;
+
+        if (std::isinf(max_logit) && max_logit > 0.0) {
+            // One or more +Inf logits: assign uniform mass across all +Inf ties.
+            size_t inf_count = 0;
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (std::isinf(candidates[i].logit) && candidates[i].logit > 0.0f) {
+                    probs_d[i] = 1.0;
+                    ++inf_count;
+                } else {
+                    break;
+                }
+            }
+            const double inv_cnt = 1.0 / static_cast<double>(inf_count);
+            for (size_t i = 0; i < inf_count; ++i) {
+                probs_d[i] = inv_cnt;
+            }
+        } else if (!std::isfinite(max_logit)) {
+            // All candidates are -Inf (or sanitized NaN): uniform fallback.
+            const double inv_n = 1.0 / static_cast<double>(candidates.size());
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                probs_d[i] = inv_n;
+            }
+        } else {
+            const double inv_temp = 1.0 / static_cast<double>(config.temperature);
+            if (!std::isfinite(inv_temp)) {
+                // Subnormal temperature overflowed 1/T to +Inf: uniform over max_logit ties.
+                size_t tie_count = 0;
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    if (static_cast<double>(candidates[i].logit) == max_logit) {
+                        probs_d[i] = 1.0;
+                        ++tie_count;
+                    } else {
+                        break;
+                    }
+                }
+                const double inv_cnt = 1.0 / static_cast<double>(tie_count);
+                for (size_t i = 0; i < tie_count; ++i) {
+                    probs_d[i] = inv_cnt;
+                }
+            } else {
+                double sum_exp = 0.0;
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    double val = 0.0;
+                    if (std::isfinite(candidates[i].logit)) {
+                        const double diff = static_cast<double>(candidates[i].logit) - max_logit;
+                        val = std::exp(diff * inv_temp);
+                    }
+                    probs_d[i] = val;
+                    sum_exp += val;
+                }
+                if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) {
+                    candidates.resize(1);
+                    candidates[0].prob = 1.0f;
+                    return candidates;
+                }
+                for (size_t i = 0; i < candidates.size(); ++i) {
+                    probs_d[i] /= sum_exp;
+                }
+            }
         }
 
         // Min-P filtering (relative to top probability).
-        if (config.min_p > 0.0f) {
+        if (std::isfinite(config.min_p) && config.min_p > 0.0f) {
             const double threshold = probs_d[0] * static_cast<double>(config.min_p);
             size_t keep = 1;
             while (keep < candidates.size() && probs_d[keep] >= threshold) {
@@ -282,14 +354,16 @@ public:
                 for (double p : probs_d) {
                     norm += p;
                 }
-                for (double& p : probs_d) {
-                    p /= norm;
+                if (norm > 0.0 && std::isfinite(norm)) {
+                    for (double& p : probs_d) {
+                        p /= norm;
+                    }
                 }
             }
         }
 
         // Top-P (nucleus) truncation.
-        if (config.top_p > 0.0f && config.top_p < 1.0f) {
+        if (std::isfinite(config.top_p) && config.top_p > 0.0f && config.top_p < 1.0f) {
             double cumsum = 0.0;
             size_t keep = 0;
             for (size_t i = 0; i < candidates.size(); ++i) {
@@ -306,8 +380,10 @@ public:
                 for (double p : probs_d) {
                     norm += p;
                 }
-                for (double& p : probs_d) {
-                    p /= norm;
+                if (norm > 0.0 && std::isfinite(norm)) {
+                    for (double& p : probs_d) {
+                        p /= norm;
+                    }
                 }
             }
         }
@@ -338,16 +414,29 @@ public:
         if (candidates.size() == 1) {
             return candidates[0].id;
         }
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-        const double u = uni(rng);
-        double cumsum = 0.0;
+        double total = 0.0;
         for (const auto& c : candidates) {
-            cumsum += static_cast<double>(c.prob);
-            if (u < cumsum) {
-                return c.id;
+            if (std::isfinite(c.prob) && c.prob > 0.0f) {
+                total += static_cast<double>(c.prob);
             }
         }
-        return candidates.back().id;
+        if (total <= 0.0 || !std::isfinite(total)) {
+            return candidates[0].id;
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double target = uni(rng) * total;
+        double cumsum = 0.0;
+        int32_t last_positive = candidates[0].id;
+        for (const auto& c : candidates) {
+            if (std::isfinite(c.prob) && c.prob > 0.0f) {
+                last_positive = c.id;
+                cumsum += static_cast<double>(c.prob);
+                if (target < cumsum) {
+                    return c.id;
+                }
+            }
+        }
+        return last_positive;
     }
 
     template <typename Rng>
@@ -357,19 +446,19 @@ public:
         }
         double total = 0.0;
         for (float p : probs) {
-            if (p > 0.0f) {
+            if (std::isfinite(p) && p > 0.0f) {
                 total += static_cast<double>(p);
             }
         }
-        if (total <= 0.0) {
-            throw std::invalid_argument("probs must have positive total mass");
+        if (total <= 0.0 || !std::isfinite(total)) {
+            throw std::invalid_argument("probs must have positive finite total mass");
         }
         std::uniform_real_distribution<double> uni(0.0, 1.0);
         const double target = uni(rng) * total;
         double cumsum = 0.0;
         int32_t last_positive = 0;
         for (size_t i = 0; i < probs.size(); ++i) {
-            if (probs[i] > 0.0f) {
+            if (std::isfinite(probs[i]) && probs[i] > 0.0f) {
                 last_positive = static_cast<int32_t>(i);
                 cumsum += static_cast<double>(probs[i]);
                 if (target < cumsum) {
@@ -401,13 +490,19 @@ public:
         std::vector<double> residual(target_p.size(), 0.0);
         double sum = 0.0;
         for (size_t i = 0; i < target_p.size(); ++i) {
-            const double diff = static_cast<double>(target_p[i]) - static_cast<double>(draft_q[i]);
+            const double tp = (std::isfinite(target_p[i]) && target_p[i] > 0.0f)
+                                  ? static_cast<double>(target_p[i])
+                                  : 0.0;
+            const double dq = (std::isfinite(draft_q[i]) && draft_q[i] > 0.0f)
+                                  ? static_cast<double>(draft_q[i])
+                                  : 0.0;
+            const double diff = tp - dq;
             if (diff > 0.0) {
                 residual[i] = diff;
                 sum += diff;
             }
         }
-        if (sum <= 0.0) {
+        if (sum <= 0.0 || !std::isfinite(sum)) {
             return sample_categorical(target_p, rng);
         }
         std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -459,8 +554,10 @@ public:
                 throw std::out_of_range("Draft token index out of range");
             }
 
-            const double px = static_cast<double>(p_i[static_cast<size_t>(x_i)]);
-            const double qx = static_cast<double>(q_i[static_cast<size_t>(x_i)]);
+            const float raw_px = p_i[static_cast<size_t>(x_i)];
+            const float raw_qx = q_i[static_cast<size_t>(x_i)];
+            const double px = (std::isfinite(raw_px) && raw_px > 0.0f) ? static_cast<double>(raw_px) : 0.0;
+            const double qx = (std::isfinite(raw_qx) && raw_qx > 0.0f) ? static_cast<double>(raw_qx) : 0.0;
 
             double accept_prob = 0.0;
             if (qx <= 0.0) {
@@ -470,7 +567,7 @@ public:
             }
 
             const double u = uni(rng);
-            if (u <= accept_prob) {
+            if (u < accept_prob) {
                 result.tokens.push_back(x_i);
                 ++result.num_accepted;
             } else {

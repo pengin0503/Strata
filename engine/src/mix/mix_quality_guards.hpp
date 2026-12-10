@@ -169,7 +169,8 @@ private:
     // offset == 0 is the most recently pushed token; offset == ring_count_ - 1 is oldest.
     int32_t ring_from_back(size_t offset) const noexcept {
         const size_t cap = ring_.size();
-        const size_t idx = (ring_head_ + cap - 1 - offset) % cap;
+        const size_t off = offset % cap;
+        const size_t idx = (ring_head_ + cap - 1u - off) % cap;
         return ring_[idx];
     }
 
@@ -179,10 +180,12 @@ private:
             return 0;
         }
 
-        for (size_t n = cfg_.min_ngram; n <= cfg_.max_ngram; ++n) {
-            if (ring_count_ < n * repeats) {
-                break;
-            }
+        const size_t max_possible_n = ring_count_ / repeats;
+        if (cfg_.min_ngram > max_possible_n) {
+            return 0;
+        }
+        const size_t upper_n = std::min(cfg_.max_ngram, max_possible_n);
+        for (size_t n = cfg_.min_ngram; n <= upper_n; ++n) {
             bool matched = true;
             for (size_t r = 1; r < repeats && matched; ++r) {
                 const size_t base_offset = r * n;
@@ -451,6 +454,9 @@ public:
     size_t compute_mask(const std::string_view* candidates,
                         uint8_t* allowed_mask,
                         size_t count) const noexcept {
+        if (candidates == nullptr || allowed_mask == nullptr || count == 0) {
+            return 0;
+        }
         const size_t limit = std::min(count, kMaxTopK);
         size_t allowed = 0;
         for (size_t i = 0; i < limit; ++i) {
@@ -460,6 +466,9 @@ public:
                 ++allowed;
             }
         }
+        for (size_t i = limit; i < count; ++i) {
+            allowed_mask[i] = 0u;
+        }
         return allowed;
     }
 
@@ -468,6 +477,9 @@ public:
                       float* logits,
                       size_t count,
                       float neg_inf = -std::numeric_limits<float>::infinity()) const noexcept {
+        if (candidates == nullptr || logits == nullptr || count == 0) {
+            return 0;
+        }
         const size_t limit = std::min(count, kMaxTopK);
         size_t allowed = 0;
         for (size_t i = 0; i < limit; ++i) {
@@ -476,6 +488,9 @@ public:
             } else {
                 logits[i] = neg_inf;
             }
+        }
+        for (size_t i = limit; i < count; ++i) {
+            logits[i] = neg_inf;
         }
         return allowed;
     }
@@ -624,6 +639,9 @@ private:
                     return true;
                 }
                 if (c == '{') {
+                    if (st.depth >= kMaxNestingDepth) {
+                        return false;
+                    }
                     st.stack[st.depth++] = ContainerKind::Object;
                     st.expect = JsonExpect::ObjectKeyOrClose;
                     return true;
