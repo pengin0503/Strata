@@ -1052,6 +1052,11 @@ if(STRATA_BUILD_TESTS)
   endif()
 endif()
 
+option(STRATA_BUILD_HARDWARE_FREE_TESTS "Build hardware-free C++17 unit tests" OFF)
+if(STRATA_BUILD_HARDWARE_FREE_TESTS)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/HardwareFreeTests.cmake)
+endif()
+
 # ---- HIP gfx906: every CUDA source of the tree is compiled as HIP ----
 strata_hip_gfx906_sources()
 
