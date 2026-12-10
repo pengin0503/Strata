@@ -22,6 +22,7 @@ import type {
   ZeroConfigAutoTuneResult,
 } from "../../lib/zeroConfigAutoTuner.mjs";
 import {
+  DESKTOP_TEMPERATURE_SLIDER,
   loadDesktopMixUiPrefs,
   saveLastLoadedModel,
   type DesktopMixRuntimeConfig,
@@ -85,6 +86,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   );
   const [localOverrides, setLocalOverrides] =
     useState<ManualAutoTuneOverrides | null>(null);
+  const [rememberedModelRev, setRememberedModelRev] = useState(0);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const popoverId = useId();
   const mixBarId = useId();
@@ -95,6 +97,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
         path: currentModelPath,
         name: currentModelName ?? undefined,
       });
+      setRememberedModelRev((rev) => rev + 1);
     }
   }, [currentModelPath, currentModelName]);
 
@@ -215,6 +218,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
       <Rx7800XtMixBarToggleButton
         isOpen={mixBarOpen}
         alwaysShow={alwaysShowMixBar}
+        aria-controls={showMixBar ? mixBarId : undefined}
         onToggle={() => {
           setPopoverOpen(false);
           setMixBarOpen((prev) => !prev);
@@ -254,7 +258,6 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           width="20"
           height="20"
           viewBox="0 0 20 20"
-          role="img"
           aria-hidden="true"
           style={{ transform: "rotate(-90deg)" }}
         >
@@ -302,6 +305,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             alwaysShow={alwaysShowMixBar}
             onAlwaysShowChange={setAlwaysShowMixBar}
             currentModelPath={currentModelPath}
+            rememberedModelRev={rememberedModelRev}
             onReloadRememberedModel={handleReloadRemembered}
             onApplyConfig={handleMixConfigApply}
           />
@@ -357,9 +361,9 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             </div>
             <input
               type="range"
-              min={0}
-              max={1.5}
-              step={0.05}
+              min={DESKTOP_TEMPERATURE_SLIDER.min}
+              max={DESKTOP_TEMPERATURE_SLIDER.max}
+              step={DESKTOP_TEMPERATURE_SLIDER.step}
               value={effectiveTune.temperature}
               onChange={(e) =>
                 updateOverrides({

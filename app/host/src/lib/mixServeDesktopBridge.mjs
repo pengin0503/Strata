@@ -92,26 +92,36 @@ function resolveStorage(storage) {
   if (storage && typeof storage.getItem === "function" && typeof storage.setItem === "function") {
     return storage;
   }
-  if (typeof globalThis !== "undefined" && globalThis.localStorage) {
-    return globalThis.localStorage;
+  try {
+    if (typeof globalThis !== "undefined" && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    return null;
   }
   return null;
 }
 
+function isNumericInput(v) {
+  if (typeof v === "number") return Number.isFinite(v);
+  if (typeof v === "string") return v.trim() !== "" && Number.isFinite(Number(v));
+  return false;
+}
+
 export function clampThinkBudget(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) {
+  if (!isNumericInput(value)) {
     return DESKTOP_THINK_BUDGET_SLIDER.default;
   }
+  const num = Number(value);
   const snapped = Math.round(num / DESKTOP_THINK_BUDGET_SLIDER.step) * DESKTOP_THINK_BUDGET_SLIDER.step;
   return Math.min(DESKTOP_THINK_BUDGET_SLIDER.max, Math.max(DESKTOP_THINK_BUDGET_SLIDER.min, snapped));
 }
 
 export function clampTemperature(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) {
+  if (!isNumericInput(value)) {
     return DESKTOP_TEMPERATURE_SLIDER.default;
   }
+  const num = Number(value);
   const snapped = Math.round(num / DESKTOP_TEMPERATURE_SLIDER.step) * DESKTOP_TEMPERATURE_SLIDER.step;
   const clamped = Math.min(DESKTOP_TEMPERATURE_SLIDER.max, Math.max(DESKTOP_TEMPERATURE_SLIDER.min, snapped));
   return Number(clamped.toFixed(2));
@@ -190,10 +200,10 @@ function normalizeDesktopMixUiPrefs(raw) {
   return {
     alwaysShowMixBar: Boolean(obj.alwaysShowMixBar),
     presetId,
-    thinkBudget: Number.isFinite(Number(obj.thinkBudget))
+    thinkBudget: isNumericInput(obj.thinkBudget)
       ? clampThinkBudget(obj.thinkBudget)
       : undefined,
-    temperature: Number.isFinite(Number(obj.temperature))
+    temperature: isNumericInput(obj.temperature)
       ? clampTemperature(obj.temperature)
       : undefined,
     kvFormat,
@@ -231,18 +241,18 @@ export function formatThinkingSpeedSummary({
   decodeTokS = null,
   truncated = false,
 } = {}) {
-  const tokens = Math.max(0, Math.floor(Number(thinkingTokens) || 0));
-  const sec = Math.max(0, (Number(elapsedMs) || 0) / 1000);
+  const tokens = isNumericInput(thinkingTokens) ? Math.max(0, Math.floor(Number(thinkingTokens))) : 0;
+  const sec = isNumericInput(elapsedMs) ? Math.max(0, Number(elapsedMs) / 1000) : 0;
   const secStr = sec >= 10 ? sec.toFixed(1) : sec.toFixed(2);
   const headerLabelJa = truncated
     ? `思考 ${tokens} tok・${secStr}秒（上限到達）`
     : `思考 ${tokens} tok・${secStr}秒`;
 
   const speedParts = [];
-  if (Number.isFinite(Number(prefillTokS)) && Number(prefillTokS) > 0) {
+  if (isNumericInput(prefillTokS) && Number(prefillTokS) > 0) {
     speedParts.push(`PP ${Number(prefillTokS).toFixed(0)}`);
   }
-  if (Number.isFinite(Number(decodeTokS)) && Number(decodeTokS) > 0) {
+  if (isNumericInput(decodeTokS) && Number(decodeTokS) > 0) {
     speedParts.push(`TG ${Number(decodeTokS).toFixed(1)}`);
   }
   const speedBadge = speedParts.length > 0 ? `${speedParts.join(" / ")} tok/s` : "";
@@ -283,7 +293,7 @@ export function computeDesktopMixVramBudget({
   osProfile = "ubuntu_2404_display",
   requestedChunk = 2048,
 } = {}) {
-  const safeCtx = Math.max(1024, Math.floor(Number(nCtx) || 32768));
+  const safeCtx = Math.max(1024, Math.floor((isNumericInput(nCtx) ? Number(nCtx) : 0) || 32768));
   const resolvedKv = selectDesktopKvFormat(safeCtx, kvFormat);
   const safeCapMib = resolveDesktopSafeCapMib(osProfile);
   const residentMib =
@@ -292,7 +302,7 @@ export function computeDesktopMixVramBudget({
     (safeCtx / 1024.0) * DESKTOP_KV_MIB_PER_1K[resolvedKv];
   const ceilingMib = safeCapMib - PEAK_VRAM_SAFETY_MARGIN_MIB;
 
-  const capReq = Math.max(256, Math.floor(Number(requestedChunk) || 2048));
+  const capReq = Math.max(256, Math.floor((isNumericInput(requestedChunk) ? Number(requestedChunk) : 0) || 2048));
   const candidates = PREFILL_CHUNK_LADDER.filter((c) => c <= capReq);
   const ladder = candidates.length > 0 ? candidates : [256];
 
@@ -315,6 +325,7 @@ export function computeDesktopMixVramBudget({
       ? osProfile
       : "windows_11_wddm",
     safeCapMib,
+    safeCeilingMib: ceilingMib,
     nCtx: safeCtx,
     kvFormat: resolvedKv,
     prefillChunk,
@@ -334,15 +345,17 @@ export function buildDesktopMixRuntimeConfig({
   temperature,
   frspecProfile,
 } = {}) {
-  const preset = DESKTOP_MIX_PRESETS[presetId] ?? DESKTOP_MIX_PRESETS.chat;
-  const targetCtx = Number.isFinite(Number(nCtx)) && Number(nCtx) > 0 ? Number(nCtx) : preset.nCtx;
+  const preset = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, presetId)
+    ? DESKTOP_MIX_PRESETS[presetId]
+    : DESKTOP_MIX_PRESETS.chat;
+  const targetCtx = isNumericInput(nCtx) && Number(nCtx) > 0 ? Number(nCtx) : preset.nCtx;
   const targetKv = kvFormat ?? preset.kvFormat;
   const targetTemp =
-    Number.isFinite(Number(temperature)) && Number(temperature) >= 0
+    isNumericInput(temperature) && Number(temperature) >= 0
       ? clampTemperature(temperature)
       : preset.temperature;
   const targetThink =
-    Number.isFinite(Number(thinkBudget)) && Number(thinkBudget) >= 0
+    isNumericInput(thinkBudget) && Number(thinkBudget) >= 0
       ? clampThinkBudget(thinkBudget)
       : preset.thinkBudget;
   const targetFrspec = frspecProfile || preset.frspecProfile;

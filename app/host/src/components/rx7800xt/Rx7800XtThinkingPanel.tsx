@@ -1,5 +1,6 @@
 import { useMemo, useState, type FC } from "react";
 import {
+  clampThinkBudget,
   extendThinkingBudget,
   formatThinkingSpeedSummary,
 } from "../../lib/mixServeDesktopBridge.mjs";
@@ -13,6 +14,7 @@ export interface Rx7800XtThinkingPanelProps {
   truncated?: boolean;
   currentThinkBudget?: number;
   defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onExtendThinking?: (nextBudget: number) => void;
 }
 
@@ -30,6 +32,7 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
   truncated = false,
   currentThinkBudget = 768,
   defaultOpen = false,
+  onOpenChange,
   onExtendThinking,
 }) => {
   const [open, setOpen] = useState<boolean>(defaultOpen);
@@ -45,7 +48,15 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
     [thinkingTokens, elapsedMs, prefillTokS, decodeTokS, truncated]
   );
 
-  const nextBudget = extendThinkingBudget(currentThinkBudget, "step");
+  const clampedCurrentBudget = clampThinkBudget(currentThinkBudget);
+  const nextBudget = extendThinkingBudget(clampedCurrentBudget, "step");
+  const canExtend = nextBudget > clampedCurrentBudget;
+
+  const handleToggle = () => {
+    const next = !open;
+    setOpen(next);
+    onOpenChange?.(next);
+  };
 
   return (
     <div
@@ -65,7 +76,7 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
         <button
           type="button"
           aria-expanded={open}
-          onClick={() => setOpen((prev) => !prev)}
+          onClick={handleToggle}
           style={{
             display: "inline-flex",
             alignItems: "center",
@@ -91,7 +102,7 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
           </span>
         )}
 
-        {summary.isTruncated && onExtendThinking && (
+        {summary.isTruncated && canExtend && onExtendThinking && (
           <button
             type="button"
             data-testid="rx7800xt-thinking-extend-btn"

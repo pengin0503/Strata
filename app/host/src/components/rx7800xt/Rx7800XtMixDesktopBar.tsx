@@ -24,6 +24,7 @@ export interface Rx7800XtMixBarToggleButtonProps {
   alwaysShow: boolean;
   onToggle: () => void;
   summaryHint?: string;
+  "aria-controls"?: string;
 }
 
 /**
@@ -35,6 +36,7 @@ export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = (
   alwaysShow,
   onToggle,
   summaryHint,
+  "aria-controls": ariaControls,
 }) => {
   const active = isOpen || alwaysShow;
   return (
@@ -43,6 +45,7 @@ export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = (
       className="rx7800xt-mix-bar-toggle-btn"
       data-testid="rx7800xt-mix-bar-toggle"
       aria-expanded={active}
+      aria-controls={ariaControls}
       aria-label={alwaysShow ? "RX 7800 XT 設定バー（常時表示中）" : "RX 7800 XT 設定バーを表示"}
       title={summaryHint ?? (alwaysShow ? "常時表示中（設定から解除可能）" : "クリックで入力欄の上に設定バーを表示")}
       onClick={onToggle}
@@ -75,6 +78,7 @@ export interface Rx7800XtMixDesktopBarProps {
   alwaysShow?: boolean;
   onAlwaysShowChange?: (alwaysShow: boolean) => void;
   currentModelPath?: string | null;
+  rememberedModelRev?: number;
   onReloadRememberedModel?: (model: RememberedModelRecord) => void;
   onClearRememberedModel?: () => void;
   onApplyConfig?: (config: DesktopMixRuntimeConfig) => void;
@@ -97,6 +101,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   alwaysShow: controlledAlwaysShow,
   onAlwaysShowChange,
   currentModelPath = null,
+  rememberedModelRev = 0,
   onReloadRememberedModel,
   onClearRememberedModel,
   onApplyConfig,
@@ -139,10 +144,18 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     });
   }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat]);
 
+  useEffect(() => {
+    setRememberedModel(loadLastLoadedModel());
+  }, [currentModelPath, isOpen, rememberedModelRev]);
+
   const onApplyConfigRef = useRef(onApplyConfig);
   onApplyConfigRef.current = onApplyConfig;
+  const hasUserInteractedRef = useRef(false);
 
   useEffect(() => {
+    if (!hasUserInteractedRef.current) {
+      return;
+    }
     onApplyConfigRef.current?.(config);
   }, [config]);
 
@@ -151,6 +164,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   }
 
   const handlePresetClick = (id: DesktopMixPresetId) => {
+    hasUserInteractedRef.current = true;
     setPresetId(id);
     setThinkBudget(undefined);
     setTemperature(undefined);
@@ -228,7 +242,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           <select
             aria-label="KVキャッシュ形式"
             value={kvFormat}
-            onChange={(e) => setKvFormat(e.target.value as DesktopKvRequest)}
+            onChange={(e) => {
+              hasUserInteractedRef.current = true;
+              setKvFormat(e.target.value as DesktopKvRequest);
+            }}
             style={{ fontSize: 12, padding: "2px 4px", borderRadius: 4 }}
           >
             {DESKTOP_KV_OPTIONS.map((opt) => (
@@ -270,7 +287,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             max={DESKTOP_THINK_BUDGET_SLIDER.max}
             step={DESKTOP_THINK_BUDGET_SLIDER.step}
             value={config.thinkBudget}
-            onChange={(e) => setThinkBudget(clampThinkBudget(Number(e.target.value)))}
+            onChange={(e) => {
+              hasUserInteractedRef.current = true;
+              setThinkBudget(clampThinkBudget(Number(e.target.value)));
+            }}
             style={{ width: 120 }}
           />
           <span style={{ minWidth: 54, fontVariantNumeric: "tabular-nums" }}>
@@ -282,7 +302,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           <button
             type="button"
             data-testid="rx7800xt-extend-think-step"
-            onClick={() => setThinkBudget(extendThinkingBudget(config.thinkBudget, "step"))}
+            onClick={() => {
+              hasUserInteractedRef.current = true;
+              setThinkBudget(extendThinkingBudget(config.thinkBudget, "step"));
+            }}
             style={{ padding: "2px 6px", borderRadius: 5, fontSize: 11, cursor: "pointer" }}
           >
             +512
@@ -290,7 +313,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           <button
             type="button"
             data-testid="rx7800xt-extend-think-double"
-            onClick={() => setThinkBudget(extendThinkingBudget(config.thinkBudget, "double"))}
+            onClick={() => {
+              hasUserInteractedRef.current = true;
+              setThinkBudget(extendThinkingBudget(config.thinkBudget, "double"));
+            }}
             style={{ padding: "2px 6px", borderRadius: 5, fontSize: 11, cursor: "pointer" }}
           >
             2倍
@@ -307,7 +333,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             max={DESKTOP_TEMPERATURE_SLIDER.max}
             step={DESKTOP_TEMPERATURE_SLIDER.step}
             value={config.temperature}
-            onChange={(e) => setTemperature(clampTemperature(Number(e.target.value)))}
+            onChange={(e) => {
+              hasUserInteractedRef.current = true;
+              setTemperature(clampTemperature(Number(e.target.value)));
+            }}
             style={{ width: 96 }}
           />
           <span style={{ minWidth: 34, fontVariantNumeric: "tabular-nums" }}>
@@ -347,7 +376,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
 
         <span
           data-testid="rx7800xt-mix-summary-badge"
-          title={`ピーク予測 ${config.budget.estimatedPeakMib} / ${config.budget.safeCapMib} MiB (MTP: ${config.mtpMode})`}
+          title={`ピーク予測 ${config.budget.estimatedPeakMib} / ${config.budget.safeCeilingMib} MiB (上限 ${config.budget.safeCapMib} MiB, MTP: ${config.mtpMode})${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
           style={{ opacity: 0.85, marginLeft: "auto" }}
         >
           {config.summaryBadgeJa}

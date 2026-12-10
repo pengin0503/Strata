@@ -5,7 +5,7 @@ import { atBottom, lastReasoningLine, thoughtDuration } from '../lib/reasoning';
 import { formatStepDuration, hasMeaningfulWorkSteps, type WorkLogStep } from '../lib/work-log';
 import { Icon } from './ui';
 import { Rx7800XtThinkingPanel } from './rx7800xt/Rx7800XtThinkingPanel';
-import { extendActiveSessionThinkingBudget } from '../lib/store';
+import { extendActiveSessionThinkingBudget, useStore } from '../lib/store';
 import { loadDesktopMixUiPrefs } from '../lib/mixServeDesktopBridge.mjs';
 
 /**
@@ -24,7 +24,32 @@ export function ReasoningBlock({
   const text = message.reasoning ?? '';
   const body = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [stick, setStick] = useState(true);
+  const sessionThinkBudget = useStore(
+    s => s.sessions.find(sess => sess.id === s.activeSession)?.preferences?.thinkingBudget
+  );
+  const [prefsThinkBudget, setPrefsThinkBudget] = useState<number | undefined>(
+    () => loadDesktopMixUiPrefs().thinkBudget
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const syncPrefs = () => setPrefsThinkBudget(loadDesktopMixUiPrefs().thinkBudget);
+    const onMixConfig = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ thinkBudget?: number } | undefined>).detail;
+      if (typeof detail?.thinkBudget === 'number') {
+        setPrefsThinkBudget(detail.thinkBudget);
+      } else {
+        syncPrefs();
+      }
+    };
+    window.addEventListener('storage', syncPrefs);
+    window.addEventListener('strata:rx7800xt-mix-config', onMixConfig);
+    return () => {
+      window.removeEventListener('storage', syncPrefs);
+      window.removeEventListener('strata:rx7800xt-mix-config', onMixConfig);
+    };
+  }, []);
   const thinking = !!message.streaming && message.reasoningMs === undefined && !message.content;
   const startMs = message.reasoningStartedAt ?? (message.at ? Date.parse(message.at) : NaN);
   const [now, setNow] = useState(() => Date.now());
@@ -41,8 +66,8 @@ export function ReasoningBlock({
   const fallbackMs = message.reasoningMs ?? (totalDurationMs && totalDurationMs >= 1000 ? totalDurationMs : undefined);
   const elapsedMs = thinking && Number.isFinite(startMs) ? Math.max(0, now - startMs) : (fallbackMs ?? 0);
   const estThinkTokens = text ? Math.max(1, Math.ceil(text.length / 4)) : 0;
-  const currentThinkBudget = loadDesktopMixUiPrefs().thinkBudget ?? 768;
-  const thinkTruncated = !thinking && estThinkTokens >= currentThinkBudget;
+  const currentThinkBudget = sessionThinkBudget ?? prefsThinkBudget ?? 0;
+  const thinkTruncated = !thinking && currentThinkBudget > 0 && estThinkTokens >= currentThinkBudget;
   const took = thoughtDuration(fallbackMs);
   const label = thinking ? lastReasoningLine(text) || tr('Thinking…') : took ? tr('Thought for {0}', [took]) : tr('Reasoning');
   const paragraphs = open ? text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean) : [];
@@ -50,7 +75,11 @@ export function ReasoningBlock({
     ? (workSteps ?? []).filter(s => s.kind !== 'start' && s.kind !== 'done' && s.kind !== 'think' && !/^(?:read|reading) your message$/i.test(s.title.trim()))
     : [];
 
-  return <details className="rz" open={open} data-live={thinking || undefined} data-streaming={message.streaming || undefined} onToggle={e => setOpen(e.currentTarget.open)}>
+  return <details className="rz" open={open} data-live={thinking || undefined} data-streaming={message.streaming || undefined} onToggle={e => {
+    const nextOpen = e.currentTarget.open;
+    setOpen(nextOpen);
+    if (!nextOpen) setPanelOpen(false);
+  }}>
     <summary>
       <span className="rz__icon" aria-hidden="true"><Icon name="thinking" size={13}/></span>
       <span className="rz__label">{label}</span>
@@ -84,9 +113,10 @@ export function ReasoningBlock({
             truncated={thinkTruncated}
             currentThinkBudget={currentThinkBudget}
             defaultOpen={false}
+            onOpenChange={setPanelOpen}
             onExtendThinking={extendActiveSessionThinkingBudget}
           />
-          {paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text}
+          {!panelOpen ? (paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text) : null}
         </div>
       ) : null}
       {open && thinking && !stick ? <button type="button" className="rz__jump" onClick={() => { setStick(true); }}><Icon name="chevron" size={11}/>{tr('Jump to latest')}</button> : null}

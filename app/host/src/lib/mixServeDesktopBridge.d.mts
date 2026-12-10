@@ -58,6 +58,7 @@ export interface DesktopMixPreset {
 export interface DesktopMixVramBudget {
   osProfile: DesktopOsProfileId;
   safeCapMib: number;
+  safeCeilingMib: number;
   nCtx: number;
   kvFormat: DesktopKvFormat;
   prefillChunk: number;

@@ -7,6 +7,7 @@ export interface OsProfileSpec {
   readonly id: OsProfileId;
   readonly label: string;
   readonly vramBudgetMib: number;
+  readonly safeCeilingMib: number;
   readonly maxCtxTokens: number;
 }
 
