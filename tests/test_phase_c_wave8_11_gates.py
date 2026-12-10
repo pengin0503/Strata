@@ -24,6 +24,7 @@ class PhaseCGateCheckerTests(unittest.TestCase):
             "os_profile": "linux-display",
             "pswpin_delta": 0,
             "pswpout_delta": 0,
+            "pgmajfault_delta": 0,
             "delta_kld": 0.0,
             "vgpr_spill": 0,
             "peak_vram_mib": 14500.0,
@@ -37,18 +38,37 @@ class PhaseCGateCheckerTests(unittest.TestCase):
         self.assertTrue(ok, msg=f"Unexpected failures: {fails}")
         self.assertEqual(warns, [])
 
-    def test_swap_or_drive_temp_fails_zero_ssd_gate(self) -> None:
+    def test_swap_pgmajfault_or_drive_temp_fails_zero_ssd_gate(self) -> None:
         rec = self._clean_record()
         rec["pswpout_delta"] = 1
         ok, fails, _ = evaluate_phase_c_run(rec)
         self.assertFalse(ok)
         self.assertTrue(any("0-SSD" in f for f in fails))
 
+        rec_maj = self._clean_record()
+        rec_maj["pgmajfault_delta"] = 2
+        ok_maj, fails_maj, _ = evaluate_phase_c_run(rec_maj)
+        self.assertFalse(ok_maj)
+        self.assertTrue(any("pgmajfault_delta" in f for f in fails_maj))
+
         rec2 = self._clean_record()
         rec2["env"]["STRATA_DRIVE_TEMP"] = "/tmp/spill"
         ok2, fails2, _ = evaluate_phase_c_run(rec2)
         self.assertFalse(ok2)
         self.assertTrue(any("STRATA_DRIVE_TEMP" in f for f in fails2))
+
+    def test_schema_os_profile_aliases_prevent_false_win11_fallback(self) -> None:
+        rec_disp = self._clean_record()
+        rec_disp["os_profile"] = "ubuntu_2404_display"
+        rec_disp["peak_vram_mib"] = 14700.0  # > win11 14336 ceiling, <= display 14848 ceiling
+        ok_disp, fails_disp, _ = evaluate_phase_c_run(rec_disp, strict_peak_margin=True)
+        self.assertTrue(ok_disp, msg=f"Unexpected failures: {fails_disp}")
+
+        rec_hl = self._clean_record()
+        rec_hl["os_profile"] = "ubuntu_2404_headless"
+        rec_hl["peak_vram_mib"] = 15250.0  # <= headless 15360 ceiling
+        ok_hl, fails_hl, _ = evaluate_phase_c_run(rec_hl, strict_peak_margin=True)
+        self.assertTrue(ok_hl, msg=f"Unexpected failures: {fails_hl}")
 
     def test_stage_specific_kld_and_spill_gates(self) -> None:
         rec = self._clean_record()
@@ -92,6 +112,7 @@ class PhaseCGateCheckerTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+        self.assertIn("Qwen4-35B-A3B-PLE-Q5_1.gguf", dry.stdout)
         self.assertIn("kv-256k-k8v4-capped", dry.stdout)
         self.assertIn("frspec-48k-default", dry.stdout)
         self.assertIn("frspec-48k-ja-rebalanced", dry.stdout)

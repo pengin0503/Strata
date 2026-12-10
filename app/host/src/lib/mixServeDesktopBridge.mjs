@@ -87,7 +87,8 @@ export const DESKTOP_MIX_PRESETS = Object.freeze({
   }),
 });
 
-const MIX_S_BASE_WEIGHTS_MIB = 11.94 * 1024.0;
+// Measured Qwen4-35B-A3B-mix-s resident weights (12.437 GiB) + fixed runtime/state (~0.44 GiB).
+const MIX_S_BASE_WEIGHTS_MIB = 12.437 * 1024.0;
 const MIX_S_RUNTIME_FIXED_MIB = 0.44 * 1024.0;
 const PEAK_VRAM_SAFETY_MARGIN_MIB = 512.0;
 const PREFILL_SCRATCH_MIB_PER_TOKEN = 0.45;

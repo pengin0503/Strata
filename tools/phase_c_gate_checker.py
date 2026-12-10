@@ -3,7 +3,7 @@
 
 Checks all invariants from docs/MIX1_WAVE8_10_DESIGN.md and
 docs/research/phase-c-wave8-11-review-and-candidates-2026-12-10.md:
-- Strict 0-SSD (pswpin_delta == 0, pswpout_delta == 0, STRATA_DRIVE_TEMP unset)
+- Strict 0-SSD (pswpin_delta == 0, pswpout_delta == 0, pgmajfault_delta == 0, STRATA_DRIVE_TEMP unset)
 - Precision locks (STRATA_HC_Q8 == 0, STRATA_KV_FP8 == 0)
 - Quality budget (stage-specific ΔKLD thresholds, combined hard cap <= 0.005)
 - ISA register-spill gate (vgpr_spill == 0)
@@ -23,6 +23,12 @@ OS_VRAM_CAPS_MIB: Dict[str, int] = {
     "win11-wddm": 14848,
     "linux-display": 15360,
     "linux-headless": 15872,
+}
+
+OS_PROFILE_ALIASES: Dict[str, str] = {
+    "windows_11_wddm": "win11-wddm",
+    "ubuntu_2404_display": "linux-display",
+    "ubuntu_2404_headless": "linux-headless",
 }
 
 STAGE_KLD_CAPS: Dict[str, float] = {
@@ -53,8 +59,11 @@ def evaluate_phase_c_run(
     # 1. 0-SSD invariant
     pswpin = int(record.get("pswpin_delta", 0))
     pswpout = int(record.get("pswpout_delta", 0))
-    if pswpin != 0 or pswpout != 0:
-        failures.append(f"0-SSD violation: pswpin_delta={pswpin}, pswpout_delta={pswpout}.")
+    pgmajfault = int(record.get("pgmajfault_delta", 0))
+    if pswpin != 0 or pswpout != 0 or pgmajfault != 0:
+        failures.append(
+            f"0-SSD violation: pswpin_delta={pswpin}, pswpout_delta={pswpout}, pgmajfault_delta={pgmajfault}."
+        )
 
     env = record.get("env", {}) or {}
     if env.get("STRATA_DRIVE_TEMP"):
@@ -86,7 +95,8 @@ def evaluate_phase_c_run(
             failures.append(f"ISA gate failed: vgpr_spill={spill} (must be 0).")
 
     # 5. Peak VRAM ceiling
-    os_profile = str(record.get("os_profile", "linux-display"))
+    raw_os_profile = str(record.get("os_profile", "linux-display"))
+    os_profile = OS_PROFILE_ALIASES.get(raw_os_profile, raw_os_profile)
     safe_cap = float(OS_VRAM_CAPS_MIB.get(os_profile, OS_VRAM_CAPS_MIB["win11-wddm"]))
     if "peak_vram_mib" in record and record["peak_vram_mib"] is not None:
         peak = float(record["peak_vram_mib"])
@@ -136,6 +146,7 @@ def main(argv: List[str] | None = None) -> int:
             "os_profile": "linux-display",
             "pswpin_delta": 0,
             "pswpout_delta": 0,
+            "pgmajfault_delta": 0,
             "delta_kld": 0.0,
             "vgpr_spill": 0,
             "peak_vram_mib": 14650.0,

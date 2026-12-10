@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FC } from "react";
+import { useEffect, useMemo, useRef, useState, type FC } from "react";
 import {
   buildDesktopMixRuntimeConfig,
   clampTemperature,
@@ -139,9 +139,12 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     });
   }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat]);
 
+  const onApplyConfigRef = useRef(onApplyConfig);
+  onApplyConfigRef.current = onApplyConfig;
+
   useEffect(() => {
-    onApplyConfig?.(config);
-  }, [config, onApplyConfig]);
+    onApplyConfigRef.current?.(config);
+  }, [config]);
 
   if (!isOpen && !alwaysShow) {
     return null;

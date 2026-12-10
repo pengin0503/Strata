@@ -39,6 +39,7 @@ class MixServeDesktopParityTests(unittest.TestCase):
             self.assertIn(str(cap), bridge_src)
         for rate in KV_MIB_PER_1K.values():
             self.assertIn(str(rate), bridge_src)
+        self.assertIn("12.437", bridge_src)
         self.assertIn("STRATA_KV_FP8", bridge_src)
         self.assertIn("STRATA_DRIVE_TEMP", bridge_src)
         self.assertIn("saveLastLoadedModel", bridge_src)
@@ -59,14 +60,23 @@ class MixServeDesktopParityTests(unittest.TestCase):
         self.assertIn("思考を伸ばして再生成", think_src)
 
     def test_python_and_js_256k_budget_agree(self) -> None:
-        py_budget = compute_safe_prefill_chunk(
-            n_ctx=262144,
+        py_display_192k = compute_safe_prefill_chunk(
+            n_ctx=196608,
             kv_format="k8v4",
             os_profile="linux-display",
             requested_chunk=2048,
         )
-        self.assertTrue(py_budget.fits_with_margin)
-        self.assertLessEqual(py_budget.estimated_peak_mib, 15360.0 - 512.0)
+        self.assertTrue(py_display_192k.fits_with_margin)
+        self.assertLessEqual(py_display_192k.estimated_peak_mib, 15360.0 - 512.0)
+
+        py_headless_256k = compute_safe_prefill_chunk(
+            n_ctx=262144,
+            kv_format="k8v4",
+            os_profile="linux-headless",
+            requested_chunk=2048,
+        )
+        self.assertTrue(py_headless_256k.fits_with_margin)
+        self.assertLessEqual(py_headless_256k.estimated_peak_mib, 15872.0 - 512.0)
 
         node = shutil.which("node")
         if not node:

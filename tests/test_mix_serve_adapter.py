@@ -32,15 +32,53 @@ class MixServeAdapterTests(unittest.TestCase):
         self.assertEqual(select_kv_format(196608, "auto"), "k8v4")
         self.assertEqual(select_kv_format(262144, "auto"), "k8v4")
 
-    def test_256k_linux_display_steps_down_prefill_chunk_for_512mib_margin(self) -> None:
-        budget = compute_safe_prefill_chunk(
+    def test_192k_display_and_256k_headless_step_down_prefill_chunk_for_512mib_margin(self) -> None:
+        display_192k = compute_safe_prefill_chunk(
+            n_ctx=196608,
+            kv_format="k8v4",
+            os_profile="linux-display",
+            requested_chunk=2048,
+        )
+        self.assertLess(display_192k.prefill_chunk, 2048)
+        self.assertTrue(display_192k.fits_with_margin)
+        self.assertLessEqual(display_192k.estimated_peak_mib, 15360.0 - 512.0)
+
+        display_256k = compute_safe_prefill_chunk(
             n_ctx=262144,
             kv_format="k8v4",
             os_profile="linux-display",
             requested_chunk=2048,
         )
-        self.assertLess(budget.prefill_chunk, 2048)
-        self.assertLessEqual(budget.estimated_peak_mib, 15360.0 - 512.0)
+        self.assertEqual(display_256k.prefill_chunk, 256)
+        self.assertFalse(display_256k.fits_with_margin)
+
+        headless_256k = compute_safe_prefill_chunk(
+            n_ctx=262144,
+            kv_format="k8v4",
+            os_profile="linux-headless",
+            requested_chunk=2048,
+        )
+        self.assertEqual(headless_256k.prefill_chunk, 256)
+        self.assertTrue(headless_256k.fits_with_margin)
+        self.assertLessEqual(headless_256k.estimated_peak_mib, 15872.0 - 512.0)
+
+    def test_schema_os_profile_aliases_resolve_correctly(self) -> None:
+        budget_disp = compute_safe_prefill_chunk(
+            n_ctx=98304,
+            kv_format="int8",
+            os_profile="ubuntu_2404_display",
+        )
+        self.assertEqual(budget_disp.os_profile, "linux-display")
+        self.assertEqual(budget_disp.safe_cap_mib, 15360)
+
+        budget_hl = compute_safe_prefill_chunk(
+            n_ctx=262144,
+            kv_format="k8v4",
+            os_profile="ubuntu_2404_headless",
+        )
+        self.assertEqual(budget_hl.os_profile, "linux-headless")
+        self.assertEqual(budget_hl.safe_cap_mib, 15872)
+        self.assertTrue(budget_hl.fits_with_margin)
 
     def test_unknown_os_profile_falls_back_to_win11_wddm_cap(self) -> None:
         budget = compute_safe_prefill_chunk(

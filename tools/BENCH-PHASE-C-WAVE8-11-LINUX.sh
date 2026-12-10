@@ -8,13 +8,13 @@ OS_PROFILE="linux-display"
 DRY_RUN=0
 BIN="${STRATA_MIX_BIN:-./build-linux-rocm/strata-mix}"
 MODEL="${STRATA_MIX_MODEL:-/mnt/k-drive/Qwen4-35B-A3B-MIX1/Qwen4-35B-A3B-mix-s.mix}"
-PLE="${STRATA_MIX_PLE:-/mnt/k-drive/Qwen4-35B-A3B-MIX1/Qwen4-35B-A3B-PLE-IQ4_NL.gguf}"
+PLE="${STRATA_MIX_PLE:-/mnt/k-drive/Qwen4-35B-A3B-MIX1/Qwen4-35B-A3B-PLE-Q5_1.gguf}"
 
 usage() {
   cat <<'EOF'
 Usage: tools/BENCH-PHASE-C-WAVE8-11-LINUX.sh [options]
   --suite <kv-ab|wave8-dpp|wave9-prefill|frspec-ja-ab|all>
-  --os-profile <linux-display|linux-headless>
+  --os-profile <linux-display|linux-headless|ubuntu_2404_display|ubuntu_2404_headless>
   --bin <path-to-strata-mix>
   --model <path-to-mix-s.mix>
   --ple <path-to-ple.gguf>
@@ -36,8 +36,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$OS_PROFILE" in
-  linux-display) SAFE_CAP_MIB=15360 ;;
-  linux-headless) SAFE_CAP_MIB=15872 ;;
+  linux-display|ubuntu_2404_display)
+    OS_PROFILE="linux-display"
+    SAFE_CAP_MIB=15360
+    CHUNK_192K=256
+    ;;
+  linux-headless|ubuntu_2404_headless)
+    OS_PROFILE="linux-headless"
+    SAFE_CAP_MIB=15872
+    CHUNK_192K=1536
+    ;;
   *) echo "Unsupported --os-profile: $OS_PROFILE" >&2; exit 2 ;;
 esac
 
@@ -51,9 +59,9 @@ export STRATA_MIX_FUSE_DENSE_PROJ=1
 
 read_vmstat_swap() {
   if [[ -r /proc/vmstat ]]; then
-    awk '/^pswpin /{in_v=$2} /^pswpout /{out_v=$2} END{printf "%d %d\n", in_v+0, out_v+0}' /proc/vmstat
+    awk '/^pswpin /{in_v=$2} /^pswpout /{out_v=$2} /^pgmajfault /{maj_v=$2} END{printf "%d %d %d\n", in_v+0, out_v+0, maj_v+0}' /proc/vmstat
   else
-    echo "0 0"
+    echo "0 0 0"
   fi
 }
 
@@ -71,26 +79,31 @@ run_arm() {
     return 0
   fi
 
-  local before_in before_out after_in after_out
-  read -r before_in before_out < <(read_vmstat_swap)
+  local before_in before_out before_maj after_in after_out after_maj
+  read -r before_in before_out before_maj < <(read_vmstat_swap)
   # shellcheck disable=SC2086
   env -u STRATA_DRIVE_TEMP ${extra_env} "${cmd[@]}"
-  read -r after_in after_out < <(read_vmstat_swap)
+  read -r after_in after_out after_maj < <(read_vmstat_swap)
 
   local d_in=$((after_in - before_in))
   local d_out=$((after_out - before_out))
-  echo "0-SSD CHECK (${label}): pswpin_delta=${d_in} pswpout_delta=${d_out}"
-  if [[ "$d_in" -ne 0 || "$d_out" -ne 0 ]]; then
+  local d_maj=$((after_maj - before_maj))
+  echo "0-SSD CHECK (${label}): pswpin_delta=${d_in} pswpout_delta=${d_out} pgmajfault_delta=${d_maj}"
+  if [[ "$d_in" -ne 0 || "$d_out" -ne 0 || "$d_maj" -ne 0 ]]; then
     echo "ERROR: 0-SSD invariant violated in arm ${label}!" >&2
     return 1
   fi
 }
 
 run_kv_ab() {
-  run_arm "kv-96k-int8" "STRATA_MIX_PREFILL_CHUNK=2048" --ctx 98304 --kv int8
-  run_arm "kv-192k-k8v4" "STRATA_MIX_PREFILL_CHUNK=1536" --ctx 196608 --kv k8v4
-  # 256K uses conservative prefill chunk cap to preserve 512 MiB peak VRAM margin.
-  run_arm "kv-256k-k8v4-capped" "STRATA_MIX_PREFILL_CHUNK=512" --ctx 262144 --kv k8v4
+  run_arm "kv-96k-int8" "STRATA_MIX_PREFILL_CHUNK=1024" --ctx 98304 --kv int8
+  run_arm "kv-192k-k8v4" "STRATA_MIX_PREFILL_CHUNK=${CHUNK_192K}" --ctx 196608 --kv k8v4
+  # 256K k8v4 (12.437 GiB weights + 1.92 GiB KV) requires chunk=256 and fits within the 512 MiB
+  # safety margin on linux-headless (15360 MiB safe ceiling); on linux-display it enters the margin.
+  if [[ "$OS_PROFILE" == "linux-display" ]]; then
+    echo "NOTE: kv-256k-k8v4-capped enters the 512 MiB safety margin on linux-display; use --os-profile linux-headless for full 512 MiB headroom."
+  fi
+  run_arm "kv-256k-k8v4-capped" "STRATA_MIX_PREFILL_CHUNK=256" --ctx 262144 --kv k8v4
 }
 
 run_wave8_dpp() {

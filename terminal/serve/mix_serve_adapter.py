@@ -20,6 +20,12 @@ OS_VRAM_CAPS_MIB: Dict[str, int] = {
     "linux-headless": 15872,
 }
 
+OS_PROFILE_ALIASES: Dict[str, str] = {
+    "windows_11_wddm": "win11-wddm",
+    "ubuntu_2404_display": "linux-display",
+    "ubuntu_2404_headless": "linux-headless",
+}
+
 # Measured KV footprint rates from docs/MIX1_WAVE8_10_DESIGN.md (Stage 1-1):
 # fp16: 20.0 MiB/1K, int8: 11.0 MiB/1K (~1.05 GiB @ 96K), k8v4: 7.68 MiB/1K (1.44 GiB @ 192K, 1.92 GiB @ 256K).
 KV_MIB_PER_1K: Dict[str, float] = {
@@ -30,8 +36,8 @@ KV_MIB_PER_1K: Dict[str, float] = {
 
 VALID_FRSPEC_PROFILES = ("default", "48k-ja", "ja", "balanced")
 
-# mix-s resident weights (~11.94 GiB) + fixed runtime/state (~0.44 GiB).
-MIX_S_BASE_WEIGHTS_MIB: float = 11.94 * 1024.0
+# Measured Qwen4-35B-A3B-mix-s resident weights (12.437 GiB) + fixed runtime/state (~0.44 GiB).
+MIX_S_BASE_WEIGHTS_MIB: float = 12.437 * 1024.0
 MIX_S_RUNTIME_FIXED_MIB: float = 0.44 * 1024.0
 PEAK_VRAM_SAFETY_MARGIN_MIB: float = 512.0
 PREFILL_SCRATCH_MIB_PER_TOKEN: float = 0.45
@@ -58,9 +64,15 @@ class MixServeLaunchPlan:
     budget: MixServeBudget
 
 
+def normalize_os_profile(os_profile: str) -> str:
+    """Normalize Desktop/schema OS profile aliases to canonical adapter keys."""
+    canonical = OS_PROFILE_ALIASES.get(os_profile, os_profile)
+    return canonical if canonical in OS_VRAM_CAPS_MIB else "win11-wddm"
+
+
 def get_safe_cap_mib(os_profile: str) -> int:
     """Return safe VRAM ceiling in MiB; fail-safe to strictest Win11 WDDM cap."""
-    return OS_VRAM_CAPS_MIB.get(os_profile, OS_VRAM_CAPS_MIB["win11-wddm"])
+    return OS_VRAM_CAPS_MIB[normalize_os_profile(os_profile)]
 
 
 def select_kv_format(n_ctx: int, requested: str = "auto") -> str:
@@ -89,7 +101,8 @@ def compute_safe_prefill_chunk(
     if n_ctx <= 0:
         raise ValueError("n_ctx must be positive.")
     fmt = select_kv_format(n_ctx, kv_format)
-    safe_cap = get_safe_cap_mib(os_profile)
+    canonical_profile = normalize_os_profile(os_profile)
+    safe_cap = OS_VRAM_CAPS_MIB[canonical_profile]
     resident_mib = (
         MIX_S_BASE_WEIGHTS_MIB
         + MIX_S_RUNTIME_FIXED_MIB
@@ -113,7 +126,7 @@ def compute_safe_prefill_chunk(
             break
 
     return MixServeBudget(
-        os_profile=os_profile if os_profile in OS_VRAM_CAPS_MIB else "win11-wddm",
+        os_profile=canonical_profile,
         safe_cap_mib=safe_cap,
         n_ctx=n_ctx,
         kv_format=fmt,

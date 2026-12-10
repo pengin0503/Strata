@@ -39,16 +39,37 @@ test("selectDesktopKvFormat rejects fp8 and auto-switches by context length", ()
   assert.equal(selectDesktopKvFormat(262144, "auto"), "k8v4");
 });
 
-test("computeDesktopMixVramBudget caps 256K prefill chunk within 512 MiB safety margin", () => {
-  const budget = computeDesktopMixVramBudget({
+test("computeDesktopMixVramBudget caps 192K on display and 256K on headless within 512 MiB safety margin", () => {
+  const display192k = computeDesktopMixVramBudget({
+    nCtx: 196608,
+    kvFormat: "k8v4",
+    osProfile: "ubuntu_2404_display",
+    requestedChunk: 2048,
+  });
+  assert.ok(display192k.prefillChunk < 2048);
+  assert.equal(display192k.fitsWithMargin, true);
+  assert.ok(display192k.estimatedPeakMib <= 15360 - 512);
+
+  // With accurate 12.437 GiB mix-s base weights, 256K k8v4 exceeds display 14848 MiB safe ceiling
+  // and fits within the 512 MiB margin on headless (15360 MiB safe ceiling) at chunk=256.
+  const display256k = computeDesktopMixVramBudget({
     nCtx: 262144,
     kvFormat: "k8v4",
     osProfile: "ubuntu_2404_display",
     requestedChunk: 2048,
   });
-  assert.ok(budget.prefillChunk < 2048);
-  assert.equal(budget.fitsWithMargin, true);
-  assert.ok(budget.estimatedPeakMib <= 15360 - 512);
+  assert.equal(display256k.prefillChunk, 256);
+  assert.equal(display256k.fitsWithMargin, false);
+
+  const headless256k = computeDesktopMixVramBudget({
+    nCtx: 262144,
+    kvFormat: "k8v4",
+    osProfile: "ubuntu_2404_headless",
+    requestedChunk: 2048,
+  });
+  assert.equal(headless256k.prefillChunk, 256);
+  assert.equal(headless256k.fitsWithMargin, true);
+  assert.ok(headless256k.estimatedPeakMib <= 15872 - 512);
 });
 
 test("buildDesktopMixRuntimeConfig enforces Dual-OS separation, 0-SSD, and MTP rejection sampling", () => {
@@ -95,7 +116,7 @@ test("last-loaded model persistence saves, restores, and clears cleanly", () => 
   const saved = saveLastLoadedModel(
     {
       path: "/mnt/k/Models/Qwen4-35B-A3B-mix-s.mix",
-      plePath: "/mnt/k/Models/Qwen4-35B-A3B-PLE-IQ4_NL.gguf",
+      plePath: "/mnt/k/Models/Qwen4-35B-A3B-PLE-Q5_1.gguf",
       format: "mix",
     },
     storage
@@ -105,7 +126,7 @@ test("last-loaded model persistence saves, restores, and clears cleanly", () => 
 
   const restored = loadLastLoadedModel(storage);
   assert.equal(restored.path, "/mnt/k/Models/Qwen4-35B-A3B-mix-s.mix");
-  assert.equal(restored.plePath, "/mnt/k/Models/Qwen4-35B-A3B-PLE-IQ4_NL.gguf");
+  assert.equal(restored.plePath, "/mnt/k/Models/Qwen4-35B-A3B-PLE-Q5_1.gguf");
   assert.equal(restored.format, "mix");
 
   clearLastLoadedModel(storage);
