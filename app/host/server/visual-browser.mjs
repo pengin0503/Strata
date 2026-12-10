@@ -433,6 +433,9 @@ export function createVisualBrowserManager({
       '--mute-audio',
       '--hide-scrollbars',
       '--disable-gpu-sandbox',
+      ...(process.platform === 'linux' && (process.env.CI || process.env.GITHUB_ACTIONS)
+        ? ['--no-sandbox', '--disable-dev-shm-usage']
+        : []),
       'about:blank',
     ];
     const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
