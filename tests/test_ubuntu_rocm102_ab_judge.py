@@ -1,0 +1,136 @@
+"""Unit tests for tools/ubuntu_rocm102_ab_judge.py."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import ubuntu_rocm102_ab_judge as judge  # noqa: E402
+
+
+class TestUbuntuRocm102AbJudge(unittest.TestCase):
+    def test_adopts_speedup_and_rejects_0ssd_kld_needle_and_power_regressions(self) -> None:
+        records = [
+            {
+                "case": "baseline",
+                "decode_tok_s": 100.0,
+                "prefill_tok_s": 2000.0,
+                "avg_power_w": 200.0,
+                "delta_kld": 0.0,
+                "needle_pass": "3/3",
+                "pswpin_delta": 0,
+                "pswpout_delta": 0,
+                "pgmajfault_delta": 0,
+            },
+            {
+                "case": "kernarg_scratch",
+                "decode_tok_s": 104.0,
+                "prefill_tok_s": 2100.0,
+                "avg_power_w": 202.0,
+                "delta_kld": 0.0001,
+                "needle_pass": "3/3",
+                "pswpin_delta": 0,
+                "pswpout_delta": 0,
+                "pgmajfault_delta": 0,
+            },
+            {
+                "case": "interrupt_off",
+                "decode_tok_s": 100.5,
+                "prefill_tok_s": 2010.0,
+                "avg_power_w": 220.0,
+                "delta_kld": 0.0,
+                "needle_pass": "3/3",
+                "pswpin_delta": 0,
+                "pswpout_delta": 0,
+                "pgmajfault_delta": 0,
+            },
+            {
+                "case": "bad_swap",
+                "decode_tok_s": 110.0,
+                "prefill_tok_s": 2200.0,
+                "avg_power_w": 200.0,
+                "delta_kld": 0.0,
+                "needle_pass": "3/3",
+                "pswpin_delta": 1,
+                "pswpout_delta": 0,
+                "pgmajfault_delta": 0,
+            },
+            {
+                "case": "bad_kld",
+                "decode_tok_s": 112.0,
+                "prefill_tok_s": 2300.0,
+                "avg_power_w": 200.0,
+                "delta_kld": 0.008,
+                "needle_pass": "3/3",
+                "pswpin_delta": 0,
+                "pswpout_delta": 0,
+                "pgmajfault_delta": 0,
+            },
+            {
+                "case": "bad_needle",
+                "decode_tok_s": 112.0,
+                "prefill_tok_s": 2300.0,
+                "avg_power_w": 200.0,
+                "delta_kld": 0.001,
+                "needle_pass": "2/3",
+                "pswpin_delta": 0,
+                "pswpout_delta": 0,
+                "pgmajfault_delta": 0,
+            },
+        ]
+
+        res = {j.case: j for j in judge.judge_records(records)}
+        self.assertEqual(res["baseline"].verdict, "BASELINE")
+        self.assertEqual(res["kernarg_scratch"].verdict, "ADOPT")
+        self.assertEqual(res["interrupt_off"].verdict, "REJECT")
+        self.assertTrue(any("POWER_REGRESSION" in r for r in res["interrupt_off"].reasons))
+        self.assertEqual(res["bad_swap"].verdict, "REJECT")
+        self.assertTrue(any("0-SSD_VIOLATION" in r for r in res["bad_swap"].reasons))
+        self.assertEqual(res["bad_kld"].verdict, "REJECT")
+        self.assertEqual(res["bad_needle"].verdict, "REJECT")
+
+    def test_cli_json_and_markdown_output(self) -> None:
+        script = REPO_ROOT / "tools" / "ubuntu_rocm102_ab_judge.py"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jsonl = pathlib.Path(tmpdir) / "summary.jsonl"
+            jsonl.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"case": "baseline", "decode_tok_s": 100.0, "avg_power_w": 200.0}),
+                        json.dumps({"case": "zen5_pcores_ple_ram", "decode_tok_s": 103.5, "avg_power_w": 201.0}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            r_json = subprocess.run(
+                [sys.executable, str(script), str(jsonl), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_json.returncode, 0, r_json.stderr)
+            parsed = json.loads(r_json.stdout)
+            self.assertEqual(parsed[1]["verdict"], "ADOPT")
+
+            r_md = subprocess.run(
+                [sys.executable, str(script), str(jsonl)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_md.returncode, 0, r_md.stderr)
+            self.assertIn("| `zen5_pcores_ple_ram` | **ADOPT** |", r_md.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
