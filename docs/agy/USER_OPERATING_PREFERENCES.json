@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Explicit practical operating boundaries confirmed directly by the user so agy (Neon) aligns optimization tradeoffs with real-world usage without wasting effort.",
+  "autonomy": {
+    "procedure_freedom": "full",
+    "note": "Do not force fixed step-by-step sequences; Neon freely decides execution order based on facts, maps, and A/B gates."
+  },
+  "vram_and_display_policy": {
+    "primary_ubuntu_profile": "ubuntu_2404_display (cap 15,360 MiB / safe ceiling 14,848 MiB)",
+    "igpu_headless_switching": "skip_unless_zero_effort_launch_time",
+    "note": "BIOS/cable iGPU headless switching is too tedious; only consider if fully automated at launch without manual setup. Otherwise optimize strictly around Display 14,848 MiB safe ceiling."
+  },
+  "zero_ssd_policy": {
+    "mix_s_primary_model": "strict (pswpin_delta == 0, pswpout_delta == 0, pgmajfault_delta == 0)",
+    "oversized_models_exceeding_ram_vram": "pragmatic_relaxation_allowed",
+    "note": "Enforce 0-SSD strictly on Qwen4-35B-A3B-mix-s and any model that fits in 16 GiB VRAM + 32 GB RAM. For models where 0-SSD is physically impossible, accept spill rather than blocking usage."
+  },
+  "gpu_power_and_clock_safety": {
+    "level": "conservative_safe_only",
+    "allowed": [
+      "Reversible launch-only amdgpu COMPUTE power profile (pp_power_profile_mode = 5, auto-restored to 0/auto on exit)"
+    ],
+    "avoid": [
+      "Aggressive undervolting / overclocking",
+      "Risky amdgpu.ppfeaturemask=0xffffffff manual voltage/frequency curve edits",
+      "Full ROCm or amdgpu.ko kernel driver rebuilds"
+    ]
+  },
+  "lora_policy": {
+    "current_state": "existing_japanese_improvement_lora_in_use",
+    "new_lora_training_planned": false,
+    "focus": "M9 A/B measurement of base mix-s vs base+existing JA LoRA (quality, fluency, side effects, VRAM/speed overhead)."
+  },
+  "measurement_and_token_policy": {
+    "speed_bench_error_budget_pct": "< 1.0% (target < 0.1% via Tier 0 passive probes)",
+    "heavy_profilers": "Isolate rocprofv3/perf/--hip-trace to separate Tier 1 single-shot diagnostic runs.",
+    "agy_token_budget": "Index-first lazy load + compact aggregated JSON (<= 400 tokens/run); keep raw trace CSVs on disk."
+  }
+}
