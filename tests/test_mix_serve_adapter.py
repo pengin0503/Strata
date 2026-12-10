@@ -193,6 +193,207 @@ class MixServeAdapterTests(unittest.TestCase):
         )
         self.assertEqual(s2["temperature"], 0.0)
 
+    def test_track14_default_off_preserves_exact_baseline(self) -> None:
+        term_dir = str(REPO_ROOT / "terminal")
+        if term_dir not in sys.path:
+            sys.path.insert(0, term_dir)
+        from serve.server_parts.engines import prepare_mix_serve_launch
+        from serve.server_parts.http_api import (
+            apply_rx7800xt_autotune_request_overrides,
+            extract_mix_track1_4_request_options,
+        )
+
+        cfg = {
+            "arch": "qwen4exp_mix1",
+            "model": "/models/mix-s.mix",
+            "ple": "/models/ple.gguf",
+            "n_ctx": 32768,
+            "kv_format": "auto",
+            "os_profile": "linux-display",
+            "temperature": 0.6,
+        }
+        _, env_default = prepare_mix_serve_launch(cfg, "/opt/strata/strata-mix", {"PATH": "/usr/bin"})
+        for key in (
+            "STRATA_MIX_ENABLE_LOSSLESS_SAMPLER",
+            "STRATA_MIX_ENABLE_COMPOSITE_DRAFTER",
+            "STRATA_MIX_ENABLE_QUALITY_GUARDS",
+            "STRATA_MIX_ENABLE_SERVE_SESSION",
+            "STRATA_MIX_ENABLE_YARN_LEANSPARSE",
+            "STRATA_MIX_ENABLE_JSON_MASK",
+            "STRATA_MIX_SAMPLER_PRESET",
+            "STRATA_MIX_YARN_TARGET_CTX",
+            "STRATA_LORA_ADAPTERS",
+        ):
+            self.assertNotIn(key, env_default)
+
+        # Explicit False in cfg also leaves env clean when not already set in base_env
+        cfg_off = dict(cfg)
+        cfg_off["track1_4"] = {
+            "enable_lossless_sampler": False,
+            "enable_composite_drafter": False,
+            "enable_quality_guards": False,
+            "enable_serve_session": False,
+            "enable_yarn_leansparse": False,
+            "enable_json_grammar_mask": False,
+        }
+        _, env_off = prepare_mix_serve_launch(cfg_off, "/opt/strata/strata-mix", {"PATH": "/usr/bin"})
+        self.assertEqual(env_off, env_default)
+
+        # HTTP request with no Track 1-4 fields returns empty dict and leaves sampling untouched
+        self.assertEqual(extract_mix_track1_4_request_options({}), {})
+        self.assertEqual(
+            extract_mix_track1_4_request_options(
+                {"rx7800xtAutoTune": {"temperature": 0.5, "enable_lossless_sampler": False}}
+            ),
+            {},
+        )
+        self.assertEqual(
+            apply_rx7800xt_autotune_request_overrides({"rx7800xtAutoTune": {}}, {"top_p": 0.9}),
+            {"top_p": 0.9},
+        )
+
+    def test_track14_opt_in_enablement_and_passthrough(self) -> None:
+        term_dir = str(REPO_ROOT / "terminal")
+        if term_dir not in sys.path:
+            sys.path.insert(0, term_dir)
+        from serve.server_parts.engines import prepare_mix_serve_launch
+        from serve.server_parts.http_api import (
+            apply_rx7800xt_autotune_request_overrides,
+            extract_mix_track1_4_request_options,
+        )
+
+        cfg = {
+            "arch": "qwen4exp_mix1",
+            "model": "/models/mix-s.mix",
+            "ple": "/models/ple.gguf",
+            "n_ctx": 262144,
+            "kv_format": "auto",
+            "os_profile": "linux-headless",
+            "track1_4": {
+                "enable_lossless_sampler": True,
+                "enable_composite_drafter": True,
+                "enable_quality_guards": True,
+                "enable_serve_session": True,
+                "enable_yarn_leansparse": True,
+                "enable_json_grammar_mask": True,
+                "sampler_preset": "Code_Json",
+                "yarn_target_ctx": 524288,
+                "lora_adapters": ["LPFchan-v1"],
+            },
+        }
+        _, env = prepare_mix_serve_launch(cfg, "/opt/strata/strata-mix", {"PATH": "/usr/bin"})
+        self.assertEqual(env["STRATA_MIX_ENABLE_LOSSLESS_SAMPLER"], "1")
+        self.assertEqual(env["STRATA_MIX_ENABLE_COMPOSITE_DRAFTER"], "1")
+        self.assertEqual(env["STRATA_MIX_ENABLE_QUALITY_GUARDS"], "1")
+        self.assertEqual(env["STRATA_MIX_ENABLE_SERVE_SESSION"], "1")
+        self.assertEqual(env["STRATA_MIX_ENABLE_YARN_LEANSPARSE"], "1")
+        self.assertEqual(env["STRATA_MIX_ENABLE_JSON_MASK"], "1")
+        self.assertEqual(env["STRATA_MIX_SAMPLER_PRESET"], "code_json")
+        self.assertEqual(env["STRATA_MIX_YARN_TARGET_CTX"], "524288")
+        self.assertEqual(env["STRATA_LORA_ADAPTERS"], "LPFchan-v1")
+
+        # Explicit False overrides a pre-existing "1" in base_env
+        _, env_override = prepare_mix_serve_launch(
+            {"arch": "qwen4exp_mix1", "model": "/m.mix", "ple": "/p.gguf", "enable_lossless_sampler": False},
+            "/opt/strata/strata-mix",
+            {"STRATA_MIX_ENABLE_LOSSLESS_SAMPLER": "1"},
+        )
+        self.assertEqual(env_override["STRATA_MIX_ENABLE_LOSSLESS_SAMPLER"], "0")
+
+        # HTTP request opt-in extraction and autotune sampler_preset hint
+        opts = extract_mix_track1_4_request_options(
+            {
+                "mixTrack14": {
+                    "enable_lossless_sampler": True,
+                    "enable_yarn_leansparse": True,
+                    "sampler_preset": "ja_chat",
+                    "yarn_target_ctx": 1048576,
+                    "lora_adapters": "OS-Software-ja",
+                }
+            }
+        )
+        self.assertEqual(
+            opts,
+            {
+                "enable_lossless_sampler": True,
+                "enable_yarn_leansparse": True,
+                "sampler_preset": "ja_chat",
+                "yarn_target_ctx": 1048576,
+                "lora_adapters": ["OS-Software-ja"],
+            },
+        )
+        sampling = apply_rx7800xt_autotune_request_overrides(
+            {"rx7800xtAutoTune": {"temperature": 0.45, "samplerPreset": "think_reasoning"}},
+            {},
+        )
+        self.assertAlmostEqual(sampling["temperature"], 0.45)
+        self.assertEqual(sampling["sampler_preset"], "think_reasoning")
+
+    def test_track14_hard_lock_and_validation_errors(self) -> None:
+        term_dir = str(REPO_ROOT / "terminal")
+        if term_dir not in sys.path:
+            sys.path.insert(0, term_dir)
+        from serve.server_parts.engines import prepare_mix_serve_launch
+        from serve.server_parts.http_api import (
+            apply_rx7800xt_autotune_request_overrides,
+            extract_mix_track1_4_request_options,
+        )
+
+        base_cfg = {
+            "arch": "qwen4exp_mix1",
+            "model": "/models/mix-s.mix",
+            "ple": "/models/ple.gguf",
+        }
+
+        # Hard-lock rejections in config
+        for bad_override in (
+            {"hc_q8": True},
+            {"kv_fp8": True},
+            {"drive_temp": "/tmp/ssd_swap"},
+            {"tree_verify": True},
+            {"lora_adapters": ["LPFchan-v1", "OS-Software-v2"]},
+            {"sampler_preset": "unknown_preset"},
+            {"yarn_target_ctx": 131072},
+            {"yarn_target_ctx": True},
+            {"track1_4": "not-a-dict"},
+        ):
+            bad_cfg = dict(base_cfg)
+            bad_cfg.update(bad_override)
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_override}"):
+                prepare_mix_serve_launch(bad_cfg, "/opt/strata/strata-mix", {})
+
+        # Hard-lock & invalid flag rejections in base_env
+        for bad_env in (
+            {"STRATA_MIX_TREE_VERIFY": "1"},
+            {"STRATA_LORA_ADAPTERS": "lpfchan,os-software"},
+            {"STRATA_MIX_SAMPLER_PRESET": "bogus"},
+            {"STRATA_MIX_YARN_TARGET_CTX": "999999"},
+            {"STRATA_MIX_ENABLE_LOSSLESS_SAMPLER": "maybe"},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for env {bad_env}"):
+                prepare_mix_serve_launch(base_cfg, "/opt/strata/strata-mix", bad_env)
+
+        # Hard-lock & validation rejections in HTTP request helpers
+        for bad_req in (
+            {"track1_4": {"hc_q8": True}},
+            {"track1_4": {"kv_fp8": True}},
+            {"track1_4": {"tree_verify": True}},
+            {"track1_4": {"drive_temp": "/tmp/swap"}},
+            {"track1_4": {"lora_adapters": ["LPFchan", "OS-Software"]}},
+            {"track1_4": {"sampler_preset": "invalid"}},
+            {"track1_4": {"yarn_target_ctx": 65536}},
+            {"track1_4": {"enable_lossless_sampler": "yes"}},
+            {"mixTrack14": ["bad"]},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for req {bad_req}"):
+                extract_mix_track1_4_request_options(bad_req)
+
+        with self.assertRaises(ValueError):
+            apply_rx7800xt_autotune_request_overrides(
+                {"rx7800xtAutoTune": {"sampler_preset": "invalid_preset"}},
+                {},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

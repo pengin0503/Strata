@@ -64,7 +64,7 @@ class TestDocsAndIndexIntegrity(unittest.TestCase):
         )
         # Ensure live Track 1 AB command includes --model
         self.assertIn(
-            "tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model",
+            "bash tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model",
             text,
         )
 
@@ -90,12 +90,12 @@ class TestDocsAndIndexIntegrity(unittest.TestCase):
                     commands_to_run.append(cmd + " --dry-run")
                 elif "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh" in cmd:
                     commands_to_run.append(
-                        "tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --dry-run --card card1 --cores 0-7 --nice -10 -- "
-                        "tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --dry-run"
+                        "bash tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --dry-run --card card1 --cores 0-7 --nice -10 -- "
+                        "bash tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --dry-run"
                     )
                 elif "RUN-ROCPROFV3-GFX1101-M10-M13.sh" in cmd:
                     commands_to_run.append(
-                        "tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --dry-run --mode both --card card1 "
+                        "bash tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --dry-run --mode both --card card1 "
                         "--out-dir /tmp/test_adv_rocprof -- echo bench"
                     )
 
