@@ -240,7 +240,23 @@ def choose_safe_prefill_chunk(
 
 
 _AVALON_ANCHOR_RE = re.compile(
+    r"(?P<headroom>headroom_bytes|vram_headroom)[^\n]*\n(?:[^\n]*\n){0,20}?"
     r"(?P<indent>^[ \t]*)(?P<stmt>(?:int\s+)?prefill_chunk\s*=\s*128\s*;)",
+    re.MULTILINE,
+)
+
+_AVALON_DYN_UBATCH_RE = re.compile(
+    r"(?P<headroom>headroom_b(?:ytes)?|vram_headroom)\b[^\n]*\n(?:[^\n]*\n){0,5}?"
+    r"(?P<indent>^[ \t]*)int\s+best_c\s*=\s*128\s*;\n"
+    r"(?P<cands_line>[ \t]*const\s+int\s+candidates\s*\[\s*\]\s*=\s*\{[^}]*128[^}]*\}\s*;\n)"
+    r"[ \t]*for\s*\(\s*int\s+cand\s*:\s*candidates\s*\)\s*\{\n"
+    r"(?P<skip_line>[ \t]*if\s*\([^\n]*\)\s*continue\s*;\n)?"
+    r"(?P<ws_body>(?:[^\n]*\n){1,30}?)"
+    r"[ \t]*if\s*\(\s*ws\s*<=\s*(?P=headroom)\s*\)\s*\{\n"
+    r"[ \t]*best_c\s*=\s*cand\s*;\n"
+    r"[ \t]*break\s*;\n"
+    r"[ \t]*\}\n"
+    r"(?P<loop_end>[ \t]*\})",
     re.MULTILINE,
 )
 
@@ -261,21 +277,47 @@ def patch_mix_main_avalon_guard(text: str) -> tuple[str, bool, str]:
         return text, False, "anchor missing: --prefill-chunk / prefill_chunk not found"
 
     match = _AVALON_ANCHOR_RE.search(text)
-    if match is None:
-        return (
-            text,
-            False,
-            "anchor missing: `prefill_chunk = 128;` lower-bound assignment not found",
+    if match is not None:
+        indent = match.group("indent")
+        stmt = match.group("stmt")
+        headroom_var = match.group("headroom")
+        guarded_block = (
+            f"{indent}{stmt}\n"
+            f"{indent}prefill_chunk = strata_choose_safe_prefill_chunk(\n"
+            f"{indent}    {headroom_var}, ws_fn(128), ws_fn(64), ws_fn(32), prefill_chunk);"
         )
-
-    indent = match.group("indent")
-    stmt = match.group("stmt")
-    guarded_block = (
-        f"{indent}{stmt}\n"
-        f"{indent}prefill_chunk = strata_choose_safe_prefill_chunk(\n"
-        f"{indent}    headroom_bytes, ws_fn(128), ws_fn(64), ws_fn(32), prefill_chunk);"
-    )
-    updated = text[: match.start()] + guarded_block + text[match.end() :]
+        updated = text[: match.start("indent")] + guarded_block + text[match.end("stmt") :]
+    else:
+        dyn_match = _AVALON_DYN_UBATCH_RE.search(text)
+        if dyn_match is None:
+            return (
+                text,
+                False,
+                "anchor missing: `--prefill-chunk` VRAM headroom `prefill_chunk = 128;` site not found",
+            )
+        indent = dyn_match.group("indent")
+        headroom_var = dyn_match.group("headroom")
+        cands_line = dyn_match.group("cands_line")
+        skip_line = dyn_match.group("skip_line") or ""
+        ws_body = dyn_match.group("ws_body")
+        guarded_block = (
+            f"{indent}int best_c = 128;\n"
+            f"{cands_line}"
+            f"{indent}auto ws_fn = [&](int cand) -> size_t {{\n"
+            f"{ws_body}"
+            f"{indent}    return ws;\n"
+            f"{indent}}};\n"
+            f"{indent}for (int cand : candidates) {{\n"
+            f"{skip_line}"
+            f"{indent}    if (ws_fn(cand) <= {headroom_var}) {{\n"
+            f"{indent}        best_c = cand;\n"
+            f"{indent}        break;\n"
+            f"{indent}    }}\n"
+            f"{indent}}}\n"
+            f"{indent}best_c = strata_choose_safe_prefill_chunk(\n"
+            f"{indent}    {headroom_var}, ws_fn(128), ws_fn(64), ws_fn(32), best_c);"
+        )
+        updated = text[: dyn_match.start("indent")] + guarded_block + text[dyn_match.end("loop_end") :]
 
     if "#include <cstdio>" not in updated and "#include <stdio.h>" not in updated:
         updated = "#include <cstdio>\n" + updated
@@ -314,7 +356,7 @@ def verify_build_flags(text: str) -> dict[str, object]:
     """Verify required Zen 5 AVX-512 and DT_RUNPATH flags in a build file."""
     active_text = _strip_hash_comments(text)
     has_znver5 = bool(
-        re.search(r"(?:^|[\s\"'(;])-march=znver5(?:$|[\s\"');])", active_text, re.MULTILINE)
+        re.search(r"(?:^|[\s\"'(;:])-march=znver5(?:$|[\s\"');>])", active_text, re.MULTILINE)
     )
     has_new_dtags = bool(
         re.search(
@@ -366,9 +408,11 @@ def patch_build_flags_text(text: str, filename: str = "CMakeLists.txt") -> tuple
             return text, False, "anchor missing: CMake `project(...)` directive not found"
         lines = [BUILD_FLAGS_MARKER]
         if "-march=znver5" in missing:
-            lines.append("add_compile_options(-march=znver5)")
+            lines.append("add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=znver5>)")
         if "-Wl,--enable-new-dtags" in missing:
-            lines.append("add_link_options(-Wl,--enable-new-dtags)")
+            lines.append("if(UNIX AND NOT APPLE)")
+            lines.append("  add_link_options(-Wl,--enable-new-dtags)")
+            lines.append("endif()")
         block = "\n".join(lines) + "\n"
         insert_pos = match.end()
         if insert_pos > 0 and not updated[:insert_pos].endswith("\n"):

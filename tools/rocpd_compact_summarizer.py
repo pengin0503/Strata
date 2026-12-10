@@ -111,8 +111,12 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return cur.fetchone() is not None
 
 
+def _quote_ident(ident: str) -> str:
+    return f'"{ident.replace(chr(34), chr(34) * 2)}"'
+
+
 def _table_columns(conn: sqlite3.Connection, name: str) -> Dict[str, str]:
-    cur = conn.execute(f"PRAGMA table_info({name})")
+    cur = conn.execute(f"PRAGMA table_info({_quote_ident(name)})")
     return {row[1].lower(): row[1] for row in cur.fetchall()}
 
 
@@ -130,7 +134,7 @@ def _load_string_map(conn: sqlite3.Connection) -> Dict[int, str]:
             id_col = _pick_col(cols, ("id", "string_id"))
             val_col = _pick_col(cols, ("string", "value", "name"))
             if id_col and val_col:
-                cur = conn.execute(f"SELECT {id_col}, {val_col} FROM {tbl}")
+                cur = conn.execute(f"SELECT {_quote_ident(id_col)}, {_quote_ident(val_col)} FROM {_quote_ident(tbl)}")
                 out: Dict[int, str] = {}
                 for r in cur.fetchall():
                     if r[0] is not None:
@@ -195,7 +199,7 @@ def _extract_from_sqlite(
                     keys.append(k)
 
             if select_parts:
-                cur = conn.execute(f"SELECT {', '.join(select_parts)} FROM {kernel_tbl}")
+                cur = conn.execute(f"SELECT {', '.join(_quote_ident(c) for c in select_parts)} FROM {_quote_ident(kernel_tbl)}")
                 for row in cur.fetchall():
                     rec = dict(zip(keys, row))
                     kname = rec.get("name")
@@ -242,7 +246,7 @@ def _extract_from_sqlite(
                         iid = _pick_col(icols, ("id", "counter_id", "pmc_id"))
                         iname = _pick_col(icols, ("name", "counter_name", "symbol"))
                         if iid and iname:
-                            for r in conn.execute(f"SELECT {iid}, {iname} FROM {info_tbl}"):
+                            for r in conn.execute(f"SELECT {_quote_ident(iid)}, {_quote_ident(iname)} FROM {_quote_ident(info_tbl)}"):
                                 if r[0] is not None:
                                     try:
                                         pmc_info_map[int(r[0])] = str(r[1])
@@ -251,7 +255,7 @@ def _extract_from_sqlite(
                             break
 
                 sel = [cname_col or cname_id_col, val_col]
-                for r in conn.execute(f"SELECT {sel[0]}, {sel[1]} FROM {pmc_tbl}"):
+                for r in conn.execute(f"SELECT {_quote_ident(sel[0])}, {_quote_ident(sel[1])} FROM {_quote_ident(pmc_tbl)}"):
                     if cname_col:
                         cname = str(r[0])
                     else:
@@ -297,7 +301,7 @@ def _extract_from_sqlite(
                     keys.append(key)
 
             if sel_parts:
-                for row in conn.execute(f"SELECT {', '.join(sel_parts)} FROM {hip_tbl}"):
+                for row in conn.execute(f"SELECT {', '.join(_quote_ident(c) for c in sel_parts)} FROM {_quote_ident(hip_tbl)}"):
                     rec = dict(zip(keys, row))
                     aname = rec.get("name")
                     if not aname and rec.get("name_id") is not None:
@@ -323,7 +327,7 @@ def _extract_from_sqlite(
                 kcol = _pick_col(cols, ("key", "name"))
                 vcol = _pick_col(cols, ("value", "val"))
                 if kcol and vcol:
-                    for k, v in conn.execute(f"SELECT {kcol}, {vcol} FROM {meta_tbl}"):
+                    for k, v in conn.execute(f"SELECT {_quote_ident(kcol)}, {_quote_ident(vcol)} FROM {_quote_ident(meta_tbl)}"):
                         if str(k).lower() in ("tokens", "num_tokens", "generated_tokens"):
                             t = _safe_int(v, 0)
                             if t > 0:

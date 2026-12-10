@@ -352,6 +352,17 @@ def validate_lut_data(
             k_val = entry.get("k")
             if "k" in entry and (isinstance(k_val, bool) or not isinstance(k_val, int) or k_val <= 0):
                 errors.append(f"shapes[{idx}].k must be a positive integer")
+            if "m_range" in entry:
+                m_range = entry.get("m_range")
+                if (
+                    not isinstance(m_range, list)
+                    or len(m_range) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, int) for v in m_range)
+                    or m_range[0] > m_range[1]
+                ):
+                    errors.append(
+                        f"shapes[{idx}].m_range must be a 2-int list [min, max] with min <= max, got {m_range!r}"
+                    )
             launch = entry.get("launch")
             if isinstance(launch, dict):
                 nwarps = launch.get("nwarps")
@@ -369,6 +380,12 @@ def validate_lut_data(
                     errors.append(
                         f"shapes[{idx}].launch.split_k={split_k} not in {VALID_SPLIT_K}"
                     )
+                if "waves_per_eu" in launch:
+                    wpe = launch.get("waves_per_eu")
+                    if isinstance(wpe, bool) or not isinstance(wpe, int) or wpe < 0:
+                        errors.append(
+                            f"shapes[{idx}].launch.waves_per_eu must be a non-negative integer, got {wpe!r}"
+                        )
             else:
                 errors.append(f"shapes[{idx}].launch must be an object")
 
