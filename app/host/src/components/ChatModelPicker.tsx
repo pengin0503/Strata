@@ -10,6 +10,7 @@ import type { ModelVariant } from '../lib/types';
 import { sizeGb } from '../lib/format';
 import { contextTokens } from '../lib/experience';
 import { nativeAction, useNative } from '../lib/native';
+import { saveLastLoadedModel } from '../lib/mixServeDesktopBridge.mjs';
 /** The loaded model is shared by all chats; switching uses the existing lifecycle gates. */
 export function ChatModelPicker() {
     const native = useNative(), remote = useStore(s => s.remoteModel);
@@ -20,7 +21,7 @@ function NativeChatModelPicker() {
     const [open, setOpen] = useState(false), [error, setError] = useState('');
     const ref = useRef<HTMLButtonElement>(null);
     const current = native?.instances.find(i => i.id === native.defaultId);
-    return <><button className="chat-model-badge chat-model-picker" ref={ref} aria-label={tr("Choose model: {0}", [current?.label ?? 'Native model'])} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}><Icon name="models" size={16}/><span>{tr(current?.label ?? 'Native model')}</span><Icon name="chevron" size={12}/></button>{tr(open ? <FloatingMenu anchor={ref.current} title={tr("Chat model")} width={340} onClose={() => setOpen(false)}>{tr(native?.instances.filter(i => i.status !== 'error').map(i => <button className="menu__item" role="menuitemradio" aria-checked={current?.id === i.id} disabled={streaming || i.status !== 'ready'} key={i.id} onClick={() => void nativeAction(`instances/${i.id}/default`).then(() => setOpen(false)).catch(e => setError(e.message))}><Icon name="models"/><span><strong>{tr(i.label)}</strong>{tr(i.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}<small>{tr(i.gpus.map(g => `GPU ${g + 1}`).join(" + ") || "Automatic GPU")}</small></span>{tr(current?.id === i.id ? <Icon name="check" size={16} className="menu__check"/> : null)}</button>))}{tr(providers?.connections.flatMap(c => c.models.map(m => <button className="menu__item" role="menuitem" disabled={streaming} key={`${c.id}-${m.id}`} onClick={() => { selectRemoteModel({ connectionId: c.id, modelId: m.id }); setOpen(false); }}><Icon name="link"/>{m.name} · {c.name}</button>)))}<button className="menu__item" role="menuitem" onClick={() => { setOpen(false); go('models'); }}>{tr("Manage models")}</button>{tr(error ? <p className="small inline-error">{tr(error)}</p> : null)}</FloatingMenu> : null)}</>;
+    return <><button className="chat-model-badge chat-model-picker" ref={ref} aria-label={tr("Choose model: {0}", [current?.label ?? 'Native model'])} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}><Icon name="models" size={16}/><span>{tr(current?.label ?? 'Native model')}</span><Icon name="chevron" size={12}/></button>{tr(open ? <FloatingMenu anchor={ref.current} title={tr("Chat model")} width={340} onClose={() => setOpen(false)}>{tr(native?.instances.filter(i => i.status !== 'error').map(i => <button className="menu__item" role="menuitemradio" aria-checked={current?.id === i.id} disabled={streaming || i.status !== 'ready'} key={i.id} onClick={() => void nativeAction(`instances/${i.id}/default`).then(() => { saveLastLoadedModel({ path: i.model, name: i.label, plePath: null, format: 'native', loadedAt: new Date().toISOString() }); setOpen(false); }).catch(e => setError(e.message))}><Icon name="models"/><span><strong>{tr(i.label)}</strong>{tr(i.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}<small>{tr(i.gpus.map(g => `GPU ${g + 1}`).join(" + ") || "Automatic GPU")}</small></span>{tr(current?.id === i.id ? <Icon name="check" size={16} className="menu__check"/> : null)}</button>))}{tr(providers?.connections.flatMap(c => c.models.map(m => <button className="menu__item" role="menuitem" disabled={streaming} key={`${c.id}-${m.id}`} onClick={() => { selectRemoteModel({ connectionId: c.id, modelId: m.id }); setOpen(false); }}><Icon name="link"/>{m.name} · {c.name}</button>)))}<button className="menu__item" role="menuitem" onClick={() => { setOpen(false); go('models'); }}>{tr("Manage models")}</button>{tr(error ? <p className="small inline-error">{tr(error)}</p> : null)}</FloatingMenu> : null)}</>;
 }
 function LegacyChatModelPicker() {
     const native = useNative();
@@ -49,6 +50,7 @@ function LegacyChatModelPicker() {
             const success = await loadVariant(version.id);
             if (!success)
                 throw new Error('The version could not load. Try again when the engine is ready.');
+            saveLastLoadedModel({ path: version.id, name: version.name, plePath: null, format: version.quant, loadedAt: new Date().toISOString() });
             selectRemoteModel(null);
             setSelected(null);
         }

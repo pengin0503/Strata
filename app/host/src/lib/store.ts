@@ -24,6 +24,15 @@ import { forkFields, isForkJob, TIME_SKIP_DURATION, timeSkipPrompt, timeSkipTabI
 import { PREVIEW_EXAMPLES, type PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
 import { applyManualAutoTuneOverrides, computeZeroConfigAutoTune, type OsProfileId } from './zeroConfigAutoTuner.mjs';
+import {
+  clearLastLoadedModel,
+  loadDesktopMixUiPrefs,
+  loadLastLoadedModel,
+  saveDesktopMixUiPrefs,
+  saveLastLoadedModel,
+  type DesktopMixRuntimeConfig,
+  type RememberedModelRecord,
+} from './mixServeDesktopBridge.mjs';
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
@@ -1306,6 +1315,13 @@ export async function loadVariant(id: string) {
     set({ library });
     const model = library.variants.find(v => v.id === id);
     if (library.loaded !== id || model?.state !== 'loaded') throw new Error(model?.error ?? 'The model did not finish loading.');
+    saveLastLoadedModel({
+      path: model?.id ?? id,
+      name: model?.name ?? id,
+      plePath: null,
+      format: model?.quant ?? 'mix',
+      loadedAt: new Date().toISOString(),
+    });
     pushToast('success', library.mode === 'simulated' ? 'Example model ready' : 'Model loaded', library.mode === 'simulated' ? 'Answers are simulated samples, not from a real model.' : 'Ready for a request.');
     return true;
   } catch (err) {
@@ -2858,4 +2874,51 @@ export async function addLocalModel(path: string, name?: string) {
   const result = await api.post<{ library: ModelLibrary; variantId: string }>('/api/local-models', { path, name });
   set({ library: result.library });
   return result.variantId;
+}
+
+export function extendActiveSessionThinkingBudget(nextBudget: number) {
+  const clamped = Math.max(256, Math.min(4096, Math.round(nextBudget)));
+  const prefs = loadDesktopMixUiPrefs();
+  saveDesktopMixUiPrefs({ ...prefs, thinkBudget: clamped });
+  if (state.activeSession) {
+    setChatPreferences(state.activeSession, { thinkingBudget: clamped });
+  }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('strata:rx7800xt-mix-config', (ev: Event) => {
+    const detail = (ev as CustomEvent<DesktopMixRuntimeConfig | undefined>).detail;
+    if (!detail || !state.activeSession) return;
+    const cur = state.sessions.find(s => s.id === state.activeSession);
+    setChatPreferences(state.activeSession, {
+      thinkingBudget: detail.thinkBudget,
+      rx7800xtOverrides: {
+        ...(cur?.preferences?.rx7800xtOverrides ?? {}),
+        temperature: detail.temperature,
+        nCtx: detail.budget.nCtx,
+        osProfile: detail.budget.osProfile,
+      },
+    });
+  });
+
+  window.addEventListener('strata:rx7800xt-reload-model', (ev: Event) => {
+    const detail = (ev as CustomEvent<RememberedModelRecord | undefined>).detail ?? loadLastLoadedModel();
+    if (!detail?.path) {
+      clearLastLoadedModel();
+      go('models');
+      return;
+    }
+    const found = state.library?.variants.find(v => v.id === detail.path || v.name === detail.name);
+    if (!found) {
+      clearLastLoadedModel();
+      go('models');
+      return;
+    }
+    void loadVariant(found.id).then((ok) => {
+      if (!ok) {
+        clearLastLoadedModel();
+        go('models');
+      }
+    });
+  });
 }

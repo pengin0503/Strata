@@ -4,6 +4,9 @@ import type { ChatMessage } from '../lib/types';
 import { atBottom, lastReasoningLine, thoughtDuration } from '../lib/reasoning';
 import { formatStepDuration, hasMeaningfulWorkSteps, type WorkLogStep } from '../lib/work-log';
 import { Icon } from './ui';
+import { Rx7800XtThinkingPanel } from './rx7800xt/Rx7800XtThinkingPanel';
+import { extendActiveSessionThinkingBudget } from '../lib/store';
+import { loadDesktopMixUiPrefs } from '../lib/mixServeDesktopBridge.mjs';
 
 /**
  * Unified quiet reasoning & progress trace above the assistant's answer (Antigravity style):
@@ -36,6 +39,10 @@ export function ReasoningBlock({
 
   const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration(Math.max(0, now - startMs)) : null;
   const fallbackMs = message.reasoningMs ?? (totalDurationMs && totalDurationMs >= 1000 ? totalDurationMs : undefined);
+  const elapsedMs = thinking && Number.isFinite(startMs) ? Math.max(0, now - startMs) : (fallbackMs ?? 0);
+  const estThinkTokens = text ? Math.max(1, Math.ceil(text.length / 4)) : 0;
+  const currentThinkBudget = loadDesktopMixUiPrefs().thinkBudget ?? 768;
+  const thinkTruncated = !thinking && estThinkTokens >= currentThinkBudget;
   const took = thoughtDuration(fallbackMs);
   const label = thinking ? lastReasoningLine(text) || tr('Thinking…') : took ? tr('Thought for {0}', [took]) : tr('Reasoning');
   const paragraphs = open ? text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean) : [];
@@ -68,6 +75,15 @@ export function ReasoningBlock({
       ) : null}
       {open ? (
         <div className="rz__body" ref={body} tabIndex={0} aria-label={tr('Model reasoning')} onScroll={e => setStick(atBottom(e.currentTarget))}>
+          <Rx7800XtThinkingPanel
+            thinkingText={text}
+            thinkingTokens={estThinkTokens}
+            elapsedMs={elapsedMs}
+            truncated={thinkTruncated}
+            currentThinkBudget={currentThinkBudget}
+            defaultOpen={false}
+            onExtendThinking={extendActiveSessionThinkingBudget}
+          />
           {paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text}
         </div>
       ) : null}

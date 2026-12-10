@@ -21,6 +21,7 @@ import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
 import { go, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { installedListPending, nativeAction, useNative, type NativeJob } from '../lib/native';
+import { saveLastLoadedModel } from '../lib/mixServeDesktopBridge.mjs';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
 import { shownVision, steadyNoReader } from '../lib/pictures-choice';
@@ -83,6 +84,16 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // What the running model was really started with is what the page shows: after Load the highlight must still be the profile that was applied.
     useEffect(() => { if (loadedSelected?.resourceProfile)
         setResourceProfile(loadedSelected.resourceProfile); }, [loadedSelected?.id, loadedSelected?.resourceProfile]);
+    useEffect(() => {
+        if (!loadedSelected) return;
+        saveLastLoadedModel({
+            path: loadedSelected.model,
+            name: loadedSelected.label,
+            plePath: null,
+            format: 'native',
+            loadedAt: new Date().toISOString(),
+        });
+    }, [loadedSelected?.id, loadedSelected?.model, loadedSelected?.label]);
     // After a tuning, Expert mode shows the values the tuning set (the active preset's), not the ones the model was prepared with.
     const [tunedNow, setTunedNow] = useState<{ name: string; fields: ReturnType<typeof tunedFields> } | null>(null);
     useEffect(() => {
