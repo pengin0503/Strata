@@ -217,7 +217,7 @@ Danke an alle, die Strata unterstützen.
 
 Alle Unterstützer und wie du Strata unterstützen kannst: [SUPPORTERS.md](../../SUPPORTERS.md)
 
-[MIT-Lizenz](../../LICENSE) · [Danksagung und Modelllizenzen](../HOW_IT_WORKS.md#credits) · [Datenschutz](../SAFETY.md)
+[MIT-Lizenz](../../LICENSES/MIT.txt) · [Danksagung und Modelllizenzen](../HOW_IT_WORKS.md#credits) · [Datenschutz](../SAFETY.md)
 
 <a id="option-c-let-your-ai-set-it-up"></a>
 

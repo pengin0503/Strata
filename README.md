@@ -131,7 +131,7 @@ Lesser General Public License v3 or later (see [NOTICE](NOTICE),
 [COPYING.LESSER](COPYING.LESSER), and [COPYING](COPYING)).
 
 Upstream components remain MIT under their original notices, preserved
-unchanged: Strata (Niko1221 and contributors — the root [LICENSE](LICENSE)
+unchanged: Strata (Niko1221 and contributors — the [LICENSES/MIT.txt](LICENSES/MIT.txt)
 is that upstream MIT text), ggml, and llama.cpp.
 
 The mix/MIX1 components derived from MistVVK's XeStrata /

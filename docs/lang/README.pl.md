@@ -218,7 +218,7 @@ Dziękujemy wszystkim, którzy wspierają Stratę.
 
 Wszyscy wspierający i jak wesprzeć Stratę: [SUPPORTERS.md](../../SUPPORTERS.md)
 
-[Licencja MIT](../../LICENSE) · [Podziękowania i licencje modeli](../HOW_IT_WORKS.md#credits) · [Prywatność](../SAFETY.md)
+[Licencja MIT](../../LICENSES/MIT.txt) · [Podziękowania i licencje modeli](../HOW_IT_WORKS.md#credits) · [Prywatność](../SAFETY.md)
 
 <a id="option-c-let-your-ai-set-it-up"></a>
 

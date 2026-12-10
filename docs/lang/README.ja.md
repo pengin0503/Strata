@@ -217,7 +217,7 @@ Strata を支えてくださるすべての方に感謝します。
 
 すべての支援者と Strata の支援方法は [SUPPORTERS.md](../../SUPPORTERS.md) をご覧ください。
 
-[MIT ライセンス](../../LICENSE) · [クレジットとモデルのライセンス](../HOW_IT_WORKS.md#credits) · [プライバシー](../SAFETY.md)
+[MIT ライセンス](../../LICENSES/MIT.txt) · [クレジットとモデルのライセンス](../HOW_IT_WORKS.md#credits) · [プライバシー](../SAFETY.md)
 
 <a id="option-c-let-your-ai-set-it-up"></a>
 

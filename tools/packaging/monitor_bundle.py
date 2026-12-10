@@ -39,6 +39,7 @@ SOURCES = (*SOURCES_V5, "strata_cli/consoleinfo.py", "strata_cli/overview.py")
 BOOTSTRAP = b"from strata_cli.monitor_commands import main\nraise SystemExit(main())\n"
 MEMBERS_V1 = ("__main__.py", *SOURCES_V2)
 LICENSE_NOTICE = "LICENSE"
+LICENSE_SOURCE = "LICENSES/MIT.txt"
 MEMBERS_V2 = (*MEMBERS_V1, LICENSE_NOTICE)
 MEMBERS_V3 = (*MEMBERS_V2, "strata_cli/dashboard.py")
 MEMBERS_V4 = (*MEMBERS_V3, "strata_cli/detail_dashboard.py")
@@ -70,7 +71,7 @@ def build(bundle: Path) -> dict:
             target = stage / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
-        shutil.copyfile(REPO / LICENSE_NOTICE, stage / LICENSE_NOTICE)
+        shutil.copyfile(REPO / LICENSE_SOURCE, stage / LICENSE_NOTICE)
         temp_bundle = Path(directory) / bundle.name
         zipapp.create_archive(stage, target=temp_bundle, interpreter="/usr/bin/env python3",
                               compressed=True)

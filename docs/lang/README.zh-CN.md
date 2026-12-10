@@ -217,7 +217,7 @@ strata launch
 
 所有支持者以及如何支持 Strata：[SUPPORTERS.md](../../SUPPORTERS.md)
 
-[MIT 许可证](../../LICENSE) · [致谢和模型许可证](../HOW_IT_WORKS.md#credits) · [隐私](../SAFETY.md)
+[MIT 许可证](../../LICENSES/MIT.txt) · [致谢和模型许可证](../HOW_IT_WORKS.md#credits) · [隐私](../SAFETY.md)
 
 <a id="option-c-let-your-ai-set-it-up"></a>
 

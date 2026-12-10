@@ -217,7 +217,7 @@ Obrigado a todas as pessoas que apoiam o Strata.
 
 Todos os apoiadores e como apoiar o Strata: [SUPPORTERS.md](../../SUPPORTERS.md)
 
-[Licença MIT](../../LICENSE) · [Créditos e licenças dos modelos](../HOW_IT_WORKS.md#credits) · [Privacidade](../SAFETY.md)
+[Licença MIT](../../LICENSES/MIT.txt) · [Créditos e licenças dos modelos](../HOW_IT_WORKS.md#credits) · [Privacidade](../SAFETY.md)
 
 <a id="option-c-let-your-ai-set-it-up"></a>
 

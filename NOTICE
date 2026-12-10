@@ -12,7 +12,7 @@ strata-RX7800XT — License Notice and Additional Permissions
    into the repository root if not yet materialized.
 
 2. Upstream MIT Components Preserved
-   - Upstream Strata (Niko1221 and Strata contributors): MIT License (see LICENSE).
+   - Upstream Strata (Niko1221 and Strata contributors): MIT License (see LICENSES/MIT.txt).
    - ggml / llama.cpp: MIT License.
    - Components under notices/ or third_party/: retain their respective original licenses.
    All original copyright and permission notices from upstream MIT components are

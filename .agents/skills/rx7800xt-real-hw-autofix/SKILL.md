@@ -22,7 +22,7 @@ python3 tools/sync_lgplv3_licenses.py
 python3 tools/sync_lgplv3_licenses.py --verify-only
 ```
 
-- `COPYING.LESSER` / `COPYING` を配置し、`LICENSE`（上流 MIT）と `NOTICE` を保全したままコミットする。
+- `COPYING.LESSER` / `COPYING` を配置し、`LICENSES/MIT.txt`（上流 MIT）と `NOTICE` を保全したままコミットする。
 
 ## Gate 2: `Rx7800XtContextRing` の `ComposerControls.tsx` 配線
 
