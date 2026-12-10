@@ -66,6 +66,14 @@ inline bool env_mix_pf_wmma_v2() {
     return enabled;
 }
 
+inline bool env_mix_wmma_64x32() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
+        return v && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 __device__ __forceinline__ float mad1_decode_q(uint32_t state, uint32_t mad_a, uint32_t mad_b) {
     // RDNA 3 full-rate decode (zero quarter-rate 32-bit integer multiplies!):
     // v_mad_u32_u24 + v_and_b32 + v_sad_u8(m, 0, -126) fuses the -126 bias into v_sad_u8!
@@ -3819,6 +3827,186 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
     }
 }
 
+// JartX/vllm WMMA v4 64x32 tile (128 threads = 4 Wave32s, 7.5 KiB LDS = up to 4-5 WG/CU, register-prefetched next K-tile).
+// Eliminates 60-CU underfill & Tail Effect on small-N / small-M dense prefill shapes (hc_down, router, sh_gate/up, attn.k/v, 192K M=256).
+__global__ void __launch_bounds__(128)
+mix_f16_wmma_gemm_64x32_v2_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K) {
+    constexpr int BM = 64, BN = 32, BK = 32, PAD = 8;
+    constexpr int STRIDE = BK + PAD;
+    __shared__ __align__(16) uint16_t sX[BM][STRIDE];
+    __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int half = lane >> 4;
+    const int wm = wave_id >> 1;  // 0..1 (32 rows/wave)
+    const int wn = wave_id & 1;   // 0..1 (16 cols/wave)
+
+    mix_f8 acc[2];
+    acc[0] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    acc[1] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int ld_col = (tid & 3) * 8;
+    const int ld_row0 = tid >> 2;       // 0..31
+    const int ld_row1 = ld_row0 + 32;   // 32..63
+    const int gm0 = m0 + ld_row0;
+    const int gm1 = m0 + ld_row1;
+    const int gn0 = n0 + ld_row0;
+    const bool vm0 = (gm0 < M);
+    const bool vm1 = (gm1 < M);
+    const bool vn0 = (gn0 < N);
+
+    *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
+        vm0 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
+        vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
+        vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    __syncthreads();
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int kn = k0 + BK;
+        uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
+        uint4 nw0 = make_uint4(0, 0, 0, 0);
+        if (kn < K) {
+            if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + kn + ld_col);
+            if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + kn + ld_col);
+            if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + kn + ld_col);
+        }
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const mix_h16 a0 = mix_wmma_ld16(&sX[wm * 32 + sub][kk]);
+            const mix_h16 a1 = mix_wmma_ld16(&sX[wm * 32 + 16 + sub][kk]);
+            const mix_h16 b0 = mix_wmma_ld16(&sW[wn * 16 + sub][kk]);
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1]);
+        }
+#endif
+        if (kn < K) {
+            __syncthreads();
+            *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) = nx0;
+            *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) = nx1;
+            *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) = nw0;
+            __syncthreads();
+        }
+    }
+
+    const int col = n0 + wn * 16 + sub;
+    if (col < N) {
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int row = m0 + wm * 32 + mi * 16 + 2 * v + half;
+                if (row < M) {
+                    Y[static_cast<size_t>(row) * N + col] = acc[mi][v];
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mix_hc_norm_f32_f16_kernel(
+    const float* __restrict__ h,
+    const float* __restrict__ w,
+    int hc,
+    int D,
+    float eps,
+    float* __restrict__ hn_f32,
+    uint16_t* __restrict__ hn_f16) {
+    __shared__ float sh[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t base = (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D;
+    const float4* h4 = reinterpret_cast<const float4*>(h + base);
+    const float4* w4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(blockIdx.y) * D);
+    float4* hn4 = reinterpret_cast<float4*>(hn_f32 + base);
+    uint2* h16_4 = reinterpret_cast<uint2*>(hn_f16 + base);
+
+    if (D == 2048) {
+        const float4 v0 = h4[tid];
+        const float4 v1 = h4[tid + 256];
+        float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+                 + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+        ss = wave32_sum_dpp(ss);
+        if (lane == 0) sh[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float ws = (lane < 8) ? sh[lane] : 0.0f;
+            ws = wave32_sum_dpp(ws);
+            if (lane == 0) sh[0] = ws;
+        }
+        __syncthreads();
+        const float r = rsqrtf(sh[0] / 2048.0f + eps);
+        const float4 w0 = w4[tid];
+        const float4 w1 = w4[tid + 256];
+        const float4 o0 = make_float4(v0.x * r * (1.0f + w0.x), v0.y * r * (1.0f + w0.y),
+                                      v0.z * r * (1.0f + w0.z), v0.w * r * (1.0f + w0.w));
+        const float4 o1 = make_float4(v1.x * r * (1.0f + w1.x), v1.y * r * (1.0f + w1.y),
+                                      v1.z * r * (1.0f + w1.z), v1.w * r * (1.0f + w1.w));
+        hn4[tid] = o0;
+        hn4[tid + 256] = o1;
+        h16_4[tid] = make_uint2(f32x2_to_f16x2(o0.x, o0.y), f32x2_to_f16x2(o0.z, o0.w));
+        h16_4[tid + 256] = make_uint2(f32x2_to_f16x2(o1.x, o1.y), f32x2_to_f16x2(o1.z, o1.w));
+        return;
+    }
+
+    const int d4 = D >> 2;
+    float ss = 0.0f;
+    for (int i = tid; i < d4; i += 256) {
+        const float4 v = h4[i];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = wave32_sum_dpp(ss);
+    if (lane == 0) sh[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float ws = (lane < 8) ? sh[lane] : 0.0f;
+        ws = wave32_sum_dpp(ws);
+        if (lane == 0) sh[0] = ws;
+    }
+    __syncthreads();
+    const float r = rsqrtf(sh[0] / static_cast<float>(D) + eps);
+    for (int i = tid; i < d4; i += 256) {
+        const float4 v = h4[i];
+        const float4 wv = w4[i];
+        const float4 o = make_float4(v.x * r * (1.0f + wv.x), v.y * r * (1.0f + wv.y),
+                                     v.z * r * (1.0f + wv.z), v.w * r * (1.0f + wv.w));
+        hn4[i] = o;
+        h16_4[i] = make_uint2(f32x2_to_f16x2(o.x, o.y), f32x2_to_f16x2(o.z, o.w));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mix_hc_down_act_f16_kernel(
+    const float* __restrict__ t,
+    uint16_t* __restrict__ t_f16,
+    int total4,
+    float inv_hc) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total4) return;
+    const float4 v = reinterpret_cast<const float4*>(t)[i];
+    const float x0 = v.x * inv_hc; const float y0 = x0 / (1.0f + __expf(-x0));
+    const float x1 = v.y * inv_hc; const float y1 = x1 / (1.0f + __expf(-x1));
+    const float x2 = v.z * inv_hc; const float y2 = x2 / (1.0f + __expf(-x2));
+    const float x3 = v.w * inv_hc; const float y3 = x3 / (1.0f + __expf(-x3));
+    reinterpret_cast<uint2*>(t_f16)[i] = make_uint2(f32x2_to_f16x2(y0, y1), f32x2_to_f16x2(y2, y3));
+}
+
 __global__ void __launch_bounds__(256)
 mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int n4) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -3943,6 +4131,20 @@ void mix_f16_wmma_gemm_f32(
     void* stream) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (env_mix_wmma_64x32() && (N & 31) == 0 && (K & 31) == 0) {
+        const int wg_128 = ((N + 127) / 128) * ((M + 127) / 128);
+        // Dispatch 64x32 v4 tile whenever 128x128 underfills 60 CUs or hits the 61..95 WG Tail Effect band
+        if (M < 128 || N < 128 || wg_128 < 96) {
+            const dim3 grid(static_cast<unsigned>((N + 31) / 32), static_cast<unsigned>((M + 63) / 64));
+            hipLaunchKernelGGL(
+                mix_f16_wmma_gemm_64x32_v2_kernel,
+                grid,
+                dim3(128),
+                0, s,
+                d_x_f16, d_w_f16, d_y_f32, M, N, K);
+            return;
+        }
+    }
     if (M >= 128 && N >= 128) {
         const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
         if (env_mix_pf_wmma_v2()) {
@@ -3969,6 +4171,44 @@ void mix_f16_wmma_gemm_f32(
         dim3(128),
         0, s,
         d_x_f16, d_w_f16, d_y_f32, M, N, K);
+}
+
+void mix_hc_norm_f32_f16(
+    const float* d_h,
+    const float* d_w,
+    int N,
+    int hc,
+    int D,
+    float eps,
+    float* d_hn_f32,
+    uint16_t* d_hn_f16,
+    void* stream) {
+    if (N <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_hc_norm_f32_f16_kernel,
+        dim3(static_cast<unsigned>(N), static_cast<unsigned>(hc)),
+        dim3(256),
+        0, s,
+        d_h, d_w, hc, D, eps, d_hn_f32, d_hn_f16);
+}
+
+void mix_hc_down_act_f16(
+    const float* d_t,
+    uint16_t* d_t_f16,
+    int N,
+    int rank,
+    int hc,
+    void* stream) {
+    const int total4 = (N * rank) >> 2;
+    if (total4 <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_hc_down_act_f16_kernel,
+        dim3(static_cast<unsigned>((total4 + 255) / 256)),
+        dim3(256),
+        0, s,
+        d_t, d_t_f16, total4, 1.0f / static_cast<float>(hc));
 }
 
 void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream) {

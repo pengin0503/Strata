@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Latest Verified State (Always Overwrite — Updated `2026-12-10`, Wave 9C + 192K Needle 3/3 + M9 GGUF LoRA)
+## 1. Latest Verified State (Always Overwrite — Updated `2026-12-10`, Wave 10: Avalon ubatch + Prefill GGUF LoRA + 1M Hybrid KV Step 1 & Step 2)
 
 ### Hardware, OS & Locked Model Stack
 - **GPU / CPU / RAM**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 16 GB VRAM) + Ryzen 7 9700X + 32 GB DDR5-5600
@@ -23,10 +23,10 @@
 | --- | ---: | ---: | ---: | :---: |
 | **Code Decode (`160 tok`)** | **`145.97 tok/s`** (`--spec 3`, `default` 48K, `6.85 ms/tok`) / **`139.29`** (`+GGUF LoRA`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | **`BEATS UD-IQ3_S (+1.7%)`** / `+10.3%` vs `IQ3_XXS` | `ΔKLD=0.000`, `0-SSD PASS` |
 | **JA Decode (`160 tok`)** | **`103.67 tok/s`** (`--spec 1`, `48k-ja`) / **`103.47`** (`+GGUF LoRA`, `accept 65.6%`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+21.9%` / `+6.1%` (`+LoRA`) | **`>= 100 tok/s` GATE PASS**, `0-SSD PASS` |
-| **16K Prefill** | **`2,419.3 tok/s`** (`2,416.7` avg, `chunk=2048`, `--kv int8`, `6.77 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `1.72×` | `ΔKLD=0.00471 <= 0.005`, `0-SSD PASS` |
-| **32K Prefill + Needle** | **`1,707.8 tok/s`** (`19.2 s`), decode **`115.66`** | — | — | **Needle 3/3 PASS**, `0-SSD PASS` |
-| **96K Prefill (`--kv int8`)** | **`1,559.3 tok/s`** (`61.6 s`, `chunk=1024`, `100%` VRAM) | `3,732 tok/s`, decode `111.35` | `2.39×` | `mean ΔKLD=0.0027`, `0-SSD PASS` |
+| **16K Prefill** | **`2,445.7 tok/s`** (`chunk=2048` / `auto`, `--kv int8`, `6.70 s`) / **`2,390.8`** (`+22L GGUF LoRA`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `1.70×` | `ΔKLD=0.00471 <= 0.005`, `0-SSD PASS` |
+| **32K / 96K Prefill** | 32K **`1,707.8`** (Needle 3/3, dec `115.66`) / 96K **`1,559.3`** (`int8`, `chunk=1024`) | 96K `3,732`, dec `111.35` | `2.39×` | `mean ΔKLD=0.0027`, `0-SSD PASS` |
 | **192K Prefill + Needle (`k8v4`)** | **`1,196.3 tok/s`** (`164.3 s`, `chunk=256`, `100%` VRAM), 1-tok dec **`57.63`** | `3,271 tok/s`, decode `96.39` | `2.73×` / `1.67×` | **Needle 3/3 PASS**, **`2.57×`** vs `fp16`, `0-SSD PASS` |
+| **256K–1M Hybrid KV (`--kv-hybrid` / `--kv-cold-q4`)** | **256K** `134.44` (`7/10` VRAM) / **512K** `133.02` (`2/10` VRAM) / **1M (`1,048,576`)** **`119.84 tok/s`** (Step 1 `k8v4`, `8.16 GiB` RAM) & **`94.10 tok/s`** (Step 2 `q4_0` Cold, **`5.76 GiB` RAM = `-2.58 GiB`**) | N/A (WDDM cap) | **1M on 16GB Display!** | Step 1 `ΔKLD=0.000`, Step 2 **`0.000016–0.000105`** (Gold), **`0-SSD PASS`** |
 
 ---
 
@@ -49,24 +49,20 @@ env $ENV STRATA_MTP_FRSPEC_PROFILE=48k-ja ./build-linux-q4lite-hip/strata-mix --
 # 16K Prefill Best (2,419.3 tok/s peak / 2,416.7 avg, ΔKLD=0.00471 <= 0.005):
 env $PF_ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 16384 --prefill-chunk 2048 --kv int8 --max-tokens 16 --max-ctx 16640
 
-# 192K Long-Ctx + Needle 3/3 Best (1,196.3 tok/s, 100% experts in VRAM, 0 GTT / 0-SSD):
-env $PF_ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids-file /tmp/needle_192k.ids --prefill-chunk 256 --kv k8v4 --max-tokens 96 --max-ctx 196864 --graph 1
+# 256K / 512K / 1M Hybrid KV (Step 1: --kv-hybrid lossless k8v4; Step 2: --kv-cold-q4 saves -2.58 GiB RAM at 1M, dKLD=0.000105):
+env $PF_ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 3 --ids-file /tmp/prompt.ids --prefill-chunk auto --kv k8v4 --kv-hybrid --max-tokens 64 --max-ctx 1048576 --graph 1
 ```
 
 ---
 
-## 3. Current `rocprofv3` M13 Bottleneck Breakdown (2026-12-10, Post-Wave 8B / Pre-Wave 9B)
+## 3. Current `rocprofv3` M13 Bottleneck Breakdown (2026-12-10, Wave 10: `2,445 tok/s` 16K Prefill)
 
-- **Decode (`Code 160 tok --spec 3 --graph 1`, 55 rounds)**:
-  1. `mix_mad1_gemv_multi_batch` + `mix_mad1_gemv_batch` (Dense 5-bit): **`247.4 ms`** (`~4.50 ms/rnd`)
-  2. `moe_dedup_gate_up` (`147.6 ms`) + `moe_dedup_down` (`100.3 ms`): **`247.9 ms`** (`~4.51 ms/rnd`)
-  3. `mix_hc_up_mix` (`74.9 ms`) + `mix_hc_down_inject` (`51.3 ms`) + `mix_bf16_gemv` (`87.5 ms`) + `mix_i8_bf16g_gemv` (`59.5 ms`): **`273.2 ms`** → upgraded to RDNA 3 DPP in **Wave 8C** (`+1.2 tok/s` Code, `+0.9 tok/s` JA)
-  4. `k_router` (`37.8 ms` decode)
-- **16K Prefill (`chunk=2048 --kv int8`, `8,915 ms` GPU kernel / `9,192 ms` wall = `97.0%` GPU busy, `hipStreamSynchronize` only `72.4 ms` = `0.8%`)**:
-  1. `mix_f16_wmma_gemm_128x128_kernel` (Dense WMMA): **`1,966.8 ms` (`22.1%`)** → pipelined in **Wave 9B**
-  2. `attn_chunk_kernel` + `attn_merge` + `block_scores` (10L QSA attention): **`2,207.7 ms` (`24.8%`)**
-  3. `mix_mad1_moe_prefill_wmma_kernel` (MoE WMMA): **`1,707.9 ms` (`19.2%`)** → `BM=64` in **Wave 9B**
-  4. `k_router` (`441.1 ms`, `5.0%`), `mix_f32_to_f16` (`378.0 ms`, `4.2%`), `conv_l2` (`374.4 ms`, `4.2%`), `hc_*` (`454.7 ms`, `5.1%`), `mix_scatter_add_weighted` (`213.4 ms`, `2.4%`)
+- **Decode (`Code 160 tok --spec 3 --graph 1`)**: Dense 5-bit MAD1 (`247 ms`), MoE Dedup (`248 ms`), DPP HC/BF16/I8 (`~260 ms`), `k_router` (`38 ms`).
+- **16K Prefill (`chunk=2048 --kv int8`, `6,417 ms` GPU / `6,739 ms` wall = `95.2%` GPU busy, `322 ms` host/sync gap)**:
+  1. `mix_f16_wmma_gemm_128x128_v2_kernel`: **`1,828.2 ms` (`28.5%`)** (`28.0 TFLOPS`, 3.59× vs `hipblasGemmEx`)
+  2. `mix_mad1_moe_prefill_wmma_bm64_kernel`: **`1,337.6 ms` (`20.8%`)**
+  3. `prompt_attn_wmma_kernel` (`PA_FAST=1`): **`490.9 ms` (`7.7%`)**
+  4. `mix_f32_to_f16` (`382.2 ms`), `conv_l2` (`370.3 ms`), `__amd_rocclr_copyBuffer` (`243.9 ms`, 21,286 calls), `scatter_add_weighted` (`210.8 ms`), `hc_mix`/`hc_norm` (`361.9 ms`), `gdn_wmma_scan` (`169.5 ms`), `block_scores` (`154.5 ms`).
 
 ---
 
@@ -124,7 +120,8 @@ env $PF_ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids-
 | Wave 7C | `e2d843df3` | `1,788.6` | **`1,707.8`** (3/3, dec **`115.66`**) | — | — |
 | Wave 9A + St1-1 | `9c91b0917` | `1,813.0` | — | **`1,559.3`** (`--kv int8`, `100%` VRAM, `+42.2%`) | — |
 | Wave 9B | `3aa946d75` | `1,855.3` | — | `1,234.8` (`chunk=2048`; use `1024`) | `1,128.8` (`k8v4`, `chunk=256`, `100%` VRAM) |
-| **Wave 9C** | `HEAD` | **`2,419.3`** | — | — | **`1,196.3`** (**3/3 PASS**, `k8v4`, `2.57×`, dec **`57.63`**) |
+| **Wave 9C** | `cacf7f336` | **`2,419.3`** | — | — | **`1,196.3`** (**3/3 PASS**, `k8v4`, `2.57×`, dec **`57.63`**) |
+| **Wave 10** | `HEAD` | **`2,445.7`** (`+LoRA 2,390.8`) | Avalon `auto` ubatch | **256K** `733.7` / dec `134.4` | **512K** dec `133.0` / **1M (`1,048,576`)** dec **`119.84`** (Step 1) / **`94.10`** (Step 2 `-2.58 GiB` RAM, `dKLD=0.000105`, `0-SSD PASS`) |
 
 ---
 
@@ -136,4 +133,6 @@ env $PF_ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids-
 - `hipblasGemmEx` per-expert MoE prefill loop (`20,480` launches): bottlenecked 16K prefill to `359.4 tok/s`.
 - `CurveK K=4` (`--spec 4`) as default on `mix-s`: regressed `131.95 → 116.95 tok/s` (`T=5` VGPR + chain cost).
 - **Re-quantizing 5-bit MAD1 dense weights or `i8` target `lm_head` on GPU (Wave 6A/6B/6D)**: compounding quantization noise across 40L failed the `< 0.01` KLD gate on full `V=248,320` teacher-forced logits — `dense_i8` (`mean_ΔKLD=0.041`, `113.55 tok/s`), `dense_q5_g32` (`mean_ΔKLD=0.072–0.089`, `116.18 tok/s`), `dense_q4` (`mean_ΔKLD=0.117–0.173`, `141.87 tok/s`), `lmhead_q4` (`+0.019 ΔKLD`). Reverted; never re-quantize `mix.mad1` dense weights.
-- **8-col `mix_hc_up_mix_bf16_batch_kernel` (`256` blocks, Wave 7B-2)**: regressed Code `135.44 → 133.00 tok/s` and JA `97.41 → 94.22 tok/s` (doubled `s_acc` LDS, cut `w_up` wave latency hiding). Reverted to 4-col (`512` blocks).
+- **8-col `mix_hc_up_mix_bf16_batch_kernel` (`256` blocks, Wave 7B-2)**: regressed Code `135.44 → 133.00` and JA `97.41 → 94.22`. Reverted to 4-col (`512` blocks).
+- **`JartX/vllm` `64×32` WMMA (`STRATA_MIX_WMMA_64X32=1`, Wave 10A)**: regressed 16K prefill `2,445.7 → 2,297.8` (`-6.0%`) and `chunk=256` `1,825.8 → 1,807.9` (4× worse `X` reuse vs `128×128_v2`). Keep OFF.
+- **Dual-output `mix_hc_norm_f32_f16` (`STRATA_MIX_PF_HC_FUSE=1`, Wave 10A)**: regressed 16K prefill `2,444.4 → 2,346.3` (`-4.0%`, doubled write streams in `hc_norm`). Keep OFF.

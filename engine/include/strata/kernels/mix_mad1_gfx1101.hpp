@@ -619,4 +619,25 @@ void mix_moe_lora_down_r2_add_f16_f32(
     float scale,
     void* stream);
 
+/// Fused HC RMSNorm writing both FP32 (for hc_mix/inject) and FP16 (for hc.down WMMA) in one pass.
+void mix_hc_norm_f32_f16(
+    const float* d_h,
+    const float* d_w,
+    int N,
+    int hc,
+    int D,
+    float eps,
+    float* d_hn_f32,
+    uint16_t* d_hn_f16,
+    void* stream);
+
+/// Fused HC down activation (silu(t / hc)) writing directly to FP16 for hc.up WMMA.
+void mix_hc_down_act_f16(
+    const float* d_t,
+    uint16_t* d_t_f16,
+    int N,
+    int rank,
+    int hc,
+    void* stream);
+
 }  // namespace strata::kernels

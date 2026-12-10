@@ -90,6 +90,9 @@ struct MixMtpDrafter {
     float* d_ix_tail_saved = nullptr;
     bool has_saved_tail = false;
     bool use_graph = false;
+    bool kv_hybrid = false;
+    bool kv_cold_q4 = false;
+    uint8_t* h_mtp_kv_pinned = nullptr;
     bool use_q4_lmhead = false;
     bool use_frspec_48k = false;
     int frspec_rows = 0;
@@ -311,7 +314,9 @@ struct MixMtpDrafter {
             &d_lg
         };
         const size_t asc_b = al(strata::q4lite::attn_scratch_bytes(as, kMaxN, max_ctx));
-        const size_t ast_b = al(strata::q4lite::attn_state_bytes(as, max_ctx));
+        const bool mtp_kv_ram = kv_hybrid && (max_ctx >= 262144);
+        const size_t ast_b = al(mtp_kv_ram ? strata::q4lite::attn_state_bytes_ext(as, max_ctx)
+                                           : strata::q4lite::attn_state_bytes(as, max_ctx));
         const size_t win_b = al(strata::q4lite::attn_win_dev_bytes(as));
         const size_t vb_b = al(strata::q4lite::attn_verify_bytes(as));
         const size_t tail_b = al(static_cast<size_t>(3) * as.ixd * sizeof(float));
@@ -326,8 +331,28 @@ struct MixMtpDrafter {
         d_arg = static_cast<int*>(take(16 * 4));
         d_ix_tail_saved = static_cast<float*>(take(tail_b));
         for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
+        bool ast_ok = false;
+        if (mtp_kv_ram) {
+            const int prev_fmt = strata::q4lite::attn_kv_format();
+            const int mtp_fmt = (kv_cold_q4 && prev_fmt == strata::q4lite::kKvK8V4) ? strata::q4lite::kKvQ4 : prev_fmt;
+            strata::q4lite::attn_set_kv_format(mtp_fmt);
+            strata::q4lite::KvPoolSpec specs[4];
+            const int n_pools = strata::q4lite::attn_kv_pool_specs(as, max_ctx, specs);
+            size_t kv_tot = 0, offs[4] = {0, 0, 0, 0};
+            for (int i = 0; i < n_pools; ++i) { offs[i] = kv_tot; kv_tot += al(static_cast<size_t>(specs[i].full)); }
+            check(hipHostMalloc(&h_mtp_kv_pinned, kv_tot, hipHostMallocMapped), "mtp kv pinned");
+            std::memset(h_mtp_kv_pinned, 0, kv_tot);
+            void* d_kv = nullptr;
+            check(hipHostGetDevicePointer(&d_kv, h_mtp_kv_pinned, 0), "mtp kv devptr");
+            uint8_t* ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int i = 0; i < n_pools; ++i) ptrs[i] = static_cast<uint8_t*>(d_kv) + offs[i];
+            ast_ok = strata::q4lite::attn_state_assign_ext(as, max_ctx, take(ast_b), ptrs, n_pools, ast);
+            strata::q4lite::attn_set_kv_format(prev_fmt);
+        } else {
+            ast_ok = strata::q4lite::attn_state_assign(as, max_ctx, take(ast_b), ast);
+        }
         if (!strata::q4lite::attn_scratch_assign(as, kMaxN, max_ctx, take(asc_b), asc) ||
-            !strata::q4lite::attn_state_assign(as, max_ctx, take(ast_b), ast) ||
+            !ast_ok ||
             !strata::q4lite::attn_win_dev_assign(as, take(win_b), win) ||
             !strata::q4lite::attn_verify_assign(as, take(vb_b), vb)) {
             err = "MTP attn assign failed";
@@ -639,6 +664,7 @@ struct MixMtpDrafter {
         freep(arena);
         if (h_embed_pinned) (void)hipHostFree(h_embed_pinned);
         if (h_arg_pinned) (void)hipHostFree(h_arg_pinned);
+        if (h_mtp_kv_pinned) (void)hipHostFree(h_mtp_kv_pinned);
     }
 };
 

@@ -354,6 +354,18 @@ All Track 1–4 patches have been audited/integrated into `rx7800xt-opt` and mea
           - **M9 Multi-Layer GGUF LoRA (`mix_gguf_lora.hpp` + FP16 Dense/MoE-r2 GPU kernels, `OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf`, 22L + `lm_head` r5, `114.56 MiB` FP16 VRAM, `SPILL=0`, `0-SSD PASS`)**:
             - **Code (`--spec 3`)**: `145.97 → 139.29 tok/s` (`-4.6%`, `>= 100 tok/s` PASS).
             - **JA (`--spec 1`, `48k-ja`)**: `103.14 → ` **`103.47 tok/s`** (**FASTER than Base**, MTP accept **`58.4% → 65.6%`**, `>= 100 tok/s` GATE PASS, `+20.7%` faster than retired `LPFchan` `85.75 tok/s`, clean JA prose with zero stray EN/Cyrillic).
+          - **Wave 10 — External-Repo Prefill/LoRA + `MIX_S_1M_HYBRID_KV_DESIGN.md` Step 1 & Step 2 (`linux-display`, `15360 MiB`, `0-SSD PASS`)**:
+            - **Avalon Dynamic `ubatch` (`--prefill-chunk auto` / `STRATA_MIX_DYNAMIC_UBATCH=1`)**: `hipMemGetInfo` auto-clamped to OS safe cap (`16K` -> `chunk=2048` at `2,445.7 tok/s`; `16K +MTP +LoRA` -> `chunk=1536` at `2,390.8 tok/s`; `256K` -> `chunk=128`, `0-SSD PASS`).
+            - **Multi-Layer GGUF LoRA Wired into `prefill_chunks`**: Full 22-layer dense + MoE-r2 LoRA consistency across prompt & decode (`16K` `2,390.8 tok/s` = only `-2.2%` overhead).
+            - **1M Hybrid KV Step 1 (`--kv-hybrid` / `STRATA_MIX_KV_HYBRID=1`, per-layer Hot VRAM `k8v4` + Cold Pinned DDR5 RAM `k8v4`, `ΔKLD=0.000`, `0-SSD PASS`)**:
+              - **256K (`262,144`)**: `7/10` VRAM (`1,428 MiB`) + `3/10` Pinned RAM (`612 MiB`), `10,240/10,240 = 100.0%` experts VRAM, `--spec 3 --graph 1` Decode **`134.44 tok/s`** (`7.44 ms/tok`).
+              - **512K (`524,288`)**: `2/10` VRAM (`816 MiB`) + `8/10` Pinned RAM (`3,264 MiB`), `10,240/10,240 = 100.0%` experts VRAM, `--spec 3 --graph 1` Decode **`133.02 tok/s`** (`7.52 ms/tok`).
+              - **1M (`1,048,576`)**: `0/10` VRAM + `10/10` Pinned RAM (`8,160 MiB`), `9,967/10,240 = 97.3%` experts VRAM, `15,120 MiB` VRAM (`1,248 MiB` free), `--spec 3 --graph 1` Decode **`119.84 tok/s`** (`8.34 ms/tok`, `0-SSD PASS`).
+            - **1M Hybrid KV Step 2 (`--kv-cold-q4` / `STRATA_MIX_KV_COLD_Q4=1`, Hot VRAM `k8v4` + Cold Pinned RAM Hadamard-rotated `q4_0`, `0-SSD PASS`)**:
+              - **Gold KLD Gate PASS**: `5 VRAM / 5 Cold Q4` **`marginal_dKLD = 0.000016 nats`** (`top1=100%`), `0 VRAM / 10 Cold Q4` **`marginal_dKLD = 0.000105 nats`** (`<= 0.001` Gold).
+              - **1M (`1,048,576`) RAM Savings**: Cold RAM KV drops `8,160 → 5,760 MiB` (+ MTP `816 → 576 MiB` = **`-2.58 GiB` RAM saved**), `--spec 3 --graph 1` Decode **`94.10 tok/s`**.
+              - **256K Full Prefill (`262,144` tok) on Display `15,360 MiB`**: `14,608 MiB` VRAM (`100.0%` experts VRAM), Prefill `733.7 tok/s`, 1-tok Decode `56.33 tok/s`, `0-SSD PASS`.
+            - **Wave 10A Confirmed Dead Ends**: `JartX/vllm` `64×32` WMMA (`STRATA_MIX_WMMA_64X32=1`, `2,445.7 → 2,297.8`, `-6.0%`), `STRATA_MIX_PF_HC_FUSE=1` (`2,444.4 → 2,346.3`, `-4.0%`).
       - **CONFIRMED DEAD ENDS (Do Not Retry on `mix-s`)**:
         - Re-quantizing `mix-s` 5-bit MAD1 dense weights (`dense_i8`, `dense_q5_g32`, `dense_q4`) or target `i8 lm_head` (`lmhead_q4`): ALL failed full-vocab teacher-forced KLD gate (`mean_ΔKLD = 0.019–0.228 > 0.01`); reverted.
         - `CurveK K=4` (`--spec 4`, `N=5`) as default: Code regressed `131.95 → 116.95 tok/s` (`-11.4%`); capped `--spec auto` at `K=3` unless `ema_acc > 0.92`.
