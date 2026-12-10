@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Track 1 single-shot cumulative delta-KLD & Zero-Code A/B evaluator.
+
+Evaluates Track 1 A/B benchmark runs against BENCHMARK_RECORD_SCHEMA v1.4.0
+and emits compact JSON (<= 400 tokens / <= 1600 chars) with verdict in:
+["ACCEPT", "REJECT", "DEAD_END", "BLOCKED"].
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any
+
+SCHEMA_NAME = "BENCHMARK_RECORD_SCHEMA"
+SCHEMA_VERSION = "1.4.0"
+MAX_DELTA_KLD = 0.01
+ELECTRICITY_JPY_PER_KWH = 31.0
+MAX_COMPACT_JSON_CHARS = 1600
+VALID_VERDICTS = ("ACCEPT", "REJECT", "DEAD_END", "BLOCKED")
+REQUIRED_NEEDLE_CONTEXT = 262144
+REQUIRED_NEEDLE_KV = "q4_0"
+REQUIRED_NEEDLE_PASS = 3
+REQUIRED_NEEDLE_TOTAL = 3
+
+
+def compute_efficiency(
+    tok_per_s: float | None,
+    avg_power_w: float | None,
+    jpy_per_kwh: float = ELECTRICITY_JPY_PER_KWH,
+) -> dict[str, float | None]:
+    """Compute tok/J and JPY per 1M tokens at the configured electricity rate."""
+    if tok_per_s is None or avg_power_w is None:
+        return {"tok_j": None, "jpy_per_1m_tok": None}
+    if not (math.isfinite(tok_per_s) and math.isfinite(avg_power_w)):
+        return {"tok_j": None, "jpy_per_1m_tok": None}
+    if tok_per_s <= 0.0 or avg_power_w <= 0.0:
+        return {"tok_j": None, "jpy_per_1m_tok": None}
+
+    tok_j = tok_per_s / avg_power_w
+    # 1 kWh = 3.6e6 J -> cost per 1M tokens = (1e6 / tok_j) / 3.6e6 * jpy_per_kwh
+    jpy_per_1m_tok = (jpy_per_kwh / 3.6) / tok_j
+    return {
+        "tok_j": round(tok_j, 4),
+        "jpy_per_1m_tok": round(jpy_per_1m_tok, 2),
+    }
+
+
+def _as_int_zero_check(value: Any) -> bool:
+    """Return True iff value represents integer 0 (e.g. 0 or '0')."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip() == "0"
+    return False
+
+
+def _is_env_unset(env: dict[str, Any], key: str) -> bool:
+    """Return True iff key is absent or None in env."""
+    return key not in env or env[key] is None
+
+
+def _is_hsa_interrupt_disabled(env: dict[str, Any]) -> bool:
+    """Return True if HSA_ENABLE_INTERRUPT is explicitly set to 0."""
+    return "HSA_ENABLE_INTERRUPT" in env and _as_int_zero_check(env["HSA_ENABLE_INTERRUPT"])
+
+
+def _extract_delta_kld(record: dict[str, Any]) -> float | None:
+    if record.get("delta_kld") is not None:
+        return float(record["delta_kld"])
+    cand = record.get("candidate_kld")
+    ref = record.get("reference_kld")
+    if cand is not None and ref is not None:
+        return float(cand) - float(ref)
+    return None
+
+
+def evaluate_record(
+    record: dict[str, Any],
+    *,
+    max_delta_kld: float = MAX_DELTA_KLD,
+    jpy_per_kwh: float = ELECTRICITY_JPY_PER_KWH,
+) -> dict[str, Any]:
+    """Evaluate a single Track 1 A/B benchmark record against v1.4.0 gates."""
+    reject_reasons: list[str] = []
+    block_reasons: list[str] = []
+    dead_end_reasons: list[str] = []
+
+    env = record.get("env") or {}
+    vmstat = record.get("vmstat") or {}
+    needle = record.get("needle_256k_q4_0")
+    reference = record.get("reference") or {}
+    is_baseline_arm = bool(record.get("is_baseline_arm", False))
+
+    # 1. Fixed all-OFF exact reference check
+    ref_mode = reference.get("mode", record.get("reference_mode"))
+    ref_all_off = reference.get("all_off", record.get("reference_all_off"))
+    if ref_mode != "exact" or ref_all_off is not True:
+        block_reasons.append("missing_fixed_all_off_exact_reference")
+
+    # 2. Hard locks: STRATA_HC_Q8=0, STRATA_KV_FP8=0, STRATA_DRIVE_TEMP unset
+    hard_locks_ok = True
+    if not _as_int_zero_check(env.get("STRATA_HC_Q8")):
+        hard_locks_ok = False
+        reject_reasons.append("hard_lock_STRATA_HC_Q8_not_0")
+    if not _as_int_zero_check(env.get("STRATA_KV_FP8")):
+        hard_locks_ok = False
+        reject_reasons.append("hard_lock_STRATA_KV_FP8_not_0")
+    if not _is_env_unset(env, "STRATA_DRIVE_TEMP"):
+        hard_locks_ok = False
+        reject_reasons.append("hard_lock_STRATA_DRIVE_TEMP_must_be_unset")
+
+    # 3. 0-SSD paging/fault hard locks
+    zero_ssd_ok = True
+    for field in ("pswpin_delta", "pswpout_delta", "pgmajfault_delta"):
+        val = vmstat.get(field, record.get(field))
+        if val is None:
+            zero_ssd_ok = False
+            block_reasons.append(f"missing_{field}")
+        elif not _as_int_zero_check(val):
+            zero_ssd_ok = False
+            reject_reasons.append(f"zero_ssd_violation_{field}={val}")
+
+    # 4. Provisional cumulative delta_kld <= 0.01 vs fixed all-OFF exact reference
+    delta_kld = _extract_delta_kld(record)
+    kld_ok = True
+    if delta_kld is None or not math.isfinite(delta_kld):
+        kld_ok = False
+        block_reasons.append("missing_cumulative_delta_kld")
+    elif delta_kld > max_delta_kld:
+        kld_ok = False
+        reject_reasons.append(f"cumulative_delta_kld={delta_kld:.5f}>{max_delta_kld}")
+
+    # 5. 256K --kv q4_0 Needle 3/3 requirement (blocks 4K KLD extrapolation)
+    needle_ok = True
+    needle_summary = "n/a"
+    if record.get("extrapolated_from_4k") is True:
+        needle_ok = False
+        block_reasons.append("4k_kld_extrapolation_blocked")
+    elif not isinstance(needle, dict):
+        needle_ok = False
+        block_reasons.append("missing_256k_q4_0_needle")
+    else:
+        n_ctx = needle.get("context_len", 0)
+        n_kv = str(needle.get("kv_type", "")).lower()
+        n_pass = needle.get("passed")
+        n_total = needle.get("total")
+        needle_summary = f"{n_pass}/{n_total}"
+        if needle.get("extrapolated_from_4k") is True:
+            needle_ok = False
+            block_reasons.append("4k_kld_extrapolation_blocked")
+        elif n_ctx < REQUIRED_NEEDLE_CONTEXT:
+            needle_ok = False
+            block_reasons.append(f"needle_ctx_{n_ctx}_blocks_4k_extrapolation")
+        elif n_kv != REQUIRED_NEEDLE_KV:
+            needle_ok = False
+            reject_reasons.append(f"needle_kv_{n_kv}_not_q4_0")
+        elif n_pass is None or n_total is None:
+            needle_ok = False
+            block_reasons.append("incomplete_256k_q4_0_needle")
+        elif int(n_total) < REQUIRED_NEEDLE_TOTAL or int(n_pass) < REQUIRED_NEEDLE_PASS:
+            needle_ok = False
+            reject_reasons.append(f"needle_256k_q4_0_failed={n_pass}/{n_total}")
+
+    # 6. Efficiency & HSA_ENABLE_INTERRUPT=0 check (tok/s AND tok/J @ 31 JPY/kWh)
+    tok_s = record.get("tok_per_s")
+    avg_w = record.get("avg_power_w")
+    eff = compute_efficiency(tok_s, avg_w, jpy_per_kwh=jpy_per_kwh)
+    tok_j = eff["tok_j"]
+    jpy_1m = eff["jpy_per_1m_tok"]
+
+    base_tok_s = reference.get("tok_per_s", record.get("baseline_tok_per_s"))
+    base_avg_w = reference.get("avg_power_w", record.get("baseline_avg_power_w"))
+    base_eff = compute_efficiency(base_tok_s, base_avg_w, jpy_per_kwh=jpy_per_kwh)
+    base_tok_j = base_eff["tok_j"]
+
+    hsa_int_0 = _is_hsa_interrupt_disabled(env)
+    hsa_eff_ok = True
+    if hsa_int_0:
+        if tok_s is None or tok_j is None:
+            hsa_eff_ok = False
+            block_reasons.append("missing_power_or_tok_s_for_HSA_ENABLE_INTERRUPT_0")
+        elif base_tok_s is None or base_tok_j is None:
+            hsa_eff_ok = False
+            block_reasons.append("missing_baseline_eff_for_HSA_ENABLE_INTERRUPT_0")
+        else:
+            if float(tok_s) < float(base_tok_s):
+                hsa_eff_ok = False
+                reject_reasons.append("hsa_int0_tok_s_regression")
+            if float(tok_j) < float(base_tok_j):
+                hsa_eff_ok = False
+                reject_reasons.append("hsa_int0_tok_j_regression")
+
+    # 7. Dead-end check for non-baseline arms when all hard gates pass
+    if (
+        not is_baseline_arm
+        and not reject_reasons
+        and not block_reasons
+        and tok_s is not None
+        and base_tok_s is not None
+    ):
+        tok_s_gain = float(tok_s) - float(base_tok_s)
+        tok_j_gain = (
+            (float(tok_j) - float(base_tok_j))
+            if (tok_j is not None and base_tok_j is not None)
+            else 0.0
+        )
+        if tok_s_gain <= 0.0 and tok_j_gain <= 0.0:
+            dead_end_reasons.append("no_tok_s_or_tok_j_gain")
+
+    # Verdict precedence: REJECT > BLOCKED > DEAD_END > ACCEPT
+    if reject_reasons:
+        verdict = "REJECT"
+        reasons = reject_reasons + block_reasons
+    elif block_reasons:
+        verdict = "BLOCKED"
+        reasons = block_reasons
+    elif dead_end_reasons:
+        verdict = "DEAD_END"
+        reasons = dead_end_reasons
+    else:
+        verdict = "ACCEPT"
+        reasons = ["all_gates_passed"]
+
+    result: dict[str, Any] = {
+        "schema": SCHEMA_NAME,
+        "schema_version": SCHEMA_VERSION,
+        "track": "track1",
+        "arm": str(record.get("arm", "unknown")),
+        "verdict": verdict,
+        "reasons": reasons[:6],
+        "gates": {
+            "kld_ok": kld_ok,
+            "hard_locks_ok": hard_locks_ok,
+            "zero_ssd_ok": zero_ssd_ok,
+            "needle_256k_q4_0_ok": needle_ok,
+            "hsa_int0_eff_ok": hsa_eff_ok,
+        },
+        "metrics": {
+            "delta_kld": round(delta_kld, 6) if delta_kld is not None else None,
+            "tok_s": round(float(tok_s), 2) if tok_s is not None else None,
+            "avg_w": round(float(avg_w), 1) if avg_w is not None else None,
+            "tok_j": tok_j,
+            "jpy_1m": jpy_1m,
+            "jpy_kwh": jpy_per_kwh,
+            "needle": needle_summary,
+        },
+    }
+    return result
+
+
+def evaluate_suite(
+    records: list[dict[str, Any]],
+    *,
+    max_delta_kld: float = MAX_DELTA_KLD,
+    jpy_per_kwh: float = ELECTRICITY_JPY_PER_KWH,
+) -> dict[str, Any]:
+    """Evaluate a list of Track 1 arms and aggregate into a compact v1.4.0 summary."""
+    if not records:
+        return {
+            "schema": SCHEMA_NAME,
+            "schema_version": SCHEMA_VERSION,
+            "track": "track1",
+            "verdict": "BLOCKED",
+            "reasons": ["empty_arm_list"],
+            "jpy_kwh": jpy_per_kwh,
+            "arms": [],
+        }
+
+    evaluated = [
+        evaluate_record(r, max_delta_kld=max_delta_kld, jpy_per_kwh=jpy_per_kwh)
+        for r in records
+    ]
+    verdicts = [e["verdict"] for e in evaluated]
+    if "REJECT" in verdicts:
+        overall = "REJECT"
+    elif "BLOCKED" in verdicts:
+        overall = "BLOCKED"
+    elif all(v == "DEAD_END" for v in verdicts):
+        overall = "DEAD_END"
+    else:
+        overall = "ACCEPT"
+
+    reasons: list[str] = []
+    for e in evaluated:
+        if e["verdict"] != "ACCEPT":
+            for rsn in e["reasons"]:
+                tag = f"{e['arm']}:{rsn}"
+                if tag not in reasons:
+                    reasons.append(tag)
+    if not reasons:
+        reasons = ["all_arms_passed"]
+
+    compact_arms = [
+        {
+            "arm": e["arm"],
+            "verdict": e["verdict"],
+            "dkld": e["metrics"]["delta_kld"],
+            "tok_s": e["metrics"]["tok_s"],
+            "tok_j": e["metrics"]["tok_j"],
+            "jpy_1m": e["metrics"]["jpy_1m"],
+            "needle": e["metrics"]["needle"],
+        }
+        for e in evaluated
+    ]
+
+    return {
+        "schema": SCHEMA_NAME,
+        "schema_version": SCHEMA_VERSION,
+        "track": "track1",
+        "verdict": overall,
+        "reasons": reasons[:6],
+        "jpy_kwh": jpy_per_kwh,
+        "arms": compact_arms,
+    }
+
+
+def format_compact_json(
+    payload: dict[str, Any],
+    max_chars: int = MAX_COMPACT_JSON_CHARS,
+) -> str:
+    """Serialize payload as compact JSON strictly <= max_chars (<= 400 tokens)."""
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) <= max_chars:
+        return encoded
+
+    trimmed = dict(payload)
+    if "reasons" in trimmed and isinstance(trimmed["reasons"], list):
+        trimmed["reasons"] = [str(r)[:48] for r in trimmed["reasons"][:3]]
+    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) <= max_chars:
+        return encoded
+
+    if "arms" in trimmed and isinstance(trimmed["arms"], list):
+        trimmed["arms"] = [
+            {"arm": a.get("arm"), "verdict": a.get("verdict")}
+            for a in trimmed["arms"]
+        ]
+    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) <= max_chars:
+        return encoded
+
+    minimal = {
+        "schema": SCHEMA_NAME,
+        "schema_version": SCHEMA_VERSION,
+        "track": "track1",
+        "verdict": trimmed.get("verdict", "BLOCKED"),
+        "reasons": (trimmed.get("reasons") or [])[:2],
+    }
+    return json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)[:max_chars]
+
+
+def _build_dry_run_payload() -> list[dict[str, Any]]:
+    base_ref = {"mode": "exact", "all_off": True, "tok_per_s": 50.0, "avg_power_w": 200.0}
+    base_env = {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0"}
+    zero_vm = {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0}
+    needle_ok = {"context_len": 262144, "kv_type": "q4_0", "passed": 3, "total": 3}
+    return [
+        {
+            "arm": "arm0_exact",
+            "is_baseline_arm": True,
+            "reference": base_ref,
+            "env": base_env,
+            "vmstat": zero_vm,
+            "delta_kld": 0.0,
+            "tok_per_s": 50.0,
+            "avg_power_w": 200.0,
+            "needle_256k_q4_0": needle_ok,
+        },
+        {
+            "arm": "arm1_cum_kld",
+            "reference": base_ref,
+            "env": {**base_env, "STRATA_ATTN_RDNA3_DPP": "1"},
+            "vmstat": zero_vm,
+            "delta_kld": 0.0042,
+            "tok_per_s": 54.0,
+            "avg_power_w": 205.0,
+            "needle_256k_q4_0": needle_ok,
+        },
+        {
+            "arm": "arm2_rdna3_dpp",
+            "reference": base_ref,
+            "env": {**base_env, "STRATA_ATTN_RDNA3_DPP": "1"},
+            "vmstat": zero_vm,
+            "delta_kld": 0.0018,
+            "tok_per_s": 53.2,
+            "avg_power_w": 204.0,
+            "needle_256k_q4_0": needle_ok,
+        },
+        {
+            "arm": "arm3_compute_rocm",
+            "reference": base_ref,
+            "env": {
+                **base_env,
+                "HIP_VISIBLE_DEVICES": "0",
+                "ROCR_VISIBLE_DEVICES": "0",
+                "HIP_FORCE_DEV_KERNARG": "1",
+                "HSA_NO_SCRATCH_RECLAIM": "1",
+                "HSA_ENABLE_SDMA": "0",
+                "HSA_ENABLE_INTERRUPT": "0",
+            },
+            "vmstat": zero_vm,
+            "delta_kld": 0.0015,
+            "tok_per_s": 56.5,
+            "avg_power_w": 212.0,
+            "needle_256k_q4_0": needle_ok,
+        },
+        {
+            "arm": "arm4_256k_needle",
+            "reference": base_ref,
+            "env": base_env,
+            "vmstat": zero_vm,
+            "delta_kld": 0.0031,
+            "tok_per_s": 51.0,
+            "avg_power_w": 198.0,
+            "needle_256k_q4_0": needle_ok,
+        },
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Evaluate Track 1 cumulative delta-KLD & Zero-Code A/B runs."
+    )
+    parser.add_argument(
+        "--input",
+        "-i",
+        help="Path to JSON input file (single record dict or list of arm dicts), or '-' for stdin.",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        help="Optional output path for compact JSON summary (default: stdout).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate a built-in synthetic Track 1 dry-run suite.",
+    )
+    parser.add_argument(
+        "--max-delta-kld",
+        type=float,
+        default=MAX_DELTA_KLD,
+        help=f"Provisional cumulative delta-KLD threshold (default: {MAX_DELTA_KLD}).",
+    )
+    parser.add_argument(
+        "--jpy-per-kwh",
+        type=float,
+        default=ELECTRICITY_JPY_PER_KWH,
+        help=f"Electricity tariff in JPY/kWh (default: {ELECTRICITY_JPY_PER_KWH}).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.dry_run and not args.input:
+        data: Any = _build_dry_run_payload()
+    elif args.input == "-":
+        data = json.load(sys.stdin)
+    elif args.input:
+        data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    else:
+        parser.error("Provide --input <path|-> or --dry-run.")
+
+    if isinstance(data, list):
+        summary = evaluate_suite(
+            data, max_delta_kld=args.max_delta_kld, jpy_per_kwh=args.jpy_per_kwh
+        )
+    elif isinstance(data, dict) and isinstance(data.get("arms"), list):
+        summary = evaluate_suite(
+            data["arms"], max_delta_kld=args.max_delta_kld, jpy_per_kwh=args.jpy_per_kwh
+        )
+    elif isinstance(data, dict):
+        summary = evaluate_record(
+            data, max_delta_kld=args.max_delta_kld, jpy_per_kwh=args.jpy_per_kwh
+        )
+    else:
+        raise SystemExit("Unsupported JSON payload: expected object or list of arm objects.")
+
+    compact = format_compact_json(summary)
+    if args.output:
+        Path(args.output).write_text(compact + "\n", encoding="utf-8")
+    else:
+        print(compact)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
