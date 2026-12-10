@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.4.0",
+  "schema_version": "1.5.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -41,6 +41,7 @@
     "zero_ssd": {
       "pswpin_delta": 0,
       "pswpout_delta": 0,
+      "pgmajfault_delta": 0,
       "strata_drive_temp": "unset"
     },
     "quant_and_quality": {
@@ -72,6 +73,7 @@
   },
   "agy_pack": {
     "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
+    "external_candidates_2026_12_10": "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
     "execution_dag": "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
     "subagent_swarms": "docs/agy/SUBAGENT_SWARM_TEMPLATES.json",
     "ab_gates_and_triage": "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
@@ -89,6 +91,7 @@
   "ssot_entry_docs": [
     "docs/rx7800xt_agent_manifest.json",
     "docs/agy/LIVE_STATE_SNAPSHOT.json",
+    "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
     "docs/RX7800XT_MASTER_INDEX.md",
     "docs/RX7800XT_CODE_AND_TOOLS_MAP.md",
     "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md",
@@ -159,7 +162,7 @@
     {
       "track": 1,
       "priority": 1,
-      "name": "Dynamic Prefill Chunk + On-the-Fly LDS Dequant & RDNA3 WMMA Prefill GEMM",
+      "name": "Dynamic Prefill Chunk + On-the-Fly LDS Dequant & RDNA3 WMMA Prefill GEMM (post-MIX1 FWHT128+L=12 dequant FP16/BF16 M>5)",
       "status": "blueprint_ready",
       "target_metric": "16K prefill >= 3000 tok/s, peak_vram <= safe_ceiling",
       "target_files": [
@@ -244,7 +247,7 @@
     {
       "track": 8,
       "priority": 8,
-      "name": "ROCm 10.2 ISA/llvm-objdump & hipfire Audit",
+      "name": "ROCm 10.2 ISA/llvm-objdump & hipfire PR #28 Miscompile Audit",
       "status": "audit_checklist_ready",
       "target_files": ["tools/audit_rdna3_roofline.py", "tools/ROCM-ENV-DOCTOR-LINUX.sh"],
       "spec_ref": "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md"
