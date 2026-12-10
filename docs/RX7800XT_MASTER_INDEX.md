@@ -2,23 +2,24 @@
 
 - **最終更新**: `2026-12-10`
 - **対象環境**: AMD Radeon RX 7800 XT（`gfx1101`, 16 GiB VRAM, `60 CU`, `L2 4 MiB`, `MALL 64 MiB`）+ Ryzen 7 9700X + 32 GB DDR5-5600 + **Ubuntu 24.04.5 LTS + apt ROCm 10.2**
-- **目的**: `docs/`（160+ 件）および `docs/research/`（45+ 件）に点在する資料の重複探索によるトークン浪費を防ぎ、**「今読むべき正本」「実装済み」「未実装」「調査・参照」「上流専用（読まない）」**を一目で判別できるようにする。
+- **目的**: `docs/`（160+ 件）、`docs/research/`（45+ 件）、`tools/`（175 件）、`tests/`（100 件）に点在する資料・コードの重複探索によるトークン浪費を防ぎ、**「今読むべき正本」「実装済み」「未実装」「調査・参照」「上流専用（読まない）」**を一目で判別できるようにする。
 
 ---
 
 ## 0. エージェント向けトークン節約ルール（必読）
 
-1. **セッション開始時は以下の「現役 SSOT 5 ファイル」だけを読むこと**（他の `docs/*.md` や `docs/research/*.md` を総当たり検索・全読込しない）。
-2. **「上流専用（セクション 5）」のファイルは RX 7800 XT + Ubuntu 環境では一切開かないこと**（`DETAILS.md` 207 KB や `INTEL.md` 50 KB 等だけで数万トークンを消費する）。
+1. **セッション開始時は以下の「現役 SSOT 6 ファイル」だけを読むこと**（他の `docs/*.md`、`docs/research/*.md`、`tools/`、`patches/` を総当たり検索・全読込しない）。
+2. **「上流専用（セクション 5）」および巨大ファイル（`terminal/setup.py` 800 KB、`docs/DETAILS.md` 207 KB、`tools/cuda_spill_baseline.json` 108 KB 等）は RX 7800 XT + Ubuntu 環境では一切開かないこと**。
 3. **「実装済み・完了アーカイブ（セクション 2）」は原則再読不要**。過去の失敗知見だけ確認したい場合は `docs/RX7800XT_MEASURED_LEDGER.md` の Dead End 節を参照する。
 
 ---
 
-## 1. 現役 SSOT（これだけ読めば OK — 計 5 ファイル）
+## 1. 現役 SSOT（これだけ読めば OK — 計 6 ファイル）
 
 | 役割 | ファイルパス | 内容 |
 | --- | --- | --- |
-| **全体地図（本書）** | `docs/RX7800XT_MASTER_INDEX.md` | 全ドキュメントのステータス分類（実装済み／未実装／調査／上流専用） |
+| **ドキュメント全体地図（本書）** | `docs/RX7800XT_MASTER_INDEX.md` | 全ドキュメントのステータス分類（実装済み／未実装／調査／上流専用） |
+| **コード・ツール・テスト全体地図** | `docs/RX7800XT_CODE_AND_TOOLS_MAP.md` | `engine/`・`terminal/`・`app/host/`・`tools/`・`tests/`・`.agents/` の正本・重複使い分け・巨大ファイル回避表 |
 | **Phase C 公式設計** | `docs/MIX1_WAVE8_10_DESIGN.md` | `mix-s` Stage 1–4（KV `fp16/int8/k8v4`、`--serve` プロトコル、Wave 8–10 設計） |
 | **Phase C 10-Track 深掘り + Desktop 設計** | `docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md` | Prefill WMMA/LDS、GDN 融合、MoE、60-CU 自動チューナー、複合ドラフタ、ROCm 10.2 監査、Ubuntu Desktop 統合の完全仕様 |
 | **実測台帳 & Dead End** | `docs/RX7800XT_MEASURED_LEDGER.md` | 実測記録（`mix-s` `136.15` Code / `97.41` JA / `1,788.6` 16K prefill）および不採用・失敗知見の正本 |
