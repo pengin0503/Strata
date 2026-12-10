@@ -552,4 +552,25 @@ void mix_mad1_moe_prefill_wmma_f32(
     uint32_t mad_b,
     void* stream);
 
+/// BM=64 variant of fused MAD1-to-LDS + RDNA3 WMMA FP16 Grouped MoE Prefill (cuts weight dequant 2x for cnt > 32).
+void mix_mad1_moe_prefill_wmma_bm64_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Fused MoE SwiGLU + FWHT128 + FP16 output (eliminates p_hrot f32 write + f32_to_f16 read in prefill).
+void mix_moe_swiglu_fwht128_batch_f16(
+    const float* d_gu,
+    uint16_t* d_h_rot_f16,
+    int count,
+    int n_ff,
+    void* stream);
+
 }  // namespace strata::kernels

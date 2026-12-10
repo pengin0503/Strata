@@ -1056,6 +1056,11 @@ struct MixRuntime {
             strata::q4lite::gpu::hc_mix(p_u, p_hn, M_rows, kHc, kD, p_x, stream);
         };
 
+        const bool use_pf_wmma_v2 = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
+            return v && std::atoi(v) != 0;
+        }();
+        const int moe_tile = use_pf_wmma_v2 ? 64 : 32;
         std::string err;
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
         constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
@@ -1188,10 +1193,10 @@ struct MixRuntime {
                     const int cnt = exp_cnt[e];
                     if (cnt == 0) continue;
                     const int eo = exp_off[e];
-                    for (int t0 = 0; t0 < cnt; t0 += 32) {
+                    for (int t0 = 0; t0 < cnt; t0 += moe_tile) {
                         strata::kernels::Mix1PrefillTask tk{};
                         tk.expert = static_cast<uint16_t>(e);
-                        tk.count = static_cast<uint16_t>(std::min(32, cnt - t0));
+                        tk.count = static_cast<uint16_t>(std::min(moe_tile, cnt - t0));
                         tk.offset = eo + t0;
                         h_tasks.push_back(tk);
                     }
@@ -1210,14 +1215,28 @@ struct MixRuntime {
                     strata::kernels::mix_gather_rows_f32(p_xr, p_gather, p_moe_in, M_slots, kD, stream);
                     strata::kernels::mix_f32_to_f16_f32(p_moe_in, p_x_bf16, M_slots * kD, stream);
                 }
-                strata::kernels::mix_mad1_moe_prefill_wmma_f32(
-                    L.d_gate_up_table, p_tasks, n_tasks, p_x_bf16, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
+                if (use_pf_wmma_v2) {
+                    strata::kernels::mix_mad1_moe_prefill_wmma_bm64_f32(
+                        L.d_gate_up_table, p_tasks, n_tasks, p_x_bf16, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
+                } else {
+                    strata::kernels::mix_mad1_moe_prefill_wmma_f32(
+                        L.d_gate_up_table, p_tasks, n_tasks, p_x_bf16, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
+                }
 
-                strata::kernels::mix_moe_swiglu_fwht128_batch_f32(p_gu, p_hrot, M_slots, kIMoe, stream);
                 check_hip(hipMemsetAsync(p_moe_out, 0, static_cast<size_t>(n) * kD * sizeof(float), stream), "pf moe_out 0");
-                strata::kernels::mix_f32_to_f16_f32(p_hrot, p_x_bf16, M_slots * kIMoe, stream);
-                strata::kernels::mix_mad1_moe_prefill_wmma_f32(
-                    L.d_down_table, p_tasks, n_tasks, p_x_bf16, p_dn_out, kD, kIMoe, kMadA, kMadB, stream);
+                if (use_pf_fuse) {
+                    strata::kernels::mix_moe_swiglu_fwht128_batch_f16(p_gu, p_x_bf16, M_slots, kIMoe, stream);
+                } else {
+                    strata::kernels::mix_moe_swiglu_fwht128_batch_f32(p_gu, p_hrot, M_slots, kIMoe, stream);
+                    strata::kernels::mix_f32_to_f16_f32(p_hrot, p_x_bf16, M_slots * kIMoe, stream);
+                }
+                if (use_pf_wmma_v2) {
+                    strata::kernels::mix_mad1_moe_prefill_wmma_bm64_f32(
+                        L.d_down_table, p_tasks, n_tasks, p_x_bf16, p_dn_out, kD, kIMoe, kMadA, kMadB, stream);
+                } else {
+                    strata::kernels::mix_mad1_moe_prefill_wmma_f32(
+                        L.d_down_table, p_tasks, n_tasks, p_x_bf16, p_dn_out, kD, kIMoe, kMadA, kMadB, stream);
+                }
                 strata::kernels::mix_scatter_add_weighted_f32(p_dn_out, p_gather, p_scatter_w, p_moe_out, M_slots, kD, stream);
                 strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(p_h, p_moe_out, p_shy, p_sg, p_raw, n, kHc, kD, stream);
             }

@@ -58,6 +58,14 @@ inline bool env_mix_moe_down_w2() {
     return enabled;
 }
 
+inline bool env_mix_pf_wmma_v2() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
+        return v && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 __device__ __forceinline__ float mad1_decode_q(uint32_t state, uint32_t mad_a, uint32_t mad_b) {
     // RDNA 3 full-rate decode (zero quarter-rate 32-bit integer multiplies!):
     // v_mad_u32_u24 + v_and_b32 + v_sad_u8(m, 0, -126) fuses the -126 bias into v_sad_u8!
@@ -174,6 +182,33 @@ moe_swiglu_fwht128_kernel(const float* __restrict__ d_gu, float* __restrict__ d_
 
     float4 out4 = {a0, a1, a2, a3};
     reinterpret_cast<float4*>(d_h_rot + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] = out4;
+}
+
+__global__ void __launch_bounds__(32)
+moe_swiglu_fwht128_f16_kernel(const float* __restrict__ d_gu, uint16_t* __restrict__ d_h_rot_f16, int n_ff) {
+    const int blk = blockIdx.x;
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x;
+
+    const float* gate_base = d_gu + static_cast<size_t>(slot) * (2 * n_ff) + blk * kBlockK;
+    const float* up_base = gate_base + n_ff;
+    const float4 gv = reinterpret_cast<const float4*>(gate_base)[lane];
+    const float4 uv = reinterpret_cast<const float4*>(up_base)[lane];
+
+    auto silu = [](float v) { return v / (1.0f + __expf(-v)); };
+    float a0 = silu(gv.x) * uv.x;
+    float a1 = silu(gv.y) * uv.y;
+    float a2 = silu(gv.z) * uv.z;
+    float a3 = silu(gv.w) * uv.w;
+
+    fwht128_wave32_inplace(a0, a1, a2, a3, lane);
+
+    auto f2h2 = [](float x, float y) -> uint32_t {
+        __half2 h = __floats2half2_rn(x, y);
+        return *reinterpret_cast<const uint32_t*>(&h);
+    };
+    reinterpret_cast<uint2*>(d_h_rot_f16 + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] =
+        make_uint2(f2h2(a0, a1), f2h2(a2, a3));
 }
 
 // Reusable device helper: computes CHUNK_ROWS-row chunk [chunk_base..chunk_base+CHUNK_ROWS-1] of mix.mad1 GEMV.
@@ -395,6 +430,7 @@ moe_batched_down_combine_kernel(
 
 // Wave32 HIP GEMV for MIX1 v1 i8 + BF16 Group128 scale (lm_head.weight: 248320 x 2048).
 // Vectorized 4-byte int32 load per lane (128 bytes/wave = 1 full 128-col group per iteration).
+template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_i8_bf16g_gemv_kernel(
     const int8_t* __restrict__ codes,
@@ -431,9 +467,13 @@ mix_i8_bf16g_gemv_kernel(
         sum = fmaf(acc, bf16_to_f32(row_s[blk]), sum);
     }
 
+    if constexpr (USE_DPP) {
+        sum = wave32_sum_dpp(sum);
+    } else {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_xor(sum, off, 32);
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_xor(sum, off, 32);
+        }
     }
     if (lane == 0) {
         y[row] = sum;
@@ -441,6 +481,7 @@ mix_i8_bf16g_gemv_kernel(
 }
 
 // Vectorized Wave32 BF16 GEMV: 4 rows per 128-thread block (1 Wave32 per row), 8 bf16/lane/iter (uint4).
+template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_bf16_gemv_kernel(
     const uint16_t* __restrict__ w_bf16,
@@ -484,9 +525,13 @@ mix_bf16_gemv_kernel(
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xv.w, sum);
         }
     }
+    if constexpr (USE_DPP) {
+        sum = wave32_sum_dpp(sum);
+    } else {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_xor(sum, off, 32);
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_xor(sum, off, 32);
+        }
     }
     if (lane == 0) {
         y[row] = sum;
@@ -495,6 +540,7 @@ mix_bf16_gemv_kernel(
 
 // Fused HC down (256 x 8192 BF16) + silu(t / hc) + optional inject (4 x 8192 BF16).
 // Grid: (hc_rank / 4 + (w_inject ? 1 : 0)), Block: 128 (4 Wave32s, 1 Wave32 per row).
+template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_hc_down_inject_bf16_kernel(
     const uint16_t* __restrict__ w_down,
@@ -534,9 +580,13 @@ mix_hc_down_inject_bf16_kernel(
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
     }
+    if constexpr (USE_DPP) {
+        sum = wave32_sum_dpp(sum);
+    } else {
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_xor(sum, off, 32);
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_xor(sum, off, 32);
+        }
     }
     if (lane == 0) {
         if (is_inject) {
@@ -551,6 +601,7 @@ mix_hc_down_inject_bf16_kernel(
 // Fused HC up (hc*D x 256 BF16) + hc_mix (mean_c sigmoid(u[c,d]) * hn[c,d]).
 // Grid: (D), Block: 128 (4 Wave32s, warp c = 0..3 handles branch c for column d).
 // Each lane reads 1 single uint4 (8 bf16 = 16 B) -> 32 lanes * 8 = 256 = hc_rank!
+template <bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_hc_up_mix_bf16_kernel(
     const uint16_t* __restrict__ w_up,
@@ -586,9 +637,13 @@ mix_hc_up_mix_bf16_kernel(
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.z >> 16)), xb.y, sum);
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
+        if constexpr (USE_DPP) {
+            sum = wave32_sum_dpp(sum);
+        } else {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_xor(sum, off, 32);
+            for (int off = 16; off > 0; off >>= 1) {
+                sum += __shfl_xor(sum, off, 32);
+            }
         }
         if (lane == 0) {
             s_acc[warp] = (1.0f / (1.0f + __expf(-sum))) * hn[row];
@@ -793,12 +848,13 @@ void mix_i8_bf16g_gemv_f32(
     void* stream) {
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
-    hipLaunchKernelGGL(
-        mix_i8_bf16g_gemv_kernel,
-        grid,
-        dim3(128),
-        0, s,
-        d_codes, d_scale_bf16, d_x, d_y, N, K);
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_i8_bf16g_gemv_kernel<true>), grid, dim3(128), 0, s,
+                           d_codes, d_scale_bf16, d_x, d_y, N, K);
+    } else {
+        hipLaunchKernelGGL((mix_i8_bf16g_gemv_kernel<false>), grid, dim3(128), 0, s,
+                           d_codes, d_scale_bf16, d_x, d_y, N, K);
+    }
 }
 
 void mix_bf16_gemv_f32(
@@ -810,12 +866,13 @@ void mix_bf16_gemv_f32(
     void* stream) {
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
-    hipLaunchKernelGGL(
-        mix_bf16_gemv_kernel,
-        grid,
-        dim3(128),
-        0, s,
-        d_w_bf16, d_x, d_y, N, K);
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_bf16_gemv_kernel<true>), grid, dim3(128), 0, s,
+                           d_w_bf16, d_x, d_y, N, K);
+    } else {
+        hipLaunchKernelGGL((mix_bf16_gemv_kernel<false>), grid, dim3(128), 0, s,
+                           d_w_bf16, d_x, d_y, N, K);
+    }
 }
 
 void mix_swiglu_mul_f32(
@@ -870,12 +927,15 @@ void mix_hc_down_inject_bf16_f32(
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int down_blocks = (hc_rank + 3) >> 2;
     const int total_blocks = down_blocks + (d_w_inject ? 1 : 0);
-    hipLaunchKernelGGL(
-        mix_hc_down_inject_bf16_kernel,
-        dim3(static_cast<unsigned>(total_blocks)),
-        dim3(128),
-        0, s,
-        d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_hc_down_inject_bf16_kernel<true>),
+                           dim3(static_cast<unsigned>(total_blocks)), dim3(128), 0, s,
+                           d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+    } else {
+        hipLaunchKernelGGL((mix_hc_down_inject_bf16_kernel<false>),
+                           dim3(static_cast<unsigned>(total_blocks)), dim3(128), 0, s,
+                           d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+    }
 }
 
 void mix_hc_up_mix_bf16_f32(
@@ -889,12 +949,15 @@ void mix_hc_up_mix_bf16_f32(
     void* stream) {
     (void)hc_rank;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(
-        mix_hc_up_mix_bf16_kernel,
-        dim3(static_cast<unsigned>(D)),
-        dim3(128),
-        0, s,
-        d_w_up, d_t, d_hn, d_x, hc, D);
+    if (env_mix_dpp_reduce()) {
+        hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<true>),
+                           dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
+                           d_w_up, d_t, d_hn, d_x, hc, D);
+    } else {
+        hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<false>),
+                           dim3(static_cast<unsigned>(D)), dim3(128), 0, s,
+                           d_w_up, d_t, d_hn, d_x, hc, D);
+    }
 }
 
 // ============================================================================
@@ -1397,7 +1460,7 @@ moe_batched_down_combine_batch_kernel(
     }
 }
 
-template <int T>
+template <int T, bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_i8_bf16g_gemv_batch_kernel(
     const int8_t* __restrict__ codes,
@@ -1442,9 +1505,13 @@ mix_i8_bf16g_gemv_batch_kernel(
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         float s_val = sum[t];
+        if constexpr (USE_DPP) {
+            s_val = wave32_sum_dpp(s_val);
+        } else {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            s_val += __shfl_xor(s_val, off, 32);
+            for (int off = 16; off > 0; off >>= 1) {
+                s_val += __shfl_xor(s_val, off, 32);
+            }
         }
         if (lane == 0) {
             y[static_cast<size_t>(t) * N + row] = s_val;
@@ -1452,7 +1519,7 @@ mix_i8_bf16g_gemv_batch_kernel(
     }
 }
 
-template <int T>
+template <int T, bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_bf16_gemv_batch_kernel(
     const uint16_t* __restrict__ w_bf16,
@@ -1520,9 +1587,13 @@ mix_bf16_gemv_batch_kernel(
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         float s_val = sum[t];
+        if constexpr (USE_DPP) {
+            s_val = wave32_sum_dpp(s_val);
+        } else {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            s_val += __shfl_xor(s_val, off, 32);
+            for (int off = 16; off > 0; off >>= 1) {
+                s_val += __shfl_xor(s_val, off, 32);
+            }
         }
         if (lane == 0) {
             y[static_cast<size_t>(t) * N + row] = s_val;
@@ -1530,7 +1601,7 @@ mix_bf16_gemv_batch_kernel(
     }
 }
 
-template <int T>
+template <int T, bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_hc_down_inject_bf16_batch_kernel(
     const uint16_t* __restrict__ w_down,
@@ -1589,9 +1660,13 @@ mix_hc_down_inject_bf16_batch_kernel(
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         float s_val = sum[t];
+        if constexpr (USE_DPP) {
+            s_val = wave32_sum_dpp(s_val);
+        } else {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            s_val += __shfl_xor(s_val, off, 32);
+            for (int off = 16; off > 0; off >>= 1) {
+                s_val += __shfl_xor(s_val, off, 32);
+            }
         }
         if (lane == 0) s_wave[warp][t] = s_val;
     }
@@ -1607,7 +1682,7 @@ mix_hc_down_inject_bf16_batch_kernel(
     }
 }
 
-template <int T>
+template <int T, bool USE_DPP = false>
 __global__ void __launch_bounds__(128)
 mix_hc_up_mix_bf16_batch_kernel(
     const uint16_t* __restrict__ w_up,
@@ -1670,9 +1745,13 @@ mix_hc_up_mix_bf16_batch_kernel(
                 sum = fmaf(w5, xb[t].y, sum);
                 sum = fmaf(w6, xb[t].z, sum);
                 sum = fmaf(w7, xb[t].w, sum);
+                if constexpr (USE_DPP) {
+                    sum = wave32_sum_dpp(sum);
+                } else {
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    sum += __shfl_xor(sum, off, 32);
+                    for (int off = 16; off > 0; off >>= 1) {
+                        sum += __shfl_xor(sum, off, 32);
+                    }
                 }
                 if (lane == 0) {
                     s_acc[k][t][warp] = (1.0f / (1.0f + __expf(-sum))) * hn[static_cast<size_t>(t) * HD + row0 + k];
@@ -1898,18 +1977,23 @@ void mix_i8_bf16g_gemv_batch_f32(
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    const bool dpp = env_mix_dpp_reduce();
     switch (T) {
         case 2:
-            hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<2>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<2, true>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<2, false>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
             break;
         case 3:
-            hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<3>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<3, true>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<3, false>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
             break;
         case 4:
-            hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<4>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<4, true>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<4, false>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
             break;
         case 5:
-            hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<5>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<5, true>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_i8_bf16g_gemv_batch_kernel<5, false>), grid, dim3(128), 0, s, d_codes, d_scale_bf16, d_x, d_y, N, K);
             break;
         default:
             for (int t = 0; t < T; ++t) {
@@ -1933,18 +2017,23 @@ void mix_bf16_gemv_batch_f32(
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    const bool dpp = env_mix_dpp_reduce();
     switch (T) {
         case 2:
-            hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<2>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<2, true>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<2, false>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
             break;
         case 3:
-            hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<3>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<3, true>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<3, false>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
             break;
         case 4:
-            hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<4>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<4, true>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<4, false>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
             break;
         case 5:
-            hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<5>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            if (dpp) hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<5, true>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
+            else     hipLaunchKernelGGL((mix_bf16_gemv_batch_kernel<5, false>), grid, dim3(128), 0, s, d_w_bf16, d_x, d_y, N, K);
             break;
         default:
             for (int t = 0; t < T; ++t) {
@@ -1972,22 +2061,23 @@ void mix_hc_down_inject_bf16_batch_f32(
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int total_blocks = hc_rank + (d_w_inject ? hc : 0);
     const dim3 grid(static_cast<unsigned>(total_blocks));
+    const bool dpp = env_mix_dpp_reduce();
     switch (T) {
         case 2:
-            hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<2>), grid, dim3(128), 0, s,
-                               d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<2, true>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            else     hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<2, false>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
             break;
         case 3:
-            hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<3>), grid, dim3(128), 0, s,
-                               d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<3, true>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            else     hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<3, false>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
             break;
         case 4:
-            hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<4>), grid, dim3(128), 0, s,
-                               d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<4, true>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            else     hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<4, false>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
             break;
         case 5:
-            hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<5>), grid, dim3(128), 0, s,
-                               d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<5, true>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
+            else     hipLaunchKernelGGL((mix_hc_down_inject_bf16_batch_kernel<5, false>), grid, dim3(128), 0, s, d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, hc * D);
             break;
         default:
             for (int t = 0; t < T; ++t) {
@@ -2018,18 +2108,23 @@ void mix_hc_up_mix_bf16_batch_f32(
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(D / 4));
+    const bool dpp = env_mix_dpp_reduce();
     switch (T) {
         case 2:
-            hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<2>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<2, true>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            else     hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<2, false>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
             break;
         case 3:
-            hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<3>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<3, true>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            else     hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<3, false>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
             break;
         case 4:
-            hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<4>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<4, true>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            else     hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<4, false>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
             break;
         case 5:
-            hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<5>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            if (dpp) hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<5, true>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
+            else     hipLaunchKernelGGL((mix_hc_up_mix_bf16_batch_kernel<5, false>), grid, dim3(128), 0, s, d_w_up, d_t, d_hn, d_x, hc, D);
             break;
         default:
             for (int t = 0; t < T; ++t) {
@@ -3607,6 +3702,123 @@ mix_f16_wmma_gemm_128x128_kernel(
     }
 }
 
+// Software-pipelined 128x128x32 RDNA 3 WMMA FP16 GEMM (Wave 9B, STRATA_MIX_PF_WMMA_V2=1):
+// Prefetches next K-tile into registers BEFORE the 16 WMMA ops to overlap VRAM/L2 latency with compute
+// while preserving 20 KiB LDS (2 WG/CU occupancy) and bit-exact FP16 WMMA outputs.
+__global__ void __launch_bounds__(256, 2)
+mix_f16_wmma_gemm_128x128_v2_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K) {
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    constexpr int STRIDE = BK + PAD;
+    __shared__ __align__(16) uint16_t sX[BM][STRIDE];
+    __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int half = lane >> 4;
+    const int wm = wave_id >> 1;
+    const int wn = wave_id & 1;
+
+    mix_f8 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    const int ld_col = (tid & 3) * 8;
+    const int ld_row0 = tid >> 2;
+    const int ld_row1 = ld_row0 + 64;
+    const int gm0 = m0 + ld_row0;
+    const int gm1 = m0 + ld_row1;
+    const int gn0 = n0 + ld_row0;
+    const int gn1 = n0 + ld_row1;
+    const bool vm0 = (gm0 < M);
+    const bool vm1 = (gm1 < M);
+    const bool vn0 = (gn0 < N);
+    const bool vn1 = (gn1 < N);
+
+    // Prologue: load tile k0 = 0 into LDS
+    *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) =
+        vm0 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) =
+        vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
+        vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
+        vn1 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    __syncthreads();
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int kn = k0 + BK;
+        uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
+        uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = make_uint4(0, 0, 0, 0);
+        if (kn < K) {
+            if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + kn + ld_col);
+            if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + kn + ld_col);
+            if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + kn + ld_col);
+            if (vn1) nw1 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + kn + ld_col);
+        }
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const mix_h16 a0 = mix_wmma_ld16(&sX[wm * 32 + sub][kk]);
+            const mix_h16 a1 = mix_wmma_ld16(&sX[wm * 32 + 16 + sub][kk]);
+            const mix_h16 b0 = mix_wmma_ld16(&sW[wn * 64 + sub][kk]);
+            const mix_h16 b1 = mix_wmma_ld16(&sW[wn * 64 + 16 + sub][kk]);
+            const mix_h16 b2 = mix_wmma_ld16(&sW[wn * 64 + 32 + sub][kk]);
+            const mix_h16 b3 = mix_wmma_ld16(&sW[wn * 64 + 48 + sub][kk]);
+
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
+            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
+            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
+        }
+#endif
+        if (kn < K) {
+            __syncthreads();
+            *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) = nx0;
+            *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) = nx1;
+            *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) = nw0;
+            *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) = nw1;
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = n0 + wn * 64 + ni * 16 + sub;
+            if (col < N) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int row = m0 + wm * 32 + mi * 16 + 2 * v + half;
+                    if (row < M) {
+                        Y[static_cast<size_t>(row) * N + col] = acc[mi][ni][v];
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256)
 mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int n4) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -3733,12 +3945,21 @@ void mix_f16_wmma_gemm_f32(
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (M >= 128 && N >= 128) {
         const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
-        hipLaunchKernelGGL(
-            mix_f16_wmma_gemm_128x128_kernel,
-            grid,
-            dim3(256),
-            0, s,
-            d_x_f16, d_w_f16, d_y_f32, M, N, K);
+        if (env_mix_pf_wmma_v2()) {
+            hipLaunchKernelGGL(
+                mix_f16_wmma_gemm_128x128_v2_kernel,
+                grid,
+                dim3(256),
+                0, s,
+                d_x_f16, d_w_f16, d_y_f32, M, N, K);
+        } else {
+            hipLaunchKernelGGL(
+                mix_f16_wmma_gemm_128x128_kernel,
+                grid,
+                dim3(256),
+                0, s,
+                d_x_f16, d_w_f16, d_y_f32, M, N, K);
+        }
         return;
     }
     const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
@@ -3791,6 +4012,17 @@ void mix_moe_swiglu_fwht128_batch_f32(const float* d_gu, float* d_h_rot, int cou
         dim3(32),
         0, s,
         d_gu, d_h_rot, n_ff);
+}
+
+void mix_moe_swiglu_fwht128_batch_f16(const float* d_gu, uint16_t* d_h_rot_f16, int count, int n_ff, void* stream) {
+    if (count <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        moe_swiglu_fwht128_f16_kernel,
+        dim3(static_cast<unsigned>(n_ff / kBlockK), static_cast<unsigned>(count)),
+        dim3(32),
+        0, s,
+        d_gu, d_h_rot_f16, n_ff);
 }
 
 namespace {
@@ -4278,6 +4510,140 @@ mix_mad1_moe_prefill_wmma_kernel(
     }
 }
 
+// Wave 9B: BM=64 variant of fused MAD1-to-LDS + RDNA3 WMMA FP16 Grouped MoE Prefill.
+// Cuts MAD1 weight VRAM loads + dequantization ALU work in HALF for experts with > 32 tokens.
+__global__ void __launch_bounds__(128, 2)
+mix_mad1_moe_prefill_wmma_bm64_kernel(
+    const Mix1ExpertDesc* __restrict__ table,
+    const Mix1PrefillTask* __restrict__ tasks,
+    const uint16_t* __restrict__ X_f16,
+    float* __restrict__ Y_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int STRIDE = 136;
+    __shared__ __align__(16) uint16_t sX[BM][STRIDE];
+    __shared__ __align__(16) uint16_t sW[4][16][STRIDE];
+
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const Mix1PrefillTask tk = tasks[blockIdx.y];
+    const Mix1ExpertDesc desc = table[tk.expert];
+    const int eo = tk.offset;
+    const int m_len = tk.count;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int half = lane >> 4;
+    const int wave_row_base = n0 + wave_id * 16;
+
+    const int x_row0 = tid >> 3;        // 0..15
+    const int x_col = (tid & 7) * 16;   // 0, 16, ..., 112
+
+    mix_f8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    mix_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    mix_f8 acc2 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    mix_f8 acc3 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int nkb = K / kBlockK;
+
+    for (int blk_k = 0; blk_k < nkb; ++blk_k) {
+        const int k0 = blk_k * kBlockK;
+        auto load_strip = [&](int base_r) {
+            const int r = base_r + x_row0;
+            if (r < m_len) {
+                const uint16_t* src = X_f16 + static_cast<size_t>(eo + r) * K + k0 + x_col;
+                *reinterpret_cast<uint4*>(&sX[r][x_col])     = *reinterpret_cast<const uint4*>(src);
+                *reinterpret_cast<uint4*>(&sX[r][x_col + 8]) = *reinterpret_cast<const uint4*>(src + 8);
+            } else {
+                *reinterpret_cast<uint4*>(&sX[r][x_col])     = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sX[r][x_col + 8]) = make_uint4(0, 0, 0, 0);
+            }
+        };
+        load_strip(0);
+        if (m_len > 16) load_strip(16);
+        if (m_len > 32) load_strip(32);
+        if (m_len > 48) load_strip(48);
+
+        switch (desc.bits) {
+            case 2: dequant_mad1_run16_to_lds<2>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+            default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
+        }
+        __syncthreads();
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        if (m_len > 48) {
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][kk]);
+                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][kk]);
+                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][kk]);
+                const mix_h16 a2 = mix_wmma_ld16(&sX[32 + sub][kk]);
+                const mix_h16 a3 = mix_wmma_ld16(&sX[48 + sub][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
+                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, acc2);
+                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a3, b, acc3);
+            }
+        } else if (m_len > 32) {
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][kk]);
+                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][kk]);
+                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][kk]);
+                const mix_h16 a2 = mix_wmma_ld16(&sX[32 + sub][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
+                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, acc2);
+            }
+        } else if (m_len > 16) {
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][kk]);
+                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][kk]);
+                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < 128; kk += 16) {
+                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][kk]);
+                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][kk]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
+            }
+        }
+#endif
+        __syncthreads();
+    }
+
+    const int col = wave_row_base + sub;
+    if (col < N_out) {
+        const float sc = desc.scale[col];
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int m0 = 2 * v + half;
+            if (m0 < m_len) Y_f32[static_cast<size_t>(eo + m0) * N_out + col] = acc0[v] * sc;
+            if (m_len > 16) {
+                const int m1 = 16 + 2 * v + half;
+                if (m1 < m_len) Y_f32[static_cast<size_t>(eo + m1) * N_out + col] = acc1[v] * sc;
+            }
+            if (m_len > 32) {
+                const int m2 = 32 + 2 * v + half;
+                if (m2 < m_len) Y_f32[static_cast<size_t>(eo + m2) * N_out + col] = acc2[v] * sc;
+            }
+            if (m_len > 48) {
+                const int m3 = 48 + 2 * v + half;
+                if (m3 < m_len) Y_f32[static_cast<size_t>(eo + m3) * N_out + col] = acc3[v] * sc;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void mix_bf16_gemm_small_n_f32(
@@ -4313,6 +4679,28 @@ void mix_mad1_moe_prefill_wmma_f32(
     const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
         mix_mad1_moe_prefill_wmma_kernel,
+        grid,
+        dim3(128),
+        0, s,
+        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b);
+}
+
+void mix_mad1_moe_prefill_wmma_bm64_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream) {
+    if (n_tasks <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
+    hipLaunchKernelGGL(
+        mix_mad1_moe_prefill_wmma_bm64_kernel,
         grid,
         dim3(128),
         0, s,

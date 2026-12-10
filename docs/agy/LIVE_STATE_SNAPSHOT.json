@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T15:52:00+09:00",
+  "updated_at": "2026-12-10T16:12:00+09:00",
   "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
   "branch": "rx7800xt-opt",
   "open_pr": null,
@@ -13,24 +13,28 @@
     "STAGE1_1_KV_INT8_K8V4",
     "WAVE8A_DPP_AND_MOE_DOWN_W2",
     "WAVE8B_MICRO_FUSE",
+    "WAVE8C_DPP_HC_BF16_I8",
     "WAVE9A_PF_FUSE",
-    "STAGE2_FRSPEC_48K_JA_MALL"
+    "WAVE9B_PREFILL_WMMA_V2_AND_BM64_MOE",
+    "STAGE2_FRSPEC_48K_JA_MALL",
+    "LONGCTX_192K_K8V4_100PCT_VRAM"
   ],
-  "active_node": "WAVE9B_PREFILL_WMMA_AND_GPU_ROUTER_BUCKET",
+  "active_node": "N5_TRACK1_ONTHEFLY_LDS_DENSE_WMMA_AND_QSA_PREFILL",
   "next_ready_hw_free_nodes": [],
   "next_ready_real_hw_nodes": [
-    "N5_TRACK1_PREFILL_WMMA_LDS",
+    "N5_TRACK1_ONTHEFLY_LDS_DENSE_WMMA_AND_QSA_PREFILL",
     "N6_TRACK3_GDN_FUSION_CHUNKED",
-    "N7_TRACK4_MOE_MMQ_DEDUP",
-    "M9_OS_SOFTWARE_LORA_AB_EVAL"
+    "M9_OS_SOFTWARE_LORA_AB_EVAL",
+    "LONGCTX_192K_K8V4_NEEDLE_3_OF_3"
   ],
   "latest_verified_metrics": {
     "os_profile": "ubuntu_2404_display",
     "vram_cap_mib": 15360,
-    "decode_code_tok_s": 144.32,
-    "decode_ja_tok_s": 102.73,
-    "prefill_16k_tok_s": 1813.0,
+    "decode_code_tok_s": 145.52,
+    "decode_ja_tok_s": 103.62,
+    "prefill_16k_tok_s": 1855.3,
     "prefill_96k_int8_tok_s": 1559.3,
+    "prefill_192k_k8v4_tok_s": 1128.8,
     "k8v4_mib_per_1k": 7.68,
     "combined_delta_kld_decode": 0.0,
     "zero_ssd_pass": true

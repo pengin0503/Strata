@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Latest Verified State (Always Overwrite — Updated `2026-12-10`, Wave 8A/8B + Stage 1-1 + Stage 2)
+## 1. Latest Verified State (Always Overwrite — Updated `2026-12-10`, Wave 8C + Wave 9B + 192K `k8v4`)
 
 ### Hardware, OS & Locked Model Stack
 - **GPU / CPU / RAM**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 16 GB VRAM) + Ryzen 7 9700X + 32 GB DDR5-5600
@@ -21,12 +21,12 @@
 ### Current Best vs. Win11 Reference Targets (`2026-12-07`, Strictly OS-Separated)
 | Workload | Ubuntu `strata-mix` (`mix-s`, Latest) | Win11 `q4lite` Reference (`IQ3_XXS` / `UD-IQ3_S`) | Gap to Beat | Quality / 0-SSD |
 | --- | ---: | ---: | ---: | :---: |
-| **Code Decode (`160 tok`)** | **`144.32 tok/s`** (`--spec 3`, `6.93 ms/tok`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | **`BEATS UD-IQ3_S (+0.6%)`** / `+11.6%` vs `IQ3_XXS` | `ΔKLD=0.000`, `0-SSD PASS` |
-| **JA Decode (`160 tok`)** | **`102.73 tok/s`** (`--spec 1`, `48k-ja`) / `85.75` (`+LoRA`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+23.1%` / `+28.0%` | `ΔKLD=0.000`, `0-SSD PASS` |
-| **16K Prefill** | **`1,813.0 tok/s`** (`chunk=2048`, `9.04 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `2.29×` | `0-SSD PASS` |
+| **Code Decode (`160 tok`)** | **`145.52 tok/s`** (`145.26` avg, `--spec 3`, `default` 48K, `6.87 ms/tok`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | **`BEATS UD-IQ3_S (+1.4%)`** / `+10.7%` vs `IQ3_XXS` | `ΔKLD=0.000`, `0-SSD PASS` |
+| **JA Decode (`160 tok`)** | **`103.62 tok/s`** (`103.50` avg, `--spec 1`, `48k-ja`) / `85.75` (`+LoRA`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+22.0%` / `+28.0%` | `ΔKLD=0.000`, `0-SSD PASS` |
+| **16K Prefill** | **`1,855.3 tok/s`** (`1,853.0` avg, `chunk=2048`, `--kv int8`, `8.83 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `2.24×` | `ΔKLD=0.000` (vs V2=0), `0-SSD PASS` |
 | **32K Prefill + Needle** | **`1,707.8 tok/s`** (`19.2 s`), decode **`115.66`** | — | — | **Needle 3/3 PASS**, `0-SSD PASS` |
-| **96K Prefill (`--kv int8`)** | **`1,559.3 tok/s`** (`61.6 s`, `100%` VRAM) | `3,732 tok/s`, decode `111.35` | `2.39×` | `mean ΔKLD=0.0027`, `0-SSD PASS` |
-| **192K Prefill + Needle** | **`465.4 tok/s`** (`424 s`, `fp16`), decode `34.89` | `3,271 tok/s`, decode `96.39` | `7.03×` / `2.76×` | **Needle 3/3 PASS**, `0-SSD PASS` |
+| **96K Prefill (`--kv int8`)** | **`1,559.3 tok/s`** (`61.6 s`, `chunk=1024`, `100%` VRAM) | `3,732 tok/s`, decode `111.35` | `2.39×` | `mean ΔKLD=0.0027`, `0-SSD PASS` |
+| **192K Prefill (`--kv k8v4`)** | **`1,128.8 tok/s`** (`174.2 s`, `chunk=256`, `100%` VRAM), 1-tok dec **`55.11`** | `3,271 tok/s`, decode `96.39` | `2.90×` / `1.75×` | **`2.43×` vs `fp16` (`465.4`)**, `0-SSD PASS` |
 
 ---
 
@@ -37,34 +37,35 @@ MIX=/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix
 PLE=/home/pengin0503/models/Qwen4-35B-A3B-PR20/PLE-Q5_1/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf
 MTP=/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata
 LORA=/home/pengin0503/models/Qwen4-35B-A3B-PR20/qwen4-35b-a3b-multilingual-fix.lhl
-ENV="STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_Q4_SPEC_WAVE32=1 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_GDN_CHUNK=2 STRATA_MIX_DEDUP_MOE=1 STRATA_MIX_FUSE_DENSE_PROJ=1 STRATA_MIX_DPP_REDUCE=1 STRATA_MIX_MOE_DOWN_W2=1 STRATA_MIX_MICRO_FUSE=1 STRATA_MTP_FRSPEC_48K=1 STRATA_MTP_FRSPEC_PROFILE=48k-ja STRATA_GDN_STATE_VEC2=1 STRATA_QSA_DECODE_PERMLANE=1"
+ENV="STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_Q4_SPEC_WAVE32=1 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_GDN_CHUNK=2 STRATA_MIX_DEDUP_MOE=1 STRATA_MIX_FUSE_DENSE_PROJ=1 STRATA_MIX_DPP_REDUCE=1 STRATA_MIX_MOE_DOWN_W2=1 STRATA_MIX_MICRO_FUSE=1 STRATA_MTP_FRSPEC_48K=1 STRATA_GDN_STATE_VEC2=1 STRATA_QSA_DECODE_PERMLANE=1"
 
-# Code Decode Best (144.32 tok/s, Exact Match, beats Win11 UD-IQ3_S 143.47):
+# Code Decode Best (145.52 tok/s peak / 145.26 avg, Exact Match, beats Win11 UD-IQ3_S 143.47):
 env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 3 --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
 
-# JA Decode Best (102.73 tok/s no LoRA; add --lora "$LORA" for JA LoRA):
-env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 1 --ids "248045,846,198,95779,113652,247443,174635,15303,195946,28452,23,15,15,96356,98020,15685,247206,172808,1710,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
+# JA Decode Best (103.62 tok/s peak / 103.50 avg no LoRA; add --lora "$LORA" for JA LoRA):
+env $ENV STRATA_MTP_FRSPEC_PROFILE=48k-ja ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 1 --ids "248045,846,198,95779,113652,247443,174635,15303,195946,28452,23,15,15,96356,98020,15685,247206,172808,1710,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
 
-# 16K Prefill Best (1,813.0 tok/s):
-env $ENV STRATA_MIX_PF_FUSE=1 ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 16384 --prefill-chunk 2048 --max-tokens 16 --max-ctx 16640
+# 16K Prefill Best (1,855.3 tok/s peak / 1,853.0 avg, Exact Match vs V2=0):
+env $ENV STRATA_MIX_PF_FUSE=1 STRATA_MIX_PF_WMMA_V2=1 ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 16384 --prefill-chunk 2048 --kv int8 --max-tokens 16 --max-ctx 16640
+
+# 192K Long-Ctx Best (1,128.8 tok/s, 100% experts in VRAM, 0 GTT / 0-SSD):
+env $ENV STRATA_MIX_PF_FUSE=1 STRATA_MIX_PF_WMMA_V2=1 ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 196608 --prefill-chunk 256 --kv k8v4 --max-tokens 32 --max-ctx 196864 --graph 1
 ```
 
 ---
 
-## 3. Current `rocprofv3` Bottleneck Breakdown (Wave 5C-3 / 5D-1 / 5E-1)
+## 3. Current `rocprofv3` M13 Bottleneck Breakdown (2026-12-10, Post-Wave 8B / Pre-Wave 9B)
 
-- **Decode (`--spec 3`, 52 rounds, `23.0 ms/round`, `7.53 ms/tok`, GPU busy `84.9%`)**:
-  1. `mix_mad1_gemv_batch_kernel<5, T=4>` (Dense 5-bit, `819 MB/rnd`): **`21.5% + 5.4%` (`5.72 ms/rnd`, ~143 GB/s — still ~3× below roofline!)**
-  2. `moe_dedup_gate_up` + `moe_dedup_down` (Routed MoE): **`26.3%` (`5.61 ms/rnd`)**
-  3. `mix_hc_up_mix` + `mix_hc_down_inject` (BF16 HC, `648 MB/rnd`): **`~11%` (`~2.4 ms/rnd` after Wave 5D tail fix)**
-  4. `mix_bf16_gemv` (MTP + `ix_qk` + PLE): **`6.5%` (`1.38 ms/rnd`)**
-  5. `mix_i8_bf16g_gemv_batch_kernel<4>` (`lm_head` i8, `508 MB/rnd`): **`5.0%` (`1.07 ms/rnd`)**
-  6. Host/Graph inter-kernel gaps: **`~3.4 ms/rnd`** (`0.65 ms` CPU PLE gather + `~2.7 ms` 700-kernel graph dispatch)
-- **Prefill (`2048 tok`, `chunk=1024`, `1,877 tok/s`, GPU busy `93.9%`)**:
-  1. `mix_f16_wmma_gemm_128x128_kernel` (Dense GEMM): **`28.0%`** (`287 ms`, ~16 TFLOPS)
-  2. `mix_mad1_moe_prefill_wmma_kernel` (Fused `BM=32` MoE): **`23.4%`** (`239 ms`)
-  3. `attn_chunk_kernel` (10L QSA attention, `q4lite`): **`17.4%`** (`178 ms`, scales with ctx)
-  4. `k_router` (`5.3%`), `conv_l2` (`3.6%`), `mix_f32_to_f16` (`3.4%`), `mix_mad1_dequant_to_f16<5>` (`2.1%`)
+- **Decode (`Code 160 tok --spec 3 --graph 1`, 55 rounds)**:
+  1. `mix_mad1_gemv_multi_batch` + `mix_mad1_gemv_batch` (Dense 5-bit): **`247.4 ms`** (`~4.50 ms/rnd`)
+  2. `moe_dedup_gate_up` (`147.6 ms`) + `moe_dedup_down` (`100.3 ms`): **`247.9 ms`** (`~4.51 ms/rnd`)
+  3. `mix_hc_up_mix` (`74.9 ms`) + `mix_hc_down_inject` (`51.3 ms`) + `mix_bf16_gemv` (`87.5 ms`) + `mix_i8_bf16g_gemv` (`59.5 ms`): **`273.2 ms`** → upgraded to RDNA 3 DPP in **Wave 8C** (`+1.2 tok/s` Code, `+0.9 tok/s` JA)
+  4. `k_router` (`37.8 ms` decode)
+- **16K Prefill (`chunk=2048 --kv int8`, `8,915 ms` GPU kernel / `9,192 ms` wall = `97.0%` GPU busy, `hipStreamSynchronize` only `72.4 ms` = `0.8%`)**:
+  1. `mix_f16_wmma_gemm_128x128_kernel` (Dense WMMA): **`1,966.8 ms` (`22.1%`)** → pipelined in **Wave 9B**
+  2. `attn_chunk_kernel` + `attn_merge` + `block_scores` (10L QSA attention): **`2,207.7 ms` (`24.8%`)**
+  3. `mix_mad1_moe_prefill_wmma_kernel` (MoE WMMA): **`1,707.9 ms` (`19.2%`)** → `BM=64` in **Wave 9B**
+  4. `k_router` (`441.1 ms`, `5.0%`), `mix_f32_to_f16` (`378.0 ms`, `4.2%`), `conv_l2` (`374.4 ms`, `4.2%`), `hc_*` (`454.7 ms`, `5.1%`), `mix_scatter_add_weighted` (`213.4 ms`, `2.4%`)
 
 ---
 
@@ -108,7 +109,8 @@ env $ENV STRATA_MIX_PF_FUSE=1 ./build-linux-q4lite-hip/strata-mix --mix "$MIX" -
 | Wave 6E | `2073fd823` | `132.44` | `95.02` | `moe_dedup` `CHUNK_ROWS=16` (`C=1,2`, 1/2 warmup) + Win11 `VEC2`/`PERMLANE` (`ΔKLD=0`) |
 | Wave 7A | `6a0f7bc28` | **`136.15`** | `95.88` | Bit-exact dense projection fusion (`STRATA_MIX_FUSE_DENSE_PROJ=1`, `-90` launches/rnd, `ΔKLD=0`) |
 | Wave 7B–7C | `e2d843df3` | `135.44` | `97.41` | `moe_dedup<MAX_C>` VGPR `145→112` (+1.6% JA) + MoE prefill WMMA VGPR `230→191` (`ΔKLD=0`) |
-| **Wave 8A–8B + St2** | `HEAD` | **`144.32`** | **`102.73`** | RDNA 3 DPP (`+3.9%`), `moe_dedup_down` W2 (`+4.6%`), `MICRO_FUSE` (`-70` launches), `FRSPEC=48k-ja` (`+2.1%` JA, `ΔKLD=0`, `SPILL=0`) |
+| Wave 8A–8B + St2 | `9c91b0917` | `144.32` | `102.73` | RDNA 3 DPP (`+3.9%`), `moe_dedup_down` W2 (`+4.6%`), `MICRO_FUSE` (`-70` launches), `FRSPEC=48k-ja` (`+2.1%` JA, `ΔKLD=0`, `SPILL=0`) |
+| **Wave 8C** | `HEAD` | **`145.52`** | **`103.62`** | Extended RDNA 3 DPP to `hc_up_mix`/`hc_down_inject`/`bf16_gemv`/`i8_bf16g_gemv` (`SPILL=0`, `ΔKLD=0`, `EXACT` parity) |
 
 ### Prefill & Long-Context Needle Timeline (`0-SSD PASS`)
 | Wave | Commit | 16K (`tok/s`) | 32K + Needle | 96K + Needle | 192K + Needle |
@@ -116,9 +118,10 @@ env $ENV STRATA_MIX_PF_FUSE=1 ./build-linux-q4lite-hip/strata-mix --mix "$MIX" -
 | Wave 4E | `122d982f3` | `575.2` | `575` (3/3) | — | — |
 | Wave 5A | `12c4bf62a` | `926.2` | `891.7` (3/3, dec `97.4`) | `700.1` (3/3, dec `63.2`) | — |
 | Wave 5C | `8b552efb5` | `1,576.7` | `1,305.9` (3/3, dec `105.8`) | `846.8` (3/3, dec `66.5`) | — |
-| Wave 5E | `bf11261c9` | `1,666.4` | `1,572.2` (3/3, dec `103.9`) | **`1,096.6`** (3/3, dec **`93.45`**) | **`465.4`** (3/3, dec `34.89`) |
+| Wave 5E | `bf11261c9` | `1,666.4` | `1,572.2` (3/3, dec `103.9`) | `1,096.6` (3/3, dec `93.45`) | `465.4` (3/3, dec `34.89`) |
 | Wave 7C | `e2d843df3` | `1,788.6` | **`1,707.8`** (3/3, dec **`115.66`**) | — | — |
-| **Wave 9A + St1-1** | `HEAD` | **`1,813.0`** | — | **`1,559.3`** (`--kv int8`, `100%` VRAM, `+42.2%`) | — |
+| Wave 9A + St1-1 | `9c91b0917` | `1,813.0` | — | **`1,559.3`** (`--kv int8`, `100%` VRAM, `+42.2%`) | — |
+| **Wave 9B** | `HEAD` | **`1,855.3`** | — | `1,234.8` (`chunk=2048`; use `1024` @ 96K) | **`1,128.8`** (`--kv k8v4`, `chunk=256`, `100%` VRAM, `2.43×`, dec `55.11`) |
 
 ---
 
