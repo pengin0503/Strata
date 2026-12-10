@@ -640,4 +640,20 @@ void mix_hc_down_act_f16(
     int hc,
     void* stream);
 
+/// Zero-atomic fused prefill MoE combine + shared MLP + HC inject (replaces memset + atomic scatter_add + moe_add_shared_hc_inject).
+/// d_tok_slots[n * top_k] holds the grouped row index in d_dn_out for each (tok, k); d_rw[n * top_k] holds the top-K routing weight.
+void mix_pf_moe_combine_hc_inject_f32(
+    float* d_h,
+    const float* d_dn_out,
+    const int32_t* d_tok_slots,
+    const float* d_rw,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int n,
+    int top_k,
+    int hc,
+    int D,
+    void* stream);
+
 }  // namespace strata::kernels

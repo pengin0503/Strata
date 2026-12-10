@@ -4007,6 +4007,58 @@ mix_hc_down_act_f16_kernel(
     reinterpret_cast<uint2*>(t_f16)[i] = make_uint2(f32x2_to_f16x2(y0, y1), f32x2_to_f16x2(y2, y3));
 }
 
+// Zero-atomic token-centric prefill MoE combine + shared MLP + HC inject (float4 vectorized, 0 spills, exact parity).
+__global__ void __launch_bounds__(256)
+mix_pf_moe_combine_hc_inject_kernel(
+    float* __restrict__ h,
+    const float* __restrict__ dn_out,
+    const int32_t* __restrict__ tok_slots,
+    const float* __restrict__ rw,
+    const float* __restrict__ shared,
+    const float* __restrict__ sg,
+    const float* __restrict__ raw,
+    int n,
+    int top_k,
+    int hc,
+    int D) {
+    const int d4 = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    const int D4 = D >> 2;
+    const int tok = static_cast<int>(blockIdx.y);
+    if (d4 >= D4 || tok >= n) return;
+
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f, sw = 0.0f;
+    const int base_k = tok * top_k;
+    for (int k = 0; k < top_k; ++k) {
+        const int slot = tok_slots[base_k + k];
+        const float w = rw[base_k + k];
+        const float4 v = reinterpret_cast<const float4*>(dn_out + static_cast<size_t>(slot) * D)[d4];
+        sx = fmaf(w, v.x, sx);
+        sy = fmaf(w, v.y, sy);
+        sz = fmaf(w, v.z, sz);
+        sw = fmaf(w, v.w, sw);
+    }
+    const float g = 1.0f / (1.0f + __expf(-sg[tok]));
+    const float4 sh = reinterpret_cast<const float4*>(shared + static_cast<size_t>(tok) * D)[d4];
+    sx = fmaf(g, sh.x, sx);
+    sy = fmaf(g, sh.y, sy);
+    sz = fmaf(g, sh.z, sz);
+    sw = fmaf(g, sh.w, sw);
+
+    const float* raw_t = raw + static_cast<size_t>(tok) * hc;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    for (int c = 0; c < hc; ++c) {
+        const float rc = raw_t[c];
+        const float sc = 2.0f / (1.0f + __expf(-rc * inv_hc));
+        float4* h4 = reinterpret_cast<float4*>(h + (static_cast<size_t>(tok) * hc + c) * D) + d4;
+        float4 hv = *h4;
+        hv.x = fmaf(sc, sx, hv.x);
+        hv.y = fmaf(sc, sy, hv.y);
+        hv.z = fmaf(sc, sz, hv.z);
+        hv.w = fmaf(sc, sw, hv.w);
+        *h4 = hv;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int n4) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -4209,6 +4261,30 @@ void mix_hc_down_act_f16(
         dim3(256),
         0, s,
         d_t, d_t_f16, total4, 1.0f / static_cast<float>(hc));
+}
+
+void mix_pf_moe_combine_hc_inject_f32(
+    float* d_h,
+    const float* d_dn_out,
+    const int32_t* d_tok_slots,
+    const float* d_rw,
+    const float* d_shared,
+    const float* d_sg,
+    const float* d_raw,
+    int n,
+    int top_k,
+    int hc,
+    int D,
+    void* stream) {
+    if (n <= 0 || D <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int D4 = D >> 2;
+    hipLaunchKernelGGL(
+        mix_pf_moe_combine_hc_inject_kernel,
+        dim3(static_cast<unsigned>((D4 + 255) / 256), static_cast<unsigned>(n)),
+        dim3(256),
+        0, s,
+        d_h, d_dn_out, d_tok_slots, d_rw, d_shared, d_sg, d_raw, n, top_k, hc, D);
 }
 
 void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream) {

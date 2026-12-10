@@ -35,6 +35,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1172,17 +1173,6 @@ struct MixRuntime {
         }
         (void)hipblasSetStream(blas, stream);
 
-        // Copy expert descriptors to host once (40 * 256 * 24 B = 240 KiB)
-        std::vector<std::vector<strata::kernels::Mix1ExpertDesc>> h_gu(kLayers), h_dn(kLayers);
-        for (int il = 0; il < kLayers; ++il) {
-            h_gu[il].resize(kNExp);
-            h_dn[il].resize(kNExp);
-            check_hip(hipMemcpy(h_gu[il].data(), model.layers()[il].d_gate_up_table,
-                                kNExp * sizeof(strata::kernels::Mix1ExpertDesc), hipMemcpyDeviceToHost), "pf gu desc");
-            check_hip(hipMemcpy(h_dn[il].data(), model.layers()[il].d_down_table,
-                                kNExp * sizeof(strata::kernels::Mix1ExpertDesc), hipMemcpyDeviceToHost), "pf dn desc");
-        }
-
         // Temporary prefill buffers (freed at end of prefill_chunks)
         const size_t C = static_cast<size_t>(Cmax);
         auto af = [](float** p, size_t n, const char* w) { check_hip(hipMalloc(p, n * sizeof(float)), w); };
@@ -1201,7 +1191,7 @@ struct MixRuntime {
         float *p_moe_in = nullptr, *p_gu = nullptr, *p_hrot = nullptr, *p_dn_out = nullptr, *p_moe_out = nullptr;
         float *p_ple_emb = nullptr, *p_ple_key = nullptr, *p_ple_kn = nullptr, *p_ple_qn = nullptr;
         float *p_ple_val = nullptr, *p_ple_gv = nullptr, *p_ple_gvn = nullptr;
-        int *p_ridx = nullptr, *p_gather = nullptr, *p_slot_eid = nullptr;
+        int *p_ridx = nullptr, *p_gather = nullptr, *p_tok_slots = nullptr, *p_slot_eid = nullptr;
         strata::kernels::Mix1PrefillTask* p_tasks = nullptr;
         unsigned int *p_rctr = nullptr;
         float *p_scatter_w = nullptr;
@@ -1219,6 +1209,7 @@ struct MixRuntime {
         check_hip(hipMalloc(&p_rctr, C * sizeof(unsigned int)), "pf rctr");
         check_hip(hipMemset(p_rctr, 0, C * sizeof(unsigned int)), "pf rctr 0");
         check_hip(hipMalloc(&p_gather, C * kTopK * sizeof(int)), "pf gather");
+        check_hip(hipMalloc(&p_tok_slots, C * kTopK * sizeof(int)), "pf tok_slots");
         check_hip(hipMalloc(&p_tasks, (C * kTopK + kNExp) * sizeof(strata::kernels::Mix1PrefillTask)), "pf tasks");
         af(&p_scatter_w, C * kTopK, "pf scatter_w");
         af(&p_shg, C * kIShared, "pf shg"); af(&p_shu, C * kIShared, "pf shu");
@@ -1249,18 +1240,35 @@ struct MixRuntime {
         check_hip(hipMalloc(&p_attn_sc_buf, strata::q4lite::attn_scratch_bytes(attn_shape, Cmax, max_ctx)), "pf attn_sc");
         strata::q4lite::attn_scratch_assign(attn_shape, Cmax, max_ctx, p_attn_sc_buf, pf_attn_sc);
 
-        float *h_emb_p = nullptr, *h_ple_p = nullptr;
-        check_hip(hipHostMalloc(&h_emb_p, C * kD * sizeof(float)), "pf h_emb");
-        if (has_ple) check_hip(hipHostMalloc(&h_ple_p, C * kPleDim * sizeof(float)), "pf h_ple");
+        const bool use_pf_combine = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
+            return v && std::atoi(v) != 0;
+        }();
+        const bool use_pf_async_ple = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
+            return v && std::atoi(v) != 0;
+        }();
+        float *h_emb_p[2] = {nullptr, nullptr}, *h_ple_p[2] = {nullptr, nullptr};
+        check_hip(hipHostMalloc(&h_emb_p[0], C * kD * sizeof(float)), "pf h_emb0");
+        if (use_pf_async_ple) check_hip(hipHostMalloc(&h_emb_p[1], C * kD * sizeof(float)), "pf h_emb1");
+        if (has_ple) {
+            check_hip(hipHostMalloc(&h_ple_p[0], C * kPleDim * sizeof(float)), "pf h_ple0");
+            if (use_pf_async_ple) check_hip(hipHostMalloc(&h_ple_p[1], C * kPleDim * sizeof(float)), "pf h_ple1");
+        }
 
-        std::vector<int32_t> h_ridx(C * kTopK);
-        std::vector<float> h_rw(C * kTopK);
-        std::vector<int32_t> h_gather_idx(C * kTopK);
-        std::vector<int32_t> h_slot_eid(has_layer_lora ? C * kTopK : 0);
-        std::vector<float> h_scatter_w(C * kTopK);
-        std::vector<strata::kernels::Mix1PrefillTask> h_tasks;
-        h_tasks.reserve(C * kTopK + kNExp);
-        std::vector<uint32_t> h_ple_rows(C * 16);
+        int32_t *h_ridx_p = nullptr, *h_gather_p = nullptr, *h_tok_slots_p = nullptr, *h_slot_eid_p = nullptr;
+        float *h_rw_p = nullptr, *h_scatter_w_p = nullptr;
+        strata::kernels::Mix1PrefillTask* h_tasks_p = nullptr;
+        check_hip(hipHostMalloc(&h_ridx_p, C * kTopK * sizeof(int32_t)), "pf h_ridx");
+        check_hip(hipHostMalloc(&h_rw_p, C * kTopK * sizeof(float)), "pf h_rw");
+        check_hip(hipHostMalloc(&h_gather_p, C * kTopK * sizeof(int32_t)), "pf h_gather");
+        check_hip(hipHostMalloc(&h_tok_slots_p, C * kTopK * sizeof(int32_t)), "pf h_tok_slots");
+        check_hip(hipHostMalloc(&h_scatter_w_p, C * kTopK * sizeof(float)), "pf h_sw");
+        check_hip(hipHostMalloc(&h_tasks_p, (C * kTopK + kNExp) * sizeof(strata::kernels::Mix1PrefillTask)), "pf h_tasks");
+        if (has_layer_lora) check_hip(hipHostMalloc(&h_slot_eid_p, C * kTopK * sizeof(int32_t)), "pf h_slot_eid");
+        std::vector<uint32_t> h_ple_rows_buf[2];
+        h_ple_rows_buf[0].resize(C * 16);
+        if (use_pf_async_ple) h_ple_rows_buf[1].resize(C * 16);
         int exp_cnt[kNExp];
         int exp_off[kNExp + 1];
         int exp_cur[kNExp];
@@ -1370,20 +1378,43 @@ struct MixRuntime {
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
         constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
 
-        for (int off0 = 0; off0 < total_n; off0 += Cmax) {
-            const int n = std::min(Cmax, total_n - off0);
-            for (int i = 0; i < n; ++i) {
-                model.embed_row_f32(ids[off0 + i], h_emb_p + static_cast<size_t>(i) * kD);
+        auto prep_chunk_host = [&](int c_off, int c_n, int buf_idx) {
+            for (int i = 0; i < c_n; ++i) {
+                model.embed_row_f32(ids[c_off + i], h_emb_p[buf_idx] + static_cast<size_t>(i) * kD);
             }
-            check_hip(hipMemcpyAsync(p_emb, h_emb_p, static_cast<size_t>(n) * kD * sizeof(float), hipMemcpyHostToDevice, stream), "pf emb H2D");
-
             if (has_ple) {
-                ple_hash.rows(ids + off0, n, ple_ctx, h_ple_rows.data());
-                if (!ple_table->gather_batch(h_ple_rows.data(), n, h_ple_p, err)) {
-                    std::fprintf(stderr, "ERROR: PLE prefill gather: %s\n", err.c_str());
+                std::string perr;
+                ple_hash.rows(ids + c_off, c_n, ple_ctx, h_ple_rows_buf[buf_idx].data());
+                if (!ple_table->gather_batch(h_ple_rows_buf[buf_idx].data(), c_n, h_ple_p[buf_idx], perr)) {
+                    std::fprintf(stderr, "ERROR: PLE prefill gather: %s\n", perr.c_str());
                     std::exit(1);
                 }
-                check_hip(hipMemcpyAsync(p_ple_emb, h_ple_p, static_cast<size_t>(n) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "pf ple H2D");
+            }
+        };
+
+        std::thread prefetch_thr;
+        int cur_buf = 0;
+        if (use_pf_async_ple && total_n > 0) {
+            prep_chunk_host(0, std::min(Cmax, total_n), 0);
+        }
+
+        for (int off0 = 0; off0 < total_n; off0 += Cmax) {
+            const int n = std::min(Cmax, total_n - off0);
+            if (use_pf_async_ple) {
+                if (prefetch_thr.joinable()) prefetch_thr.join();
+            } else {
+                prep_chunk_host(off0, n, 0);
+                cur_buf = 0;
+            }
+            check_hip(hipMemcpyAsync(p_emb, h_emb_p[cur_buf], static_cast<size_t>(n) * kD * sizeof(float), hipMemcpyHostToDevice, stream), "pf emb H2D");
+            if (has_ple) {
+                check_hip(hipMemcpyAsync(p_ple_emb, h_ple_p[cur_buf], static_cast<size_t>(n) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "pf ple H2D");
+            }
+            const int next_off = off0 + Cmax;
+            if (use_pf_async_ple && next_off < total_n) {
+                const int next_n = std::min(Cmax, total_n - next_off);
+                const int next_buf = cur_buf ^ 1;
+                prefetch_thr = std::thread(prep_chunk_host, next_off, next_n, next_buf);
             }
 
             strata::q4lite::gpu::hc_repeat(p_emb, n, kHc, kD, p_h, stream);
@@ -1506,25 +1537,28 @@ struct MixRuntime {
                                                       p_rlog, p_sg, p_ridx, p_rw, p_rctr, stream);
                 }
                 const int M_slots = n * kTopK;
-                check_hip(hipMemcpyAsync(h_ridx.data(), p_ridx, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyDeviceToHost, stream), "pf ridx D2H");
-                check_hip(hipMemcpyAsync(h_rw.data(), p_rw, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyDeviceToHost, stream), "pf rw D2H");
+                check_hip(hipMemcpyAsync(h_ridx_p, p_ridx, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyDeviceToHost, stream), "pf ridx D2H");
+                if (!use_pf_combine) {
+                    check_hip(hipMemcpyAsync(h_rw_p, p_rw, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyDeviceToHost, stream), "pf rw D2H");
+                }
                 check_hip(hipStreamSynchronize(stream), "pf route sync");
 
                 std::memset(exp_cnt, 0, sizeof(exp_cnt));
-                for (int s = 0; s < M_slots; ++s) ++exp_cnt[h_ridx[s]];
+                for (int s = 0; s < M_slots; ++s) ++exp_cnt[h_ridx_p[s]];
                 exp_off[0] = 0;
                 for (int e = 0; e < kNExp; ++e) {
                     exp_off[e + 1] = exp_off[e] + exp_cnt[e];
                     exp_cur[e] = exp_off[e];
                 }
                 for (int s = 0; s < M_slots; ++s) {
-                    const int e = h_ridx[s];
+                    const int e = h_ridx_p[s];
                     const int dst = exp_cur[e]++;
-                    h_gather_idx[dst] = s / kTopK;
-                    h_scatter_w[dst] = h_rw[s];
-                    if (has_layer_lora) h_slot_eid[dst] = e;
+                    h_gather_p[dst] = s / kTopK;
+                    h_tok_slots_p[s] = dst;
+                    if (!use_pf_combine) h_scatter_w_p[dst] = h_rw_p[s];
+                    if (has_layer_lora) h_slot_eid_p[dst] = e;
                 }
-                h_tasks.clear();
+                int n_tasks = 0;
                 for (int e = 0; e < kNExp; ++e) {
                     const int cnt = exp_cnt[e];
                     if (cnt == 0) continue;
@@ -1534,17 +1568,20 @@ struct MixRuntime {
                         tk.expert = static_cast<uint16_t>(e);
                         tk.count = static_cast<uint16_t>(std::min(moe_tile, cnt - t0));
                         tk.offset = eo + t0;
-                        h_tasks.push_back(tk);
+                        h_tasks_p[n_tasks++] = tk;
                     }
                 }
-                const int n_tasks = static_cast<int>(h_tasks.size());
-                check_hip(hipMemcpyAsync(p_gather, h_gather_idx.data(), static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf gather H2D");
-                check_hip(hipMemcpyAsync(p_scatter_w, h_scatter_w.data(), static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyHostToDevice, stream), "pf sw H2D");
+                check_hip(hipMemcpyAsync(p_gather, h_gather_p, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf gather H2D");
+                if (use_pf_combine) {
+                    check_hip(hipMemcpyAsync(p_tok_slots, h_tok_slots_p, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf tok_slots H2D");
+                } else {
+                    check_hip(hipMemcpyAsync(p_scatter_w, h_scatter_w_p, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyHostToDevice, stream), "pf sw H2D");
+                }
                 if (has_layer_lora && layer_loras[il].moe_r == 2) {
-                    check_hip(hipMemcpyAsync(p_slot_eid, h_slot_eid.data(), static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf slot_eid H2D");
+                    check_hip(hipMemcpyAsync(p_slot_eid, h_slot_eid_p, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf slot_eid H2D");
                 }
                 if (n_tasks > 0) {
-                    check_hip(hipMemcpyAsync(p_tasks, h_tasks.data(), static_cast<size_t>(n_tasks) * sizeof(strata::kernels::Mix1PrefillTask), hipMemcpyHostToDevice, stream), "pf tasks H2D");
+                    check_hip(hipMemcpyAsync(p_tasks, h_tasks_p, static_cast<size_t>(n_tasks) * sizeof(strata::kernels::Mix1PrefillTask), hipMemcpyHostToDevice, stream), "pf tasks H2D");
                 }
 
                 // Single-launch Fused MAD1-to-LDS + RDNA3 WMMA FP16 Grouped MoE (all 256 experts, 0 rocBLAS)
@@ -1562,7 +1599,9 @@ struct MixRuntime {
                         L.d_gate_up_table, p_tasks, n_tasks, p_x_bf16, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
                 }
 
-                check_hip(hipMemsetAsync(p_moe_out, 0, static_cast<size_t>(n) * kD * sizeof(float), stream), "pf moe_out 0");
+                if (!use_pf_combine) {
+                    check_hip(hipMemsetAsync(p_moe_out, 0, static_cast<size_t>(n) * kD * sizeof(float), stream), "pf moe_out 0");
+                }
                 if (use_pf_fuse) {
                     strata::kernels::mix_moe_swiglu_fwht128_batch_f16(p_gu, p_x_bf16, M_slots, kIMoe, stream);
                 } else {
@@ -1581,17 +1620,26 @@ struct MixRuntime {
                         layer_loras[il].moe_A, layer_loras[il].moe_B, p_gu, p_slot_eid, p_dn_out,
                         n, kTopK, kIMoe, kD, layer_lora_scale, stream);
                 }
-                strata::kernels::mix_scatter_add_weighted_f32(p_dn_out, p_gather, p_scatter_w, p_moe_out, M_slots, kD, stream);
-                strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(p_h, p_moe_out, p_shy, p_sg, p_raw, n, kHc, kD, stream);
+                if (use_pf_combine) {
+                    strata::kernels::mix_pf_moe_combine_hc_inject_f32(
+                        p_h, p_dn_out, p_tok_slots, p_rw, p_shy, p_sg, p_raw, n, kTopK, kHc, kD, stream);
+                } else {
+                    strata::kernels::mix_scatter_add_weighted_f32(p_dn_out, p_gather, p_scatter_w, p_moe_out, M_slots, kD, stream);
+                    strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(p_h, p_moe_out, p_shy, p_sg, p_raw, n, kHc, kD, stream);
+                }
             }
             pos += n;
+            if (use_pf_async_ple) cur_buf ^= 1;
         }
+        if (prefetch_thr.joinable()) prefetch_thr.join();
         check_hip(hipStreamSynchronize(stream), "pf final sync");
 
         // Free temporary prefill workspace
         (void)hipblasDestroy(blas);
-        if (h_emb_p) (void)hipHostFree(h_emb_p);
-        if (h_ple_p) (void)hipHostFree(h_ple_p);
+        auto freeh = [](auto*& p) { if (p) { (void)hipHostFree(p); p = nullptr; } };
+        freeh(h_emb_p[0]); freeh(h_emb_p[1]); freeh(h_ple_p[0]); freeh(h_ple_p[1]);
+        freeh(h_ridx_p); freeh(h_rw_p); freeh(h_gather_p); freeh(h_tok_slots_p);
+        freeh(h_scatter_w_p); freeh(h_tasks_p); freeh(h_slot_eid_p);
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
         freep(p_w_bf16); freep(p_x_bf16);
         freep(p_emb); freep(p_h); freep(p_hn); freep(p_t); freep(p_u); freep(p_raw);
@@ -1599,7 +1647,7 @@ struct MixRuntime {
         freep(p_qkv); freep(p_z); freep(p_a); freep(p_b); freep(p_mout); freep(p_mrot);
         freep(p_k); freep(p_v); freep(p_ix);
         freep(p_rlog); freep(p_rw); freep(p_sg); freep(p_ridx); freep(p_rctr);
-        freep(p_gather); freep(p_slot_eid); freep(p_tasks); freep(p_scatter_w);
+        freep(p_gather); freep(p_tok_slots); freep(p_slot_eid); freep(p_tasks); freep(p_scatter_w);
         freep(p_lora_z); freep(p_lora_z16);
         freep(p_shg); freep(p_shu); freep(p_sha); freep(p_shar); freep(p_shy);
         freep(p_moe_in); freep(p_gu); freep(p_hrot); freep(p_dn_out); freep(p_moe_out);

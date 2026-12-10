@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T17:05:00+09:00",
+  "updated_at": "2026-12-10T17:20:00+09:00",
   "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
   "branch": "rx7800xt-opt",
   "open_pr": null,
@@ -21,13 +21,14 @@
     "LONGCTX_192K_K8V4_NEEDLE_3_OF_3",
     "M9_OS_SOFTWARE_GGUF_LORA_AB_PASS",
     "WAVE10_AVALON_DYNAMIC_UBATCH_AND_PREFILL_LORA",
-    "WAVE10_1M_HYBRID_KV_STEP1_AND_STEP2"
+    "WAVE10_1M_HYBRID_KV_STEP1_AND_STEP2",
+    "WAVE10B_ZERO_ATOMIC_PF_COMBINE_AND_256K_NEEDLE_3_OF_3"
   ],
-  "active_node": "SUSTAINED_10M_THERMAL_POWER_COST_AUDIT",
+  "active_node": "WAVE11_DECODE_150_AND_PREFILL_3000_HUNT",
   "next_ready_hw_free_nodes": [],
   "next_ready_real_hw_nodes": [
+    "WAVE11_DECODE_150_AND_PREFILL_3000_HUNT",
     "SUSTAINED_10M_THERMAL_POWER_COST_AUDIT",
-    "NEEDLE_256K_512K_1M_QWEN4_TEMPLATE_VERIFICATION",
     "HEADLESS_IGPU_15872_MIGRATION_WHEN_APPROVED"
   ],
   "latest_verified_metrics": {
@@ -37,17 +38,20 @@
     "decode_code_lora_tok_s": 139.29,
     "decode_ja_tok_s": 103.67,
     "decode_ja_lora_tok_s": 103.47,
-    "prefill_16k_tok_s": 2445.7,
+    "prefill_16k_tok_s": 2661.8,
     "prefill_16k_lora_tok_s": 2390.8,
     "prefill_96k_int8_tok_s": 1559.3,
     "prefill_192k_k8v4_tok_s": 1196.3,
     "needle_192k_k8v4_score": "3/3",
+    "prefill_256k_hybrid_step2_tok_s": 749.7,
+    "needle_256k_hybrid_step2_score": "3/3",
     "hybrid_kv_256k_decode_tok_s": 134.44,
     "hybrid_kv_512k_decode_tok_s": 133.02,
     "hybrid_kv_1m_step1_decode_tok_s": 119.84,
     "hybrid_kv_1m_step2_decode_tok_s": 94.10,
     "hybrid_kv_1m_step2_ram_saved_gib": 2.58,
     "hybrid_kv_step2_marginal_delta_kld": 0.000105,
+    "pf_combine_delta_kld": 0.000299,
     "k8v4_mib_per_1k": 7.68,
     "combined_delta_kld_decode": 0.0,
     "prefill_wmma_router_delta_kld": 0.00471,
