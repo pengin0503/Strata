@@ -1255,7 +1255,174 @@ def prepare_mix_serve_launch(
     env = dict(plan.env)
     for k in plan.unset_env:
         env.pop(k, None)
+    env = apply_mix_track1_4_env(cfg, env)
     return args, env
+
+
+TRACK14_BOOL_FLAG_MAP: dict[str, str] = {
+    "enable_lossless_sampler": "STRATA_MIX_ENABLE_LOSSLESS_SAMPLER",
+    "enable_composite_drafter": "STRATA_MIX_ENABLE_COMPOSITE_DRAFTER",
+    "enable_quality_guards": "STRATA_MIX_ENABLE_QUALITY_GUARDS",
+    "enable_serve_session": "STRATA_MIX_ENABLE_SERVE_SESSION",
+    "enable_yarn_leansparse": "STRATA_MIX_ENABLE_YARN_LEANSPARSE",
+    "enable_json_grammar_mask": "STRATA_MIX_ENABLE_JSON_MASK",
+    "enable_json_mask": "STRATA_MIX_ENABLE_JSON_MASK",
+}
+TRACK14_SAMPLER_PRESETS: tuple[str, ...] = (
+    "exact_greedy",
+    "code_json",
+    "ja_chat",
+    "think_reasoning",
+)
+TRACK14_YARN_TARGET_CTXS: tuple[int, ...] = (262144, 524288, 1048576)
+
+
+def _parse_track14_bool(raw: object, key: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("", "0", "false", "off", "no"):
+            return False
+        if low in ("1", "true", "on", "yes"):
+            return True
+    raise ValueError(f"Invalid boolean value for {key}: {raw!r}.")
+
+
+def _has_lpfchan_os_software_conflict(adapters: list[str]) -> bool:
+    has_lpfchan = any("lpfchan" in a.lower() for a in adapters)
+    has_os_software = any("os-software" in a.lower() for a in adapters)
+    return has_lpfchan and has_os_software
+
+
+def apply_mix_track1_4_env(cfg: dict, env: dict[str, str]) -> dict[str, str]:
+    """Validate Track 1-4 invariants and pass through strictly opt-in Track 1-4 flags."""
+    out = dict(env)
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    raw_track = cfg.get("track1_4") if "track1_4" in cfg else cfg.get("mix_track1_4")
+    if raw_track is not None and not isinstance(raw_track, dict):
+        raise ValueError("track1_4 config section must be a dict when provided.")
+    track_cfg: dict = raw_track or {}
+
+    def _lookup(*keys: str) -> tuple[bool, object]:
+        for k in keys:
+            if k in track_cfg:
+                return True, track_cfg[k]
+        for k in keys:
+            if k in cfg:
+                return True, cfg[k]
+        return False, None
+
+    # 1. Hard-lock rejections for explicit config requests.
+    found, val = _lookup("hc_q8", "hc_q8_requested")
+    if found and _parse_track14_bool(val, "STRATA_HC_Q8"):
+        raise ValueError("Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0).")
+
+    found, val = _lookup("kv_fp8", "kv_fp8_requested")
+    if found and _parse_track14_bool(val, "STRATA_KV_FP8"):
+        raise ValueError("Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0).")
+
+    found, val = _lookup("drive_temp", "drive_temp_path")
+    if found and val is not None and str(val).strip():
+        raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
+
+    found, val = _lookup("tree_verify", "tree_verify_requested", "enable_tree_verify")
+    if found and _parse_track14_bool(val, "STRATA_MIX_TREE_VERIFY"):
+        raise ValueError("Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state).")
+
+    # 2. Validate any Track 1-4 environment variables already present in base_env.
+    for env_key in set(TRACK14_BOOL_FLAG_MAP.values()):
+        if env_key in out:
+            _parse_track14_bool(out[env_key], env_key)
+
+    if "STRATA_MIX_TREE_VERIFY" in out:
+        if _parse_track14_bool(out["STRATA_MIX_TREE_VERIFY"], "STRATA_MIX_TREE_VERIFY"):
+            raise ValueError("Hard lock violation: STRATA_MIX_TREE_VERIFY=1 is rejected.")
+
+    if "STRATA_MIX_SAMPLER_PRESET" in out and out["STRATA_MIX_SAMPLER_PRESET"].strip():
+        preset = out["STRATA_MIX_SAMPLER_PRESET"].strip().lower()
+        if preset not in TRACK14_SAMPLER_PRESETS:
+            raise ValueError(
+                f"Invalid sampler preset {out['STRATA_MIX_SAMPLER_PRESET']!r}; "
+                f"expected one of {TRACK14_SAMPLER_PRESETS}."
+            )
+        out["STRATA_MIX_SAMPLER_PRESET"] = preset
+
+    if "STRATA_MIX_YARN_TARGET_CTX" in out and out["STRATA_MIX_YARN_TARGET_CTX"].strip():
+        raw_ctx = out["STRATA_MIX_YARN_TARGET_CTX"].strip()
+        try:
+            ctx_val = int(raw_ctx)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
+            ) from exc
+        if ctx_val not in TRACK14_YARN_TARGET_CTXS:
+            raise ValueError(
+                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
+            )
+
+    if "STRATA_LORA_ADAPTERS" in out and out["STRATA_LORA_ADAPTERS"].strip():
+        env_adapters = [a.strip() for a in out["STRATA_LORA_ADAPTERS"].split(",") if a.strip()]
+        if _has_lpfchan_os_software_conflict(env_adapters):
+            raise ValueError(
+                "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
+            )
+
+    # 3. Opt-in Track 1-4 feature flags (default OFF: leave env untouched unless enabled).
+    for cfg_key, env_key in TRACK14_BOOL_FLAG_MAP.items():
+        found, raw_bool = _lookup(cfg_key)
+        if not found or raw_bool is None:
+            continue
+        enabled = _parse_track14_bool(raw_bool, cfg_key)
+        if enabled:
+            out[env_key] = "1"
+        elif env_key in out:
+            out[env_key] = "0"
+
+    found, raw_preset = _lookup("sampler_preset")
+    if found and raw_preset is not None and str(raw_preset).strip():
+        preset = str(raw_preset).strip().lower()
+        if preset not in TRACK14_SAMPLER_PRESETS:
+            raise ValueError(
+                f"Invalid sampler preset {raw_preset!r}; expected one of {TRACK14_SAMPLER_PRESETS}."
+            )
+        out["STRATA_MIX_SAMPLER_PRESET"] = preset
+
+    found, raw_yarn_ctx = _lookup("yarn_target_ctx")
+    if found and raw_yarn_ctx is not None:
+        if isinstance(raw_yarn_ctx, bool):
+            raise ValueError("Invalid YaRN target context: boolean is not allowed.")
+        try:
+            yarn_ctx = int(raw_yarn_ctx)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid YaRN target context {raw_yarn_ctx!r}; expected 262144, 524288, or 1048576."
+            ) from exc
+        if yarn_ctx not in TRACK14_YARN_TARGET_CTXS:
+            raise ValueError(
+                f"Invalid YaRN target context {raw_yarn_ctx!r}; expected 262144, 524288, or 1048576."
+            )
+        out["STRATA_MIX_YARN_TARGET_CTX"] = str(yarn_ctx)
+
+    found, raw_adapters = _lookup("lora_adapters")
+    if found and raw_adapters is not None:
+        if isinstance(raw_adapters, str):
+            adapters = [a.strip() for a in raw_adapters.split(",") if a.strip()]
+        elif isinstance(raw_adapters, (list, tuple)):
+            adapters = [str(a).strip() for a in raw_adapters if str(a).strip()]
+        else:
+            raise ValueError("lora_adapters must be a comma-separated string or list of names.")
+        if _has_lpfchan_os_software_conflict(adapters):
+            raise ValueError(
+                "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden."
+            )
+        if adapters:
+            out["STRATA_LORA_ADAPTERS"] = ",".join(adapters)
+
+    return out
 
 
 def validate_resume_prefix_extension(

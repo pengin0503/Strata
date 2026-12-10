@@ -907,6 +907,18 @@ def arm_faulthandler(env: dict | None = None) -> bool:
         return False
 
 
+_TRACK14_SAMPLER_PRESETS = ("exact_greedy", "code_json", "ja_chat", "think_reasoning")
+_TRACK14_YARN_TARGET_CTXS = (262144, 524288, 1048576)
+_TRACK14_BOOL_KEYS = (
+    "enable_lossless_sampler",
+    "enable_composite_drafter",
+    "enable_quality_guards",
+    "enable_serve_session",
+    "enable_yarn_leansparse",
+    "enable_json_grammar_mask",
+)
+
+
 def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict:
     """Apply bounded Desktop ``rx7800xtAutoTune`` request hints without overriding explicit caller fields."""
     out = dict(sampling or {})
@@ -919,4 +931,108 @@ def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict
         raw_temp = hint.get("temperature")
         if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
             out["temperature"] = max(0.0, min(2.0, float(raw_temp)))
+    if "sampler_preset" not in out and req.get("sampler_preset") is None:
+        raw_preset = hint.get("sampler_preset") if "sampler_preset" in hint else hint.get("samplerPreset")
+        if raw_preset is not None and str(raw_preset).strip():
+            preset = str(raw_preset).strip().lower()
+            if preset not in _TRACK14_SAMPLER_PRESETS:
+                raise ValueError(
+                    f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}."
+                )
+            out["sampler_preset"] = preset
+    return out
+
+
+def extract_mix_track1_4_request_options(req: dict) -> dict:
+    """Extract and validate strictly opt-in Track 1-4 options from an HTTP request payload.
+
+    Returns an empty dict when no Track 1-4 options are provided (preserving exact baseline behavior).
+    Raises ValueError on hard-lock violations or invalid flag values.
+    """
+    if not isinstance(req, dict):
+        return {}
+
+    sources: list[dict] = []
+    for key in ("rx7800xtAutoTune", "mixTrack14", "track1_4"):
+        if key in req and req[key] is not None:
+            if not isinstance(req[key], dict):
+                if key in ("mixTrack14", "track1_4"):
+                    raise ValueError(f"{key} must be an object when provided.")
+                continue
+            sources.append(req[key])
+
+    if not sources:
+        return {}
+
+    merged: dict = {}
+    for src_dict in sources:
+        merged.update(src_dict)
+
+    # Hard-lock rejections
+    for lock_key, msg in (
+        ("hc_q8", "Hard lock violation: STRATA_HC_Q8=1 is rejected (must remain 0)."),
+        ("kv_fp8", "Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0)."),
+        ("tree_verify", "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
+        ("enable_tree_verify", "Hard lock violation: Tree-Verify is rejected for 30-layer GDN (61.4 MiB state)."),
+    ):
+        if lock_key in merged and merged[lock_key] is not None:
+            raw_lock = merged[lock_key]
+            if not isinstance(raw_lock, bool):
+                raise ValueError(f"{lock_key} must be a boolean.")
+            if raw_lock:
+                raise ValueError(msg)
+
+    if "drive_temp" in merged and merged["drive_temp"] is not None:
+        if str(merged["drive_temp"]).strip():
+            raise ValueError("Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).")
+
+    out: dict = {}
+    for bkey in _TRACK14_BOOL_KEYS:
+        if bkey in merged and merged[bkey] is not None:
+            val = merged[bkey]
+            if not isinstance(val, bool):
+                raise ValueError(f"{bkey} must be a boolean.")
+            if val:
+                out[bkey] = True
+
+    raw_preset = merged.get("sampler_preset") if "sampler_preset" in merged else merged.get("samplerPreset")
+    if raw_preset is not None and str(raw_preset).strip():
+        preset = str(raw_preset).strip().lower()
+        if preset not in _TRACK14_SAMPLER_PRESETS:
+            raise ValueError(
+                f"Invalid sampler preset {raw_preset!r}; expected one of {_TRACK14_SAMPLER_PRESETS}."
+            )
+        out["sampler_preset"] = preset
+
+    raw_ctx = merged.get("yarn_target_ctx") if "yarn_target_ctx" in merged else merged.get("yarnTargetCtx")
+    if raw_ctx is not None:
+        if isinstance(raw_ctx, bool):
+            raise ValueError("Invalid YaRN target context: boolean is not allowed.")
+        try:
+            ctx_val = int(raw_ctx)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
+            ) from exc
+        if ctx_val not in _TRACK14_YARN_TARGET_CTXS:
+            raise ValueError(
+                f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
+            )
+        out["yarn_target_ctx"] = ctx_val
+
+    raw_adapters = merged.get("lora_adapters") if "lora_adapters" in merged else merged.get("loraAdapters")
+    if raw_adapters is not None:
+        if isinstance(raw_adapters, str):
+            adapters = [a.strip() for a in raw_adapters.split(",") if a.strip()]
+        elif isinstance(raw_adapters, (list, tuple)):
+            adapters = [str(a).strip() for a in raw_adapters if str(a).strip()]
+        else:
+            raise ValueError("lora_adapters must be a comma-separated string or list of names.")
+        has_lpf = any("lpfchan" in a.lower() for a in adapters)
+        has_os = any("os-software" in a.lower() for a in adapters)
+        if has_lpf and has_os:
+            raise ValueError("Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden.")
+        if adapters:
+            out["lora_adapters"] = adapters
+
     return out
