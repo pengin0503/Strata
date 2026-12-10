@@ -1,9 +1,15 @@
 {
   "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T17:42:00+09:00",
+  "updated_at": "2026-12-10T17:52:00+09:00",
   "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
   "branch": "rx7800xt-opt",
   "open_pr": null,
+  "active_design_docs": [
+    "docs/agy/MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md",
+    "docs/agy/MIX_S_FUNDAMENTAL_QUALITY_DESIGN_2026_12_10.md",
+    "docs/agy/WAVE11_ROOFLINE_AND_ADVERSARIAL_REVIEW_2026_12_10.md"
+  ],
+  "provisional_cumulative_kld_cap": 0.01,
   "completed_nodes": [
     "N0_MERGE_PR25",
     "N1_FIX_SERVER_IMPORT_RANDOM",
