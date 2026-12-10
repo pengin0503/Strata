@@ -164,10 +164,14 @@ class Runner:
         return out
 
     def _run(self, t: Task) -> None:
-        group = self.groups.setdefault(t.group, Cancel()) if t.group else None
-        if t.group and t.group in self.failed:
+        failed_name: str | None = None
+        with self.lock:
+            group = self.groups.setdefault(t.group, Cancel()) if t.group else None
+            if t.group and t.group in self.failed:
+                failed_name = self.failed[t.group]
+        if failed_name is not None:
             for i, c in t.calls:
-                self._done(i, _skipped(c.name, f"{self.failed[t.group]} in its group failed"))
+                self._done(i, _skipped(c.name, f"{failed_name} in its group failed"))
             return
         if self.cancel.is_set():
             for i, c in t.calls:
@@ -197,8 +201,8 @@ class Runner:
                 and not r.get("skipped") and not self.cancel.is_set():
             with self.lock:
                 self.failed.setdefault(t.group, t.name)
-            if group is not None:
-                group.set()
+                if group is not None:
+                    group.set()
 
     def _done(self, i: int, r: dict) -> None:
         with self.lock:

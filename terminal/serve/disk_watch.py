@@ -15,12 +15,15 @@ strata-RX7800XT with strict RX 7800 XT 0-SSD invariants:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -41,6 +44,7 @@ _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 # Patched in unit tests; no test reads or writes a real data volume.
 disk_usage = shutil.disk_usage
 
+_watcher_lock = threading.Lock()
 _watcher: Watcher | None = None
 _EMPTY: dict[str, object] = {
     "enabled": False,
@@ -86,7 +90,23 @@ def severity(line: str) -> str:
 def _mount_kind(path: Path) -> str:
     """Return 'disk', 'loop', 'memory' (tmpfs), or 'unknown' (read-only)."""
     if sys.platform == "win32":
-        return "unknown"
+        try:
+            drive = path.resolve().drive
+        except OSError:
+            drive = path.drive
+        if not drive:
+            return "unknown"
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetDriveTypeW.restype = wintypes.UINT
+            drive_type = kernel32.GetDriveTypeW(drive + "\\")
+            return "disk" if drive_type == 3 else "unknown"  # 3 == DRIVE_FIXED
+        except Exception:  # noqa: BLE001
+            return "unknown"
     try:
         text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -156,7 +176,7 @@ def paths(cfg: dict | None, config_path=None) -> list[tuple[str, Path]]:
     for key in ("log", "conversation_save"):
         _add(out, key, _in_config(cfg, key, base))
     for arg in cfg.get("args") or ():
-        if isinstance(arg, str) and arg.startswith("/"):
+        if isinstance(arg, str) and Path(arg).is_absolute():
             _add(out, "model data", arg)
     for key in ("data_dir", "models_dir"):
         _add(out, key, _in_config(cfg, key, base))
@@ -307,6 +327,7 @@ class Watcher:
             self.save = self._write
         else:
             self.save = _noop_save
+        self._lock = threading.Lock()
         self.level: str | None = None
         self.free: int | None = None
         self.next_repeat = 0.0
@@ -332,68 +353,77 @@ class Watcher:
         """Explicit opt-in state writer; never invoked unless persist_state=True."""
         if not self.persist_state or self.state_path is None:
             return
+        tmp: Path | None = None
         try:
             state = self.state_path
-            tmp = state.with_name(state.name + ".tmp")
+            tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")
             tmp.write_text(json.dumps(snap), encoding="utf-8")
             os.replace(tmp, state)
         except Exception:  # noqa: BLE001
-            pass
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
 
     def check(self) -> bool:
         """Sample once when enabled. Returns False without touching disk when disabled."""
         if not self.enabled:
             return False
-        try:
-            volumes = collect(self.paths)
-            snap = _snapshot(volumes, self.clock, self.level)
-            if any(v["kind"] == "loop" for v in volumes) and not self.said_loop:
-                self.said_loop = True
-                self._emit("disk: this root is a loop file; its own free space is not the host's")
-        except Exception:  # noqa: BLE001 - show no number when a reading is not trustworthy
-            snap = {**_EMPTY, "enabled": True, "at": int(self.clock.time()), "level": UNMEASURED}
-        level, free = snap["level"], snap.get("free")
-        events: list[str] = []
-        if self.level is None:
-            if level in (WARN, DANGER):
-                events.append(level)
-        elif level != self.level:
-            if level == DANGER or (self.level != DANGER and level == WARN):
-                events.append(level)
-            elif self.level == DANGER and level in LEVELS:
-                events.append("out")
-            if level == OK and self.level in (WARN, DANGER):
-                events.append("recovered")
-        now = self.clock.monotonic()
-        if free is not None and (self.free is None or abs(free - self.free) >= CHANGE_G):
-            self.next_repeat = now + FIRST_REPEAT_S if level == DANGER else 0.0
-            self.repeat_delay, self.repeats = FIRST_REPEAT_S, 0
-        elif level == DANGER and self.level == DANGER and self.next_repeat and now >= self.next_repeat:
-            self.repeats += 1
-            events.append("repeat")
-            self.repeat_delay = min(MAX_REPEAT_S, self.repeat_delay * 2)
-            self.next_repeat = now + self.repeat_delay
-        if level == DANGER and not self.next_repeat:
-            self.next_repeat = now + FIRST_REPEAT_S
-        for event in events:
-            text = _line("danger" if event == "repeat" else event, snap, self.repeats)
-            if self.level is None and event in LEVELS:
-                text += " (already at this level when this process started)"
-            snap["message"] = text
-            snap["event_at"] = int(self.clock.time())
+        emits: list[str] = []
+        with self._lock:
+            try:
+                volumes = collect(self.paths)
+                snap = _snapshot(volumes, self.clock, self.level)
+                if any(v["kind"] == "loop" for v in volumes) and not self.said_loop:
+                    self.said_loop = True
+                    emits.append("disk: this root is a loop file; its own free space is not the host's")
+            except Exception:  # noqa: BLE001 - show no number when a reading is not trustworthy
+                snap = {**_EMPTY, "enabled": True, "at": int(self.clock.time()), "level": UNMEASURED}
+            level, free = snap["level"], snap.get("free")
+            events: list[str] = []
+            if self.level is None:
+                if level in (WARN, DANGER):
+                    events.append(level)
+            elif level != self.level:
+                if level == DANGER or (self.level != DANGER and level == WARN):
+                    events.append(level)
+                elif self.level == DANGER and level in LEVELS:
+                    events.append("out")
+                if level == OK and self.level in (WARN, DANGER):
+                    events.append("recovered")
+            now = self.clock.monotonic()
+            if free is not None and (self.free is None or abs(free - self.free) >= CHANGE_G):
+                self.next_repeat = now + FIRST_REPEAT_S if level == DANGER else 0.0
+                self.repeat_delay, self.repeats = FIRST_REPEAT_S, 0
+            elif level == DANGER and self.level == DANGER and self.next_repeat and now >= self.next_repeat:
+                self.repeats += 1
+                events.append("repeat")
+                self.repeat_delay = min(MAX_REPEAT_S, self.repeat_delay * 2)
+                self.next_repeat = now + self.repeat_delay
+            if level == DANGER and not self.next_repeat:
+                self.next_repeat = now + FIRST_REPEAT_S
+            for event in events:
+                text = _line("danger" if event == "repeat" else event, snap, self.repeats)
+                if self.level is None and event in LEVELS:
+                    text += " (already at this level when this process started)"
+                snap["message"] = text
+                snap["event_at"] = int(self.clock.time())
+                emits.append(text)
+            self.level, self.free = level, free
+            view_obj = {k: v for k, v in snap.items() if k not in ("free", "total", "warn", "danger", "his")}
+            view_obj["event_at"] = snap.get("event_at", self.view_data.get("event_at", 0))
+            self.view_data = view_obj
+            view_copy = dict(self.view_data)
+        for text in emits:
             self._emit(text)
-        self.level, self.free = level, free
-        view_obj = {k: v for k, v in snap.items() if k not in ("free", "total", "warn", "danger", "his")}
-        view_obj["event_at"] = snap.get("event_at", self.view_data.get("event_at", 0))
-        self.view_data = view_obj
-        self._persist(self.view_data)
+        self._persist(view_copy)
         return True
 
 
 def reset() -> None:
     """Clear the process-global watcher (primarily for tests)."""
     global _watcher
-    _watcher = None
+    with _watcher_lock:
+        _watcher = None
 
 
 def read_state(state_path: Path | None = None) -> dict[str, object]:
@@ -420,19 +450,28 @@ def start(
     global _watcher
     if not is_enabled(enabled, env=env):
         return None
-    if _watcher is None:
-        combined = [*(watch_paths or ()), *process_paths()]
-        _watcher = Watcher(combined, say=say, clock=clock, enabled=True, persist_state=False)
+    created: Watcher | None = None
+    with _watcher_lock:
+        if _watcher is None:
+            combined = [*(watch_paths or ()), *process_paths()]
+            _watcher = Watcher(combined, say=say, clock=clock, enabled=True, persist_state=False)
+            created = _watcher
+        w = _watcher
+    if created is not None:
         if schedule:
-            _try_schedule_idle_watch(SAMPLE_S, _watcher.check)
-        _watcher.check()
-    return _watcher
+            _try_schedule_idle_watch(SAMPLE_S, created.check)
+        created.check()
+    return w
 
 
 def view() -> dict[str, object]:
     """Read-only API view; never performs disk I/O."""
-    if _watcher is not None and _watcher.enabled and _watcher.view_data.get("at"):
-        return dict(_watcher.view_data)
+    with _watcher_lock:
+        w = _watcher
+    if w is not None and w.enabled:
+        with w._lock:
+            if w.view_data.get("at"):
+                return dict(w.view_data)
     return dict(_EMPTY)
 
 

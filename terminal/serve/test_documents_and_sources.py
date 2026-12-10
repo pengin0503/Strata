@@ -226,7 +226,11 @@ class ImageSourcePolicy(unittest.TestCase):
             outside.write_bytes(b"SECRET")
             escape = root / "escape.bin"
             if hasattr(os, "symlink"):
-                os.symlink(outside, escape)
+                try:
+                    os.symlink(outside, escape)
+                except OSError:
+                    if os.name != "nt":
+                        raise
             fifo = root / "pipe"
             if hasattr(os, "mkfifo"):
                 os.mkfifo(fifo)

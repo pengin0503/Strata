@@ -60,11 +60,11 @@ _BOOL_FALSE = frozenset({"0", "false", "off", "no", "none"})
 
 
 def _env_get(name: str, env: Mapping[str, str] | None = None) -> str | None:
-    """Read XESTRATA_<name> first, then STRATA_<name>, from `env` (or os.environ)."""
+    """Read STRATA_<name> first, falling back to legacy XESTRATA_<name>, from `env` (or os.environ)."""
     mapping = os.environ if env is None else env
-    v = mapping.get("XESTRATA_" + name)
+    v = mapping.get("STRATA_" + name)
     if v is None:
-        v = mapping.get("STRATA_" + name)
+        v = mapping.get("XESTRATA_" + name)
     return v
 
 
@@ -94,7 +94,7 @@ def loop_guard_enabled(
 ) -> bool:
     """Opt-in setting resolver (default OFF).
 
-    Environment (`XESTRATA_LOOP_GUARD`, else `STRATA_LOOP_GUARD`) takes precedence over `cfg["loop_guard"]`.
+    Environment (`STRATA_LOOP_GUARD`, else `XESTRATA_LOOP_GUARD`) takes precedence over `cfg["loop_guard"]`.
     When neither is provided, returns `default` (False by default for opt-in safety).
     """
     raw = _env_get("LOOP_GUARD", env=env)

@@ -122,4 +122,6 @@ def folder(name: str, base: str | None = None) -> Path:
     own = root.lstat()               # not is_dir(): a link to someone else's folder is not ours
     if not stat.S_ISDIR(own.st_mode) or (hasattr(os, "getuid") and own.st_uid != os.getuid()):
         raise PermissionError(f"{root} is not this user's directory")
+    if not WIN and (own.st_mode & 0o077):
+        raise PermissionError(f"{root} has unsafe permissions ({oct(own.st_mode & 0o777)})")
     return root

@@ -57,6 +57,26 @@ class LiveRequests:
             self.live[rid] = req
         return req
 
+    def set_state(self, req: LiveRequest, state: str) -> None:
+        """Update ``req.state`` under the registry lock."""
+        with self.lock:
+            req.state = state
+
+    def set_thinking(self, req: LiveRequest, thinking: bool | None) -> None:
+        """Update ``req.thinking`` under the registry lock."""
+        with self.lock:
+            req.thinking = thinking
+
+    def transition(
+        self, req: LiveRequest, *, state: str | None = None, thinking: bool | None = None
+    ) -> None:
+        """Atomically update ``req.state`` and/or ``req.thinking`` under the registry lock."""
+        with self.lock:
+            if state is not None:
+                req.state = state
+            if thinking is not None:
+                req.thinking = thinking
+
     def close(self, req: LiveRequest) -> None:
         with self.lock:
             req.state = "finished"
