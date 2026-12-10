@@ -32,7 +32,7 @@ import {
   Rx7800XtMixDesktopBar,
 } from "./Rx7800XtMixDesktopBar";
 
-export type { ManualAutoTuneOverrides, OsProfileId };
+export type { OsProfileId };
 
 export interface Rx7800XtContextRingProps {
   usedTokens: number;
@@ -78,11 +78,10 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   currentModelName = null,
   onReloadRememberedModel,
 }) => {
-  const initialMixPrefs = useMemo(() => loadDesktopMixUiPrefs(), []);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [mixBarOpen, setMixBarOpen] = useState(false);
   const [alwaysShowMixBar, setAlwaysShowMixBar] = useState<boolean>(
-    initialMixPrefs.alwaysShowMixBar
+    () => loadDesktopMixUiPrefs().alwaysShowMixBar
   );
   const [localOverrides, setLocalOverrides] =
     useState<ManualAutoTuneOverrides | null>(null);
@@ -460,5 +459,3 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
     </div>
   );
 };
-
-export default Rx7800XtContextRing;

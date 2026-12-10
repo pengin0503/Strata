@@ -132,5 +132,3 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
     </div>
   );
 };
-
-export default Rx7800XtThinkingPanel;

@@ -9,19 +9,13 @@ export const DESKTOP_OS_CAPS_MIB = Object.freeze({
   ubuntu_2404_headless: 15872,
 });
 
-export const DESKTOP_KV_MIB_PER_1K = Object.freeze({
+const DESKTOP_KV_MIB_PER_1K = Object.freeze({
   fp16: 20.0,
   int8: 11.0,
   k8v4: 7.68,
 });
 
-export const DESKTOP_THINK_BUDGET_OPTIONS = Object.freeze([
-  512,
-  768,
-  1536,
-  2048,
-  4096,
-]);
+export const DESKTOP_KV_OPTIONS = Object.freeze(["auto", "fp16", "int8", "k8v4"]);
 
 export const DESKTOP_THINK_BUDGET_SLIDER = Object.freeze({
   min: 256,
@@ -37,8 +31,8 @@ export const DESKTOP_TEMPERATURE_SLIDER = Object.freeze({
   default: 0.6,
 });
 
-export const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
-export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY = "strata.rx7800xt.mixUiPrefs.v1";
+const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
+const DESKTOP_MIX_UI_PREFS_STORAGE_KEY = "strata.rx7800xt.mixUiPrefs.v1";
 
 export const DESKTOP_MIX_PRESETS = Object.freeze({
   chat: Object.freeze({
@@ -187,61 +181,41 @@ export function clearLastLoadedModel(storage) {
   }
 }
 
-export function loadDesktopMixUiPrefs(storage) {
-  const defaults = {
-    alwaysShowMixBar: false,
-    presetId: "chat",
-    thinkBudget: undefined,
-    temperature: undefined,
-    kvFormat: "auto",
+function normalizeDesktopMixUiPrefs(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, obj.presetId)
+    ? obj.presetId
+    : "chat";
+  const kvFormat = DESKTOP_KV_OPTIONS.includes(obj.kvFormat) ? obj.kvFormat : "auto";
+  return {
+    alwaysShowMixBar: Boolean(obj.alwaysShowMixBar),
+    presetId,
+    thinkBudget: Number.isFinite(Number(obj.thinkBudget))
+      ? clampThinkBudget(obj.thinkBudget)
+      : undefined,
+    temperature: Number.isFinite(Number(obj.temperature))
+      ? clampTemperature(obj.temperature)
+      : undefined,
+    kvFormat,
   };
+}
+
+export function loadDesktopMixUiPrefs(storage) {
   const store = resolveStorage(storage);
-  if (!store) return defaults;
+  if (!store) return normalizeDesktopMixUiPrefs(null);
   try {
     const raw = store.getItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return defaults;
-    const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, parsed.presetId)
-      ? parsed.presetId
-      : "chat";
-    const kvAllowed = ["auto", "fp16", "int8", "k8v4"];
-    const kvFormat = kvAllowed.includes(parsed.kvFormat) ? parsed.kvFormat : "auto";
-    return {
-      alwaysShowMixBar: Boolean(parsed.alwaysShowMixBar),
-      presetId,
-      thinkBudget: Number.isFinite(Number(parsed.thinkBudget))
-        ? clampThinkBudget(parsed.thinkBudget)
-        : undefined,
-      temperature: Number.isFinite(Number(parsed.temperature))
-        ? clampTemperature(parsed.temperature)
-        : undefined,
-      kvFormat,
-    };
+    if (!raw) return normalizeDesktopMixUiPrefs(null);
+    return normalizeDesktopMixUiPrefs(JSON.parse(raw));
   } catch {
-    return defaults;
+    return normalizeDesktopMixUiPrefs(null);
   }
 }
 
 export function saveDesktopMixUiPrefs(prefs, storage) {
   const store = resolveStorage(storage);
   if (!store || !prefs || typeof prefs !== "object") return null;
-  const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, prefs.presetId)
-    ? prefs.presetId
-    : "chat";
-  const kvAllowed = ["auto", "fp16", "int8", "k8v4"];
-  const kvFormat = kvAllowed.includes(prefs.kvFormat) ? prefs.kvFormat : "auto";
-  const clean = {
-    alwaysShowMixBar: Boolean(prefs.alwaysShowMixBar),
-    presetId,
-    thinkBudget: Number.isFinite(Number(prefs.thinkBudget))
-      ? clampThinkBudget(prefs.thinkBudget)
-      : undefined,
-    temperature: Number.isFinite(Number(prefs.temperature))
-      ? clampTemperature(prefs.temperature)
-      : undefined,
-    kvFormat,
-  };
+  const clean = normalizeDesktopMixUiPrefs(prefs);
   try {
     store.setItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY, JSON.stringify(clean));
     return clean;
@@ -280,7 +254,7 @@ export function formatThinkingSpeedSummary({
   };
 }
 
-export function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_display") {
+function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_display") {
   if (osProfile && Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)) {
     return DESKTOP_OS_CAPS_MIB[osProfile];
   }

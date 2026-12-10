@@ -10,7 +10,7 @@
 
 | # | 現在のボトルネック（実機・コード確認済） | 品質への実害 | 速度コストとのバランス |
 | :---: | --- | --- | --- |
-| **1** | **`strata-mix` が `argmax`（Greedy `T=0`）固定**（[mix_main.cpp](file:///home/pengin0503/Strata/engine/src/mix/mix_main.cpp#L868)） | 反復ループ、単調・不自然な日本語、推論/創作の探索幅喪失 | サンプリング＋ロスレス棄却サンプリング導入の速度損は `< 1%` |
+| **1** | **`strata-mix` が `argmax`（Greedy `T=0`）固定**（[mix_main.cpp](../../engine/src/mix/mix_main.cpp#L868)） | 反復ループ、単調・不自然な日本語、推論/創作の探索幅喪失 | サンプリング＋ロスレス棄却サンプリング導入の速度損は `< 1%` |
 | **2** | **`STRATA_MIX_PF_WMMA_ROUTER=1` が単独で `ΔKLD = 0.00471`** | 全品質予算（`0.006`）の **79%** を消費。Prefill 時の境界トークンで MoE エキスパート選択が反転 | FP32 ルータへ戻しても 16K Prefill は `~180 ms`（`-2.9%`）差のみ |
 | **3** | **KV 精度が文脈長に対して手動固定（`fp16` / `int8` / `k8v4`）** | 日常帯（`<= 32K`）で不要な KV 量子化誤差（`int8` `mean ΔKLD = 0.0027`）を払う場合がある | `<= 32K` なら **`fp16` KV（`ΔKLD = 0.000` 完全無劣化）** が余裕で VRAM に収まる |
 | **4** | **256K 超で YaRN RoPE 未配線 & `<think>` ループ防止未統合** | 512K/1M で位置符号化が崩壊；長文推論で `<think>` が自己反復暴走 | YaRN 計算コストは初期化時 1 回のみ（推論損 `0%`）；`<think>` ガードは CPU マイクロ秒級 |
@@ -36,10 +36,10 @@
 
 ### Layer 2: 本格サンプリング＋ロスレス投機検証（`T > 0` で 100+ tok/s かつ分布歪み 0）
 `strata-mix` の `argmax` 固定を脱却し、**「高品質サンプリング」と「MTP 高速投機復号」を完全両立**させます：
-1. **GPU/CPU ハイブリッド・サンプラー追加（[mix_main.cpp](file:///home/pengin0503/Strata/engine/src/mix/mix_main.cpp)）**:
+1. **GPU/CPU ハイブリッド・サンプラー追加（[mix_main.cpp](../../engine/src/mix/mix_main.cpp)）**:
    - **`min-p`（推奨 `0.05`）**＋**`top-p`（`0.95`）**＋**`temperature`**＋**`repeat_penalty`（`1.05`）**＋**DRY（Don't Repeat Yourself）反復ペナルティ**。
    - 語彙 `V=248,320` 全体の転送を避け、GPU 側で Top-256 候補＋正規化確率のみ D2H 転送（`256 × 8 B = 2 KiB/tok` → 転送遅延 `< 2 µs`）。
-2. **厳密ロスレス Rejection Sampling（[TRACK6_COMPOSITE_DRAFTER_MATH.md](file:///home/pengin0503/Strata/docs/agy/TRACK6_COMPOSITE_DRAFTER_MATH.md) Section 2）**:
+2. **厳密ロスレス Rejection Sampling（[TRACK6_COMPOSITE_DRAFTER_MATH.md](TRACK6_COMPOSITE_DRAFTER_MATH.md) Section 2）**:
    - `T > 0` で MTP `--spec 3` を使う際、ドラフト分布 $q_i$ とターゲット分布 $p_i$ に対し $r \le \min(1, p_i(x_i)/q_i(x_i))$ で受理、棄却時は残差分布 $\text{norm}(\max(0, p_j - q_j))$ からリサンプリング。
    - **数学的に「投機なし（`--spec 0`）と 100% 同一の確率分布」を保証**（品質劣化ゼロで高速化）。
 3. **タスク自動サンプリング切替（`tools/strata_zero_config_autotuner.py` 連携）**:
@@ -65,7 +65,7 @@
      - プロンプトに日本語文字（ひらがな/カタカナ/CJK）が含まれる場合は `scale = 1.0`（または最適スイープ値 `0.8–1.0`）を適用。
      - 純英語・純コードプロンプト時は自動的に `scale = 0.0`（バイパス）とし、**英語/コードの KL ドリフト `0.068` と速度損 `-4.6%` をゼロ化**。
   2. **`M9` 6 軸品質スイープ（`--lora-scale 0.6 / 0.8 / 1.0 / 1.15`）**：
-     - [EXISTING_JA_LORA_AB_EVAL_SPEC.md](file:///home/pengin0503/Strata/docs/agy/EXISTING_JA_LORA_AB_EVAL_SPEC.md) の 6 軸 12 問（自然な日本語 / 長文照合 / 技術解説 / 日本語コード指示 / JSON・Tool Call / `<think>` 耐性）で最適 `scale` を確定。
+     - [EXISTING_JA_LORA_AB_EVAL_SPEC.md](EXISTING_JA_LORA_AB_EVAL_SPEC.md) の 6 軸 12 問（自然な日本語 / 長文照合 / 技術解説 / 日本語コード指示 / JSON・Tool Call / `<think>` 耐性）で最適 `scale` を確定。
 
 ---
 
@@ -93,7 +93,7 @@
 ## 3. 推奨実装ロードマップ（効果 × 実装コスト順）
 
 | 順 | 項目 | 品質インパクト | 速度影響 |
-| :---: | --- | :---: | :---: |
+| :---: | --- | --- | --- |
 | **1** | **Quality-First 数値健全化**（`PF_WMMA_ROUTER=0` 既定 + 累積 `ΔKLD` 実測 + `n4` opt-in 化 + `--kv auto` で `<= 32K fp16`） | **極大**（累積 `ΔKLD` を `~0.006 → <= 0.0005` へ 10 倍改善） | 16K `-2.9%` のみ / Decode `0%` |
 | **2** | **`min-p` / `top-p` / `T` / `repeat_penalty` + ロスレス棄却サンプリング**（`T > 0` MTP 対応） | **極大**（日本語表現力・反復回避・推論多様性が劇的向上） | `< 1%` |
 | **3** | **言語自動ゲート LoRA（`--lora-auto-lang`）+ `M9` `scale` スイープ + `<think>` ループ防止** | **大**（日本語最高品質＋英語/コード副作用ゼロ＋思考完走） | EN/Code **`+4.6%` 回復** |

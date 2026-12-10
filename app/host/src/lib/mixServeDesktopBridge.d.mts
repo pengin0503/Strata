@@ -82,12 +82,9 @@ export interface DesktopMixRuntimeConfig {
 }
 
 export const DESKTOP_OS_CAPS_MIB: Readonly<Record<DesktopOsProfileId, number>>;
-export const DESKTOP_KV_MIB_PER_1K: Readonly<Record<DesktopKvFormat, number>>;
-export const DESKTOP_THINK_BUDGET_OPTIONS: readonly number[];
+export const DESKTOP_KV_OPTIONS: readonly DesktopKvRequest[];
 export const DESKTOP_THINK_BUDGET_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_TEMPERATURE_SLIDER: Readonly<SliderSpec>;
-export const LAST_LOADED_MODEL_STORAGE_KEY: string;
-export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY: string;
 export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMixPreset>>;
 
 export function clampThinkBudget(value: number): number;
@@ -115,7 +112,6 @@ export function formatThinkingSpeedSummary(opts?: {
   truncated?: boolean;
 }): ThinkingSpeedSummary;
 
-export function resolveDesktopSafeCapMib(osProfile?: string): number;
 export function selectDesktopKvFormat(nCtx: number, requested?: string): DesktopKvFormat;
 export function computeDesktopMixVramBudget(opts?: {
   nCtx?: number;

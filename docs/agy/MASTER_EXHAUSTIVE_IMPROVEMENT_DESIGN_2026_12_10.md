@@ -23,7 +23,7 @@
 
 ### 2.1 GPU カーネル層（`rocprofv3` 残余ホットスポット全潰し）
 1. **`conv_l2_kernel` の時間軸タイリング化（16K Prefill `373 ms` → `~85 ms`, `-288 ms` 狙い）**
-   - **原因特定済**: [q4_gdn.cu](file:///home/pengin0503/Strata/engine/src/q4lite/q4_gdn.cu#L184) は `dim3(N, C/S)` で 1 トークン = 1 ブロック起動するため、`conv1d(k=4)` で `qkv` を **4 倍重複読込**（メモリ帯域の 1/6 しか出ていない）。`prefill/kernels.cu:3487` と同様の `CONV_TILE` 時間軸タイリング版を `mix` 側へ導入すれば `ΔKLD = 0.000` で `-250〜290 ms` 短縮。
+   - **原因特定済**: [q4_gdn.cu](../../engine/src/q4lite/q4_gdn.cu#L184) は `dim3(N, C/S)` で 1 トークン = 1 ブロック起動するため、`conv1d(k=4)` で `qkv` を **4 倍重複読込**（メモリ帯域の 1/6 しか出ていない）。`prefill/kernels.cu:3487` と同様の `CONV_TILE` 時間軸タイリング版を `mix` 側へ導入すれば `ΔKLD = 0.000` で `-250〜290 ms` 短縮。
 2. **`bm64<B>` MoE Prefill WMMA の `bits=2/3/4` テンプレート分割（`1,354 ms` → `~950 ms` 狙い）**
    - 現行 `VGPR=236`＋`34.8 KiB` LDS で `1 WG/CU` 張り付き。`template <int B>` 分割＋`#pragma unroll 2` で **`VGPR <= 192` と `32.0 KiB` XOR スウィズル LDS の同時達成**により `2 WG/CU` 化（`16K 2,687 → 3,000+ tok/s` の本命）。
 3. **1M `ix_pooled` の INT8 / 4-bit 圧縮（`LeanSparse`, `1,280 MiB → ~170–320 MiB`）**

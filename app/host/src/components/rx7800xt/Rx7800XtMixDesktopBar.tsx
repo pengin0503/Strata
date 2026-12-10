@@ -4,6 +4,7 @@ import {
   clampTemperature,
   clampThinkBudget,
   clearLastLoadedModel,
+  DESKTOP_KV_OPTIONS,
   DESKTOP_MIX_PRESETS,
   DESKTOP_TEMPERATURE_SLIDER,
   DESKTOP_THINK_BUDGET_SLIDER,
@@ -80,7 +81,6 @@ export interface Rx7800XtMixDesktopBarProps {
 }
 
 const PRESET_ORDER: DesktopMixPresetId[] = ["chat", "code", "deep", "longctx"];
-const KV_OPTIONS: DesktopKvRequest[] = ["auto", "fp16", "int8", "k8v4"];
 
 /**
  * Ubuntu-first daily-driver Desktop App control bar rendered directly above the input box.
@@ -231,7 +231,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             onChange={(e) => setKvFormat(e.target.value as DesktopKvRequest)}
             style={{ fontSize: 12, padding: "2px 4px", borderRadius: 4 }}
           >
-            {KV_OPTIONS.map((opt) => (
+            {DESKTOP_KV_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
                 {opt.toUpperCase()}
               </option>
@@ -356,5 +356,3 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     </div>
   );
 };
-
-export default Rx7800XtMixDesktopBar;

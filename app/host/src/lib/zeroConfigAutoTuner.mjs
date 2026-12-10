@@ -1,25 +1,27 @@
 // Zero-latency 5-pillar Zero-Config Auto-Tuner & agy-style circular context ring math
 // Designed for Strata's Tauri native desktop app (app/desktop/src-tauri + app/host/src).
 
+import { DESKTOP_OS_CAPS_MIB } from "./mixServeDesktopBridge.mjs";
+
 export const DEFAULT_INITIAL_CTX = 32768;
 
 export const OS_PROFILES = Object.freeze({
   windows_11_wddm: Object.freeze({
     id: "windows_11_wddm",
     label: "Windows 11 (WDDM)",
-    vramBudgetMib: 14848,
+    vramBudgetMib: DESKTOP_OS_CAPS_MIB.windows_11_wddm,
     maxCtxTokens: 196608,
   }),
   ubuntu_2404_display: Object.freeze({
     id: "ubuntu_2404_display",
     label: "Ubuntu 24.04 (Display)",
-    vramBudgetMib: 15360,
+    vramBudgetMib: DESKTOP_OS_CAPS_MIB.ubuntu_2404_display,
     maxCtxTokens: 262144,
   }),
   ubuntu_2404_headless: Object.freeze({
     id: "ubuntu_2404_headless",
     label: "Ubuntu 24.04 (Headless iGPU)",
-    vramBudgetMib: 15872,
+    vramBudgetMib: DESKTOP_OS_CAPS_MIB.ubuntu_2404_headless,
     maxCtxTokens: 262144,
   }),
 });
@@ -33,7 +35,7 @@ export const CONTEXT_TIERS = Object.freeze([
   262144,
 ]);
 
-export const INTENT_PRESETS = Object.freeze({
+const INTENT_PRESETS = Object.freeze({
   code: Object.freeze({
     id: "code",
     label: "Code",
