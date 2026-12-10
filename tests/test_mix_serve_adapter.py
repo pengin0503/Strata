@@ -1,0 +1,103 @@
+"""Hardware-free unit tests for terminal/serve/mix_serve_adapter.py."""
+
+from __future__ import annotations
+
+import unittest
+
+from terminal.serve.mix_serve_adapter import (
+    MockMixServeSession,
+    build_mix_serve_plan,
+    compute_safe_prefill_chunk,
+    parse_mix_serve_line,
+    select_kv_format,
+)
+
+
+class MixServeAdapterTests(unittest.TestCase):
+    def test_fp8_kv_is_strictly_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            select_kv_format(32768, "fp8")
+
+    def test_auto_kv_selection_by_context_length(self) -> None:
+        self.assertEqual(select_kv_format(16384, "auto"), "fp16")
+        self.assertEqual(select_kv_format(32768, "auto"), "fp16")
+        self.assertEqual(select_kv_format(98304, "auto"), "int8")
+        self.assertEqual(select_kv_format(196608, "auto"), "k8v4")
+        self.assertEqual(select_kv_format(262144, "auto"), "k8v4")
+
+    def test_256k_linux_display_steps_down_prefill_chunk_for_512mib_margin(self) -> None:
+        budget = compute_safe_prefill_chunk(
+            n_ctx=262144,
+            kv_format="k8v4",
+            os_profile="linux-display",
+            requested_chunk=2048,
+        )
+        self.assertLess(budget.prefill_chunk, 2048)
+        self.assertLessEqual(budget.estimated_peak_mib, 15360.0 - 512.0)
+
+    def test_unknown_os_profile_falls_back_to_win11_wddm_cap(self) -> None:
+        budget = compute_safe_prefill_chunk(
+            n_ctx=32768,
+            kv_format="fp16",
+            os_profile="unknown-os",
+        )
+        self.assertEqual(budget.os_profile, "win11-wddm")
+        self.assertEqual(budget.safe_cap_mib, 14848)
+
+    def test_build_plan_enforces_invariants_and_mtp_rejection_sampling(self) -> None:
+        plan = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/mnt/k-drive/mix-s.mix",
+            ple_path="/mnt/k-drive/ple.gguf",
+            n_ctx=98304,
+            kv_format="auto",
+            os_profile="linux-display",
+            frspec_profile="48k-ja",
+            temperature=0.6,
+            base_env={"STRATA_DRIVE_TEMP": "/tmp/forbidden", "PATH": "/usr/bin"},
+        )
+        self.assertNotIn("STRATA_DRIVE_TEMP", plan.env)
+        self.assertIn("STRATA_DRIVE_TEMP", plan.unset_env)
+        self.assertEqual(plan.env["STRATA_HC_Q8"], "0")
+        self.assertEqual(plan.env["STRATA_KV_FP8"], "0")
+        self.assertEqual(plan.env["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+        self.assertEqual(plan.env["STRATA_MTP_FRSPEC_PROFILE"], "48k-ja")
+        self.assertEqual(plan.env["STRATA_MTP_REJECTION_SAMPLING"], "1")
+        self.assertIn("--serve", plan.argv)
+        self.assertIn("int8", plan.argv)
+
+    def test_mock_session_wire_protocol_and_multiturn_resume(self) -> None:
+        session = MockMixServeSession(max_ctx=196608, kv_format="k8v4")
+        startup = [parse_mix_serve_line(line) for line in session.startup_lines()]
+        self.assertEqual(startup[0]["kind"], "INFO")
+        self.assertEqual(startup[0]["fields"]["engine"], "strata-mix-serve-0")
+        self.assertEqual(startup[1]["kind"], "READY")
+        self.assertEqual(startup[1]["max_ctx"], 196608)
+        self.assertTrue(startup[1]["supports_stop"])
+
+        # Turn 1: fresh prompt, temperature=0.6 -> rejection-sampling MTP mode
+        t1 = [parse_mix_serve_line(line) for line in session.handle_command("GEN 4 temperature=0.6 10,20,30")]
+        self.assertFalse(any(ev["kind"] == "RESUME" for ev in t1))
+        stat1 = [ev for ev in t1 if ev["kind"] == "STAT"][0]
+        self.assertEqual(stat1["fields"]["mtp_mode"], "rejection")
+
+        # Turn 2: strict prefix extension -> RESUME 7 (3 prompt + 4 generated)
+        t2_cmd = "GEN 2 temperature=0.0 10,20,30,1001,1002,1003,1004,40,50"
+        t2 = [parse_mix_serve_line(line) for line in session.handle_command(t2_cmd)]
+        resume_events = [ev for ev in t2 if ev["kind"] == "RESUME"]
+        self.assertEqual(len(resume_events), 1)
+        self.assertEqual(resume_events[0]["reused_tokens"], 7)
+
+        # Turn 3: diverged prompt -> safe fallback with no RESUME
+        t3 = [parse_mix_serve_line(line) for line in session.handle_command("GEN 2 99,100,101")]
+        self.assertFalse(any(ev["kind"] == "RESUME" for ev in t3))
+
+        # STOP and QUIT
+        stop_out = [parse_mix_serve_line(line) for line in session.handle_command("STOP")]
+        self.assertEqual(stop_out[0]["kind"], "DONE")
+        self.assertEqual(session.handle_command("QUIT"), [])
+        self.assertTrue(session.closed)
+
+
+if __name__ == "__main__":
+    unittest.main()
