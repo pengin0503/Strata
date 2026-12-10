@@ -22,6 +22,7 @@ from mix_serve_adapter import (  # noqa: E402
 JS_BRIDGE = REPO_ROOT / "app" / "host" / "src" / "lib" / "mixServeDesktopBridge.mjs"
 JS_TEST = REPO_ROOT / "app" / "host" / "tests" / "mix-serve-desktop-bridge.test.mjs"
 TSX_BAR = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtMixDesktopBar.tsx"
+TSX_THINK = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtThinkingPanel.tsx"
 
 
 class MixServeDesktopParityTests(unittest.TestCase):
@@ -29,6 +30,7 @@ class MixServeDesktopParityTests(unittest.TestCase):
         self.assertTrue(JS_BRIDGE.is_file())
         self.assertTrue(JS_TEST.is_file())
         self.assertTrue(TSX_BAR.is_file())
+        self.assertTrue(TSX_THINK.is_file())
 
         bridge_src = JS_BRIDGE.read_text(encoding="utf-8")
         for cap in OS_VRAM_CAPS_MIB.values():
@@ -37,6 +39,17 @@ class MixServeDesktopParityTests(unittest.TestCase):
             self.assertIn(str(rate), bridge_src)
         self.assertIn("STRATA_KV_FP8", bridge_src)
         self.assertIn("STRATA_DRIVE_TEMP", bridge_src)
+        self.assertIn("saveLastLoadedModel", bridge_src)
+        self.assertIn("loadDesktopMixUiPrefs", bridge_src)
+
+        bar_src = TSX_BAR.read_text(encoding="utf-8")
+        self.assertIn("Rx7800XtMixBarToggleButton", bar_src)
+        self.assertIn('type="range"', bar_src)
+        self.assertIn("常時表示", bar_src)
+
+        think_src = TSX_THINK.read_text(encoding="utf-8")
+        self.assertIn("Rx7800XtThinkingPanel", think_src)
+        self.assertIn("思考を伸ばして再生成", think_src)
 
     def test_python_and_js_256k_budget_agree(self) -> None:
         py_budget = compute_safe_prefill_chunk(

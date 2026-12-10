@@ -1,6 +1,7 @@
-// Phase C Desktop App bridge for Qwen4-35B-A3B-mix-s (RX 7800 XT / gfx1101).
-// Keeps Desktop UI presets, KV auto-selection, 256K prefill chunk cap, and
-// temperature > 0 MTP rejection-sampling in exact parity with terminal/serve/mix_serve_adapter.py.
+// Phase C Desktop App bridge for RX 7800 XT (gfx1101) on Ubuntu 24.04.5 LTS & Win11.
+// Keeps Desktop UI presets, KV auto-selection, 256K prefill chunk cap, slider bounds,
+// last-loaded model persistence, thinking speed formatting, and temperature > 0 MTP
+// rejection-sampling in exact parity with terminal/serve/mix_serve_adapter.py.
 
 export const DESKTOP_OS_CAPS_MIB = Object.freeze({
   windows_11_wddm: 14848,
@@ -21,6 +22,23 @@ export const DESKTOP_THINK_BUDGET_OPTIONS = Object.freeze([
   2048,
   4096,
 ]);
+
+export const DESKTOP_THINK_BUDGET_SLIDER = Object.freeze({
+  min: 256,
+  max: 4096,
+  step: 128,
+  default: 768,
+});
+
+export const DESKTOP_TEMPERATURE_SLIDER = Object.freeze({
+  min: 0.0,
+  max: 1.2,
+  step: 0.05,
+  default: 0.6,
+});
+
+export const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
+export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY = "strata.rx7800xt.mixUiPrefs.v1";
 
 export const DESKTOP_MIX_PRESETS = Object.freeze({
   chat: Object.freeze({
@@ -75,7 +93,193 @@ const PEAK_VRAM_SAFETY_MARGIN_MIB = 512.0;
 const PREFILL_SCRATCH_MIB_PER_TOKEN = 0.45;
 const PREFILL_CHUNK_LADDER = Object.freeze([2048, 1536, 1024, 512, 256]);
 
-export function resolveDesktopSafeCapMib(osProfile) {
+function resolveStorage(storage) {
+  if (storage && typeof storage.getItem === "function" && typeof storage.setItem === "function") {
+    return storage;
+  }
+  if (typeof globalThis !== "undefined" && globalThis.localStorage) {
+    return globalThis.localStorage;
+  }
+  return null;
+}
+
+export function clampThinkBudget(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return DESKTOP_THINK_BUDGET_SLIDER.default;
+  }
+  const snapped = Math.round(num / DESKTOP_THINK_BUDGET_SLIDER.step) * DESKTOP_THINK_BUDGET_SLIDER.step;
+  return Math.min(DESKTOP_THINK_BUDGET_SLIDER.max, Math.max(DESKTOP_THINK_BUDGET_SLIDER.min, snapped));
+}
+
+export function clampTemperature(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return DESKTOP_TEMPERATURE_SLIDER.default;
+  }
+  const snapped = Math.round(num / DESKTOP_TEMPERATURE_SLIDER.step) * DESKTOP_TEMPERATURE_SLIDER.step;
+  const clamped = Math.min(DESKTOP_TEMPERATURE_SLIDER.max, Math.max(DESKTOP_TEMPERATURE_SLIDER.min, snapped));
+  return Number(clamped.toFixed(2));
+}
+
+export function extendThinkingBudget(current, mode = "step") {
+  const base = clampThinkBudget(current);
+  const next = mode === "double" ? base * 2 : base + 512;
+  return clampThinkBudget(next);
+}
+
+export function saveLastLoadedModel(model, storage) {
+  const store = resolveStorage(storage);
+  if (!store || !model || typeof model.path !== "string" || model.path.trim() === "") {
+    return null;
+  }
+  const cleanPath = model.path.trim();
+  const fallbackName = cleanPath.split(/[\\/]/).filter(Boolean).pop() || cleanPath;
+  const record = {
+    path: cleanPath,
+    name: typeof model.name === "string" && model.name.trim() ? model.name.trim() : fallbackName,
+    plePath: typeof model.plePath === "string" && model.plePath.trim() ? model.plePath.trim() : null,
+    format: typeof model.format === "string" && model.format.trim() ? model.format.trim() : "auto",
+    loadedAt: typeof model.loadedAt === "string" && model.loadedAt.trim()
+      ? model.loadedAt.trim()
+      : new Date().toISOString(),
+  };
+  try {
+    store.setItem(LAST_LOADED_MODEL_STORAGE_KEY, JSON.stringify(record));
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export function loadLastLoadedModel(storage) {
+  const store = resolveStorage(storage);
+  if (!store) return null;
+  try {
+    const raw = store.getItem(LAST_LOADED_MODEL_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.path !== "string" || parsed.path.trim() === "") {
+      return null;
+    }
+    const cleanPath = parsed.path.trim();
+    const fallbackName = cleanPath.split(/[\\/]/).filter(Boolean).pop() || cleanPath;
+    return {
+      path: cleanPath,
+      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : fallbackName,
+      plePath: typeof parsed.plePath === "string" && parsed.plePath.trim() ? parsed.plePath.trim() : null,
+      format: typeof parsed.format === "string" && parsed.format.trim() ? parsed.format.trim() : "auto",
+      loadedAt: typeof parsed.loadedAt === "string" ? parsed.loadedAt : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearLastLoadedModel(storage) {
+  const store = resolveStorage(storage);
+  if (!store || typeof store.removeItem !== "function") return;
+  try {
+    store.removeItem(LAST_LOADED_MODEL_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadDesktopMixUiPrefs(storage) {
+  const defaults = {
+    alwaysShowMixBar: false,
+    presetId: "chat",
+    thinkBudget: undefined,
+    temperature: undefined,
+    kvFormat: "auto",
+  };
+  const store = resolveStorage(storage);
+  if (!store) return defaults;
+  try {
+    const raw = store.getItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return defaults;
+    const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, parsed.presetId)
+      ? parsed.presetId
+      : "chat";
+    const kvAllowed = ["auto", "fp16", "int8", "k8v4"];
+    const kvFormat = kvAllowed.includes(parsed.kvFormat) ? parsed.kvFormat : "auto";
+    return {
+      alwaysShowMixBar: Boolean(parsed.alwaysShowMixBar),
+      presetId,
+      thinkBudget: Number.isFinite(Number(parsed.thinkBudget))
+        ? clampThinkBudget(parsed.thinkBudget)
+        : undefined,
+      temperature: Number.isFinite(Number(parsed.temperature))
+        ? clampTemperature(parsed.temperature)
+        : undefined,
+      kvFormat,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveDesktopMixUiPrefs(prefs, storage) {
+  const store = resolveStorage(storage);
+  if (!store || !prefs || typeof prefs !== "object") return null;
+  const presetId = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, prefs.presetId)
+    ? prefs.presetId
+    : "chat";
+  const kvAllowed = ["auto", "fp16", "int8", "k8v4"];
+  const kvFormat = kvAllowed.includes(prefs.kvFormat) ? prefs.kvFormat : "auto";
+  const clean = {
+    alwaysShowMixBar: Boolean(prefs.alwaysShowMixBar),
+    presetId,
+    thinkBudget: Number.isFinite(Number(prefs.thinkBudget))
+      ? clampThinkBudget(prefs.thinkBudget)
+      : undefined,
+    temperature: Number.isFinite(Number(prefs.temperature))
+      ? clampTemperature(prefs.temperature)
+      : undefined,
+    kvFormat,
+  };
+  try {
+    store.setItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY, JSON.stringify(clean));
+    return clean;
+  } catch {
+    return null;
+  }
+}
+
+export function formatThinkingSpeedSummary({
+  thinkingTokens = 0,
+  elapsedMs = 0,
+  prefillTokS = null,
+  decodeTokS = null,
+  truncated = false,
+} = {}) {
+  const tokens = Math.max(0, Math.floor(Number(thinkingTokens) || 0));
+  const sec = Math.max(0, (Number(elapsedMs) || 0) / 1000);
+  const secStr = sec >= 10 ? sec.toFixed(1) : sec.toFixed(2);
+  const headerLabelJa = truncated
+    ? `思考 ${tokens} tok・${secStr}秒（上限到達）`
+    : `思考 ${tokens} tok・${secStr}秒`;
+
+  const speedParts = [];
+  if (Number.isFinite(Number(prefillTokS)) && Number(prefillTokS) > 0) {
+    speedParts.push(`PP ${Number(prefillTokS).toFixed(0)}`);
+  }
+  if (Number.isFinite(Number(decodeTokS)) && Number(decodeTokS) > 0) {
+    speedParts.push(`TG ${Number(decodeTokS).toFixed(1)}`);
+  }
+  const speedBadge = speedParts.length > 0 ? `${speedParts.join(" / ")} tok/s` : "";
+
+  return {
+    headerLabelJa,
+    speedBadge,
+    isTruncated: Boolean(truncated),
+  };
+}
+
+export function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_display") {
   if (osProfile && Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)) {
     return DESKTOP_OS_CAPS_MIB[osProfile];
   }
@@ -160,11 +364,11 @@ export function buildDesktopMixRuntimeConfig({
   const targetKv = kvFormat ?? preset.kvFormat;
   const targetTemp =
     Number.isFinite(Number(temperature)) && Number(temperature) >= 0
-      ? Math.min(2.0, Number(temperature))
+      ? clampTemperature(temperature)
       : preset.temperature;
   const targetThink =
     Number.isFinite(Number(thinkBudget)) && Number(thinkBudget) >= 0
-      ? Math.floor(Number(thinkBudget))
+      ? clampThinkBudget(thinkBudget)
       : preset.thinkBudget;
   const targetFrspec = frspecProfile || preset.frspecProfile;
 
@@ -204,6 +408,6 @@ export function buildDesktopMixRuntimeConfig({
     budget,
     env,
     unsetEnv: ["STRATA_DRIVE_TEMP"],
-    summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink} | Chunk:${budget.prefillChunk} | 0-SSD`,
+    summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk} | 0-SSD`,
   };
 }

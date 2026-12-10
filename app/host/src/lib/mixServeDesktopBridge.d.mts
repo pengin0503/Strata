@@ -6,6 +6,42 @@ export type DesktopOsProfileId =
 export type DesktopKvFormat = "fp16" | "int8" | "k8v4";
 export type DesktopKvRequest = "auto" | DesktopKvFormat;
 export type DesktopMixPresetId = "chat" | "code" | "deep" | "longctx";
+export type ExtendThinkingMode = "step" | "double";
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+export interface SliderSpec {
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+  readonly default: number;
+}
+
+export interface RememberedModelRecord {
+  path: string;
+  name: string;
+  plePath: string | null;
+  format: string;
+  loadedAt: string;
+}
+
+export interface DesktopMixUiPrefs {
+  alwaysShowMixBar: boolean;
+  presetId: DesktopMixPresetId;
+  thinkBudget?: number;
+  temperature?: number;
+  kvFormat: DesktopKvRequest;
+}
+
+export interface ThinkingSpeedSummary {
+  headerLabelJa: string;
+  speedBadge: string;
+  isTruncated: boolean;
+}
 
 export interface DesktopMixPreset {
   readonly id: DesktopMixPresetId;
@@ -48,7 +84,36 @@ export interface DesktopMixRuntimeConfig {
 export const DESKTOP_OS_CAPS_MIB: Readonly<Record<DesktopOsProfileId, number>>;
 export const DESKTOP_KV_MIB_PER_1K: Readonly<Record<DesktopKvFormat, number>>;
 export const DESKTOP_THINK_BUDGET_OPTIONS: readonly number[];
+export const DESKTOP_THINK_BUDGET_SLIDER: Readonly<SliderSpec>;
+export const DESKTOP_TEMPERATURE_SLIDER: Readonly<SliderSpec>;
+export const LAST_LOADED_MODEL_STORAGE_KEY: string;
+export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY: string;
 export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMixPreset>>;
+
+export function clampThinkBudget(value: number): number;
+export function clampTemperature(value: number): number;
+export function extendThinkingBudget(current: number, mode?: ExtendThinkingMode): number;
+
+export function saveLastLoadedModel(
+  model: { path: string; name?: string; plePath?: string | null; format?: string; loadedAt?: string },
+  storage?: StorageLike
+): RememberedModelRecord | null;
+export function loadLastLoadedModel(storage?: StorageLike): RememberedModelRecord | null;
+export function clearLastLoadedModel(storage?: StorageLike): void;
+
+export function loadDesktopMixUiPrefs(storage?: StorageLike): DesktopMixUiPrefs;
+export function saveDesktopMixUiPrefs(
+  prefs: Partial<DesktopMixUiPrefs>,
+  storage?: StorageLike
+): DesktopMixUiPrefs | null;
+
+export function formatThinkingSpeedSummary(opts?: {
+  thinkingTokens?: number;
+  elapsedMs?: number;
+  prefillTokS?: number | null;
+  decodeTokS?: number | null;
+  truncated?: boolean;
+}): ThinkingSpeedSummary;
 
 export function resolveDesktopSafeCapMib(osProfile?: string): number;
 export function selectDesktopKvFormat(nCtx: number, requested?: string): DesktopKvFormat;

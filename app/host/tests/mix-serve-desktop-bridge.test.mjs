@@ -3,9 +3,33 @@ import assert from "node:assert/strict";
 
 import {
   buildDesktopMixRuntimeConfig,
+  clampTemperature,
+  clampThinkBudget,
+  clearLastLoadedModel,
   computeDesktopMixVramBudget,
+  extendThinkingBudget,
+  formatThinkingSpeedSummary,
+  loadDesktopMixUiPrefs,
+  loadLastLoadedModel,
+  saveDesktopMixUiPrefs,
+  saveLastLoadedModel,
   selectDesktopKvFormat,
 } from "../src/lib/mixServeDesktopBridge.mjs";
+
+function makeMockStorage() {
+  const map = new Map();
+  return {
+    getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      map.set(k, String(v));
+    },
+    removeItem(k) {
+      map.delete(k);
+    },
+  };
+}
 
 test("selectDesktopKvFormat rejects fp8 and auto-switches by context length", () => {
   assert.throws(() => selectDesktopKvFormat(32768, "fp8"), /forbidden/i);
@@ -47,4 +71,82 @@ test("buildDesktopMixRuntimeConfig enforces Dual-OS separation, 0-SSD, and MTP r
   assert.equal(winCode.thinkBudget, 1536);
   assert.equal(winCode.env.STRATA_HIP_SAFE_CAP_MIB, "14848");
   assert.equal(winCode.env.STRATA_HIP_GRAPH, "0");
+});
+
+test("slider clamping and 1-click extendThinkingBudget stay within safe bounds", () => {
+  assert.equal(clampThinkBudget(100), 256);
+  assert.equal(clampThinkBudget(770), 768);
+  assert.equal(clampThinkBudget(9999), 4096);
+
+  assert.equal(clampTemperature(-1), 0);
+  assert.equal(clampTemperature(0.62), 0.6);
+  assert.equal(clampTemperature(2.5), 1.2);
+
+  assert.equal(extendThinkingBudget(768, "step"), 1280);
+  assert.equal(extendThinkingBudget(768, "double"), 1536);
+  assert.equal(extendThinkingBudget(3840, "step"), 4096);
+  assert.equal(extendThinkingBudget(2560, "double"), 4096);
+});
+
+test("last-loaded model persistence saves, restores, and clears cleanly", () => {
+  const storage = makeMockStorage();
+  assert.equal(loadLastLoadedModel(storage), null);
+
+  const saved = saveLastLoadedModel(
+    {
+      path: "/mnt/k/Models/Qwen4-35B-A3B-mix-s.mix",
+      plePath: "/mnt/k/Models/Qwen4-35B-A3B-PLE-IQ4_NL.gguf",
+      format: "mix",
+    },
+    storage
+  );
+  assert.ok(saved);
+  assert.equal(saved.name, "Qwen4-35B-A3B-mix-s.mix");
+
+  const restored = loadLastLoadedModel(storage);
+  assert.equal(restored.path, "/mnt/k/Models/Qwen4-35B-A3B-mix-s.mix");
+  assert.equal(restored.plePath, "/mnt/k/Models/Qwen4-35B-A3B-PLE-IQ4_NL.gguf");
+  assert.equal(restored.format, "mix");
+
+  clearLastLoadedModel(storage);
+  assert.equal(loadLastLoadedModel(storage), null);
+});
+
+test("desktop UI prefs persist alwaysShowMixBar and slider values", () => {
+  const storage = makeMockStorage();
+  const initial = loadDesktopMixUiPrefs(storage);
+  assert.equal(initial.alwaysShowMixBar, false);
+  assert.equal(initial.presetId, "chat");
+
+  saveDesktopMixUiPrefs(
+    {
+      alwaysShowMixBar: true,
+      presetId: "code",
+      thinkBudget: 1536,
+      temperature: 0.25,
+      kvFormat: "int8",
+    },
+    storage
+  );
+
+  const loaded = loadDesktopMixUiPrefs(storage);
+  assert.equal(loaded.alwaysShowMixBar, true);
+  assert.equal(loaded.presetId, "code");
+  assert.equal(loaded.thinkBudget, 1536);
+  assert.equal(loaded.temperature, 0.25);
+  assert.equal(loaded.kvFormat, "int8");
+});
+
+test("formatThinkingSpeedSummary formats token count, elapsed time, and live speeds", () => {
+  const res = formatThinkingSpeedSummary({
+    thinkingTokens: 642,
+    elapsedMs: 4820,
+    prefillTokS: 1788.6,
+    decodeTokS: 136.15,
+    truncated: true,
+  });
+  assert.match(res.headerLabelJa, /642 tok/);
+  assert.match(res.headerLabelJa, /上限到達/);
+  assert.equal(res.speedBadge, "PP 1789 / TG 136.2 tok/s");
+  assert.equal(res.isTruncated, true);
 });
