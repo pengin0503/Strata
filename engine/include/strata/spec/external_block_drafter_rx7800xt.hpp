@@ -498,7 +498,14 @@ inline const char* default_env_lookup(const char* name) noexcept {
     if (name == nullptr) {
         return nullptr;
     }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     return std::getenv(name);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 }
 
 inline bool is_exact_opt_in_one(const char* value) noexcept {

@@ -69,7 +69,14 @@ enum class PolicyStatus : std::uint8_t {
 using EnvLookupFn = const char* (*)(const char*);
 
 inline const char* default_env_lookup(const char* name) noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     return name != nullptr ? std::getenv(name) : nullptr;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 }
 
 /// Strict opt-in parser: returns true ONLY when the env var equals exact "1".
@@ -129,7 +136,7 @@ inline double df2_default_conf(long long slots) noexcept {
 inline void pava_nondecreasing(const double* val, const double* wt, int n, double* out) noexcept {
     if (n <= 0 || val == nullptr || wt == nullptr || out == nullptr) return;
     constexpr int kStackCap = 32;
-    const int lim = std::min(n, kStackCap);
+    const int lim = (std::min)(n, kStackCap);
     double blk_v[kStackCap] = {};
     double blk_w[kStackCap] = {};
     int blk_c[kStackCap] = {};
@@ -279,7 +286,7 @@ public:
     }
 
     static double prior_tokens(int t) noexcept {
-        return 1.0 + kDraftPrior * static_cast<double>(std::max(1, t) - 1);
+        return 1.0 + kDraftPrior * static_cast<double>((std::max)(1, t) - 1);
     }
 
     bool cost_aware() const noexcept {
@@ -356,11 +363,11 @@ public:
         const PolicyStatus st = check_ready(req_topology);
         if (st != PolicyStatus::Ok) return st;
         if (probs == nullptr || t <= 1) return PolicyStatus::RejectedInvalidInput;
-        const int acc = std::max(0, accepted);
+        const int acc = (std::max)(0, accepted);
         dq_ok_ *= kDecay;
         dq_p_ *= kDecay;
         dq_n_ *= kDecay;
-        const int max_d = std::min(t - 1, kMaxT);
+        const int max_d = (std::min)(t - 1, kMaxT);
         for (int d = 0; d < max_d && d <= acc; ++d) {
             const double raw_p = static_cast<double>(probs[d]);
             const double pd = std::isfinite(raw_p) ? std::clamp(raw_p, 0.0, 1.0) : 0.0;
@@ -384,12 +391,12 @@ public:
         const PolicyStatus st = check_ready(req_topology);
         if (st != PolicyStatus::Ok) return st;
         if (probs == nullptr || t <= 1) return PolicyStatus::RejectedInvalidInput;
-        const int acc = std::max(0, accepted);
+        const int acc = (std::max)(0, accepted);
         df2_rounds_ += 1.0;
         df2_dq_ok_ *= kDecay;
         df2_dq_p_ *= kDecay;
         df2_dq_n_ *= kDecay;
-        const int max_d = std::min(t - 1, kMaxT);
+        const int max_d = (std::min)(t - 1, kMaxT);
         for (int d = 0; d < max_d && d <= acc; ++d) {
             const double raw_p = static_cast<double>(probs[d]);
             const double pd = std::isfinite(raw_p) ? std::clamp(raw_p, 0.0, 1.0) : 0.0;
@@ -421,7 +428,7 @@ public:
         const PolicyStatus st = check_ready(req_topology);
         if (st != PolicyStatus::Ok) return st;
         t = std::clamp(t, 1, kMaxT);
-        const int acc = std::max(0, accepted);
+        const int acc = (std::max)(0, accepted);
         const int d_steps = draft_steps >= 0 ? draft_steps : (t - 1);
         if (std::isfinite(round_ms) && round_ms > 0.0) {
             add_cost(t, round_ms, d_steps);
@@ -487,7 +494,7 @@ public:
         for (int u = 1; u <= kMaxT; ++u) {
             const std::size_t ui = static_cast<std::size_t>(u);
             if (cost_n_[b][ui] > 0.0) {
-                const double w = std::min(cost_n_[b][ui], 20.0);
+                const double w = (std::min)(cost_n_[b][ui], 20.0);
                 num += w * cost_[b][ui] * kShape[ti] / kShape[ui];
                 den += w;
             }
@@ -564,10 +571,10 @@ public:
 
         int cap_t = clamped_max_t;
         if (!fixed_ && fallback_conf >= 0.65 && clamped_max_t >= 2) {
-            const int ref_t = std::min(clamped_max_t, 4);
+            const int ref_t = (std::min)(clamped_max_t, 4);
             const double per_row_rel = (c[ref_t - 1] - c[0]) /
-                                       (static_cast<double>(ref_t - 1) * std::max(1e-3, c[0]));
-            if (per_row_rel >= 0.09) cap_t = std::min(cap_t, fb_t);
+                                       (static_cast<double>(ref_t - 1) * (std::max)(1e-3, c[0]));
+            if (per_row_rel >= 0.09) cap_t = (std::min)(cap_t, fb_t);
         }
 
         double e_arr[kMaxT] = {};
@@ -583,7 +590,7 @@ public:
             reach_t = t;
         }
 
-        const int anchor_t = std::min(fb_t, reach_t);
+        const int anchor_t = (std::min)(fb_t, reach_t);
         int best_t = anchor_t;
         double best_rate = (e_arr[anchor_t - 1] / c[anchor_t - 1]) * kBlockHysteresisFactor;
         for (int t = 1; t <= reach_t; ++t) {
@@ -648,12 +655,12 @@ private:
                     const std::size_t ti = static_cast<std::size_t>(t);
                     cost_[bi][ti] = cost_[oi][ti];
                     cost_steps_[bi][ti] = cost_steps_[oi][ti];
-                    cost_n_[bi][ti] = fixed_ ? cost_n_[oi][ti] : std::min(cost_n_[oi][ti], 1.0);
+                    cost_n_[bi][ti] = fixed_ ? cost_n_[oi][ti] : (std::min)(cost_n_[oi][ti], 1.0);
                     last_[bi][ti] = last_[oi][ti];
                     mono_cost_[bi][ti] = mono_cost_[oi][ti];
                 }
                 mono_[bi] = mono_[oi];
-                if (!fixed_) mono_[bi].n = std::min(mono_[oi].n, 1.0);
+                if (!fixed_) mono_[bi].n = (std::min)(mono_[oi].n, 1.0);
                 return;
             }
         }
@@ -663,7 +670,7 @@ private:
         if (fixed_) return;
         const std::size_t b = static_cast<std::size_t>(bk_);
         const std::size_t ti = static_cast<std::size_t>(t);
-        const double ds = static_cast<double>(std::max(0, draft_steps));
+        const double ds = static_cast<double>((std::max)(0, draft_steps));
         double w = 1.0;
         double sample_ms = round_ms;
         if (cost_aware() && cost_n_[b][ti] >= kProbes && round_ms > 3.0 * cost_[b][ti]) {
@@ -684,7 +691,7 @@ private:
         }
         const bool fast_init = cost_aware() || (draft_steps == 1 && mode_ != Mode::kOff);
         const double alpha =
-            fast_init ? std::max(kCostAlpha * w, w / (cost_n_[b][ti] + w)) : kCostAlpha;
+            fast_init ? (std::max)(kCostAlpha * w, w / (cost_n_[b][ti] + w)) : kCostAlpha;
         const bool has = cost_n_[b][ti] > 0.0;
         cost_[b][ti] = has ? (1.0 - alpha) * cost_[b][ti] + alpha * sample_ms : sample_ms;
         cost_steps_[b][ti] = has ? (1.0 - alpha) * cost_steps_[b][ti] + alpha * ds : ds;
@@ -695,7 +702,7 @@ private:
     void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms) noexcept {
         if (!mono_policy_ || fixed_ || !(round_ms > 0.0) || !std::isfinite(round_ms)) return;
         const int B = std::clamp(verify_rows, 1, kCopyMaxRows);
-        const int d = std::max(0, draft_steps);
+        const int d = (std::max)(0, draft_steps);
         const double phi = verify_phi(B);
         MonoCycleModel& m = mono_[static_cast<std::size_t>(b)];
         if (m.n <= 0.0) {
@@ -705,8 +712,8 @@ private:
                     ? (1.0 + 0.12 * static_cast<double>(d) + 0.09 * phi)
                     : (B <= kMaxT ? kShape[static_cast<std::size_t>(B)]
                                   : (kShape[kMaxT] + 0.35 * static_cast<double>(B - kMaxT)));
-            m.t_base = std::max(1e-3, round_ms / std::max(1.0, shape));
-            const double rem = std::max(0.0, round_ms - m.t_base);
+            m.t_base = (std::max)(1e-3, round_ms / (std::max)(1.0, shape));
+            const double rem = (std::max)(0.0, round_ms - m.t_base);
             const double denom = phi + 0.25 * static_cast<double>(d);
             if (denom > 0.0) {
                 m.t_verify = rem / denom;
@@ -721,14 +728,14 @@ private:
             const double pred = m.t_base + dd * m.t_draft + phi * m.t_verify;
             const double res = round_ms - pred;
             const double delta =
-                std::max(kMonoHuberFloorMs, kMonoHuberRel * std::max(1e-3, pred));
+                (std::max)(kMonoHuberFloorMs, kMonoHuberRel * (std::max)(1e-3, pred));
             const double clipped = std::clamp(res, -delta, delta);
             const double norm2 = 1.0 + dd * dd + phi * phi;
-            const double eta = std::max(0.06, 1.0 / (m.n + 2.0));
+            const double eta = (std::max)(0.06, 1.0 / (m.n + 2.0));
             const double step = eta * clipped / norm2;
-            m.t_base = std::max(1e-3, m.t_base + step);
-            m.t_draft = std::max(0.0, m.t_draft + step * dd);
-            m.t_verify = std::max(0.0, m.t_verify + step * phi);
+            m.t_base = (std::max)(1e-3, m.t_base + step);
+            m.t_draft = (std::max)(0.0, m.t_draft + step * dd);
+            m.t_verify = (std::max)(0.0, m.t_verify + step * phi);
             m.n += 1.0;
         }
         rebuild_mono_table(b);
@@ -747,7 +754,7 @@ private:
             const double nt = cost_n_[bi][ti];
             const double cw =
                 (nt > 0.0 && cost_[bi][ti] > 0.0) ? (nt / (nt + kMonoBlendPriorN)) : 0.0;
-            const double emp = std::max(
+            const double emp = (std::max)(
                 1e-3, cost_[bi][ti] + (target_steps - cost_steps_[bi][ti]) * m.t_draft);
             raw[t - 1] = cw > 0.0 ? ((1.0 - cw) * param + cw * emp) : param;
             wt[t - 1] = nt + kMonoBlendPriorN;
@@ -755,7 +762,7 @@ private:
         double mono_out[kMaxT] = {};
         pava_nondecreasing(raw, wt, kMaxT, mono_out);
         for (int t = 1; t <= kMaxT; ++t) {
-            mono_cost_[bi][static_cast<std::size_t>(t)] = std::max(1e-3, mono_out[t - 1]);
+            mono_cost_[bi][static_cast<std::size_t>(t)] = (std::max)(1e-3, mono_out[t - 1]);
         }
     }
 
@@ -766,11 +773,11 @@ private:
         if (fixed_ || !mono_policy_ || m.n <= 0.0) {
             for (int t = 1; t <= n; ++t) {
                 out_ms[t - 1] = cost_ms(t);
-                if (t > 1) out_ms[t - 1] = std::max(out_ms[t - 1], out_ms[t - 2]);
+                if (t > 1) out_ms[t - 1] = (std::max)(out_ms[t - 1], out_ms[t - 2]);
             }
             return;
         }
-        const double base_1 = std::max(1e-3, m.t_base + m.t_draft);
+        const double base_1 = (std::max)(1e-3, m.t_base + m.t_draft);
         const bool steep_verify = (m.t_verify / base_1) >= 0.14;
         double param_arr[kMaxT] = {};
         double raw[kMaxT] = {};
@@ -785,7 +792,7 @@ private:
             const bool has_emp = nt > 0.0 && cost_[b][ti] > 0.0;
             const double cw = has_emp ? (nt / (nt + kBlockBlendPriorN)) : 0.0;
             const double emp =
-                std::max(1e-3, cost_[b][ti] + (1.0 - cost_steps_[b][ti]) * m.t_draft);
+                (std::max)(1e-3, cost_[b][ti] + (1.0 - cost_steps_[b][ti]) * m.t_draft);
             if (has_emp) {
                 raw[t - 1] = (1.0 - cw) * param + cw * emp;
                 if (first_seen < 0) first_seen = t - 1;
@@ -794,12 +801,12 @@ private:
                 const double param_step = param - param_arr[last_seen];
                 const double linear_step =
                     (steep_verify && last_seen >= 1)
-                        ? (std::max(0.0, (raw[last_seen] - raw[first_seen]) /
+                        ? ((std::max)(0.0, (raw[last_seen] - raw[first_seen]) /
                                              static_cast<double>(
-                                                 std::max(1, last_seen - first_seen))) *
+                                                 (std::max)(1, last_seen - first_seen))) *
                            static_cast<double>(t - 1 - last_seen))
                         : 0.0;
-                raw[t - 1] = std::max(1e-3, raw[last_seen] + std::max(param_step, linear_step));
+                raw[t - 1] = (std::max)(1e-3, raw[last_seen] + (std::max)(param_step, linear_step));
             } else {
                 raw[t - 1] = param;
             }
@@ -807,13 +814,13 @@ private:
         }
         if (first_seen > 0) {
             for (int i = 0; i < first_seen; ++i) {
-                raw[i] = std::max(1e-3, raw[first_seen] - (param_arr[first_seen] - param_arr[i]));
+                raw[i] = (std::max)(1e-3, raw[first_seen] - (param_arr[first_seen] - param_arr[i]));
             }
         }
         double mono_out[kMaxT] = {};
         pava_nondecreasing(raw, wt, n, mono_out);
         for (int t = 1; t <= n; ++t) {
-            out_ms[t - 1] = std::max(1e-3, mono_out[t - 1]);
+            out_ms[t - 1] = (std::max)(1e-3, mono_out[t - 1]);
         }
     }
 
@@ -879,9 +886,9 @@ public:
     void set_enabled(bool on) noexcept { enabled_ = on; }
 
     static std::uint64_t kind_of(const std::int64_t* ids, std::int64_t n) noexcept {
-        std::uint64_t key = 1469598103934665603ull;
+        std::uint64_t key = 14695981039346656037ull;
         if (ids == nullptr || n <= 1) return key;
-        const std::int64_t lim = std::min<std::int64_t>(n, 33);
+        const std::int64_t lim = (std::min<std::int64_t>)(n, 33);
         for (std::int64_t i = 1; i < lim; ++i) {
             key = (key ^ static_cast<std::uint64_t>(ids[i])) * 1099511628211ull;
         }
@@ -984,7 +991,7 @@ public:
         probing_ = false;
         min_acc_ = (std::isfinite(min_acc) && min_acc > 0.0) ? std::clamp(min_acc, 0.25, 7.0)
                                                              : kDefaultMinAcc;
-        dfl_ema_ = start_df2 ? std::max(min_acc_ + 1.0, 3.0) : min_acc_ * 0.75;
+        dfl_ema_ = start_df2 ? (std::max)(min_acc_ + 1.0, 3.0) : min_acc_ * 0.75;
         warmup_ = start_df2 ? 2 : 0;
         gap_ = kBaseGap;
         mtp_steps_ = 0;
@@ -1003,7 +1010,7 @@ public:
 
     void observe_df2(int accepted) noexcept {
         if (!enabled_) return;
-        const double acc = static_cast<double>(std::max(0, accepted));
+        const double acc = static_cast<double>((std::max)(0, accepted));
         dfl_ema_ = 0.75 * dfl_ema_ + 0.25 * acc;
         if (probing_) {
             probing_ = false;
@@ -1015,7 +1022,7 @@ public:
                 ++stats_.switches_to_df2;
             } else {
                 using_df2_ = false;
-                gap_ = is_moe_ ? kBaseGap : std::min(kMaxGap, gap_ * 2);
+                gap_ = is_moe_ ? kBaseGap : (std::min)(kMaxGap, gap_ * 2);
             }
             return;
         }
