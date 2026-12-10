@@ -329,9 +329,10 @@ def validate_lut_data(
             f"arch_mismatch: expected '{expected_arch}', got '{data.get('arch')}'"
         )
 
-    if data.get("cu_count") != expected_cu_count:
+    cu_val = data.get("cu_count")
+    if isinstance(cu_val, bool) or cu_val != expected_cu_count:
         errors.append(
-            f"cu_count_mismatch: expected {expected_cu_count}, got {data.get('cu_count')}"
+            f"cu_count_mismatch: expected {expected_cu_count}, got {cu_val}"
         )
 
     shapes = data.get("shapes")
@@ -345,24 +346,26 @@ def validate_lut_data(
             for req in ("shape_id", "op_name", "kernel_family", "n", "k", "launch"):
                 if req not in entry:
                     errors.append(f"shapes[{idx}] missing '{req}'")
-            if isinstance(entry.get("n"), int) and entry["n"] <= 0:
-                errors.append(f"shapes[{idx}].n must be positive")
-            if isinstance(entry.get("k"), int) and entry["k"] <= 0:
-                errors.append(f"shapes[{idx}].k must be positive")
+            n_val = entry.get("n")
+            if "n" in entry and (isinstance(n_val, bool) or not isinstance(n_val, int) or n_val <= 0):
+                errors.append(f"shapes[{idx}].n must be a positive integer")
+            k_val = entry.get("k")
+            if "k" in entry and (isinstance(k_val, bool) or not isinstance(k_val, int) or k_val <= 0):
+                errors.append(f"shapes[{idx}].k must be a positive integer")
             launch = entry.get("launch")
             if isinstance(launch, dict):
                 nwarps = launch.get("nwarps")
                 rpb = launch.get("rows_per_block")
                 split_k = launch.get("split_k")
-                if nwarps not in VALID_NWARPS:
+                if isinstance(nwarps, bool) or nwarps not in VALID_NWARPS:
                     errors.append(
                         f"shapes[{idx}].launch.nwarps={nwarps} not in {VALID_NWARPS}"
                     )
-                if rpb not in VALID_ROWS_PER_BLOCK:
+                if isinstance(rpb, bool) or rpb not in VALID_ROWS_PER_BLOCK:
                     errors.append(
                         f"shapes[{idx}].launch.rows_per_block={rpb} not in {VALID_ROWS_PER_BLOCK}"
                     )
-                if split_k not in VALID_SPLIT_K:
+                if isinstance(split_k, bool) or split_k not in VALID_SPLIT_K:
                     errors.append(
                         f"shapes[{idx}].launch.split_k={split_k} not in {VALID_SPLIT_K}"
                     )
@@ -427,7 +430,10 @@ def load_runtime_lut(
     if isinstance(data.get("defaults"), dict):
         for key in DEFAULT_LAUNCH:
             if key in data["defaults"]:
-                defaults[key] = int(data["defaults"][key])
+                val = data["defaults"][key]
+                if isinstance(val, bool) or not isinstance(val, int):
+                    return _fallback(f"invalid_default: defaults.{key}={val!r}")
+                defaults[key] = val
 
     return RuntimeLUTResult(
         loaded=True,
@@ -527,6 +533,10 @@ def plan_mix_s_budget(
     runtime_scratch_mib: float = 512.0,
 ) -> ModelBudgetPlan:
     """Compute VRAM/RAM placement and 0-SSD status for Qwen4-35B-A3B-mix-s."""
+    _require_finite_nonneg("vram_core_gib", vram_core_gib)
+    _require_finite_nonneg("ram_ple_gib", ram_ple_gib)
+    _require_finite_nonneg("context_k", context_k)
+    _require_finite_nonneg("runtime_scratch_mib", runtime_scratch_mib)
     profile = _get_os_profile(os_profile_name)
     vram_weights_mib = round(vram_core_gib * MIB_PER_GIB, 2)
     kv_mib = round(context_k * KV_K8V4_MIB_PER_1K, 2)
@@ -592,6 +602,8 @@ def plan_qwen4_flash_budget(
         `PRAGMATIC_RELAXATION` (NVMe streaming fallback allowed).
       - `42.0 < total_model_gib <= 44.0 GiB`: borderline; depends on OS RAM/VRAM reserve.
     """
+    _require_finite_nonneg("total_model_gib", total_model_gib)
+    _require_finite_nonneg("kv_and_runtime_mib", kv_and_runtime_mib)
     profile = _get_os_profile(os_profile_name)
     vram_avail_for_weights_mib = max(0.0, profile.vram_safe_mib - kv_and_runtime_mib)
     vram_avail_for_weights_gib = vram_avail_for_weights_mib / MIB_PER_GIB
@@ -669,6 +681,8 @@ def plan_dense_27b_budget(
       - Larger quants (e.g., `Q4_K_M` ~16.0 GiB) exceed safe VRAM cap -> spills
         layers to DDR5 RAM (`spill_warning=True`), severely hurting dense tok/s.
     """
+    _require_finite_nonneg("weights_gib", weights_gib)
+    _require_finite_nonneg("kv_and_runtime_mib", kv_and_runtime_mib)
     profile = _get_os_profile(os_profile_name)
     weights_mib = round(weights_gib * MIB_PER_GIB, 2)
     vram_avail_for_weights_mib = max(0.0, profile.vram_safe_mib - kv_and_runtime_mib)
@@ -727,6 +741,15 @@ def build_full_budget_matrix() -> list[ModelBudgetPlan]:
         plans.append(plan_dense_27b_budget(os_name, weights_gib=12.2, quant_label="IQ3_M"))
         plans.append(plan_dense_27b_budget(os_name, weights_gib=16.0, quant_label="Q4_K_M"))
     return plans
+
+
+def _require_finite_nonneg(name: str, value: float | int) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return f
 
 
 def _get_os_profile(name: str) -> OSProfile:

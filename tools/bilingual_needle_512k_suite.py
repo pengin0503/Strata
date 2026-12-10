@@ -344,14 +344,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         smoke=args.smoke,
     )
 
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(bundle.prompt, encoding="utf-8")
+    try:
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(bundle.prompt, encoding="utf-8")
 
-    if args.verify_file is not None:
-        response_text = args.verify_file.read_text(encoding="utf-8")
-    else:
-        response_text = build_oracle_response(bundle.needles)
+        if args.verify_file is not None:
+            response_text = args.verify_file.read_text(encoding="utf-8")
+        else:
+            response_text = build_oracle_response(bundle.needles)
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     verification = verify_response(response_text, bundle.needles)
     summary = {

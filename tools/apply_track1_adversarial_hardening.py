@@ -124,7 +124,8 @@ def is_n4_kernel_opt_in(env: Optional[Mapping[str, str]] = None) -> bool:
 
 
 _N4_DISPATCH_IF_RE = re.compile(
-    r"(?P<indent>[ \t]*)if\s*\(\s*N\s*==\s*4(?P<extra>\s*&&[^)]*)?\)"
+    r"(?P<prefix>^[ \t]*if\s*\(\s*N\s*==\s*4)(?=[ \t\r\n]*(?:\)|&&))",
+    re.MULTILINE,
 )
 
 
@@ -160,9 +161,8 @@ def patch_mix_mad1_n4_guard(text: str) -> tuple[str, bool, str]:
             "anchor missing: `if (N == 4)` dispatch preceding mix_bf16_gemm_n4_kernel not found",
         )
 
-    indent = target_match.group("indent")
-    extra = target_match.group("extra") or ""
-    replacement_if = f"{indent}if (N == 4 && strata_mix_n4_opt_in_enabled(){extra})"
+    prefix = target_match.group("prefix")
+    replacement_if = f"{prefix} && strata_mix_n4_opt_in_enabled()"
     updated = (
         text[: target_match.start()]
         + replacement_if
@@ -205,7 +205,7 @@ def choose_safe_prefill_chunk(
     else `32` (with an explicit warning in all fallback cases, noting OOM risk
     if even `ws_fn(32)` exceeds `headroom_bytes`).
     """
-    if headroom_bytes < 0:
+    if isinstance(headroom_bytes, bool) or headroom_bytes < 0:
         raise ValueError("headroom_bytes must be non-negative")
 
     ws_128 = ws_fn(128)
@@ -240,7 +240,8 @@ def choose_safe_prefill_chunk(
 
 
 _AVALON_ANCHOR_RE = re.compile(
-    r"(?P<indent>[ \t]*)(?P<stmt>(?:int\s+)?prefill_chunk\s*=\s*128\s*;)"
+    r"(?P<indent>^[ \t]*)(?P<stmt>(?:int\s+)?prefill_chunk\s*=\s*128\s*;)",
+    re.MULTILINE,
 )
 
 
@@ -305,19 +306,24 @@ def patch_mix_main_avalon_guard(text: str) -> tuple[str, bool, str]:
 # (c) Build flag verifier / injector (-march=znver5 & -Wl,--enable-new-dtags)
 # ---------------------------------------------------------------------------
 
+def _strip_hash_comments(text: str) -> str:
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
 def verify_build_flags(text: str) -> dict[str, object]:
     """Verify required Zen 5 AVX-512 and DT_RUNPATH flags in a build file."""
+    active_text = _strip_hash_comments(text)
     has_znver5 = bool(
-        re.search(r"(?:^|[\s\"'(;])-march=znver5(?:$|[\s\"');])", text, re.MULTILINE)
+        re.search(r"(?:^|[\s\"'(;])-march=znver5(?:$|[\s\"');])", active_text, re.MULTILINE)
     )
     has_new_dtags = bool(
         re.search(
             r"(?:^|[\s\"'(;])-Wl,--enable-new-dtags(?:$|[\s\"');])",
-            text,
+            active_text,
             re.MULTILINE,
         )
     )
-    has_disable_new_dtags = "--disable-new-dtags" in text
+    has_disable_new_dtags = "--disable-new-dtags" in active_text
     missing: list[str] = []
     if not has_znver5:
         missing.append("-march=znver5")
@@ -332,7 +338,7 @@ def verify_build_flags(text: str) -> dict[str, object]:
     }
 
 
-_CMAKE_ANCHOR_RE = re.compile(r"^[ \t]*project\s*\([^)]*\)[ \t]*\n?", re.MULTILINE)
+_CMAKE_ANCHOR_RE = re.compile(r"^[ \t]*project\s*\((?:[^()]|\([^()]*\))*\)[ \t]*\n?", re.MULTILINE)
 _MAKE_ANCHOR_RE = re.compile(r"^[ \t]*(?:CXXFLAGS|LDFLAGS)\s*[:+?]?=.*\n?", re.MULTILINE)
 
 

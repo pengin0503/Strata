@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sqlite3
 import sys
 from pathlib import Path
@@ -81,20 +82,24 @@ def _is_hip_sync(name: str) -> bool:
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
-        return float(val)
+        f = float(val)
     except (TypeError, ValueError):
         return default
+    return f if math.isfinite(f) else default
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
-        return int(float(val))
-    except (TypeError, ValueError):
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -126,7 +131,14 @@ def _load_string_map(conn: sqlite3.Connection) -> Dict[int, str]:
             val_col = _pick_col(cols, ("string", "value", "name"))
             if id_col and val_col:
                 cur = conn.execute(f"SELECT {id_col}, {val_col} FROM {tbl}")
-                return {int(r[0]): str(r[1]) for r in cur.fetchall() if r[0] is not None}
+                out: Dict[int, str] = {}
+                for r in cur.fetchall():
+                    if r[0] is not None:
+                        try:
+                            out[int(r[0])] = str(r[1])
+                        except (TypeError, ValueError):
+                            continue
+                return out
     return {}
 
 
@@ -188,7 +200,8 @@ def _extract_from_sqlite(
                     rec = dict(zip(keys, row))
                     kname = rec.get("name")
                     if not kname and rec.get("name_id") is not None:
-                        kname = str_map.get(int(rec["name_id"]), f"kernel_{rec['name_id']}")
+                        nid = _safe_int(rec["name_id"], -1)
+                        kname = str_map.get(nid, f"kernel_{rec['name_id']}")
                     kname = str(kname or "unknown_kernel")
                     start_ns = _safe_int(rec.get("start"), 0)
                     end_ns = _safe_int(rec.get("end"), 0)
@@ -230,7 +243,11 @@ def _extract_from_sqlite(
                         iname = _pick_col(icols, ("name", "counter_name", "symbol"))
                         if iid and iname:
                             for r in conn.execute(f"SELECT {iid}, {iname} FROM {info_tbl}"):
-                                pmc_info_map[int(r[0])] = str(r[1])
+                                if r[0] is not None:
+                                    try:
+                                        pmc_info_map[int(r[0])] = str(r[1])
+                                    except (TypeError, ValueError):
+                                        continue
                             break
 
                 sel = [cname_col or cname_id_col, val_col]
@@ -238,7 +255,12 @@ def _extract_from_sqlite(
                     if cname_col:
                         cname = str(r[0])
                     else:
-                        cid = int(r[0])
+                        if r[0] is None:
+                            continue
+                        try:
+                            cid = int(r[0])
+                        except (TypeError, ValueError):
+                            continue
                         cname = pmc_info_map.get(cid) or str_map.get(cid, "")
                     cname_up = cname.strip().upper()
                     if cname_up in pmc_totals:
@@ -279,7 +301,7 @@ def _extract_from_sqlite(
                     rec = dict(zip(keys, row))
                     aname = rec.get("name")
                     if not aname and rec.get("name_id") is not None:
-                        aname = str_map.get(int(rec["name_id"]), "")
+                        aname = str_map.get(_safe_int(rec["name_id"], -1), "")
                     aname = str(aname or "")
                     if _is_hip_launch(aname):
                         hip_launches += 1
@@ -425,21 +447,23 @@ def _truncate_name(name: str, max_len: int) -> str:
 
 def _enforce_budget(payload: Dict[str, Any], max_chars: int = MAX_JSON_CHARS) -> str:
     """Serialize payload compactly and guarantee length <= max_chars."""
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(serialized) <= max_chars:
         return serialized
 
     # Progressively tighten top-3 kernel names if mangled C++ names exceed budget
-    for cap in (96, 64, 48, 32, 20):
+    for cap in (96, 64, 48, 32, 20, 12, 8):
         for k in payload.get("top3_kernels", []):
             k["name"] = _truncate_name(str(k.get("name", "")), cap)
-        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(serialized) <= max_chars:
             return serialized
 
-    # Final fallback: drop optional fields if still over budget
+    # Final fallback: drop optional fields and trim warnings if still over budget
     payload.pop("target_gpu", None)
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(payload.get("warnings"), list):
+        payload["warnings"] = [_truncate_name(str(w), 64) for w in payload["warnings"][:2]]
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(serialized) > max_chars:
         raise ValueError(
             f"Compact summary exceeds {max_chars} char budget ({len(serialized)} chars)"
@@ -470,9 +494,14 @@ def summarize_rocpd(
     pmc: Dict[str, float] = extracted["pmc_totals"]
     hip_launches: int = extracted["hip_launches"]
     hip_sync_ns: int = extracted["hip_sync_ns"]
-    effective_tokens = tokens or extracted.get("db_tokens") or 1
-    if effective_tokens <= 0:
-        raise ValueError("tokens must be a positive integer")
+    if tokens is not None:
+        if isinstance(tokens, bool) or tokens <= 0:
+            raise ValueError("tokens must be a positive integer")
+        effective_tokens = tokens
+    else:
+        effective_tokens = extracted.get("db_tokens") or 1
+        if effective_tokens <= 0:
+            raise ValueError("tokens must be a positive integer")
 
     # Aggregate kernels by name
     agg: Dict[str, Dict[str, Any]] = {}
@@ -614,11 +643,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    out = summarize_rocpd_json(
-        args.input_path,
-        tokens=args.tokens,
-        hip_csv_path=args.hip_csv,
-    )
+    try:
+        out = summarize_rocpd_json(
+            args.input_path,
+            tokens=args.tokens,
+            hip_csv_path=args.hip_csv,
+        )
+    except (FileNotFoundError, sqlite3.DatabaseError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     print(out)
     return 0
 

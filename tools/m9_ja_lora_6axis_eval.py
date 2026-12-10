@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -286,12 +287,17 @@ def detect_think_loop(text: str) -> bool:
 
 
 def _enforce_budget(payload: Dict[str, Any], max_chars: int = MAX_JSON_CHARS) -> str:
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(serialized) <= max_chars:
         return serialized
     if "adapter" in payload and isinstance(payload["adapter"], str):
         payload["adapter"] = payload["adapter"][:32]
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(serialized) <= max_chars:
+        return serialized
+    if "fail_reasons" in payload and isinstance(payload["fail_reasons"], list):
+        payload["fail_reasons"] = [str(r)[:32] for r in payload["fail_reasons"][:4]]
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(serialized) > max_chars:
         raise ValueError(
             f"M9 compact output exceeds {max_chars} char budget ({len(serialized)} chars)"
@@ -323,9 +329,12 @@ def evaluate_m9_lora(
     evaluated = 0
     missing_ids: List[str] = []
 
+    if not isinstance(responses, dict):
+        raise ValueError("responses must be a mapping of prompt_id -> response text")
+
     for item in EVAL_DATASET:
         pid = item["id"]
-        if pid not in responses:
+        if pid not in responses or responses[pid] is None:
             missing_ids.append(pid)
             continue
         evaluated += 1
@@ -354,12 +363,20 @@ def evaluate_m9_lora(
     json_parse_pct = (
         round(100.0 * json_ok / float(json_total), 2) if json_total > 0 else 0.0
     )
-    tok_s_gate_pass = throughput_tok_s >= THROUGHPUT_GATE_TOK_S
+    tok_s_valid = (
+        not isinstance(throughput_tok_s, bool)
+        and isinstance(throughput_tok_s, (int, float))
+        and math.isfinite(float(throughput_tok_s))
+        and float(throughput_tok_s) >= 0.0
+    )
+    tok_s_gate_pass = tok_s_valid and float(throughput_tok_s) >= THROUGHPUT_GATE_TOK_S
 
     fail_reasons: List[str] = []
     if missing_ids:
         fail_reasons.append(f"missing_prompts:{len(missing_ids)}")
-    if not tok_s_gate_pass:
+    if not tok_s_valid:
+        fail_reasons.append("invalid_tok_s")
+    elif not tok_s_gate_pass:
         fail_reasons.append(f"tok_s<{THROUGHPUT_GATE_TOK_S:g}")
     if leakage_per_1k > max_leakage_per_1k:
         fail_reasons.append(f"leakage>{max_leakage_per_1k:g}")
@@ -380,7 +397,7 @@ def evaluate_m9_lora(
             "leakage_per_1k_ja_chars": leakage_per_1k,
             "json_parse_rate_pct": json_parse_pct,
             "think_loop_incidents": think_loops,
-            "throughput_tok_s": round(float(throughput_tok_s), 2),
+            "throughput_tok_s": round(float(throughput_tok_s), 2) if tok_s_valid else None,
         },
         "gates": {
             "tok_s_ge_100": tok_s_gate_pass,
@@ -452,19 +469,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("Error: --responses <path.json> or --dump-dataset is required", file=sys.stderr)
         return 2
 
-    data = json.loads(Path(args.responses).read_text(encoding="utf-8"))
-    responses = data.get("responses", data)
-    tok_s = args.tok_s if args.tok_s is not None else float(data.get("throughput_tok_s", 0.0))
-    if args.adapters is not None:
-        adapters = [a.strip() for a in args.adapters.split(",") if a.strip()]
-    else:
-        adapters = list(data.get("adapters", []))
+    try:
+        data = json.loads(Path(args.responses).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Responses JSON root must be an object")
+        responses = data.get("responses", data)
+        if not isinstance(responses, dict):
+            raise ValueError("'responses' must be a JSON object")
+        raw_tok = args.tok_s if args.tok_s is not None else data.get("throughput_tok_s", 0.0)
+        tok_s = float(raw_tok)
+        if args.adapters is not None:
+            adapters = [a.strip() for a in args.adapters.split(",") if a.strip()]
+        else:
+            raw_adapters = data.get("adapters", [])
+            if not isinstance(raw_adapters, list):
+                raise ValueError("'adapters' must be a JSON list")
+            adapters = [str(a) for a in raw_adapters if a is not None]
 
-    out = evaluate_m9_lora_json(
-        responses,
-        throughput_tok_s=tok_s,
-        adapters=adapters,
-    )
+        out = evaluate_m9_lora_json(
+            responses,
+            throughput_tok_s=tok_s,
+            adapters=adapters,
+        )
+    except (OSError, json.JSONDecodeError, ValueError, TypeError, NoStackingViolationError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     print(out)
     return 0
 
