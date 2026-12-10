@@ -17,6 +17,82 @@ const DESKTOP_KV_MIB_PER_1K = Object.freeze({
 
 export const DESKTOP_KV_OPTIONS = Object.freeze(["auto", "fp16", "int8", "k8v4"]);
 
+export const DESKTOP_TRACK14_SAMPLER_PRESETS = Object.freeze([
+  "exact_greedy",
+  "code_json",
+  "ja_chat",
+  "think_reasoning",
+]);
+
+export const DESKTOP_TRACK14_YARN_TARGET_CTX_OPTIONS = Object.freeze([
+  262144,
+  524288,
+  1048576,
+]);
+
+export const DEFAULT_TRACK14_OPT_IN = Object.freeze({
+  enableLosslessSampler: false,
+  enableCompositeDrafter: false,
+  enableQualityGuards: false,
+  enableJsonGrammarMask: false,
+  enableServeSession: false,
+  enableYarnLeansparse: false,
+  samplerPreset: null,
+  yarnTargetCtx: null,
+});
+
+export function normalizeTrack14OptIn(raw, { strict = false } = {}) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  if (obj.treeVerify === true || obj.tree_verify === true) {
+    throw new Error(
+      "Tree-Verify is strictly rejected for 30-layer GDN (61.4 MiB state; Linear-Only guard)."
+    );
+  }
+  let samplerPreset = null;
+  const rawPreset = obj.samplerPreset ?? obj.sampler_preset ?? null;
+  if (rawPreset !== null && rawPreset !== undefined && String(rawPreset).trim() !== "") {
+    const clean = String(rawPreset).trim();
+    if (DESKTOP_TRACK14_SAMPLER_PRESETS.includes(clean)) {
+      samplerPreset = clean;
+    } else if (strict) {
+      throw new Error(`Unsupported Track 1-4 sampler preset: ${rawPreset}`);
+    }
+  }
+  let yarnTargetCtx = null;
+  const rawYarn = obj.yarnTargetCtx ?? obj.yarn_target_ctx ?? null;
+  if (rawYarn !== null && rawYarn !== undefined && rawYarn !== "") {
+    const n = Number(rawYarn);
+    if (Number.isInteger(n) && DESKTOP_TRACK14_YARN_TARGET_CTX_OPTIONS.includes(n)) {
+      yarnTargetCtx = n;
+    } else if (strict) {
+      throw new Error(
+        `Unsupported Track 1-4 YaRN target context: ${rawYarn} (expected 262144, 524288, or 1048576)`
+      );
+    }
+  }
+  return {
+    enableLosslessSampler: Boolean(obj.enableLosslessSampler ?? obj.enable_lossless_sampler),
+    enableCompositeDrafter: Boolean(obj.enableCompositeDrafter ?? obj.enable_composite_drafter),
+    enableQualityGuards: Boolean(obj.enableQualityGuards ?? obj.enable_quality_guards),
+    enableJsonGrammarMask: Boolean(obj.enableJsonGrammarMask ?? obj.enable_json_grammar_mask),
+    enableServeSession: Boolean(obj.enableServeSession ?? obj.enable_serve_session),
+    enableYarnLeansparse: Boolean(obj.enableYarnLeansparse ?? obj.enable_yarn_leansparse),
+    samplerPreset,
+    yarnTargetCtx,
+  };
+}
+
+function anyTrack14Enabled(t14) {
+  return Boolean(
+    t14.enableLosslessSampler ||
+      t14.enableCompositeDrafter ||
+      t14.enableQualityGuards ||
+      t14.enableJsonGrammarMask ||
+      t14.enableServeSession ||
+      t14.enableYarnLeansparse
+  );
+}
+
 export const DESKTOP_THINK_BUDGET_SLIDER = Object.freeze({
   min: 256,
   max: 4096,
@@ -207,6 +283,7 @@ function normalizeDesktopMixUiPrefs(raw) {
       ? clampTemperature(obj.temperature)
       : undefined,
     kvFormat,
+    track14: normalizeTrack14OptIn(obj.track14, { strict: false }),
   };
 }
 
@@ -344,6 +421,7 @@ export function buildDesktopMixRuntimeConfig({
   thinkBudget,
   temperature,
   frspecProfile,
+  track14,
 } = {}) {
   const preset = Object.prototype.hasOwnProperty.call(DESKTOP_MIX_PRESETS, presetId)
     ? DESKTOP_MIX_PRESETS[presetId]
@@ -385,6 +463,43 @@ export function buildDesktopMixRuntimeConfig({
     env.STRATA_MTP_FRSPEC_48K = "1";
   }
 
+  const normalizedTrack14 = normalizeTrack14OptIn(track14, { strict: true });
+  const track14Argv = [];
+  if (anyTrack14Enabled(normalizedTrack14)) {
+    env.STRATA_MIX_TREE_VERIFY = "0";
+    if (normalizedTrack14.enableLosslessSampler) {
+      track14Argv.push("--track14-lossless-sampler");
+      env.STRATA_MIX_ENABLE_LOSSLESS_SAMPLER = "1";
+    }
+    if (normalizedTrack14.enableCompositeDrafter) {
+      track14Argv.push("--track14-composite-drafter");
+      env.STRATA_MIX_ENABLE_COMPOSITE_DRAFTER = "1";
+    }
+    if (normalizedTrack14.enableQualityGuards) {
+      track14Argv.push("--track14-quality-guards");
+      env.STRATA_MIX_ENABLE_QUALITY_GUARDS = "1";
+    }
+    if (normalizedTrack14.enableJsonGrammarMask) {
+      track14Argv.push("--track14-json-mask");
+      env.STRATA_MIX_ENABLE_JSON_MASK = "1";
+    }
+    if (normalizedTrack14.enableServeSession) {
+      track14Argv.push("--track14-serve-session");
+      env.STRATA_MIX_ENABLE_SERVE_SESSION = "1";
+    }
+    if (normalizedTrack14.enableYarnLeansparse) {
+      track14Argv.push("--track14-yarn-leansparse");
+      env.STRATA_MIX_ENABLE_YARN_LEANSPARSE = "1";
+      if (normalizedTrack14.yarnTargetCtx !== null) {
+        track14Argv.push("--track14-yarn-target-ctx", String(normalizedTrack14.yarnTargetCtx));
+        env.STRATA_MIX_YARN_TARGET_CTX = String(normalizedTrack14.yarnTargetCtx);
+      }
+    }
+    if (normalizedTrack14.samplerPreset !== null) {
+      env.STRATA_MIX_SAMPLER_PRESET = normalizedTrack14.samplerPreset;
+    }
+  }
+
   return {
     presetId: preset.id,
     labelJa: preset.labelJa,
@@ -396,6 +511,8 @@ export function buildDesktopMixRuntimeConfig({
     budget,
     env,
     unsetEnv: ["STRATA_DRIVE_TEMP"],
+    track14: normalizedTrack14,
+    track14Argv,
     summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk} | 0-SSD`,
   };
 }

@@ -8,6 +8,7 @@ import {
   DESKTOP_MIX_PRESETS,
   DESKTOP_TEMPERATURE_SLIDER,
   DESKTOP_THINK_BUDGET_SLIDER,
+  DESKTOP_TRACK14_YARN_TARGET_CTX_OPTIONS,
   extendThinkingBudget,
   loadDesktopMixUiPrefs,
   loadLastLoadedModel,
@@ -17,6 +18,8 @@ import {
   type DesktopMixRuntimeConfig,
   type DesktopOsProfileId,
   type RememberedModelRecord,
+  type Track14OptInConfig,
+  type Track14YarnTargetCtx,
 } from "../../lib/mixServeDesktopBridge.mjs";
 
 export interface Rx7800XtMixBarToggleButtonProps {
@@ -113,6 +116,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const [thinkBudget, setThinkBudget] = useState<number | undefined>(savedPrefs.thinkBudget);
   const [temperature, setTemperature] = useState<number | undefined>(savedPrefs.temperature);
   const [kvFormat, setKvFormat] = useState<DesktopKvRequest>(savedPrefs.kvFormat);
+  const [track14, setTrack14] = useState<Track14OptInConfig>(savedPrefs.track14);
   const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(
     savedPrefs.alwaysShowMixBar
   );
@@ -130,8 +134,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         thinkBudget,
         temperature,
         kvFormat,
+        track14,
       }),
-    [presetId, osProfile, thinkBudget, temperature, kvFormat]
+    [presetId, osProfile, thinkBudget, temperature, kvFormat, track14]
   );
 
   useEffect(() => {
@@ -141,8 +146,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       thinkBudget,
       temperature,
       kvFormat,
+      track14,
     });
-  }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat]);
+  }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat, track14]);
 
   useEffect(() => {
     setRememberedModel(loadLastLoadedModel());
@@ -382,6 +388,70 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           {config.summaryBadgeJa}
         </span>
       </div>
+
+      {/* Row 4: Collapsible Track 1-4 Opt-In flags (strictly default OFF) */}
+      <details data-testid="rx7800xt-track14-optin-panel" style={{ fontSize: 11, opacity: 0.92 }}>
+        <summary style={{ cursor: "pointer", userSelect: "none" }}>
+          Track 1–4 Opt-In（既定 OFF・Linear-Only）
+          {config.track14Argv.length > 0 ? ` [${config.track14Argv.length}有効]` : ""}
+        </summary>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingTop: 6 }}>
+          {(
+            [
+              ["enableLosslessSampler", "Lossless Sampler"],
+              ["enableCompositeDrafter", "Composite Drafter (Linear)"],
+              ["enableQualityGuards", "Quality Guards"],
+              ["enableJsonGrammarMask", "JSON Mask"],
+              ["enableServeSession", "Serve Session"],
+              ["enableYarnLeansparse", "YaRN + LeanSparse"],
+            ] as const
+          ).map(([key, label]) => (
+            <label key={key} style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                data-testid={`rx7800xt-track14-${key}`}
+                checked={Boolean(track14[key])}
+                onChange={(e) => {
+                  hasUserInteractedRef.current = true;
+                  const checked = e.target.checked;
+                  setTrack14((prev) => ({
+                    ...prev,
+                    [key]: checked,
+                    ...(key === "enableYarnLeansparse" && checked && prev.yarnTargetCtx === null
+                      ? { yarnTargetCtx: 524288 as Track14YarnTargetCtx }
+                      : {}),
+                  }));
+                }}
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+          {track14.enableYarnLeansparse && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <span>YaRN Ctx</span>
+              <select
+                aria-label="YaRN Target Context"
+                data-testid="rx7800xt-track14-yarn-ctx"
+                value={track14.yarnTargetCtx ?? 524288}
+                onChange={(e) => {
+                  hasUserInteractedRef.current = true;
+                  setTrack14((prev) => ({
+                    ...prev,
+                    yarnTargetCtx: Number(e.target.value) as Track14YarnTargetCtx,
+                  }));
+                }}
+                style={{ fontSize: 11, borderRadius: 4, padding: "1px 4px" }}
+              >
+                {DESKTOP_TRACK14_YARN_TARGET_CTX_OPTIONS.map((ctx) => (
+                  <option key={ctx} value={ctx}>
+                    {ctx === 262144 ? "256K" : ctx === 524288 ? "512K" : "1M"}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+      </details>
     </div>
   );
 };

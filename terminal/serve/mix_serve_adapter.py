@@ -36,6 +36,14 @@ KV_MIB_PER_1K: Dict[str, float] = {
 
 VALID_FRSPEC_PROFILES = ("default", "48k-ja", "ja", "balanced")
 
+VALID_TRACK14_SAMPLER_PRESETS: Tuple[str, ...] = (
+    "exact_greedy",
+    "code_json",
+    "ja_chat",
+    "think_reasoning",
+)
+VALID_TRACK14_YARN_TARGET_CTX: Tuple[int, ...] = (262144, 524288, 1048576)
+
 # Measured Qwen4-35B-A3B-mix-s resident weights (12.437 GiB) + fixed runtime/state (~0.44 GiB).
 MIX_S_BASE_WEIGHTS_MIB: float = 12.437 * 1024.0
 MIX_S_RUNTIME_FIXED_MIB: float = 0.44 * 1024.0
@@ -54,6 +62,33 @@ class MixServeBudget:
     resident_mib: float
     estimated_peak_mib: float
     fits_with_margin: bool
+
+
+@dataclass(frozen=True)
+class Track14OptInConfig:
+    """Strictly opt-in (default OFF) Track 1-4 runtime flags matching mix_main.cpp."""
+
+    enable_lossless_sampler: bool = False
+    enable_composite_drafter: bool = False
+    enable_quality_guards: bool = False
+    enable_json_grammar_mask: bool = False
+    enable_serve_session: bool = False
+    enable_yarn_leansparse: bool = False
+    sampler_preset: Optional[str] = None
+    yarn_target_ctx: Optional[int] = None
+    tree_verify: bool = False
+
+    def any_enabled(self) -> bool:
+        return any(
+            (
+                self.enable_lossless_sampler,
+                self.enable_composite_drafter,
+                self.enable_quality_guards,
+                self.enable_json_grammar_mask,
+                self.enable_serve_session,
+                self.enable_yarn_leansparse,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -151,6 +186,7 @@ def build_mix_serve_plan(
     requested_prefill_chunk: int = 2048,
     use_hip_graph: bool = True,
     base_env: Optional[Mapping[str, str]] = None,
+    track14: Optional[Track14OptInConfig] = None,
 ) -> MixServeLaunchPlan:
     """Build ``strata-mix --serve`` argv and sanitized environment variables."""
     if frspec_profile not in VALID_FRSPEC_PROFILES:
@@ -183,6 +219,10 @@ def build_mix_serve_plan(
         for k, v in base_env.items():
             if k != "STRATA_DRIVE_TEMP":
                 env[k] = v
+    if str(env.get("STRATA_MIX_TREE_VERIFY", "")).strip().lower() in ("1", "true", "yes", "on"):
+        raise ValueError(
+            "Tree-Verify is strictly rejected for 30-layer GDN (61.4 MiB state; Linear-Only guard)."
+        )
 
     # Hard safety & precision invariants.
     env["STRATA_HC_Q8"] = "0"
@@ -205,6 +245,47 @@ def build_mix_serve_plan(
         env["STRATA_MTP_REJECTION_SAMPLING"] = "1"
     else:
         env["STRATA_MTP_REJECTION_SAMPLING"] = "0"
+
+    # Track 1-4 strictly opt-in flags (default OFF -> zero extra argv/env emitted).
+    if track14 is not None:
+        if track14.tree_verify:
+            raise ValueError(
+                "Tree-Verify is strictly rejected for 30-layer GDN (61.4 MiB state; Linear-Only guard)."
+            )
+        if track14.sampler_preset is not None and track14.sampler_preset not in VALID_TRACK14_SAMPLER_PRESETS:
+            raise ValueError(
+                f"Unsupported Track 1-4 sampler preset: {track14.sampler_preset!r}"
+            )
+        if track14.yarn_target_ctx is not None and track14.yarn_target_ctx not in VALID_TRACK14_YARN_TARGET_CTX:
+            raise ValueError(
+                f"Unsupported Track 1-4 YaRN target context: {track14.yarn_target_ctx!r} "
+                f"(expected one of {VALID_TRACK14_YARN_TARGET_CTX})"
+            )
+        if track14.any_enabled():
+            env["STRATA_MIX_TREE_VERIFY"] = "0"
+            if track14.enable_lossless_sampler:
+                argv.append("--track14-lossless-sampler")
+                env["STRATA_MIX_ENABLE_LOSSLESS_SAMPLER"] = "1"
+            if track14.enable_composite_drafter:
+                argv.append("--track14-composite-drafter")
+                env["STRATA_MIX_ENABLE_COMPOSITE_DRAFTER"] = "1"
+            if track14.enable_quality_guards:
+                argv.append("--track14-quality-guards")
+                env["STRATA_MIX_ENABLE_QUALITY_GUARDS"] = "1"
+            if track14.enable_json_grammar_mask:
+                argv.append("--track14-json-mask")
+                env["STRATA_MIX_ENABLE_JSON_MASK"] = "1"
+            if track14.enable_serve_session:
+                argv.append("--track14-serve-session")
+                env["STRATA_MIX_ENABLE_SERVE_SESSION"] = "1"
+            if track14.enable_yarn_leansparse:
+                argv.append("--track14-yarn-leansparse")
+                env["STRATA_MIX_ENABLE_YARN_LEANSPARSE"] = "1"
+                if track14.yarn_target_ctx is not None:
+                    argv.extend(["--track14-yarn-target-ctx", str(track14.yarn_target_ctx)])
+                    env["STRATA_MIX_YARN_TARGET_CTX"] = str(track14.yarn_target_ctx)
+            if track14.sampler_preset is not None:
+                env["STRATA_MIX_SAMPLER_PRESET"] = track14.sampler_preset
 
     return MixServeLaunchPlan(
         argv=argv,
