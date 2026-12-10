@@ -1,12 +1,32 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "updated_at": "2026-12-10",
-  "purpose": "Complete machine-readable registry of 12 measurable metric domains (M1-M12) covering speed, quality, cache hit, speculative decoding, 0-SSD, power/cost, ISA/roofline, serve/UI, LoRA A/B, gfx1101 hardware counters, CPU/PLE bus, and long-context scaling.",
+  "purpose": "Complete machine-readable registry of 16 measurable metric domains (M1-M16) with explicit PC runtime overhead tiers (<0.1% always-on vs on-demand diagnostic) and agy token-budget policy.",
   "telemetry_field_spec": "docs/TERMINAL_TELEMETRY_FIELDS.md",
+  "overhead_and_token_policy": {
+    "tier0_always_on_lt_0_1pct": {
+      "runtime_error_pct": "<0.1%",
+      "rule": "Passive boundary snapshots (pre/post /proc/vmstat, amdgpu sysfs) and in-engine counters; safe to keep enabled during every A/B speed benchmark without distorting tok/s."
+    },
+    "tier1_on_demand_diagnostic": {
+      "runtime_error_pct": "5% to 300%",
+      "rule": "Active hardware/API profilers (rocprofv3 counters, --hip-trace, perf stat). Run only as a separate single-shot diagnostic pass when investigating a bottleneck; never mix timing into A/B speed verdicts."
+    },
+    "tier2_offline_quality_eval": {
+      "runtime_error_pct": "0% on speed runs",
+      "rule": "Dedicated quality/KLD/Needle/JA/LoRA evaluation runs executed separately from throughput benchmarks."
+    },
+    "agy_token_budget_policy": {
+      "strategy": "index_first_lazy_load_plus_compact_summary",
+      "per_run_summary_target_tokens": "<= 400 tokens (single aggregated JSON record)",
+      "raw_trace_handling": "Keep raw rocprofv3/perf/trace CSVs on disk; parse with a lightweight script and pass only top-3 bottleneck metrics to agy context."
+    }
+  },
   "domains": [
     {
       "id": "M1_THROUGHPUT_AND_LATENCY",
       "name": "Throughput & Latency (Decode / Prefill / TTFT / TPOT)",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
       "metrics": [
         "decode_code_tok_s",
         "decode_ja_tok_s",
@@ -30,6 +50,7 @@
     {
       "id": "M2_QUALITY_JAPANESE_AND_REASONING",
       "name": "Quality, Bit-Exact Parity, Japanese Capability & Thinking Budget",
+      "overhead_tier": "tier2_offline_quality_eval",
       "metrics": [
         "delta_kld",
         "bit_exact_profile_verified",
@@ -64,6 +85,7 @@
     {
       "id": "M3_CACHE_HIT_AND_EXPERT_HEAT",
       "name": "Prefix/KV Cache Hit Rate & MoE Expert Heat / Residency",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
       "metrics": [
         "prefix_cache_hit_rate_pct",
         "expert_cache_hit_rate_pct",
@@ -83,6 +105,7 @@
     {
       "id": "M4_SPECULATIVE_DECODING",
       "name": "Speculative Decoding (MTP / Auto-SAM / suffix-v3 / DFlash2)",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
       "metrics": [
         "draft_accept_rate_pct",
         "expected_accepted_tokens_per_step",
@@ -105,6 +128,7 @@
     {
       "id": "M5_MEMORY_ZERO_SSD_AND_PCIE",
       "name": "VRAM Ceiling, 0-SSD Swap/Pagefault, Host RAM & PCIe Link",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
       "metrics": [
         "peak_vram_mib",
         "host_ram_rss_gib",
@@ -137,6 +161,7 @@
     {
       "id": "M6_POWER_THERMAL_AND_SUSTAINED",
       "name": "Power (W), Thermal, 10m Sustained Drift & Electricity Cost (31 JPY/kWh)",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
       "metrics": [
         "sustained_10m_drift_pct",
         "gpu_power_avg_w",
@@ -162,6 +187,7 @@
     {
       "id": "M7_RDNA3_ROOFLINE_ISA_AND_BOTTLENECK",
       "name": "gfx1101 Roofline, 60-CU Occupancy, ISA Spills, GDN Launches & HIP Graph A/B",
+      "overhead_tier": "tier1_on_demand_diagnostic",
       "metrics": [
         "vgpr_count_max",
         "scratch_spill_bytes",
@@ -191,6 +217,7 @@
     {
       "id": "M8_SERVE_PROMETHEUS_AND_DESKTOP_UI",
       "name": "Serve Prometheus /metrics, Concurrency, SSE & Desktop UI Frame Pacing",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
       "metrics": [
         "prometheus_endpoint_ok",
         "sse_first_chunk_ms",
@@ -210,7 +237,8 @@
     },
     {
       "id": "M9_LORA_AB_QUALITY_AND_OVERHEAD",
-      "name": "LoRA Adapter A/B (Quality Gain, Japanese Fluency, VRAM & Speed Overhead)",
+      "name": "LoRA Adapter A/B (Existing Japanese Improvement LoRA: Quality, VRAM & Speed Overhead)",
+      "overhead_tier": "tier2_offline_quality_eval",
       "metrics": [
         "lora_adapter_id",
         "lora_rank",
@@ -223,11 +251,12 @@
         "lora_instruction_follow_score"
       ],
       "design_ref": "docs/agy/LORA_ON_MIX_S_DESIGN_NOTES.md",
-      "notes": "Compare base mix-s vs base+LoRA under identical seed/prompt/context; track net quality gain against speed/VRAM cost."
+      "notes": "User already runs a Japanese-improvement LoRA and has no plan to train new LoRAs at present. Focus M9 on A/B measurement of base mix-s vs base+existing JA LoRA under identical seed/prompt/context."
     },
     {
       "id": "M10_GPU_MEMORY_HIERARCHY_AND_STALLS",
-      "name": "gfx1101 Hardware Counters (L1/L2/MALL Hit Rate, VALU/WMMA Util, LDS Bank Conflicts, GDDR6 BW, Launch Gap)",
+      "name": "gfx1101 Hardware Counters (L1/L2/MALL Hit Rate, VALU/WMMA Util, LDS Bank Conflicts, GDDR6 BW)",
+      "overhead_tier": "tier1_on_demand_diagnostic",
       "metrics": [
         "l2_hit_rate_pct",
         "mall_64mb_hit_rate_pct",
@@ -250,6 +279,7 @@
     {
       "id": "M11_CPU_HOST_AND_PLE_BUS_BOTTLENECK",
       "name": "Host CPU (Ryzen 7 9700X) + DDR5-5600 PLE Bus & Tokenizer Overhead",
+      "overhead_tier": "tier1_on_demand_diagnostic",
       "metrics": [
         "ple_ram_bw_gbs",
         "pcie_h2d_d2h_time_ms",
@@ -258,15 +288,16 @@
         "cpu_thread_contention_pct"
       ],
       "probe_tools": [
-        "/proc/meminfo (AnonHugePages / HugePages)",
-        "perf stat / pidstat",
+        "/proc/meminfo (AnonHugePages / HugePages, tier0 boundary safe)",
+        "perf stat / pidstat (tier1 diagnostic)",
         "terminal/serve/cpu_affinity.py",
         "terminal/serve/test_detok.py"
       ]
     },
     {
       "id": "M12_LONGCTX_SCALING_AND_MULTI_TURN_STATE",
-      "name": "Context Scaling Curve (4K->256K), Dynamic ubatch & Multi-Turn RESUME n Reuse",
+      "name": "Context Scaling Curve (4K->256K), Dynamic ubatch & Multi-Turn RESUME Reuse",
+      "overhead_tier": "tier2_offline_quality_eval",
       "metrics": [
         "ctx_scaling_points_tok_s",
         "dynamic_ubatch_selected",
@@ -278,6 +309,79 @@
         "engine/src/prefill/gdn_rec_parity.cu",
         "engine/src/prefill/qsa_nr_parity.cu"
       ]
+    },
+    {
+      "id": "M13_KERNEL_DISPATCH_AND_SYNC_OVERHEAD",
+      "name": "Kernel Launch Count, Host Dispatch Gap, HIP Sync Stalls & Stream Overlap",
+      "overhead_tier": "tier1_on_demand_diagnostic",
+      "metrics": [
+        "total_hip_launches_per_tok",
+        "host_dispatch_gap_pct",
+        "hip_sync_stall_ms",
+        "hipgraph_replay_overhead_us",
+        "stream_overlap_ratio_pct"
+      ],
+      "probe_tools": [
+        "rocprofv3 --hip-trace --kernel-trace (single-shot diagnostic)",
+        "bash tools/ROCM-HIPGRAPH-AB-LINUX.sh"
+      ],
+      "notes": "Essential for validating Avalon GDN fusion (53->39) and launch-reduction arms; isolate from A/B speed timing."
+    },
+    {
+      "id": "M14_VRAM_PHASE_WATERMARK_AND_ALLOCATOR",
+      "name": "Per-Phase VRAM Watermarks (Weights/KV/Scratch/LoRA), Headroom & Fragmentation",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
+      "metrics": [
+        "vram_weights_mib",
+        "vram_kv_cache_mib",
+        "vram_prefill_scratch_peak_mib",
+        "vram_decode_scratch_peak_mib",
+        "vram_lora_mib",
+        "vram_headroom_to_os_cap_mib",
+        "hipmalloc_stall_count",
+        "allocator_fragmentation_pct"
+      ],
+      "probe_tools": [
+        "hipMemGetInfo phase-boundary snapshot (<0.05% overhead)",
+        "/sys/class/drm/card*/device/mem_info_vram_used"
+      ],
+      "notes": "Directly feeds Priority #1 Avalon dynamic ubatch sizing while guaranteeing strict OS VRAM ceilings and 0-SSD."
+    },
+    {
+      "id": "M15_MOE_ROUTING_BALANCE_AND_EXPERT_UTIL",
+      "name": "MoE Expert Load Balance (Gini/Skew), Active Experts per Step & Padding Waste",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
+      "metrics": [
+        "active_experts_per_batch_mean",
+        "expert_load_gini_coeff",
+        "max_to_mean_expert_tokens_ratio",
+        "unique_experts_touched_per_step",
+        "token_drop_or_pad_waste_pct"
+      ],
+      "probe_tools": [
+        "in-engine router histogram counters (<0.05% overhead)",
+        "terminal/serve/expert_heat.py"
+      ],
+      "notes": "Reveals tail-latency skew across 60 CUs for nasone32 MoE MMQ sizing, AMD #63 compacted MoE tiling, and qwengine expert dedup."
+    },
+    {
+      "id": "M16_CLOCK_THROTTLE_AND_THERMAL_STABILITY",
+      "name": "RX 7800 XT SCLK/MCLK Stability, 263W TBP Throttling, VRAM Temp & PCIe Link Guard",
+      "overhead_tier": "tier0_always_on_lt_0_1pct",
+      "metrics": [
+        "sclk_mhz_min_avg_max",
+        "mclk_mhz_min_avg_max",
+        "throttle_event_count",
+        "tbp_limit_hit_pct",
+        "vram_junction_temp_max_c",
+        "pcie_gen_width_current"
+      ],
+      "probe_tools": [
+        "/sys/class/drm/card*/device/pp_dpm_sclk & pp_dpm_mclk (pre/post or 1Hz passive)",
+        "/sys/class/drm/card*/device/hwmon/hwmon*/temp*_input & power1_average",
+        "/sys/class/drm/card*/device/current_link_speed & current_link_width"
+      ],
+      "notes": "Prevents mistaking thermal/power throttling or PCIe link downgrade for a code regression during A/B comparisons."
     }
   ]
 }
