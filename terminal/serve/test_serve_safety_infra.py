@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import os
 import queue
@@ -26,6 +27,7 @@ from serve import downgrades, file_lock, line_process, private_dir  # noqa: E402
 # --------------------------------------------------------------------------- private_dir
 
 
+@unittest.skipIf(os.name == "nt", "POSIX permission/symlink semantics")
 class TestPrivateDirLinux(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -63,6 +65,13 @@ class TestPrivateDirLinux(unittest.TestCase):
         with mock.patch.object(Path, "lstat", return_value=fake_stat):
             with self.assertRaises(PermissionError):
                 private_dir.folder("vram", str(self.base))
+
+    def test_unsafe_permissions_0755_is_refused(self) -> None:
+        root = self.base / f"xestrata-vram-{private_dir.user()}"
+        root.mkdir(mode=0o755)
+        os.chmod(root, 0o755)
+        with self.assertRaises(PermissionError):
+            private_dir.folder("vram", str(self.base))
 
 
 class TestPrivateDirWindowsBranches(unittest.TestCase):
@@ -226,6 +235,45 @@ class TestFileLock(unittest.TestCase):
         self.assertEqual(fake_file.seek.call_args_list, [mock.call(0), mock.call(0)])
         self.assertEqual(calls, [(7, 2, 1), (7, 0, 1)])
 
+        # blocking=True retries on lock-contention errors (EACCES / winerror 33)
+        attempts = 0
+        win_lock_err = OSError("lock violation")
+        win_lock_err.winerror = 33  # type: ignore[attr-defined]
+
+        def flaky_locking(fd, mode, nbytes):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError(errno.EACCES, "contended")
+            if attempts == 2:
+                raise win_lock_err
+
+        retry_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=flaky_locking)
+        with mock.patch.object(file_lock.os, "name", "nt"), \
+                mock.patch.dict(sys.modules, {"msvcrt": retry_msvcrt}), \
+                mock.patch.object(file_lock.time, "sleep") as mocked_sleep:
+            file_lock.acquire(fake_file, blocking=True)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(mocked_sleep.call_count, 2)
+
+        # blocking=True fails fast on non-contention errors like EBADF
+        ebadf_attempts = 0
+
+        def bad_fd_locking(fd, mode, nbytes):
+            nonlocal ebadf_attempts
+            ebadf_attempts += 1
+            raise OSError(errno.EBADF, "bad file descriptor")
+
+        ebadf_msvcrt = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=bad_fd_locking)
+        with mock.patch.object(file_lock.os, "name", "nt"), \
+                mock.patch.dict(sys.modules, {"msvcrt": ebadf_msvcrt}), \
+                mock.patch.object(file_lock.time, "sleep") as mocked_sleep:
+            with self.assertRaises(OSError) as ctx:
+                file_lock.acquire(fake_file, blocking=True)
+        self.assertEqual(ctx.exception.errno, errno.EBADF)
+        self.assertEqual(ebadf_attempts, 1)
+        mocked_sleep.assert_not_called()
+
 
 # --------------------------------------------------------------------------- downgrades
 
@@ -319,7 +367,8 @@ class TestLineProcess(unittest.TestCase):
         for code in (4551, 1260):
             blocked = OSError("blocked")
             blocked.winerror = code  # type: ignore[attr-defined]
-            with mock.patch.object(line_process.subprocess, "Popen", side_effect=blocked):
+            with mock.patch.object(line_process, "lifeline", None), \
+                    mock.patch.object(line_process.subprocess, "Popen", side_effect=blocked):
                 with self.assertRaisesRegex(OSError, "Smart App Control"):
                     line_process.popen("the XeStrata image engine", ["xestrata-image.exe"])
 

@@ -214,7 +214,8 @@ class LedgerFiles(unittest.TestCase):
         led.reserve(100, "translate", 8000, pid=os.getpid())
         root = self.folder / f"strata-vram-{vram_ledger.private_user()}"
         self.assertTrue(root.is_dir())
-        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+        if os.name != "nt":
+            self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertTrue((root / "gpu0.json").is_file())
         self.assertTrue((root / "gpu0.lock").is_file())
         self.assertEqual(list(root.glob("*.tmp")), [])
@@ -233,7 +234,12 @@ class LedgerFiles(unittest.TestCase):
     def test_a_planted_folder_is_refused(self):
         root = self.folder / f"strata-vram-{vram_ledger.private_user()}"
         (self.folder / "someone-else").mkdir()
-        root.symlink_to(self.folder / "someone-else")
+        try:
+            root.symlink_to(self.folder / "someone-else")
+        except OSError:
+            if os.name != "nt":
+                raise
+            self.skipTest("symlink privilege required on Windows")
         with self.assertRaises(PermissionError):
             vram_ledger.Ledger("gpu0", folder=str(self.folder))
 

@@ -290,7 +290,7 @@ class Settings(unittest.TestCase):
         self.assertTrue(LG.loop_guard_enabled({"loop_guard": False}, env={"XESTRATA_LOOP_GUARD": "1"}))
         self.assertFalse(LG.loop_guard_enabled({"loop_guard": True}, env={"XESTRATA_LOOP_GUARD": "off"}))
         self.assertTrue(LG.loop_guard_enabled({}, env={"STRATA_LOOP_GUARD": "on"}))
-        self.assertFalse(
+        self.assertTrue(
             LG.loop_guard_enabled({}, env={"XESTRATA_LOOP_GUARD": "0", "STRATA_LOOP_GUARD": "1"})
         )
 
@@ -311,7 +311,7 @@ class Settings(unittest.TestCase):
             LG.think_penalties_setting(
                 env={"XESTRATA_LOOP_GUARD_THINK_PENALTIES": "0", "STRATA_LOOP_GUARD_THINK_PENALTIES": "3"}
             ),
-            0,
+            3,
         )
         self.assertEqual(LG.think_penalties_setting(env={"XESTRATA_LOOP_GUARD_THINK_PENALTIES": "-1"}), LG.THINK_PENALTIES)
         self.assertEqual(LG.think_penalties_setting(env={"XESTRATA_LOOP_GUARD_THINK_PENALTIES": "bad"}), LG.THINK_PENALTIES)

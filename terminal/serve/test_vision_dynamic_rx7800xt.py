@@ -386,7 +386,7 @@ def test_opt_in_cli_flag_resolution_zero_idle_reserve(tmp_path: Path) -> None:
     assert "--vram-reserve-mib" not in plan.args
     mm_idx = plan.args.index("--vision-mmproj") + 1
     assert os.path.isabs(plan.args[mm_idx])
-    assert plan.args[mm_idx].endswith("models/mmproj.gguf")
+    assert Path(plan.args[mm_idx]).parts[-2:] == ("models", "mmproj.gguf")
     assert "--vision-max-tokens" in plan.args
     assert plan.args[plan.args.index("--vision-max-tokens") + 1] == "4096"
     assert "--vision-min-tokens" in plan.args
@@ -509,6 +509,10 @@ def test_0ssd_and_precision_invariants_enforced_in_env_and_sidecar(
         "STRATA_KV_FP8": "1",
         "STRATA_DRIVE_TEMP": "/mnt/nvme/ssd_spill_forbidden",
     }
+    if os.name == "nt":
+        for win_key in ("SYSTEMROOT", "COMSPEC"):
+            if win_key in os.environ:
+                poisoned_env[win_key] = os.environ[win_key]
     sanitized, unset_env = vdp.build_rx7800xt_vision_env(
         "ubuntu_2404_display",
         base_env=poisoned_env,
