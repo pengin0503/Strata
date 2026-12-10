@@ -21,17 +21,22 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     test_mix_serve_session
     test_mix_track1_4_runtime_facade
     test_adversarial_cpp_edge_cases
+    test_adversarial_mix_numerical_safety
   )
 
   foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
     set(_strata_hf_src "${_strata_hf_tests_dir}/${_strata_hf_test}.cpp")
     if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
       add_executable(${_strata_hf_test} "${_strata_hf_src}")
-      target_include_directories(${_strata_hf_test} PRIVATE "${_strata_hf_repo_root}")
+      target_include_directories(${_strata_hf_test} PRIVATE
+        "${_strata_hf_repo_root}"
+        "${_strata_hf_repo_root}/engine/include"
+      )
       target_compile_features(${_strata_hf_test} PRIVATE cxx_std_17)
       set_target_properties(${_strata_hf_test} PROPERTIES CXX_EXTENSIONS OFF)
       target_compile_definitions(${_strata_hf_test} PRIVATE
         $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+        $<$<BOOL:${WIN32}>:NOMINMAX>
       )
       target_compile_options(${_strata_hf_test} PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->

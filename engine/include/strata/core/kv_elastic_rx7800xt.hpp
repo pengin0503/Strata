@@ -81,16 +81,21 @@ inline bool resolve_kv_grow_hold(KvGrowHoldMode mode,
 
 /// Ported from XeStrata `kv_elastic.hpp`: round `cells` up to next multiple of `step` (at least `step`).
 inline int64_t kv_elastic_target(int64_t cells, int64_t step) noexcept {
-    if (step <= 0) return std::max<int64_t>(0, cells);
+    if (step <= 0) return (std::max<int64_t>)(0, cells);
     if (cells <= 0) return step;
-    return std::max<int64_t>(step, ((cells + step - 1) / step) * step);
+    const int64_t blocks = (cells - 1) / step + 1;
+    const int64_t max_i64 = (std::numeric_limits<int64_t>::max)();
+    if (blocks > max_i64 / step) return (max_i64 / step) * step;
+    return (std::max<int64_t>)(step, blocks * step);
 }
 
 /// Ported from XeStrata `kv_elastic.hpp`: number of VMM chunks covering `bytes` at `granularity_bytes`.
 inline int64_t kv_elastic_chunks(uint64_t bytes,
                                  uint64_t granularity_bytes = kRx7800XtVmm2MiBGranularity) noexcept {
     if (bytes == 0 || granularity_bytes == 0) return 0;
-    return static_cast<int64_t>((bytes + granularity_bytes - 1ULL) / granularity_bytes);
+    const uint64_t chunks = (bytes - 1ULL) / granularity_bytes + 1ULL;
+    const uint64_t max_i64 = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+    return static_cast<int64_t>((std::min)(chunks, max_i64));
 }
 
 /// Self-contained virtual chunk mapper modeling XeStrata `VmmRange` + `kv_elastic_{need,map,unmap}`.
@@ -120,8 +125,8 @@ public:
     }
 
     int64_t need(int64_t lo, int64_t hi) const noexcept {
-        const int64_t clamped_lo = std::max<int64_t>(0, lo);
-        const int64_t clamped_hi = std::min<int64_t>(hi, chunks());
+        const int64_t clamped_lo = (std::max<int64_t>)(0, lo);
+        const int64_t clamped_hi = (std::min<int64_t>)(hi, chunks());
         int64_t n = 0;
         for (int64_t c = clamped_lo; c < clamped_hi; ++c) {
             if (!mapped(c)) ++n;
@@ -131,8 +136,8 @@ public:
 
     template <class Take>
     bool map_range(int64_t lo, int64_t hi, const Take& take) {
-        const int64_t clamped_lo = std::max<int64_t>(0, lo);
-        const int64_t clamped_hi = std::min<int64_t>(hi, chunks());
+        const int64_t clamped_lo = (std::max<int64_t>)(0, lo);
+        const int64_t clamped_hi = (std::min<int64_t>)(hi, chunks());
         std::vector<int64_t> fresh;
         for (int64_t c = clamped_lo; c < clamped_hi; ++c) {
             if (!mapped(c)) fresh.push_back(c);
@@ -147,8 +152,8 @@ public:
 
     template <class Give>
     int64_t unmap_range(int64_t lo, int64_t hi, const Give& give) {
-        const int64_t clamped_lo = std::max<int64_t>(0, lo);
-        const int64_t clamped_hi = std::min<int64_t>(hi, chunks());
+        const int64_t clamped_lo = (std::max<int64_t>)(0, lo);
+        const int64_t clamped_hi = (std::min<int64_t>)(hi, chunks());
         int64_t n = 0;
         for (int64_t c = clamped_lo; c < clamped_hi; ++c) {
             if (mapped(c)) {
@@ -181,7 +186,7 @@ struct ElasticContextConfig {
     bool              vmm_large_pages         = true;
     KvGrowHoldMode    grow_hold_mode          = KvGrowHoldMode::Auto;
     uint32_t          grow_hold_cooldown_reqs = 0;      ///< Optional cooldown before releasing unparked hold
-    uint64_t          observed_free_vram_bytes = std::numeric_limits<uint64_t>::max();
+    uint64_t          observed_free_vram_bytes = (std::numeric_limits<uint64_t>::max)();
     KvFootprintModel  footprint               = KvFootprintModel::qwen4_35b_a3b_mix_s_k8v4();
     const char*       grow_hold_env_override  = nullptr;
 
@@ -267,7 +272,7 @@ public:
             return;
         }
 
-        const int64_t start = std::min(std::max<int64_t>(cfg_.fit_step_cells, cfg_.initial_cells),
+        const int64_t start = (std::min)(std::max<int64_t>(cfg_.fit_step_cells, cfg_.initial_cells),
                                        ceiling_cells_);
         // Align start down to fit_step_cells so it never exceeds ceiling_cells_.
         const int64_t aligned_start =
@@ -327,7 +332,7 @@ public:
             plan.action = ElasticAction::DisabledOptInOff;
             plan.planned_cells = current_cells_;
             plan.planned_kv_bytes = plan.prev_kv_bytes;
-            plan.total_vram_bytes = cfg_.footprint.fixed_overhead_bytes() + plan.planned_kv_bytes;
+            plan.total_vram_bytes = add_sat_u64(cfg_.footprint.fixed_overhead_bytes(), plan.planned_kv_bytes);
             plan.oom_safe = (plan.total_vram_bytes <= plan.safe_ceiling_bytes);
             plan.reason = "elastic context auto-growth is opt-in (default OFF)";
             return plan;
@@ -357,7 +362,7 @@ public:
         }
 
         // 4. Compute quantized target cell count, floored at initial 16K and clamped at OS ceiling.
-        const int64_t step = std::max<int64_t>(cfg_.fit_step_cells, cfg_.step_cells);
+        const int64_t step = (std::max<int64_t>)(cfg_.fit_step_cells, cfg_.step_cells);
         int64_t target = kv_elastic_target(std::max<int64_t>(needed_cells, initial_effective_cells_), step);
         bool clamped = false;
         if (target > ceiling_cells_) {
@@ -370,7 +375,7 @@ public:
 
         // Verify strict OOM safety at target (defensive double-check against safe_ceiling_bytes).
         while (target > 0 && cfg_.footprint.total_vram_bytes(target) > plan.safe_ceiling_bytes) {
-            target = std::max<int64_t>(0, target - std::max<int64_t>(1, cfg_.fit_step_cells));
+            target = (std::max<int64_t>)(0, target - (std::max<int64_t>)(1, cfg_.fit_step_cells));
             clamped = true;
         }
 
@@ -380,7 +385,7 @@ public:
                 kv_elastic_chunks(cfg_.footprint.kv_bytes(current_cells_), cfg_.vmm_granularity_bytes);
             const int64_t next_chunks =
                 kv_elastic_chunks(cfg_.footprint.kv_bytes(target), cfg_.vmm_granularity_bytes);
-            const int64_t delta = std::max<int64_t>(0, next_chunks - prev_chunks);
+            const int64_t delta = (std::max<int64_t>)(0, next_chunks - prev_chunks);
 
             if (tier_ == ElasticTier::Tier1Vmm2MiB || tier_ == ElasticTier::Tier2Vmm64KiBPieced) {
                 chunk_range_.map_range(prev_chunks, next_chunks, [](int64_t) { return true; });
@@ -392,7 +397,7 @@ public:
             }
 
             current_cells_ = target;
-            high_water_cells_ = std::max(high_water_cells_, current_cells_);
+            high_water_cells_ = (std::max)(high_water_cells_, current_cells_);
             cooldown_remaining_ = cfg_.grow_hold_cooldown_reqs;
             ++graph_epoch_;
 
@@ -446,7 +451,7 @@ public:
                 const int64_t old_mapped = chunk_range_.mapped_count();
                 chunk_range_.unmap_range(0, chunk_range_.chunks(), [](int64_t) {});
                 chunk_range_.map_range(0, next_chunks, [](int64_t) { return true; });
-                released = std::max<int64_t>(0, old_mapped - next_chunks);
+                released = (std::max<int64_t>)(0, old_mapped - next_chunks);
                 returned_chunks_total_ += static_cast<uint64_t>(released);
             }
 

@@ -127,23 +127,36 @@ inline bool parse_rx7800xt_os_profile(const char* name, Rx7800XtOsProfile& out) 
     return false;
 }
 
+#ifndef STRATA_CORE_ADD_SAT_U64_DEFINED
+#define STRATA_CORE_ADD_SAT_U64_DEFINED
+inline constexpr uint64_t add_sat_u64(uint64_t a, uint64_t b) noexcept {
+    const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+    return (b > max_u64 - a) ? max_u64 : (a + b);
+}
+#endif
+
 /// Rational ceiling helper computing ceil(cells * bytes_per_1k_num / (1024 * bytes_per_1k_den))
 /// without floating-point drift or 64-bit overflow for contexts up to millions of tokens.
 inline uint64_t kv_bytes_for_cells_rational(int64_t cells,
                                             uint64_t bytes_per_1k_num,
                                             uint64_t bytes_per_1k_den) noexcept {
     if (cells <= 0 || bytes_per_1k_num == 0 || bytes_per_1k_den == 0) return 0;
+    const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
     const uint64_t ucells = static_cast<uint64_t>(cells);
+    if (bytes_per_1k_den > max_u64 / 1024ULL) return max_u64;
     const uint64_t denom = 1024ULL * bytes_per_1k_den;
     // Decompose ucells into full 1K blocks + remainder to keep products well inside uint64_t.
     const uint64_t full_1k = ucells / 1024ULL;
     const uint64_t rem_tok = ucells % 1024ULL;
+    if (full_1k > max_u64 / bytes_per_1k_num) return max_u64;
     const uint64_t whole_num = full_1k * bytes_per_1k_num;
     const uint64_t whole_bytes = whole_num / bytes_per_1k_den;
     const uint64_t whole_rem = whole_num % bytes_per_1k_den;
-    const uint64_t total_rem_num = whole_rem * 1024ULL + rem_tok * bytes_per_1k_num;
-    const uint64_t extra_bytes = (total_rem_num + denom - 1ULL) / denom;
-    return whole_bytes + extra_bytes;
+    const uint64_t rem_part_a = (whole_rem > max_u64 / 1024ULL) ? max_u64 : (whole_rem * 1024ULL);
+    const uint64_t rem_part_b = (rem_tok > max_u64 / bytes_per_1k_num) ? max_u64 : (rem_tok * bytes_per_1k_num);
+    const uint64_t total_rem_num = add_sat_u64(rem_part_a, rem_part_b);
+    const uint64_t extra_bytes = (total_rem_num == 0ULL) ? 0ULL : ((total_rem_num - 1ULL) / denom + 1ULL);
+    return add_sat_u64(whole_bytes, extra_bytes);
 }
 
 /// Memory footprint specification for context fit and elastic planning.
@@ -156,7 +169,8 @@ struct KvFootprintModel {
     bool zero_ssd_strict = true;
 
     uint64_t fixed_overhead_bytes() const noexcept {
-        return base_resident_bytes + prefill_scratch_reserve_bytes + fixed_session_bytes;
+        return add_sat_u64(add_sat_u64(base_resident_bytes, prefill_scratch_reserve_bytes),
+                           fixed_session_bytes);
     }
 
     uint64_t kv_bytes(int64_t cells) const noexcept {
@@ -164,7 +178,7 @@ struct KvFootprintModel {
     }
 
     uint64_t total_vram_bytes(int64_t cells) const noexcept {
-        return fixed_overhead_bytes() + kv_bytes(cells);
+        return add_sat_u64(fixed_overhead_bytes(), kv_bytes(cells));
     }
 
     static constexpr KvFootprintModel qwen4_35b_a3b_mix_s_k8v4(
@@ -234,7 +248,7 @@ inline ContextFitRx7800Xt plan_context_fit_rx7800xt(
     Rx7800XtOsProfile os_profile,
     int64_t requested_max_cells,
     const KvFootprintModel& model = KvFootprintModel::qwen4_35b_a3b_mix_s_k8v4(),
-    uint64_t observed_free_vram_bytes = std::numeric_limits<uint64_t>::max(),
+    uint64_t observed_free_vram_bytes = (std::numeric_limits<uint64_t>::max)(),
     int64_t step = 1024) noexcept {
     const Rx7800XtVramCeiling ceiling = rx7800xt_vram_ceiling(os_profile);
     const uint64_t fixed = model.fixed_overhead_bytes();
@@ -243,12 +257,12 @@ inline ContextFitRx7800Xt plan_context_fit_rx7800xt(
     uint64_t static_room = (ceiling_bytes > fixed) ? (ceiling_bytes - fixed) : 0ULL;
     uint64_t effective_room = static_room;
 
-    if (observed_free_vram_bytes != std::numeric_limits<uint64_t>::max()) {
+    if (observed_free_vram_bytes != (std::numeric_limits<uint64_t>::max)()) {
         const uint64_t live_room =
             (observed_free_vram_bytes > ceiling.safety_margin_bytes())
                 ? (observed_free_vram_bytes - ceiling.safety_margin_bytes())
                 : 0ULL;
-        effective_room = std::min(effective_room, live_room);
+        effective_room = (std::min)(effective_room, live_room);
     }
 
     ContextFitRx7800Xt fit = context_that_fits_rx7800xt(
@@ -259,7 +273,7 @@ inline ContextFitRx7800Xt plan_context_fit_rx7800xt(
 
     fit.vram_cap_bytes = ceiling.vram_cap_bytes();
     fit.safe_ceiling_bytes = ceiling_bytes;
-    fit.total_at_fit_bytes = fixed + model.kv_bytes(fit.cells);
+    fit.total_at_fit_bytes = add_sat_u64(fixed, model.kv_bytes(fit.cells));
     fit.oom_safe = (fit.total_at_fit_bytes <= ceiling_bytes);
     return fit;
 }
@@ -289,12 +303,13 @@ public:
 
     uint64_t scratch_reserved_bytes() const noexcept {
         uint64_t sum = 0;
-        for (uint64_t b : slots_) sum += b;
+        for (uint64_t b : slots_) sum = add_sat_u64(sum, b);
         return sum;
     }
 
     uint64_t total_used_bytes() const noexcept {
-        return base_resident_bytes_ + kv_reserved_bytes_ + scratch_reserved_bytes();
+        return add_sat_u64(add_sat_u64(base_resident_bytes_, kv_reserved_bytes_),
+                           scratch_reserved_bytes());
     }
 
     uint64_t remaining_safe_bytes() const noexcept {
@@ -304,7 +319,8 @@ public:
     }
 
     bool set_kv_reserved_bytes(uint64_t bytes) noexcept {
-        const uint64_t projected = base_resident_bytes_ + bytes + scratch_reserved_bytes();
+        const uint64_t projected = add_sat_u64(add_sat_u64(base_resident_bytes_, bytes),
+                                               scratch_reserved_bytes());
         if (projected > ceiling_.safe_ceiling_bytes()) return false;
         kv_reserved_bytes_ = bytes;
         return true;
@@ -313,8 +329,13 @@ public:
     bool reserve_slot(Rx7800XtBudgetSlot slot, uint64_t bytes) noexcept {
         const size_t idx = static_cast<size_t>(slot);
         if (idx >= slots_.size()) return false;
-        const uint64_t other_scratch = scratch_reserved_bytes() - slots_[idx];
-        const uint64_t projected = base_resident_bytes_ + kv_reserved_bytes_ + other_scratch + bytes;
+        uint64_t other_scratch = 0;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (i != idx) other_scratch = add_sat_u64(other_scratch, slots_[i]);
+        }
+        const uint64_t projected = add_sat_u64(
+            add_sat_u64(add_sat_u64(base_resident_bytes_, kv_reserved_bytes_), other_scratch),
+            bytes);
         if (projected > ceiling_.safe_ceiling_bytes()) return false;
         slots_[idx] = bytes;
         return true;
@@ -339,7 +360,7 @@ public:
             if (freed >= need_bytes) break;
             const size_t idx = static_cast<size_t>(s);
             if (slots_[idx] > 0) {
-                freed += slots_[idx];
+                freed = add_sat_u64(freed, slots_[idx]);
                 slots_[idx] = 0;
             }
         }

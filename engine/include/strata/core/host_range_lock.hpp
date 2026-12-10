@@ -57,7 +57,7 @@ inline constexpr uint64_t kDefaultHostLockReserveBytes = uint64_t(2560) << 20;
 
 /// Rate-limited diagnostic log (at most once every 10 seconds across all ranges and parks).
 inline void note_short_host_lock(size_t asked, size_t got, const std::string& note) {
-    static std::atomic<int64_t> last{std::numeric_limits<int64_t>::min() / 2};
+    static std::atomic<int64_t> last{(std::numeric_limits<int64_t>::min)() / 2};
     const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();

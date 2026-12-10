@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -71,9 +72,13 @@ inline bool list_of(const std::string& s, int base, std::vector<T>& out) {
     std::string item;
     while (std::getline(in, item, ',')) {
         if (item.empty()) return false;
+        const unsigned char first = static_cast<unsigned char>(item.front());
+        if (first == '-' || first == '+' || std::isspace(first)) return false;
+        errno = 0;
         char* end = nullptr;
-        const unsigned long v = std::strtoul(item.c_str(), &end, base);
-        if (*end != '\0') return false;
+        const unsigned long long v = std::strtoull(item.c_str(), &end, base);
+        if (errno == ERANGE || end == item.c_str() || *end != '\0') return false;
+        if (v > static_cast<unsigned long long>((std::numeric_limits<T>::max)())) return false;
         out.push_back(static_cast<T>(v));
     }
     if (!s.empty() && s.back() == ',') return false;
@@ -269,7 +274,7 @@ public:
             return;
         }
         if (bias.empty()) bias.assign(static_cast<size_t>(n_vocab), 0.0f);
-        const size_t limit = std::min(bias.size(), static_cast<size_t>(n_vocab));
+        const size_t limit = (std::min)(bias.size(), static_cast<size_t>(n_vocab));
         if (want_soft) {
             for (const auto& [id, val] : table_->soft) {
                 if (id >= 0 && static_cast<size_t>(id) < limit && std::isfinite(bias[static_cast<size_t>(id)])) {
