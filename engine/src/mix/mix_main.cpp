@@ -20,6 +20,7 @@
 #include "q4_spec.hpp"
 #include "mix_auto_sam.hpp"
 #include "mix_mtp_drafter.hpp"
+#include "mix_track1_4_runtime_facade.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
@@ -33,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1718,6 +1720,12 @@ int main(int argc, char** argv) {
     int kv_hybrid_vram_layers = -1;
     std::string dump_logits_path;
 
+    // Track 1-4 opt-in runtime facade config (strictly default OFF -> exact baseline).
+    const auto track14_env = strata::mix::parse_config_from_process_env();
+    strata::mix::Track14RuntimeConfig track14_cfg = track14_env.config;
+    bool track14_print_status = false;
+    uint64_t track14_seed = 42ULL;
+
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--mix" && i + 1 < argc) mix_path = argv[++i];
@@ -1752,6 +1760,28 @@ int main(int argc, char** argv) {
         else if (a == "--kv-hybrid-vram-layers" && i + 1 < argc) { kv_hybrid = true; kv_hybrid_vram_layers = std::stoi(argv[++i]); }
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--debug") debug = true;
+        else if (a == "--track14-lossless-sampler") track14_cfg.enable_lossless_sampler = true;
+        else if (a == "--track14-sampler-preset" && i + 1 < argc) {
+            const std::string pv = argv[++i];
+            if (!strata::mix::detail::parse_sampler_preset_str(pv, track14_cfg.sampler_preset)) {
+                std::fprintf(stderr, "ERROR: unknown --track14-sampler-preset '%s' (expected: exact_greedy, code_json, ja_chat, think_reasoning)\n", pv.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--track14-composite-drafter") track14_cfg.enable_composite_drafter = true;
+        else if (a == "--track14-quality-guards") track14_cfg.enable_quality_guards = true;
+        else if (a == "--track14-json-mask") track14_cfg.enable_json_grammar_mask = true;
+        else if (a == "--track14-serve-session") track14_cfg.enable_serve_session = true;
+        else if (a == "--track14-yarn-leansparse") track14_cfg.enable_yarn_leansparse = true;
+        else if (a == "--track14-yarn-target-ctx" && i + 1 < argc) {
+            const std::string yv = argv[++i];
+            if (!strata::mix::detail::parse_yarn_target_ctx_str(yv, track14_cfg.yarn_target_ctx)) {
+                std::fprintf(stderr, "ERROR: unknown --track14-yarn-target-ctx '%s' (expected: 262144, 524288, 1048576)\n", yv.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--track14-seed" && i + 1 < argc) track14_seed = std::stoull(argv[++i]);
+        else if (a == "--track14-status") track14_print_status = true;
     }
     if (!prefill_chunk_explicit) {
         if (const char* env_chunk = std::getenv("STRATA_MIX_PREFILL_CHUNK")) {
@@ -1765,7 +1795,24 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (kv_fmt == strata::q4lite::kKvFp8) {
+        track14_cfg.kv_fp8_requested = true;
         std::fprintf(stderr, "ERROR: --kv fp8 is forbidden (STRATA_KV_FP8=0 invariant). Use fp16, int8, or k8v4.\n");
+        return 2;
+    }
+    if (!track14_env.validation.ok) {
+        std::fprintf(stderr, "ERROR: Track 1-4 config/hard-lock validation failed: %s\n",
+                     track14_env.validation.summary().c_str());
+        return 2;
+    }
+    const auto track14_val = strata::mix::validate_config(track14_cfg);
+    if (!track14_val.ok) {
+        std::fprintf(stderr, "ERROR: Track 1-4 hard-lock validation failed: %s\n",
+                     track14_val.summary().c_str());
+        return 2;
+    }
+    if (track14_cfg.lora_adapters.size() > 1) {
+        std::fprintf(stderr, "ERROR: single LoRA only invariant violated (got %zu adapters in STRATA_LORA_ADAPTERS)\n",
+                     track14_cfg.lora_adapters.size());
         return 2;
     }
     strata::q4lite::attn_set_kv_format(kv_fmt);
@@ -1819,6 +1866,13 @@ int main(int argc, char** argv) {
             lora_scale = lcfg.scale;
         }
     }
+
+    const bool track14_active = !track14_cfg.is_exact_baseline_mode();
+    std::unique_ptr<strata::mix::Track14RuntimeFacade> track14_facade;
+    if (track14_active) {
+        track14_facade = std::make_unique<strata::mix::Track14RuntimeFacade>(track14_cfg);
+    }
+    std::mt19937_64 track14_rng(track14_seed);
 
     MixRuntime rt;
     rt.use_graph = use_graph;
@@ -1882,6 +1936,24 @@ int main(int argc, char** argv) {
         }
     }
     if (prompt_ids.size() > print_lim) std::printf(" ... [+%zu tokens]", prompt_ids.size() - print_lim);
+    if (track14_facade) {
+        std::string prompt_text;
+        for (int32_t id : prompt_ids) {
+            if (id >= 0 && static_cast<size_t>(id) < vocab.size()) {
+                prompt_text += bpe.decode_token(vocab[id]);
+            }
+        }
+        const auto tb = track14_facade->begin_turn(prompt_text, prompt_ids);
+        if (track14_cfg.enable_quality_guards) {
+            if (rt.lora_rank > 0) rt.lora_eff_scale *= tb.active_lora_scale;
+            if (rt.has_layer_lora) rt.layer_lora_scale *= tb.active_lora_scale;
+        }
+        const auto pname = strata::mix::sampler_preset_name(tb.active_preset);
+        std::printf("\nTRACK14 : opt-in active (preset=%.*s, lora_scale=%.2f, yarn_scale=%.4f, think_guard=%d, json_mask=%d)",
+                    static_cast<int>(pname.size()), pname.data(),
+                    tb.active_lora_scale, tb.active_yarn_scale,
+                    tb.think_guard_active ? 1 : 0, tb.json_mask_active ? 1 : 0);
+    }
     std::printf("\n--- GENERATION ---\n");
     std::fflush(stdout);
 
@@ -1964,6 +2036,15 @@ int main(int argc, char** argv) {
             if (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id) break;
             if (g + 1 < max_tokens) {
                 next_tok = rt.step(next_tok, true);
+                if (track14_facade && track14_cfg.enable_lossless_sampler &&
+                    track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy) {
+                    std::vector<float> h_logits(static_cast<size_t>(rt.kV));
+                    check_hip(hipMemcpy(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
+                    std::vector<int32_t> history = prompt_ids;
+                    history.insert(history.end(), gen_ids.begin(), gen_ids.end());
+                    next_tok = strata::mix::LosslessSampler::sample(
+                        h_logits, history, track14_facade->active_sampler_config(), track14_rng);
+                }
             }
         }
     } else {
@@ -2021,8 +2102,23 @@ int main(int argc, char** argv) {
             }
 
             next_tok = am[keep - 1];
+            bool track14_drafted = false;
+            if (track14_facade && track14_cfg.enable_composite_drafter) {
+                const auto prop = track14_facade->propose_speculative_step(cur_k);
+                if (prop.decision.drafter == strata::mix::DrafterKind::SuffixV3 &&
+                    !prop.proposed_tokens.empty()) {
+                    const int take = std::min(cur_k, static_cast<int>(prop.proposed_tokens.size()));
+                    for (int j = 0; j < take; ++j) {
+                        draft[j] = prop.proposed_tokens[static_cast<size_t>(j)];
+                    }
+                    (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
+                    track14_drafted = true;
+                }
+            }
             int sam_k = 0, sam_mlen = 0;
-            if (use_autosam && autosam.query_2way(cur_k, draft, sam_k, sam_mlen)) {
+            if (track14_drafted) {
+                // Draft supplied by Track 1-4 CompositeDrafter (SuffixV3).
+            } else if (use_autosam && autosam.query_2way(cur_k, draft, sam_k, sam_mlen)) {
                 ++sam_overrides;
                 // Commit MTP KV via graph without running MTP lm_head or chain steps!
                 (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
@@ -2068,6 +2164,23 @@ int main(int argc, char** argv) {
                         sam_overrides, spec_rounds,
                         100.0 * sam_overrides / std::max(1L, spec_rounds), autosam.min_match);
         }
+    }
+    if (track14_facade) {
+        if (track14_cfg.enable_serve_session) {
+            std::vector<int32_t> full_tokens = prompt_ids;
+            full_tokens.insert(full_tokens.end(), gen_ids.begin(), gen_ids.end());
+            (void)track14_facade->commit_turn(1ULL, std::move(full_tokens), {});
+        }
+        if (track14_print_status || track14_active) {
+            const auto st = track14_facade->status_summary();
+            const auto sname = strata::mix::sampler_preset_name(st.sampler_preset);
+            std::printf("Track14 : baseline=%d, sampler=%.*s, lora_scale=%.2f, yarn_ctx=%u, saved_ckpts=%zu\n",
+                        st.exact_baseline_mode ? 1 : 0,
+                        static_cast<int>(sname.size()), sname.data(),
+                        st.lora_scale, st.yarn_target_ctx, st.saved_checkpoints);
+        }
+    } else if (track14_print_status) {
+        std::printf("Track14 : baseline=1 (exact 0.000000, opt-in OFF)\n");
     }
     std::printf("0-SSD   : pswpin_delta=%llu, pswpout_delta=%llu (%s)\n",
                 static_cast<unsigned long long>(sw_in1 - sw_in0),
