@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.2.0",
+  "schema_version": "1.3.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -76,6 +76,7 @@
     "ab_gates_and_triage": "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
     "benchmark_schema": "docs/agy/BENCHMARK_RECORD_SCHEMA.json",
     "dead_ends_compact": "docs/agy/DEAD_ENDS_COMPACT.json",
+    "ubuntu_env_recovery": "docs/agy/UBUNTU_ENV_RECOVERY.json",
     "isa_checklist": "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md",
     "control_and_platform_map": "docs/agy/STRATA_CONTROL_AND_PLATFORM_MAP.md",
     "tauri_and_cli_launch_map": "docs/agy/TAURI_AND_CLI_LAUNCH_MAP.md",
@@ -91,6 +92,7 @@
     "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
     "docs/agy/BENCHMARK_RECORD_SCHEMA.json",
     "docs/agy/DEAD_ENDS_COMPACT.json",
+    "docs/agy/UBUNTU_ENV_RECOVERY.json",
     "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md",
     "docs/agy/STRATA_CONTROL_AND_PLATFORM_MAP.md",
     "docs/agy/TAURI_AND_CLI_LAUNCH_MAP.md",
