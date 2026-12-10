@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
-from typing import Dict
-
-import pytest
+import unittest
+from typing import Dict, Optional
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HEADER_PATH = (
@@ -648,18 +649,47 @@ int main() {
 """
 
 
-def _compile_and_run(extra_flags: list[str]) -> Dict[str, object]:
+def _compiler_supports_sanitizers(gpp: str | None) -> bool:
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory(prefix="strata_san_probe_") as tmpdir:
+        ext = ".exe" if os.name == "nt" else ""
+        src = pathlib.Path(tmpdir) / "probe.cpp"
+        binary = pathlib.Path(tmpdir) / f"probe{ext}"
+        src.write_text("int main() { return 0; }\n", encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                str(src),
+                "-o",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
+
+
+def _compile_and_run(gpp: str, extra_flags: list[str]) -> Dict[str, object]:
     include_dir = REPO_ROOT / "engine" / "include"
-    with tempfile.TemporaryDirectory(
-        dir="/tmp", prefix="xestrata_copy_draft_pack_"
-    ) as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="xestrata_copy_draft_pack_") as tmpdir:
         tmp_path = pathlib.Path(tmpdir)
+        ext = ".exe" if os.name == "nt" else ""
         src_file = tmp_path / "test_copy_draft_pack.cpp"
-        bin_file = tmp_path / "test_copy_draft_pack"
+        bin_file = tmp_path / f"test_copy_draft_pack{ext}"
         src_file.write_text(CPP_TEST_SOURCE, encoding="utf-8")
 
         cmd = [
-            "g++",
+            gpp,
             "-std=c++17",
             "-Wall",
             "-Wextra",
@@ -671,123 +701,145 @@ def _compile_and_run(extra_flags: list[str]) -> Dict[str, object]:
             str(bin_file),
         ]
         compile_proc = subprocess.run(
-            cmd, capture_output=True, text=True, check=False
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
         )
         run_proc = None
         if compile_proc.returncode == 0:
             run_proc = subprocess.run(
-                [str(bin_file)], capture_output=True, text=True, check=False
+                [str(bin_file)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
             )
         return {"compile_proc": compile_proc, "run_proc": run_proc}
 
 
-@pytest.fixture(scope="module")
-def release_build() -> Dict[str, object]:
-    return _compile_and_run(["-O2"])
+class TestXeStrataCopyDraftPack(unittest.TestCase):
+    gpp: Optional[str] = None
+    release_build: Optional[Dict[str, object]] = None
+    sanitizer_build: Optional[Dict[str, object]] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        if cls.gpp:
+            cls.release_build = _compile_and_run(cls.gpp, ["-O2"])
+            if _compiler_supports_sanitizers(cls.gpp):
+                cls.sanitizer_build = _compile_and_run(
+                    cls.gpp,
+                    ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+                )
+
+    def _require_release(self) -> Dict[str, object]:
+        if not self.gpp or self.release_build is None:
+            self.skipTest("g++ not available on this host")
+        return self.release_build
+
+    def _require_sanitizer(self) -> Dict[str, object]:
+        if not self.gpp:
+            self.skipTest("g++ not available on this host")
+        if self.sanitizer_build is None:
+            self.skipTest("ASan/UBSan not supported by host g++")
+        return self.sanitizer_build
+
+    def test_header_exists_and_zero_gpu_dependencies(self) -> None:
+        self.assertTrue(HEADER_PATH.is_file(), f"Expected header at {HEADER_PATH}")
+        text = HEADER_PATH.read_text(encoding="utf-8")
+        for forbidden in (
+            "#include <sycl/",
+            "#include <CL/",
+            "#include <hip/",
+            "#include <cuda",
+            "sycl::",
+            "hipMalloc",
+            "cudaMalloc",
+        ):
+            self.assertNotIn(forbidden, text, f"Forbidden GPU dependency found: {forbidden}")
+
+    def test_release_o2_compiles_and_passes_zero_warnings(self) -> None:
+        release_build = self._require_release()
+        compile_proc = release_build["compile_proc"]
+        self.assertIsInstance(compile_proc, subprocess.CompletedProcess)
+        assert isinstance(compile_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"O2 compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"Expected 0 compiler warnings under -O2, got:\n{compile_proc.stderr}",
+        )
+
+        run_proc = release_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"O2 test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("ALL_TESTS_PASSED (5/5)", run_proc.stdout)
+
+    def test_asan_ubsan_compiles_zero_warnings(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        compile_proc = sanitizer_build["compile_proc"]
+        self.assertIsInstance(compile_proc, subprocess.CompletedProcess)
+        assert isinstance(compile_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"ASan/UBSan compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"Expected 0 compiler warnings under ASan/UBSan, got:\n{compile_proc.stderr}",
+        )
+
+    def test_default_off_and_linear_only_invariants(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"ASan/UBSan run failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("[PASS] test_default_off_and_invariants", run_proc.stdout)
+
+    def test_window_hash_collision_safety(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_window_hash_collision_safety", run_proc.stdout)
+
+    def test_ngram_chain_longest_match_and_ring_eviction(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_ngram_chain_longest_match_and_ring_eviction", run_proc.stdout)
+
+    def test_copy_edit_and_wide_copy_on_code_edit_and_summary_patterns(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_copy_edit_and_wide_copy_patterns", run_proc.stdout)
+
+    def test_guess_gate_backoff_and_recovery(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_guess_gate_backoff_and_recovery", run_proc.stdout)
+        self.assertIn("ALL_TESTS_PASSED (5/5)", run_proc.stdout)
 
 
-@pytest.fixture(scope="module")
-def sanitizer_build() -> Dict[str, object]:
-    return _compile_and_run(
-        ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    )
-
-
-def test_header_exists_and_zero_gpu_dependencies() -> None:
-    assert HEADER_PATH.is_file(), f"Expected header at {HEADER_PATH}"
-    text = HEADER_PATH.read_text(encoding="utf-8")
-    for forbidden in (
-        "#include <sycl/",
-        "#include <CL/",
-        "#include <hip/",
-        "#include <cuda",
-        "sycl::",
-        "hipMalloc",
-        "cudaMalloc",
-    ):
-        assert forbidden not in text, f"Forbidden GPU dependency found: {forbidden}"
-
-
-def test_release_o2_compiles_and_passes_zero_warnings(
-    release_build: Dict[str, object],
-) -> None:
-    compile_proc = release_build["compile_proc"]
-    assert isinstance(compile_proc, subprocess.CompletedProcess)
-    assert compile_proc.returncode == 0, (
-        f"O2 compile failed:\nSTDOUT:\n{compile_proc.stdout}\n"
-        f"STDERR:\n{compile_proc.stderr}"
-    )
-    assert compile_proc.stderr.strip() == "", (
-        f"Expected 0 compiler warnings under -O2, got:\n{compile_proc.stderr}"
-    )
-
-    run_proc = release_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0, (
-        f"O2 test binary failed:\nSTDOUT:\n{run_proc.stdout}\n"
-        f"STDERR:\n{run_proc.stderr}"
-    )
-    assert "ALL_TESTS_PASSED (5/5)" in run_proc.stdout
-
-
-def test_asan_ubsan_compiles_zero_warnings(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    compile_proc = sanitizer_build["compile_proc"]
-    assert isinstance(compile_proc, subprocess.CompletedProcess)
-    assert compile_proc.returncode == 0, (
-        f"ASan/UBSan compile failed:\nSTDOUT:\n{compile_proc.stdout}\n"
-        f"STDERR:\n{compile_proc.stderr}"
-    )
-    assert compile_proc.stderr.strip() == "", (
-        f"Expected 0 compiler warnings under ASan/UBSan, got:\n{compile_proc.stderr}"
-    )
-
-
-def test_default_off_and_linear_only_invariants(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0, (
-        f"ASan/UBSan run failed:\nSTDOUT:\n{run_proc.stdout}\n"
-        f"STDERR:\n{run_proc.stderr}"
-    )
-    assert "[PASS] test_default_off_and_invariants" in run_proc.stdout
-
-
-def test_window_hash_collision_safety(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_window_hash_collision_safety" in run_proc.stdout
-
-
-def test_ngram_chain_longest_match_and_ring_eviction(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_ngram_chain_longest_match_and_ring_eviction" in run_proc.stdout
-
-
-def test_copy_edit_and_wide_copy_on_code_edit_and_summary_patterns(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_copy_edit_and_wide_copy_patterns" in run_proc.stdout
-
-
-def test_guess_gate_backoff_and_recovery(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_guess_gate_backoff_and_recovery" in run_proc.stdout
-    assert "ALL_TESTS_PASSED (5/5)" in run_proc.stdout
+if __name__ == "__main__":
+    unittest.main()

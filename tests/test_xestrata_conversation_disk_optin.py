@@ -1,6 +1,7 @@
 """Pytest harness compiling & running a C++17 ASan/UBSan test binary for ConversationDisk opt-in port."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -522,11 +523,15 @@ int main() {
 
 
 def _compiler_supports_sanitizers() -> bool:
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False
     with tempfile.TemporaryDirectory() as tmpdir:
-        binary = os.path.join(tmpdir, "san_probe")
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
         proc = subprocess.run(
             [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
@@ -539,16 +544,21 @@ def _compiler_supports_sanitizers() -> bool:
             input="int main() { return 0; }\n",
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             return False
-        run = subprocess.run([binary], capture_output=True, text=True, check=False)
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return run.returncode == 0
 
 
 class TestXeStrataConversationDiskOptIn(unittest.TestCase):
     def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         repo_root = Path(__file__).resolve().parent.parent
         disk_hpp = repo_root / "engine" / "include" / "strata" / "core" / "conversation_disk.hpp"
         disk_cpp = repo_root / "engine" / "src" / "core" / "conversation_disk.cpp"
@@ -559,9 +569,10 @@ class TestXeStrataConversationDiskOptIn(unittest.TestCase):
             test_cpp = os.path.join(tmpdir, "test_conversation_disk_optin.cpp")
             with open(test_cpp, "w", encoding="utf-8") as f:
                 f.write(CPP_TEST_SOURCE)
-            binary = os.path.join(tmpdir, f"test_conversation_disk_{label}")
+            ext = ".exe" if os.name == "nt" else ""
+            binary = os.path.join(tmpdir, f"test_conversation_disk_{label}{ext}")
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-Wall",
                 "-Wextra",
@@ -579,6 +590,8 @@ class TestXeStrataConversationDiskOptIn(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -596,6 +609,8 @@ class TestXeStrataConversationDiskOptIn(unittest.TestCase):
                 [binary],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -611,7 +626,7 @@ class TestXeStrataConversationDiskOptIn(unittest.TestCase):
 
     def test_asan_ubsan(self) -> None:
         if not _compiler_supports_sanitizers():
-            self.skipTest("g++ on this host does not support -fsanitize=address,undefined")
+            self.skipTest("ASan/UBSan not supported by host g++")
         self._compile_and_run(
             ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
             "asan_ubsan",

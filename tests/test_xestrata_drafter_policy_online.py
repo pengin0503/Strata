@@ -5,12 +5,13 @@ engine/include/strata/spec/drafter_policy_rx7800xt.hpp.
 
 from __future__ import annotations
 
+import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
-from typing import Dict
-
-import pytest
+import unittest
+from typing import Dict, Optional
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HEADER_PATH = (
@@ -428,16 +429,47 @@ int main() {
 """
 
 
-def _compile_and_run(extra_flags: list[str], tag: str) -> Dict[str, object]:
+def _compiler_supports_sanitizers(gpp: str | None) -> bool:
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory(prefix="strata_san_probe_") as tmpdir:
+        ext = ".exe" if os.name == "nt" else ""
+        src = pathlib.Path(tmpdir) / "probe.cpp"
+        binary = pathlib.Path(tmpdir) / f"probe{ext}"
+        src.write_text("int main() { return 0; }\n", encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                str(src),
+                "-o",
+                str(binary),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
+
+
+def _compile_and_run(gpp: str, extra_flags: list[str], tag: str) -> Dict[str, object]:
     include_dir = REPO_ROOT / "engine" / "include"
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix=f"strata_dp_{tag}_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix=f"strata_dp_{tag}_") as tmpdir:
         tmp = pathlib.Path(tmpdir)
+        ext = ".exe" if os.name == "nt" else ""
         src_file = tmp / f"test_drafter_policy_{tag}.cpp"
-        bin_file = tmp / f"test_drafter_policy_{tag}"
+        bin_file = tmp / f"test_drafter_policy_{tag}{ext}"
         src_file.write_text(CPP_TEST_SOURCE, encoding="utf-8")
 
         cmd = [
-            "g++",
+            gpp,
             "-std=c++17",
             "-Wall",
             "-Wextra",
@@ -448,85 +480,119 @@ def _compile_and_run(extra_flags: list[str], tag: str) -> Dict[str, object]:
             "-o",
             str(bin_file),
         ]
-        compile_proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        compile_proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         run_proc = None
         if compile_proc.returncode == 0:
-            run_proc = subprocess.run([str(bin_file)], capture_output=True, text=True, check=False)
+            run_proc = subprocess.run([str(bin_file)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return {"compile_proc": compile_proc, "run_proc": run_proc}
 
 
-@pytest.fixture(scope="module")
-def o2_build() -> Dict[str, object]:
-    return _compile_and_run(["-O2"], "o2")
+class TestXeStrataDrafterPolicyOnline(unittest.TestCase):
+    gpp: Optional[str] = None
+    o2_build: Optional[Dict[str, object]] = None
+    sanitizer_build: Optional[Dict[str, object]] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        if cls.gpp:
+            cls.o2_build = _compile_and_run(cls.gpp, ["-O2"], "o2")
+            if _compiler_supports_sanitizers(cls.gpp):
+                cls.sanitizer_build = _compile_and_run(
+                    cls.gpp, ["-O1", "-g", "-fsanitize=address,undefined"], "asan_ubsan"
+                )
+
+    def _require_o2(self) -> Dict[str, object]:
+        if not self.gpp or self.o2_build is None:
+            self.skipTest("g++ not available on this host")
+        return self.o2_build
+
+    def _require_sanitizer(self) -> Dict[str, object]:
+        if not self.gpp:
+            self.skipTest("g++ not available on this host")
+        if self.sanitizer_build is None:
+            self.skipTest("ASan/UBSan not supported by host g++")
+        return self.sanitizer_build
+
+    def test_header_exists(self) -> None:
+        self.assertTrue(HEADER_PATH.is_file(), f"Expected header at {HEADER_PATH}")
+
+    def test_o2_compiles_with_zero_warnings_and_passes(self) -> None:
+        o2_build = self._require_o2()
+        compile_proc = o2_build["compile_proc"]
+        run_proc = o2_build["run_proc"]
+        self.assertIsInstance(compile_proc, subprocess.CompletedProcess)
+        assert isinstance(compile_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"O2 compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(compile_proc.stderr.strip(), "", f"Unexpected O2 warnings:\n{compile_proc.stderr}")
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"O2 run failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("ALL_TESTS_PASSED (6/6)", run_proc.stdout)
+
+    def test_asan_ubsan_compiles_with_zero_warnings(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        compile_proc = sanitizer_build["compile_proc"]
+        self.assertIsInstance(compile_proc, subprocess.CompletedProcess)
+        assert isinstance(compile_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"ASan/UBSan compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"Unexpected ASan/UBSan warnings:\n{compile_proc.stderr}",
+        )
+
+    def test_default_off_and_linear_only_gdn_invariants(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"ASan/UBSan run failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("[PASS] test_default_off_opt_in_guard", run_proc.stdout)
+        self.assertIn("[PASS] test_gdn_linear_only_guard", run_proc.stdout)
+
+    def test_mtp_df2_separation_and_empirical_bayes_shrinkage(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_mtp_df2_statistical_separation_and_eb_shrinkage", run_proc.stdout)
+
+    def test_cost_steps_pava_monotonicity_and_global_hysteresis(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_cost_steps_and_pava_monotonicity", run_proc.stdout)
+        self.assertIn("[PASS] test_global_argmax_and_hysteresis", run_proc.stdout)
+
+    def test_bandit_switch_and_adversarial_edge_cases(self) -> None:
+        sanitizer_build = self._require_sanitizer()
+        run_proc = sanitizer_build["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_bandit_switch_and_edge_cases", run_proc.stdout)
+        self.assertIn("ALL_TESTS_PASSED (6/6)", run_proc.stdout)
 
 
-@pytest.fixture(scope="module")
-def sanitizer_build() -> Dict[str, object]:
-    return _compile_and_run(["-O1", "-g", "-fsanitize=address,undefined"], "asan_ubsan")
-
-
-def test_header_exists() -> None:
-    assert HEADER_PATH.is_file(), f"Expected header at {HEADER_PATH}"
-
-
-def test_o2_compiles_with_zero_warnings_and_passes(o2_build: Dict[str, object]) -> None:
-    compile_proc = o2_build["compile_proc"]
-    run_proc = o2_build["run_proc"]
-    assert isinstance(compile_proc, subprocess.CompletedProcess)
-    assert compile_proc.returncode == 0, (
-        f"O2 compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}"
-    )
-    assert compile_proc.stderr.strip() == "", f"Unexpected O2 warnings:\n{compile_proc.stderr}"
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0, (
-        f"O2 run failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}"
-    )
-    assert "ALL_TESTS_PASSED (6/6)" in run_proc.stdout
-
-
-def test_asan_ubsan_compiles_with_zero_warnings(sanitizer_build: Dict[str, object]) -> None:
-    compile_proc = sanitizer_build["compile_proc"]
-    assert isinstance(compile_proc, subprocess.CompletedProcess)
-    assert compile_proc.returncode == 0, (
-        f"ASan/UBSan compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}"
-    )
-    assert compile_proc.stderr.strip() == "", (
-        f"Unexpected ASan/UBSan warnings:\n{compile_proc.stderr}"
-    )
-
-
-def test_default_off_and_linear_only_gdn_invariants(sanitizer_build: Dict[str, object]) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0, (
-        f"ASan/UBSan run failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}"
-    )
-    assert "[PASS] test_default_off_opt_in_guard" in run_proc.stdout
-    assert "[PASS] test_gdn_linear_only_guard" in run_proc.stdout
-
-
-def test_mtp_df2_separation_and_empirical_bayes_shrinkage(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_mtp_df2_statistical_separation_and_eb_shrinkage" in run_proc.stdout
-
-
-def test_cost_steps_pava_monotonicity_and_global_hysteresis(
-    sanitizer_build: Dict[str, object],
-) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_cost_steps_and_pava_monotonicity" in run_proc.stdout
-    assert "[PASS] test_global_argmax_and_hysteresis" in run_proc.stdout
-
-
-def test_bandit_switch_and_adversarial_edge_cases(sanitizer_build: Dict[str, object]) -> None:
-    run_proc = sanitizer_build["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_bandit_switch_and_edge_cases" in run_proc.stdout
-    assert "ALL_TESTS_PASSED (6/6)" in run_proc.stdout
+if __name__ == "__main__":
+    unittest.main()
