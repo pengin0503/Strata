@@ -34,34 +34,79 @@ struct VisionLoanOut {
     std::vector<float> main;
 };
 
+namespace vision_loan_cmd_detail {
+inline bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if (a > (std::numeric_limits<int64_t>::max)() / b) return false;
+    out = a * b;
+    return true;
+}
+}  // namespace vision_loan_cmd_detail
+
 /// Dynamic aspect-preserving grid size aligned to `align = patch * merge`, clamped to `[min_tokens, max_tokens]`.
 inline VisionLoanSize vision_reader_size(int64_t width, int64_t height, int64_t align,
                                          int64_t min_tokens, int64_t max_tokens) {
     if (width <= 0 || height <= 0 || align <= 0) return {0, 0};
-    const int64_t patch_area = align * align;
-    const int64_t min_pixels = std::max<int64_t>(0, min_tokens) * patch_area;
-    const int64_t max_pixels = std::max<int64_t>(0, max_tokens) * patch_area;
-    auto round_by = [align](double x) {
-        return static_cast<int64_t>(std::llround(x / static_cast<double>(align))) * align;
+    int64_t patch_area = 0;
+    if (!vision_loan_cmd_detail::checked_mul_i64(align, align, patch_area)) return {0, 0};
+    int64_t min_pixels = 0;
+    int64_t max_pixels = 0;
+    if (!vision_loan_cmd_detail::checked_mul_i64((std::max<int64_t>)(0, min_tokens), patch_area, min_pixels) ||
+        !vision_loan_cmd_detail::checked_mul_i64((std::max<int64_t>)(0, max_tokens), patch_area, max_pixels)) {
+        return {0, 0};
+    }
+    const double max_q_d = static_cast<double>((std::numeric_limits<int64_t>::max)() / align);
+    constexpr double kI64LimitD = 9223372036854775808.0;  // 2^63
+    auto checked_scale = [align, max_q_d](double q_d, int64_t& out) -> bool {
+        if (!std::isfinite(q_d) || q_d < 0.0 || q_d >= kI64LimitD || q_d > max_q_d) return false;
+        return vision_loan_cmd_detail::checked_mul_i64(static_cast<int64_t>(q_d), align, out);
     };
-    auto ceil_by = [align](double x) {
-        return static_cast<int64_t>(std::ceil(x / static_cast<double>(align))) * align;
+    auto round_by = [align, &checked_scale](double x, int64_t& out) -> bool {
+        return checked_scale(std::round(x / static_cast<double>(align)), out);
     };
-    auto floor_by = [align](double x) {
-        return static_cast<int64_t>(std::floor(x / static_cast<double>(align))) * align;
+    auto ceil_by = [align, &checked_scale](double x, int64_t& out) -> bool {
+        return checked_scale(std::ceil(x / static_cast<double>(align)), out);
     };
-    int64_t w = std::max<int64_t>(align, round_by(static_cast<double>(width)));
-    int64_t h = std::max<int64_t>(align, round_by(static_cast<double>(height)));
-    if (max_pixels > 0 && h * w > max_pixels) {
+    auto floor_by = [align, &checked_scale](double x, int64_t& out) -> bool {
+        return checked_scale(std::floor(x / static_cast<double>(align)), out);
+    };
+    int64_t rw = 0;
+    int64_t rh = 0;
+    if (!round_by(static_cast<double>(width), rw) || !round_by(static_cast<double>(height), rh)) {
+        return {0, 0};
+    }
+    int64_t w = (std::max<int64_t>)(align, rw);
+    int64_t h = (std::max<int64_t>)(align, rh);
+    int64_t area = 0;
+    const bool area_ok = vision_loan_cmd_detail::checked_mul_i64(h, w, area);
+    if (max_pixels > 0 && (!area_ok || area > max_pixels)) {
         const double beta =
             std::sqrt(static_cast<double>(height) * static_cast<double>(width) / static_cast<double>(max_pixels));
-        h = std::max<int64_t>(align, floor_by(static_cast<double>(height) / beta));
-        w = std::max<int64_t>(align, floor_by(static_cast<double>(width) / beta));
-    } else if (min_pixels > 0 && h * w < min_pixels) {
+        if (!std::isfinite(beta) || !(beta > 0.0)) return {0, 0};
+        int64_t fh = 0;
+        int64_t fw = 0;
+        if (!floor_by(static_cast<double>(height) / beta, fh) ||
+            !floor_by(static_cast<double>(width) / beta, fw)) {
+            return {0, 0};
+        }
+        h = (std::max<int64_t>)(align, fh);
+        w = (std::max<int64_t>)(align, fw);
+    } else if (min_pixels > 0 && area_ok && area < min_pixels) {
         const double beta =
             std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * static_cast<double>(width)));
-        h = std::max<int64_t>(align, ceil_by(static_cast<double>(height) * beta));
-        w = std::max<int64_t>(align, ceil_by(static_cast<double>(width) * beta));
+        if (!std::isfinite(beta) || !(beta > 0.0)) return {0, 0};
+        int64_t ch = 0;
+        int64_t cw = 0;
+        if (!ceil_by(static_cast<double>(height) * beta, ch) ||
+            !ceil_by(static_cast<double>(width) * beta, cw)) {
+            return {0, 0};
+        }
+        h = (std::max<int64_t>)(align, ch);
+        w = (std::max<int64_t>)(align, cw);
     }
     return {w, h};
 }
@@ -73,7 +118,9 @@ inline bool write_sve1_record(const std::string& out_path, const OutLike& out, s
     const int64_t grid_w = out.grid_w;
     const int64_t grid_h = out.grid_h;
     const int64_t dim = out.dim;
+    constexpr int64_t kMaxI32 = (std::numeric_limits<int32_t>::max)();
     if (rows < 1 || grid_w < 1 || grid_h < 1 || dim < 1 ||
+        rows > kMaxI32 || grid_w > kMaxI32 || grid_h > kMaxI32 || dim > kMaxI32 ||
         grid_w > (std::numeric_limits<int64_t>::max)() / grid_h ||
         grid_w * grid_h != rows ||
         rows > (std::numeric_limits<int64_t>::max)() / dim ||
@@ -81,7 +128,14 @@ inline bool write_sve1_record(const std::string& out_path, const OutLike& out, s
         err = "invalid SVE1 payload dimensions";
         return false;
     }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     std::FILE* f = std::fopen(out_path.c_str(), "wb");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     if (f == nullptr) {
         err = "cannot write " + out_path;
         return false;
@@ -174,11 +228,11 @@ public:
 
         const int64_t patch = vision_dyn.patch();
         const int64_t merge = vision_dyn.merge();
-        if (patch <= 0 || merge <= 0) {
+        int64_t align = 0;
+        if (patch <= 0 || merge <= 0 || !vision_loan_cmd_detail::checked_mul_i64(patch, merge, align)) {
             res.error = "invalid vision patch/merge geometry";
             return res;
         }
-        const int64_t align = patch * merge;
 
         struct PrepImg {
             std::string out_path;
@@ -200,19 +254,23 @@ public:
                 res.error = perr.empty() ? ("cannot prepare the image " + job.first) : perr;
                 return res;
             }
-            const int64_t n_tok = (sz.w / align) * (sz.h / align);
+            int64_t n_tok = 0;
+            if (!vision_loan_cmd_detail::checked_mul_i64(sz.w / align, sz.h / align, n_tok)) {
+                res.error = "image token count overflow";
+                return res;
+            }
             if (eff_max > 0 && n_tok > eff_max + eff_max / 8) {
                 res.error = "the picture became " + std::to_string(static_cast<long long>(n_tok)) +
                             " image tokens, over the limit of " +
                             std::to_string(static_cast<long long>(eff_max)) + " (vision.max_tokens)";
                 return res;
             }
-            const int64_t patches = (sz.w / patch) * (sz.h / patch);
-            if (patches <= 0) {
+            int64_t patches = 0;
+            if (!vision_loan_cmd_detail::checked_mul_i64(sz.w / patch, sz.h / patch, patches) || patches <= 0) {
                 res.error = "image produced zero patches";
                 return res;
             }
-            max_patches = std::max(max_patches, patches);
+            max_patches = (std::max)(max_patches, patches);
             prepped.push_back({job.second, sz, std::move(rgb), t0});
         }
 
@@ -259,8 +317,10 @@ public:
                     const int64_t out_gw = out.grid_w;
                     const int64_t out_gh = out.grid_h;
                     const int64_t out_dim = out.dim;
+                    int64_t out_grid = 0;
                     if (out_rows < 1 || out_gw < 1 || out_gh < 1 ||
-                        out_gw * out_gh != out_rows ||
+                        !vision_loan_cmd_detail::checked_mul_i64(out_gw, out_gh, out_grid) ||
+                        out_grid != out_rows ||
                         (config_.expected_embd > 0 && out_dim != config_.expected_embd)) {
                         fail = "the image grid or embedding width does not match the model";
                         break;

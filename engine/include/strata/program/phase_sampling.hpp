@@ -160,7 +160,7 @@ inline int max_phase_penalty_last_n(const strata::kernels::EdtSamplerParams& bas
     int max_n = (base_pen && base.penalty_last_n > 0) ? base.penalty_last_n : 0;
     if (ps.think_penalty_present > 0.0f) {
         const int think_n = base.penalty_last_n > 0 ? base.penalty_last_n : 64;
-        max_n = std::max(max_n, think_n);
+        max_n = (std::max)(max_n, think_n);
     }
     return max_n;
 }
@@ -180,7 +180,7 @@ inline strata::kernels::EdtSamplerParams resolve_phase_sampling(
     strata::kernels::EdtSamplerParams sp = base;
     if (grammar_active || (ps.active() && phase == SamplingPhase::Tool)) {
         const float target = ps.tool_temperature >= 0.0f ? ps.tool_temperature : (0.25f * base.temperature);
-        sp.temperature = std::min(target, base.temperature);
+        sp.temperature = (std::min)(target, base.temperature);
         sp.greedy = sp.temperature <= 0.0f;
         sp.edt = false;
     } else if (ps.active() && phase == SamplingPhase::Think) {
@@ -258,7 +258,7 @@ struct VerifyWindowSamplingPlan {
         const uint32_t* main_allowed = nullptr,
         const uint32_t* bonus_allowed = nullptr,
         size_t mask_words_per_row = 0) const {
-        const int rows = std::max(cut.T, 0);
+        const int rows = (std::max)(cut.T, 0);
         std::vector<strata::kernels::EdtSamplerParams> out;
         out.reserve(static_cast<size_t>(rows));
         for (int r = 0; r < rows; ++r) {

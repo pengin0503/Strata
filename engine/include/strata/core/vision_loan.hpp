@@ -20,6 +20,14 @@
 
 namespace strata::core {
 
+#ifndef STRATA_CORE_ADD_SAT_U64_DEFINED
+#define STRATA_CORE_ADD_SAT_U64_DEFINED
+inline constexpr uint64_t add_sat_u64(uint64_t a, uint64_t b) noexcept {
+    const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+    return (b > max_u64 - a) ? max_u64 : (a + b);
+}
+#endif
+
 // ============================================================================
 // RX 7800 XT (16 GiB VRAM, gfx1101) Budget Constants & Helpers
 // ============================================================================
@@ -109,13 +117,13 @@ inline int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const 
                                      int64_t live, size_t row0, size_t row1) {
     int64_t floor = 0;
     if (live <= 0 || in_ram.empty()) return floor;
-    const size_t end = std::min({row1, slot_of.size(), in_ram.size()});
+    const size_t end = (std::min)({row1, slot_of.size(), in_ram.size()});
     for (size_t i = row0; i < end; ++i) {
         const int64_t s = slot_of[i];
         if (s < 0 || s >= live) continue;
-        if (in_ram[i] == 0) floor = std::max<int64_t>(floor, s + 1);
+        if (in_ram[i] == 0) floor = (std::max<int64_t>)(floor, s + 1);
     }
-    return std::min(floor, live);
+    return (std::min)(floor, live);
 }
 
 /// Whole-table form of `image_lend_floor_rows`.
@@ -157,7 +165,7 @@ inline bool pack_arena_blocks(const std::vector<std::pair<uint8_t*, uint64_t>>& 
         const uint64_t rem = v % align;
         if (rem == 0) return v;
         const uint64_t add = align - rem;
-        if (v > std::numeric_limits<uint64_t>::max() - add) return std::numeric_limits<uint64_t>::max();
+        if (v > (std::numeric_limits<uint64_t>::max)() - add) return (std::numeric_limits<uint64_t>::max)();
         return v + add;
     };
     std::vector<uint64_t> cursors(spans.size(), 0);
@@ -167,7 +175,7 @@ inline bool pack_arena_blocks(const std::vector<std::pair<uint8_t*, uint64_t>>& 
             continue;
         }
         const uint64_t need = round_up(raw_bytes);
-        if (need == std::numeric_limits<uint64_t>::max() && raw_bytes != need) {
+        if (need == (std::numeric_limits<uint64_t>::max)() && raw_bytes != need) {
             placements.clear();
             return false;
         }
@@ -311,7 +319,7 @@ public:
                                     CollectSpans&& collect_spans,
                                     uint64_t extra_alloc_bytes = 0ULL,
                                     size_t row0 = 0,
-                                    size_t row1 = std::numeric_limits<size_t>::max()) {
+                                    size_t row1 = (std::numeric_limits<size_t>::max)()) {
         VisionLoanDecision out;
         if (!config_.enabled) {
             out.reject_reason = VisionLoanRejectReason::DisabledOptInOff;
@@ -335,7 +343,7 @@ public:
             return out;
         }
 
-        const size_t eff_row1 = std::min(row1, slot_of.size());
+        const size_t eff_row1 = (std::min)(row1, slot_of.size());
         const int64_t lend_floor =
             config_.require_zero_ssd ? image_lend_floor_rows(slot_of, in_ram, live_slots, row0, eff_row1) : 0;
         if (lend_floor >= live_slots) {
@@ -362,7 +370,7 @@ public:
 
         uint64_t span_bytes = 0;
         for (const auto& sp : chosen_spans) {
-            if (sp.second > std::numeric_limits<uint64_t>::max() - span_bytes) {
+            if (sp.second > (std::numeric_limits<uint64_t>::max)() - span_bytes) {
                 out.reject_reason = VisionLoanRejectReason::VramBudgetExceeded;
                 ++acct_.total_rejects;
                 return out;
@@ -382,14 +390,14 @@ public:
         for (uint64_t b : block_sizes) {
             if (b == 0) continue;
             const uint64_t rem = b % align;
-            const uint64_t aligned = (rem == 0) ? b : (b + (align - rem));
-            packed_bytes += aligned;
+            const uint64_t aligned = (rem == 0) ? b : add_sat_u64(b, align - rem);
+            packed_bytes = add_sat_u64(packed_bytes, aligned);
         }
 
         state_ = VisionLoanState::Borrowed;
         acct_.active_borrowed_bytes = span_bytes;
         acct_.active_packed_bytes = packed_bytes;
-        acct_.peak_borrowed_bytes = std::max(acct_.peak_borrowed_bytes, span_bytes);
+        acct_.peak_borrowed_bytes = (std::max)(acct_.peak_borrowed_bytes, span_bytes);
         acct_.active_first_slot = first;
         acct_.active_lent_slots = live_slots - first;
         ++acct_.total_borrows;
@@ -416,7 +424,7 @@ public:
     /// returning active borrowed bytes to 0 and recording any SSD reads (must be 0 under 0-SSD invariant).
     bool finish_reclaim(uint64_t ssd_reads_observed = 0ULL) noexcept {
         if (state_ != VisionLoanState::Reclaiming) return false;
-        acct_.total_ssd_reads += ssd_reads_observed;
+        acct_.total_ssd_reads = add_sat_u64(acct_.total_ssd_reads, ssd_reads_observed);
         acct_.active_borrowed_bytes = 0;
         acct_.active_packed_bytes = 0;
         acct_.active_first_slot = -1;

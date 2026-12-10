@@ -239,7 +239,7 @@ inline int pick_from_list_host(const int* sel_ids, const float* sel_logit, int k
             }
         }
     }
-    n_keep = std::max(n_keep, 1);  // First entry is never cut (its own logit is the threshold base).
+    n_keep = (std::max)(n_keep, 1);  // First entry is never cut (its own logit is the threshold base).
 
     if (pp.edt && pp.temperature > 0.0f && !pp.greedy) {
         const EdtResult edt_res = compute_fixed_reference_edt(sel_logit, n_keep,
@@ -314,7 +314,7 @@ inline int sample_single_row_host(const float* row_logits, int n_vocab,
 
     std::unordered_map<int, int> counts;
     if (row_history != nullptr && history_len > 0 && p.penalty_last_n > 0) {
-        const int hlen = std::max(0, std::min(p.penalty_last_n, history_len));
+        const int hlen = (std::max)(0, (std::min)(p.penalty_last_n, history_len));
         const int* h = row_history + (history_len - hlen);
         for (int i = 0; i < hlen; ++i) {
             if (h[i] >= 0 && h[i] < n_vocab) {
@@ -356,7 +356,7 @@ inline int sample_single_row_host(const float* row_logits, int n_vocab,
         return best >= 0 ? best : 0;
     }
 
-    const int k = std::min(n_vocab, (p.top_k > 0 && p.top_k < kSamplerHostKMax) ? p.top_k : kSamplerHostKMax);
+    const int k = (std::min)(n_vocab, (p.top_k > 0 && p.top_k < kSamplerHostKMax) ? p.top_k : kSamplerHostKMax);
     cand.clear();
     if (cand.capacity() < static_cast<size_t>(n_vocab)) {
         cand.reserve(static_cast<size_t>(n_vocab));
@@ -367,7 +367,7 @@ inline int sample_single_row_host(const float* row_logits, int n_vocab,
         }
     }
 
-    const size_t take = std::min(cand.size(), static_cast<size_t>(k));
+    const size_t take = (std::min)(cand.size(), static_cast<size_t>(k));
     std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(take), cand.end(), better);
 
     int sel_ids[kSamplerHostKMax] = {};
