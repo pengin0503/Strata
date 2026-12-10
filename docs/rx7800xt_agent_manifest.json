@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.5.0",
+  "schema_version": "1.6.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -74,6 +74,7 @@
   "agy_pack": {
     "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "external_candidates_2026_12_10": "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
+    "metrics_and_probes_registry": "docs/agy/METRICS_AND_PROBES_REGISTRY.json",
     "execution_dag": "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
     "subagent_swarms": "docs/agy/SUBAGENT_SWARM_TEMPLATES.json",
     "ab_gates_and_triage": "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
@@ -92,6 +93,7 @@
     "docs/rx7800xt_agent_manifest.json",
     "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
+    "docs/agy/METRICS_AND_PROBES_REGISTRY.json",
     "docs/RX7800XT_MASTER_INDEX.md",
     "docs/RX7800XT_CODE_AND_TOOLS_MAP.md",
     "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md",
