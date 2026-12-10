@@ -1,0 +1,82 @@
+# `strata-RX7800XT` 統合マスターインデックス & ステータス台帳（SSOT）
+
+- **最終更新**: `2026-12-10`
+- **対象環境**: AMD Radeon RX 7800 XT（`gfx1101`, 16 GiB VRAM, `60 CU`, `L2 4 MiB`, `MALL 64 MiB`）+ Ryzen 7 9700X + 32 GB DDR5-5600 + **Ubuntu 24.04.5 LTS + apt ROCm 10.2**
+- **目的**: `docs/`（160+ 件）および `docs/research/`（45+ 件）に点在する資料の重複探索によるトークン浪費を防ぎ、**「今読むべき正本」「実装済み」「未実装」「調査・参照」「上流専用（読まない）」**を一目で判別できるようにする。
+
+---
+
+## 0. エージェント向けトークン節約ルール（必読）
+
+1. **セッション開始時は以下の「現役 SSOT 5 ファイル」だけを読むこと**（他の `docs/*.md` や `docs/research/*.md` を総当たり検索・全読込しない）。
+2. **「上流専用（セクション 5）」のファイルは RX 7800 XT + Ubuntu 環境では一切開かないこと**（`DETAILS.md` 207 KB や `INTEL.md` 50 KB 等だけで数万トークンを消費する）。
+3. **「実装済み・完了アーカイブ（セクション 2）」は原則再読不要**。過去の失敗知見だけ確認したい場合は `docs/RX7800XT_MEASURED_LEDGER.md` の Dead End 節を参照する。
+
+---
+
+## 1. 現役 SSOT（これだけ読めば OK — 計 5 ファイル）
+
+| 役割 | ファイルパス | 内容 |
+| --- | --- | --- |
+| **全体地図（本書）** | `docs/RX7800XT_MASTER_INDEX.md` | 全ドキュメントのステータス分類（実装済み／未実装／調査／上流専用） |
+| **Phase C 公式設計** | `docs/MIX1_WAVE8_10_DESIGN.md` | `mix-s` Stage 1–4（KV `fp16/int8/k8v4`、`--serve` プロトコル、Wave 8–10 設計） |
+| **Phase C 10-Track 深掘り + Desktop 設計** | `docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md` | Prefill WMMA/LDS、GDN 融合、MoE、60-CU 自動チューナー、複合ドラフタ、ROCm 10.2 監査、Ubuntu Desktop 統合の完全仕様 |
+| **実測台帳 & Dead End** | `docs/RX7800XT_MEASURED_LEDGER.md` | 実測記録（`mix-s` `136.15` Code / `97.41` JA / `1,788.6` 16K prefill）および不採用・失敗知見の正本 |
+| **直近ハンドオフ / 残件** | `docs/AGY_LAST_HANDOFF.md` / `docs/PR24_CI_FIX_AND_FINDINGS.md` | 直近の環境状態、`server.py` `import random` 欠落などの即時修正メモ |
+
+### 不変条件（全タスク共通・再確認用）
+- **0-SSD**: `pswpin_delta == 0 && pswpout_delta == 0`、`STRATA_DRIVE_TEMP` 未設定
+- **品質・量子化**: `STRATA_HC_Q8=0`、`STRATA_KV_FP8=0`、`ΔKLD <= 0.005`、Needle `3/3`
+- **Dual-OS VRAM 上限**: `ubuntu_2404_display = 15,360 MiB`（安全天井 `14,848 MiB`） / `ubuntu_2404_headless = 15,872 MiB`（`15,360 MiB`） / `windows_11_wddm = 14,848 MiB`（`14,336 MiB`）
+- **設計前チェック 5 項目（統合済み）**: (1) `k8v4` レート `7.68 MiB/1K`（192K `1.44 GiB` / 256K `1.92 GiB`）、(2) 256K 時の動的 prefill chunk キャップ（`<= safe_cap - 512 MiB`）、(3) `temperature > 0` 時の MTP rejection sampling、(4) マルチターン `RESUME n` は厳密延長時のみ再利用、(5) `STRATA_HIP_GRAPH` は Ubuntu で A/B ゲート通過後のみ有効。
+
+---
+
+## 2. 実装済み・完了アーカイブ（再実装・再調査不要）
+
+### 2.1 `rx7800xt-opt` マージ済み（Wave 1–7C / PR #24 完了分）
+- **ネイティブ `MIX1 v1` リーダー & `gfx1101` Wave32 カーネル**: `docs/MIX1_OPT_LOG.md`, `docs/STRATA_RX7800XT_LGPLV3_MIX_S_MIGRATION.md`, `docs/XESTRATA_MIX1_VS_STRATA_RX7800XT_ANALYSIS.md`
+- **Desktop Auto-Tuner & 円形コンテキストリング**: `docs/STRATA_DESKTOP_AUTOTUNE_RING_DESIGN.md`, `docs/STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md`
+- **旧世代マイルストーン記録**: `docs/PR14_QWEN4_35B_1M_AND_QUALITY.md`, `docs/PR19_10LANE_OVERHAUL.md`, `docs/RX7800XT_2026-12-07_SUMMARY.md`, `docs/Q4LITE_VS_GGUF_RX7800XT.md`, `docs/WAVE_Y_RDNA3_AUDIT.md`, `docs/WAVE_OU_SYNC_MANIFEST.md`
+
+### 2.2 歴史的ログ・統合済み旧設計（参照優先度：最低）
+以下はすでに完了または現役 SSOT（セクション 1）へ知見統合済みのため、通常作業では開かなくてよい：
+- **旧 AGY ブリーフ群（16 件）**: `docs/AGY_BRIEF_PC_PHASE0_WAVE1.md` 〜 `docs/AGY_BRIEF_PC_WAVE10*.md`, `docs/AGY_BRIEF_CTX_BEYOND128K.md`, `docs/AGY_BRIEF_DSPARK_KV.md`, `docs/AGY_BRIEF_MAYAINK.md`, `docs/AGY_BRIEF_QWEN4_PORT.md`, `docs/AGY_BRIEF_ROTG4_MICROBENCH.md`, `docs/AGY_BRIEF_TWOTIER_KV*.md`, `docs/AGY_DAY0_MULTIMODEL_RUNBOOK_V8.md`, `docs/AGY_EXECUTION_RUNBOOK_V7_LOCAL_PC.md`, `docs/AGY_EXECUTION_RUNBOOK_WAVE13_BALANCED_AND_GEMMA4.md`
+- **旧リサーチ台帳・フェーズ資料（22 件）**: `docs/RX7800XT_RESEARCH_LEDGER_R20_R22.md` 〜 `R29.md`, `docs/RX7800XT_PHASE_G..J_*.md`, `docs/RX7800XT_ROUND4_*.md`, `docs/RX7800XT_STAGE3_PLAN.md`, `docs/RX7800XT_WAVE3_*.md`, `docs/RX7800XT_WAVE5_*.md`, `docs/RX7800XT_BREAKTHROUGH_OPTIMIZATION_SPEC.md`, `docs/RX7800XT_COMMON_CORE_ARCHITECTURE.md`, `docs/RX7800XT_CROSS_ENGINE_AUDIT_R30.md`, `docs/RX7800XT_GEMINI_RESEARCH.md`（62 KB）, `docs/RX7800XT_NOVEL_COMPOSITIONAL_INVENTIONS_R33.md`（52 KB）, `docs/RX7800XT_ULTRA_512K_ROADMAP_R30.md`, `docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md`（91 KB）, `docs/RX7800XT_WORLD_COMBINATION_SYNTHESIS_R32.md`（31 KB）
+- **旧 `docs/research/` 完了結果群（30+ 件）**: `qwen4-phase0-results.md` 〜 `qwen4-wave9-results.md`, `kvq-stage0..4-results.md`, `kvq-ab-results.md`, `kvq-followup-results.md`, `rx7800xt-qwen4-optimization-master-guide.md`（94 KB）, `qwen4-35b-a3b-rx7800xt-master-v7-2026-12-05.md`（32 KB）, `wave10..25-*.md`, `rx7800xt-round32/33-*.md`, `phase-c-wave8-11-review-and-candidates-2026-12-10.md`（本書および 10-Track 設計書へ統合済み）, `phase-c-prefill-rdna3-and-desktop-design-2026-12-10.md`（10-Track 設計書へ完全包含）
+
+---
+
+## 3. 未実装・進行中バックログ（次に着手する項目）
+
+| 状態 | 項目 | 詳細仕様の参照先 |
+| --- | --- | --- |
+| **PR #25 マージ待ち** | Stage 4 ハードウェア非依存アダプタ + Ubuntu Desktop バー/スライダー/再ロード/思考パネル（`Rx7800XtContextRing.tsx` 配線済み） | PR #25（`feat/phase-c-stage4-hardware-free`） |
+| **即時 1 行修正** | `terminal/serve/server.py` の `import random` 欠落（`temperature > 0, seed=None` で HTTP 500） | `docs/PR24_CI_FIX_AND_FINDINGS.md` |
+| **未実装（最優先・Prefill）** | Track 1: 動的 Prefill Chunk + On-the-Fly LDS 復号 & RDNA3 `WMMA` Prefill GEMM（目標 `16K >= 3,000 tok/s`） | `docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md` §Track 1 |
+| **未実装（高優先・GDN/MoE）** | Track 3–4: GDN 起動削減（`53→39`）+ Chunked BF16 / channels-major GDN、MoE MMQ/Tiling + `T=1..8` Dedup | 同上 §Track 3–4 |
+| **未実装（高優先・Decode）** | Track 5: `MIX1` 60-CU 形状別自動チューナー（`experts.gate_up` `1.07 WG/CU` Tail Effect 解消） | 同上 §Track 5 |
+| **未実装（中優先・投機）** | Track 6: 複合ドラフタ（`MTP + Auto-SAM/suffix-v3 + DFlash2`）コストモデル + `<think>` ループ防止 | 同上 §Track 6 |
+| **未実装（Desktop 最終接続）** | Track 9–10: `NativeModels.tsx`/`ChatModelPicker.tsx` の前回モデル記憶・再ロード受信、`ReasoningBlock.tsx` への `Rx7800XtThinkingPanel` 接続、`server.py` ↔ `mix_serve_adapter.py`、Ubuntu `.desktop` ランチャー | 同上 §Track 9–10 |
+| **任意（BIOS 設定時）** | 9700X iGPU Headless 出力切替（VRAM `15,360 → 15,872 MiB`） | `docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md` |
+
+---
+
+## 4. 調査・補助リファレンス（必要な時だけ局所参照）
+
+- **外部 798 手法の抽出カタログ（gfx11/12 + Strata 58 件のみ）**: `docs/research/lxe-inference-optimization-extract-2026-12-10.md`
+- **Linux 実機手順・プロトコル**: `docs/AGY_LINUX_COLDSTART_PLAYBOOK.md`, `docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md`, `docs/RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md`, `docs/RX7800XT_LINUX_ROCM102_DUAL_OS_GUIDE_R34.md`, `docs/GDN_CONTRACT.md`, `docs/BENCHMARK_PROTOCOL.md`, `docs/research/think-budget-sweep-howto.md`
+- **Win11 切替時のみ参照**: `docs/WIN11_ROCM_RX7800XT_RUNBOOK.md`, `docs/WIN11_TO_LINUX_TOOL_MATRIX.md`
+
+---
+
+## 5. 上流専用・非対象ドキュメント（RX 7800 XT Ubuntu では読まないこと）
+
+upstream Strata 由来であり、本フォークの RX 7800 XT（単GPU・Linux ROCm・Qwen4 `mix-s`）では対象外。検索対象から除外すること：
+
+- **Intel / SYCL 専用**: `docs/A770_SPEED_SPEC.md`, `docs/INTEL.md`, `docs/INTEL_ARC.md`, `docs/INTEL_INT8_EXPERTS.md`
+- **Apple / Mac / Metal 専用**: `docs/MAC.md`, `docs/DEEPSEEK_MAC.md`
+- **NVIDIA / CUDA / Blackwell / V100 / SM120 / DGX Spark 専用**: `docs/DGX_SPARK_LINUX.md`, `docs/INKLING_SM120.md`, `docs/NVFP4.md`, `docs/NVIDIA_V100.md`, `docs/OLDER_GPUS.md`
+- **AMD APU / Multi-GPU 専用**: `docs/RADEON_780M.md`, `docs/STRIX_HALO.md`, `docs/STRIX_HALO_WINDOWS.md`, `docs/MULTI_GPU.md`, `docs/SECOND_GPU.md`
+- **非対象モデル / 旧量子化専用**: `docs/DEEPSEEK41.md`, `docs/QWEN36.md`, `docs/ORCA.md`, `docs/ORCA_Q4_K_S.md`, `docs/INKLING_KV.md`, `docs/INKLING_TURBO.md`, `docs/GYRO.md`, `docs/EXPERTDEC.md`, `docs/UNSLOTH_Q4.md`, `docs/UNSLOTH_Q6.md`, `docs/research/inkling-*.md`, `docs/research/plamo3-*.md`, `docs/research/qwen4-flash-125b-*.md`, `docs/research/qwen4-neon-*.md`, `docs/research/qwen4-yasakani-*.md`, `docs/research/wave11-mega-sprint-strata-gemma4-*.md`
+- **上流一般リファレンス・大型ファイル（高トークン消費注意）**: `docs/DETAILS.md`（207 KB）, `docs/AMD_HIP.md`（70 KB）, `docs/BATCHING.md`（69 KB）, `docs/TERMINAL.md`（55 KB）, `docs/SETTINGS.md`（55 KB）, `docs/DEVELOPER_INTEGRATION_HANDOFF.md`（53 KB）, `docs/DOCKER.md`（37 KB）, `docs/MODELS.md`（31 KB）, `docs/TROUBLESHOOTING.md`（31 KB）, `docs/COMMUNITY_BENCHMARKS.md`, `docs/MEDIA_KIT.md`, `docs/release-notes-0.2.*.md`, `docs/lang/`, `docs/history/`, `docs/paper/`
