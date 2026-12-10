@@ -92,13 +92,27 @@ inline bool trav_env_is_exact_one(const char* value) noexcept {
 
 /// Strictly opt-in (default OFF): only exact "1" enables exact speculative sampling.
 inline bool exact_spec_sampling_enabled(const char* env_override = nullptr) noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const char* v = (env_override != nullptr) ? env_override : std::getenv(kExactSpecSamplingEnvVar);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     return trav_env_is_exact_one(v);
 }
 
 /// Strictly opt-in (default OFF): only exact "1" requests speculative tree verification.
 inline bool exact_spec_tree_verify_enabled(const char* env_override = nullptr) noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const char* v = (env_override != nullptr) ? env_override : std::getenv(kExactSpecTreeVerifyEnvVar);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     return trav_env_is_exact_one(v);
 }
 
@@ -395,14 +409,16 @@ STRATA_TRAV_HD inline bool build_draft_dist(const int32_t* ids, const float* val
 
 /// Inverse-CDF pick over `s.q[0..s.count)` with uniform `u` in [0, 1); returns slot index in [0..s.count).
 STRATA_TRAV_HD inline int draft_dist_pick(const DraftDist& s, double u) {
+    if (s.count <= 0) return -1;
+    const int n = s.count < kTravMaxK ? s.count : kTravMaxK;
     double total = 0.0;
-    for (int i = 0; i < s.count; ++i) total += s.q[i];
+    for (int i = 0; i < n; ++i) total += s.q[i];
     double c = u * total;
-    for (int i = 0; i < s.count; ++i) {
+    for (int i = 0; i < n; ++i) {
         c -= s.q[i];
         if (c < 0.0) return i;
     }
-    return s.count - 1;
+    return n - 1;
 }
 
 /// Build `DraftDist` and sample a single chain token x ~ Q from an independent draft RNG stream.
@@ -900,12 +916,15 @@ STRATA_TRAV_HD inline int trav_qbits(int64_t n) {
 
 /// Fixed-point candidate weight floor(2^qbits * exp(v - top)) using strict non-contracted FP32 arithmetic
 /// so host and device workgroup reductions sum identical integers regardless of reduction order.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off)
+#endif
 STRATA_TRAV_STRICT STRATA_TRAV_HD inline uint64_t trav_mass(float v, float top, int qbits) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     const float x = v - top;
-    if (!(x > -28.5f)) return 0;
+    if (!std::isfinite(x) || !(x > -28.5f) || x > 88.0f) return 0;
     const int n = static_cast<int>(x * 1.44269504088896341f - 0.5f);
     const float fn = static_cast<float>(n);
     float r = x - fn * 0.693359375f;
@@ -921,9 +940,13 @@ STRATA_TRAV_STRICT STRATA_TRAV_HD inline uint64_t trav_mass(float v, float top, 
     y = y + 1.0f;
     const uint32_t mant = static_cast<uint32_t>(y * 8388608.0f);
     const int sh = qbits + n - 23;
+    if (sh >= 64) return 0;
     if (sh >= 0) return static_cast<uint64_t>(mant) << sh;
     return sh > -32 ? static_cast<uint64_t>(mant >> -sh) : 0;
 }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(on)
+#endif
 
 STRATA_TRAV_HD inline double trav_u2d(uint64_t x) {
     return static_cast<double>(static_cast<uint32_t>(x >> 32)) * 4294967296.0 +
@@ -1109,6 +1132,7 @@ STRATA_TRAV_HD inline double trav_sum8(const double* v) {
 /// Canonicalize a node's draft support so its tried children come first in draft order.
 STRATA_TRAV_HD inline bool trav_canon(const DraftDist& s, int ctl, int32_t* ids, double* q, int* nk, int* nt,
                                       int* tail, int* swap) {
+    if (s.count <= 0 || s.count > kTravMaxK) return false;
     *swap = 0;
     *tail = 0;
     if (s.scheme > 0 && ctl != 4) {
