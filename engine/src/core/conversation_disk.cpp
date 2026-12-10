@@ -16,7 +16,15 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <io.h>
+#include <process.h>
 #else
 #include <pthread.h>
 #include <sched.h>
@@ -46,17 +54,25 @@ constexpr size_t kChunk = ConversationBuffer::segment_bytes;
 constexpr const char* kExtension = ".xsc";
 constexpr uint64_t kMaxHeader = uint64_t{1} << 30;
 constexpr uint64_t kMaxLayers = 4096;
-constexpr uint64_t kFnvOffset = 1469598103934665603ull, kFnvPrime = 1099511628211ull;
+constexpr uint64_t kFnvOffset = 14695981039346656037ull, kFnvPrime = 1099511628211ull;
 constexpr size_t kStreamBufBytes = 256u * 1024u;
 
 const char* env_drive_temp() noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const char* v = std::getenv("STRATA_DRIVE_TEMP");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     return (v != nullptr && v[0] != '\0') ? v : nullptr;
 }
 
 bool conversation_keeps_images(const ConversationCheckpoint& old, const std::vector<int32_t>& ids,
                                const std::vector<ConversationImageKey>& images) {
     if (old.imgs.empty()) return true;
+    if (old.imgs.back().start < 0) return false;
     const size_t through = static_cast<size_t>(old.imgs.back().start) + 1;
     return old.imgs.size() <= images.size() && std::equal(old.imgs.begin(), old.imgs.end(), images.begin()) &&
            through <= old.ids.size() && through <= ids.size() &&
@@ -145,10 +161,29 @@ public:
             return false;
         }
 #else
+        const auto pid = static_cast<unsigned long long>(::_getpid());
         tmp_path_ = final_path.parent_path() /
-                    ("." + final_path.filename().string() + "." + std::to_string(id) + ".tmp");
-        fp_ = std::fopen(tmp_path_.string().c_str(), "wb+");
+                    ("." + final_path.filename().string() + "." + std::to_string(pid) + "." +
+                     std::to_string(id) + ".tmp");
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        const int wfd = ::_wopen(tmp_path_.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
+                                 _S_IREAD | _S_IWRITE);
+        if (wfd < 0) {
+            err = "cannot open temp file " + tmp_path_.string();
+            tmp_path_.clear();
+            return false;
+        }
+        fp_ = ::_fdopen(wfd, "wb+");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         if (fp_ == nullptr) {
+            (void) ::_close(wfd);
+            std::error_code rm_ec;
+            fs::remove(tmp_path_, rm_ec);
             err = "cannot open temp file " + tmp_path_.string();
             tmp_path_.clear();
             return false;
@@ -237,6 +272,16 @@ public:
         }
         fp_ = nullptr;
 #endif
+#if defined(_WIN32)
+        if (!::MoveFileExW(tmp_path_.c_str(), final_path_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            err = "cannot publish " + final_path_.string() + ": win32 error " +
+                  std::to_string(static_cast<unsigned long>(::GetLastError()));
+            std::error_code rm_ec;
+            fs::remove(tmp_path_, rm_ec);
+            tmp_path_.clear();
+            return false;
+        }
+#else
         std::error_code ec;
         fs::rename(tmp_path_, final_path_, ec);
         if (ec) {
@@ -246,6 +291,7 @@ public:
             tmp_path_.clear();
             return false;
         }
+#endif
         tmp_path_.clear();
         return true;
     }
@@ -336,7 +382,14 @@ public:
             return false;
         }
 #else
-        fp_ = std::fopen(path.string().c_str(), "rb");
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        fp_ = ::_wfopen(path.c_str(), L"rb");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         if (fp_ == nullptr) {
             err = "cannot open " + path.string();
             return false;
@@ -371,7 +424,7 @@ public:
         size_t need = n;
         while (need > 0) {
             if (pos_ < len_) {
-                const size_t take = std::min(need, len_ - pos_);
+                const size_t take = (std::min)(need, len_ - pos_);
                 std::memcpy(out, buf_.data() + pos_, take);
                 pos_ += take;
                 out += take;
@@ -452,7 +505,7 @@ public:
         const auto* p = static_cast<const uint8_t*>(data);
         total_ += n;
         if (pending_) {
-            const size_t take = std::min(n, sizeof block_ - pending_);
+            const size_t take = (std::min)(n, sizeof block_ - pending_);
             std::memcpy(block_ + pending_, p, take);
             pending_ += take;
             p += take;
@@ -662,7 +715,12 @@ bool decode(const std::vector<uint8_t>& raw, uint32_t version, Header& h) {
     for (int32_t& v : h.ids) if (!r.get(v)) return false;
     if (!r.get(n) || n > r.left() / 16) return false;
     h.imgs.resize(static_cast<size_t>(n));
-    for (auto& k : h.imgs) if (!r.get(k.start) || !r.get(k.hash)) return false;
+    for (auto& k : h.imgs) {
+        if (!r.get(k.start) || !r.get(k.hash) || k.start < 0 ||
+            static_cast<uint64_t>(k.start) >= h.ids.size()) {
+            return false;
+        }
+    }
     if (!r.get(n) || n > r.left() / 24) return false;
     h.checkpoints.resize(static_cast<size_t>(n));
     for (auto& c : h.checkpoints) {
@@ -725,7 +783,7 @@ struct Writer {
         }
         value(kCodecBlosc2);
         for (size_t at = 0; at < n && ok; at += kChunk)
-            chunk(static_cast<const uint8_t*>(p) + at, std::min(kChunk, n - at), typesize);
+            chunk(static_cast<const uint8_t*>(p) + at, (std::min)(kChunk, n - at), typesize);
     }
     void part(const ConversationBuffer& b, int typesize = 0) {
         value(static_cast<uint64_t>(b.size()));
@@ -736,7 +794,7 @@ struct Writer {
         }
         value(kCodecBlosc2);
         for (size_t at = 0; at < b.size() && ok; at += kChunk) {
-            const size_t len = std::min(kChunk, b.size() - at);
+            const size_t len = (std::min)(kChunk, b.size() - at);
             const uint8_t* src = nullptr;
             b.visit(at, len, [&](const uint8_t* p, size_t k, size_t) { if (k == len) src = p; return true; });
             if (src == nullptr) {
@@ -748,6 +806,10 @@ struct Writer {
         }
     }
     void chunk(const uint8_t* src, size_t len, int typesize) {
+        if (typesize < 1 || typesize > 4) {
+            ok = false;
+            return;
+        }
 #ifdef STRATA_HAVE_BLOSC2
         const int n = compress_chunk(cctx[typesize], src, len, typesize, packed, background);
         if (n <= 0) {
@@ -800,7 +862,7 @@ struct FileReader {
         v.resize(static_cast<size_t>(n));
         if (codec == kCodecNone) return read(v.data(), v.size());
         for (size_t at = 0; at < v.size(); at += kChunk)
-            if (!chunk(v.data() + at, std::min(kChunk, v.size() - at))) return false;
+            if (!chunk(v.data() + at, (std::min)(kChunk, v.size() - at))) return false;
         return true;
     }
     bool part(ConversationBuffer& b) {
@@ -810,7 +872,7 @@ struct FileReader {
         b.resize(static_cast<size_t>(n));
         if (codec == kCodecNone) return b.visit(0, b.size(), [&](uint8_t* p, size_t k, size_t) { return read(p, k); });
         for (size_t at = 0; at < b.size(); at += kChunk) {
-            const size_t len = std::min(kChunk, b.size() - at);
+            const size_t len = (std::min)(kChunk, b.size() - at);
             uint8_t* dst = nullptr;
             b.visit(at, len, [&](uint8_t* p, size_t k, size_t) { if (k == len) dst = p; return true; });
             if (dst != nullptr) {
@@ -951,7 +1013,7 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
     thread_local Blosc2Context cctx[5];
     std::vector<uint8_t> packed;
     for (size_t at = 0; at < n; at += kChunk) {
-        const size_t len = std::min(kChunk, n - at);
+        const size_t len = (std::min)(kChunk, n - at);
         const int k = compress_chunk(cctx[typesize], static_cast<const uint8_t*>(src) + at, len, typesize, packed,
                                      background);
         if (k <= 0) return false;
@@ -974,7 +1036,7 @@ bool conversation_decompress(const uint8_t* src, size_t stored, void* dst, size_
     thread_local Blosc2Context dctx;
     size_t pos = 0;
     for (size_t at = 0; at < n; at += kChunk) {
-        const size_t len = std::min(kChunk, n - at);
+        const size_t len = (std::min)(kChunk, n - at);
         uint64_t bytes = 0;
         if (stored - pos < sizeof bytes) return false;
         std::memcpy(&bytes, src + pos, sizeof bytes);
@@ -1090,16 +1152,19 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
         enabled_.store(false, std::memory_order_release);
         return false;
     }
+    if (options.compress && !conversation_disk_can_compress()) {
+        error = "compression needs c-blosc2, which this build lacks";
+        return false;
+    }
     if (options.dir.empty()) {
         if (const char* env_dir = env_drive_temp()) {
             options.dir = fs::path(env_dir);
         }
     }
-    options_ = std::move(options);
-    if (!ensure_secure_cache_dir(options_.dir, error)) return false;
+    if (!ensure_secure_cache_dir(options.dir, error)) return false;
     std::error_code ec;
     // A write cut short by a crash leaves its .tmp; nothing reads one.
-    for (fs::directory_iterator it(options_.dir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(options.dir, ec), end; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().string();
         const bool old_tmp = name.size() > 8 && name.compare(name.size() - 8, 8, ".xsc.tmp") == 0;
         const bool new_tmp = !name.empty() && name[0] == '.' && name.size() > 4 &&
@@ -1112,12 +1177,9 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
 #ifdef STRATA_HAVE_BLOSC2
     blosc2_once();
 #endif
-    if (options_.compress && !conversation_disk_can_compress()) {
-        error = "compression needs c-blosc2, which this build lacks";
-        return false;
-    }
     {
         std::lock_guard<std::mutex> lk(mu_);
+        options_ = std::move(options);
         enabled_.store(true, std::memory_order_release);
         expire_locked();
         for (const Found& found : scan(options_.dir)) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -198,7 +199,7 @@ inline std::string to_lower_ascii(std::string_view sv) {
   return out;
 }
 
-inline bool parse_bool_strict(std::string_view raw, bool& out_val) noexcept {
+inline bool parse_bool_strict(std::string_view raw, bool& out_val) {
   const std::string lower = to_lower_ascii(trim_copy(raw));
   if (lower.empty() || lower == "0" || lower == "false" || lower == "off" ||
       lower == "no") {
@@ -213,7 +214,7 @@ inline bool parse_bool_strict(std::string_view raw, bool& out_val) noexcept {
 }
 
 inline bool parse_sampler_preset_str(std::string_view raw,
-                                     SamplerPreset& out_preset) noexcept {
+                                     SamplerPreset& out_preset) {
   const std::string lower = to_lower_ascii(trim_copy(raw));
   if (lower == "exact_greedy") {
     out_preset = SamplerPreset::ExactGreedy;
@@ -239,7 +240,7 @@ inline bool is_supported_yarn_target_ctx(uint32_t ctx) noexcept {
 }
 
 inline bool parse_yarn_target_ctx_str(std::string_view raw,
-                                      uint32_t& out_ctx) noexcept {
+                                      uint32_t& out_ctx) {
   const std::string trimmed = trim_copy(raw);
   if (trimmed == "262144") {
     out_ctx = 262144u;
@@ -277,7 +278,7 @@ inline std::vector<std::string> split_comma_list(std::string_view raw) {
 }
 
 inline bool has_lpfchan_os_software_conflict(
-    const std::vector<std::string>& adapters) noexcept {
+    const std::vector<std::string>& adapters) {
   bool has_lpfchan = false;
   bool has_os_software = false;
   for (const auto& adapter : adapters) {
@@ -297,11 +298,16 @@ inline int32_t argmax_prob_index(const std::vector<float>& probs) {
     throw std::invalid_argument("target_probs entry must not be empty");
   }
   int32_t best_id = 0;
-  float best_val = probs[0];
-  for (std::size_t i = 1; i < probs.size(); ++i) {
-    if (probs[i] > best_val) {
+  bool found = false;
+  float best_val = -std::numeric_limits<float>::infinity();
+  for (std::size_t i = 0; i < probs.size(); ++i) {
+    if (std::isnan(probs[i])) {
+      continue;
+    }
+    if (!found || probs[i] > best_val) {
       best_val = probs[i];
       best_id = static_cast<int32_t>(i);
+      found = true;
     }
   }
   return best_id;
@@ -334,6 +340,10 @@ inline ValidationResult validate_config(const Track14RuntimeConfig& cfg) {
     res.add_error(
         ValidationErrorCode::HardLockLoraStackConflict, "STRATA_LORA_ADAPTERS",
         "Hard lock violation: LoRA stacking of LPFchan + OS-Software is forbidden.");
+  } else if (cfg.lora_adapters.size() > 1) {
+    res.add_error(
+        ValidationErrorCode::HardLockLoraStackConflict, "STRATA_LORA_ADAPTERS",
+        "Hard lock violation: single-LoRA invariant violated (at most 1 adapter allowed).");
   }
   if (!detail::is_supported_yarn_target_ctx(cfg.yarn_target_ctx)) {
     res.add_error(
@@ -441,7 +451,15 @@ inline EnvMap read_known_process_env() {
   };
   EnvMap env;
   for (const char* key : kKnownKeys) {
-    if (const char* value = std::getenv(key); value != nullptr) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* value = std::getenv(key);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (value != nullptr) {
       env.emplace(key, std::string(value));
     }
   }
@@ -637,7 +655,7 @@ class Track14RuntimeFacade {
     prop.tree_verify_allowed = prop.decision.tree_verify_allowed;
 
     if (prop.decision.drafter == DrafterKind::SuffixV3 && prop.decision.k > 0) {
-      const std::size_t take = std::min(static_cast<std::size_t>(prop.decision.k),
+      const std::size_t take = (std::min)(static_cast<std::size_t>(prop.decision.k),
                                         prop.suffix_match.draft_tokens.size());
       prop.proposed_tokens.assign(prop.suffix_match.draft_tokens.begin(),
                                   prop.suffix_match.draft_tokens.begin() +
@@ -717,6 +735,20 @@ class Track14RuntimeFacade {
     return out;
   }
 
+  void append_emitted_token(TokenId tok) {
+    if (config_.enable_composite_drafter) {
+      suffix_drafter_.append_token(tok);
+    }
+    ++emitted_tokens_;
+  }
+
+  void record_drafter_observation(DrafterKind kind, int proposed_k, int accepted) {
+    if (config_.enable_composite_drafter && kind != DrafterKind::None &&
+        proposed_k > 0) {
+      drafter_policy_.record_observation(kind, proposed_k, accepted);
+    }
+  }
+
   bool commit_turn(std::uint64_t turn_id,
                    std::vector<TokenId> full_tokens,
                    std::vector<std::uint8_t> gdn_snapshot) {
@@ -745,7 +777,7 @@ class Track14RuntimeFacade {
       std::vector<float>& logits,
       float neg_inf = -std::numeric_limits<float>::infinity()) const noexcept {
     if (!config_.enable_quality_guards || !config_.enable_json_grammar_mask) {
-      return std::min(candidates.size(), logits.size());
+      return (std::min)(candidates.size(), logits.size());
     }
     return json_mask_.mask_top_k(candidates, logits, neg_inf);
   }
