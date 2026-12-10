@@ -2917,7 +2917,6 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         void nativeAction(`instances/${readyInstance.id}/default`)
           .then(() => { selectRemoteModel(null); })
           .catch(() => {
-            clearLastLoadedModel();
             go('models');
           });
         return;
@@ -2930,7 +2929,6 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         void nativeAction('operations', { kind: 'load', args: { model: modelId } })
           .then(() => { selectRemoteModel(null); })
           .catch(() => {
-            clearLastLoadedModel();
             go('models');
           });
         return;
@@ -2944,7 +2942,6 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     }
     void loadVariant(found.id).then((ok) => {
       if (!ok) {
-        clearLastLoadedModel();
         go('models');
       } else {
         selectRemoteModel(null);
