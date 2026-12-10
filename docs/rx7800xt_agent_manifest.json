@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.8.0",
+  "schema_version": "1.9.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -77,8 +77,14 @@
     "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "external_candidates_2026_12_10": "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
     "priority_1_4_2_details": "docs/agy/PRIORITY_1_4_2_IMPLEMENTATION_DETAILS.md",
+    "avalon_ubatch_gdn_spec": "docs/agy/AVALON_DYNAMIC_UBATCH_AND_GDN_FUSION_SPEC.md",
+    "hipblaslt_triton_gfx1101_tuning": "docs/agy/ROCM102_HIPBLASLT_TRITON_GFX1101_TUNING.md",
+    "kernel_anvil_mix1_autotune": "docs/agy/KERNEL_ANVIL_MIX1_AUTOTUNE_BLUEPRINT.md",
+    "exact_profile_and_drafter_ext": "docs/agy/EXACT_PROFILE_AND_COMPOSITE_DRAFTER_EXT.md",
     "lora_on_mix_s_notes": "docs/agy/LORA_ON_MIX_S_DESIGN_NOTES.md",
+    "existing_ja_lora_ab_spec": "docs/agy/EXISTING_JA_LORA_AB_EVAL_SPEC.md",
     "metrics_and_probes_registry": "docs/agy/METRICS_AND_PROBES_REGISTRY.json",
+    "rocprofv3_gfx1101_counters_guide": "docs/agy/ROCPROFV3_GFX1101_COUNTERS_GUIDE.md",
     "execution_dag": "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
     "subagent_swarms": "docs/agy/SUBAGENT_SWARM_TEMPLATES.json",
     "ab_gates_and_triage": "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
@@ -109,8 +115,14 @@
     "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "docs/agy/PHASE_C_EXTERNAL_CANDIDATES_2026_12_10.md",
     "docs/agy/PRIORITY_1_4_2_IMPLEMENTATION_DETAILS.md",
+    "docs/agy/AVALON_DYNAMIC_UBATCH_AND_GDN_FUSION_SPEC.md",
+    "docs/agy/ROCM102_HIPBLASLT_TRITON_GFX1101_TUNING.md",
+    "docs/agy/KERNEL_ANVIL_MIX1_AUTOTUNE_BLUEPRINT.md",
+    "docs/agy/EXACT_PROFILE_AND_COMPOSITE_DRAFTER_EXT.md",
     "docs/agy/LORA_ON_MIX_S_DESIGN_NOTES.md",
+    "docs/agy/EXISTING_JA_LORA_AB_EVAL_SPEC.md",
     "docs/agy/METRICS_AND_PROBES_REGISTRY.json",
+    "docs/agy/ROCPROFV3_GFX1101_COUNTERS_GUIDE.md",
     "docs/RX7800XT_MASTER_INDEX.md",
     "docs/RX7800XT_CODE_AND_TOOLS_MAP.md",
     "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md",
@@ -181,7 +193,7 @@
     {
       "track": 1,
       "priority": 1,
-      "name": "Dynamic Prefill Chunk + On-the-Fly LDS Dequant & RDNA3 WMMA Prefill GEMM (post-MIX1 FWHT128+L=12 dequant FP16/BF16 M>5)",
+      "name": "Dynamic Prefill Chunk + On-the-Fly LDS Dequant & RDNA3 WMMA Prefill GEMM",
       "status": "blueprint_ready",
       "target_metric": "16K prefill >= 3000 tok/s, peak_vram <= safe_ceiling",
       "target_files": [
@@ -235,7 +247,7 @@
         "engine/src/prefill/hipblaslt_tuning.hpp",
         "engine/src/prefill/rocblas_tuning.hpp"
       ],
-      "spec_ref": "docs/agy/TRACK3_4_5_GDN_MOE_60CU_BLUEPRINT.md"
+      "spec_ref": "docs/agy/KERNEL_ANVIL_MIX1_AUTOTUNE_BLUEPRINT.md"
     },
     {
       "track": 6,
@@ -261,12 +273,12 @@
         "engine/src/prefill/prefill.cpp",
         "engine/src/prefill/qsa_nr_parity.cu"
       ],
-      "spec_ref": "docs/agy/TRACK1_WMMA_LDS_BLUEPRINT.md"
+      "spec_ref": "docs/agy/AVALON_DYNAMIC_UBATCH_AND_GDN_FUSION_SPEC.md"
     },
     {
       "track": 8,
       "priority": 8,
-      "name": "ROCm 10.2 ISA/llvm-objdump & hipfire PR #28 Miscompile Audit",
+      "name": "ROCm 10.2 ISA/llvm-objdump & hipfire Audit",
       "status": "audit_checklist_ready",
       "target_files": ["tools/audit_rdna3_roofline.py", "tools/ROCM-ENV-DOCTOR-LINUX.sh"],
       "spec_ref": "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md"
@@ -342,7 +354,6 @@
       "engine/src/tp/",
       "engine/src/ling32/",
       "engine/src/image/",
-      "engine/src/quant/arm/",
       "engine/src/core/nv_defaults.cpp",
       "terminal/strata_control/intel_*.py",
       "terminal/strata_control/mac_fit.py",
