@@ -12,7 +12,7 @@ Hardware-free module that provides:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 OS_VRAM_CAPS_MIB: Dict[str, int] = {
     "win11-wddm": 14848,
@@ -20,11 +20,12 @@ OS_VRAM_CAPS_MIB: Dict[str, int] = {
     "linux-headless": 15872,
 }
 
-# Measured KV reservation rates from docs/MIX1_WAVE8_10_DESIGN.md (Stage 1-1).
+# Measured KV footprint rates from docs/MIX1_WAVE8_10_DESIGN.md (Stage 1-1):
+# fp16: 20.0 MiB/1K, int8: 11.0 MiB/1K (~1.05 GiB @ 96K), k8v4: 7.68 MiB/1K (1.44 GiB @ 192K, 1.92 GiB @ 256K).
 KV_MIB_PER_1K: Dict[str, float] = {
     "fp16": 20.0,
     "int8": 11.0,
-    "k8v4": 9.0,
+    "k8v4": 7.68,
 }
 
 VALID_FRSPEC_PROFILES = ("default", "48k-ja", "ja", "balanced")
@@ -283,7 +284,6 @@ class MockMixServeSession:
                 params[k] = v
 
         temperature = float(params.get("temperature", "0.0"))
-        # Safe multi-turn prefix reuse: reuse ONLY when new prompt strictly extends last_tokens.
         can_resume = (
             len(self.last_tokens) > 0
             and len(prompt_tokens) >= len(self.last_tokens)
