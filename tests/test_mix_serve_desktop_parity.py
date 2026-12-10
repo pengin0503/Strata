@@ -1,0 +1,65 @@
+"""Cross-language parity tests between Python mix_serve_adapter and Desktop JS bridge."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SERVE_DIR = REPO_ROOT / "terminal" / "serve"
+if str(SERVE_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVE_DIR))
+
+from mix_serve_adapter import (  # noqa: E402
+    KV_MIB_PER_1K,
+    OS_VRAM_CAPS_MIB,
+    compute_safe_prefill_chunk,
+)
+
+JS_BRIDGE = REPO_ROOT / "app" / "host" / "src" / "lib" / "mixServeDesktopBridge.mjs"
+JS_TEST = REPO_ROOT / "app" / "host" / "tests" / "mix-serve-desktop-bridge.test.mjs"
+TSX_BAR = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtMixDesktopBar.tsx"
+
+
+class MixServeDesktopParityTests(unittest.TestCase):
+    def test_desktop_files_exist_and_keep_invariants(self) -> None:
+        self.assertTrue(JS_BRIDGE.is_file())
+        self.assertTrue(JS_TEST.is_file())
+        self.assertTrue(TSX_BAR.is_file())
+
+        bridge_src = JS_BRIDGE.read_text(encoding="utf-8")
+        for cap in OS_VRAM_CAPS_MIB.values():
+            self.assertIn(str(cap), bridge_src)
+        for rate in KV_MIB_PER_1K.values():
+            self.assertIn(str(rate), bridge_src)
+        self.assertIn("STRATA_KV_FP8", bridge_src)
+        self.assertIn("STRATA_DRIVE_TEMP", bridge_src)
+
+    def test_python_and_js_256k_budget_agree(self) -> None:
+        py_budget = compute_safe_prefill_chunk(
+            n_ctx=262144,
+            kv_format="k8v4",
+            os_profile="linux-display",
+            requested_chunk=2048,
+        )
+        self.assertTrue(py_budget.fits_with_margin)
+        self.assertLessEqual(py_budget.estimated_peak_mib, 15360.0 - 512.0)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available on this host")
+
+        res = subprocess.run(
+            [node, "--test", str(JS_TEST)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
