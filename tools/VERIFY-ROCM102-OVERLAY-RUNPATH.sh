@@ -138,8 +138,8 @@ if command -v ldd >/dev/null 2>&1; then
     IFS=':' read -r -a OVERLAY_DIRS <<< "$LD_LIBRARY_PATH"
     MATCHED_OVERLAY=0
     for d in "${OVERLAY_DIRS[@]}"; do
-      [[ -n "$d" ]] || continue
-      if grep -Fq -- "$d" "$TMP_LOG"; then
+      [[ "${d%/}" != "" ]] || continue
+      if awk -v p="${d%/}/" '$2 == "=>" && index($3, p) == 1 { f=1; exit } END { exit !f }' "$TMP_LOG"; then
         echo "PASS: ldd resolved library from LD_LIBRARY_PATH overlay: ${d}"
         MATCHED_OVERLAY=1
       fi

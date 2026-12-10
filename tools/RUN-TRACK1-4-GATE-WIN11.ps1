@@ -14,7 +14,7 @@
     Strict invariants enforced unconditionally:
       - GPU_MAX_HW_QUEUES is ALWAYS UNSET (Remove-Item Env:GPU_MAX_HW_QUEUES)
       - STRATA_HC_Q8=0, STRATA_KV_FP8=0, STRATA_HIP_GRAPH=0
-      - STRATA_HIP_SAFE_CAP_MIB=14848 (14.50 GiB Safe HIP Cap), STRATA_WDDM_MARGIN_MIB=1024
+      - STRATA_HIP_SAFE_CAP_MIB=14848 (14.50 GiB Safe HIP Cap), STRATA_VRAM_SAFE_CEILING_MIB=14336 (512 MiB WDDM safe margin below 14848), STRATA_WDDM_MARGIN_MIB=1024
       - 0-SSD weights & 0-swap: STRATA_ARENA_RAM_FALLBACK=0, STRATA_PLE_AUTO_RAM=0, STRATA_DRIVE_TEMP unset
       - Proven-stable 1050 mV undervolt untouched (never modifies Adrenalin/OD voltage or pp_od_clk_voltage)
       - All Track 1-4 opt-in switches default OFF (cleared before and after execution)
@@ -65,8 +65,9 @@ Remove-Item Env:STRATA_LINUX_PLE_MLOCK -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8              = '0'
 $env:STRATA_KV_FP8             = '0'
 $env:STRATA_HIP_GRAPH          = '0'
-$env:STRATA_HIP_SAFE_CAP_MIB   = '14848'
-$env:STRATA_WDDM_MARGIN_MIB    = '1024'
+$env:STRATA_HIP_SAFE_CAP_MIB      = '14848'
+$env:STRATA_VRAM_SAFE_CEILING_MIB = '14336'  # 512 MiB WDDM safe margin below 14848 MiB HIP cap
+$env:STRATA_WDDM_MARGIN_MIB       = '1024'
 $env:STRATA_ARENA_RAM_FALLBACK = '0'
 $env:STRATA_PLE_AUTO_RAM       = '0'
 $env:HIP_VISIBLE_DEVICES       = '0'
@@ -148,9 +149,13 @@ function Invoke-Win11OverlayAndDeviceCheck {
 $origPriority = $null
 $origAffinity = $null
 $proc = [System.Diagnostics.Process]::GetCurrentProcess()
+$priorityModified = $false
 $affinityModified = $false
+$locationPushed = $false
 
 try {
+    Push-Location -LiteralPath $RepoRoot
+    $locationPushed = $true
     $pythonExe = Get-PythonExe
     $affinityMask = Get-CoreAffinityMask -Range $CpuCores
 
@@ -160,10 +165,11 @@ try {
     }
     else {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-        if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        if ($env:OS -eq 'Windows_NT' -or [System.Environment]::OSVersion.Platform -eq 'Win32NT') {
             $origPriority = $proc.PriorityClass
             $origAffinity = $proc.ProcessorAffinity
             $proc.PriorityClass = $Priority
+            $priorityModified = $true
             $proc.ProcessorAffinity = $affinityMask
             $affinityModified = $true
         }
@@ -183,6 +189,7 @@ try {
             & $pythonExe $hardeningPy --repo-root $RepoRoot --dry-run
             if ($LASTEXITCODE -ne 0) { throw "apply_track1_adversarial_hardening.py failed ($LASTEXITCODE)" }
 
+            $global:LASTEXITCODE = 0
             if ([string]::IsNullOrWhiteSpace($ModelPath)) {
                 & $track1Ps1 -DryRun
             }
@@ -244,10 +251,13 @@ try {
     }
 }
 finally {
+    if ($locationPushed) {
+        Pop-Location
+    }
     if ($affinityModified -and $null -ne $origAffinity) {
         $proc.ProcessorAffinity = $origAffinity
     }
-    if ($affinityModified -and $null -ne $origPriority) {
+    if ($priorityModified -and $null -ne $origPriority) {
         $proc.PriorityClass = $origPriority
     }
     foreach ($v in $optInVars) {

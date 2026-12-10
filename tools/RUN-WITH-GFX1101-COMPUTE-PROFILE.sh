@@ -8,6 +8,10 @@
 
 set -euo pipefail
 
+export STRATA_HC_Q8=0
+export STRATA_KV_FP8=0
+unset STRATA_DRIVE_TEMP || true
+
 DRY_RUN=0
 CARD="card1"
 CORES="0-7"
@@ -130,7 +134,7 @@ restore_state() {
       write_sysfs "$PROFILE_MODE_PATH" "0" || echo "WARN: Failed to restore ${PROFILE_MODE_PATH} to 0" >&2
     fi
     if [[ -e "$DPM_LEVEL_PATH" ]]; then
-      write_sysfs "$DPM_LEVEL_PATH" "auto" || echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to auto" >&2
+      write_sysfs "$DPM_LEVEL_PATH" "${ORIG_DPM_LEVEL:-auto}" || echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to ${ORIG_DPM_LEVEL:-auto}" >&2
     fi
   fi
 
@@ -172,8 +176,8 @@ fi
 # 1. Switch GPU power profile to COMPUTE (5) without touching 1050 mV undervolt (pp_od_clk_voltage)
 if [[ -e "$DPM_LEVEL_PATH" && -e "$PROFILE_MODE_PATH" ]]; then
   ORIG_DPM_LEVEL="$(cat "$DPM_LEVEL_PATH" 2>/dev/null || echo "auto")"
-  STATE_MODIFIED_GPU=1
   write_sysfs "$DPM_LEVEL_PATH" "manual"
+  STATE_MODIFIED_GPU=1
   write_sysfs "$PROFILE_MODE_PATH" "5"
 else
   echo "WARN: ${DPM_LEVEL_PATH} or ${PROFILE_MODE_PATH} not found; skipping GPU COMPUTE profile switch." >&2
@@ -185,10 +189,11 @@ EPP_PATHS=(/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference)
 shopt -u nullglob
 
 if [[ ${#EPP_PATHS[@]} -gt 0 ]]; then
-  STATE_MODIFIED_EPP=1
   for epp_path in "${EPP_PATHS[@]}"; do
-    ORIG_EPP_MAP["$epp_path"]="$(cat "$epp_path" 2>/dev/null || echo "balance_performance")"
+    orig_epp_val="$(cat "$epp_path" 2>/dev/null || echo "balance_performance")"
     write_sysfs "$epp_path" "performance"
+    ORIG_EPP_MAP["$epp_path"]="$orig_epp_val"
+    STATE_MODIFIED_EPP=1
   done
 else
   echo "WARN: amd_pstate energy_performance_preference sysfs nodes not found; skipping EPP switch." >&2

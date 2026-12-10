@@ -12,7 +12,8 @@ OUT_DIR=""
 STRATA_BIN="${STRATA_BIN:-strata-bench}"
 MODEL_PATH="${MODEL_PATH:-}"
 SDMA_VALUES="${SDMA_VALUES:-0 1}"
-GPU_POWER_PROFILE_PATH="${GPU_POWER_PROFILE_PATH:-/sys/class/drm/card0/device/pp_power_profile_mode}"
+GPU_POWER_PROFILE_PATH="${GPU_POWER_PROFILE_PATH:-/sys/class/drm/card1/device/pp_power_profile_mode}"
+GPU_DPM_LEVEL_PATH="${GPU_DPM_LEVEL_PATH:-$(dirname "${GPU_POWER_PROFILE_PATH}")/power_dpm_force_performance_level}"
 
 # Hard locks enforced unconditionally
 export STRATA_HC_Q8=0
@@ -80,6 +81,11 @@ else
 fi
 
 STATE_MODIFIED_POWER_PROFILE=0
+STATE_MODIFIED_DPM_LEVEL=0
+ORIG_DPM_LEVEL="auto"
+ARM4_PSWPIN_DELTA=0
+ARM4_PSWPOUT_DELTA=0
+ARM4_PGMAJ_DELTA=0
 
 cleanup() {
   local exit_code=$?
@@ -87,6 +93,9 @@ cleanup() {
   set +e
   if [[ "${STATE_MODIFIED_POWER_PROFILE}" -eq 1 && -w "${GPU_POWER_PROFILE_PATH}" ]]; then
     printf '0\n' > "${GPU_POWER_PROFILE_PATH}" || true
+  fi
+  if [[ "${STATE_MODIFIED_DPM_LEVEL}" -eq 1 && -w "${GPU_DPM_LEVEL_PATH}" ]]; then
+    printf '%s\n' "${ORIG_DPM_LEVEL:-auto}" > "${GPU_DPM_LEVEL_PATH}" || true
   fi
   if [[ "${CLEANUP_TMP}" -eq 1 && -n "${OUT_DIR}" && -d "${OUT_DIR}" ]]; then
     rm -rf -- "${OUT_DIR}"
@@ -156,9 +165,22 @@ run_arm3_compute_rocm() {
       exit 2
       ;;
   esac
+  case "${GPU_DPM_LEVEL_PATH}" in
+    *pp_od_clk_voltage*|/opt/rocm*)
+      echo "ERROR: Refusing unsafe GPU_DPM_LEVEL_PATH: ${GPU_DPM_LEVEL_PATH}" >&2
+      exit 2
+      ;;
+  esac
+  if [[ -w "${GPU_DPM_LEVEL_PATH}" ]]; then
+    ORIG_DPM_LEVEL="$(cat "${GPU_DPM_LEVEL_PATH}" 2>/dev/null || echo "auto")"
+    printf 'manual\n' > "${GPU_DPM_LEVEL_PATH}"
+    STATE_MODIFIED_DPM_LEVEL=1
+  else
+    log_step "Note: ${GPU_DPM_LEVEL_PATH} not writable; assuming power_dpm_force_performance_level=manual pre-set"
+  fi
   if [[ -w "${GPU_POWER_PROFILE_PATH}" ]]; then
-    STATE_MODIFIED_POWER_PROFILE=1
     printf '5\n' > "${GPU_POWER_PROFILE_PATH}"
+    STATE_MODIFIED_POWER_PROFILE=1
   else
     log_step "Note: ${GPU_POWER_PROFILE_PATH} not writable; assuming pp_power_profile_mode=5 (COMPUTE) pre-set"
   fi
@@ -203,7 +225,10 @@ run_arm4_256k_needle() {
   pswpin_after="$(read_vmstat_counter pswpin)"
   pswpout_after="$(read_vmstat_counter pswpout)"
   pgmaj_after="$(read_vmstat_counter pgmajfault)"
-  log_step "Arm 4 vmstat deltas: pswpin=$((pswpin_after - pswpin_before)) pswpout=$((pswpout_after - pswpout_before)) pgmajfault=$((pgmaj_after - pgmaj_before))"
+  ARM4_PSWPIN_DELTA=$((pswpin_after - pswpin_before))
+  ARM4_PSWPOUT_DELTA=$((pswpout_after - pswpout_before))
+  ARM4_PGMAJ_DELTA=$((pgmaj_after - pgmaj_before))
+  log_step "Arm 4 vmstat deltas: pswpin=${ARM4_PSWPIN_DELTA} pswpout=${ARM4_PSWPOUT_DELTA} pgmajfault=${ARM4_PGMAJ_DELTA}"
 }
 
 write_dry_run_records() {
@@ -294,8 +319,107 @@ main() {
     write_dry_run_records "${records_json}"
   else
     if [[ ! -f "${records_json}" ]]; then
-      echo "Error: expected aggregated live records at ${records_json}" >&2
-      exit 1
+      python3 - "${OUT_DIR}" "${records_json}" "${SDMA_VALUES}"         "${ARM4_PSWPIN_DELTA}" "${ARM4_PSWPOUT_DELTA}" "${ARM4_PGMAJ_DELTA}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+dest = Path(sys.argv[2])
+sdma_values = [s for s in sys.argv[3].split() if s]
+arm4_vmstat = {
+    "pswpin_delta": int(sys.argv[4]),
+    "pswpout_delta": int(sys.argv[5]),
+    "pgmajfault_delta": int(sys.argv[6]),
+}
+
+def load_raw(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+arm0_raw = load_raw(out_dir / "arm0_exact.raw.json") or {}
+arm4_raw = load_raw(out_dir / "arm4_256k_needle.raw.json") or {}
+
+base_ref = {
+    "mode": "exact",
+    "all_off": True,
+    "tok_per_s": arm0_raw.get("tok_per_s"),
+    "avg_power_w": arm0_raw.get("avg_power_w"),
+}
+default_needle = arm4_raw.get("needle_256k_q4_0")
+
+specs = [
+    ("arm0_exact", out_dir / "arm0_exact.raw.json", True,
+     {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0", "STRATA_ATTN_RDNA3_DPP": "0"},
+     {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0}),
+    ("arm1_cum_kld", out_dir / "arm1_cum_kld.raw.json", False,
+     {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0", "STRATA_ATTN_RDNA3_DPP": "1"},
+     {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0}),
+    ("arm2_rdna3_dpp", out_dir / "arm2_rdna3_dpp.raw.json", False,
+     {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0", "STRATA_ATTN_RDNA3_DPP": "1"},
+     {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0}),
+]
+for sdma in sdma_values:
+    specs.append((
+        f"arm3_compute_sdma{sdma}",
+        out_dir / f"arm3_compute_sdma{sdma}.raw.json",
+        False,
+        {
+            "STRATA_HC_Q8": "0",
+            "STRATA_KV_FP8": "0",
+            "pp_power_profile_mode": "5",
+            "HIP_VISIBLE_DEVICES": "0",
+            "ROCR_VISIBLE_DEVICES": "0",
+            "HIP_FORCE_DEV_KERNARG": "1",
+            "HSA_NO_SCRATCH_RECLAIM": "1",
+            "HSA_ENABLE_SDMA": sdma,
+            "HSA_ENABLE_INTERRUPT": "0",
+        },
+        {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0},
+    ))
+specs.append((
+    "arm4_256k_needle",
+    out_dir / "arm4_256k_needle.raw.json",
+    False,
+    {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0"},
+    arm4_vmstat,
+))
+
+arms = []
+for arm_name, raw_path, is_base, default_env, default_vmstat in specs:
+    raw = load_raw(raw_path)
+    if raw is None:
+        continue
+    rec = dict(raw)
+    rec.setdefault("arm", arm_name)
+    if is_base:
+        rec["is_baseline_arm"] = True
+    ref = dict(base_ref)
+    if isinstance(rec.get("reference"), dict):
+        ref.update(rec["reference"])
+    rec["reference"] = ref
+    merged_env = dict(default_env)
+    if isinstance(rec.get("env"), dict):
+        merged_env.update(rec["env"])
+    rec["env"] = merged_env
+    merged_vmstat = dict(default_vmstat)
+    if isinstance(rec.get("vmstat"), dict):
+        merged_vmstat.update(rec["vmstat"])
+    rec["vmstat"] = merged_vmstat
+    if "needle_256k_q4_0" not in rec and default_needle is not None:
+        rec["needle_256k_q4_0"] = default_needle
+    if is_base and "delta_kld" not in rec:
+        rec["delta_kld"] = 0.0
+    arms.append(rec)
+
+if not arms:
+    sys.stderr.write(f"Error: no arm raw JSON files found in {out_dir}\n")
+    sys.exit(1)
+
+dest.write_text(json.dumps({"arms": arms}, indent=2) + "\n", encoding="utf-8")
+PY
     fi
   fi
 

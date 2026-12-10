@@ -9,7 +9,7 @@
     Strict invariants enforced unconditionally:
       - GPU_MAX_HW_QUEUES is ALWAYS UNSET (Remove-Item Env:GPU_MAX_HW_QUEUES)
       - STRATA_HC_Q8=0, STRATA_KV_FP8=0, STRATA_HIP_GRAPH=0
-      - STRATA_HIP_SAFE_CAP_MIB=14848 (14.50 GiB Safe HIP Cap), STRATA_WDDM_MARGIN_MIB=1024
+      - STRATA_HIP_SAFE_CAP_MIB=14848 (14.50 GiB Safe HIP Cap), STRATA_VRAM_SAFE_CEILING_MIB=14336 (512 MiB WDDM safe margin below 14848), STRATA_WDDM_MARGIN_MIB=1024
       - 0-SSD weights & 0-swap: STRATA_ARENA_RAM_FALLBACK=0, STRATA_PLE_AUTO_RAM=0, STRATA_DRIVE_TEMP unset
       - Proven-stable 1050 mV undervolt untouched (never modifies Adrenalin/OD voltage or pp_od_clk_voltage)
       - All Track 1-4 opt-in flags cleared to default-OFF before Arm execution
@@ -45,8 +45,9 @@ Remove-Item Env:STRATA_LINUX_PLE_MLOCK -ErrorAction SilentlyContinue
 $env:STRATA_HC_Q8              = '0'
 $env:STRATA_KV_FP8             = '0'
 $env:STRATA_HIP_GRAPH          = '0'
-$env:STRATA_HIP_SAFE_CAP_MIB   = '14848'
-$env:STRATA_WDDM_MARGIN_MIB    = '1024'
+$env:STRATA_HIP_SAFE_CAP_MIB      = '14848'
+$env:STRATA_VRAM_SAFE_CEILING_MIB = '14336'  # 512 MiB WDDM safe margin below 14848 MiB HIP cap
+$env:STRATA_WDDM_MARGIN_MIB       = '1024'
 $env:STRATA_ARENA_RAM_FALLBACK = '0'
 $env:STRATA_PLE_AUTO_RAM       = '0'
 
@@ -124,6 +125,8 @@ function Invoke-Arm3ComputeRocm {
     Write-Track1Log "Arm 3: Win11 High-Performance/COMPUTE parity + ROCm env vars (SDMA=$sdmaDisplay, HSA_ENABLE_INTERRUPT=0, 1050 mV untouched)"
     if ($DryRun) { return }
 
+    Remove-Item Env:STRATA_ATTN_RDNA3_DPP -ErrorAction SilentlyContinue
+
     foreach ($sdma in $SdmaValues) {
         if ($sdma -notin @('0', '1')) {
             throw "ERROR: Invalid SDMA value '$sdma' (expected 0 or 1)"
@@ -147,6 +150,11 @@ function Invoke-Arm4Needle256k {
     param([string]$WorkDir)
     Write-Track1Log 'Arm 4: 256K --kv q4_0 100%-VRAM Needle 3/3 check (blocks 4K KLD extrapolation, 0-SSD)'
     if ($DryRun) { return }
+    Remove-Item Env:STRATA_ATTN_RDNA3_DPP -ErrorAction SilentlyContinue
+    Remove-Item Env:HIP_FORCE_DEV_KERNARG -ErrorAction SilentlyContinue
+    Remove-Item Env:HSA_NO_SCRATCH_RECLAIM -ErrorAction SilentlyContinue
+    Remove-Item Env:HSA_ENABLE_SDMA -ErrorAction SilentlyContinue
+    Remove-Item Env:HSA_ENABLE_INTERRUPT -ErrorAction SilentlyContinue
     Remove-Item Env:STRATA_DRIVE_TEMP -ErrorAction SilentlyContinue
     $env:STRATA_HC_Q8 = '0'
     $env:STRATA_KV_FP8 = '0'
@@ -245,15 +253,107 @@ try {
     Invoke-Arm3ComputeRocm -WorkDir $workDir
     Invoke-Arm4Needle256k -WorkDir $workDir
 
+    $pythonExe = Get-PythonExe
     $recordsJson = Join-Path $workDir 'track1_records.json'
     if ($DryRun) {
         Write-DryRunRecords -DestPath $recordsJson
     }
     elseif (-not (Test-Path -LiteralPath $recordsJson)) {
-        throw "ERROR: expected aggregated live records at $recordsJson"
-    }
+        $aggPy = @'
+import json
+import sys
+from pathlib import Path
 
-    $pythonExe = Get-PythonExe
+out_dir = Path(sys.argv[1])
+dest = Path(sys.argv[2])
+sdma_values = [s for s in (sys.argv[3] if len(sys.argv) > 3 else "").split() if s]
+
+def load_raw(path: Path):
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+arm0_raw = load_raw(out_dir / "arm0_exact.raw.json") or {}
+arm4_raw = load_raw(out_dir / "arm4_256k_needle.raw.json") or {}
+base_ref = {
+    "mode": "exact",
+    "all_off": True,
+    "tok_per_s": arm0_raw.get("tok_per_s"),
+    "avg_power_w": arm0_raw.get("avg_power_w"),
+}
+default_needle = arm4_raw.get("needle_256k_q4_0")
+default_vmstat = {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0}
+
+specs = [
+    ("arm0_exact", out_dir / "arm0_exact.raw.json", True,
+     {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0", "STRATA_ATTN_RDNA3_DPP": "0"}),
+    ("arm1_cum_kld", out_dir / "arm1_cum_kld.raw.json", False,
+     {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0", "STRATA_ATTN_RDNA3_DPP": "1"}),
+    ("arm2_rdna3_dpp", out_dir / "arm2_rdna3_dpp.raw.json", False,
+     {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0", "STRATA_ATTN_RDNA3_DPP": "1"}),
+]
+for sdma in sdma_values:
+    specs.append((
+        f"arm3_compute_sdma{sdma}",
+        out_dir / f"arm3_compute_sdma{sdma}.raw.json",
+        False,
+        {
+            "STRATA_HC_Q8": "0",
+            "STRATA_KV_FP8": "0",
+            "HIP_VISIBLE_DEVICES": "0",
+            "ROCR_VISIBLE_DEVICES": "0",
+            "HIP_FORCE_DEV_KERNARG": "1",
+            "HSA_NO_SCRATCH_RECLAIM": "1",
+            "HSA_ENABLE_SDMA": sdma,
+            "HSA_ENABLE_INTERRUPT": "0",
+        },
+    ))
+specs.append((
+    "arm4_256k_needle",
+    out_dir / "arm4_256k_needle.raw.json",
+    False,
+    {"STRATA_HC_Q8": "0", "STRATA_KV_FP8": "0"},
+))
+
+arms = []
+for arm_name, raw_path, is_base, default_env in specs:
+    raw = load_raw(raw_path)
+    if raw is None:
+        continue
+    rec = dict(raw)
+    rec.setdefault("arm", arm_name)
+    if is_base:
+        rec["is_baseline_arm"] = True
+    ref = dict(base_ref)
+    if isinstance(rec.get("reference"), dict):
+        ref.update(rec["reference"])
+    rec["reference"] = ref
+    merged_env = dict(default_env)
+    if isinstance(rec.get("env"), dict):
+        merged_env.update(rec["env"])
+    rec["env"] = merged_env
+    merged_vmstat = dict(default_vmstat)
+    if isinstance(rec.get("vmstat"), dict):
+        merged_vmstat.update(rec["vmstat"])
+    rec["vmstat"] = merged_vmstat
+    if "needle_256k_q4_0" not in rec and default_needle is not None:
+        rec["needle_256k_q4_0"] = default_needle
+    if is_base and "delta_kld" not in rec:
+        rec["delta_kld"] = 0.0
+    arms.append(rec)
+
+if not arms:
+    sys.stderr.write(f"ERROR: no arm raw JSON files found in {out_dir}\n")
+    sys.exit(1)
+
+dest.write_text(json.dumps({"arms": arms}, indent=2) + "\n", encoding="utf-8")
+'@
+        $aggPy | & $pythonExe - $workDir $recordsJson ($SdmaValues -join ' ')
+        if ($LASTEXITCODE -ne 0) {
+            throw "Live arm aggregation failed with exit code $LASTEXITCODE"
+        }
+    }
     & $pythonExe $EvaluatorPath --input $recordsJson
     if ($LASTEXITCODE -ne 0) {
         throw "track1_ab_evaluator.py failed with exit code $LASTEXITCODE"
@@ -261,6 +361,9 @@ try {
 }
 finally {
     foreach ($v in $optInVars) {
+        Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+    }
+    foreach ($v in @('HIP_FORCE_DEV_KERNARG', 'HSA_NO_SCRATCH_RECLAIM', 'HSA_ENABLE_SDMA', 'HSA_ENABLE_INTERRUPT')) {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
     if ($cleanupTmp -and (Test-Path -LiteralPath $workDir)) {

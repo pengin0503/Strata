@@ -8,6 +8,11 @@
 
 set -euo pipefail
 
+# Hard locks enforced unconditionally
+export STRATA_HC_Q8=0
+export STRATA_KV_FP8=0
+unset STRATA_DRIVE_TEMP || true
+
 DRY_RUN=0
 MODE="both"
 OUT_DIR="./artifacts/rocprofv3_gfx1101"
@@ -18,6 +23,7 @@ SUMMARIZER="${SCRIPT_DIR}/rocpd_compact_summarizer.py"
 CMD=()
 
 STATE_MODIFIED_DPM=0
+ORIG_DPM_LEVEL="auto"
 
 M10_COUNTERS=(GL2C_HIT GL2C_MISS FETCH_SIZE WRITE_SIZE SQ_WAVES GRBM_COUNT)
 
@@ -140,7 +146,7 @@ restore_dpm() {
   fi
 
   if [[ "$STATE_MODIFIED_DPM" -eq 1 && -e "$DPM_LEVEL_PATH" ]]; then
-    write_sysfs "$DPM_LEVEL_PATH" "auto" || echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to auto" >&2
+    write_sysfs "$DPM_LEVEL_PATH" "${ORIG_DPM_LEVEL:-auto}" || echo "WARN: Failed to restore ${DPM_LEVEL_PATH} to ${ORIG_DPM_LEVEL:-auto}" >&2
   fi
 
   exit "$exit_code"
@@ -166,8 +172,11 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   fi
   if [[ "$MODE" == "m10" ]]; then
     echo "[dry-run] Summarize via: python3 ${SUMMARIZER} ${OUT_DIR}/m10/<counter_collection.csv> ${SUMMARIZER_EXTRA[*]:-} > ${OUT_DIR}/compact_summary.json"
-  else
+  elif [[ "$MODE" == "m13" ]]; then
     echo "[dry-run] Summarize via: python3 ${SUMMARIZER} ${OUT_DIR}/m13/<results.db> ${SUMMARIZER_EXTRA[*]:-} > ${OUT_DIR}/compact_summary.json"
+  else
+    echo "[dry-run] Summarize M10 via: python3 ${SUMMARIZER} ${OUT_DIR}/m10/<counter_collection.csv> ${SUMMARIZER_EXTRA[*]:-} > ${OUT_DIR}/compact_summary_m10.json"
+    echo "[dry-run] Summarize M13 via: python3 ${SUMMARIZER} ${OUT_DIR}/m13/<results.db> ${SUMMARIZER_EXTRA[*]:-} > ${OUT_DIR}/compact_summary_m13.json"
   fi
   exit 0
 fi
@@ -187,8 +196,9 @@ mkdir -p "${OUT_DIR}"
 
 # 1. Enable STABLE_STD (profile_standard) before invoking rocprofv3
 if [[ -e "$DPM_LEVEL_PATH" ]]; then
-  STATE_MODIFIED_DPM=1
+  ORIG_DPM_LEVEL="$(cat "$DPM_LEVEL_PATH" 2>/dev/null || echo "auto")"
   write_sysfs "$DPM_LEVEL_PATH" "profile_standard"
+  STATE_MODIFIED_DPM=1
 else
   echo "WARN: ${DPM_LEVEL_PATH} not found; proceeding without profile_standard un-gate." >&2
 fi
@@ -205,18 +215,32 @@ if [[ "$MODE" == "m13" || "$MODE" == "both" ]]; then
   rocprofv3 --hip-trace --kernel-trace --stats --output-format rocpd -d "${OUT_DIR}/m13" -- "${CMD[@]}"
 fi
 
-# 4. Pass profiler artifact into compact summarizer (<= 400 tokens/run JSON)
+# 4. Pass profiler artifact(s) into compact summarizer (<= 400 tokens/run JSON)
 if [[ -f "$SUMMARIZER" ]]; then
-  SUMMARY_INPUT=""
+  SUMMARIZED_ANY=0
+  if [[ "$MODE" == "m10" || "$MODE" == "both" ]]; then
+    M10_INPUT="$(find "${OUT_DIR}/m10" -maxdepth 3 -type f -name '*.csv' -print -quit 2>/dev/null || true)"
+    if [[ -n "$M10_INPUT" ]]; then
+      M10_OUT="${OUT_DIR}/compact_summary.json"
+      [[ "$MODE" == "both" ]] && M10_OUT="${OUT_DIR}/compact_summary_m10.json"
+      python3 "$SUMMARIZER" "$M10_INPUT" "${SUMMARIZER_EXTRA[@]}" | tee "$M10_OUT"
+      SUMMARIZED_ANY=1
+    else
+      echo "WARN: No M10 CSV artifact found under ${OUT_DIR}/m10." >&2
+    fi
+  fi
   if [[ "$MODE" == "m13" || "$MODE" == "both" ]]; then
-    SUMMARY_INPUT="$(find "${OUT_DIR}/m13" -maxdepth 3 -type f \( -name '*.db' -o -name '*.rocpd' \) -print -quit 2>/dev/null || true)"
+    M13_INPUT="$(find "${OUT_DIR}/m13" -maxdepth 3 -type f \( -name '*.db' -o -name '*.rocpd' \) -print -quit 2>/dev/null || true)"
+    if [[ -n "$M13_INPUT" ]]; then
+      M13_OUT="${OUT_DIR}/compact_summary.json"
+      [[ "$MODE" == "both" ]] && M13_OUT="${OUT_DIR}/compact_summary_m13.json"
+      python3 "$SUMMARIZER" "$M13_INPUT" "${SUMMARIZER_EXTRA[@]}" | tee "$M13_OUT"
+      SUMMARIZED_ANY=1
+    else
+      echo "WARN: No M13 rocpd DB artifact found under ${OUT_DIR}/m13." >&2
+    fi
   fi
-  if [[ -z "$SUMMARY_INPUT" && ( "$MODE" == "m10" || "$MODE" == "both" ) ]]; then
-    SUMMARY_INPUT="$(find "${OUT_DIR}/m10" -maxdepth 3 -type f -name '*.csv' -print -quit 2>/dev/null || true)"
-  fi
-  if [[ -n "$SUMMARY_INPUT" ]]; then
-    python3 "$SUMMARIZER" "$SUMMARY_INPUT" "${SUMMARIZER_EXTRA[@]}" | tee "${OUT_DIR}/compact_summary.json"
-  else
+  if [[ "$SUMMARIZED_ANY" -eq 0 ]]; then
     echo "WARN: No rocpd DB or CSV artifact found under ${OUT_DIR}; skipping compact JSON summarization." >&2
   fi
 else
