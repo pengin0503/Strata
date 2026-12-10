@@ -1,4 +1,4 @@
-import React from "react";
+import { useEffect, useMemo, useState, type FC } from "react";
 import {
   buildDesktopMixRuntimeConfig,
   clampTemperature,
@@ -29,7 +29,7 @@ export interface Rx7800XtMixBarToggleButtonProps {
  * Compact toggle button intended to sit right next to the composer Send button.
  * Clicking toggles Rx7800XtMixDesktopBar directly above the input box.
  */
-export const Rx7800XtMixBarToggleButton: React.FC<Rx7800XtMixBarToggleButtonProps> = ({
+export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = ({
   isOpen,
   alwaysShow,
   onToggle,
@@ -90,7 +90,7 @@ const KV_OPTIONS: DesktopKvRequest[] = ["auto", "fp16", "int8", "k8v4"];
  * - 1-click Extend Thinking (+512 / 2x)
  * - Last-loaded model chip with 1-click reload (selected from the normal model picker)
  */
-export const Rx7800XtMixDesktopBar: React.FC<Rx7800XtMixDesktopBarProps> = ({
+export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   osProfile = "ubuntu_2404_display",
   initialPreset,
   isOpen = true,
@@ -101,23 +101,23 @@ export const Rx7800XtMixDesktopBar: React.FC<Rx7800XtMixDesktopBarProps> = ({
   onClearRememberedModel,
   onApplyConfig,
 }) => {
-  const savedPrefs = React.useMemo(() => loadDesktopMixUiPrefs(), []);
-  const [presetId, setPresetId] = React.useState<DesktopMixPresetId>(
+  const savedPrefs = useMemo(() => loadDesktopMixUiPrefs(), []);
+  const [presetId, setPresetId] = useState<DesktopMixPresetId>(
     initialPreset ?? savedPrefs.presetId
   );
-  const [thinkBudget, setThinkBudget] = React.useState<number | undefined>(savedPrefs.thinkBudget);
-  const [temperature, setTemperature] = React.useState<number | undefined>(savedPrefs.temperature);
-  const [kvFormat, setKvFormat] = React.useState<DesktopKvRequest>(savedPrefs.kvFormat);
-  const [internalAlwaysShow, setInternalAlwaysShow] = React.useState<boolean>(
+  const [thinkBudget, setThinkBudget] = useState<number | undefined>(savedPrefs.thinkBudget);
+  const [temperature, setTemperature] = useState<number | undefined>(savedPrefs.temperature);
+  const [kvFormat, setKvFormat] = useState<DesktopKvRequest>(savedPrefs.kvFormat);
+  const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(
     savedPrefs.alwaysShowMixBar
   );
-  const [rememberedModel, setRememberedModel] = React.useState<RememberedModelRecord | null>(() =>
+  const [rememberedModel, setRememberedModel] = useState<RememberedModelRecord | null>(() =>
     loadLastLoadedModel()
   );
 
   const alwaysShow = controlledAlwaysShow ?? internalAlwaysShow;
 
-  const config = React.useMemo(
+  const config = useMemo(
     () =>
       buildDesktopMixRuntimeConfig({
         presetId,
@@ -129,7 +129,7 @@ export const Rx7800XtMixDesktopBar: React.FC<Rx7800XtMixDesktopBarProps> = ({
     [presetId, osProfile, thinkBudget, temperature, kvFormat]
   );
 
-  React.useEffect(() => {
+  useEffect(() => {
     saveDesktopMixUiPrefs({
       alwaysShowMixBar: alwaysShow,
       presetId,
@@ -139,7 +139,7 @@ export const Rx7800XtMixDesktopBar: React.FC<Rx7800XtMixDesktopBarProps> = ({
     });
   }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat]);
 
-  React.useEffect(() => {
+  useEffect(() => {
     onApplyConfig?.(config);
   }, [config, onApplyConfig]);
 
@@ -183,10 +183,10 @@ export const Rx7800XtMixDesktopBar: React.FC<Rx7800XtMixDesktopBarProps> = ({
         flexDirection: "column",
         gap: 8,
         padding: "8px 10px",
-        marginBottom: 6,
         borderRadius: 10,
         border: "1px solid var(--border, rgba(148,163,184,0.28))",
-        background: "var(--surface-elevated, rgba(15,23,42,0.55))",
+        background: "var(--surface-elevated, #18181b)",
+        color: "var(--text-primary, #f4f4f5)",
         fontSize: 12,
       }}
     >

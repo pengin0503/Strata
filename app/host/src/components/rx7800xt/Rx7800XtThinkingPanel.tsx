@@ -1,4 +1,4 @@
-import React from "react";
+import { useMemo, useState, type FC } from "react";
 import {
   extendThinkingBudget,
   formatThinkingSpeedSummary,
@@ -21,7 +21,7 @@ export interface Rx7800XtThinkingPanelProps {
  * Displays thinking token count, elapsed time, live prefill/decode tok/s,
  * and a 1-click "思考を伸ばして再生成 (+512)" action when truncated.
  */
-export const Rx7800XtThinkingPanel: React.FC<Rx7800XtThinkingPanelProps> = ({
+export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
   thinkingText,
   thinkingTokens,
   elapsedMs,
@@ -32,8 +32,8 @@ export const Rx7800XtThinkingPanel: React.FC<Rx7800XtThinkingPanelProps> = ({
   defaultOpen = false,
   onExtendThinking,
 }) => {
-  const [open, setOpen] = React.useState<boolean>(defaultOpen);
-  const summary = React.useMemo(
+  const [open, setOpen] = useState<boolean>(defaultOpen);
+  const summary = useMemo(
     () =>
       formatThinkingSpeedSummary({
         thinkingTokens,
