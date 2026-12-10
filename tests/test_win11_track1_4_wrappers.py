@@ -195,11 +195,9 @@ class TestWin11Track14Wrappers(unittest.TestCase):
             self.assertIn(token, text, f"Missing Track 1-4 gate token: {token}")
 
     def test_pwsh_syntax_and_dry_run_when_available(self) -> None:
-        pwsh = shutil.which("pwsh")
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
         if pwsh is None:
-            # pwsh not installed in Linux container; static/regex checks above already ran
-            self.assertTrue(TRACK1_PS1.is_file() and GATE_PS1.is_file())
-            return
+            self.skipTest("pwsh/powershell not available on this host")
 
         for path in (TRACK1_PS1, GATE_PS1):
             parse_cmd = (
@@ -211,6 +209,8 @@ class TestWin11Track14Wrappers(unittest.TestCase):
                 [pwsh, "-NoProfile", "-NonInteractive", "-Command", parse_cmd],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(res.returncode, 0, msg=f"pwsh AST parse failed for {path.name}: {res.stderr}")
@@ -219,6 +219,8 @@ class TestWin11Track14Wrappers(unittest.TestCase):
             [pwsh, "-NoProfile", "-NonInteractive", "-File", str(TRACK1_PS1), "-DryRun"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(t1_res.returncode, 0, msg=t1_res.stderr)
@@ -229,6 +231,8 @@ class TestWin11Track14Wrappers(unittest.TestCase):
             [pwsh, "-NoProfile", "-NonInteractive", "-File", str(GATE_PS1), "-DryRun"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(gate_res.returncode, 0, msg=gate_res.stderr)

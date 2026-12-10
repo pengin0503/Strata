@@ -1,4 +1,6 @@
+import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -147,14 +149,18 @@ int main() {
     return 0;
 }
 """
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = pathlib.Path(tmpdir)
+            ext = ".exe" if os.name == "nt" else ""
             src_path = tmp / "check_wiring.cpp"
-            bin_path = tmp / "check_wiring"
+            bin_path = tmp / f"check_wiring{ext}"
             src_path.write_text(cpp_code, encoding="utf-8")
             compile_proc = subprocess.run(
                 [
-                    "g++",
+                    gpp,
                     "-std=c++17",
                     "-O2",
                     "-Wall",
@@ -167,6 +173,8 @@ int main() {
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -179,6 +187,8 @@ int main() {
                 [str(bin_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(

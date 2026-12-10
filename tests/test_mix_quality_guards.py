@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -7,14 +8,18 @@ from pathlib import Path
 
 class TestMixQualityGuards(unittest.TestCase):
     def test_compile_and_run_cpp_quality_guards(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         repo_root = Path(__file__).resolve().parent.parent
         cpp_source = repo_root / "tests" / "test_mix_quality_guards.cpp"
         self.assertTrue(cpp_source.is_file(), f"Missing C++ test source: {cpp_source}")
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            binary_path = os.path.join(tmpdir, "test_mix_quality_guards")
+            ext = ".exe" if os.name == "nt" else ""
+            binary_path = os.path.join(tmpdir, f"test_mix_quality_guards{ext}")
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-O2",
                 "-Wall",
@@ -28,6 +33,8 @@ class TestMixQualityGuards(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -45,6 +52,8 @@ class TestMixQualityGuards(unittest.TestCase):
                 [binary_path],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(

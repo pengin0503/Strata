@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,10 +25,14 @@ import bilingual_needle_512k_suite as needle_suite  # noqa: E402
 
 class TestTrack4CppModule(unittest.TestCase):
     def test_compile_zero_warnings_and_run_cpp_suite(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         with tempfile.TemporaryDirectory() as tmpdir:
-            binary_path = Path(tmpdir) / "test_mix_longctx_yarn_leansparse"
+            ext = ".exe" if os.name == "nt" else ""
+            binary_path = Path(tmpdir) / f"test_mix_longctx_yarn_leansparse{ext}"
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-O2",
                 "-Wall",
@@ -41,6 +47,8 @@ class TestTrack4CppModule(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -58,6 +66,8 @@ class TestTrack4CppModule(unittest.TestCase):
                 [str(binary_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -74,6 +84,8 @@ class TestBilingualNeedle512kSuite(unittest.TestCase):
             [sys.executable, str(NEEDLE_SCRIPT), "--smoke", "--seed", "77"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(

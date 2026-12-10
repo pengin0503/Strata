@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -52,19 +54,33 @@ def _base_passing_record() -> dict:
 
 class TestTrack1CumulativeKldAndZeroCodeAB(unittest.TestCase):
     def test_harness_bash_syntax(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Linux bash harness checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         proc = subprocess.run(
-            ["bash", "-n", str(HARNESS_SH)],
+            [bash, "-n", str(HARNESS_SH)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_harness_dry_run_exits_zero_and_compact_json(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Linux bash harness checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         proc = subprocess.run(
-            ["bash", str(HARNESS_SH), "--dry-run"],
+            [bash, str(HARNESS_SH), "--dry-run"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
@@ -186,6 +202,8 @@ class TestTrack1CumulativeKldAndZeroCodeAB(unittest.TestCase):
             [sys.executable, str(EVALUATOR_PY), "--dry-run"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)

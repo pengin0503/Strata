@@ -1,4 +1,6 @@
+import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,10 +16,14 @@ class TestMixServeSession(unittest.TestCase):
         self.assertTrue(header_path.is_file(), f"Missing header: {header_path}")
         self.assertTrue(cpp_source.is_file(), f"Missing C++ test: {cpp_source}")
 
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         with tempfile.TemporaryDirectory() as tmpdir:
-            binary_path = pathlib.Path(tmpdir) / "test_mix_serve_session"
+            ext = ".exe" if os.name == "nt" else ""
+            binary_path = pathlib.Path(tmpdir) / f"test_mix_serve_session{ext}"
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-O2",
                 "-Wall",
@@ -31,6 +37,8 @@ class TestMixServeSession(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -48,6 +56,8 @@ class TestMixServeSession(unittest.TestCase):
                 [str(binary_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(

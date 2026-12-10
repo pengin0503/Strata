@@ -44,8 +44,10 @@ class MixServeDesktopParityTests(unittest.TestCase):
         for rate in KV_MIB_PER_1K.values():
             self.assertIn(str(rate), bridge_src)
         self.assertIn("12.437", bridge_src)
-        self.assertIn("STRATA_KV_FP8", bridge_src)
-        self.assertIn("STRATA_DRIVE_TEMP", bridge_src)
+        self.assertIn('STRATA_KV_FP8: "0"', bridge_src)
+        self.assertNotRegex(bridge_src, r"""STRATA_KV_FP8\s*:\s*["']?1["']?""")
+        self.assertIn('unsetEnv: ["STRATA_DRIVE_TEMP"]', bridge_src)
+        self.assertNotRegex(bridge_src, r"""STRATA_DRIVE_TEMP\s*:\s*["'][^"']+["']""")
         self.assertIn("saveLastLoadedModel", bridge_src)
         self.assertIn("loadDesktopMixUiPrefs", bridge_src)
 
@@ -114,6 +116,8 @@ class MixServeDesktopParityTests(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
 

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -7,15 +8,19 @@ from pathlib import Path
 
 class TestMixLosslessSamplerCpp(unittest.TestCase):
     def test_compile_and_run_cpp_suite(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         test_dir = Path(__file__).resolve().parent
         repo_root = test_dir.parent
         cpp_src = test_dir / "test_mix_lossless_sampler.cpp"
         self.assertTrue(cpp_src.is_file(), f"Missing C++ test source: {cpp_src}")
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            binary = os.path.join(tmpdir, "test_mix_lossless_sampler")
+            ext = ".exe" if os.name == "nt" else ""
+            binary = os.path.join(tmpdir, f"test_mix_lossless_sampler{ext}")
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-O2",
                 "-Wall",
@@ -29,6 +34,8 @@ class TestMixLosslessSamplerCpp(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -46,6 +53,8 @@ class TestMixLosslessSamplerCpp(unittest.TestCase):
                 [binary],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
