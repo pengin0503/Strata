@@ -43,6 +43,8 @@ VALID_TRACK14_SAMPLER_PRESETS: Tuple[str, ...] = (
     "think_reasoning",
 )
 VALID_TRACK14_YARN_TARGET_CTX: Tuple[int, ...] = (262144, 524288, 1048576)
+VALID_TRACK2_CONV_TILES: Tuple[int, ...] = (8, 16, 32, 64)
+VALID_TRACK2_AVALON_UBATCH: Tuple[int, ...] = (32, 64, 128)
 
 # Measured Qwen4-35B-A3B-mix-s resident weights (12.437 GiB) + fixed runtime/state (~0.44 GiB).
 MIX_S_BASE_WEIGHTS_MIB: float = 12.437 * 1024.0
@@ -89,6 +91,19 @@ class Track14OptInConfig:
                 self.enable_yarn_leansparse,
             )
         )
+
+
+@dataclass(frozen=True)
+class Track2OptInConfig:
+    """Strictly opt-in (default OFF) Track 2 / Ubuntu ROCm 10.2 optimization flags."""
+
+    conv_tile: Optional[int] = None
+    bm64_template_split: bool = False
+    vram_lending: bool = False
+    layer_slab_load: bool = False
+    avalon_ubatch: Optional[int] = None
+    zen5_ple_prefetch: bool = False
+    adaptive_spec_k: bool = False
 
 
 @dataclass(frozen=True)
@@ -187,6 +202,7 @@ def build_mix_serve_plan(
     use_hip_graph: bool = True,
     base_env: Optional[Mapping[str, str]] = None,
     track14: Optional[Track14OptInConfig] = None,
+    track2: Optional[Track2OptInConfig] = None,
 ) -> MixServeLaunchPlan:
     """Build ``strata-mix --serve`` argv and sanitized environment variables."""
     if frspec_profile not in VALID_FRSPEC_PROFILES:
@@ -286,6 +302,33 @@ def build_mix_serve_plan(
                     env["STRATA_MIX_YARN_TARGET_CTX"] = str(track14.yarn_target_ctx)
             if track14.sampler_preset is not None:
                 env["STRATA_MIX_SAMPLER_PRESET"] = track14.sampler_preset
+
+    # Track 2 / Ubuntu ROCm 10.2 strictly opt-in flags (default OFF -> zero extra env emitted).
+    if track2 is not None:
+        if track2.conv_tile is not None:
+            if track2.conv_tile not in VALID_TRACK2_CONV_TILES:
+                raise ValueError(
+                    f"Unsupported conv_tile: {track2.conv_tile!r} "
+                    f"(expected one of {VALID_TRACK2_CONV_TILES})"
+                )
+            env["STRATA_Q4_CONV_TILE"] = str(track2.conv_tile)
+        if track2.bm64_template_split:
+            env["STRATA_MIX_BM64_TEMPLATE_SPLIT"] = "1"
+        if track2.vram_lending:
+            env["STRATA_MIX_VRAM_LENDING"] = "1"
+        if track2.layer_slab_load:
+            env["STRATA_MIX_LAYER_SLAB_LOAD"] = "1"
+        if track2.avalon_ubatch is not None:
+            if track2.avalon_ubatch not in VALID_TRACK2_AVALON_UBATCH:
+                raise ValueError(
+                    f"Unsupported avalon_ubatch: {track2.avalon_ubatch!r} "
+                    f"(expected one of {VALID_TRACK2_AVALON_UBATCH})"
+                )
+            env["STRATA_MIX_AVALON_UBATCH"] = str(track2.avalon_ubatch)
+        if track2.zen5_ple_prefetch:
+            env["STRATA_MIX_ZEN5_PLE_PREFETCH"] = "1"
+        if track2.adaptive_spec_k:
+            env["STRATA_MIX_ADAPTIVE_SPEC_K"] = "1"
 
     return MixServeLaunchPlan(
         argv=argv,
