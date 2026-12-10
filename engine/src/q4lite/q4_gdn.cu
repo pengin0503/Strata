@@ -67,6 +67,55 @@ __global__ void __launch_bounds__(S) conv_l2_kernel(const float* __restrict__ hi
     h[(size_t) t * C + c] = y;
 }
 
+// Opt-in temporal-tiled conv_l2 kernel (STRATA_Q4_CONV_TILE=8|16|32|64, default 0=OFF).
+// Each block processes CONV_TILE consecutive tokens using a 4-tap sliding register window
+// so qkv is read once per token instead of 4x (target 16K prefill: 373 ms -> ~85 ms, dKLD=0.0).
+// Loop bounds and (blockIdx.y < qk_heads) are block-uniform so all __syncthreads() are safe.
+template <int CONV_TILE>
+__global__ void __launch_bounds__(S) conv_l2_temporal_tiled_kernel(
+    const float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
+    float* __restrict__ h, int N, int C, int qk_heads, float eps) {
+    __shared__ float part[S / kWarp];
+    const int t0 = (int) blockIdx.x * CONV_TILE;
+    const int t_end = t0 + CONV_TILE < N ? t0 + CONV_TILE : N;
+    const int c = (int) blockIdx.y * S + (int) threadIdx.x;
+
+    const float w0 = w[(size_t) c * 4 + 0];
+    const float w1 = w[(size_t) c * 4 + 1];
+    const float w2 = w[(size_t) c * 4 + 2];
+    const float w3 = w[(size_t) c * 4 + 3];
+
+    auto load_at = [&](int j) -> float {
+        return j >= 0 ? qkv[(size_t) j * C + c] : hist[(size_t) c * 3 + (j + 3)];
+    };
+    float x0 = load_at(t0 - 3);
+    float x1 = load_at(t0 - 2);
+    float x2 = load_at(t0 - 1);
+
+    const bool do_l2 = ((int) blockIdx.y < qk_heads);
+    for (int t = t0; t < t_end; ++t) {
+        const float x3 = qkv[(size_t) t * C + c];
+        const float sum = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+
+        float y = sum / (1.0f + expf(-sum));
+        if (do_l2) {
+            float sq = y * y;
+            for (int o = kWarp / 2; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
+            __syncthreads();
+            float ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < S / kWarp; ++i) ss += part[i];
+            __syncthreads();
+            y *= rsqrtf(ss + eps);
+        }
+        h[(size_t) t * C + c] = y;
+    }
+}
+
 // hist <- the last 3 entries of [hist | qkv_0 .. qkv_{N-1}] (each thread owns one channel, in place)
 __global__ void conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int N, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -181,7 +230,18 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         K::fused_gdn_step_norm(st.S, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
         return launch_ok(err, "gdn_run(decode)");
     }
-    conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
+    static const int conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);  // opt-in (default 0=OFF); valid: 8, 16, 32, 64
+    if (conv_tile == 64) {
+        conv_l2_temporal_tiled_kernel<64><<<dim3((N + 63) / 64, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+    } else if (conv_tile == 32) {
+        conv_l2_temporal_tiled_kernel<32><<<dim3((N + 31) / 32, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+    } else if (conv_tile == 16) {
+        conv_l2_temporal_tiled_kernel<16><<<dim3((N + 15) / 16, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+    } else if (conv_tile == 8) {
+        conv_l2_temporal_tiled_kernel<8><<<dim3((N + 7) / 8, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
+    } else {
+        conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
+    }
     conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
     if (!launch_ok(err, "gdn_run(conv)")) return false;
     // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
