@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10T10:32:00+09:00",
+  "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
+  "branch": "rx7800xt-opt",
+  "open_pr": {
+    "number": 25,
+    "branch": "feat/phase-c-stage4-hardware-free",
+    "head_sha": "67092d4c63e3e59eda3af8b7b6da3adb2b4e59b6",
+    "ci_status": "green",
+    "action_needed": "merge_into_rx7800xt_opt"
+  },
+  "completed_nodes": [],
+  "active_node": "N0_MERGE_PR25",
+  "next_ready_hw_free_nodes": [
+    "N1_FIX_SERVER_IMPORT_RANDOM",
+    "N2_DESKTOP_FINAL_3_HOOKUPS",
+    "N3_SERVE_MIX_ADAPTER_WIRING"
+  ],
+  "next_ready_real_hw_nodes": [
+    "N4_UBUNTU_COLDSTART_BASELINE",
+    "N5_TRACK1_PREFILL_WMMA_LDS",
+    "N6_TRACK3_GDN_FUSION_CHUNKED",
+    "N7_TRACK4_MOE_MMQ_DEDUP"
+  ],
+  "latest_verified_metrics": {
+    "os_profile": "baseline_reference",
+    "decode_code_tok_s": 136.15,
+    "decode_ja_tok_s": 97.41,
+    "prefill_16k_tok_s": 1788.6,
+    "k8v4_mib_per_1k": 7.68
+  },
+  "open_blockers": [
+    "Awaiting real RX 7800 XT Ubuntu machine power-on (~8h) for N4-N10 real-HW execution"
+  ]
+}

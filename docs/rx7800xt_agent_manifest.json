@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.3.0",
+  "schema_version": "1.4.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -71,6 +71,7 @@
     "k8v4_256k_gib": 1.92
   },
   "agy_pack": {
+    "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "execution_dag": "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
     "subagent_swarms": "docs/agy/SUBAGENT_SWARM_TEMPLATES.json",
     "ab_gates_and_triage": "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json",
@@ -78,12 +79,16 @@
     "dead_ends_compact": "docs/agy/DEAD_ENDS_COMPACT.json",
     "ubuntu_env_recovery": "docs/agy/UBUNTU_ENV_RECOVERY.json",
     "isa_checklist": "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md",
+    "track1_wmma_lds_blueprint": "docs/agy/TRACK1_WMMA_LDS_BLUEPRINT.md",
+    "track3_4_5_gdn_moe_60cu_blueprint": "docs/agy/TRACK3_4_5_GDN_MOE_60CU_BLUEPRINT.md",
+    "track6_composite_drafter_math": "docs/agy/TRACK6_COMPOSITE_DRAFTER_MATH.md",
     "control_and_platform_map": "docs/agy/STRATA_CONTROL_AND_PLATFORM_MAP.md",
     "tauri_and_cli_launch_map": "docs/agy/TAURI_AND_CLI_LAUNCH_MAP.md",
     "desktop_and_serve_wiring": "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md"
   },
   "ssot_entry_docs": [
     "docs/rx7800xt_agent_manifest.json",
+    "docs/agy/LIVE_STATE_SNAPSHOT.json",
     "docs/RX7800XT_MASTER_INDEX.md",
     "docs/RX7800XT_CODE_AND_TOOLS_MAP.md",
     "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md",
@@ -94,6 +99,9 @@
     "docs/agy/DEAD_ENDS_COMPACT.json",
     "docs/agy/UBUNTU_ENV_RECOVERY.json",
     "docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md",
+    "docs/agy/TRACK1_WMMA_LDS_BLUEPRINT.md",
+    "docs/agy/TRACK3_4_5_GDN_MOE_60CU_BLUEPRINT.md",
+    "docs/agy/TRACK6_COMPOSITE_DRAFTER_MATH.md",
     "docs/agy/STRATA_CONTROL_AND_PLATFORM_MAP.md",
     "docs/agy/TAURI_AND_CLI_LAUNCH_MAP.md",
     "docs/MIX1_WAVE8_10_DESIGN.md",
@@ -152,7 +160,7 @@
       "track": 1,
       "priority": 1,
       "name": "Dynamic Prefill Chunk + On-the-Fly LDS Dequant & RDNA3 WMMA Prefill GEMM",
-      "status": "designed_unimplemented",
+      "status": "blueprint_ready",
       "target_metric": "16K prefill >= 3000 tok/s, peak_vram <= safe_ceiling",
       "target_files": [
         "engine/src/prefill/prefill.cpp",
@@ -160,7 +168,7 @@
         "engine/src/prefill/gemm.cu",
         "engine/src/prefill/prefill_env_config.hpp"
       ],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-1"
+      "spec_ref": "docs/agy/TRACK1_WMMA_LDS_BLUEPRINT.md"
     },
     {
       "track": 2,
@@ -174,44 +182,44 @@
       "track": 3,
       "priority": 2,
       "name": "GDN Launch Reduction (53->39) + Chunked BF16 / Channels-Major GDN",
-      "status": "designed_unimplemented",
+      "status": "blueprint_ready",
       "target_files": [
         "engine/src/prefill/gdn_chunk.cu",
         "engine/src/prefill/gdn_tc.cuh",
         "engine/src/prefill/gdn_wmma12.inc"
       ],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-3"
+      "spec_ref": "docs/agy/TRACK3_4_5_GDN_MOE_60CU_BLUEPRINT.md"
     },
     {
       "track": 4,
       "priority": 3,
       "name": "MoE MMQ/Tiling + T=1..8 Expert Dedup",
-      "status": "designed_unimplemented",
+      "status": "blueprint_ready",
       "target_files": [
         "engine/src/prefill/moe_fused.cu",
         "engine/src/prefill/moe_fused_iq.cu",
         "engine/src/prefill/mmq_resident_sort.hpp",
         "engine/src/core/expert_source.cpp"
       ],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-4"
+      "spec_ref": "docs/agy/TRACK3_4_5_GDN_MOE_60CU_BLUEPRINT.md"
     },
     {
       "track": 5,
       "priority": 4,
       "name": "60-CU Per-Shape Autotuner (Fix experts.gate_up 1.07 WG/CU Tail Effect)",
-      "status": "designed_unimplemented",
+      "status": "blueprint_ready",
       "target_files": [
         "engine/src/core/arch_defaults.cpp",
         "engine/src/prefill/hipblaslt_tuning.hpp",
         "engine/src/prefill/rocblas_tuning.hpp"
       ],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-5"
+      "spec_ref": "docs/agy/TRACK3_4_5_GDN_MOE_60CU_BLUEPRINT.md"
     },
     {
       "track": 6,
       "priority": 6,
       "name": "Composite Drafter Cost Model (MTP + Auto-SAM/suffix-v3 + DFlash2) & Think Loop Guard",
-      "status": "designed_unimplemented",
+      "status": "blueprint_ready",
       "target_files": [
         "engine/src/core/mtp.cpp",
         "engine/src/core/dflash2.cpp",
@@ -220,18 +228,18 @@
         "engine/src/spec/suffix_drafter.cpp",
         "terminal/serve/thinking_budget_v2.py"
       ],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-6"
+      "spec_ref": "docs/agy/TRACK6_COMPOSITE_DRAFTER_MATH.md"
     },
     {
       "track": 7,
       "priority": 7,
       "name": "16 GiB Dynamic Prefill Chunk + QSA Long-Context Stability",
-      "status": "designed_unimplemented",
+      "status": "blueprint_ready",
       "target_files": [
         "engine/src/prefill/prefill.cpp",
         "engine/src/prefill/qsa_nr_parity.cu"
       ],
-      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-7"
+      "spec_ref": "docs/agy/TRACK1_WMMA_LDS_BLUEPRINT.md"
     },
     {
       "track": 8,
