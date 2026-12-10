@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0.0",
+  "schema_version": "2.1.0",
   "updated_at": "2026-12-10",
   "repo": "pengin0503/strata-RX7800XT",
   "default_branch": "rx7800xt-opt",
@@ -21,7 +21,7 @@
     ]
   },
   "target_environment": {
-    "gpu": "AMD Radeon RX 7800 XT",
+    "gpu": "AMD Radeon RX 7800 XT (1050mV stable undervolt)",
     "arch": "gfx1101",
     "isa": "RDNA 3",
     "vram_gib": 16,
@@ -42,7 +42,8 @@
       "pswpin_delta": 0,
       "pswpout_delta": 0,
       "pgmajfault_delta": 0,
-      "strata_drive_temp": "unset"
+      "strata_drive_temp": "unset",
+      "oversized_model_exception": "Allowed only when model physically exceeds VRAM+RAM"
     },
     "quant_and_quality": {
       "STRATA_HC_Q8": 0,
@@ -72,6 +73,8 @@
     "k8v4_256k_gib": 1.92
   },
   "agy_pack": {
+    "user_operating_preferences": "docs/agy/USER_OPERATING_PREFERENCES.json",
+    "multi_model_budget_matrix": "docs/agy/MULTI_MODEL_BUDGET_MATRIX.md",
     "external_context_hub": "docs/agy/EXTERNAL_CONTEXT_HUB.md",
     "session_external_context": "docs/agy/SESSION_EXTERNAL_CONTEXT.md",
     "live_state_snapshot": "docs/agy/LIVE_STATE_SNAPSHOT.json",
@@ -112,6 +115,8 @@
   ],
   "ssot_entry_docs": [
     "docs/rx7800xt_agent_manifest.json",
+    "docs/agy/USER_OPERATING_PREFERENCES.json",
+    "docs/agy/MULTI_MODEL_BUDGET_MATRIX.md",
     "docs/agy/EXTERNAL_CONTEXT_HUB.md",
     "docs/agy/SESSION_EXTERNAL_CONTEXT.md",
     "docs/agy/LIVE_STATE_SNAPSHOT.json",
