@@ -1,0 +1,289 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "repo": "pengin0503/strata-RX7800XT",
+  "default_branch": "rx7800xt-opt",
+  "open_pr": {
+    "number": 25,
+    "branch": "feat/phase-c-stage4-hardware-free",
+    "head_sha": "67092d4c63e3e59eda3af8b7b6da3adb2b4e59b6",
+    "status": "ci_green_ready_for_merge",
+    "adds_or_updates": [
+      "app/host/src/lib/mixServeDesktopBridge.mjs",
+      "app/host/src/lib/mixServeDesktopBridge.d.mts",
+      "app/host/src/components/rx7800xt/Rx7800XtMixDesktopBar.tsx",
+      "app/host/src/components/rx7800xt/Rx7800XtThinkingPanel.tsx",
+      "app/host/src/components/rx7800xt/Rx7800XtContextRing.tsx",
+      "app/host/src/lib/store.ts",
+      "tests/test_mix_serve_adapter.py",
+      "tests/test_phase_c_wave8_11_gates.py",
+      "tests/test_mix_serve_desktop_parity.py"
+    ]
+  },
+  "target_environment": {
+    "gpu": "AMD Radeon RX 7800 XT",
+    "arch": "gfx1101",
+    "isa": "RDNA 3",
+    "vram_gib": 16,
+    "cu_count": 60,
+    "wgp_count": 30,
+    "l2_mib": 4,
+    "mall_infinity_cache_mib": 64,
+    "lds_kib_per_wgp": 128,
+    "vgpr_kib_per_wgp": 384,
+    "cpu": "AMD Ryzen 7 9700X",
+    "system_ram_gb": 32,
+    "ram_speed": "DDR5-5600",
+    "primary_os": "Ubuntu 24.04.5 LTS",
+    "rocm": "apt ROCm 10.2 (Clang 24.0.0)"
+  },
+  "hard_invariants": {
+    "zero_ssd": {
+      "pswpin_delta": 0,
+      "pswpout_delta": 0,
+      "strata_drive_temp": "unset"
+    },
+    "quant_and_quality": {
+      "STRATA_HC_Q8": 0,
+      "STRATA_KV_FP8": 0,
+      "max_delta_kld": 0.005,
+      "needle_min": "3/3"
+    },
+    "vram_caps_mib": {
+      "ubuntu_2404_display": { "total_cap": 15360, "safe_ceiling": 14848 },
+      "ubuntu_2404_headless": { "total_cap": 15872, "safe_ceiling": 15360 },
+      "windows_11_wddm": { "total_cap": 14848, "safe_ceiling": 14336 }
+    },
+    "protected_kernel_paths": [
+      "engine/src/mix/",
+      "engine/src/kernels/",
+      "engine/src/q4lite/",
+      "engine/src/split/",
+      "engine/src/inkling2/"
+    ]
+  },
+  "verified_baselines": {
+    "mix_s_decode_code_tok_s": 136.15,
+    "mix_s_decode_ja_tok_s": 97.41,
+    "mix_s_prefill_16k_tok_s": 1788.6,
+    "k8v4_kv_mib_per_1k": 7.68,
+    "k8v4_192k_gib": 1.44,
+    "k8v4_256k_gib": 1.92
+  },
+  "ssot_entry_docs": [
+    "docs/rx7800xt_agent_manifest.json",
+    "docs/RX7800XT_MASTER_INDEX.md",
+    "docs/RX7800XT_CODE_AND_TOOLS_MAP.md",
+    "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md",
+    "docs/MIX1_WAVE8_10_DESIGN.md",
+    "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md",
+    "docs/RX7800XT_MEASURED_LEDGER.md",
+    "docs/AGY_LAST_HANDOFF.md",
+    "docs/PR24_CI_FIX_AND_FINDINGS.md"
+  ],
+  "immediate_bugs": [
+    {
+      "id": "server_py_missing_import_random",
+      "file": "terminal/serve/server.py",
+      "symptom": "HTTP 500 when temperature > 0 and seed is None",
+      "fix": "Add missing import random",
+      "ref": "docs/PR24_CI_FIX_AND_FINDINGS.md"
+    }
+  ],
+  "canonical_ubuntu_tools": {
+    "bootstrap": "tools/AGY-LINUX-ONECLICK-BOOTSTRAP.sh",
+    "env_setup": "tools/SETUP-UBUNTU2404-ROCM102-RX7800XT.sh",
+    "zero_ssd_sysctl": "tools/SETUP-LINUX-ZERO-SSD-SYSCTL.sh",
+    "env_doctor": "tools/ROCM-ENV-DOCTOR-LINUX.sh",
+    "build_engine": "tools/BUILD-STRATA-LINUX-ROCM102.sh",
+    "build_desktop": "tools/BUILD-TAURI-DESKTOP-LINUX.sh",
+    "launch_desktop": {
+      "canonical": "tools/LAUNCH-TAURI-DESKTOP-LINUX.sh",
+      "legacy": "tools/LAUNCH-STRATA-DESKTOP-LINUX.sh"
+    },
+    "serve": "tools/SERVE-RX7800XT-LINUX.sh",
+    "hipblaslt_tune": {
+      "canonical": "tools/TUNE-HIPBLASLT-SAFE-LINUX.sh",
+      "legacy": "tools/TUNE-HIPBLASLT-GFX1101-LINUX.sh"
+    },
+    "vram_autotuner": {
+      "canonical": "tools/strata_zero_config_autotuner.py",
+      "companion": "tools/rx7800xt_dual_os_profile.py",
+      "legacy": [
+        "tools/rx7800xt_dual_os_ab.py",
+        "tools/rx7800xt_dual_os_vram_packer.py",
+        "tools/rx7800xt_first_boot_ab.py",
+        "tools/rx7800xt_os_profile_generator.py",
+        "tools/universal_rx7800xt_packer.py",
+        "tools/vram_planner_rx7800xt.py",
+        "tools/vram_ram_packer_512k.py"
+      ]
+    },
+    "hardware_free_ci": "tools/ci_hardware_free_all.py",
+    "bench_ab": "tools/BENCH-XESTRATA-MIX-S-AB.sh",
+    "bench_sustained_10m": "tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh",
+    "bench_longctx_needle": "tools/LINUX-LONGCTX-NEEDLE-BENCH.sh",
+    "zero_spill_audit": "tools/ZERO-SPILL-AUDIT-LINUX.sh",
+    "hipgraph_ab": "tools/ROCM-HIPGRAPH-AB-LINUX.sh"
+  },
+  "phase_c_tracks": [
+    {
+      "track": 1,
+      "priority": 1,
+      "name": "Dynamic Prefill Chunk + On-the-Fly LDS Dequant & RDNA3 WMMA Prefill GEMM",
+      "status": "designed_unimplemented",
+      "target_metric": "16K prefill >= 3000 tok/s, peak_vram <= safe_ceiling",
+      "target_files": [
+        "engine/src/prefill/prefill.cpp",
+        "engine/src/prefill/wmma_gemm.cu",
+        "engine/src/prefill/gemm.cu",
+        "engine/src/prefill/prefill_env_config.hpp"
+      ],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-1"
+    },
+    {
+      "track": 2,
+      "priority": 5,
+      "name": "Quant Format Audit (iu4 vs mix.mad1 [-126,126])",
+      "status": "researched_reference",
+      "target_files": ["engine/src/quant/"],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-2"
+    },
+    {
+      "track": 3,
+      "priority": 2,
+      "name": "GDN Launch Reduction (53->39) + Chunked BF16 / Channels-Major GDN",
+      "status": "designed_unimplemented",
+      "target_files": [
+        "engine/src/prefill/gdn_chunk.cu",
+        "engine/src/prefill/gdn_tc.cuh",
+        "engine/src/prefill/gdn_wmma12.inc"
+      ],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-3"
+    },
+    {
+      "track": 4,
+      "priority": 3,
+      "name": "MoE MMQ/Tiling + T=1..8 Expert Dedup",
+      "status": "designed_unimplemented",
+      "target_files": [
+        "engine/src/prefill/moe_fused.cu",
+        "engine/src/prefill/moe_fused_iq.cu",
+        "engine/src/prefill/mmq_resident_sort.hpp",
+        "engine/src/core/expert_source.cpp"
+      ],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-4"
+    },
+    {
+      "track": 5,
+      "priority": 4,
+      "name": "60-CU Per-Shape Autotuner (Fix experts.gate_up 1.07 WG/CU Tail Effect)",
+      "status": "designed_unimplemented",
+      "target_files": [
+        "engine/src/core/arch_defaults.cpp",
+        "engine/src/prefill/hipblaslt_tuning.hpp",
+        "engine/src/prefill/rocblas_tuning.hpp"
+      ],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-5"
+    },
+    {
+      "track": 6,
+      "priority": 6,
+      "name": "Composite Drafter Cost Model (MTP + Auto-SAM/suffix-v3 + DFlash2) & Think Loop Guard",
+      "status": "designed_unimplemented",
+      "target_files": [
+        "engine/src/core/mtp.cpp",
+        "engine/src/core/dflash2.cpp",
+        "engine/src/core/verify.cpp",
+        "engine/src/spec/draft_policy.cpp",
+        "engine/src/spec/suffix_drafter.cpp",
+        "terminal/serve/thinking_budget_v2.py"
+      ],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-6"
+    },
+    {
+      "track": 7,
+      "priority": 7,
+      "name": "16 GiB Dynamic Prefill Chunk + QSA Long-Context Stability",
+      "status": "designed_unimplemented",
+      "target_files": [
+        "engine/src/prefill/prefill.cpp",
+        "engine/src/prefill/qsa_nr_parity.cu"
+      ],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-7"
+    },
+    {
+      "track": 8,
+      "priority": 8,
+      "name": "ROCm 10.2 ISA/llvm-objdump & hipfire Audit",
+      "status": "audit_checklist_ready",
+      "target_files": ["tools/audit_rdna3_roofline.py", "tools/ROCM-ENV-DOCTOR-LINUX.sh"],
+      "spec_ref": "docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md#track-8"
+    },
+    {
+      "track": 9,
+      "priority": 2,
+      "name": "Serve Protocol & server.py <-> mix_serve_adapter.py Integration",
+      "status": "adapter_in_pr25_wiring_pending",
+      "target_files": [
+        "terminal/serve/server.py",
+        "terminal/serve/server_parts/engines.py",
+        "terminal/serve/server_parts/http_api.py"
+      ],
+      "spec_ref": "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md"
+    },
+    {
+      "track": 10,
+      "priority": 2,
+      "name": "Ubuntu Desktop Final 3 Hookups (Last-Model Reload, ReasoningBlock, .desktop)",
+      "status": "ui_in_pr25_3_hookups_pending",
+      "target_files": [
+        "app/host/src/components/NativeModels.tsx",
+        "app/host/src/components/ChatModelPicker.tsx",
+        "app/host/src/components/ReasoningBlock.tsx"
+      ],
+      "spec_ref": "docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md"
+    }
+  ],
+  "large_files_kb_hint": {
+    "terminal/setup.py": 800,
+    "terminal/serve/server.py": 659,
+    "engine/src/prefill/prefill.cpp": 651,
+    "terminal/serve/test_server.py": 448,
+    "engine/src/core/expert_source.cpp": 401,
+    "engine/src/core/verify.cpp": 386,
+    "engine/src/prefill/moe_fused_iq.cu": 258,
+    "engine/src/prefill/kernels.cu": 229,
+    "docs/DETAILS.md": 207,
+    "terminal/serve/frontend.py": 182,
+    "engine/src/core/mtp.cpp": 160,
+    "app/host/src/lib/store.ts": 150,
+    "terminal/strata_cli/cli.py": 141,
+    "engine/src/core/layer.cpp": 129,
+    "tools/cuda_spill_baseline.json": 108
+  },
+  "usually_out_of_scope_hints": {
+    "windows_only": [
+      "tools/*WIN11*.ps1",
+      "tools/*.bat",
+      "tools/win11_hwinfo_telemetry.py",
+      "tests/wddm_vram_supervisor_test.mjs",
+      ".agents/skills/win11-*",
+      "terminal/serve/winjob.py"
+    ],
+    "upstream_other_vendors": [
+      "docs/INTEL*.md",
+      "docs/A770*.md",
+      "docs/MAC.md",
+      "docs/NVFP4.md",
+      "docs/NVIDIA_V100.md",
+      "docs/MULTI_GPU.md",
+      ".github/workflows/intel-runner.yml",
+      ".github/workflows/metal-build.yml",
+      "engine/src/tp/",
+      "engine/src/ling32/",
+      "engine/src/image/",
+      "engine/src/core/nv_defaults.cpp"
+    ]
+  }
+}

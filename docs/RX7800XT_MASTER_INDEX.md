@@ -8,18 +8,20 @@
 
 ## 0. エージェント向けナビゲーション指針（強制ではなく効率化ガイド）
 
-1. **最初の起点は下の「現役 SSOT 6 ファイル」が最も高密度です**。全体の状況把握や設計判断はまずここから入ると、重複資料の探索コストを大幅に抑えられます。
-2. **「実装済みアーカイブ（§2）」や「上流専用（§5）」、大容量ファイル（`terminal/setup.py` 800 KB、`docs/DETAILS.md` 207 KB 等）は通常タスクでは参照不要です**。ただし過去の経緯確認や上流仕様の突き合わせで必要と判断した場合は、自由に参照・部分検索して構いません。
-3. **過去の失敗知見（Dead End）だけ手早く確認したい場合**は、`docs/RX7800XT_MEASURED_LEDGER.md` に集約されています。
+1. **最速コールドスタートは `docs/rx7800xt_agent_manifest.json`（機械可読 SSOT・約 7 KB）を 1 回読むこと**です。ハード仕様・不変条件・PR #25 差分・正本ツール・Track 1–10 ターゲットファイルが 1 枚に凝縮されています。
+2. **詳細が必要な領域に応じて下の「現役 SSOT」を開いてください**。重複資料の探索コストを大幅に抑えられます。
+3. **「実装済みアーカイブ（§2）」や「上流専用（§5）」、大容量ファイル（`terminal/setup.py` 800 KB、`docs/DETAILS.md` 207 KB 等）は通常タスクでは参照不要です**。ただし過去の経緯確認や上流仕様の突き合わせで必要と判断した場合は、自由に参照・部分検索して構いません。
 
 ---
 
-## 1. 現役 SSOT（まず読む起点 — 計 6 ファイル）
+## 1. 現役 SSOT（起点セット）
 
 | 役割 | ファイルパス | 内容 |
 | --- | --- | --- |
+| **機械可読エージェントマニフェスト** | `docs/rx7800xt_agent_manifest.json` | 1 回の読込でハード仕様・不変条件・正本ツール・Track 1–10・PR #25 差分・大容量目安を取得 |
 | **ドキュメント全体地図（本書）** | `docs/RX7800XT_MASTER_INDEX.md` | 全ドキュメントのステータス分類（実装済み／未実装／調査／上流専用） |
 | **コード・ツール・テスト・CI 地図** | `docs/RX7800XT_CODE_AND_TOOLS_MAP.md` | `engine/`・`terminal/`・`app/host/`・`tools/`・`tests/`・`.github/workflows/`・`.agents/` の正本とサイズ目安 |
+| **Desktop & `--serve` 配線地図** | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` | PR #25 配線済み一覧、Ubuntu Desktop 残り 3 接続、`server_parts/` 分割マップ |
 | **Phase C 公式設計** | `docs/MIX1_WAVE8_10_DESIGN.md` | `mix-s` Stage 1–4（KV `fp16/int8/k8v4`、`--serve` プロトコル、Wave 8–10 設計） |
 | **Phase C 10-Track 深掘り + Desktop 設計** | `docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md` | Prefill WMMA/LDS、GDN 融合、MoE、60-CU 自動チューナー、複合ドラフタ、ROCm 10.2 監査、Ubuntu Desktop 統合の完全仕様 |
 | **実測台帳 & Dead End** | `docs/RX7800XT_MEASURED_LEDGER.md` | 実測記録（`mix-s` `136.15` Code / `97.41` JA / `1,788.6` 16K prefill）および不採用・失敗知見の正本 |
@@ -58,7 +60,7 @@
 | **未実装（高優先・GDN/MoE）** | Track 3–4: GDN 起動削減（`53→39`）+ Chunked BF16 / channels-major GDN、MoE MMQ/Tiling + `T=1..8` Dedup | 同上 §Track 3–4 |
 | **未実装（高優先・Decode）** | Track 5: `MIX1` 60-CU 形状別自動チューナー（`experts.gate_up` `1.07 WG/CU` Tail Effect 解消） | 同上 §Track 5 |
 | **未実装（中優先・投機）** | Track 6: 複合ドラフタ（`MTP + Auto-SAM/suffix-v3 + DFlash2`）コストモデル + `<think>` ループ防止 | 同上 §Track 6 |
-| **未実装（Desktop 最終接続）** | Track 9–10: `NativeModels.tsx`/`ChatModelPicker.tsx` の前回モデル記憶・再ロード受信、`ReasoningBlock.tsx` への `Rx7800XtThinkingPanel` 接続、`server.py` ↔ `mix_serve_adapter.py`、Ubuntu `.desktop` ランチャー | 同上 §Track 9–10 |
+| **未実装（Desktop 最終接続）** | Track 9–10: `NativeModels.tsx`/`ChatModelPicker.tsx` の前回モデル記憶・再ロード受信、`ReasoningBlock.tsx` への `Rx7800XtThinkingPanel` 接続、`server.py` ↔ `mix_serve_adapter.py`、Ubuntu `.desktop` ランチャー | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` |
 | **任意（BIOS 設定時）** | 9700X iGPU Headless 出力切替（VRAM `15,360 → 15,872 MiB`） | `docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md` |
 
 ---
