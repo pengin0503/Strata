@@ -53,7 +53,14 @@ inline constexpr const char* kCopyDraftPackEnvVar = "STRATA_COPY_DRAFT_PACK";
 using EnvLookupFn = const char* (*)(const char*);
 
 inline const char* default_env_lookup(const char* name) noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     return (name != nullptr) ? std::getenv(name) : nullptr;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 }
 
 /// Strict opt-in parser: returns true ONLY when the environment variable is
@@ -78,7 +85,7 @@ inline bool copy_draft_pack_env_enabled(
 // ============================================================================
 
 /// 64-bit FNV-1a offset basis and prime matching XeStrata `--window-hashes`.
-inline constexpr uint64_t kWindowHashFnvOffsetBasis = 1469598103934665603ull;
+inline constexpr uint64_t kWindowHashFnvOffsetBasis = 14695981039346656037ull;
 inline constexpr uint64_t kWindowHashFnvPrime = 1099511628211ull;
 
 /// FNV-1a over `n` bytes, the fingerprint `--window-hashes` writes.
@@ -192,8 +199,8 @@ public:
             push_token(tokens[i]);
         }
         const int64_t end = total_tokens_;
-        const int64_t first = std::max<int64_t>(
-            std::max<int64_t>(min_order_, start),
+        const int64_t first = (std::max<int64_t>)(
+            (std::max<int64_t>)(min_order_, start),
             oldest_valid_pos() + min_order_);
         for (int64_t p = first; p < end; ++p) {
             index_at(p);
@@ -224,10 +231,10 @@ public:
         constexpr int kCtxCap = kMaxOrder + 32;
         int32_t ctx[kCtxCap];
         int ctx_len = 0;
-        const int keep_base = std::min(std::max(0, n_base), kCtxCap);
+        const int keep_base = (std::min)((std::max)(0, n_base), kCtxCap);
         const int need_hist =
-            static_cast<int>(std::min<int64_t>(avail_hist, kMaxOrder));
-        const int take_hist = std::min(need_hist, kCtxCap - keep_base);
+            static_cast<int>((std::min<int64_t>)(avail_hist, kMaxOrder));
+        const int take_hist = (std::min)(need_hist, kCtxCap - keep_base);
         const int64_t h_off = total_tokens_ - static_cast<int64_t>(take_hist);
         for (int i = 0; i < take_hist; ++i) {
             ctx[ctx_len++] = token_at(h_off + i);
@@ -237,7 +244,7 @@ public:
         }
         if (ctx_len < min_order_) return 0;
 
-        const int max_ord = std::min(kMaxOrder, ctx_len);
+        const int max_ord = (std::min)(kMaxOrder, ctx_len);
         for (int ord = max_ord; ord >= min_order_; --ord) {
             const uint64_t key = hash_ngram(ctx + (ctx_len - ord), ord);
             const size_t start = static_cast<size_t>(key) & table_mask_;
@@ -254,7 +261,7 @@ public:
             }
             if (best_pos >= 0) {
                 const int avail = static_cast<int>(
-                    std::min<int64_t>(static_cast<int64_t>(max_ext),
+                    (std::min<int64_t>)(static_cast<int64_t>(max_ext),
                                       total_tokens_ - best_pos));
                 if (avail <= 0) continue;
                 for (int i = 0; i < avail; ++i) {
@@ -339,7 +346,7 @@ private:
         if (next_pos <= min_valid || next_pos >= total_tokens_) return;
         const int32_t next_tok = token_at(next_pos);
         const int max_ord = static_cast<int>(
-            std::min<int64_t>(kMaxOrder, next_pos - min_valid));
+            (std::min<int64_t>)(kMaxOrder, next_pos - min_valid));
         int32_t ctx_buf[kMaxOrder];
         for (int ord = min_order_; ord <= max_ord; ++ord) {
             for (int i = 0; i < ord; ++i) {
@@ -367,7 +374,7 @@ private:
                         s.pos >= min_valid && s.pos < total_tokens_ &&
                         token_at(s.pos) == next_tok;
                     s.hits = same_next
-                                 ? static_cast<uint16_t>(std::min<uint32_t>(
+                                 ? static_cast<uint16_t>((std::min<uint32_t>)(
                                        65535u, static_cast<uint32_t>(s.hits) + 1u))
                                  : uint16_t{1};
                     s.pos = next_pos;
@@ -422,7 +429,7 @@ public:
     static constexpr int kGram = 4;
 
     void reset(int capacity_tokens) {
-        const size_t cap = static_cast<size_t>(std::max(capacity_tokens, 64));
+        const size_t cap = static_cast<size_t>((std::max)(capacity_tokens, 64));
         size_t want = 1024;
         while (want < cap * 2) want <<= 1;
         if (head_.size() != want) {
@@ -438,7 +445,7 @@ public:
     void index_upto(const int32_t* tokens, int end) {
         if (tokens == nullptr || end <= upto_) return;
         if (static_cast<size_t>(end) > prev_.size()) {
-            reset(std::max(end, static_cast<int>(prev_.size()) * 2));
+            reset((std::max)(end, static_cast<int>(prev_.size()) * 2));
         }
         for (; upto_ < end; ++upto_) {
             if (upto_ < kGram - 1) {
@@ -486,7 +493,7 @@ public:
                 cand_len = l;
             }
         }
-        if (cand >= 0 && cand_len >= std::min(best_len, 8)) {
+        if (cand >= 0 && cand_len >= (std::min)(best_len, 8)) {
             if (out_len != nullptr) *out_len = cand_len;
             return cand;
         }
@@ -544,7 +551,7 @@ public:
                     ids[static_cast<size_t>(output_)]) {
                     ++source_;
                     ++output_;
-                    literal_ = std::min(kAnchor, literal_ + 1);
+                    literal_ = (std::min)(kAnchor, literal_ + 1);
                     ++run_;
                     if (used_ > 0) observe_kept(ids);
                     continue;
@@ -552,8 +559,8 @@ public:
                 int ds = -1;
                 int dout = -1;
                 for (int cost = 1; cost <= kGap * 2 && ds < 0; ++cost) {
-                    for (int s = std::max(0, cost - kGap);
-                         s <= std::min(kGap, cost); ++s) {
+                    for (int s = (std::max)(0, cost - kGap);
+                         s <= (std::min)(kGap, cost); ++s) {
                         const int o = cost - s;
                         if (source_ + s + kAnchor > input_end_ ||
                             output_ + o + kAnchor > end) {
@@ -802,9 +809,9 @@ private:
         }
         r.n_slots = n_diff;
         r.to = cand_to;
-        r.score = std::min(7, r.score + 1);
+        r.score = (std::min)(7, r.score + 1);
         ++r.n_edit;
-        r.miss_run = std::max(0, r.miss_run - 1);
+        r.miss_run = (std::max)(0, r.miss_run - 1);
         r.last = src_pos;
         return true;
     }
@@ -834,15 +841,15 @@ private:
             if (r.nt == no &&
                 std::equal(rendered.begin(), rendered.begin() + no, out_ptr)) {
                 if (r.last != source_) {
-                    r.score = std::min(7, r.score + 1);
+                    r.score = (std::min)(7, r.score + 1);
                     ++r.n_edit;
-                    r.miss_run = std::max(0, r.miss_run - 1);
+                    r.miss_run = (std::max)(0, r.miss_run - 1);
                 }
                 r.last = source_;
                 return;
             }
             if (r.n_slots == 0 && r.last != source_) {
-                r.score = std::max(0, r.score - 1);
+                r.score = (std::max)(0, r.score - 1);
             }
         }
 
@@ -951,7 +958,7 @@ public:
             n_prompt = 0;
         }
         input_end_ = static_cast<int>(n_prompt);
-        index_.reset(static_cast<int>(n_prompt) + std::max(64, max_extra_tokens));
+        index_.reset(static_cast<int>(n_prompt) + (std::max)(64, max_extra_tokens));
         edit_.reset(input_end_);
         cur_ = -1;
         last_src_ = -1;
@@ -975,7 +982,7 @@ public:
         Proposal res;
         if (!cfg_.enabled || ids_.empty() || max_k <= 0) return res;
         const int frontier = static_cast<int>(ids_.size()) - 1;
-        const int cap = std::max(max_k, wide_cap);
+        const int cap = (std::max)(max_k, wide_cap);
 
         std::vector<int32_t> copy_toks;
         int copy_src = -1;
@@ -991,7 +998,7 @@ public:
                     edit_.propose(ids_, frontier + 1, cap, edited);
                 if (edit_first >= 0 && !edited.empty()) {
                     res.tokens = std::move(edited);
-                    res.match_len = std::max(copy_match, 6);
+                    res.match_len = (std::max)(copy_match, 6);
                     res.first_edit = edit_first;
                     res.source_pos = copy_src;
                     res.is_edit = true;
@@ -1107,7 +1114,7 @@ private:
         }
         if (chain.empty()) return 0;
         out_src = p + 1;
-        return std::min(len, 8);
+        return (std::min)(len, 8);
     }
 
     CopyEditConfig cfg_{};
@@ -1172,7 +1179,7 @@ inline WideCalibResult calibrate_wide_copy(
     constexpr int kProbeLen = kWideCopyMaxTokens;
     std::vector<int32_t> probe(kProbeLen);
     const int32_t span =
-        std::max<int32_t>(1, std::min<int32_t>(vocab_size - 2, 1024));
+        (std::max<int32_t>)(1, (std::min<int32_t>)(vocab_size - 2, 1024));
     uint32_t rng = 0x13579BDFu;
     for (int i = 0; i < kProbeLen; ++i) {
         rng = rng * 1664525u + 1013904223u;
@@ -1213,7 +1220,7 @@ inline WideCalibResult calibrate_wide_copy(
         if (!reset_fn(err)) return res;
         const auto t0 = Clock::now();
         for (int p = 0; p < kProbeLen; p += w) {
-            const int n = std::min(w, kProbeLen - p);
+            const int n = (std::min)(w, kProbeLen - p);
             if (!run_chunk(probe.data() + p, n, p, got.data() + p, err)) {
                 std::string ign;
                 (void) reset_fn(ign);
@@ -1248,7 +1255,7 @@ inline WideCalibResult calibrate_wide_copy(
             if (!reset_fn(err)) return false;
             const auto t0 = Clock::now();
             for (int p = 0; p < W; p += base_w) {
-                const int n = std::min(base_w, W - p);
+                const int n = (std::min)(base_w, W - p);
                 if (!run_chunk(probe.data() + p, n, p, got.data() + p, err)) {
                     return false;
                 }
@@ -1266,7 +1273,7 @@ inline WideCalibResult calibrate_wide_copy(
             return true;
         };
 
-        const double t_base = std::max(0.05, base_chunk_ms);
+        const double t_base = (std::max)(0.05, base_chunk_ms);
         double t32 = 0.0;
         double t48 = 0.0;
         double t64 = 0.0;
@@ -1276,9 +1283,9 @@ inline WideCalibResult calibrate_wide_copy(
         if (time_wide(32, t32, d32) && time_wide(48, t48, d48) &&
             time_wide(64, t64, d64)) {
             res.t_ms[0] = t_base;
-            res.t_ms[1] = std::max(0.05, t32);
-            res.t_ms[2] = std::max(0.05, t48);
-            res.t_ms[3] = std::max(0.05, t64);
+            res.t_ms[1] = (std::max)(0.05, t32);
+            res.t_ms[2] = (std::max)(0.05, t48);
+            res.t_ms[3] = (std::max)(0.05, t64);
             res.mismatches += d32 + d48 + d64;
             if (d32 == 0) res.width_mask |= kWideMask32;
             if (d48 == 0) res.width_mask |= kWideMask48;
@@ -1312,7 +1319,7 @@ public:
         enabled_ = opt_in_enabled && calib.calibrated &&
                    calib.width_mask != 0 && base_width >= 4;
         width_mask_ = enabled_ ? calib.width_mask : 0u;
-        base_width_ = std::max(2, base_width);
+        base_width_ = (std::max)(2, base_width);
         if (calib.t_ms[0] > 0.0) t_ms_ = calib.t_ms;
         reset_request();
     }
@@ -1339,7 +1346,7 @@ public:
     /// Returns 32, 48, or 64 when escalating, or 0 to stay at base width.
     int choose_copy_width(int avail_drafts, int room) const noexcept {
         if (!active() || wide_run_ < wide_need_) return 0;
-        const int lim = std::min(avail_drafts, room - 1);
+        const int lim = (std::min)(avail_drafts, room - 1);
         if ((width_mask_ & kWideMask64) && lim >= 63) return 64;
         if ((width_mask_ & kWideMask48) && lim >= 47) return 48;
         if ((width_mask_ & kWideMask32) && lim >= 31) return 32;
@@ -1350,7 +1357,7 @@ public:
     int choose_edit_width(int avail_drafts, int first_edit, double edit_hit_rate,
                           bool edit_last_hit, int room) const noexcept {
         if (!active() || first_edit < 0) return 0;
-        const int lim = std::min(avail_drafts, room - 1);
+        const int lim = (std::min)(avail_drafts, room - 1);
         if ((width_mask_ & kWideMask64) && lim >= 63 && first_edit < 63 &&
             edit_width_pays(64, first_edit, edit_hit_rate, edit_last_hit)) {
             return 64;
@@ -1374,7 +1381,7 @@ public:
         if (rows_used > base_width_) {
             const int slot = width_slot(rows_used);
             double& tw = t_ms_[static_cast<size_t>(slot)];
-            const double tp = std::min(pass_ms, 2.0 * std::max(0.1, tw));
+            const double tp = (std::min)(pass_ms, 2.0 * (std::max)(0.1, tw));
             tw += (tp - tw) / 8.0;
             ++stats_.wide_passes;
             stats_.wide_tokens += accepted + 1;
@@ -1388,12 +1395,12 @@ public:
                     const double tok = wst_tok_ + (merge ? wpv_tok_ : 0.0);
                     const double ms = wst_ms_ + (merge ? wpv_ms_ : 0.0);
                     const bool won =
-                        tok * std::max(0.1, t_ms_[0]) >=
+                        tok * (std::max)(0.1, t_ms_[0]) >=
                         static_cast<double>(base_width_) * ms;
                     if (won) {
                         wide_need_ = 1;
                     } else {
-                        wide_need_ = std::min(16, std::max(1, wide_need_ * 2));
+                        wide_need_ = (std::min)(16, (std::max)(1, wide_need_ * 2));
                         ++stats_.backoffs;
                     }
                     if (full && won) {
@@ -1414,12 +1421,12 @@ public:
         } else {
             if (rows_used == base_width_ && pass_ms > 0.0) {
                 t_ms_[0] +=
-                    (std::min(pass_ms, 2.0 * std::max(0.1, t_ms_[0])) -
+                    ((std::min)(pass_ms, 2.0 * (std::max)(0.1, t_ms_[0])) -
                      t_ms_[0]) /
                     8.0;
             }
             if (!is_edit) {
-                if (full && drafted >= std::min(7, base_width_ - 1)) {
+                if (full && drafted >= (std::min)(7, base_width_ - 1)) {
                     ++wide_run_;
                 } else {
                     wide_run_ = 0;
@@ -1450,7 +1457,7 @@ private:
         const double exp_w =
             edit_hit_rate * static_cast<double>(W) + (1.0 - edit_hit_rate) * e1;
         const double exp_b =
-            edit_hit_rate * base + (1.0 - edit_hit_rate) * std::min(base, e1);
+            edit_hit_rate * base + (1.0 - edit_hit_rate) * (std::min)(base, e1);
         return exp_w * tb >= exp_b * tw;
     }
 
@@ -1544,7 +1551,7 @@ public:
     double threshold(bool with_extend) const noexcept {
         if (!measured(with_extend)) return theta_;
         const double s = (held_ + kPriorN) / (est_ + kPriorN);
-        const double cost = std::max(0.0, back_[1] - back_[0]) +
+        const double cost = (std::max)(0.0, back_[1] - back_[0]) +
                             (with_extend ? ext_ : 0.0);
         return front_ > 0.0 ? cost / (s * front_) : 1e30;
     }
@@ -1563,7 +1570,7 @@ private:
 
     static void ema(double& v, int& n, double x) noexcept {
         v = (n == 0) ? x : v + kAlpha * (x - v);
-        n = std::min(n + 1, 1 << 20);
+        n = (std::min)(n + 1, 1 << 20);
     }
 
     bool measured(bool with_extend) const noexcept {
@@ -1722,8 +1729,8 @@ public:
                                : wide_.choose_copy_width(avail, room);
             }
             const int keep =
-                chosen_w > 0 ? std::min(avail, chosen_w - 1)
-                             : std::min(avail, max_k);
+                chosen_w > 0 ? (std::min)(avail, chosen_w - 1)
+                             : (std::min)(avail, max_k);
             out.tokens.assign(ce.tokens.begin(), ce.tokens.begin() + keep);
             out.source = ce.is_edit ? ProposalSource::EditCopy
                                     : ProposalSource::CopyIndex;
