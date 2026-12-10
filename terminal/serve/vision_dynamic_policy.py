@@ -28,6 +28,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -554,10 +555,10 @@ def encode_images_wire(
     proc.stdin.write(f"{head} {pairs}\n")
     proc.stdin.flush()
 
-    deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
+    deadline = time.monotonic() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
     replies: List[str] = []
     while len(replies) < len(jobs):
-        remaining = deadline - time.time()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise EngineDiedError("the engine did not answer the ENC command")
         try:
@@ -574,7 +575,7 @@ def encode_images_wire(
         if stripped.startswith("ENC OK "):
             replies.append(stripped[4:])
             continue
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             raise EngineDiedError("the engine did not answer the ENC command")
     return replies
 
@@ -618,6 +619,7 @@ class DynamicVisionController:
         env: Optional[Mapping[str, str]] = None,
         popen_fn: Callable[..., subprocess.Popen] = _default_popen,
         work_dir: Optional[Path] = None,
+        max_cache_entries: int = 64,
     ) -> None:
         self.cfg: Dict[str, Any] = dict(cfg)
         self.os_profile: str = normalize_os_profile(os_profile)
@@ -660,7 +662,8 @@ class DynamicVisionController:
         self.fallback_why: Optional[str] = None
         self.cpu_note: Optional[str] = None
 
-        # Embedding & SVM1 media-cache handle tables.
+        # Embedding & SVM1 media-cache handle tables (LRU-bounded).
+        self.max_cache_entries: int = max(1, int(max_cache_entries))
         self.cache: Dict[str, Tuple[Path, int]] = {}
         self._media_handles: Dict[str, str] = {}
         self._path_handles: Dict[str, str] = {}
@@ -706,21 +709,28 @@ class DynamicVisionController:
 
     def close_sidecar(self) -> None:
         """Terminate the CPU fallback sidecar process if running."""
-        proc = self.proc
-        self.proc = None
+        with self.lock:
+            proc = self.proc
+            self.proc = None
         if proc is None:
             return
-        with contextlib.suppress(OSError, ValueError):
-            if proc.stdin is not None and proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            proc.wait(timeout=3.0)
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
+        try:
+            with contextlib.suppress(OSError, ValueError):
+                if proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=3.0)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=3.0)
+        finally:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pipe.close()
 
     def shutdown(self) -> None:
         """Release all processes, handles, caches, and temporary work files."""
@@ -745,11 +755,12 @@ class DynamicVisionController:
         return str(info.get("vision_dynamic")) == "1"
 
     def alive(self) -> bool:
-        if self._dynamic_available():
-            return True
-        if self.on_cpu:
-            return self.proc is not None and self.proc.poll() is None
-        return self.enabled and self.engine is not None
+        with self.lock:
+            if self._dynamic_available():
+                return True
+            if self.on_cpu:
+                return self.proc is not None and self.proc.poll() is None
+            return self.enabled and self.engine is not None
 
     def effective_budget(self, detail: Optional[str] = None) -> Tuple[int, int]:
         tier_key = "cpu" if self.on_cpu else "gpu"
@@ -769,11 +780,27 @@ class DynamicVisionController:
             self._media_handles.clear()
             self._path_handles.clear()
 
+    def _cache_put(self, key: str, path: Path, n_tok: int, protect: set[str] | None = None) -> None:
+        if key in self.cache:
+            self.cache.pop(key)
+        self.cache[key] = (path, n_tok)
+        protected = protect or set()
+        while len(self.cache) > self.max_cache_entries:
+            old_key = next((k for k in self.cache if k not in protected), None)
+            if old_key is None:
+                break
+            old_path, _ = self.cache.pop(old_key)
+            self._media_handles.pop(old_key, None)
+            self._path_handles.pop(str(old_path), None)
+            with contextlib.suppress(OSError):
+                old_path.unlink(missing_ok=True)
+
     def _cpu_sidecar_args(self) -> List[str]:
         fb = self.fallback_cfg
         if not fb or not fb.get("exe"):
             raise ValueError("images are unavailable: no CPU fallback sidecar configured")
-        args = [str(fb["exe"])]
+        exe = str(fb["exe"])
+        args = [sys.executable, exe] if (os.name == "nt" and exe.lower().endswith(".py")) else [exe]
         if self.cfg.get("mmproj"):
             args += ["--mmproj", str(self.cfg["mmproj"])]
         if self.cfg.get("model"):
@@ -797,18 +824,27 @@ class DynamicVisionController:
             args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             cwd=str(self.dir),
             env=spawn_env,
         )
-        if proc.stdout is None:
-            proc.kill()
-            raise RuntimeError("CPU vision sidecar has no stdout pipe")
-        ready = proc.stdout.readline().strip()
-        if not ready.startswith("READY"):
-            proc.kill()
-            raise RuntimeError(f"CPU vision sidecar failed to start: {ready!r}")
+        try:
+            if proc.stdout is None:
+                raise RuntimeError("CPU vision sidecar has no stdout pipe")
+            ready = proc.stdout.readline().strip()
+            if not ready.startswith("READY"):
+                raise RuntimeError(f"CPU vision sidecar failed to start: {ready!r}")
+        except BaseException:
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                proc.kill()
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                proc.wait(timeout=3.0)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                        pipe.close()
+            raise
         self.proc = proc
 
     def _activate_cpu_fallback(self, reason: str) -> None:
@@ -845,6 +881,7 @@ class DynamicVisionController:
         out_list: List[Tuple[Path, int]] = []
         new_tokens = 0
         added_keys: List[str] = []
+        batch_keys: set[str] = set()
 
         try:
             for src, det in zip(sources, det_list):
@@ -853,9 +890,11 @@ class DynamicVisionController:
                 data = src if isinstance(src, bytes) else Path(src).read_bytes()
                 eff_max, eff_min = self.effective_budget(det)
                 key, stem = self._cache_key(data, eff_max, eff_min, "cpu")
+                batch_keys.add(key)
                 cached = self.cache.get(key)
                 if cached is not None and cached[0].is_file():
-                    out_list.append(cached)
+                    self.cache[key] = self.cache.pop(key)
+                    out_list.append(self.cache[key])
                     continue
 
                 tag = uuid.uuid4().hex[:8]
@@ -875,7 +914,7 @@ class DynamicVisionController:
                     n_tok = int(reply.split()[1])
                     final_path = self.dir / f"{stem}.sve"
                     os.replace(part, final_path)
-                    self.cache[key] = (final_path, n_tok)
+                    self._cache_put(key, final_path, n_tok, protect=batch_keys)
                     added_keys.append(key)
                     new_tokens += n_tok
                     if max_new_tokens is not None and new_tokens > max_new_tokens:
@@ -949,8 +988,8 @@ class DynamicVisionController:
         if not self.enabled:
             raise RuntimeError("Dynamic Vision Loan is disabled by default (opt-in required).")
 
-        if not self._dynamic_available():
-            with self.lock:
+        with self.lock:
+            if not self._dynamic_available():
                 if not self.on_cpu:
                     why = (
                         "the engine was started without dynamic vision support"
@@ -962,19 +1001,19 @@ class DynamicVisionController:
                     sources, cancel, details=details, max_new_tokens=max_new_tokens
                 )
 
-        det_list = list(details) if details is not None else [None] * len(sources)
-        items: List[Tuple[bytes, int, int, str, str]] = []
-        for src, det in zip(sources, det_list):
-            if cancel is not None and cancel.is_set():
-                raise ClientGoneError("client cancelled vision encode")
-            data = src if isinstance(src, bytes) else Path(src).read_bytes()
-            eff_max, eff_min = self.effective_budget(det)
-            key, stem = self._cache_key(data, eff_max, eff_min, "gpu")
-            items.append((data, eff_max, eff_min, key, stem))
+            det_list = list(details) if details is not None else [None] * len(sources)
+            items: List[Tuple[bytes, int, int, str, str]] = []
+            for src, det in zip(sources, det_list):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGoneError("client cancelled vision encode")
+                data = src if isinstance(src, bytes) else Path(src).read_bytes()
+                eff_max, eff_min = self.effective_budget(det)
+                key, stem = self._cache_key(data, eff_max, eff_min, "gpu")
+                items.append((data, eff_max, eff_min, key, stem))
 
-        added_keys: List[str] = []
-        new_tokens = 0
-        with self.lock:
+            batch_keys: set[str] = {k for _, _, _, k, _ in items}
+            added_keys: List[str] = []
+            new_tokens = 0
             self._sync_engine_epoch()
             self._ensure_dir()
             results: Dict[str, Tuple[Path, int]] = {}
@@ -1034,7 +1073,7 @@ class DynamicVisionController:
                             n = int(parts[1])
                             out = self.dir / f"{stem}.sve"
                             os.replace(part, out)
-                            self.cache[key] = (out, n)
+                            self._cache_put(key, out, n, protect=batch_keys)
                             handle = next((w[6:] for w in parts if w.startswith("media=")), None)
                             if register and handle:
                                 self._media_handles[key] = handle

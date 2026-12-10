@@ -18,6 +18,7 @@ Enforces zero forbidden flags on resolved environments:
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -140,9 +141,19 @@ def _lock_acquire(f, blocking: bool = False, rewind: bool = False) -> None:
     if os.name == "nt":
         import msvcrt
 
-        if rewind:
+        while True:
             f.seek(0)
-        getattr(msvcrt, "locking")(f.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+            try:
+                getattr(msvcrt, "locking")(f.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+                return
+            except OSError as exc:
+                is_contention = (
+                    exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN)
+                    or getattr(exc, "winerror", None) == 33
+                )
+                if not blocking or not is_contention:
+                    raise
+                time.sleep(0.01)
     else:
         import fcntl
 
@@ -232,6 +243,8 @@ def private_folder(name: str, base: str | None = None) -> Path:
     own = root.lstat()
     if not stat.S_ISDIR(own.st_mode) or (hasattr(os, "getuid") and own.st_uid != os.getuid()):
         raise PermissionError(f"{root} is not this user's directory")
+    if not _WIN and (own.st_mode & 0o077):
+        raise PermissionError(f"{root} has unsafe permissions ({oct(own.st_mode & 0o777)})")
     return root
 
 
@@ -239,6 +252,53 @@ def private_folder(name: str, base: str | None = None) -> Path:
 def device_margin_mib(total_mib: int) -> int:
     """The margin the ledger keeps below a device's report, from its total memory."""
     return min(768, max(256, int(total_mib) // 32))
+
+
+def _win_process_start(pid: int) -> float | None:
+    if pid <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_t = wintypes.FILETIME()
+            kernel_t = wintypes.FILETIME()
+            user_t = wintypes.FILETIME()
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return None
+            if exit_t.dwHighDateTime or exit_t.dwLowDateTime:
+                return None
+            ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return float(ticks) / 1e7
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
 
 
 def process_start(pid: int) -> float | None:
@@ -253,7 +313,11 @@ def process_start(pid: int) -> float | None:
         import psutil
 
         return float(psutil.Process(pid).create_time())
-    except Exception:  # ImportError, NoSuchProcess, AccessDenied
+    except ImportError:
+        if os.name == "nt":
+            return _win_process_start(pid)
+        return None
+    except Exception:  # NoSuchProcess, AccessDenied
         return None
 
 
@@ -392,15 +456,7 @@ class Ledger:
             os.close(fd)
             raise
         try:
-            if os.name == "nt":
-                while True:
-                    try:
-                        _lock_acquire(f)
-                        break
-                    except OSError:
-                        time.sleep(0.01)
-            else:
-                _lock_acquire(f, blocking=True)
+            _lock_acquire(f, blocking=True)
             state = self._read()
             # Telemetry may lead the first engine; engine_total replaces telemetry and stays authoritative.
             if self.total_mib > 0 and (self.engine_total or state.get("total_source") != "engine"):
