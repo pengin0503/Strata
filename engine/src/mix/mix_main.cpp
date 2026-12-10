@@ -1945,7 +1945,12 @@ int main(int argc, char** argv) {
         }
         const auto tb = track14_facade->begin_turn(prompt_text, prompt_ids);
         if (track14_cfg.enable_quality_guards) {
-            if (rt.lora_rank > 0) rt.lora_eff_scale *= tb.active_lora_scale;
+            if (rt.lora_rank > 0) {
+                rt.lora_eff_scale *= tb.active_lora_scale;
+                if (enable_spec && rt.d_lora_A && rt.d_lora_B && rt.lora_rank > 0) {
+                    mtp.attach_lora(rt.d_lora_A, rt.d_lora_B, rt.lora_rank, rt.lora_eff_scale);
+                }
+            }
             if (rt.has_layer_lora) rt.layer_lora_scale *= tb.active_lora_scale;
         }
         const auto pname = strata::mix::sampler_preset_name(tb.active_preset);
@@ -2027,8 +2032,16 @@ int main(int argc, char** argv) {
     }
     const auto td0 = std::chrono::steady_clock::now();
     if (!enable_spec) {
+        if (max_tokens > 0 && track14_facade && track14_cfg.enable_lossless_sampler &&
+            track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy) {
+            std::vector<float> h_logits(static_cast<size_t>(rt.kV));
+            check_hip(hipMemcpy(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
+            next_tok = strata::mix::LosslessSampler::sample(
+                h_logits, prompt_ids, track14_facade->active_sampler_config(), track14_rng);
+        }
         for (int g = 0; g < max_tokens; ++g) {
             gen_ids.push_back(next_tok);
+            if (track14_facade) track14_facade->append_emitted_token(next_tok);
             if (next_tok >= 0 && static_cast<size_t>(next_tok) < vocab.size()) {
                 std::printf("%s", bpe.decode_token(vocab[next_tok]).c_str());
                 std::fflush(stdout);
@@ -2050,27 +2063,34 @@ int main(int argc, char** argv) {
     } else {
         // Emit first token from prefill
         gen_ids.push_back(next_tok);
+        if (track14_facade) track14_facade->append_emitted_token(next_tok);
         if (use_autosam) autosam.push_2way(next_tok);
         if (next_tok >= 0 && static_cast<size_t>(next_tok) < vocab.size()) {
             std::printf("%s", bpe.decode_token(vocab[next_tok]).c_str());
             std::fflush(stdout);
         }
         bool stopped = (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id);
+        int active_k = cur_k;
+        strata::mix::DrafterKind active_drafter = strata::mix::DrafterKind::MTP;
         while (!stopped && static_cast<int>(gen_ids.size()) < max_tokens) {
-            const int N = cur_k + 1;
+            const int N = active_k + 1;
             int32_t win[5] = {next_tok, draft[0], draft[1], draft[2], draft[3]};
             int32_t am[5] = {};
             int keep = 1;
             const int pos_before = rt.pos;
             rt.verify_step(win, N, am, keep);
             ++spec_rounds;
-            ++spec_k_hist[cur_k];
-            spec_drafted += cur_k;
+            ++spec_k_hist[active_k];
+            spec_drafted += active_k;
             spec_accepted += (keep - 1);
+            if (track14_facade && track14_cfg.enable_composite_drafter) {
+                track14_facade->record_drafter_observation(active_drafter, active_k, keep - 1);
+            }
 
             for (int j = 0; j < keep; ++j) {
                 const int32_t tok = am[j];
                 gen_ids.push_back(tok);
+                if (track14_facade) track14_facade->append_emitted_token(tok);
                 if (use_autosam) autosam.push_2way(tok);
                 if (tok >= 0 && static_cast<size_t>(tok) < vocab.size()) {
                     std::printf("%s", bpe.decode_token(vocab[tok]).c_str());
@@ -2084,7 +2104,7 @@ int main(int argc, char** argv) {
             if (stopped) break;
 
             if (spec_auto) {
-                const float r = static_cast<float>(keep - 1) / static_cast<float>(cur_k);
+                const float r = static_cast<float>(keep - 1) / static_cast<float>(std::max(1, active_k));
                 ema_acc = 0.78f * ema_acc + 0.22f * r;
                 if (cur_k == 1 && ema_acc > 0.74f) {
                     cur_k = 2;
@@ -2108,11 +2128,15 @@ int main(int argc, char** argv) {
                 if (prop.decision.drafter == strata::mix::DrafterKind::SuffixV3 &&
                     !prop.proposed_tokens.empty()) {
                     const int take = std::min(cur_k, static_cast<int>(prop.proposed_tokens.size()));
-                    for (int j = 0; j < take; ++j) {
-                        draft[j] = prop.proposed_tokens[static_cast<size_t>(j)];
+                    if (take > 0) {
+                        for (int j = 0; j < take; ++j) {
+                            draft[j] = prop.proposed_tokens[static_cast<size_t>(j)];
+                        }
+                        (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
+                        active_k = take;
+                        active_drafter = strata::mix::DrafterKind::SuffixV3;
+                        track14_drafted = true;
                     }
-                    (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
-                    track14_drafted = true;
                 }
             }
             int sam_k = 0, sam_mlen = 0;
@@ -2122,6 +2146,8 @@ int main(int argc, char** argv) {
                 ++sam_overrides;
                 // Commit MTP KV via graph without running MTP lm_head or chain steps!
                 (void)mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/false);
+                active_k = cur_k;
+                active_drafter = strata::mix::DrafterKind::None;
             } else {
                 draft[0] = mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/true);
                 for (int j = 1; j < cur_k; ++j) {
@@ -2129,6 +2155,8 @@ int main(int argc, char** argv) {
                                         pos_before + keep + j - 1,
                                         /*commit_kv=*/false, /*want_next=*/true);
                 }
+                active_k = cur_k;
+                active_drafter = strata::mix::DrafterKind::MTP;
             }
         }
     }
