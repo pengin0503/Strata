@@ -9,9 +9,13 @@
 
 1. **Opt-In Default OFF:** Every new kernel, sampler, drafter, guard, session, long-context, and LUT path in Lanes 1–10 is strictly **opt-in (default OFF)** so the `exact` baseline remains bit-exact (`0.000000`).
 2. **Quality & Memory Gates:** All promotions require **`cumulative ΔKLD <= 0.01`** (single-change `ΔKLD <= 0.005`, Gold `<= 0.001`), Needle `3/3`, **`STRATA_HC_Q8=0`**, **`STRATA_KV_FP8=0`**, and strict **`0-SSD`** (`pswpin`/`pswpout`/`pgmajfault` delta == 0, `STRATA_DRIVE_TEMP` unset).
-3. **ext4 `MADV_HUGEPAGE` No-Op:** `MADV_HUGEPAGE` on ext4 file-backed `mmap` is a kernel **no-op** because Ubuntu 24.04 ships with **`CONFIG_READ_ONLY_THP_FOR_FS=n`**. Do not spend tuning cycles expecting file-backed 2 MiB THP on ext4 model weights; reserve THP for anonymous runtime buffers.
-4. **Tree-Verify Rejected for GDN:** Tree-based speculative verification (**Tree-Verify**) is **rejected for GDN** (30-layer Gated DeltaNet recurrent state cannot branch/rollback cheaply like pure-attention KV caches). Use linear-chain speculative verification (`SuffixV3` + MTP) only.
-5. **Driver & Voltage Safety:** Never modify `/opt/rocm` (use per-process `LD_LIBRARY_PATH` / `HIPBLASLT_TENSILE_LIBPATH` overlays verified via `DT_RUNPATH`), never touch `pp_od_clk_voltage` (leave proven-stable **1050 mV** undervolt untouched), and keep Tier 1/2 `rocprofv3` runs strictly separate from Tier 0 tok/s measurements.
+3. **Dual-OS 16 GiB VRAM Caps (`docs/rx7800xt_agent_manifest.json` SSOT):**
+   - `ubuntu_2404_display`: Total Cap `15360 MiB` / Safe Ceiling `14848 MiB`
+   - `ubuntu_2404_headless`: Total Cap `15872 MiB` / Safe Ceiling `15360 MiB`
+   - `windows_11_wddm`: Total Cap `14848 MiB` / Safe Ceiling `14336 MiB`
+4. **ext4 `MADV_HUGEPAGE` No-Op:** `MADV_HUGEPAGE` on ext4 file-backed `mmap` is a kernel **no-op** because Ubuntu 24.04 ships with **`CONFIG_READ_ONLY_THP_FOR_FS=n`**. Do not spend tuning cycles expecting file-backed 2 MiB THP on ext4 model weights; reserve THP for anonymous runtime buffers.
+5. **Tree-Verify Rejected for GDN (Linear-Only Guard):** Tree-based speculative verification (**Tree-Verify**) is **rejected for GDN** (30-layer Gated DeltaNet recurrent state is **`61.4 MiB`** and cannot branch/rollback cheaply like pure-attention KV caches). Use linear-chain speculative verification (`SuffixV3` + MTP) only.
+6. **Driver & Voltage Safety:** Never modify `/opt/rocm` (use per-process `LD_LIBRARY_PATH` / `HIPBLASLT_TENSILE_LIBPATH` overlays verified via `DT_RUNPATH`), never touch `pp_od_clk_voltage` (leave proven-stable **1050 mV** undervolt untouched), and keep Tier 1/2 `rocprofv3` runs strictly separate from Tier 0 tok/s measurements.
 
 ## Lane 1–10 Complete Deliverable Index
 
@@ -62,7 +66,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 
 ```bash
 python3 tools/apply_track1_adversarial_hardening.py --repo-root . --dry-run
-HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 bash tools/VERIFY-ROCM102-OVERLAY-RUNPATH.sh --binary ./build/strata-bench
+HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 bash tools/VERIFY-ROCM102-OVERLAY-RUNPATH.sh --binary build-linux-q4lite-hip/strata-mix
 ```
 
 ### 2. Tier 0 Single-Shot Cumulative `ΔKLD <= 0.01` & Zero-Code A/B Under Launch-Only COMPUTE Profile
@@ -76,7 +80,7 @@ bash tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --card card1 --cores 0-7 --nice -
 
 ```bash
 bash tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --mode both --card card1 --out-dir ./artifacts/rocprofv3_m10_m13 -- \
-  ./build/strata-bench --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --n-predict 128
+  build-linux-q4lite-hip/strata-mix --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --n-predict 128
 ```
 
 ### 4. M9 Existing JA LoRA 6-Axis A/B Eval, 512K Needle Suite & Track 4 60-CU Shape LUT Sweep

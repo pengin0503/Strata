@@ -6,6 +6,23 @@
   "handoff_doc": "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md",
   "policy": {
     "provisional_cumulative_delta_kld_cap": 0.01,
+    "single_change_delta_kld_cap": 0.005,
+    "needle_pass_required": "3/3",
+    "gdn_linear_only_state_mib": 61.4,
+    "dual_os_vram_caps_mib": {
+      "ubuntu_2404_display": {
+        "total_cap_mib": 15360,
+        "safe_ceiling_mib": 14848
+      },
+      "ubuntu_2404_headless": {
+        "total_cap_mib": 15872,
+        "safe_ceiling_mib": 15360
+      },
+      "windows_11_wddm": {
+        "total_cap_mib": 14848,
+        "safe_ceiling_mib": 14336
+      }
+    },
     "baseline_reference": "Fixed all-OFF exact strata-mix baseline",
     "default_opt_in_off": true,
     "zero_ssd_strict_mix_s": true,
@@ -15,6 +32,8 @@
       "STRATA_HC_Q8=0",
       "STRATA_KV_FP8=0",
       "0-SSD strict on mix-s",
+      "30-layer GDN Linear-Only guard (61.4 MiB state; Tree-Verify rejected)",
+      "Dual-OS VRAM caps (ubuntu_2404_display: 15360/14848 MiB, ubuntu_2404_headless: 15872/15360 MiB, windows_11_wddm: 14848/14336 MiB)",
       "Single LoRA only (never stack LPFchan + OS-Software)",
       "Keep proven-stable 1050 mV undervolt untouched"
     ]

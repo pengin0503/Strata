@@ -21,15 +21,18 @@
 | **機械可読エージェントマニフェスト** | `docs/rx7800xt_agent_manifest.json` | 1 回の読込でハード仕様・不変条件・正本ツール・Track 1–10・PR #25 差分・大容量目安を取得 |
 | **ドキュメント全体地図（本書）** | `docs/RX7800XT_MASTER_INDEX.md` | 全ドキュメントのステータス分類（実装済み／未実装／調査／上流専用） |
 | **コード・ツール・テスト・CI 地図** | `docs/RX7800XT_CODE_AND_TOOLS_MAP.md` | `engine/`・`terminal/`・`app/host/`・`tools/`・`tests/`・`.github/workflows/`・`.agents/` の正本とサイズ目安 |
-| **Desktop & `--serve` 配線地図** | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` | PR #25 配線済み一覧、Ubuntu Desktop 残り 3 接続、`server_parts/` 分割マップ |
+| **Desktop & `--serve` 配線地図** | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` | PR #25/PR #27 配線済み一覧、Ubuntu Desktop 接続状態、`server_parts/` 分割マップ |
 | **Phase C 公式設計** | `docs/MIX1_WAVE8_10_DESIGN.md` | `mix-s` Stage 1–4（KV `fp16/int8/k8v4`、`--serve` プロトコル、Wave 8–10 設計） |
 | **Phase C 10-Track 深掘り + Desktop 設計** | `docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md` | Prefill WMMA/LDS、GDN 融合、MoE、60-CU 自動チューナー、複合ドラフタ、ROCm 10.2 監査、Ubuntu Desktop 統合の完全仕様 |
 | **実測台帳 & Dead End** | `docs/RX7800XT_MEASURED_LEDGER.md` | 実測記録（`mix-s` `136.15` Code / `97.41` JA / `1,788.6` 16K prefill）および不採用・失敗知見の正本 |
+| **XeStrata Wave 4 移植マニフェスト（PR #27）** | `docs/XESTRATA_XE0223_PORT_MANIFEST.md` | `XeStrata xe0.2.23-3` 選定 5 機能（外部ブロックドラフタ・Parked K/V `mlock`・サーバー UX/安全パック・Dynamic Vision Loan・`ConversationDisk`）の移植正本 |
+| **XeStrata Wave 5 移植マニフェスト（PR #27）** | `docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md` | `XeStrata xe0.2.23-3` 全 10 レーン（3-Phase Sampling/EDT・75% 圧縮・Online Draft Calibration・3-Tier Elastic Context・各種ガード/安全基盤）の移植正本 |
+| **Hardware-Free Track 1–4 ハンドオフ（PR #27）** | `docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md` | Track 1–4 全 10 レーンのハードウェア非依存実装・統合ファサード・テスト・実機 A/B ランブック正本 |
 | **直近ハンドオフ / 残件** | `docs/AGY_LAST_HANDOFF.md` / `docs/PR24_CI_FIX_AND_FINDINGS.md` | 直近の環境状態、`server.py` `import random` 欠落などの即時修正メモ |
 
 ### 不変条件（全タスク共通・再確認用）
 - **0-SSD**: `pswpin_delta == 0 && pswpout_delta == 0`、`STRATA_DRIVE_TEMP` 未設定
-- **品質・量子化**: `STRATA_HC_Q8=0`、`STRATA_KV_FP8=0`、`ΔKLD <= 0.005`、Needle `3/3`
+- **品質・量子化**: `STRATA_HC_Q8=0`、`STRATA_KV_FP8=0`、`累積 ΔKLD <= 0.01（単体 <= 0.005）`、Needle `3/3`
 - **Dual-OS VRAM 上限**: `ubuntu_2404_display = 15,360 MiB`（安全天井 `14,848 MiB`） / `ubuntu_2404_headless = 15,872 MiB`（`15,360 MiB`） / `windows_11_wddm = 14,848 MiB`（`14,336 MiB`）
 - **設計前チェック 5 項目（統合済み）**: (1) `k8v4` レート `7.68 MiB/1K`（192K `1.44 GiB` / 256K `1.92 GiB`）、(2) 256K 時の動的 prefill chunk キャップ（`<= safe_cap - 512 MiB`）、(3) `temperature > 0` 時の MTP rejection sampling、(4) マルチターン `RESUME n` は厳密延長時のみ再利用、(5) `STRATA_HIP_GRAPH` は Ubuntu で A/B ゲート通過後のみ有効。
 
@@ -54,13 +57,13 @@
 
 | 状態 | 項目 | 詳細仕様の参照先 |
 | --- | --- | --- |
-| **PR #25 マージ待ち** | Stage 4 ハードウェア非依存アダプタ + Ubuntu Desktop バー/スライダー/再ロード/思考パネル（`Rx7800XtContextRing.tsx` 配線済み） | PR #25（`feat/phase-c-stage4-hardware-free`） |
+| **PR #25 / #27 完了済み** | Stage 4 ハードウェア非依存アダプタ + Ubuntu Desktop バー/スライダー/再ロード/思考パネル（`Rx7800XtContextRing.tsx` 配線済み）+ PR #27 Hardware-Free Track 1–4 / XeStrata Wave 4–5 移植 | PR #25（`feat/phase-c-stage4-hardware-free`） / PR #27 |
 | **即時 1 行修正** | `terminal/serve/server.py` の `import random` 欠落（`temperature > 0, seed=None` で HTTP 500） | `docs/PR24_CI_FIX_AND_FINDINGS.md` |
 | **未実装（最優先・Prefill）** | Track 1: 動的 Prefill Chunk + On-the-Fly LDS 復号 & RDNA3 `WMMA` Prefill GEMM（目標 `16K >= 3,000 tok/s`） | `docs/research/phase-c-10track-deep-dive-gfx1101-2026-12-10.md` §Track 1 |
 | **未実装（高優先・GDN/MoE）** | Track 3–4: GDN 起動削減（`53→39`）+ Chunked BF16 / channels-major GDN、MoE MMQ/Tiling + `T=1..8` Dedup | 同上 §Track 3–4 |
 | **未実装（高優先・Decode）** | Track 5: `MIX1` 60-CU 形状別自動チューナー（`experts.gate_up` `1.07 WG/CU` Tail Effect 解消） | 同上 §Track 5 |
 | **未実装（中優先・投機）** | Track 6: 複合ドラフタ（`MTP + Auto-SAM/suffix-v3 + DFlash2`）コストモデル + `<think>` ループ防止 | 同上 §Track 6 |
-| **未実装（Desktop 最終接続）** | Track 9–10: `NativeModels.tsx`/`ChatModelPicker.tsx` の前回モデル記憶・再ロード受信、`ReasoningBlock.tsx` への `Rx7800XtThinkingPanel` 接続、`server.py` ↔ `mix_serve_adapter.py`、Ubuntu `.desktop` ランチャー | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` |
+| **PR #27 配線完了（実機確認待ち）** | Track 9–10: `NativeModels.tsx`/`ChatModelPicker.tsx` の前回モデル記憶・再ロード受信、`ReasoningBlock.tsx` への `Rx7800XtThinkingPanel` 接続、`server.py` ↔ `mix_serve_adapter.py`、Ubuntu `.desktop` ランチャー（PR #27 にて配線完了） | `docs/RX7800XT_DESKTOP_AND_SERVE_WIRING.md` |
 | **任意（BIOS 設定時）** | 9700X iGPU Headless 出力切替（VRAM `15,360 → 15,872 MiB`） | `docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md` |
 
 ---
