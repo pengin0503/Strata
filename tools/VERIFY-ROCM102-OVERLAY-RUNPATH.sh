@@ -13,6 +13,7 @@ TMP_LOG=""
 
 cleanup() {
   local exit_code=$?
+  trap - EXIT INT TERM
   set +e
   if [[ -n "$TMP_LOG" && -f "$TMP_LOG" ]]; then
     rm -f "$TMP_LOG"
@@ -85,7 +86,7 @@ STATUS=0
 
 echo "=== 1. ELF Dynamic Tags (RUNPATH vs RPATH) ==="
 if command -v readelf >/dev/null 2>&1; then
-  DYN_TAGS="$(readelf -d "$BINARY" 2>/dev/null || true)"
+  DYN_TAGS="$(readelf -d -- "$BINARY" 2>/dev/null || true)"
   HAS_RPATH=0
   HAS_RUNPATH=0
   if grep -q '(RPATH)' <<<"$DYN_TAGS"; then
@@ -127,7 +128,7 @@ fi
 
 if command -v ldd >/dev/null 2>&1; then
   TMP_LOG="$(mktemp)"
-  ldd "$BINARY" > "$TMP_LOG" 2>&1 || true
+  ldd -- "$BINARY" > "$TMP_LOG" 2>&1 || true
   grep -E 'hip|rocm|rocblas|hipblas|amdhip|hsa-runtime|not found' "$TMP_LOG" || echo "INFO: No ROCm shared libraries matched in ldd output."
   if grep -q 'not found' "$TMP_LOG"; then
     echo "FAIL: Unresolved shared library dependencies detected in ldd output."
@@ -138,7 +139,7 @@ if command -v ldd >/dev/null 2>&1; then
     MATCHED_OVERLAY=0
     for d in "${OVERLAY_DIRS[@]}"; do
       [[ -n "$d" ]] || continue
-      if grep -Fq "$d" "$TMP_LOG"; then
+      if grep -Fq -- "$d" "$TMP_LOG"; then
         echo "PASS: ldd resolved library from LD_LIBRARY_PATH overlay: ${d}"
         MATCHED_OVERLAY=1
       fi

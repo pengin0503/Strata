@@ -40,18 +40,22 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --out-dir)
+      [[ $# -ge 2 ]] || { echo "ERROR: --out-dir requires a value" >&2; exit 2; }
       OUT_DIR="$2"
       shift 2
       ;;
     --model)
+      [[ $# -ge 2 ]] || { echo "ERROR: --model requires a value" >&2; exit 2; }
       MODEL_PATH="$2"
       shift 2
       ;;
     --strata-bin)
+      [[ $# -ge 2 ]] || { echo "ERROR: --strata-bin requires a value" >&2; exit 2; }
       STRATA_BIN="$2"
       shift 2
       ;;
     --sdma-values)
+      [[ $# -ge 2 ]] || { echo "ERROR: --sdma-values requires a value" >&2; exit 2; }
       SDMA_VALUES="$2"
       shift 2
       ;;
@@ -75,12 +79,21 @@ else
   mkdir -p "${OUT_DIR}"
 fi
 
+STATE_MODIFIED_POWER_PROFILE=0
+
 cleanup() {
-  if [[ "${CLEANUP_TMP}" -eq 1 && -d "${OUT_DIR}" ]]; then
-    rm -rf "${OUT_DIR}"
+  local exit_code=$?
+  trap - EXIT INT TERM
+  set +e
+  if [[ "${STATE_MODIFIED_POWER_PROFILE}" -eq 1 && -w "${GPU_POWER_PROFILE_PATH}" ]]; then
+    printf '0\n' > "${GPU_POWER_PROFILE_PATH}" || true
   fi
+  if [[ "${CLEANUP_TMP}" -eq 1 && -n "${OUT_DIR}" && -d "${OUT_DIR}" ]]; then
+    rm -rf -- "${OUT_DIR}"
+  fi
+  exit "${exit_code}"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 read_vmstat_counter() {
   local key="$1"
@@ -137,12 +150,25 @@ run_arm3_compute_rocm() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     return 0
   fi
+  case "${GPU_POWER_PROFILE_PATH}" in
+    *pp_od_clk_voltage*|/opt/rocm*)
+      echo "ERROR: Refusing unsafe GPU_POWER_PROFILE_PATH: ${GPU_POWER_PROFILE_PATH}" >&2
+      exit 2
+      ;;
+  esac
   if [[ -w "${GPU_POWER_PROFILE_PATH}" ]]; then
-    echo 5 > "${GPU_POWER_PROFILE_PATH}"
+    STATE_MODIFIED_POWER_PROFILE=1
+    printf '5\n' > "${GPU_POWER_PROFILE_PATH}"
   else
     log_step "Note: ${GPU_POWER_PROFILE_PATH} not writable; assuming pp_power_profile_mode=5 (COMPUTE) pre-set"
   fi
-  for sdma in ${SDMA_VALUES}; do
+  local -a sdma_list=()
+  read -r -a sdma_list <<< "${SDMA_VALUES}"
+  for sdma in "${sdma_list[@]}"; do
+    if [[ ! "${sdma}" =~ ^[01]$ ]]; then
+      echo "ERROR: Invalid SDMA value '${sdma}' (expected 0 or 1)" >&2
+      exit 2
+    fi
     env -u STRATA_DRIVE_TEMP \
       STRATA_HC_Q8=0 \
       STRATA_KV_FP8=0 \

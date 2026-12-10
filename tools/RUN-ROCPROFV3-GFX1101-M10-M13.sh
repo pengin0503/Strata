@@ -95,11 +95,26 @@ case "$MODE" in
     ;;
 esac
 
+if [[ ! "$CARD" =~ ^card[0-9]+$ ]]; then
+  echo "ERROR: Invalid --card '${CARD}'. Expected cardN (e.g., card1)." >&2
+  exit 2
+fi
+if [[ -n "$TOKENS" && ! "$TOKENS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: Invalid --tokens '${TOKENS}'. Expected positive integer." >&2
+  exit 2
+fi
+
 DPM_LEVEL_PATH="/sys/class/drm/${CARD}/device/power_dpm_force_performance_level"
 
 write_sysfs() {
   local path="$1"
   local value="$2"
+  case "$path" in
+    *pp_od_clk_voltage*|/opt/rocm*)
+      echo "ERROR: Refusing write to protected path: ${path}" >&2
+      return 1
+      ;;
+  esac
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] echo '${value}' > ${path}"
     return 0
@@ -116,6 +131,7 @@ write_sysfs() {
 
 restore_dpm() {
   local exit_code=$?
+  trap - EXIT INT TERM
   set +e
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -149,9 +165,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] M13 rocpd run: rocprofv3 --hip-trace --kernel-trace --stats --output-format rocpd -d ${OUT_DIR}/m13 -- ${CMD_PREVIEW}"
   fi
   if [[ "$MODE" == "m10" ]]; then
-    echo "[dry-run] Summarize via: python3 ${SUMMARIZER} ${OUT_DIR}/m10/<counter_collection.csv> ${SUMMARIZER_EXTRA[*]} > ${OUT_DIR}/compact_summary.json"
+    echo "[dry-run] Summarize via: python3 ${SUMMARIZER} ${OUT_DIR}/m10/<counter_collection.csv> ${SUMMARIZER_EXTRA[*]:-} > ${OUT_DIR}/compact_summary.json"
   else
-    echo "[dry-run] Summarize via: python3 ${SUMMARIZER} ${OUT_DIR}/m13/<results.db> ${SUMMARIZER_EXTRA[*]} > ${OUT_DIR}/compact_summary.json"
+    echo "[dry-run] Summarize via: python3 ${SUMMARIZER} ${OUT_DIR}/m13/<results.db> ${SUMMARIZER_EXTRA[*]:-} > ${OUT_DIR}/compact_summary.json"
   fi
   exit 0
 fi
@@ -193,10 +209,10 @@ fi
 if [[ -f "$SUMMARIZER" ]]; then
   SUMMARY_INPUT=""
   if [[ "$MODE" == "m13" || "$MODE" == "both" ]]; then
-    SUMMARY_INPUT="$(find "${OUT_DIR}/m13" -maxdepth 3 -type f \( -name '*.db' -o -name '*.rocpd' \) | head -n 1 || true)"
+    SUMMARY_INPUT="$(find "${OUT_DIR}/m13" -maxdepth 3 -type f \( -name '*.db' -o -name '*.rocpd' \) -print -quit 2>/dev/null || true)"
   fi
   if [[ -z "$SUMMARY_INPUT" && ( "$MODE" == "m10" || "$MODE" == "both" ) ]]; then
-    SUMMARY_INPUT="$(find "${OUT_DIR}/m10" -maxdepth 3 -type f -name '*.csv' | head -n 1 || true)"
+    SUMMARY_INPUT="$(find "${OUT_DIR}/m10" -maxdepth 3 -type f -name '*.csv' -print -quit 2>/dev/null || true)"
   fi
   if [[ -n "$SUMMARY_INPUT" ]]; then
     python3 "$SUMMARIZER" "$SUMMARY_INPUT" "${SUMMARIZER_EXTRA[@]}" | tee "${OUT_DIR}/compact_summary.json"

@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T19:15:00+09:00",
+  "schema_version": "1.1.0",
+  "updated_at": "2026-12-10T19:42:00+09:00",
   "branch": "feat/phase-c-track1-4-hardware-free-pack",
   "base_branch": "rx7800xt-opt",
   "handoff_doc": "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md",
@@ -30,7 +30,7 @@
       ],
       "real_hw_next": [
         "python3 tools/apply_track1_adversarial_hardening.py --repo-root . --dry-run",
-        "bash tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"
+        "bash tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --out-dir ./artifacts/track1_ab"
       ]
     },
     "track3_quality_sampling_drafter_serve": {
@@ -63,6 +63,23 @@
       "real_hw_next": [
         "Wire YaRN (--yarn-orig-ctx 262144) & LeanSparse into mix_main.cpp",
         "Run filled 512K bilingual Needle 3/3 via tools/bilingual_needle_512k_suite.py --ctx 524288"
+      ]
+    },
+    "unified_facade_ledger_ci_and_adversarial_suite": {
+      "files": [
+        "engine/src/mix/mix_track1_4_runtime_facade.hpp",
+        "tests/test_mix_track1_4_runtime_facade.cpp",
+        "tests/test_mix_track1_4_runtime_facade.py",
+        "tests/test_adversarial_cpp_edge_cases.cpp",
+        "tests/test_adversarial_cpp_edge_cases.py",
+        "tests/test_adversarial_tools_and_docs.py",
+        "tools/benchmark_record_ledger.py",
+        "tests/test_benchmark_record_ledger.py",
+        ".github/workflows/hardware-free-tests.yml"
+      ],
+      "real_hw_next": [
+        "python3 tools/benchmark_record_ledger.py audit --ledger ./artifacts/ledger.jsonl",
+        "Include mix_track1_4_runtime_facade.hpp in mix_main.cpp for unified opt-in env parsing & hard-lock enforcement"
       ]
     },
     "metrics_lut_and_linux_wrappers": {

@@ -69,7 +69,7 @@ HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 tools/VERIFY-ROCM102-OVERLAY-RUNPAT
 
 ```bash
 tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --card card1 --cores 0-7 --nice -10 -- \
-  tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --out-dir ./artifacts/track1_ab
+  tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --out-dir ./artifacts/track1_ab
 ```
 
 ### 3. Tier 1/2 Isolated `rocprofv3` M10 (PMC) + M13 (`rocpd`) Profiling (`profile_standard` Auto-Restore)
@@ -84,7 +84,7 @@ tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --mode both --card card1 --out-dir ./arti
 ```bash
 python3 tools/m9_ja_lora_6axis_eval.py --help
 python3 tools/bilingual_needle_512k_suite.py --help
-python3 tools/gfx1101_shape_lut_autotuner.py --template configs/gfx1101_mix1_shape_lut.template.json --dry-run
+python3 tools/gfx1101_shape_lut_autotuner.py validate --lut configs/gfx1101_mix1_shape_lut.template.json
 ```
 
 ### 5. Wiring Order for Opt-In C++ Headers (`engine/src/mix/`)
@@ -92,3 +92,17 @@ python3 tools/gfx1101_shape_lut_autotuner.py --template configs/gfx1101_mix1_sha
 1. Wire `mix_lossless_sampler.hpp` and `mix_composite_drafter.hpp` behind opt-in CLI/env flags (default OFF) and verify linear-chain MTP + `SuffixV3` acceptance without touching GDN recurrence or introducing Tree-Verify.
 2. Wire `mix_quality_guards.hpp` (`ThinkLoopGuard` + JA guard) and `mix_serve_session.hpp` (GDN 30-layer FP32 turn checkpoints, `614 MiB` ring cap) behind opt-in serve flags; confirm `0-SSD`.
 3. Wire `mix_longctx_yarn_leansparse.hpp` behind opt-in long-context flag and gate every merge on `cumulative ΔKLD <= 0.01`, Needle `3/3`, `STRATA_HC_Q8=0`, and `STRATA_KV_FP8=0`.
+
+## Unified Facade, Cross-Gate Ledger, CI & Adversarial Verification (Added Post-Review)
+
+| Component | Track | Exact Repo Path | Purpose | Unit-Test Command |
+|---|---|---|---|---|
+| Facade | Track 1–4 | `engine/src/mix/mix_track1_4_runtime_facade.hpp` | Unified opt-in (default OFF) env parser, hard-lock enforcer (`STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`, `0-SSD`, no Tree-Verify, single LoRA), and multi-turn E2E orchestrator | `python3 -m unittest tests/test_mix_track1_4_runtime_facade.py` |
+| Facade | Track 1–4 | `tests/test_mix_track1_4_runtime_facade.cpp` | C++17 E2E tests for `mix_track1_4_runtime_facade.hpp` | `python3 -m unittest tests/test_mix_track1_4_runtime_facade.py` |
+| Facade | Track 1–4 | `tests/test_mix_track1_4_runtime_facade.py` | Python wrapper compiling with `-Werror` and running facade tests | `python3 -m unittest tests/test_mix_track1_4_runtime_facade.py` |
+| Adversarial | Track 1–4 | `tests/test_adversarial_cpp_edge_cases.cpp` | NaN/Inf, division-by-zero, overflow, UTF-8, JSON DoS, and ASan/UBSan edge-case suite for all 5 C++17 headers | `python3 -m unittest tests/test_adversarial_cpp_edge_cases.py` |
+| Adversarial | Track 1–4 | `tests/test_adversarial_cpp_edge_cases.py` | Compiles and runs `test_adversarial_cpp_edge_cases.cpp` under `-O2 -Werror` and `-fsanitize=address,undefined` | `python3 -m unittest tests/test_adversarial_cpp_edge_cases.py` |
+| Adversarial | Track 1–4 | `tests/test_adversarial_tools_and_docs.py` | Verifies all documented CLI commands, JSON index paths, Bash injection/trap safety, and Python tool edge cases | `python3 -m unittest tests/test_adversarial_tools_and_docs.py` |
+| Ledger | Track 1–4 | `tools/benchmark_record_ledger.py` | Benchmark Record Schema v1.4.0 JSONL ledger, SHA-256 dedup, cross-gate auditor, power math (`31.0 JPY/kWh`), Markdown table renderer | `python3 -m unittest tests/test_benchmark_record_ledger.py` |
+| Ledger | Track 1–4 | `tests/test_benchmark_record_ledger.py` | Unit tests for `benchmark_record_ledger.py` | `python3 -m unittest tests/test_benchmark_record_ledger.py` |
+| CI | Track 1–4 | `.github/workflows/hardware-free-tests.yml` | GitHub Actions hardware-free CI workflow (`bash -n`, `unittest`, ASan/UBSan C++17, LUT validation, ledger/needle smoke) | `python3 -c "import yaml; yaml.safe_load(open('.github/workflows/hardware-free-tests.yml'))"` |

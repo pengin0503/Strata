@@ -74,12 +74,31 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "$CARD" =~ ^card[0-9]+$ ]]; then
+  echo "ERROR: Invalid --card '${CARD}'. Expected cardN (e.g., card1)." >&2
+  exit 2
+fi
+if [[ ! "$CORES" =~ ^[0-9]+([-,][0-9]+)*$ ]]; then
+  echo "ERROR: Invalid --cores '${CORES}'. Expected CPU list (e.g., 0-7)." >&2
+  exit 2
+fi
+if [[ ! "$NICE_VAL" =~ ^-?[0-9]+$ ]]; then
+  echo "ERROR: Invalid --nice '${NICE_VAL}'. Expected integer (e.g., -10)." >&2
+  exit 2
+fi
+
 DPM_LEVEL_PATH="/sys/class/drm/${CARD}/device/power_dpm_force_performance_level"
 PROFILE_MODE_PATH="/sys/class/drm/${CARD}/device/pp_power_profile_mode"
 
 write_sysfs() {
   local path="$1"
   local value="$2"
+  case "$path" in
+    *pp_od_clk_voltage*|/opt/rocm*)
+      echo "ERROR: Refusing write to protected path: ${path}" >&2
+      return 1
+      ;;
+  esac
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] echo '${value}' > ${path}"
     return 0
@@ -96,6 +115,7 @@ write_sysfs() {
 
 restore_state() {
   local exit_code=$?
+  trap - EXIT INT TERM
   set +e
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -176,8 +196,8 @@ fi
 
 # 3. Execute workload pinned to single CCD with nice priority
 if nice -n "$NICE_VAL" true 2>/dev/null; then
-  taskset -c "$CORES" nice -n "$NICE_VAL" "${CMD[@]}"
+  taskset -c "$CORES" nice -n "$NICE_VAL" -- "${CMD[@]}"
 else
   echo "WARN: Insufficient privileges for nice -n ${NICE_VAL}; running taskset -c ${CORES} without negative nice." >&2
-  taskset -c "$CORES" "${CMD[@]}"
+  taskset -c "$CORES" -- "${CMD[@]}"
 fi
