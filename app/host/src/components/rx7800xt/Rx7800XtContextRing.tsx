@@ -21,6 +21,16 @@ import type {
   OsProfileId,
   ZeroConfigAutoTuneResult,
 } from "../../lib/zeroConfigAutoTuner.mjs";
+import {
+  loadDesktopMixUiPrefs,
+  saveLastLoadedModel,
+  type DesktopMixRuntimeConfig,
+  type RememberedModelRecord,
+} from "../../lib/mixServeDesktopBridge.mjs";
+import {
+  Rx7800XtMixBarToggleButton,
+  Rx7800XtMixDesktopBar,
+} from "./Rx7800XtMixDesktopBar";
 
 export type { ManualAutoTuneOverrides, OsProfileId };
 
@@ -35,6 +45,9 @@ export interface Rx7800XtContextRingProps {
   overrides?: ManualAutoTuneOverrides | null;
   onOverridesChange?: (next: ManualAutoTuneOverrides | null) => void;
   onInspect?: (state: ZeroConfigAutoTuneResult) => void;
+  currentModelPath?: string | null;
+  currentModelName?: string | null;
+  onReloadRememberedModel?: (model: RememberedModelRecord) => void;
 }
 
 const TONE_COLORS: Record<string, string> = {
@@ -44,33 +57,56 @@ const TONE_COLORS: Record<string, string> = {
 };
 
 /**
- * agy-style silent circular context ring for Strata's Tauri native desktop composer bar.
- * Displays dynamic 0-SSD context growth on hover with zero toast popups,
- * and opens a compact manual-override popover on click (dismissible via Escape or outside click).
+ * agy-style silent circular context ring + Ubuntu RX 7800 XT control-bar toggle
+ * mounted right next to the composer Send controls.
+ * - Clicking the ring opens the Auto-Tune Inspector popover.
+ * - Clicking the adjacent 7800XT toggle button opens Rx7800XtMixDesktopBar directly
+ *   above the input box (or keeps it docked when "常時表示" is enabled).
  */
 export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   usedTokens,
   promptText = "",
   promptTokens = 0,
   currentCtx = DEFAULT_INITIAL_CTX,
-  osProfile = "ubuntu_2404_headless",
+  osProfile = "ubuntu_2404_display",
   observedAcceptanceRate = 0.72,
   previousEwma = null,
   overrides: controlledOverrides,
   onOverridesChange,
   onInspect,
+  currentModelPath = null,
+  currentModelName = null,
+  onReloadRememberedModel,
 }) => {
+  const initialMixPrefs = useMemo(() => loadDesktopMixUiPrefs(), []);
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [mixBarOpen, setMixBarOpen] = useState(false);
+  const [alwaysShowMixBar, setAlwaysShowMixBar] = useState<boolean>(
+    initialMixPrefs.alwaysShowMixBar
+  );
   const [localOverrides, setLocalOverrides] =
     useState<ManualAutoTuneOverrides | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const popoverId = useId();
+  const mixBarId = useId();
 
   useEffect(() => {
-    if (!popoverOpen) return;
+    if (currentModelPath && currentModelPath.trim()) {
+      saveLastLoadedModel({
+        path: currentModelPath,
+        name: currentModelName ?? undefined,
+      });
+    }
+  }, [currentModelPath, currentModelName]);
+
+  useEffect(() => {
+    if (!popoverOpen && !mixBarOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setPopoverOpen(false);
+        if (!alwaysShowMixBar) {
+          setMixBarOpen(false);
+        }
       }
     };
     const handlePointerDown = (event: MouseEvent) => {
@@ -84,7 +120,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
       document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("mousedown", handlePointerDown);
     };
-  }, [popoverOpen]);
+  }, [popoverOpen, mixBarOpen, alwaysShowMixBar]);
 
   const activeOverrides =
     controlledOverrides !== undefined ? controlledOverrides : localOverrides;
@@ -97,6 +133,38 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
       onOverridesChange?.(next);
     },
     [controlledOverrides, onOverridesChange]
+  );
+
+  const handleMixConfigApply = useCallback(
+    (config: DesktopMixRuntimeConfig) => {
+      updateOverrides({
+        ...activeOverrides,
+        temperature: config.temperature,
+        nCtx: config.budget.nCtx,
+        osProfile: config.budget.osProfile,
+      });
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("strata:rx7800xt-mix-config", { detail: config })
+        );
+      }
+    },
+    [activeOverrides, updateOverrides]
+  );
+
+  const handleReloadRemembered = useCallback(
+    (model: RememberedModelRecord) => {
+      if (onReloadRememberedModel) {
+        onReloadRememberedModel(model);
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("strata:rx7800xt-reload-model", { detail: model })
+        );
+      }
+    },
+    [onReloadRememberedModel]
   );
 
   const baseAutoTune = useMemo(
@@ -137,12 +205,23 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
     [effectiveTune.maxCtx]
   );
 
+  const showMixBar = mixBarOpen || alwaysShowMixBar;
+
   return (
     <div
       ref={wrapRef}
       className="strata-composer-context-ring-wrap"
-      style={{ position: "relative", display: "inline-flex", alignItems: "center" }}
+      style={{ position: "relative", display: "inline-flex", alignItems: "center", gap: 6 }}
     >
+      <Rx7800XtMixBarToggleButton
+        isOpen={mixBarOpen}
+        alwaysShow={alwaysShowMixBar}
+        onToggle={() => {
+          setPopoverOpen(false);
+          setMixBarOpen((prev) => !prev);
+        }}
+      />
+
       <button
         type="button"
         className="strata-composer-context-ring"
@@ -204,6 +283,32 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
         </svg>
       </button>
 
+      {showMixBar && (
+        <div
+          id={mixBarId}
+          data-testid="rx7800xt-mix-bar-dock"
+          style={{
+            position: "absolute",
+            bottom: "calc(100% + 10px)",
+            right: 0,
+            zIndex: 45,
+            width: "min(680px, calc(100vw - 48px))",
+            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.38)",
+            borderRadius: 10,
+          }}
+        >
+          <Rx7800XtMixDesktopBar
+            osProfile={osProfile}
+            isOpen={mixBarOpen}
+            alwaysShow={alwaysShowMixBar}
+            onAlwaysShowChange={setAlwaysShowMixBar}
+            currentModelPath={currentModelPath}
+            onReloadRememberedModel={handleReloadRemembered}
+            onApplyConfig={handleMixConfigApply}
+          />
+        </div>
+      )}
+
       {popoverOpen && (
         <div
           id={popoverId}
@@ -215,7 +320,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             position: "absolute",
             bottom: "calc(100% + 8px)",
             right: 0,
-            zIndex: 40,
+            zIndex: 50,
             width: 268,
             padding: 12,
             borderRadius: 10,
