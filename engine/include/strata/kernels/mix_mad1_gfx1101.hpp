@@ -92,6 +92,56 @@ void mix_swiglu_mul_f32(
     int n,
     void* stream);
 
+/// Wave 8B: Fused SwiGLU + FWHT128 for batched shared expert [T, K] (K % 128 == 0).
+void mix_swiglu_fwht128_batch_f32(
+    const float* d_gate,
+    const float* d_up,
+    float* d_out_rot,
+    int T,
+    int K,
+    void* stream);
+
+/// Wave 9A: Fused SwiGLU + FWHT128 directly to FP16 [T, K] for prefill shared expert.
+void mix_swiglu_fwht128_batch_f16(
+    const float* d_gate,
+    const float* d_up,
+    uint16_t* d_out_rot_f16,
+    int T,
+    int K,
+    void* stream);
+
+/// Wave 9A: Fused FWHT128 + FP16 conversion (optionally also writing FP32 d_x_rot if non-null).
+void mix_fwht128_batch_to_f16(
+    const float* d_x,
+    float* d_x_rot_f32,
+    uint16_t* d_x_rot_f16,
+    int T,
+    int K,
+    void* stream);
+
+/// Wave 9A: Fused gather_rows + FP32->FP16 for MoE prefill input (eliminates p_moe_in FP32 round-trip).
+void mix_gather_rows_f32_to_f16(
+    const float* d_src,
+    const int* d_idx,
+    uint16_t* d_dst_f16,
+    int M,
+    int D,
+    void* stream);
+
+/// Wave 8B: Fused GDN (a, b) FP32 GEMV + softplus/sigmoid gate/beta computation (-30 dispatches/round).
+void mix_gdn_ab_gates_batch_f32(
+    const float* d_w_a,
+    const float* d_w_b,
+    const float* d_x,
+    const float* d_dt_bias,
+    const float* d_ssm_a,
+    float* d_gate,
+    float* d_beta,
+    int T,
+    int hv,
+    int K,
+    void* stream);
+
 /// Add gated shared expert output into routed MoE output:
 /// y[i] = routed[i] + sigmoid(sg[0]) * shared[i].
 void mix_moe_add_shared_f32(

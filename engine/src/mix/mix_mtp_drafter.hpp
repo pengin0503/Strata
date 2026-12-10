@@ -342,16 +342,24 @@ struct MixMtpDrafter {
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
 
         const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
-        use_frspec_48k = (env_fr && std::atoi(env_fr) != 0);
+        const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
+        const std::string fr_profile = env_fr_prof ? std::string(env_fr_prof) : std::string("default");
+        use_frspec_48k = (env_fr && std::atoi(env_fr) != 0) ||
+                         (fr_profile == "ja" || fr_profile == "48k-ja" || fr_profile == "balanced");
         const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
         use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
 
         if (use_frspec_48k) {
             const auto& head = target->lm_head();
             const auto& vocab = target->reader().vocab_tokens();
-            constexpr int kFrRows = 49152;  // 48K IDs -> 49.5 MiB Q4 (< 64 MiB RX 7800 XT MALL)
+            // Stage 2 JA-focused MALL profiles:
+            //   "default"  : 48K (49,152 rows = 49.5 MiB), 36K EN/Code + 100% Kana + ~6.7K Kanji
+            //   "48k-ja"   : 48K (49,152 rows = 49.5 MiB), 20K EN/Code + 100% Kana + ~23.1K Kanji (3.4x)
+            //   "ja"       : 56K (57,344 rows = 57.8 MiB < 64 MiB MALL), 20K EN/Code + 100% Kana + ~31.2K Kanji (4.6x)
+            const int kFrRows = (fr_profile == "ja") ? 57344 : 49152;
+            const int kBaseEnLimit = (fr_profile == "ja" || fr_profile == "48k-ja") ? 20480 : 36864;
             std::vector<int32_t> fr_ids;
-            fr_ids.reserve(kFrRows);
+            fr_ids.reserve(static_cast<size_t>(kFrRows));
             std::vector<uint8_t> picked(static_cast<size_t>(head.N), 0);
             auto add_id = [&](int32_t id) {
                 if (id >= 0 && id < head.N && !picked[id] && static_cast<int>(fr_ids.size()) < kFrRows) {
@@ -359,11 +367,11 @@ struct MixMtpDrafter {
                     fr_ids.push_back(id);
                 }
             };
-            // 1. Top 36K BPE IDs (English, code, multi-space indents, punctuation, single bytes — BPE merge order = frequency)
-            for (int32_t id = 0; id < std::min(36864, head.N); ++id) add_id(id);
+            // 1. Top BPE IDs (English, code, multi-space indents, punctuation, single bytes — BPE merge order = frequency)
+            for (int32_t id = 0; id < std::min(kBaseEnLimit, head.N); ++id) add_id(id);
             // 2. Chat / thinking special tokens
             for (int32_t id = 248040; id < std::min(248080, head.N); ++id) add_id(id);
-            // 3. Japanese Kana (UTF-8 0xE3, raw or byte-level BPE 0xC3 0xA3) prioritized first so particles/inflections get 99.9% coverage
+            // 3. Japanese Kana (UTF-8 0xE3, raw or byte-level BPE 0xC3 0xA3) prioritized first so particles/inflections get 100% coverage
             auto has_byte_range = [](const std::string& tok, uint8_t lo, uint8_t hi) {
                 for (size_t i = 0; i < tok.size(); ++i) {
                     const uint8_t b0 = static_cast<uint8_t>(tok[i]);
@@ -375,14 +383,14 @@ struct MixMtpDrafter {
                 }
                 return false;
             };
-            for (int32_t id = 36864; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+            for (int32_t id = kBaseEnLimit; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
                 if (has_byte_range(vocab[id], 0xE3, 0xE3)) add_id(id);
             }
             // 4. Frequent CJK Kanji (UTF-8 0xE4..0xE9) in BPE frequency order
-            for (int32_t id = 36864; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
+            for (int32_t id = kBaseEnLimit; id < static_cast<int32_t>(vocab.size()) && static_cast<int>(fr_ids.size()) < kFrRows; ++id) {
                 if (has_byte_range(vocab[id], 0xE4, 0xE9)) add_id(id);
             }
-            for (int32_t id = 36864; id < head.N && static_cast<int>(fr_ids.size()) < kFrRows; ++id) add_id(id);
+            for (int32_t id = kBaseEnLimit; id < head.N && static_cast<int>(fr_ids.size()) < kFrRows; ++id) add_id(id);
 
             frspec_rows = static_cast<int>(fr_ids.size());
             const size_t ids_b = static_cast<size_t>(frspec_rows) * sizeof(int32_t);

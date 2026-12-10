@@ -221,6 +221,8 @@ struct MixRuntime {
     strata::kernels::Mix1DedupPlan* d_dedup_plan = nullptr;
     bool use_dedup_moe = false;
     bool use_fuse_dense_proj = false;
+    bool use_micro_fuse = false;
+    bool use_pf_fuse = false;
     float* d_sh_g = nullptr;     // [512]
     float* d_sh_u = nullptr;     // [512]
     float* d_sh_a = nullptr;     // [512]
@@ -268,9 +270,20 @@ struct MixRuntime {
         check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
 
         // Reserve enough VRAM for GDN/QSA states + KV cache + prefill scratch (+ MTP if enabled).
-        // Scales automatically with max_ctx so 32K stays 100% VRAM resident while 96K/192K elastically fit without OOM.
+        // Scales dynamically with both max_ctx and KV format (fp16=20, int8=11, k8v4=8 MiB/1K)
+        // so 96K (int8) and 192K (k8v4) keep 100% of all 10,240 mix-s experts resident in VRAM.
+        const int cur_kv_fmt = strata::q4lite::attn_kv_format();
+        const uint64_t kv_mib_per_1k =
+            (cur_kv_fmt == strata::q4lite::kKvInt8) ? 11ULL :
+            (cur_kv_fmt == strata::q4lite::kKvK8V4 || cur_kv_fmt == strata::q4lite::kKvQ4) ? 8ULL :
+            20ULL;
         const uint64_t kv_res_mib = static_cast<uint64_t>(enable_spec ? 1200 : 700) +
-                                    static_cast<uint64_t>(max_ctx / 1024) * 20ULL;
+                                    static_cast<uint64_t>((max_ctx + 1023) / 1024) * kv_mib_per_1k;
+        std::printf("KV FORMAT: %s (kv_mib_per_1k=%llu, kv_res_mib=%llu MiB, max_ctx=%d)\n",
+                    strata::q4lite::attn_kv_format_name(cur_kv_fmt),
+                    static_cast<unsigned long long>(kv_mib_per_1k),
+                    static_cast<unsigned long long>(kv_res_mib),
+                    max_ctx);
         model.load(mix_path, cap_mib, kv_res_mib);
 
         if (!ple_path.empty()) {
@@ -405,6 +418,10 @@ struct MixRuntime {
             use_dedup_moe = (env_dedup && std::atoi(env_dedup) != 0);
             const char* env_fuse_dense = std::getenv("STRATA_MIX_FUSE_DENSE_PROJ");
             use_fuse_dense_proj = (env_fuse_dense && std::atoi(env_fuse_dense) != 0);
+            const char* env_micro = std::getenv("STRATA_MIX_MICRO_FUSE");
+            use_micro_fuse = (env_micro && std::atoi(env_micro) != 0);
+            const char* env_pf = std::getenv("STRATA_MIX_PF_FUSE");
+            use_pf_fuse = (env_pf && std::atoi(env_pf) != 0);
         }
         alloc_f(&d_sh_g, N * kIShared, "d_sh_g");
         alloc_f(&d_sh_u, N * kIShared, "d_sh_u");
@@ -526,10 +543,15 @@ struct MixRuntime {
                                                              N, L.gdn.z.N, L.gdn.z.K, L.gdn.z.bits, L.gdn.z.group_bf16,
                                                              kMadA, kMadB, stream);
                 }
-                strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, N, d_a, d_b, stream);
-
-                strata::kernels::mix_gdn_gates_f32(d_a, d_b, L.gdn.dt_bias, L.gdn.ssm_a,
-                                                   gdn_vb[il].gate, gdn_vb[il].beta, gdn_shape.hv, N, stream);
+                if (use_micro_fuse) {
+                    strata::kernels::mix_gdn_ab_gates_batch_f32(
+                        L.gdn.a, L.gdn.b, d_x, L.gdn.dt_bias, L.gdn.ssm_a,
+                        gdn_vb[il].gate, gdn_vb[il].beta, N, gdn_shape.hv, kD, stream);
+                } else {
+                    strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, N, d_a, d_b, stream);
+                    strata::kernels::mix_gdn_gates_f32(d_a, d_b, L.gdn.dt_bias, L.gdn.ssm_a,
+                                                       gdn_vb[il].gate, gdn_vb[il].beta, gdn_shape.hv, N, stream);
+                }
                 strata::kernels::gdn_conv_l2_multi(gdn_states[il].hist, gdn_vb[il].qkv, L.gdn.conv, gdn_vb[il].h,
                                                    gdn_shape.conv_dim(), 2 * gdn_shape.hk, kEps, N, stream);
                 strata::kernels::gdn_step_norm_multi(gdn_states[il].S, gdn_vb[il].h, gdn_shape.conv_dim(),
@@ -592,8 +614,12 @@ struct MixRuntime {
                                                          N, L.moe.sh_up.N, L.moe.sh_up.K, L.moe.sh_up.bits,
                                                          L.moe.sh_up.group_bf16, kMadA, kMadB, stream2);
             }
-            strata::kernels::mix_swiglu_mul_f32(d_sh_g, d_sh_u, d_sh_a, N * kIShared, stream2);
-            strata::kernels::mix_fwht128_batch_f32(d_sh_a, d_sh_ar, N, kIShared, stream2);
+            if (use_micro_fuse) {
+                strata::kernels::mix_swiglu_fwht128_batch_f32(d_sh_g, d_sh_u, d_sh_ar, N, kIShared, stream2);
+            } else {
+                strata::kernels::mix_swiglu_mul_f32(d_sh_g, d_sh_u, d_sh_a, N * kIShared, stream2);
+                strata::kernels::mix_fwht128_batch_f32(d_sh_a, d_sh_ar, N, kIShared, stream2);
+            }
             strata::kernels::mix_mad1_gemv_batch_f32(L.moe.sh_down.d_codes, L.moe.sh_down.d_scale, d_sh_ar, d_sh_y,
                                                      N, L.moe.sh_down.N, L.moe.sh_down.K, L.moe.sh_down.bits,
                                                      L.moe.sh_down.group_bf16, kMadA, kMadB, stream2);
@@ -978,23 +1004,26 @@ struct MixRuntime {
         int exp_cur[kNExp];
 
         const float alpha = 1.0f, beta = 0.0f;
-        auto f16_gemm = [&](const uint16_t* d_w_f16, const float* d_in_f32, float* d_out_f32, int M_rows, int N_out, int K_in) {
-            strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
+        auto f16_gemm_pre = [&](const uint16_t* d_w_f16, const uint16_t* d_in_f16, float* d_out_f32, int M_rows, int N_out, int K_in) {
             if (N_out >= 64 && (N_out & 63) == 0 && (K_in & 31) == 0) {
-                strata::kernels::mix_f16_wmma_gemm_f32(p_x_bf16, d_w_f16, d_out_f32, M_rows, N_out, K_in, stream);
+                strata::kernels::mix_f16_wmma_gemm_f32(d_in_f16, d_w_f16, d_out_f32, M_rows, N_out, K_in, stream);
                 return;
             }
             hipblasStatus_t st = hipblasGemmEx(
                 blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                 N_out, M_rows, K_in, &alpha,
                 d_w_f16, HIP_R_16F, K_in,
-                p_x_bf16, HIP_R_16F, K_in, &beta,
+                d_in_f16, HIP_R_16F, K_in, &beta,
                 d_out_f32, HIP_R_32F, N_out,
                 HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
             if (st != HIPBLAS_STATUS_SUCCESS) {
                 std::fprintf(stderr, "ERROR: hipblasGemmEx(FP16) failed (%d)\n", static_cast<int>(st));
                 std::exit(1);
             }
+        };
+        auto f16_gemm = [&](const uint16_t* d_w_f16, const float* d_in_f32, float* d_out_f32, int M_rows, int N_out, int K_in) {
+            strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
+            f16_gemm_pre(d_w_f16, p_x_bf16, d_out_f32, M_rows, N_out, K_in);
         };
         auto bf16_gemm = [&](const uint16_t* d_w_bf16, const float* d_in_f32, float* d_out_f32, int M_rows, int N_out, int K_in) {
             if (N_out <= 16 && (K_in & 3) == 0) {
@@ -1010,6 +1039,13 @@ struct MixRuntime {
             strata::kernels::mix_mad1_dequant_to_f16_f32(
                 m.d_codes, m.d_scale, p_w_bf16, m.N, m.K, m.bits, m.group_bf16, kMadA, kMadB, stream);
             f16_gemm(p_w_bf16, d_in_f32, d_out_f32, M_rows, m.N, m.K);
+        };
+        auto mad1_gemm_pre = [&](const strata::core::Mix1Mad1Matrix& m, const uint16_t* d_in_f16, float* d_out_f32, int M_rows) {
+            constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
+            constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
+            strata::kernels::mix_mad1_dequant_to_f16_f32(
+                m.d_codes, m.d_scale, p_w_bf16, m.N, m.K, m.bits, m.group_bf16, kMadA, kMadB, stream);
+            f16_gemm_pre(p_w_bf16, d_in_f16, d_out_f32, M_rows, m.N, m.K);
         };
         auto hc_read_pf = [&](const strata::core::Mix1HcWeights& hw, int M_rows) {
             strata::q4lite::gpu::hc_norm(p_h, hw.norm, M_rows, kHc, kD, kEps, p_hn, stream);
@@ -1056,43 +1092,74 @@ struct MixRuntime {
                 }
 
                 hc_read_pf(L.hc_attn, n);
-                strata::kernels::mix_fwht128_batch_f32(p_x, p_xr, n, kD, stream);
+                if (use_pf_fuse) {
+                    strata::kernels::mix_fwht128_batch_to_f16(p_x, nullptr, p_x_bf16, n, kD, stream);
+                } else {
+                    strata::kernels::mix_fwht128_batch_f32(p_x, p_xr, n, kD, stream);
+                }
 
                 if (!L.is_qsa) {
-                    mad1_gemm(L.gdn.qkv, p_xr, p_qkv, n);
-                    mad1_gemm(L.gdn.z, p_xr, p_z, n);
+                    if (use_pf_fuse) {
+                        mad1_gemm_pre(L.gdn.qkv, p_x_bf16, p_qkv, n);
+                        mad1_gemm_pre(L.gdn.z, p_x_bf16, p_z, n);
+                    } else {
+                        mad1_gemm(L.gdn.qkv, p_xr, p_qkv, n);
+                        mad1_gemm(L.gdn.z, p_xr, p_z, n);
+                    }
                     strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, p_x, n, p_a, p_b, stream);
                     strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
                     if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], pf_gdn_sc, p_qkv, p_z, p_a, p_b, n, p_mout, stream, err)) {
                         std::fprintf(stderr, "ERROR: gdn_run pf L%d: %s\n", il, err.c_str());
                         std::exit(1);
                     }
-                    strata::kernels::mix_fwht128_batch_f32(p_mout, p_mrot, n, 4096, stream);
-                    mad1_gemm(L.gdn.out, p_mrot, p_y, n);
+                    if (use_pf_fuse) {
+                        strata::kernels::mix_fwht128_batch_to_f16(p_mout, nullptr, p_x_bf16, n, 4096, stream);
+                        mad1_gemm_pre(L.gdn.out, p_x_bf16, p_y, n);
+                    } else {
+                        strata::kernels::mix_fwht128_batch_f32(p_mout, p_mrot, n, 4096, stream);
+                        mad1_gemm(L.gdn.out, p_mrot, p_y, n);
+                    }
                 } else {
-                    mad1_gemm(L.attn.q, p_xr, p_qkv, n);
-                    mad1_gemm(L.attn.k, p_xr, p_k, n);
-                    mad1_gemm(L.attn.v, p_xr, p_v, n);
+                    if (use_pf_fuse) {
+                        mad1_gemm_pre(L.attn.q, p_x_bf16, p_qkv, n);
+                        mad1_gemm_pre(L.attn.k, p_x_bf16, p_k, n);
+                        mad1_gemm_pre(L.attn.v, p_x_bf16, p_v, n);
+                    } else {
+                        mad1_gemm(L.attn.q, p_xr, p_qkv, n);
+                        mad1_gemm(L.attn.k, p_xr, p_k, n);
+                        mad1_gemm(L.attn.v, p_xr, p_v, n);
+                    }
                     bf16_gemm(L.attn.ix_qk.d_w, p_x, p_ix, n, L.attn.ix_qk.N, L.attn.ix_qk.K);
                     strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                     if (!strata::q4lite::attn_run(attn_shape, aw, attn_states[il], pf_attn_sc, p_qkv, p_k, p_v, p_ix, n, pos, p_mout, stream, err)) {
                         std::fprintf(stderr, "ERROR: attn_run pf L%d: %s\n", il, err.c_str());
                         std::exit(1);
                     }
-                    strata::kernels::mix_fwht128_batch_f32(p_mout, p_mrot, n, 4096, stream);
-                    mad1_gemm(L.attn.o, p_mrot, p_y, n);
+                    if (use_pf_fuse) {
+                        strata::kernels::mix_fwht128_batch_to_f16(p_mout, nullptr, p_x_bf16, n, 4096, stream);
+                        mad1_gemm_pre(L.attn.o, p_x_bf16, p_y, n);
+                    } else {
+                        strata::kernels::mix_fwht128_batch_f32(p_mout, p_mrot, n, 4096, stream);
+                        mad1_gemm(L.attn.o, p_mrot, p_y, n);
+                    }
                 }
                 strata::q4lite::gpu::hc_inject(p_h, p_y, p_raw, n, kHc, kD, stream);
 
                 hc_read_pf(L.hc_mlp, n);
-                strata::kernels::mix_fwht128_batch_f32(p_x, p_xr, n, kD, stream);
-
-                // Shared expert
-                mad1_gemm(L.moe.sh_gate, p_xr, p_shg, n);
-                mad1_gemm(L.moe.sh_up, p_xr, p_shu, n);
-                strata::kernels::mix_swiglu_mul_f32(p_shg, p_shu, p_sha, n * kIShared, stream);
-                strata::kernels::mix_fwht128_batch_f32(p_sha, p_shar, n, kIShared, stream);
-                mad1_gemm(L.moe.sh_down, p_shar, p_shy, n);
+                if (use_pf_fuse) {
+                    strata::kernels::mix_fwht128_batch_to_f16(p_x, p_xr, p_x_bf16, n, kD, stream);
+                    mad1_gemm_pre(L.moe.sh_gate, p_x_bf16, p_shg, n);
+                    mad1_gemm_pre(L.moe.sh_up, p_x_bf16, p_shu, n);
+                    strata::kernels::mix_swiglu_fwht128_batch_f16(p_shg, p_shu, p_x_bf16, n, kIShared, stream);
+                    mad1_gemm_pre(L.moe.sh_down, p_x_bf16, p_shy, n);
+                } else {
+                    strata::kernels::mix_fwht128_batch_f32(p_x, p_xr, n, kD, stream);
+                    mad1_gemm(L.moe.sh_gate, p_xr, p_shg, n);
+                    mad1_gemm(L.moe.sh_up, p_xr, p_shu, n);
+                    strata::kernels::mix_swiglu_mul_f32(p_shg, p_shu, p_sha, n * kIShared, stream);
+                    strata::kernels::mix_fwht128_batch_f32(p_sha, p_shar, n, kIShared, stream);
+                    mad1_gemm(L.moe.sh_down, p_shar, p_shy, n);
+                }
 
                 // Router + grouped WMMA MoE
                 strata::q4lite::gpu::router_fused(L.moe.gate, p_x, L.moe.sh_gate_w,
@@ -1137,8 +1204,12 @@ struct MixRuntime {
                 }
 
                 // Single-launch Fused MAD1-to-LDS + RDNA3 WMMA FP16 Grouped MoE (all 256 experts, 0 rocBLAS)
-                strata::kernels::mix_gather_rows_f32(p_xr, p_gather, p_moe_in, M_slots, kD, stream);
-                strata::kernels::mix_f32_to_f16_f32(p_moe_in, p_x_bf16, M_slots * kD, stream);
+                if (use_pf_fuse) {
+                    strata::kernels::mix_gather_rows_f32_to_f16(p_xr, p_gather, p_x_bf16, M_slots, kD, stream);
+                } else {
+                    strata::kernels::mix_gather_rows_f32(p_xr, p_gather, p_moe_in, M_slots, kD, stream);
+                    strata::kernels::mix_f32_to_f16_f32(p_moe_in, p_x_bf16, M_slots * kD, stream);
+                }
                 strata::kernels::mix_mad1_moe_prefill_wmma_f32(
                     L.d_gate_up_table, p_tasks, n_tasks, p_x_bf16, p_gu, 2 * kIMoe, kD, kMadA, kMadB, stream);
 
@@ -1220,12 +1291,15 @@ int main(int argc, char** argv) {
     int max_tokens = 64;
     int max_ctx = 4096;
     int prefill_chunk = 128;
+    bool prefill_chunk_explicit = false;
     int prefill_repeat = 0;
     int spec_k = 0;
     bool spec_auto = false;
     uint64_t cap_mib = 0;
     bool debug = false;
     bool use_graph = false;
+    std::string kv_name = "fp16";
+    std::string dump_logits_path;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1247,12 +1321,30 @@ int main(int argc, char** argv) {
         else if (a == "--ids-file" && i + 1 < argc) ids_file = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
-        else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::stoi(argv[++i]);
+        else if (a == "--prefill-chunk" && i + 1 < argc) { prefill_chunk = std::stoi(argv[++i]); prefill_chunk_explicit = true; }
         else if (a == "--prefill-len" && i + 1 < argc) prefill_repeat = std::stoi(argv[++i]);
         else if (a == "--cap-mib" && i + 1 < argc) cap_mib = std::stoull(argv[++i]);
         else if (a == "--graph" && i + 1 < argc) use_graph = (std::stoi(argv[++i]) != 0);
+        else if (a == "--kv" && i + 1 < argc) kv_name = argv[++i];
+        else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--debug") debug = true;
     }
+    if (!prefill_chunk_explicit) {
+        if (const char* env_chunk = std::getenv("STRATA_MIX_PREFILL_CHUNK")) {
+            const int v = std::atoi(env_chunk);
+            if (v > 0) prefill_chunk = v;
+        }
+    }
+    int kv_fmt = strata::q4lite::kKvFp16;
+    if (!strata::q4lite::attn_parse_kv_format(kv_name.c_str(), kv_fmt)) {
+        std::fprintf(stderr, "ERROR: unknown --kv format '%s' (supported: fp16, int8, k8v4)\n", kv_name.c_str());
+        return 2;
+    }
+    if (kv_fmt == strata::q4lite::kKvFp8) {
+        std::fprintf(stderr, "ERROR: --kv fp8 is forbidden (STRATA_KV_FP8=0 invariant). Use fp16, int8, or k8v4.\n");
+        return 2;
+    }
+    strata::q4lite::attn_set_kv_format(kv_fmt);
     if (!ids_file.empty()) {
         std::ifstream ifs(ids_file);
         if (!ifs) {
@@ -1405,6 +1497,13 @@ int main(int argc, char** argv) {
     }
     const auto tp1 = std::chrono::steady_clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    if (!dump_logits_path.empty()) {
+        std::vector<float> h_logits(static_cast<size_t>(rt.kV));
+        check_hip(hipMemcpy(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "dump_logits");
+        std::ofstream ofs(dump_logits_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(h_logits.data()), static_cast<std::streamsize>(h_logits.size() * sizeof(float)));
+        std::printf("DUMPED LOGITS: %s (%d floats)\n", dump_logits_path.c_str(), rt.kV);
+    }
 
     // Decode loop
     std::vector<int32_t> gen_ids;

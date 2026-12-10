@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Latest Verified State (Always Overwrite — Updated `2026-12-09`, Wave 7C)
+## 1. Latest Verified State (Always Overwrite — Updated `2026-12-10`, Wave 8A/8B + Stage 1-1 + Stage 2)
 
 ### Hardware, OS & Locked Model Stack
 - **GPU / CPU / RAM**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 16 GB VRAM) + Ryzen 7 9700X + 32 GB DDR5-5600
@@ -21,12 +21,12 @@
 ### Current Best vs. Win11 Reference Targets (`2026-12-07`, Strictly OS-Separated)
 | Workload | Ubuntu `strata-mix` (`mix-s`, Latest) | Win11 `q4lite` Reference (`IQ3_XXS` / `UD-IQ3_S`) | Gap to Beat | Quality / 0-SSD |
 | --- | ---: | ---: | ---: | :---: |
-| **Code Decode (`160 tok`)** | **`136.15 tok/s`** (`--spec 3`, `7.34 ms/tok`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | `+18.3%` vs Win11 (`+5.4%` vs `UD-IQ3_S`) | `ΔKLD=0.000`, `0-SSD PASS` |
-| **JA Decode (`160 tok`)** | **`97.41 tok/s`** (`--spec 1`) / `85.75` (`+LoRA`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+29.8%` / `+28.0%` | `ΔKLD=0.000`, `0-SSD PASS` |
-| **16K Prefill** | **`1,788.6 tok/s`** (`chunk=2048`, `9.16 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `2.32×` | `0-SSD PASS` |
+| **Code Decode (`160 tok`)** | **`144.32 tok/s`** (`--spec 3`, `6.93 ms/tok`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | **`BEATS UD-IQ3_S (+0.6%)`** / `+11.6%` vs `IQ3_XXS` | `ΔKLD=0.000`, `0-SSD PASS` |
+| **JA Decode (`160 tok`)** | **`102.73 tok/s`** (`--spec 1`, `48k-ja`) / `85.75` (`+LoRA`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+23.1%` / `+28.0%` | `ΔKLD=0.000`, `0-SSD PASS` |
+| **16K Prefill** | **`1,813.0 tok/s`** (`chunk=2048`, `9.04 s`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `2.29×` | `0-SSD PASS` |
 | **32K Prefill + Needle** | **`1,707.8 tok/s`** (`19.2 s`), decode **`115.66`** | — | — | **Needle 3/3 PASS**, `0-SSD PASS` |
-| **96K Prefill + Needle** | **`1,096.6 tok/s`** (`89.6 s`), decode **`93.45`** | `3,732 tok/s`, decode `111.35` | `3.40×` / `+19.2%` | **Needle 3/3 PASS** (`95.9%` VRAM) |
-| **192K Prefill + Needle** | **`465.4 tok/s`** (`424 s`), decode `34.89` | `3,271 tok/s`, decode `96.39` | `7.03×` / `2.76×` | **Needle 3/3 PASS**, `0-SSD PASS` |
+| **96K Prefill (`--kv int8`)** | **`1,559.3 tok/s`** (`61.6 s`, `100%` VRAM) | `3,732 tok/s`, decode `111.35` | `2.39×` | `mean ΔKLD=0.0027`, `0-SSD PASS` |
+| **192K Prefill + Needle** | **`465.4 tok/s`** (`424 s`, `fp16`), decode `34.89` | `3,271 tok/s`, decode `96.39` | `7.03×` / `2.76×` | **Needle 3/3 PASS**, `0-SSD PASS` |
 
 ---
 
@@ -37,16 +37,16 @@ MIX=/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix
 PLE=/home/pengin0503/models/Qwen4-35B-A3B-PR20/PLE-Q5_1/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf
 MTP=/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata
 LORA=/home/pengin0503/models/Qwen4-35B-A3B-PR20/qwen4-35b-a3b-multilingual-fix.lhl
-ENV="STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_Q4_SPEC_WAVE32=1 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_GDN_CHUNK=2 STRATA_MIX_DEDUP_MOE=1 STRATA_MIX_FUSE_DENSE_PROJ=1 STRATA_MTP_FRSPEC_48K=1 STRATA_GDN_STATE_VEC2=1 STRATA_QSA_DECODE_PERMLANE=1"
+ENV="STRATA_HIP_SAFE_CAP_MIB=15360 STRATA_Q4_SPEC_WAVE32=1 STRATA_HC_Q8=0 STRATA_KV_FP8=0 STRATA_GDN_CHUNK=2 STRATA_MIX_DEDUP_MOE=1 STRATA_MIX_FUSE_DENSE_PROJ=1 STRATA_MIX_DPP_REDUCE=1 STRATA_MIX_MOE_DOWN_W2=1 STRATA_MIX_MICRO_FUSE=1 STRATA_MTP_FRSPEC_48K=1 STRATA_MTP_FRSPEC_PROFILE=48k-ja STRATA_GDN_STATE_VEC2=1 STRATA_QSA_DECODE_PERMLANE=1"
 
-# Code Decode Best (136.15 tok/s, Exact Match):
+# Code Decode Best (144.32 tok/s, Exact Match, beats Win11 UD-IQ3_S 143.47):
 env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 3 --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
 
-# JA Decode Best (97.41 tok/s no LoRA; add --lora "$LORA" for 85.75 tok/s JA LoRA):
+# JA Decode Best (102.73 tok/s no LoRA; add --lora "$LORA" for JA LoRA):
 env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp "$MTP" --spec 1 --ids "248045,846,198,95779,113652,247443,174635,15303,195946,28452,23,15,15,96356,98020,15685,247206,172808,1710,248046,198,248045,74455,198,248068,248069" --max-tokens 160 --max-ctx 4096 --graph 1
 
-# 16K Prefill Best (1,788.6 tok/s):
-env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 16384 --prefill-chunk 2048 --max-tokens 16 --max-ctx 16640
+# 16K Prefill Best (1,813.0 tok/s):
+env $ENV STRATA_MIX_PF_FUSE=1 ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,248046,198,248045,74455,198,248068,248069" --prefill-len 16384 --prefill-chunk 2048 --max-tokens 16 --max-ctx 16640
 ```
 
 ---
@@ -107,7 +107,8 @@ env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "24
 | **Wave 5D** | `bf11261c9` | **`132.72`** | `94.88` | HC 260-block tail fix + 4-col `hc_up` + CurveK `K=4` audit |
 | Wave 6E | `2073fd823` | `132.44` | `95.02` | `moe_dedup` `CHUNK_ROWS=16` (`C=1,2`, 1/2 warmup) + Win11 `VEC2`/`PERMLANE` (`ΔKLD=0`) |
 | Wave 7A | `6a0f7bc28` | **`136.15`** | `95.88` | Bit-exact dense projection fusion (`STRATA_MIX_FUSE_DENSE_PROJ=1`, `-90` launches/rnd, `ΔKLD=0`) |
-| **Wave 7B–7C** | `HEAD` | `135.44` | **`97.41`** | `moe_dedup<MAX_C>` VGPR `145→112` (+1.6% JA) + MoE prefill WMMA VGPR `230→191` (`ΔKLD=0`) |
+| Wave 7B–7C | `e2d843df3` | `135.44` | `97.41` | `moe_dedup<MAX_C>` VGPR `145→112` (+1.6% JA) + MoE prefill WMMA VGPR `230→191` (`ΔKLD=0`) |
+| **Wave 8A–8B + St2** | `HEAD` | **`144.32`** | **`102.73`** | RDNA 3 DPP (`+3.9%`), `moe_dedup_down` W2 (`+4.6%`), `MICRO_FUSE` (`-70` launches), `FRSPEC=48k-ja` (`+2.1%` JA, `ΔKLD=0`, `SPILL=0`) |
 
 ### Prefill & Long-Context Needle Timeline (`0-SSD PASS`)
 | Wave | Commit | 16K (`tok/s`) | 32K + Needle | 96K + Needle | 192K + Needle |
@@ -116,7 +117,8 @@ env $ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --ids "24
 | Wave 5A | `12c4bf62a` | `926.2` | `891.7` (3/3, dec `97.4`) | `700.1` (3/3, dec `63.2`) | — |
 | Wave 5C | `8b552efb5` | `1,576.7` | `1,305.9` (3/3, dec `105.8`) | `846.8` (3/3, dec `66.5`) | — |
 | Wave 5E | `bf11261c9` | `1,666.4` | `1,572.2` (3/3, dec `103.9`) | **`1,096.6`** (3/3, dec **`93.45`**) | **`465.4`** (3/3, dec `34.89`) |
-| **Wave 7C** | `HEAD` | **`1,788.6`** | **`1,707.8`** (3/3, dec **`115.66`**) | — | — |
+| Wave 7C | `e2d843df3` | `1,788.6` | **`1,707.8`** (3/3, dec **`115.66`**) | — | — |
+| **Wave 9A + St1-1** | `HEAD` | **`1,813.0`** | — | **`1,559.3`** (`--kv int8`, `100%` VRAM, `+42.2%`) | — |
 
 ---
 
