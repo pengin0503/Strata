@@ -1,0 +1,527 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace strata {
+namespace mix {
+
+struct TokenCandidate {
+    int32_t id = -1;
+    float logit = 0.0f;
+    float prob = 0.0f;
+};
+
+struct SamplerConfig {
+    float temperature = 0.6f;
+    int top_k = 256;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float repeat_penalty = 1.0f;
+    int repeat_last_n = 64;
+    float dry_multiplier = 0.0f;
+    float dry_base = 1.75f;
+    int dry_allowed_length = 2;
+    int dry_penalty_last_n = 256;
+    std::vector<int32_t> dry_sequence_breakers{};
+
+    static SamplerConfig exact_greedy() {
+        SamplerConfig cfg;
+        cfg.temperature = 0.0f;
+        cfg.top_k = 1;
+        cfg.top_p = 1.0f;
+        cfg.min_p = 0.0f;
+        cfg.repeat_penalty = 1.0f;
+        cfg.dry_multiplier = 0.0f;
+        return cfg;
+    }
+
+    static SamplerConfig code_json() {
+        SamplerConfig cfg;
+        cfg.temperature = 0.2f;
+        cfg.top_k = 256;
+        cfg.top_p = 1.0f;
+        cfg.min_p = 0.05f;
+        cfg.repeat_penalty = 1.00f;
+        cfg.dry_multiplier = 0.0f;
+        return cfg;
+    }
+
+    static SamplerConfig ja_chat() {
+        SamplerConfig cfg;
+        cfg.temperature = 0.6f;
+        cfg.top_k = 256;
+        cfg.top_p = 1.0f;
+        cfg.min_p = 0.05f;
+        cfg.repeat_penalty = 1.05f;
+        cfg.dry_multiplier = 0.0f;
+        return cfg;
+    }
+
+    static SamplerConfig think_reasoning() {
+        SamplerConfig cfg;
+        cfg.temperature = 0.6f;
+        cfg.top_k = 256;
+        cfg.top_p = 0.95f;
+        cfg.min_p = 0.03f;
+        cfg.repeat_penalty = 1.0f;
+        cfg.dry_multiplier = 0.0f;
+        return cfg;
+    }
+};
+
+namespace presets {
+
+inline SamplerConfig exact_greedy() { return SamplerConfig::exact_greedy(); }
+inline SamplerConfig code_json() { return SamplerConfig::code_json(); }
+inline SamplerConfig ja_chat() { return SamplerConfig::ja_chat(); }
+inline SamplerConfig think_reasoning() { return SamplerConfig::think_reasoning(); }
+
+}  // namespace presets
+
+struct SpeculativeResult {
+    std::vector<int32_t> tokens{};
+    int num_accepted = 0;
+    bool all_accepted = false;
+    int rejected_index = -1;
+};
+
+class LosslessSampler {
+public:
+    static void apply_repeat_penalty(
+        std::vector<float>& logits,
+        const std::vector<int32_t>& history,
+        float repeat_penalty,
+        int repeat_last_n = 64) {
+        if (logits.empty() || history.empty() || repeat_penalty == 1.0f) {
+            return;
+        }
+        const size_t vocab_size = logits.size();
+        const size_t start = (repeat_last_n > 0 && history.size() > static_cast<size_t>(repeat_last_n))
+                                 ? (history.size() - static_cast<size_t>(repeat_last_n))
+                                 : 0;
+        std::unordered_set<int32_t> seen;
+        seen.reserve(history.size() - start);
+        for (size_t i = start; i < history.size(); ++i) {
+            const int32_t tid = history[i];
+            if (tid >= 0 && static_cast<size_t>(tid) < vocab_size) {
+                seen.insert(tid);
+            }
+        }
+        for (int32_t tid : seen) {
+            float& score = logits[static_cast<size_t>(tid)];
+            if (score > 0.0f) {
+                score /= repeat_penalty;
+            } else {
+                score *= repeat_penalty;
+            }
+        }
+    }
+
+    static void apply_dry_penalty(
+        std::vector<float>& logits,
+        const std::vector<int32_t>& history,
+        float dry_multiplier,
+        float dry_base = 1.75f,
+        int dry_allowed_length = 2,
+        int dry_penalty_last_n = 256,
+        const std::vector<int32_t>& sequence_breakers = {}) {
+        if (logits.empty() || dry_multiplier <= 0.0f || history.size() < 2) {
+            return;
+        }
+        const size_t vocab_size = logits.size();
+        const size_t window_start =
+            (dry_penalty_last_n > 0 && history.size() > static_cast<size_t>(dry_penalty_last_n))
+                ? (history.size() - static_cast<size_t>(dry_penalty_last_n))
+                : 0;
+        const size_t end_idx = history.size() - 1;
+        const int32_t last_token = history[end_idx];
+
+        std::unordered_set<int32_t> breakers(sequence_breakers.begin(), sequence_breakers.end());
+        if (breakers.find(last_token) != breakers.end()) {
+            return;
+        }
+
+        std::unordered_map<int32_t, int> max_match_len;
+        for (size_t idx = window_start; idx < end_idx; ++idx) {
+            if (history[idx] != last_token) {
+                continue;
+            }
+            const int32_t next_tok = history[idx + 1];
+            if (next_tok < 0 || static_cast<size_t>(next_tok) >= vocab_size) {
+                continue;
+            }
+            if (breakers.find(next_tok) != breakers.end()) {
+                continue;
+            }
+
+            int match_len = 1;
+            size_t back_a = idx;
+            size_t back_b = end_idx;
+            while (back_a > window_start && back_b > window_start) {
+                --back_a;
+                --back_b;
+                if (history[back_a] != history[back_b]) {
+                    break;
+                }
+                if (breakers.find(history[back_a]) != breakers.end()) {
+                    break;
+                }
+                ++match_len;
+            }
+
+            if (match_len >= dry_allowed_length) {
+                auto it = max_match_len.find(next_tok);
+                if (it == max_match_len.end() || match_len > it->second) {
+                    max_match_len[next_tok] = match_len;
+                }
+            }
+        }
+
+        for (const auto& kv : max_match_len) {
+            const int32_t tid = kv.first;
+            const int exponent = kv.second - dry_allowed_length;
+            const float penalty =
+                dry_multiplier * std::pow(dry_base, static_cast<float>(exponent));
+            logits[static_cast<size_t>(tid)] -= penalty;
+        }
+    }
+
+    static std::vector<TokenCandidate> compute_candidates(
+        const std::vector<float>& raw_logits,
+        const std::vector<int32_t>& history,
+        const SamplerConfig& config) {
+        if (raw_logits.empty()) {
+            throw std::invalid_argument("raw_logits must not be empty");
+        }
+
+        std::vector<float> logits = raw_logits;
+        apply_repeat_penalty(logits, history, config.repeat_penalty, config.repeat_last_n);
+        apply_dry_penalty(
+            logits,
+            history,
+            config.dry_multiplier,
+            config.dry_base,
+            config.dry_allowed_length,
+            config.dry_penalty_last_n,
+            config.dry_sequence_breakers);
+
+        const size_t vocab_size = logits.size();
+
+        if (config.temperature <= 0.0f) {
+            int32_t best_id = 0;
+            float best_logit = logits[0];
+            for (size_t i = 1; i < vocab_size; ++i) {
+                if (logits[i] > best_logit) {
+                    best_logit = logits[i];
+                    best_id = static_cast<int32_t>(i);
+                }
+            }
+            return {TokenCandidate{best_id, best_logit, 1.0f}};
+        }
+
+        std::vector<TokenCandidate> candidates;
+        candidates.reserve(vocab_size);
+        for (size_t i = 0; i < vocab_size; ++i) {
+            candidates.push_back(TokenCandidate{static_cast<int32_t>(i), logits[i], 0.0f});
+        }
+
+        auto cmp_desc = [](const TokenCandidate& a, const TokenCandidate& b) {
+            if (a.logit != b.logit) {
+                return a.logit > b.logit;
+            }
+            return a.id < b.id;
+        };
+
+        if (config.top_k > 0 && static_cast<size_t>(config.top_k) < candidates.size()) {
+            const size_t k = static_cast<size_t>(config.top_k);
+            std::nth_element(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(k), candidates.end(), cmp_desc);
+            candidates.resize(k);
+        }
+        std::sort(candidates.begin(), candidates.end(), cmp_desc);
+
+        // Temperature-scaled numerically stable softmax.
+        const double max_logit = static_cast<double>(candidates[0].logit);
+        const double inv_temp = 1.0 / static_cast<double>(config.temperature);
+        std::vector<double> probs_d(candidates.size(), 0.0);
+        double sum_exp = 0.0;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const double val = std::exp((static_cast<double>(candidates[i].logit) - max_logit) * inv_temp);
+            probs_d[i] = val;
+            sum_exp += val;
+        }
+        if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) {
+            candidates.resize(1);
+            candidates[0].prob = 1.0f;
+            return candidates;
+        }
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            probs_d[i] /= sum_exp;
+        }
+
+        // Min-P filtering (relative to top probability).
+        if (config.min_p > 0.0f) {
+            const double threshold = probs_d[0] * static_cast<double>(config.min_p);
+            size_t keep = 1;
+            while (keep < candidates.size() && probs_d[keep] >= threshold) {
+                ++keep;
+            }
+            if (keep < candidates.size()) {
+                candidates.resize(keep);
+                probs_d.resize(keep);
+                double norm = 0.0;
+                for (double p : probs_d) {
+                    norm += p;
+                }
+                for (double& p : probs_d) {
+                    p /= norm;
+                }
+            }
+        }
+
+        // Top-P (nucleus) truncation.
+        if (config.top_p > 0.0f && config.top_p < 1.0f) {
+            double cumsum = 0.0;
+            size_t keep = 0;
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                cumsum += probs_d[i];
+                keep = i + 1;
+                if (cumsum >= static_cast<double>(config.top_p)) {
+                    break;
+                }
+            }
+            if (keep < candidates.size()) {
+                candidates.resize(keep);
+                probs_d.resize(keep);
+                double norm = 0.0;
+                for (double p : probs_d) {
+                    norm += p;
+                }
+                for (double& p : probs_d) {
+                    p /= norm;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            candidates[i].prob = static_cast<float>(probs_d[i]);
+        }
+        return candidates;
+    }
+
+    static std::vector<float> compute_dense_probs(
+        const std::vector<float>& raw_logits,
+        const std::vector<int32_t>& history,
+        const SamplerConfig& config) {
+        std::vector<float> dense(raw_logits.size(), 0.0f);
+        const auto candidates = compute_candidates(raw_logits, history, config);
+        for (const auto& c : candidates) {
+            dense[static_cast<size_t>(c.id)] = c.prob;
+        }
+        return dense;
+    }
+
+    template <typename Rng>
+    static int32_t sample_from_candidates(const std::vector<TokenCandidate>& candidates, Rng& rng) {
+        if (candidates.empty()) {
+            throw std::invalid_argument("candidates must not be empty");
+        }
+        if (candidates.size() == 1) {
+            return candidates[0].id;
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double u = uni(rng);
+        double cumsum = 0.0;
+        for (const auto& c : candidates) {
+            cumsum += static_cast<double>(c.prob);
+            if (u < cumsum) {
+                return c.id;
+            }
+        }
+        return candidates.back().id;
+    }
+
+    template <typename Rng>
+    static int32_t sample_categorical(const std::vector<float>& probs, Rng& rng) {
+        if (probs.empty()) {
+            throw std::invalid_argument("probs must not be empty");
+        }
+        double total = 0.0;
+        for (float p : probs) {
+            if (p > 0.0f) {
+                total += static_cast<double>(p);
+            }
+        }
+        if (total <= 0.0) {
+            throw std::invalid_argument("probs must have positive total mass");
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double target = uni(rng) * total;
+        double cumsum = 0.0;
+        int32_t last_positive = 0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] > 0.0f) {
+                last_positive = static_cast<int32_t>(i);
+                cumsum += static_cast<double>(probs[i]);
+                if (target < cumsum) {
+                    return static_cast<int32_t>(i);
+                }
+            }
+        }
+        return last_positive;
+    }
+
+    template <typename Rng>
+    static int32_t sample(
+        const std::vector<float>& raw_logits,
+        const std::vector<int32_t>& history,
+        const SamplerConfig& config,
+        Rng& rng) {
+        const auto candidates = compute_candidates(raw_logits, history, config);
+        return sample_from_candidates(candidates, rng);
+    }
+
+    template <typename Rng>
+    static int32_t sample_residual(
+        const std::vector<float>& target_p,
+        const std::vector<float>& draft_q,
+        Rng& rng) {
+        if (target_p.size() != draft_q.size() || target_p.empty()) {
+            throw std::invalid_argument("target_p and draft_q must have equal non-zero size");
+        }
+        std::vector<double> residual(target_p.size(), 0.0);
+        double sum = 0.0;
+        for (size_t i = 0; i < target_p.size(); ++i) {
+            const double diff = static_cast<double>(target_p[i]) - static_cast<double>(draft_q[i]);
+            if (diff > 0.0) {
+                residual[i] = diff;
+                sum += diff;
+            }
+        }
+        if (sum <= 0.0) {
+            return sample_categorical(target_p, rng);
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double u = uni(rng) * sum;
+        double cumsum = 0.0;
+        int32_t last_positive = 0;
+        for (size_t i = 0; i < residual.size(); ++i) {
+            if (residual[i] > 0.0) {
+                last_positive = static_cast<int32_t>(i);
+                cumsum += residual[i];
+                if (u < cumsum) {
+                    return static_cast<int32_t>(i);
+                }
+            }
+        }
+        return last_positive;
+    }
+
+    // Exact Lossless Speculative Rejection Sampling for T > 0 + MTP (--spec K).
+    // draft_tokens: length K
+    // draft_probs:  length K, each vector of size V (normalized draft distribution q_i)
+    // target_probs: length K + 1, each vector of size V (normalized target distribution p_i; p_K is bonus)
+    template <typename Rng>
+    static SpeculativeResult speculative_verify_probs(
+        const std::vector<int32_t>& draft_tokens,
+        const std::vector<std::vector<float>>& draft_probs,
+        const std::vector<std::vector<float>>& target_probs,
+        Rng& rng) {
+        const size_t K = draft_tokens.size();
+        if (draft_probs.size() != K) {
+            throw std::invalid_argument("draft_probs.size() must equal draft_tokens.size()");
+        }
+        if (target_probs.size() != K + 1) {
+            throw std::invalid_argument("target_probs.size() must equal draft_tokens.size() + 1");
+        }
+
+        SpeculativeResult result;
+        result.tokens.reserve(K + 1);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+        for (size_t i = 0; i < K; ++i) {
+            const int32_t x_i = draft_tokens[i];
+            const auto& q_i = draft_probs[i];
+            const auto& p_i = target_probs[i];
+            if (q_i.size() != p_i.size() || q_i.empty()) {
+                throw std::invalid_argument("Mismatched or empty vocab size in speculative verification");
+            }
+            if (x_i < 0 || static_cast<size_t>(x_i) >= q_i.size()) {
+                throw std::out_of_range("Draft token index out of range");
+            }
+
+            const double px = static_cast<double>(p_i[static_cast<size_t>(x_i)]);
+            const double qx = static_cast<double>(q_i[static_cast<size_t>(x_i)]);
+
+            double accept_prob = 0.0;
+            if (qx <= 0.0) {
+                accept_prob = (px > 0.0) ? 1.0 : 0.0;
+            } else {
+                accept_prob = std::min(1.0, px / qx);
+            }
+
+            const double u = uni(rng);
+            if (u <= accept_prob) {
+                result.tokens.push_back(x_i);
+                ++result.num_accepted;
+            } else {
+                const int32_t resampled = sample_residual(p_i, q_i, rng);
+                result.tokens.push_back(resampled);
+                result.all_accepted = false;
+                result.rejected_index = static_cast<int>(i);
+                return result;
+            }
+        }
+
+        // All K draft tokens accepted: sample bonus token from p_{K+1} (index K).
+        const int32_t bonus = sample_categorical(target_probs[K], rng);
+        result.tokens.push_back(bonus);
+        result.all_accepted = true;
+        result.rejected_index = -1;
+        return result;
+    }
+
+    // Convenience logits-level speculative verification using the same sampler pipeline.
+    template <typename Rng>
+    static SpeculativeResult speculative_verify_logits(
+        const std::vector<int32_t>& draft_tokens,
+        const std::vector<std::vector<float>>& draft_logits,
+        const std::vector<std::vector<float>>& target_logits,
+        const std::vector<int32_t>& base_history,
+        const SamplerConfig& config,
+        Rng& rng) {
+        const size_t K = draft_tokens.size();
+        if (draft_logits.size() != K) {
+            throw std::invalid_argument("draft_logits.size() must equal draft_tokens.size()");
+        }
+        if (target_logits.size() != K + 1) {
+            throw std::invalid_argument("target_logits.size() must equal draft_tokens.size() + 1");
+        }
+
+        std::vector<std::vector<float>> draft_probs(K);
+        std::vector<std::vector<float>> target_probs(K + 1);
+        std::vector<int32_t> running_history = base_history;
+        running_history.reserve(base_history.size() + K);
+
+        for (size_t i = 0; i < K; ++i) {
+            draft_probs[i] = compute_dense_probs(draft_logits[i], running_history, config);
+            target_probs[i] = compute_dense_probs(target_logits[i], running_history, config);
+            running_history.push_back(draft_tokens[i]);
+        }
+        target_probs[K] = compute_dense_probs(target_logits[K], running_history, config);
+
+        return speculative_verify_probs(draft_tokens, draft_probs, target_probs, rng);
+    }
+};
+
+}  // namespace mix
+}  // namespace strata

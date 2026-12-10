@@ -1,0 +1,561 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace strata::mix {
+
+using TokenId = int32_t;
+
+// -----------------------------------------------------------------------------
+// (a) SuffixV3Drafter
+// Zero-draft-cost prompt + generation history suffix matcher.
+// Finds the longest matching suffix (min_match_len >= 3) in the token history
+// and proposes up to K continuation tokens in O(1) amortized / O(N) worst-case
+// host time.
+// -----------------------------------------------------------------------------
+class SuffixV3Drafter {
+ public:
+  static constexpr std::size_t kAbsoluteMinMatchLen = 3;
+  static constexpr std::size_t kDefaultMaxMatchLen = 32;
+  static constexpr std::size_t kDefaultMaxDraftLen = 3;
+  static constexpr std::size_t kDefaultBucketCap = 64;
+
+  struct Config {
+    std::size_t min_match_len = kAbsoluteMinMatchLen;
+    std::size_t max_match_len = kDefaultMaxMatchLen;
+    std::size_t max_draft_len = kDefaultMaxDraftLen;
+    std::size_t bucket_cap = kDefaultBucketCap;
+  };
+
+  struct MatchResult {
+    bool matched = false;
+    std::size_t match_len = 0;
+    std::size_t match_end_pos = 0;  // Inclusive end index of matched suffix in history
+    std::vector<TokenId> draft_tokens{};
+  };
+
+  SuffixV3Drafter() : SuffixV3Drafter(Config{}) {}
+
+  explicit SuffixV3Drafter(Config config) : config_(sanitize_config(config)) {}
+
+  void reset() {
+    history_.clear();
+    ngram_index_.clear();
+  }
+
+  void reserve(std::size_t capacity) { history_.reserve(capacity); }
+
+  void append_token(TokenId token) {
+    const std::size_t pos = history_.size();
+    history_.push_back(token);
+    if (history_.size() >= config_.min_match_len) {
+      const uint64_t key = hash_suffix_ending_at(pos);
+      auto& bucket = ngram_index_[key];
+      bucket.push_back(pos);
+      if (config_.bucket_cap > 0 && bucket.size() > config_.bucket_cap) {
+        bucket.erase(bucket.begin());
+      }
+    }
+  }
+
+  void append_tokens(const TokenId* tokens, std::size_t count) {
+    if (tokens == nullptr || count == 0) {
+      return;
+    }
+    history_.reserve(history_.size() + count);
+    for (std::size_t i = 0; i < count; ++i) {
+      append_token(tokens[i]);
+    }
+  }
+
+  void append_tokens(const std::vector<TokenId>& tokens) {
+    append_tokens(tokens.data(), tokens.size());
+  }
+
+  std::size_t history_size() const noexcept { return history_.size(); }
+
+  const std::vector<TokenId>& history() const noexcept { return history_; }
+
+  const Config& config() const noexcept { return config_; }
+
+  // Proposes up to max_k continuation tokens from the longest matching
+  // historical suffix. Ties in match length break in favor of the most recent
+  // occurrence in history.
+  MatchResult propose(std::size_t max_k) const {
+    MatchResult result;
+    const std::size_t n = history_.size();
+    if (max_k == 0 || n <= config_.min_match_len) {
+      return result;
+    }
+
+    const std::size_t query_end = n - 1;
+    const uint64_t key = hash_suffix_ending_at(query_end);
+    const auto it = ngram_index_.find(key);
+    if (it == ngram_index_.end()) {
+      return result;
+    }
+
+    const auto& candidates = it->second;
+    std::size_t best_len = 0;
+    std::size_t best_end = 0;
+    bool found = false;
+
+    // Iterate newest -> oldest so ties automatically favor the most recent match.
+    for (std::size_t idx = candidates.size(); idx > 0; --idx) {
+      const std::size_t cand_end = candidates[idx - 1];
+      if (cand_end >= query_end) {
+        continue;  // Must have at least 1 continuation token after cand_end.
+      }
+      if (cand_end + 1 < config_.min_match_len) {
+        continue;
+      }
+
+      // Verify exact min_match_len tail first (guards against hash collisions).
+      bool min_ok = true;
+      for (std::size_t offset = 0; offset < config_.min_match_len; ++offset) {
+        if (history_[cand_end - offset] != history_[query_end - offset]) {
+          min_ok = false;
+          break;
+        }
+      }
+      if (!min_ok) {
+        continue;
+      }
+
+      // Extend backward up to max_match_len.
+      const std::size_t max_possible = std::min(
+          config_.max_match_len, std::min(cand_end + 1, query_end + 1));
+      std::size_t matched_len = config_.min_match_len;
+      while (matched_len < max_possible &&
+             history_[cand_end - matched_len] ==
+                 history_[query_end - matched_len]) {
+        ++matched_len;
+      }
+
+      if (!found || matched_len > best_len) {
+        found = true;
+        best_len = matched_len;
+        best_end = cand_end;
+        if (best_len == config_.max_match_len) {
+          break;  // Longest possible match and most recent candidate.
+        }
+      }
+    }
+
+    if (!found) {
+      return result;
+    }
+
+    const std::size_t avail_after = query_end - best_end;
+    const std::size_t draft_count = std::min(max_k, avail_after);
+    if (draft_count == 0) {
+      return result;
+    }
+
+    result.matched = true;
+    result.match_len = best_len;
+    result.match_end_pos = best_end;
+    result.draft_tokens.reserve(draft_count);
+    for (std::size_t i = 1; i <= draft_count; ++i) {
+      result.draft_tokens.push_back(history_[best_end + i]);
+    }
+    return result;
+  }
+
+  MatchResult propose() const { return propose(config_.max_draft_len); }
+
+ private:
+  static Config sanitize_config(Config cfg) noexcept {
+    if (cfg.min_match_len < kAbsoluteMinMatchLen) {
+      cfg.min_match_len = kAbsoluteMinMatchLen;
+    }
+    if (cfg.max_match_len < cfg.min_match_len) {
+      cfg.max_match_len = cfg.min_match_len;
+    }
+    return cfg;
+  }
+
+  uint64_t hash_suffix_ending_at(std::size_t end_pos) const noexcept {
+    // 64-bit FNV-1a over the min_match_len tokens ending at end_pos.
+    uint64_t h = 14695981039346656037ULL;
+    const std::size_t start = end_pos + 1 - config_.min_match_len;
+    for (std::size_t i = start; i <= end_pos; ++i) {
+      uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(history_[i]));
+      h ^= v;
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
+  Config config_;
+  std::vector<TokenId> history_;
+  std::unordered_map<uint64_t, std::vector<std::size_t>> ngram_index_;
+};
+
+// -----------------------------------------------------------------------------
+// (b) CompositeDrafterPolicy
+// Implements TRACK6_COMPOSITE_DRAFTER_MATH.md and
+// EXACT_PROFILE_AND_COMPOSITE_DRAFTER_EXT.md:
+//   - E[tau(K, alpha)] = (1 - alpha^(K+1)) / (1 - alpha)  (clean alpha -> 1)
+//   - net_speedup(K, alpha, c_draft, c_verify) = E[tau(K, alpha)] / (c_draft + c_verify)
+//   - Per-drafter EMA alpha_hat for {SuffixV3, MTP, DFlash2}
+//   - Explicitly rejects Tree-Verify (kAllowTreeVerify = false) due to
+//     30-layer GDN 61.4 MiB recurrent state.
+//   - Dynamically selects best (drafter, K in 0..3) per step, degrading K
+//     automatically when high-entropy (e.g., JA) text lowers alpha_hat below
+//     break-even.
+// -----------------------------------------------------------------------------
+enum class DrafterKind : uint8_t {
+  None = 0,      // K = 0 standard autoregressive decode (no speculation)
+  SuffixV3 = 1,  // Zero-draft-cost prompt + generation history suffix matcher
+  MTP = 2,       // Multi-Token Prediction head
+  DFlash2 = 3,   // DFlash2 lightweight block drafter
+};
+
+inline constexpr std::string_view drafter_name(DrafterKind kind) noexcept {
+  switch (kind) {
+    case DrafterKind::None:
+      return "None";
+    case DrafterKind::SuffixV3:
+      return "SuffixV3";
+    case DrafterKind::MTP:
+      return "MTP";
+    case DrafterKind::DFlash2:
+      return "DFlash2";
+  }
+  return "Unknown";
+}
+
+class CompositeDrafterPolicy {
+ public:
+  // Tree-Verify is explicitly disabled because cloning/rolling back the
+  // 30-layer GDN recurrent state (61.4 MiB) across tree branches destroys
+  // decode bandwidth headroom.
+  static constexpr bool kAllowTreeVerify = false;
+  static constexpr int kGdnLayerCount = 30;
+  static constexpr double kGdnRecurrentStateMiB = 61.4;
+
+  static constexpr int kMinDraftLen = 0;
+  static constexpr int kMaxDraftLen = 3;
+  static constexpr std::size_t kNumActiveDrafters = 3;  // SuffixV3, MTP, DFlash2
+
+  struct Config {
+    // Normalized target-model verify cost for K = 0, 1, 2, 3 draft tokens
+    // (K = 0 is 1.00 = single-token autoregressive decode baseline).
+    std::array<double, 4> verify_cost = {1.00, 1.10, 1.22, 1.36};
+
+    // Normalized draft cost for K = 0, 1, 2, 3 per drafter.
+    // SuffixV3 is host-side O(1)/O(N) lookup -> zero GPU draft cost.
+    std::array<double, 4> suffix_v3_draft_cost = {0.00, 0.00, 0.00, 0.00};
+    std::array<double, 4> mtp_draft_cost = {0.00, 0.05, 0.10, 0.15};
+    std::array<double, 4> dflash2_draft_cost = {0.00, 0.12, 0.15, 0.18};
+
+    // Per-drafter EMA smoothing factor beta in (0, 1].
+    double ema_beta = 0.20;
+
+    // Initial alpha_hat priors for {SuffixV3, MTP, DFlash2}.
+    double init_alpha_suffix_v3 = 0.80;
+    double init_alpha_mtp = 0.65;
+    double init_alpha_dflash2 = 0.70;
+
+    // Minimum net_speedup required to speculate instead of K=0 baseline (1.0).
+    double min_speedup_to_speculate = 1.00;
+
+    // Runtime guard: must remain false; enabling throws std::invalid_argument.
+    bool enable_tree_verify = false;
+  };
+
+  struct DrafterStats {
+    double alpha_hat = 0.0;
+    uint64_t updates = 0;
+    uint64_t total_proposed = 0;
+    uint64_t total_accepted = 0;
+  };
+
+  struct StepContext {
+    int suffix_available_k = 0;  // Number of continuation tokens proposed by SuffixV3 (0..3)
+    bool mtp_available = true;
+    bool dflash2_available = true;
+    int max_k = kMaxDraftLen;
+  };
+
+  struct Decision {
+    DrafterKind drafter = DrafterKind::None;
+    int k = 0;
+    double alpha_hat = 0.0;
+    double expected_tokens = 1.0;
+    double draft_cost = 0.0;
+    double verify_cost = 1.0;
+    double net_speedup = 1.0;
+    bool tree_verify_allowed = kAllowTreeVerify;
+  };
+
+  CompositeDrafterPolicy() : CompositeDrafterPolicy(Config{}) {}
+
+  explicit CompositeDrafterPolicy(Config config) : config_(config) {
+    if (config_.enable_tree_verify) {
+      throw std::invalid_argument(
+          "Tree-Verify is explicitly disallowed (kAllowTreeVerify == false) "
+          "due to 30-layer GDN 61.4 MiB recurrent state.");
+    }
+    if (config_.ema_beta <= 0.0 || config_.ema_beta > 1.0) {
+      throw std::invalid_argument("ema_beta must be in (0, 1].");
+    }
+    reset();
+  }
+
+  static constexpr bool allows_tree_verify() noexcept {
+    return kAllowTreeVerify;
+  }
+
+  // Exact geometric expectation of accepted tokens per step:
+  //   E[tau(K, alpha)] = (1 - alpha^(K+1)) / (1 - alpha)
+  // Handles alpha -> 1 cleanly without 0/0 cancellation.
+  static double expected_accepted_tokens(int K, double alpha) noexcept {
+    if (K <= 0) {
+      return 1.0;
+    }
+    const double a = clamp_alpha(alpha);
+    const double one_minus_a = 1.0 - a;
+    if (one_minus_a < 1e-7) {
+      // Direct geometric series evaluation: sum_{i=0}^{K} alpha^i.
+      // Exact to machine precision as alpha -> 1 (gives K + 1 at alpha == 1).
+      double sum = 1.0;
+      double term = 1.0;
+      for (int i = 1; i <= K; ++i) {
+        term *= a;
+        sum += term;
+      }
+      return sum;
+    }
+    return (1.0 - std::pow(a, static_cast<double>(K + 1))) / one_minus_a;
+  }
+
+  // Net speedup relative to single-token autoregressive decode:
+  //   net_speedup(K, alpha, c_draft, c_verify) = E[tau(K, alpha)] / (c_draft + c_verify)
+  static double net_speedup(int K,
+                            double alpha,
+                            double c_draft,
+                            double c_verify) noexcept {
+    const double total_cost = c_draft + c_verify;
+    if (total_cost <= 0.0) {
+      return 0.0;
+    }
+    return expected_accepted_tokens(K, alpha) / total_cost;
+  }
+
+  void reset() noexcept {
+    stats_[drafter_index(DrafterKind::SuffixV3)] = {
+        clamp_alpha(config_.init_alpha_suffix_v3), 0, 0, 0};
+    stats_[drafter_index(DrafterKind::MTP)] = {
+        clamp_alpha(config_.init_alpha_mtp), 0, 0, 0};
+    stats_[drafter_index(DrafterKind::DFlash2)] = {
+        clamp_alpha(config_.init_alpha_dflash2), 0, 0, 0};
+  }
+
+  const Config& config() const noexcept { return config_; }
+
+  double alpha_hat(DrafterKind drafter) const noexcept {
+    if (drafter == DrafterKind::None) {
+      return 0.0;
+    }
+    return stats_[drafter_index(drafter)].alpha_hat;
+  }
+
+  const DrafterStats& stats(DrafterKind drafter) const {
+    if (drafter == DrafterKind::None) {
+      throw std::invalid_argument("DrafterKind::None has no EMA stats.");
+    }
+    return stats_[drafter_index(drafter)];
+  }
+
+  void set_alpha_hat(DrafterKind drafter, double alpha) noexcept {
+    if (drafter == DrafterKind::None) {
+      return;
+    }
+    stats_[drafter_index(drafter)].alpha_hat = clamp_alpha(alpha);
+  }
+
+  // Updates EMA alpha_hat from an observed step acceptance rate in [0, 1].
+  void record_alpha(DrafterKind drafter, double observed_alpha) noexcept {
+    if (drafter == DrafterKind::None) {
+      return;
+    }
+    auto& st = stats_[drafter_index(drafter)];
+    const double obs = clamp_alpha(observed_alpha);
+    st.alpha_hat =
+        (1.0 - config_.ema_beta) * st.alpha_hat + config_.ema_beta * obs;
+    ++st.updates;
+  }
+
+  // Updates EMA alpha_hat from (proposed_k, accepted_draft_tokens).
+  // accepted_draft_tokens is the number of draft tokens accepted in [0, proposed_k].
+  void record_observation(DrafterKind drafter,
+                          int proposed_k,
+                          int accepted_draft_tokens) noexcept {
+    if (drafter == DrafterKind::None || proposed_k <= 0) {
+      return;
+    }
+    const int clamped_acc = std::clamp(accepted_draft_tokens, 0, proposed_k);
+    const double obs_alpha =
+        static_cast<double>(clamped_acc) / static_cast<double>(proposed_k);
+    auto& st = stats_[drafter_index(drafter)];
+    st.total_proposed += static_cast<uint64_t>(proposed_k);
+    st.total_accepted += static_cast<uint64_t>(clamped_acc);
+    record_alpha(drafter, obs_alpha);
+  }
+
+  double draft_cost(DrafterKind drafter, int K) const noexcept {
+    const std::size_t idx = static_cast<std::size_t>(std::clamp(K, 0, kMaxDraftLen));
+    switch (drafter) {
+      case DrafterKind::None:
+        return 0.0;
+      case DrafterKind::SuffixV3:
+        return config_.suffix_v3_draft_cost[idx];
+      case DrafterKind::MTP:
+        return config_.mtp_draft_cost[idx];
+      case DrafterKind::DFlash2:
+        return config_.dflash2_draft_cost[idx];
+    }
+    return 0.0;
+  }
+
+  double verify_cost(int K) const noexcept {
+    const std::size_t idx = static_cast<std::size_t>(std::clamp(K, 0, kMaxDraftLen));
+    return config_.verify_cost[idx];
+  }
+
+  // Computes the minimum acceptance rate alpha* in [0, 1] required for
+  // (drafter, K) to reach break-even (net_speedup >= min_speedup_to_speculate).
+  // Returns > 1.0 if break-even is unreachable even at alpha = 1.0.
+  double break_even_alpha(DrafterKind drafter, int K) const noexcept {
+    if (drafter == DrafterKind::None || K <= 0) {
+      return 0.0;
+    }
+    const double c_d = draft_cost(drafter, K);
+    const double c_v = verify_cost(K);
+    const double target_speedup = config_.min_speedup_to_speculate;
+    if (net_speedup(K, 1.0, c_d, c_v) < target_speedup) {
+      return 1.1;  // Unreachable
+    }
+    if (net_speedup(K, 0.0, c_d, c_v) >= target_speedup) {
+      return 0.0;
+    }
+    double lo = 0.0;
+    double hi = 1.0;
+    for (int iter = 0; iter < 60; ++iter) {
+      const double mid = 0.5 * (lo + hi);
+      if (net_speedup(K, mid, c_d, c_v) >= target_speedup) {
+        hi = mid;
+      } else {
+        lo = mid;
+      }
+    }
+    return hi;
+  }
+
+  // Dynamically selects the optimal (drafter, K in 0..3) maximizing net_speedup.
+  // Automatically degrades K (including down to K=0 / DrafterKind::None) when
+  // acceptance rates drop below break-even.
+  Decision select_best(const StepContext& ctx) const noexcept {
+    const int capped_max_k = std::clamp(ctx.max_k, kMinDraftLen, kMaxDraftLen);
+
+    // Baseline: K = 0 (standard autoregressive decode, no speculation).
+    Decision best;
+    best.drafter = DrafterKind::None;
+    best.k = 0;
+    best.alpha_hat = 0.0;
+    best.expected_tokens = 1.0;
+    best.draft_cost = 0.0;
+    best.verify_cost = verify_cost(0);
+    best.net_speedup = net_speedup(0, 0.0, 0.0, best.verify_cost);
+    best.tree_verify_allowed = kAllowTreeVerify;
+
+    double best_score = std::max(best.net_speedup, config_.min_speedup_to_speculate);
+
+    auto evaluate_drafter = [&](DrafterKind kind, int avail_k) {
+      if (avail_k <= 0) {
+        return;
+      }
+      const double a = alpha_hat(kind);
+      const int limit_k = std::min(capped_max_k, avail_k);
+      for (int k = 1; k <= limit_k; ++k) {
+        const double c_d = draft_cost(kind, k);
+        const double c_v = verify_cost(k);
+        const double e_tau = expected_accepted_tokens(k, a);
+        const double sp = net_speedup(k, a, c_d, c_v);
+        if (sp > best_score) {
+          best_score = sp;
+          best.drafter = kind;
+          best.k = k;
+          best.alpha_hat = a;
+          best.expected_tokens = e_tau;
+          best.draft_cost = c_d;
+          best.verify_cost = c_v;
+          best.net_speedup = sp;
+          best.tree_verify_allowed = kAllowTreeVerify;
+        }
+      }
+    };
+
+    evaluate_drafter(DrafterKind::SuffixV3,
+                     std::clamp(ctx.suffix_available_k, 0, capped_max_k));
+    if (ctx.mtp_available) {
+      evaluate_drafter(DrafterKind::MTP, capped_max_k);
+    }
+    if (ctx.dflash2_available) {
+      evaluate_drafter(DrafterKind::DFlash2, capped_max_k);
+    }
+
+    return best;
+  }
+
+  Decision select_best(int suffix_available_k = 0,
+                       bool mtp_available = true,
+                       bool dflash2_available = true) const noexcept {
+    StepContext ctx;
+    ctx.suffix_available_k = suffix_available_k;
+    ctx.mtp_available = mtp_available;
+    ctx.dflash2_available = dflash2_available;
+    ctx.max_k = kMaxDraftLen;
+    return select_best(ctx);
+  }
+
+ private:
+  static double clamp_alpha(double a) noexcept {
+    if (std::isnan(a) || a < 0.0) {
+      return 0.0;
+    }
+    if (a > 1.0) {
+      return 1.0;
+    }
+    return a;
+  }
+
+  static constexpr std::size_t drafter_index(DrafterKind kind) noexcept {
+    switch (kind) {
+      case DrafterKind::SuffixV3:
+        return 0;
+      case DrafterKind::MTP:
+        return 1;
+      case DrafterKind::DFlash2:
+        return 2;
+      case DrafterKind::None:
+        return 0;
+    }
+    return 0;
+  }
+
+  Config config_;
+  std::array<DrafterStats, kNumActiveDrafters> stats_{};
+};
+
+}  // namespace strata::mix
