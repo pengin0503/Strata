@@ -8,11 +8,12 @@ Compiles and executes a C++17 ASan/UBSan test binary against:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
+import unittest
 from pathlib import Path
-
-import pytest
+from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = REPO_ROOT / "engine" / "include"
@@ -431,12 +432,16 @@ int main() {
 """
 
 
-def _compiler_supports_sanitizers() -> bool:
+
+def _compiler_supports_sanitizers(gpp: Optional[str]) -> bool:
+    if not gpp:
+        return False
     with tempfile.TemporaryDirectory() as tmpdir:
-        binary = os.path.join(tmpdir, "san_probe")
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
         proc = subprocess.run(
             [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
@@ -449,78 +454,95 @@ def _compiler_supports_sanitizers() -> bool:
             input="int main() { return 0; }\n",
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             return False
-        run = subprocess.run([binary], capture_output=True, text=True, check=False)
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return run.returncode == 0
 
 
-def _compile_and_run_cpp(extra_flags: list[str], label: str) -> str:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        src_path = Path(tmpdir) / f"test_xestrata_ws_mlock_{label}.cpp"
-        bin_path = Path(tmpdir) / f"test_xestrata_ws_mlock_{label}"
-        src_path.write_text(CPP_TEST_SOURCE, encoding="utf-8")
+class TestXeStrataWorkingSetMlock(unittest.TestCase):
+    def _compile_and_run_cpp(self, extra_flags: list[str], label: str) -> str:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext = ".exe" if os.name == "nt" else ""
+            src_path = Path(tmpdir) / f"test_xestrata_ws_mlock_{label}.cpp"
+            bin_path = Path(tmpdir) / f"test_xestrata_ws_mlock_{label}{ext}"
+            src_path.write_text(CPP_TEST_SOURCE, encoding="utf-8")
 
-        compile_cmd = [
-            "g++",
-            "-std=c++17",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            *extra_flags,
-            f"-I{INCLUDE_DIR}",
-            str(src_path),
-            "-o",
-            str(bin_path),
-        ]
-        comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-        assert comp.returncode == 0, (
-            f"[{label}] g++ compilation failed:\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}"
+            compile_cmd = [
+                gpp,
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *extra_flags,
+                f"-I{INCLUDE_DIR}",
+                str(src_path),
+                "-o",
+                str(bin_path),
+            ]
+            comp = subprocess.run(compile_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(
+                comp.returncode,
+                0,
+                f"[{label}] g++ compilation failed:\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+            )
+            self.assertEqual(
+                comp.stderr.strip(),
+                "",
+                f"[{label}] Expected zero compiler warnings, got:\n{comp.stderr}",
+            )
+
+            run = subprocess.run([str(bin_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(
+                run.returncode,
+                0,
+                f"[{label}] C++ test binary failed (rc={run.returncode}):\n"
+                f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+            )
+            self.assertIn("ALL XESTRATA WORKING-SET & MLOCK TESTS PASSED", run.stdout)
+            return run.stdout
+
+    def test_headers_exist_and_have_platform_guards(self) -> None:
+        self.assertTrue(WORKING_SET_HPP.is_file(), f"Missing {WORKING_SET_HPP}")
+        self.assertTrue(HOST_RANGE_LOCK_HPP.is_file(), f"Missing {HOST_RANGE_LOCK_HPP}")
+
+        ws_text = WORKING_SET_HPP.read_text(encoding="utf-8")
+        self.assertIn("#if defined(_WIN32)", ws_text)
+        self.assertIn("SetProcessWorkingSetSizeEx", ws_text)
+        self.assertIn("VirtualLock", ws_text)
+        self.assertIn("RLIMIT_MEMLOCK", ws_text)
+        self.assertIn("mlock", ws_text)
+        self.assertIn("munlock", ws_text)
+
+        hrl_text = HOST_RANGE_LOCK_HPP.read_text(encoding="utf-8")
+        self.assertIn("struct HostRangeLock", hrl_text)
+        self.assertIn("class DynamicHostRangeLocker", hrl_text)
+        self.assertIn("bool enabled_ = false;", hrl_text)
+
+    def test_cpp17_release_strict_werror(self) -> None:
+        out = self._compile_and_run_cpp([], "release_O2_Werror")
+        self.assertIn("ALL XESTRATA WORKING-SET & MLOCK TESTS PASSED", out)
+
+    def test_cpp17_asan_ubsan(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        if not _compiler_supports_sanitizers(gpp):
+            self.skipTest("ASan/UBSan not supported by host g++")
+        out = self._compile_and_run_cpp(
+            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
+            "asan_ubsan",
         )
-        assert comp.stderr.strip() == "", (
-            f"[{label}] Expected zero compiler warnings, got:\n{comp.stderr}"
-        )
-
-        run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
-        assert run.returncode == 0, (
-            f"[{label}] C++ test binary failed (rc={run.returncode}):\n"
-            f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
-        )
-        assert "ALL XESTRATA WORKING-SET & MLOCK TESTS PASSED" in run.stdout
-        return run.stdout
+        self.assertIn("ALL XESTRATA WORKING-SET & MLOCK TESTS PASSED", out)
 
 
-def test_headers_exist_and_have_platform_guards() -> None:
-    assert WORKING_SET_HPP.is_file(), f"Missing {WORKING_SET_HPP}"
-    assert HOST_RANGE_LOCK_HPP.is_file(), f"Missing {HOST_RANGE_LOCK_HPP}"
-
-    ws_text = WORKING_SET_HPP.read_text(encoding="utf-8")
-    assert "#if defined(_WIN32)" in ws_text
-    assert "SetProcessWorkingSetSizeEx" in ws_text
-    assert "VirtualLock" in ws_text
-    assert "RLIMIT_MEMLOCK" in ws_text
-    assert "mlock" in ws_text
-    assert "munlock" in ws_text
-
-    hrl_text = HOST_RANGE_LOCK_HPP.read_text(encoding="utf-8")
-    assert "struct HostRangeLock" in hrl_text
-    assert "class DynamicHostRangeLocker" in hrl_text
-    assert "bool enabled_ = false;" in hrl_text
-
-
-def test_cpp17_release_strict_werror() -> None:
-    out = _compile_and_run_cpp([], "release_O2_Werror")
-    assert "ALL XESTRATA WORKING-SET & MLOCK TESTS PASSED" in out
-
-
-def test_cpp17_asan_ubsan() -> None:
-    if not _compiler_supports_sanitizers():
-        pytest.skip("g++ on this host does not support -fsanitize=address,undefined")
-    out = _compile_and_run_cpp(
-        ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
-        "asan_ubsan",
-    )
-    assert "ALL XESTRATA WORKING-SET & MLOCK TESTS PASSED" in out
+if __name__ == "__main__":
+    unittest.main()
