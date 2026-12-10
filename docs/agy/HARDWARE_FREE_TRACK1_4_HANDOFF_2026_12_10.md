@@ -62,20 +62,20 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 
 ```bash
 python3 tools/apply_track1_adversarial_hardening.py --repo-root . --dry-run
-HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 tools/VERIFY-ROCM102-OVERLAY-RUNPATH.sh --binary ./build/strata-bench
+HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 bash tools/VERIFY-ROCM102-OVERLAY-RUNPATH.sh --binary ./build/strata-bench
 ```
 
 ### 2. Tier 0 Single-Shot Cumulative `ΔKLD <= 0.01` & Zero-Code A/B Under Launch-Only COMPUTE Profile
 
 ```bash
-tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --card card1 --cores 0-7 --nice -10 -- \
-  tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --out-dir ./artifacts/track1_ab
+bash tools/RUN-WITH-GFX1101-COMPUTE-PROFILE.sh --card card1 --cores 0-7 --nice -10 -- \
+  bash tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --out-dir ./artifacts/track1_ab
 ```
 
 ### 3. Tier 1/2 Isolated `rocprofv3` M10 (PMC) + M13 (`rocpd`) Profiling (`profile_standard` Auto-Restore)
 
 ```bash
-tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --mode both --card card1 --out-dir ./artifacts/rocprofv3_m10_m13 -- \
+bash tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --mode both --card card1 --out-dir ./artifacts/rocprofv3_m10_m13 -- \
   ./build/strata-bench --model /mnt/k-drive/Qwen4-35B-A3B-mix-s.mix --n-predict 128
 ```
 

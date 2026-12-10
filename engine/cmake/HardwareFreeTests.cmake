@@ -1,0 +1,56 @@
+# Hardware-free C++17 unit tests in ../tests/.
+# Opt-in via -DSTRATA_BUILD_HARDWARE_FREE_TESTS=ON so default ROCm/Vulkan builds
+# are completely unaffected.
+
+include_guard(GLOBAL)
+
+option(STRATA_BUILD_HARDWARE_FREE_TESTS "Build hardware-free C++17 unit tests" OFF)
+
+if(STRATA_BUILD_HARDWARE_FREE_TESTS)
+  enable_testing()
+  find_package(Threads REQUIRED)
+
+  get_filename_component(_strata_hf_repo_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+  set(_strata_hf_tests_dir "${_strata_hf_repo_root}/tests")
+
+  set(_strata_hardware_free_tests
+    test_mix_composite_drafter
+    test_mix_longctx_yarn_leansparse
+    test_mix_lossless_sampler
+    test_mix_quality_guards
+    test_mix_serve_session
+    test_mix_track1_4_runtime_facade
+    test_adversarial_cpp_edge_cases
+  )
+
+  foreach(_strata_hf_test IN LISTS _strata_hardware_free_tests)
+    set(_strata_hf_src "${_strata_hf_tests_dir}/${_strata_hf_test}.cpp")
+    if(EXISTS "${_strata_hf_src}" AND NOT TARGET ${_strata_hf_test})
+      add_executable(${_strata_hf_test} "${_strata_hf_src}")
+      target_include_directories(${_strata_hf_test} PRIVATE "${_strata_hf_repo_root}")
+      target_compile_features(${_strata_hf_test} PRIVATE cxx_std_17)
+      set_target_properties(${_strata_hf_test} PROPERTIES CXX_EXTENSIONS OFF)
+      target_compile_definitions(${_strata_hf_test} PRIVATE
+        $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+      )
+      target_compile_options(${_strata_hf_test} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+      )
+      if(STRATA_WERROR)
+        target_compile_options(${_strata_hf_test} PRIVATE
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+        )
+      endif()
+      target_link_libraries(${_strata_hf_test} PRIVATE Threads::Threads)
+      add_test(
+        NAME ${_strata_hf_test}
+        COMMAND ${_strata_hf_test}
+        WORKING_DIRECTORY "${_strata_hf_repo_root}"
+      )
+      set_tests_properties(${_strata_hf_test} PROPERTIES LABELS "hardware_free")
+    endif()
+  endforeach()
+endif()

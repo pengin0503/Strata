@@ -79,6 +79,8 @@ export function ReasoningBlock({
             thinkingText={text}
             thinkingTokens={estThinkTokens}
             elapsedMs={elapsedMs}
+            prefillTokS={message.promptTps ?? null}
+            decodeTokS={message.tps ?? null}
             truncated={thinkTruncated}
             currentThinkBudget={currentThinkBudget}
             defaultOpen={false}
