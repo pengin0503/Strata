@@ -1,21 +1,24 @@
 import os
+import shutil
 import subprocess
 import tempfile
+import unittest
 from pathlib import Path
-
-import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENGINE_INCLUDE = REPO_ROOT / "engine" / "include"
 
 
-def _compiler_supports_sanitizers() -> bool:
+def _compiler_supports_sanitizers(gpp: str | None) -> bool:
+    if not gpp:
+        return False
     with tempfile.TemporaryDirectory() as tmpdir:
-        binary = os.path.join(tmpdir, "san_probe")
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
         proc = subprocess.run(
             [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
@@ -28,46 +31,14 @@ def _compiler_supports_sanitizers() -> bool:
             input="int main() { return 0; }\n",
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             return False
-        run = subprocess.run([binary], capture_output=True, text=True, check=False)
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return run.returncode == 0
-
-
-def _compile_and_run_cpp(src_code: str, name: str, use_sanitizers: bool = True) -> str:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        src_path = Path(tmpdir) / f"{name}.cpp"
-        bin_path = Path(tmpdir) / name
-        src_path.write_text(src_code, encoding="utf-8")
-
-        cmd = [
-            "g++",
-            "-std=c++17",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            f"-I{ENGINE_INCLUDE}",
-        ]
-        if use_sanitizers:
-            cmd.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
-        cmd.extend([str(src_path), "-o", str(bin_path)])
-
-        comp = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        assert comp.returncode == 0, (
-            f"g++ compilation failed for {name}:\n"
-            f"CMD: {' '.join(cmd)}\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}"
-        )
-        assert comp.stderr.strip() == "", f"Expected zero compiler warnings, got:\n{comp.stderr}"
-
-        run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
-        assert run.returncode == 0, (
-            f"C++ test binary {name} failed (rc={run.returncode}):\n"
-            f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
-        )
-        return run.stdout
 
 
 MEDIA_CACHE_CPP = r"""
@@ -551,43 +522,104 @@ int main() {
 """
 
 
-def test_existing_message_boundary_backward_compat() -> None:
-    existing_test = REPO_ROOT / "engine" / "src" / "program" / "message_boundary_test.cpp"
-    assert existing_test.is_file(), f"Missing existing test: {existing_test}"
-    use_san = _compiler_supports_sanitizers()
-    stdout = _compile_and_run_cpp(
-        existing_test.read_text(encoding="utf-8"),
-        "existing_message_boundary_test",
-        use_sanitizers=use_san,
-    )
-    assert "message_boundary_test OK" in stdout
 
 
-def test_media_cache_hit_miss_eviction_and_hash_asan_ubsan() -> None:
-    use_san = _compiler_supports_sanitizers()
-    stdout = _compile_and_run_cpp(
-        MEDIA_CACHE_CPP,
-        "test_xestrata_media_cache_bin",
-        use_sanitizers=use_san,
-    )
-    assert "MEDIA_CACHE_TEST_OK" in stdout
+class TestXeStrataMediaCache(unittest.TestCase):
+    def _compile_and_run_cpp(self, src_code: str, name: str, use_sanitizers: bool = True) -> str:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        if use_sanitizers and not _compiler_supports_sanitizers(gpp):
+            self.skipTest("ASan/UBSan not supported by host g++")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext = ".exe" if os.name == "nt" else ""
+            src_path = Path(tmpdir) / f"{name}.cpp"
+            bin_path = Path(tmpdir) / f"{name}{ext}"
+            src_path.write_text(src_code, encoding="utf-8")
+
+            cmd = [
+                gpp,
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{ENGINE_INCLUDE}",
+            ]
+            if use_sanitizers:
+                cmd.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+            cmd.extend([str(src_path), "-o", str(bin_path)])
+
+            comp = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(
+                comp.returncode,
+                0,
+                f"g++ compilation failed for {name}:\n"
+                f"CMD: {' '.join(cmd)}\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+            )
+            self.assertEqual(
+                comp.stderr.strip(),
+                "",
+                f"Expected zero compiler warnings, got:\n{comp.stderr}",
+            )
+
+            run = subprocess.run([str(bin_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(
+                run.returncode,
+                0,
+                f"C++ test binary {name} failed (rc={run.returncode}):\n"
+                f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+            )
+            return run.stdout
+
+    def test_existing_message_boundary_backward_compat(self) -> None:
+        existing_test = REPO_ROOT / "engine" / "src" / "program" / "message_boundary_test.cpp"
+        self.assertTrue(existing_test.is_file(), f"Missing existing test: {existing_test}")
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        use_san = _compiler_supports_sanitizers(gpp)
+        stdout = self._compile_and_run_cpp(
+            existing_test.read_text(encoding="utf-8"),
+            "existing_message_boundary_test",
+            use_sanitizers=use_san,
+        )
+        self.assertIn("message_boundary_test OK", stdout)
+
+    def test_media_cache_hit_miss_eviction_and_hash_asan_ubsan(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        stdout = self._compile_and_run_cpp(
+            MEDIA_CACHE_CPP,
+            "test_xestrata_media_cache_bin",
+            use_sanitizers=_compiler_supports_sanitizers(gpp),
+        )
+        self.assertIn("MEDIA_CACHE_TEST_OK", stdout)
+
+    def test_message_boundary_image_prefix_reuse_asan_ubsan(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        stdout = self._compile_and_run_cpp(
+            MESSAGE_BOUNDARY_CPP,
+            "test_xestrata_message_boundary_bin",
+            use_sanitizers=_compiler_supports_sanitizers(gpp),
+        )
+        self.assertIn("MESSAGE_BOUNDARY_TEST_OK", stdout)
+
+    def test_vision_loan_cmd_opt_in_and_raii_asan_ubsan(self) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
+        stdout = self._compile_and_run_cpp(
+            VISION_LOAN_CMD_CPP,
+            "test_xestrata_vision_loan_cmd_bin",
+            use_sanitizers=_compiler_supports_sanitizers(gpp),
+        )
+        self.assertIn("VISION_LOAN_CMD_TEST_OK", stdout)
 
 
-def test_message_boundary_image_prefix_reuse_asan_ubsan() -> None:
-    use_san = _compiler_supports_sanitizers()
-    stdout = _compile_and_run_cpp(
-        MESSAGE_BOUNDARY_CPP,
-        "test_xestrata_message_boundary_bin",
-        use_sanitizers=use_san,
-    )
-    assert "MESSAGE_BOUNDARY_TEST_OK" in stdout
-
-
-def test_vision_loan_cmd_opt_in_and_raii_asan_ubsan() -> None:
-    use_san = _compiler_supports_sanitizers()
-    stdout = _compile_and_run_cpp(
-        VISION_LOAN_CMD_CPP,
-        "test_xestrata_vision_loan_cmd_bin",
-        use_sanitizers=use_san,
-    )
-    assert "VISION_LOAN_CMD_TEST_OK" in stdout
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -381,11 +382,15 @@ int main() {
 
 
 def _compiler_supports_sanitizers() -> bool:
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False
     with tempfile.TemporaryDirectory() as tmpdir:
-        binary = os.path.join(tmpdir, "san_probe")
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
         proc = subprocess.run(
             [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
@@ -398,16 +403,21 @@ def _compiler_supports_sanitizers() -> bool:
             input="int main() { return 0; }\n",
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             return False
-        run = subprocess.run([binary], capture_output=True, text=True, check=False)
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return run.returncode == 0
 
 
 class TestXeStrataExactSpecSampling(unittest.TestCase):
     def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         test_dir = Path(__file__).resolve().parent
         repo_root = test_dir.parent
         header_path = repo_root / "engine" / "include" / "strata" / "spec" / "traversal_verify.hpp"
@@ -416,10 +426,11 @@ class TestXeStrataExactSpecSampling(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             cpp_src = Path(tmpdir) / "driver.cpp"
             cpp_src.write_text(CPP_TEST_DRIVER, encoding="utf-8")
-            binary = os.path.join(tmpdir, f"test_xestrata_exact_spec_{label}")
+            ext = ".exe" if os.name == "nt" else ""
+            binary = os.path.join(tmpdir, f"test_xestrata_exact_spec_{label}{ext}")
 
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-O2",
                 "-Wall",
@@ -435,6 +446,8 @@ class TestXeStrataExactSpecSampling(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -452,6 +465,8 @@ class TestXeStrataExactSpecSampling(unittest.TestCase):
                 [binary],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -470,10 +485,10 @@ class TestXeStrataExactSpecSampling(unittest.TestCase):
         self._compile_and_run([], "release_O2_Werror")
 
     def test_asan_ubsan_zero_errors(self) -> None:
-        self.assertTrue(
-            _compiler_supports_sanitizers(),
-            "g++ on this host must support -fsanitize=address,undefined",
-        )
+        if not shutil.which("g++"):
+            self.skipTest("g++ not available on this host")
+        if not _compiler_supports_sanitizers():
+            self.skipTest("ASan/UBSan not supported by host g++")
         self._compile_and_run(
             ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
             "asan_ubsan",

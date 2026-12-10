@@ -4,12 +4,13 @@ engine/include/strata/spec/external_block_drafter_rx7800xt.hpp.
 
 from __future__ import annotations
 
+import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
-from typing import Dict
-
-import pytest
+import unittest
+from typing import Dict, Optional
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HEADER_PATH = (
@@ -387,107 +388,161 @@ int main() {
 """
 
 
-@pytest.fixture(scope="module")
-def compiled_and_run() -> Dict[str, object]:
-    assert HEADER_PATH.is_file(), f"Missing header: {HEADER_PATH}"
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = pathlib.Path(tmpdir)
-        cpp_file = tmp / "test_external_block_drafter_rx7800xt.cpp"
-        bin_file = tmp / "test_external_block_drafter_rx7800xt"
-        cpp_file.write_text(CPP_TEST_SOURCE, encoding="utf-8")
-
-        compile_cmd = [
-            "g++",
-            "-std=c++17",
-            "-O1",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            f"-I{REPO_ROOT / 'engine' / 'include'}",
-            str(cpp_file),
-            "-o",
-            str(bin_file),
-        ]
-        compile_proc = subprocess.run(
-            compile_cmd,
+def _compiler_supports_sanitizers(gpp: str | None) -> bool:
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory(prefix="strata_san_probe_") as tmpdir:
+        ext = ".exe" if os.name == "nt" else ""
+        src = pathlib.Path(tmpdir) / "probe.cpp"
+        binary = pathlib.Path(tmpdir) / f"probe{ext}"
+        src.write_text("int main() { return 0; }\n", encoding="utf-8")
+        proc = subprocess.run(
+            [
+                gpp,
+                "-std=c++17",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                str(src),
+                "-o",
+                str(binary),
+            ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
+        if proc.returncode != 0:
+            return False
+        run = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        return run.returncode == 0
 
-        run_proc = None
-        if compile_proc.returncode == 0:
-            run_proc = subprocess.run(
-                [str(bin_file)],
+
+class TestXeStrataExternalBlockDrafter(unittest.TestCase):
+    gpp: Optional[str] = None
+    san_ok: bool = False
+    compiled_and_run: Optional[Dict[str, object]] = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpp = shutil.which("g++")
+        if not cls.gpp:
+            return
+        cls.san_ok = _compiler_supports_sanitizers(cls.gpp)
+        if not cls.san_ok:
+            return
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            ext = ".exe" if os.name == "nt" else ""
+            cpp_file = tmp / "test_external_block_drafter_rx7800xt.cpp"
+            bin_file = tmp / f"test_external_block_drafter_rx7800xt{ext}"
+            cpp_file.write_text(CPP_TEST_SOURCE, encoding="utf-8")
+
+            compile_cmd = [
+                cls.gpp,
+                "-std=c++17",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{REPO_ROOT / 'engine' / 'include'}",
+                str(cpp_file),
+                "-o",
+                str(bin_file),
+            ]
+            compile_proc = subprocess.run(
+                compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
 
-        return {
-            "compile_proc": compile_proc,
-            "run_proc": run_proc,
-        }
+            run_proc = None
+            if compile_proc.returncode == 0:
+                run_proc = subprocess.run(
+                    [str(bin_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+
+            cls.compiled_and_run = {
+                "compile_proc": compile_proc,
+                "run_proc": run_proc,
+            }
+
+    def _require_compiled(self) -> Dict[str, object]:
+        if not self.gpp:
+            self.skipTest("g++ not available on this host")
+        if not self.san_ok or self.compiled_and_run is None:
+            self.skipTest("ASan/UBSan not supported by host g++")
+        return self.compiled_and_run
+
+    def test_header_exists(self) -> None:
+        self.assertTrue(HEADER_PATH.is_file(), f"Expected header at {HEADER_PATH}")
+
+    def test_compiles_cleanly_with_asan_ubsan_zero_warnings(self) -> None:
+        compiled = self._require_compiled()
+        compile_proc = compiled["compile_proc"]
+        self.assertIsInstance(compile_proc, subprocess.CompletedProcess)
+        assert isinstance(compile_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"Compilation failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+        )
+        self.assertEqual(
+            compile_proc.stderr.strip(),
+            "",
+            f"Expected zero compiler warnings, got:\n{compile_proc.stderr}",
+        )
+
+    def test_all_drafter_kinds_and_exact_speculative_sampling(self) -> None:
+        compiled = self._require_compiled()
+        run_proc = compiled["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(
+            run_proc.returncode,
+            0,
+            f"ASan/UBSan test binary failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+        )
+        self.assertIn("[PASS] test_all_drafter_kinds", run_proc.stdout)
+        self.assertIn("[PASS] test_sampler_bridge_and_calibration", run_proc.stdout)
+
+    def test_dual_os_vram_budget_admission_and_rejection(self) -> None:
+        compiled = self._require_compiled()
+        run_proc = compiled["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_dual_os_vram_budget", run_proc.stdout)
+
+    def test_gdn_30_layer_linear_only_guard(self) -> None:
+        compiled = self._require_compiled()
+        run_proc = compiled["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_gdn_linear_only_guard", run_proc.stdout)
+
+    def test_default_off_and_adversarial_zero_ssd_invariants(self) -> None:
+        compiled = self._require_compiled()
+        run_proc = compiled["run_proc"]
+        self.assertIsInstance(run_proc, subprocess.CompletedProcess)
+        assert isinstance(run_proc, subprocess.CompletedProcess)
+        self.assertEqual(run_proc.returncode, 0)
+        self.assertIn("[PASS] test_default_off_invariant", run_proc.stdout)
+        self.assertIn("[PASS] test_adversarial_inputs_and_zero_ssd", run_proc.stdout)
+        self.assertIn("ALL_TESTS_PASSED (6/6)", run_proc.stdout)
 
 
-def test_header_exists() -> None:
-    assert HEADER_PATH.is_file(), f"Expected header at {HEADER_PATH}"
-
-
-def test_compiles_cleanly_with_asan_ubsan_zero_warnings(
-    compiled_and_run: Dict[str, object],
-) -> None:
-    compile_proc = compiled_and_run["compile_proc"]
-    assert isinstance(compile_proc, subprocess.CompletedProcess)
-    assert compile_proc.returncode == 0, (
-        f"Compilation failed:\nSTDOUT:\n{compile_proc.stdout}\n"
-        f"STDERR:\n{compile_proc.stderr}"
-    )
-    assert compile_proc.stderr.strip() == "", (
-        f"Expected zero compiler warnings, got:\n{compile_proc.stderr}"
-    )
-
-
-def test_all_drafter_kinds_and_exact_speculative_sampling(
-    compiled_and_run: Dict[str, object],
-) -> None:
-    run_proc = compiled_and_run["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0, (
-        f"ASan/UBSan test binary failed:\nSTDOUT:\n{run_proc.stdout}\n"
-        f"STDERR:\n{run_proc.stderr}"
-    )
-    assert "[PASS] test_all_drafter_kinds" in run_proc.stdout
-    assert "[PASS] test_sampler_bridge_and_calibration" in run_proc.stdout
-
-
-def test_dual_os_vram_budget_admission_and_rejection(
-    compiled_and_run: Dict[str, object],
-) -> None:
-    run_proc = compiled_and_run["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_dual_os_vram_budget" in run_proc.stdout
-
-
-def test_gdn_30_layer_linear_only_guard(
-    compiled_and_run: Dict[str, object],
-) -> None:
-    run_proc = compiled_and_run["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_gdn_linear_only_guard" in run_proc.stdout
-
-
-def test_default_off_and_adversarial_zero_ssd_invariants(
-    compiled_and_run: Dict[str, object],
-) -> None:
-    run_proc = compiled_and_run["run_proc"]
-    assert isinstance(run_proc, subprocess.CompletedProcess)
-    assert run_proc.returncode == 0
-    assert "[PASS] test_default_off_invariant" in run_proc.stdout
-    assert "[PASS] test_adversarial_inputs_and_zero_ssd" in run_proc.stdout
-    assert "ALL_TESTS_PASSED (6/6)" in run_proc.stdout
+if __name__ == "__main__":
+    unittest.main()

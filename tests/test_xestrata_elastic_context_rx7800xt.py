@@ -4,6 +4,7 @@ for the RX 7800 XT 3-Tier Elastic Context Auto-Growth Planner ported from XeStra
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -402,25 +403,34 @@ int main() {
 
 
 def _compiler_supports_sanitizers() -> bool:
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="strata_san_probe_") as tmpdir:
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False
+    with tempfile.TemporaryDirectory(prefix="strata_san_probe_") as tmpdir:
+        ext = ".exe" if os.name == "nt" else ""
         src = os.path.join(tmpdir, "probe.cpp")
-        binary = os.path.join(tmpdir, "probe")
+        binary = os.path.join(tmpdir, f"probe{ext}")
         with open(src, "w", encoding="utf-8") as f:
             f.write("int main() { return 0; }\n")
         proc = subprocess.run(
-            ["g++", "-std=c++17", "-fsanitize=address,undefined", src, "-o", binary],
+            [gpp, "-std=c++17", "-fsanitize=address,undefined", src, "-o", binary],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             return False
-        run = subprocess.run([binary], capture_output=True, text=True, check=False)
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return run.returncode == 0
 
 
 class TestXeStrataElasticContextRx7800Xt(unittest.TestCase):
     def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         repo_root = Path(__file__).resolve().parent.parent
         context_fit_hpp = (
             repo_root / "engine" / "include" / "strata" / "core" / "context_fit_rx7800xt.hpp"
@@ -431,13 +441,14 @@ class TestXeStrataElasticContextRx7800Xt(unittest.TestCase):
         self.assertTrue(context_fit_hpp.is_file(), f"Missing header: {context_fit_hpp}")
         self.assertTrue(kv_elastic_hpp.is_file(), f"Missing header: {kv_elastic_hpp}")
 
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix=f"strata_elastic_{label}_") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix=f"strata_elastic_{label}_") as tmpdir:
+            ext = ".exe" if os.name == "nt" else ""
             test_cpp = os.path.join(tmpdir, "test_elastic_context_rx7800xt.cpp")
             with open(test_cpp, "w", encoding="utf-8") as f:
                 f.write(CPP_TEST_SOURCE)
-            binary = os.path.join(tmpdir, f"test_elastic_context_rx7800xt_{label}")
+            binary = os.path.join(tmpdir, f"test_elastic_context_rx7800xt_{label}{ext}")
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-Wall",
                 "-Wextra",
@@ -452,6 +463,8 @@ class TestXeStrataElasticContextRx7800Xt(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -469,6 +482,8 @@ class TestXeStrataElasticContextRx7800Xt(unittest.TestCase):
                 [binary],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -483,10 +498,10 @@ class TestXeStrataElasticContextRx7800Xt(unittest.TestCase):
         self._compile_and_run(["-O2"], "release_O2_Werror")
 
     def test_asan_ubsan(self) -> None:
-        self.assertTrue(
-            _compiler_supports_sanitizers(),
-            "g++ on this host must support -fsanitize=address,undefined",
-        )
+        if not shutil.which("g++"):
+            self.skipTest("g++ not available on this host")
+        if not _compiler_supports_sanitizers():
+            self.skipTest("ASan/UBSan not supported by host g++")
         self._compile_and_run(
             ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"],
             "asan_ubsan",
