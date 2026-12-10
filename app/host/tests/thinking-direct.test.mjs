@@ -14,8 +14,8 @@ test('Off is sent as none and Max as high for Qwen (Max as max for Hy4-Flash); t
   assert.match(host, /thinkingBudget>0&&String\(thinking\)\.toLowerCase\(\)!=='off'\?\{reasoning_budget_tokens:thinkingBudget\}/);
 });
 
-test('the budget travels from the menu to the request', () => {
-  assert.match(composer, /THINKING_BUDGETS/);
+test('the budget travels from the slider to the request', () => {
+  assert.match(composer, /CHAT_BUDGET_STEPS/);
   assert.match(composer, /thinkingBudget: value/);
   assert.match(store, /thinkingBudget:state\.sessions\.find/);
   assert.match(host, /thinkingBudget:Number\.isInteger\(body\.thinkingBudget\)/);
