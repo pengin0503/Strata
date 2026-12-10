@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -67,15 +69,22 @@ EXPECTED_LANE_DELIVERABLES = [
 
 class TestLinuxWrappers(unittest.TestCase):
     def test_wrappers_exist_and_bash_syntax_ok(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         for script in WRAPPERS:
             with self.subTest(script=script.name):
                 self.assertTrue(script.is_file(), f"Missing wrapper script: {script}")
                 content = script.read_text(encoding="utf-8")
                 self.assertIn("set -euo pipefail", content)
                 res = subprocess.run(
-                    ["bash", "-n", str(script)],
+                    [bash, "-n", str(script)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, f"bash -n failed for {script.name}: {res.stderr}")
@@ -102,9 +111,14 @@ class TestLinuxWrappers(unittest.TestCase):
         self.assertNotIn("> /sys/class/drm", content)
         self.assertNotRegex(content, r"write_sysfs[^\n]*pp_od_clk_voltage")
 
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         res = subprocess.run(
             [
-                "bash",
+                bash,
                 str(script),
                 "--dry-run",
                 "--card",
@@ -119,6 +133,8 @@ class TestLinuxWrappers(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"dry-run failed: {res.stderr}")
@@ -138,23 +154,30 @@ class TestLinuxWrappers(unittest.TestCase):
         self.assertIn("--hip-trace --kernel-trace --stats --output-format rocpd", content)
         self.assertIn("rocpd_compact_summarizer.py", content)
 
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         for mode in ("m10", "m13", "both"):
             with self.subTest(mode=mode):
                 res = subprocess.run(
                     [
-                        "bash",
+                        bash,
                         str(script),
                         "--dry-run",
                         "--mode",
                         mode,
                         "--out-dir",
-                        "/tmp/test_rocprofv3_out",
+                        str(Path(tempfile.gettempdir()) / "test_rocprofv3_out"),
                         "--",
                         "echo",
                         "bench",
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, f"dry-run mode={mode} failed: {res.stderr}")
@@ -179,13 +202,20 @@ class TestLinuxWrappers(unittest.TestCase):
         self.assertIn("ROCR_VISIBLE_DEVICES", content)
         self.assertNotRegex(content, r"\b(rm|mv|cp|chmod|chown|tee|mkdir|ln)\b[^\n]*/opt/rocm")
 
+        if os.name == "nt":
+            self.skipTest("POSIX /bin/true check skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         env = os.environ.copy()
         env["HIP_VISIBLE_DEVICES"] = "0"
         env["ROCR_VISIBLE_DEVICES"] = "0"
         res = subprocess.run(
-            ["bash", str(script), "--dry-run", "--binary", "/bin/true"],
+            [bash, str(script), "--dry-run", "--binary", "/bin/true"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             check=False,
         )

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -6,11 +7,15 @@ from pathlib import Path
 
 
 def _compiler_supports_sanitizers() -> bool:
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False
     with tempfile.TemporaryDirectory() as tmpdir:
-        binary = os.path.join(tmpdir, "san_probe")
+        ext = ".exe" if os.name == "nt" else ""
+        binary = os.path.join(tmpdir, f"san_probe{ext}")
         proc = subprocess.run(
             [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-fsanitize=address,undefined",
                 "-fno-omit-frame-pointer",
@@ -23,25 +28,31 @@ def _compiler_supports_sanitizers() -> bool:
             input="int main() { return 0; }\n",
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:
             return False
-        run = subprocess.run([binary], capture_output=True, text=True, check=False)
+        run = subprocess.run([binary], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         return run.returncode == 0
 
 
 class TestAdversarialCppEdgeCases(unittest.TestCase):
     def _compile_and_run(self, extra_flags: list[str], label: str) -> None:
+        gpp = shutil.which("g++")
+        if not gpp:
+            self.skipTest("g++ not available on this host")
         test_dir = Path(__file__).resolve().parent
         repo_root = test_dir.parent
         cpp_src = test_dir / "test_adversarial_cpp_edge_cases.cpp"
         self.assertTrue(cpp_src.is_file(), f"Missing C++ test source: {cpp_src}")
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            binary = os.path.join(tmpdir, f"test_adversarial_{label}")
+            ext = ".exe" if os.name == "nt" else ""
+            binary = os.path.join(tmpdir, f"test_adversarial_{label}{ext}")
             compile_cmd = [
-                "g++",
+                gpp,
                 "-std=c++17",
                 "-O2",
                 "-Wall",
@@ -57,6 +68,8 @@ class TestAdversarialCppEdgeCases(unittest.TestCase):
                 compile_cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
@@ -74,6 +87,8 @@ class TestAdversarialCppEdgeCases(unittest.TestCase):
                 [binary],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(

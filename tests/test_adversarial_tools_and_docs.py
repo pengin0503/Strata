@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -96,19 +97,26 @@ class TestDocsAndIndexIntegrity(unittest.TestCase):
                 elif "RUN-ROCPROFV3-GFX1101-M10-M13.sh" in cmd:
                     commands_to_run.append(
                         "bash tools/RUN-ROCPROFV3-GFX1101-M10-M13.sh --dry-run --mode both --card card1 "
-                        "--out-dir /tmp/test_adv_rocprof -- echo bench"
+                        f"--out-dir {shlex.quote(str(Path(tempfile.gettempdir()) / 'test_adv_rocprof'))} -- echo bench"
                     )
 
         self.assertGreaterEqual(len(commands_to_run), 6)
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         for cmd in commands_to_run:
             with self.subTest(cmd=cmd):
                 sub_env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
                 res = subprocess.run(
-                    ["bash", "--norc", "--noprofile", "-c", f"cd {shlex.quote(str(REPO_ROOT))} && {cmd}"],
+                    [bash, "--norc", "--noprofile", "-c", f"cd {shlex.quote(str(REPO_ROOT))} && {cmd}"],
                     cwd=str(REPO_ROOT),
                     env=sub_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(
@@ -118,61 +126,89 @@ class TestDocsAndIndexIntegrity(unittest.TestCase):
                 )
 
     def test_all_tools_help_exits_zero(self) -> None:
-        cli_tools = [
-            ["python3", str(TOOLS_DIR / "apply_track1_adversarial_hardening.py"), "--help"],
-            ["python3", str(TOOLS_DIR / "track1_ab_evaluator.py"), "--help"],
-            ["python3", str(TOOLS_DIR / "bilingual_needle_512k_suite.py"), "--help"],
-            ["python3", str(TOOLS_DIR / "rocpd_compact_summarizer.py"), "--help"],
-            ["python3", str(TOOLS_DIR / "m9_ja_lora_6axis_eval.py"), "--help"],
-            ["python3", str(TOOLS_DIR / "gfx1101_shape_lut_autotuner.py"), "--help"],
-            ["bash", str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--help"],
-            ["bash", str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--help"],
-            ["bash", str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--help"],
-            ["bash", str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--help"],
+        py_tools = [
+            [sys.executable, str(TOOLS_DIR / "apply_track1_adversarial_hardening.py"), "--help"],
+            [sys.executable, str(TOOLS_DIR / "track1_ab_evaluator.py"), "--help"],
+            [sys.executable, str(TOOLS_DIR / "bilingual_needle_512k_suite.py"), "--help"],
+            [sys.executable, str(TOOLS_DIR / "rocpd_compact_summarizer.py"), "--help"],
+            [sys.executable, str(TOOLS_DIR / "m9_ja_lora_6axis_eval.py"), "--help"],
+            [sys.executable, str(TOOLS_DIR / "gfx1101_shape_lut_autotuner.py"), "--help"],
         ]
-        for argv in cli_tools:
+        for argv in py_tools:
             with self.subTest(tool=Path(argv[1]).name):
-                res = subprocess.run(argv, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+                res = subprocess.run(argv, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                self.assertEqual(res.returncode, 0, f"--help failed: {res.stderr}")
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        sh_tools = [
+            [bash, str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--help"],
+            [bash, str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--help"],
+            [bash, str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--help"],
+            [bash, str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--help"],
+        ]
+        for argv in sh_tools:
+            with self.subTest(tool=Path(argv[1]).name):
+                res = subprocess.run(argv, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                 self.assertEqual(res.returncode, 0, f"--help failed: {res.stderr}")
 
 
 class TestBashScriptsAdversarial(unittest.TestCase):
     def test_missing_option_values_exit_2_cleanly(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         cases = [
-            ["bash", str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--out-dir"],
-            ["bash", str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--model"],
-            ["bash", str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--sdma-values"],
-            ["bash", str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--card"],
-            ["bash", str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--tokens"],
-            ["bash", str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--binary"],
+            [bash, str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--out-dir"],
+            [bash, str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--model"],
+            [bash, str(TOOLS_DIR / "TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh"), "--sdma-values"],
+            [bash, str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--card"],
+            [bash, str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--tokens"],
+            [bash, str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--binary"],
         ]
         for argv in cases:
             with self.subTest(argv=argv):
-                res = subprocess.run(argv, capture_output=True, text=True, check=False)
+                res = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                 self.assertEqual(res.returncode, 2, f"Expected exit 2, got {res.returncode}: {res.stderr}")
                 self.assertNotIn("unbound variable", res.stderr)
 
     def test_injection_and_traversal_args_rejected(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         bad_cases = [
-            ["bash", str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--card", "../../etc"],
-            ["bash", str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--card", "card1;id"],
-            ["bash", str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--cores", "0-7;id"],
-            ["bash", str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--nice", "abc"],
-            ["bash", str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--dry-run", "--card", "../card0"],
-            ["bash", str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--dry-run", "--tokens", "0"],
-            ["bash", str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--dry-run", "--tokens", "-5"],
+            [bash, str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--card", "../../etc"],
+            [bash, str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--card", "card1;id"],
+            [bash, str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--cores", "0-7;id"],
+            [bash, str(TOOLS_DIR / "RUN-WITH-GFX1101-COMPUTE-PROFILE.sh"), "--dry-run", "--nice", "abc"],
+            [bash, str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--dry-run", "--card", "../card0"],
+            [bash, str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--dry-run", "--tokens", "0"],
+            [bash, str(TOOLS_DIR / "RUN-ROCPROFV3-GFX1101-M10-M13.sh"), "--dry-run", "--tokens", "-5"],
         ]
         for argv in bad_cases:
             with self.subTest(argv=argv):
-                res = subprocess.run(argv, capture_output=True, text=True, check=False)
+                res = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                 self.assertEqual(res.returncode, 2, f"Expected exit 2 for {argv}, got {res.returncode}")
 
     def test_injection_like_filenames_safe_in_bash_scripts(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Linux bash wrapper checks skipped on Windows")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
         weird_name = "/tmp/nonexistent $(echo PWNED) `echo PWNED` -flag"
         res = subprocess.run(
-            ["bash", str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--dry-run", "--binary", weird_name],
+            [bash, str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--dry-run", "--binary", weird_name],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(res.returncode, 0)
@@ -181,9 +217,11 @@ class TestBashScriptsAdversarial(unittest.TestCase):
 
         # Leading dash binary path in live mode should report not found (exit 2), not option error
         res2 = subprocess.run(
-            ["bash", str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--binary", "-definitely-missing"],
+            [bash, str(TOOLS_DIR / "VERIFY-ROCM102-OVERLAY-RUNPATH.sh"), "--binary", "-definitely-missing"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(res2.returncode, 2)
@@ -255,9 +293,11 @@ class TestPythonToolsAdversarial(unittest.TestCase):
             corrupt = Path(td) / "corrupt.db"
             corrupt.write_bytes(b"NOT A SQLITE FILE \x00\xff\xfe")
             res = subprocess.run(
-                ["python3", str(TOOLS_DIR / "rocpd_compact_summarizer.py"), str(corrupt)],
+                [sys.executable, str(TOOLS_DIR / "rocpd_compact_summarizer.py"), str(corrupt)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(res.returncode, 2)
@@ -284,9 +324,11 @@ class TestPythonToolsAdversarial(unittest.TestCase):
             bad_json = Path(td) / "corrupt.json"
             bad_json.write_text("{not valid json", encoding="utf-8")
             res = subprocess.run(
-                ["python3", str(TOOLS_DIR / "m9_ja_lora_6axis_eval.py"), "--responses", str(bad_json)],
+                [sys.executable, str(TOOLS_DIR / "m9_ja_lora_6axis_eval.py"), "--responses", str(bad_json)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(res.returncode, 2)
@@ -330,9 +372,11 @@ class TestPythonToolsAdversarial(unittest.TestCase):
             corrupt = Path(td) / "corrupt.json"
             corrupt.write_text("{corrupt", encoding="utf-8")
             proc = subprocess.run(
-                ["python3", str(TOOLS_DIR / "track1_ab_evaluator.py"), "--input", str(corrupt)],
+                [sys.executable, str(TOOLS_DIR / "track1_ab_evaluator.py"), "--input", str(corrupt)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 2)
@@ -408,7 +452,7 @@ class TestPythonToolsAdversarial(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             corrupt_def = Path(td) / "corrupt_def.json"
-            valid_tpl = json.loads((REPO_ROOT / "configs" / "gfx1101_mix1_shape_lut.template.json").read_text())
+            valid_tpl = json.loads((REPO_ROOT / "configs" / "gfx1101_mix1_shape_lut.template.json").read_text(encoding="utf-8"))
             valid_tpl["defaults"]["nwarps"] = "not_an_int"
             corrupt_def.write_text(json.dumps(valid_tpl), encoding="utf-8")
             res = lut_tuner.load_runtime_lut(corrupt_def)
@@ -425,14 +469,16 @@ class TestPythonToolsAdversarial(unittest.TestCase):
     def test_bilingual_needle_missing_verify_file_exits_cleanly(self) -> None:
         res = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(TOOLS_DIR / "bilingual_needle_512k_suite.py"),
                 "--smoke",
                 "--verify-file",
-                "/tmp/does_not_exist_needle_verify_file.txt",
+                str(Path(tempfile.gettempdir()) / "does_not_exist_needle_verify_file.txt"),
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(res.returncode, 2)

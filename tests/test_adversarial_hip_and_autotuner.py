@@ -110,9 +110,8 @@ class TestDegenerateShapesAndAutotuner(unittest.TestCase):
             f"Found zero-work split_k candidate: {[c for c in cands if c.k_per_split == 0]}",
         )
 
-    @unittest.expectedFailure
     def test_validate_lut_data_should_reject_malformed_m_range(self) -> None:
-        # BUG: validate_lut_data ignores m_range; lookup_launch subsequently raises TypeError.
+        # Regression check: validate_lut_data rejects malformed m_range.
         bad_lut = {
             "schema_version": autotuner.SCHEMA_VERSION,
             "arch": autotuner.GFX1101_ARCH,

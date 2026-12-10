@@ -14,6 +14,7 @@ EXPECTED_TESTS = [
     "test_mix_serve_session",
     "test_mix_track1_4_runtime_facade",
     "test_adversarial_cpp_edge_cases",
+    "test_adversarial_mix_numerical_safety",
 ]
 
 
@@ -81,6 +82,8 @@ class TestCMakeHardwareFreeTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(
