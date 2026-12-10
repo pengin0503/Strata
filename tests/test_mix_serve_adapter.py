@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
+from pathlib import Path
 
-from terminal.serve.mix_serve_adapter import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SERVE_DIR = REPO_ROOT / "terminal" / "serve"
+if str(SERVE_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVE_DIR))
+
+from mix_serve_adapter import (  # noqa: E402
     MockMixServeSession,
     build_mix_serve_plan,
     compute_safe_prefill_chunk,

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-from tools.phase_c_gate_checker import evaluate_phase_c_run
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BENCH_SCRIPT = REPO_ROOT / "tools" / "BENCH-PHASE-C-WAVE8-11-LINUX.sh"
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from phase_c_gate_checker import evaluate_phase_c_run  # noqa: E402
+
+BENCH_SCRIPT = TOOLS_DIR / "BENCH-PHASE-C-WAVE8-11-LINUX.sh"
 
 
 class PhaseCGateCheckerTests(unittest.TestCase):
