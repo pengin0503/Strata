@@ -1,7 +1,7 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "updated_at": "2026-12-10",
-  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs so agy can compare runs programmatically.",
+  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs (including speed, cache hit rates, Japanese quality, ISA stats, and 0-SSD invariants).",
   "required_fields": [
     "run_id",
     "timestamp_iso",
@@ -33,6 +33,11 @@
       "peak_vram_mib": 14120,
       "delta_kld": 0.0012,
       "needle_score": "3/3",
+      "ja_quality_pass": true,
+      "bit_exact_profile_verified": true,
+      "prefix_cache_hit_rate_pct": 85.0,
+      "expert_cache_hit_rate_pct": 100.0,
+      "draft_accept_rate_pct": 68.5,
       "sustained_10m_drift_pct": 1.1,
       "gpu_power_avg_w": 245.0,
       "vgpr_count_max": 96,
@@ -41,6 +46,7 @@
     "invariants": {
       "pswpin_delta": 0,
       "pswpout_delta": 0,
+      "pgmajfault_delta": 0,
       "strata_drive_temp_unset": true,
       "STRATA_HC_Q8": 0,
       "STRATA_KV_FP8": 0,
@@ -52,7 +58,7 @@
       "prefill_16k_pct": 74.4
     },
     "verdict": "ACCEPT",
-    "notes": "BK+8=40 halfs LDS padding eliminated bank conflicts; f32 WMMA accum preserved KLD."
+    "notes": "Post-MIX1 FWHT128+L=12 FP16/BF16 M>5 WMMA 64x32; BK+8=40 halfs LDS padding; f32 WMMA accum; 60-CU re-swept."
   },
   "verdict_enum": ["ACCEPT", "REJECT", "DEAD_END", "BLOCKED"]
 }

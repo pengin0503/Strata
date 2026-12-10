@@ -1,11 +1,11 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "updated_at": "2026-12-10",
   "purpose": "Machine-readable A/B pass/fail gates and automated failure-triage decision table for agy (Neon).",
   "hard_gates": {
-    "zero_ssd": "pswpin_delta == 0 && pswpout_delta == 0 && env(STRATA_DRIVE_TEMP) is unset",
+    "zero_ssd": "pswpin_delta == 0 && pswpout_delta == 0 && pgmajfault_delta == 0 && env(STRATA_DRIVE_TEMP) is unset",
     "quant_invariants": "STRATA_HC_Q8 == 0 && STRATA_KV_FP8 == 0",
-    "quality_kld": "delta_kld <= 0.005",
+    "quality_kld": "delta_kld <= 0.005 (Gold <= 0.001)",
     "longctx_needle": "needle_score == 3/3",
     "vram_ceiling_ubuntu_display_mib": 14848,
     "vram_ceiling_ubuntu_headless_mib": 15360,
@@ -21,7 +21,7 @@
   },
   "triage_rules": [
     {
-      "symptom": "pswpin_delta > 0 or pswpout_delta > 0",
+      "symptom": "pswpin_delta > 0 or pswpout_delta > 0 or pgmajfault_delta > 0",
       "likely_causes": [
         "STRATA_DRIVE_TEMP inadvertently set",
         "Host RAM pressure exceeded 32 GB DDR5 budget during load/prefill",
@@ -36,7 +36,7 @@
     {
       "symptom": "peak_vram > safe_ceiling or HIP OOM at 192K/256K prefill",
       "likely_causes": [
-        "Static prefill chunk size too large on top of k8v4 KV (1.44 GiB @ 192K, 1.92 GiB @ 256K)",
+        "Dynamic ubatch / prefill chunk size too large on top of k8v4 KV (1.44 GiB @ 192K, 1.92 GiB @ 256K)",
         "Display compositor using ~512 MiB on RX 7800 XT instead of iGPU headless"
       ],
       "next_actions": [
@@ -45,29 +45,31 @@
       ]
     },
     {
-      "symptom": "delta_kld > 0.005 or NaN/Inf after WMMA/LDS kernel edit",
+      "symptom": "delta_kld > 0.005, argmax flip, or missing output tiles after HIP/WMMA edit",
       "likely_causes": [
-        "Accumulator not kept in f32 in v_wmma_f32_16x16x16_f16",
-        "LDS bank-conflict padding stride mismatch (BK+8=40 halfs)",
-        "mix.mad1 [-126, 126] scale/zero-point mismatch"
+        "FP16 dequant sc/zp not kept in FP32 (hipfire PR #28)",
+        "Large LDS + __launch_bounds__ block omission miscompile (hipfire PR #28)",
+        "__restrict__ miscompile (hipfire PR #28)",
+        "Accumulator not kept in f32 in v_wmma_f32_16x16x16_f16 or BK+8 stride mismatch"
       ],
       "next_actions": [
-        "Run parity test (gemm_bf16_parity.cu / gemm_f32_parity.cu / gdn_rec_parity.cu)",
-        "Run python3 tools/agy_kld_regression_guard.py",
-        "Revert kernel if KLD > 0.005"
+        "Run full-output parity test against exact/unoptimized profile (gemm_f32_parity.cu / gdn_rec_parity.cu)",
+        "Keep sc/zp in FP32 and test without __restrict__ / launch_bounds to isolate ROCm 10.2 codegen",
+        "Run python3 tools/agy_kld_regression_guard.py and revert if KLD > 0.005"
       ]
     },
     {
       "symptom": "Throughput flat or regressed despite higher FLOPS kernel",
       "likely_causes": [
+        "ROCm InstCombine folded away v_dot2_f32_bf16 (JartX/vllm)",
         "VGPR spill to scratch memory (scratch_store/scratch_load > 0) on gfx1101",
-        "Occupancy collapse (VGPR > 96/128 per thread in Wave32)",
+        "7900 XTX (96 CU / 96 MB IC) tile/launch config used without 60-CU / 64-MB MALL re-sweep",
         "60-CU tail effect (e.g. 64 WGs on 60 CUs = 1.07 WG/CU -> 2 waves)"
       ],
       "next_actions": [
         "Inspect ISA with llvm-objdump -d --mcpu=gfx1101 (see docs/agy/ROCM102_GFX1101_ISA_CHECKLIST.md)",
-        "Run python3 tools/audit_rdna3_roofline.py",
-        "Check grid dimensions modulo 60 CUs / 30 WGPs"
+        "Apply union + pointer-cast workaround if v_dot2_f32_bf16 is missing",
+        "Re-sweep tile/launch shapes on 60 CU / 30 WGP via tools/audit_rdna3_roofline.py"
       ]
     },
     {
