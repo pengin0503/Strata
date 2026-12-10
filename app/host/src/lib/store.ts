@@ -36,7 +36,7 @@ import {
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
-import { applyNativeEvent, nativeState } from './native';
+import { applyNativeEvent, nativeAction, nativeState } from './native';
 import { pictureStatus } from './pictures';
 import { noModelNotice } from './no-model';
 import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandoverTitle } from './task-handover';
@@ -2908,6 +2908,34 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       go('models');
       return;
     }
+    const native = nativeState();
+    if (native) {
+      const readyInstance = native.instances.find(
+        i => i.status === 'ready' && (i.model === detail.path || i.label === detail.name),
+      );
+      if (readyInstance) {
+        void nativeAction(`instances/${readyInstance.id}/default`)
+          .then(() => { selectRemoteModel(null); })
+          .catch(() => {
+            clearLastLoadedModel();
+            go('models');
+          });
+        return;
+      }
+      const installedNative = native.installed?.models.find(
+        m => m.ready && (m.model === detail.path || m.model_name === detail.name || m.display_name === detail.name),
+      );
+      if (installedNative || (detail.format === 'native' && native.available)) {
+        const modelId = installedNative?.model ?? detail.path;
+        void nativeAction('operations', { kind: 'load', args: { model: modelId } })
+          .then(() => { selectRemoteModel(null); })
+          .catch(() => {
+            clearLastLoadedModel();
+            go('models');
+          });
+        return;
+      }
+    }
     const found = state.library?.variants.find(v => v.id === detail.path || v.name === detail.name);
     if (!found) {
       clearLastLoadedModel();
@@ -2918,6 +2946,8 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       if (!ok) {
         clearLastLoadedModel();
         go('models');
+      } else {
+        selectRemoteModel(null);
       }
     });
   });
