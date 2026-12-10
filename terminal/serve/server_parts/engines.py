@@ -270,22 +270,26 @@ _WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the
               0xC00000FD: "stack overflow", 0xC0000094: "integer division by zero", 0xC0000096: "privileged instruction"}
 
 
+_POSIX_CRASH_SIGNALS = {4: "SIGILL", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV"}
+
+
 def engine_exit_words(rc: int | None) -> str:
     """What a process's exit status says, in words: "killed by signal 4 (SIGILL, Illegal instruction)" (a negative status
     on Linux / macOS), a Windows NTSTATUS crash code, or "exit code N".  "" when there is no status."""
     if rc is None:
         return ""
-    if rc < 0 and os.name != "nt":
-        try:
-            sig = signal.Signals(-rc)
-            return f"killed by signal {-rc} ({sig.name}, {signal.strsignal(sig) or sig.name})"
-        except (ValueError, AttributeError):
-            return f"killed by signal {-rc}"
     code = rc & 0xFFFFFFFF
     if code in _WIN_CRASH:
         return f"exit code 0x{code:08X}: {_WIN_CRASH[code]}"
     if 0xC0000000 <= code < 0xD0000000:
         return f"exit code 0x{code:08X} (a system error status)"
+    if rc < 0:
+        try:
+            sig = signal.Signals(-rc)
+            return f"killed by signal {-rc} ({sig.name}, {signal.strsignal(sig) or sig.name})"
+        except (ValueError, AttributeError):
+            name = _POSIX_CRASH_SIGNALS.get(-rc)
+            return f"killed by signal {-rc} ({name})" if name else f"killed by signal {-rc}"
     return f"exit code {rc}"
 
 
@@ -294,10 +298,13 @@ def engine_crashed(rc: int | None) -> bool:
     out-of-memory killer, a missing DLL ...) rather than leaving by itself: nothing a second try fixes."""
     if rc is None:
         return False
-    if rc < 0 and os.name != "nt":
-        return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
-                       if hasattr(signal, n)}
-    return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000      # an NTSTATUS error code
+    if 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000:        # an NTSTATUS error code
+        return True
+    if rc < 0:
+        sigs = {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
+                if hasattr(signal, n)} | set(_POSIX_CRASH_SIGNALS)
+        return -rc in sigs
+    return False
 
 
 def cpu_isa_words() -> tuple:
