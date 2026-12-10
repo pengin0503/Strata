@@ -3502,10 +3502,24 @@ mix_mad1_dequant_to_f16_kernel(
 
 __global__ void __launch_bounds__(256)
 mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n4) {
-    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n4) return;
-    const float4 v = reinterpret_cast<const float4*>(in)[i];
-    reinterpret_cast<uint2*>(out)[i] = make_uint2(f32x2_to_f16x2(v.x, v.y), f32x2_to_f16x2(v.z, v.w));
+    const int base = (static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x)) * 4;
+    if (base + 3 < n4) {
+        const float4* in4 = reinterpret_cast<const float4*>(in) + base;
+        uint2* out2 = reinterpret_cast<uint2*>(out) + base;
+        const float4 v0 = in4[0];
+        const float4 v1 = in4[1];
+        const float4 v2 = in4[2];
+        const float4 v3 = in4[3];
+        out2[0] = make_uint2(f32x2_to_f16x2(v0.x, v0.y), f32x2_to_f16x2(v0.z, v0.w));
+        out2[1] = make_uint2(f32x2_to_f16x2(v1.x, v1.y), f32x2_to_f16x2(v1.z, v1.w));
+        out2[2] = make_uint2(f32x2_to_f16x2(v2.x, v2.y), f32x2_to_f16x2(v2.z, v2.w));
+        out2[3] = make_uint2(f32x2_to_f16x2(v3.x, v3.y), f32x2_to_f16x2(v3.z, v3.w));
+        return;
+    }
+    for (int i = base; i < n4 && i < base + 4; ++i) {
+        const float4 v = reinterpret_cast<const float4*>(in)[i];
+        reinterpret_cast<uint2*>(out)[i] = make_uint2(f32x2_to_f16x2(v.x, v.y), f32x2_to_f16x2(v.z, v.w));
+    }
 }
 
 // Native RDNA 3 (gfx1101) WMMA FP16 GEMM: Y[M, N] = X[M, K] * W[N, K]^T.
@@ -3726,8 +3740,20 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
     __shared__ __align__(16) uint16_t sX[BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[BN][STRIDE];
 
-    const int m0 = static_cast<int>(blockIdx.y) * BM;
-    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    // L2-aware 2D tile swizzle (GROUP_M = 8): keeps W's 128xK strip hot in gfx1101's 4 MiB L2 across 8 M-tiles
+    const int num_pid_n = static_cast<int>(gridDim.x);
+    const int num_pid_m = static_cast<int>(gridDim.y);
+    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
+    constexpr int kGroupM = 8;
+    const int num_pid_in_group = kGroupM * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * kGroupM;
+    const int group_size_m = min(num_pid_m - first_pid_m, kGroupM);
+    const int pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
+    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+
+    const int m0 = pid_m * BM;
+    const int n0 = pid_n * BN;
     const int tid = static_cast<int>(threadIdx.x);
     const int wave_id = tid >> 5;
     const int lane = tid & 31;
@@ -4165,9 +4191,10 @@ void mix_mad1_dequant_to_f16_f32(
 void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream) {
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int n4 = n >> 2;
+    const int n16 = (n4 + 3) >> 2;
     hipLaunchKernelGGL(
         mix_f32_to_f16_kernel,
-        dim3(static_cast<unsigned>((n4 + 255) / 256)),
+        dim3(static_cast<unsigned>((n16 + 255) / 256)),
         dim3(256),
         0, s,
         d_in, d_out, n4);
@@ -4622,6 +4649,66 @@ void mix_gather_f16_rows_f32(
 
 namespace {
 
+// Fast N=4 specialization for hc.inject (N=4, K=8192): reads X row ONCE and reuses across all 4 W rows (4x less VRAM traffic!).
+__global__ void __launch_bounds__(256)
+mix_bf16_gemm_n4_kernel(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int K) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const float4* x4 = reinterpret_cast<const float4*>(X + static_cast<size_t>(m) * K);
+    const uint2* w0 = reinterpret_cast<const uint2*>(W + static_cast<size_t>(0) * K);
+    const uint2* w1 = reinterpret_cast<const uint2*>(W + static_cast<size_t>(1) * K);
+    const uint2* w2 = reinterpret_cast<const uint2*>(W + static_cast<size_t>(2) * K);
+    const uint2* w3 = reinterpret_cast<const uint2*>(W + static_cast<size_t>(3) * K);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    const int K4 = K >> 2;
+    for (int i = tid; i < K4; i += 256) {
+        const float4 xv = x4[i];
+        const uint2 b0 = w0[i];
+        s0 = fmaf(bf16_to_f32(static_cast<uint16_t>(b0.x & 0xFFFFu)), xv.x, s0);
+        s0 = fmaf(bf16_to_f32(static_cast<uint16_t>(b0.x >> 16)), xv.y, s0);
+        s0 = fmaf(bf16_to_f32(static_cast<uint16_t>(b0.y & 0xFFFFu)), xv.z, s0);
+        s0 = fmaf(bf16_to_f32(static_cast<uint16_t>(b0.y >> 16)), xv.w, s0);
+        const uint2 b1 = w1[i];
+        s1 = fmaf(bf16_to_f32(static_cast<uint16_t>(b1.x & 0xFFFFu)), xv.x, s1);
+        s1 = fmaf(bf16_to_f32(static_cast<uint16_t>(b1.x >> 16)), xv.y, s1);
+        s1 = fmaf(bf16_to_f32(static_cast<uint16_t>(b1.y & 0xFFFFu)), xv.z, s1);
+        s1 = fmaf(bf16_to_f32(static_cast<uint16_t>(b1.y >> 16)), xv.w, s1);
+        const uint2 b2 = w2[i];
+        s2 = fmaf(bf16_to_f32(static_cast<uint16_t>(b2.x & 0xFFFFu)), xv.x, s2);
+        s2 = fmaf(bf16_to_f32(static_cast<uint16_t>(b2.x >> 16)), xv.y, s2);
+        s2 = fmaf(bf16_to_f32(static_cast<uint16_t>(b2.y & 0xFFFFu)), xv.z, s2);
+        s2 = fmaf(bf16_to_f32(static_cast<uint16_t>(b2.y >> 16)), xv.w, s2);
+        const uint2 b3 = w3[i];
+        s3 = fmaf(bf16_to_f32(static_cast<uint16_t>(b3.x & 0xFFFFu)), xv.x, s3);
+        s3 = fmaf(bf16_to_f32(static_cast<uint16_t>(b3.x >> 16)), xv.y, s3);
+        s3 = fmaf(bf16_to_f32(static_cast<uint16_t>(b3.y & 0xFFFFu)), xv.z, s3);
+        s3 = fmaf(bf16_to_f32(static_cast<uint16_t>(b3.y >> 16)), xv.w, s3);
+    }
+    s0 = wave32_sum_dpp(s0);
+    s1 = wave32_sum_dpp(s1);
+    s2 = wave32_sum_dpp(s2);
+    s3 = wave32_sum_dpp(s3);
+    __shared__ float sw[4][8];
+    if (lane == 0) {
+        sw[0][wid] = s0;
+        sw[1][wid] = s1;
+        sw[2][wid] = s2;
+        sw[3][wid] = s3;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float tot = sw[tid][0] + sw[tid][1] + sw[tid][2] + sw[tid][3]
+                  + sw[tid][4] + sw[tid][5] + sw[tid][6] + sw[tid][7];
+        Y[static_cast<size_t>(m) * 4 + tid] = tot;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 mix_bf16_gemm_small_n_kernel(
     const uint16_t* __restrict__ W,
@@ -4661,7 +4748,7 @@ mix_bf16_gemm_small_n_kernel(
     }
 }
 
-template <int B>
+template <int B, int STRIDE = 136, bool SWIZZLE = false>
 __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     const uint8_t* __restrict__ codes,
     int row_base,
@@ -4670,7 +4757,7 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
     uint32_t mad_a,
     uint32_t mad_b,
     int lane,
-    uint16_t sW_wave[16][136]) {
+    uint16_t sW_wave[16][STRIDE]) {
     const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
     constexpr size_t kBlkBytes = (kBlockK * B) / 8;
     constexpr uint32_t kCodeMask = (1u << B) - 1u;
@@ -4713,7 +4800,8 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
         s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
         s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
 
-        reinterpret_cast<uint2*>(&sW_wave[r][lane * 4])[0] = make_uint2(
+        const int dst_col = SWIZZLE ? ((lane * 4) ^ ((r & 7) << 4)) : (lane * 4);
+        reinterpret_cast<uint2*>(&sW_wave[r][dst_col])[0] = make_uint2(
             f32x2_to_f16x2(mad1_decode_q(s0, mad_a, mad_b), mad1_decode_q(s1, mad_a, mad_b)),
             f32x2_to_f16x2(mad1_decode_q(s2, mad_a, mad_b), mad1_decode_q(s3, mad_a, mad_b)));
     }
@@ -5229,6 +5317,15 @@ void mix_bf16_gemm_small_n_f32(
     int K,
     void* stream) {
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (N == 4) {
+        hipLaunchKernelGGL(
+            mix_bf16_gemm_n4_kernel,
+            dim3(static_cast<unsigned>(M)),
+            dim3(256),
+            0, s,
+            d_w_bf16, d_x_f32, d_y_f32, K);
+        return;
+    }
     hipLaunchKernelGGL(
         mix_bf16_gemm_small_n_kernel,
         dim3(static_cast<unsigned>(M), static_cast<unsigned>(N)),

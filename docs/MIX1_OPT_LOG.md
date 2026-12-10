@@ -23,7 +23,7 @@
 | --- | ---: | ---: | ---: | :---: |
 | **Code Decode (`160 tok`)** | **`145.97 tok/s`** (`--spec 3`, `default` 48K, `6.85 ms/tok`) / **`139.29`** (`+GGUF LoRA`) | `161.03 tok/s` (`IQ3_XXS+LoRA`) / `143.47` (`UD-IQ3_S`) | **`BEATS UD-IQ3_S (+1.7%)`** / `+10.3%` vs `IQ3_XXS` | `ΔKLD=0.000`, `0-SSD PASS` |
 | **JA Decode (`160 tok`)** | **`103.67 tok/s`** (`--spec 1`, `48k-ja`) / **`103.47`** (`+GGUF LoRA`, `accept 65.6%`) | `126.42 tok/s` (no LoRA) / `109.73` (`+LoRA`) | `+21.9%` / `+6.1%` (`+LoRA`) | **`>= 100 tok/s` GATE PASS**, `0-SSD PASS` |
-| **16K Prefill** | **`2,661.8 tok/s`** (`chunk=2048`, `PF_COMBINE=1`, `6.16 s`) / **`2,390.8`** (`+22L GGUF LoRA`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `1.56×` | `ΔKLD=0.000299` (Gold), `0-SSD PASS` |
+| **16K Prefill** | **`2,687.0 tok/s`** (`chunk=2048`, `PF_COMBINE=1`, Wave 11A, `6.10 s`) / **`2,390.8`** (`+22L GGUF LoRA`) | `4,152 tok/s` (`UD-IQ3_S`) / `3,904` (`IQ3_XXS+LoRA`) | `1.55×` | `ΔKLD=0.00084` (Gold), `0-SSD PASS` |
 | **32K / 96K Prefill** | 32K **`1,707.8`** (Needle 3/3, dec `115.66`) / 96K **`1,559.3`** (`int8`, `chunk=1024`) | 96K `3,732`, dec `111.35` | `2.39×` | `mean ΔKLD=0.0027`, `0-SSD PASS` |
 | **192K / 256K Needle 3/3** | 192K **`1,196.3`** (3/3, `k8v4`) / **256K (`262,144`)** **`749.7`** (**Needle 3/3 PASS**, `100%` VRAM exp, dec `134.4` MTP) | 192K `3,271` / 256K N/A | **256K 3/3 on Display!** | **Needle 3/3 PASS**, `0-SSD PASS` |
 | **512K–1M Hybrid KV (`--kv-hybrid` / `--kv-cold-q4`)** | **512K** dec `133.02` (`2/10` VRAM) / **1M (`1,048,576`)** **`119.84 tok/s`** (Step 1 `k8v4`, `8.16 GiB` RAM) & **`94.10`** (Step 2 `q4_0` Cold, **`-2.58 GiB` RAM**) | N/A (WDDM cap) | **1M on 16GB Display!** | Step 1 `0.000`, Step 2 **`0.000105`** (Gold), **`0-SSD PASS`** |
@@ -121,7 +121,7 @@ env $PF_ENV ./build-linux-q4lite-hip/strata-mix --mix "$MIX" --ple "$PLE" --mtp 
 | Wave 9A + St1-1 | `9c91b0917` | `1,813.0` | — | **`1,559.3`** (`--kv int8`, `100%` VRAM, `+42.2%`) | — |
 | Wave 9B | `3aa946d75` | `1,855.3` | — | `1,234.8` (`chunk=2048`; use `1024`) | `1,128.8` (`k8v4`, `chunk=256`, `100%` VRAM) |
 | **Wave 9C** | `cacf7f336` | **`2,419.3`** | — | — | **`1,196.3`** (**3/3 PASS**, `k8v4`, `2.57×`, dec **`57.63`**) |
-| **Wave 10B** | `HEAD` | **`2,661.8`** (`+8.8%`, `PF_COMBINE`) | Pinned route + `auto` | **256K** **`749.7`** (**Needle 3/3 PASS**!) | **512K** dec `133.0` / **1M** dec **`119.84`** (Step 1) / **`94.10`** (Step 2 `-2.58 GiB`, `0-SSD PASS`) |
+| **Wave 11A** | `HEAD` | **`2,687.0`** (`+11.1%` vs 9C) | `hc.inject` N=4 4× + WMMA L2 swizzle + `f32_to_f16` 4× MLP | **256K** **`749.7`** (**3/3 PASS**) | **512K** dec `133.0` / **1M** dec **`119.84`** (Step 1) / **`94.10`** (Step 2 `-2.58 GiB`, `0-SSD PASS`) |
 
 ---
 

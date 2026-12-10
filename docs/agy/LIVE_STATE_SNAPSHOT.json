@@ -38,7 +38,7 @@
     "decode_code_lora_tok_s": 139.29,
     "decode_ja_tok_s": 103.67,
     "decode_ja_lora_tok_s": 103.47,
-    "prefill_16k_tok_s": 2661.8,
+    "prefill_16k_tok_s": 2687.0,
     "prefill_16k_lora_tok_s": 2390.8,
     "prefill_96k_int8_tok_s": 1559.3,
     "prefill_192k_k8v4_tok_s": 1196.3,
