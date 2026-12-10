@@ -1202,3 +1202,72 @@ class ByteTokenizer:
         for t in ids:
             raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
         return raw.decode("utf-8", errors=errors)
+
+
+def is_mix_serve_config(cfg: dict, exe: str | None = None) -> bool:
+    """Return True when the run config targets ``strata-mix`` (MIX1 v1 / qwen4exp_mix1)."""
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("arch") == "qwen4exp_mix1" or cfg.get("engine_kind") == "strata-mix":
+        return True
+    candidate = str(exe or cfg.get("exe") or "")
+    return os.path.basename(candidate).lower().startswith("strata-mix")
+
+
+def prepare_mix_serve_launch(
+    cfg: dict,
+    exe: str,
+    base_env: dict | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build sanitized ``strata-mix --serve`` args (without leading binary/--serve) and env."""
+    from serve import mix_serve_adapter
+
+    model_path = str(cfg.get("model") or cfg.get("mix_model") or "")
+    ple_path = str(cfg.get("ple") or cfg.get("ple_path") or "")
+    n_ctx = int(cfg.get("n_ctx") or cfg.get("ctx") or 32768)
+    kv_format = str(cfg.get("kv_format") or cfg.get("kv") or "auto")
+    os_profile = str(
+        cfg.get("os_profile")
+        or ("win11-wddm" if sys.platform == "win32" else "linux-display")
+    )
+    frspec_profile = str(cfg.get("frspec_profile") or "default")
+    sampling = cfg.get("sampling") if isinstance(cfg.get("sampling"), dict) else {}
+    temperature = float(sampling.get("temperature", cfg.get("temperature", 0.6)))
+    requested_chunk = int(cfg.get("prefill_chunk") or 2048)
+    use_hip_graph = bool(cfg.get("use_hip_graph", sys.platform != "win32"))
+
+    plan = mix_serve_adapter.build_mix_serve_plan(
+        binary_path=exe,
+        model_path=model_path,
+        ple_path=ple_path,
+        n_ctx=n_ctx,
+        kv_format=kv_format,
+        os_profile=os_profile,
+        frspec_profile=frspec_profile,
+        temperature=temperature,
+        enable_mtp_rejection_sampling=bool(cfg.get("mtp_rejection_sampling", True)),
+        requested_prefill_chunk=requested_chunk,
+        use_hip_graph=use_hip_graph,
+        base_env=base_env,
+    )
+    # StrataEngine prepends `[exe, "--serve", *args]`, so strip the leading binary and "--serve".
+    args = [a for a in plan.argv[1:] if a != "--serve"]
+    env = dict(plan.env)
+    for k in plan.unset_env:
+        env.pop(k, None)
+    return args, env
+
+
+def validate_resume_prefix_extension(
+    prev_tokens: list[int] | tuple[int, ...] | None,
+    prompt_tokens: list[int] | tuple[int, ...] | None,
+    reported_reused: int,
+) -> int:
+    """Enforce strict prefix-extension check for ``RESUME n`` before trusting reused count."""
+    if reported_reused <= 0 or not prev_tokens or not prompt_tokens:
+        return 0
+    if reported_reused > len(prev_tokens) or reported_reused > len(prompt_tokens):
+        return 0
+    if list(prompt_tokens[:reported_reused]) != list(prev_tokens[:reported_reused]):
+        return 0
+    return int(reported_reused)

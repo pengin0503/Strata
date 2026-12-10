@@ -143,6 +143,56 @@ class MixServeAdapterTests(unittest.TestCase):
         self.assertEqual(session.handle_command("QUIT"), [])
         self.assertTrue(session.closed)
 
+    def test_server_parts_wiring_and_strict_resume_guard(self) -> None:
+        term_dir = str(REPO_ROOT / "terminal")
+        if term_dir not in sys.path:
+            sys.path.insert(0, term_dir)
+        from serve.server_parts.engines import (
+            is_mix_serve_config,
+            prepare_mix_serve_launch,
+            validate_resume_prefix_extension,
+        )
+        from serve.server_parts.http_api import apply_rx7800xt_autotune_request_overrides
+
+        cfg = {
+            "arch": "qwen4exp_mix1",
+            "model": "/home/pengin0503/models/qwen4-mix-s/Qwen4-35B-A3B-mix-s.mix",
+            "ple": "/home/pengin0503/models/ple.gguf",
+            "n_ctx": 196608,
+            "kv_format": "auto",
+            "os_profile": "ubuntu_2404_display",
+            "temperature": 0.6,
+        }
+        self.assertTrue(is_mix_serve_config(cfg, "/opt/strata/strata-mix"))
+        args, env = prepare_mix_serve_launch(
+            cfg,
+            "/opt/strata/strata-mix",
+            {"STRATA_DRIVE_TEMP": "1", "PATH": "/usr/bin"},
+        )
+        self.assertNotIn("--serve", args)
+        self.assertIn("k8v4", args)
+        self.assertNotIn("STRATA_DRIVE_TEMP", env)
+        self.assertEqual(env["STRATA_HC_Q8"], "0")
+        self.assertEqual(env["STRATA_KV_FP8"], "0")
+        self.assertEqual(env["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+
+        # Strict prefix-extension guard for RESUME n
+        self.assertEqual(validate_resume_prefix_extension([1, 2, 3], [1, 2, 3, 4], 3), 3)
+        self.assertEqual(validate_resume_prefix_extension([1, 2, 3], [1, 9, 3, 4], 3), 0)
+        self.assertEqual(validate_resume_prefix_extension([1, 2], [1, 2, 3], 5), 0)
+        self.assertEqual(validate_resume_prefix_extension([], [1, 2], 1), 0)
+
+        # Desktop rx7800xtAutoTune request override helper
+        s1 = apply_rx7800xt_autotune_request_overrides(
+            {"rx7800xtAutoTune": {"temperature": 0.55}}, {}
+        )
+        self.assertAlmostEqual(s1["temperature"], 0.55)
+        s2 = apply_rx7800xt_autotune_request_overrides(
+            {"temperature": 0.0, "rx7800xtAutoTune": {"temperature": 0.55}},
+            {"temperature": 0.0},
+        )
+        self.assertEqual(s2["temperature"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

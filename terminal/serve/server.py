@@ -155,6 +155,9 @@ from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, fil
     end_token_ids,
 )
 from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file split)
+    is_mix_serve_config,
+    prepare_mix_serve_launch,
+    validate_resume_prefix_extension,
     ByteTokenizer,
     ClientGone,
     DRAFT_COSTS_DEFAULT_PLATFORMS,
@@ -248,6 +251,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     vision_start_error,
 )
 from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
+    apply_rx7800xt_autotune_request_overrides,
     BadBody,
     CARD_PENALTIES,
     DESKTOP_FREE_MIB,
@@ -1682,7 +1686,14 @@ class StrataEngine:
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
-                    self.reused = int(line.split()[1])
+                    reported = int(line.split()[1])
+                    prev_ids = getattr(self, "_last_prefix_tokens", None)
+                    cur_ids = getattr(self, "_active_prompt_tokens", None)
+                    self.reused = (
+                        validate_resume_prefix_extension(prev_ids, cur_ids, reported)
+                        if prev_ids is not None and cur_ids is not None
+                        else reported
+                    )
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
@@ -9205,6 +9216,10 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
+    if is_mix_serve_config(cfg, exe):
+        mix_args, mix_env = prepare_mix_serve_launch(cfg, exe, env)
+        return StrataEngine(exe, mix_args + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=mix_env, lazy=lazy,
+                            retry_args=None, retry_vram_args=None, inkling=False)
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, effort_end), retry_vram_args=nodraft_retry_args(cfg, exe, effort_end),

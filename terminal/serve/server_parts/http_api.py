@@ -905,3 +905,18 @@ def arm_faulthandler(env: dict | None = None) -> bool:
         return True
     except Exception:                                  # noqa: BLE001 - arming a crash reporter never breaks a start
         return False
+
+
+def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict:
+    """Apply bounded Desktop ``rx7800xtAutoTune`` request hints without overriding explicit caller fields."""
+    out = dict(sampling or {})
+    if not isinstance(req, dict):
+        return out
+    hint = req.get("rx7800xtAutoTune")
+    if not isinstance(hint, dict):
+        return out
+    if "temperature" not in out and req.get("temperature") is None:
+        raw_temp = hint.get("temperature")
+        if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
+            out["temperature"] = max(0.0, min(2.0, float(raw_temp)))
+    return out
