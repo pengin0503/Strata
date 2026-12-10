@@ -59,4 +59,4 @@ Wave 5 の全 10 レーン移植コードおよび既定設定は、以下のハ
 - **`mix-m` デフォルト昇格（`mix-m` default promotion）**:
   - `mix-m`（`15.23 GiB`）を既定プロファイルに昇格する上流変更は、16 GiB VRAM（特に Win11 WDDM `14,848 MiB`）で VRAM 超過・RAM 流出を引き起こすため不採用とし、`strata-RX7800XT` は `mix-s`（`12.437 GiB`）を正本として維持する。
 - **GitHub Actions ワークフロー（`.github/workflows/*`）**:
-  - Wave 5 上流 XeStrata 移植では、責務分離と安全制約のため既存の `.github/workflows/` ワークフローファイルを変更しない。
+  - Wave 5 上流 XeStrata 移植では、責務分離と安全制約のため既存の `.github/workflows/*` ワークフローファイルを変更しない。
