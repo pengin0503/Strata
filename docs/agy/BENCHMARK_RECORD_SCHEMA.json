@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-10",
+  "purpose": "Canonical JSON record schema for all Phase C real-HW A/B runs so agy can compare runs programmatically.",
+  "required_fields": [
+    "run_id",
+    "timestamp_iso",
+    "node_id",
+    "commit_sha",
+    "os_profile",
+    "rocm_version",
+    "model_id",
+    "kv_mode",
+    "ctx_len",
+    "metrics",
+    "invariants",
+    "verdict"
+  ],
+  "example_record": {
+    "run_id": "2026-12-10_N5_track1_wmma64x32_ab",
+    "timestamp_iso": "2026-12-10T12:00:00+09:00",
+    "node_id": "N5_TRACK1_PREFILL_WMMA_LDS",
+    "commit_sha": "0000000000000000000000000000000000000000",
+    "os_profile": "ubuntu_2404_display",
+    "rocm_version": "10.2 (Clang 24.0.0)",
+    "model_id": "qwen4-35b-a3b-mix-s",
+    "kv_mode": "k8v4",
+    "ctx_len": 16384,
+    "metrics": {
+      "decode_code_tok_s": 136.15,
+      "decode_ja_tok_s": 97.41,
+      "prefill_16k_tok_s": 3120.0,
+      "peak_vram_mib": 14120,
+      "delta_kld": 0.0012,
+      "needle_score": "3/3",
+      "sustained_10m_drift_pct": 1.1,
+      "gpu_power_avg_w": 245.0,
+      "vgpr_count_max": 96,
+      "scratch_spill_bytes": 0
+    },
+    "invariants": {
+      "pswpin_delta": 0,
+      "pswpout_delta": 0,
+      "strata_drive_temp_unset": true,
+      "STRATA_HC_Q8": 0,
+      "STRATA_KV_FP8": 0,
+      "protected_paths_untouched": true
+    },
+    "baseline_delta": {
+      "decode_code_pct": 0.0,
+      "decode_ja_pct": 0.0,
+      "prefill_16k_pct": 74.4
+    },
+    "verdict": "ACCEPT",
+    "notes": "BK+8=40 halfs LDS padding eliminated bank conflicts; f32 WMMA accum preserved KLD."
+  },
+  "verdict_enum": ["ACCEPT", "REJECT", "DEAD_END", "BLOCKED"]
+}
