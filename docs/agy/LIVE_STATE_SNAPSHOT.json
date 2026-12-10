@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T16:12:00+09:00",
+  "updated_at": "2026-12-10T16:31:00+09:00",
   "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
   "branch": "rx7800xt-opt",
   "open_pr": null,
@@ -16,27 +16,32 @@
     "WAVE8C_DPP_HC_BF16_I8",
     "WAVE9A_PF_FUSE",
     "WAVE9B_PREFILL_WMMA_V2_AND_BM64_MOE",
+    "WAVE9C_QSA_WMMA_AND_PF_WMMA_ROUTER",
     "STAGE2_FRSPEC_48K_JA_MALL",
-    "LONGCTX_192K_K8V4_100PCT_VRAM"
+    "LONGCTX_192K_K8V4_NEEDLE_3_OF_3",
+    "M9_OS_SOFTWARE_GGUF_LORA_AB_PASS"
   ],
-  "active_node": "N5_TRACK1_ONTHEFLY_LDS_DENSE_WMMA_AND_QSA_PREFILL",
+  "active_node": "WAVE10_ONTHEFLY_DENSE_WMMA_AND_ASYNC_PLE_PREFETCH",
   "next_ready_hw_free_nodes": [],
   "next_ready_real_hw_nodes": [
-    "N5_TRACK1_ONTHEFLY_LDS_DENSE_WMMA_AND_QSA_PREFILL",
-    "N6_TRACK3_GDN_FUSION_CHUNKED",
-    "M9_OS_SOFTWARE_LORA_AB_EVAL",
-    "LONGCTX_192K_K8V4_NEEDLE_3_OF_3"
+    "WAVE10_ONTHEFLY_DENSE_WMMA_AND_ASYNC_PLE_PREFETCH",
+    "PHASE_ALIASED_VRAM_LENDING_LONGCTX",
+    "SUSTAINED_10M_THERMAL_POWER_COST_AUDIT"
   ],
   "latest_verified_metrics": {
     "os_profile": "ubuntu_2404_display",
     "vram_cap_mib": 15360,
-    "decode_code_tok_s": 145.52,
-    "decode_ja_tok_s": 103.62,
-    "prefill_16k_tok_s": 1855.3,
+    "decode_code_tok_s": 145.97,
+    "decode_code_lora_tok_s": 139.29,
+    "decode_ja_tok_s": 103.67,
+    "decode_ja_lora_tok_s": 103.47,
+    "prefill_16k_tok_s": 2419.3,
     "prefill_96k_int8_tok_s": 1559.3,
-    "prefill_192k_k8v4_tok_s": 1128.8,
+    "prefill_192k_k8v4_tok_s": 1196.3,
+    "needle_192k_k8v4_score": "3/3",
     "k8v4_mib_per_1k": 7.68,
     "combined_delta_kld_decode": 0.0,
+    "prefill_wmma_router_delta_kld": 0.00471,
     "zero_ssd_pass": true
   },
   "open_blockers": []

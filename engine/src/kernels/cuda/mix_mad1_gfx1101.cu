@@ -4644,6 +4644,264 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
     }
 }
 
+// Wave 9C: Prefill router post-pass (softmax + top-K + shared-expert gate sigmoid) after WMMA logits[N, E].
+// 1 Wave32 per token -> < 0.05 ms for N=2048 (replaces 442 ms scalar k_router GEMV).
+__global__ void __launch_bounds__(32)
+mix_router_topk_sg_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ x,
+    const float* __restrict__ sgw,
+    float* __restrict__ sg_out,
+    int32_t* __restrict__ idx_out,
+    float* __restrict__ w_out,
+    int E,
+    int D,
+    int top_k,
+    int norm_topk) {
+    const int tok = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+
+    // 1. Shared-expert gate: sg = sigmoid(dot(sgw, x[tok]))
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(tok) * D);
+    const float4* s4 = reinterpret_cast<const float4*>(sgw);
+    const int d4 = D >> 2;
+    float sg_acc = 0.0f;
+    for (int i = lane; i < d4; i += 32) {
+        const float4 xv = x4[i];
+        const float4 sv = s4[i];
+        sg_acc = fmaf(xv.x, sv.x, sg_acc);
+        sg_acc = fmaf(xv.y, sv.y, sg_acc);
+        sg_acc = fmaf(xv.z, sv.z, sg_acc);
+        sg_acc = fmaf(xv.w, sv.w, sg_acc);
+    }
+    sg_acc = wave32_sum_dpp(sg_acc);
+    if (lane == 0) {
+        sg_out[tok] = 1.0f / (1.0f + __expf(-sg_acc));
+    }
+
+    // 2. Softmax over E <= 256 logits (8 elements per lane)
+    const float* row = logits + static_cast<size_t>(tok) * E;
+    float p[8];
+    float vmax = -1e30f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = i * 32 + lane;
+        const float v = (e < E) ? row[e] : -1e30f;
+        p[i] = v;
+        if (v > vmax) vmax = v;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        vmax = fmaxf(vmax, __shfl_xor(vmax, off, 32));
+    }
+    float esum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = i * 32 + lane;
+        if (e < E) {
+            p[i] = __expf(p[i] - vmax);
+            esum += p[i];
+        } else {
+            p[i] = 0.0f;
+        }
+    }
+    esum = wave32_sum_dpp(esum);
+    const float inv_s = 1.0f / __shfl(esum, 0, 32);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] *= inv_s;
+
+    // 3. Exact Top-K selection (tie-break: smaller expert id wins)
+    float chosen[16];
+    int cidx[16];
+    float csum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1.0f;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = i * 32 + lane;
+            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+        }
+        float mv = bv;
+        int mi = bi;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor(mv, off, 32);
+            const int oi = __shfl_xor(mi, off, 32);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        chosen[k] = mv;
+        cidx[k] = mi;
+        csum += mv;
+        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
+    }
+    if (lane == 0) {
+        int32_t* oidx = idx_out + static_cast<size_t>(tok) * top_k;
+        float* ow = w_out + static_cast<size_t>(tok) * top_k;
+        const float inv_c = norm_topk ? (1.0f / csum) : 1.0f;
+        for (int k = 0; k < top_k; ++k) {
+            oidx[k] = cidx[k];
+            ow[k] = chosen[k] * inv_c;
+        }
+    }
+}
+
+// Multi-layer GPU FP16 Dense LoRA Step A: z[t, r] = dot(A_f16[r, :], x[t, :])
+template <int T>
+__global__ void __launch_bounds__(128)
+mix_dense_lora_a_f16_kernel(
+    const uint16_t* __restrict__ A,
+    const float* __restrict__ x,
+    float* __restrict__ z,
+    int R,
+    int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (r >= R) return;
+
+    const uint4* a8 = reinterpret_cast<const uint4*>(A + static_cast<size_t>(r) * K);
+    const int k8 = K >> 3;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+    for (int i = lane; i < k8; i += 32) {
+        const uint4 w = a8[i];
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&w.x);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&w.y);
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&w.z);
+        const __half2 h3 = *reinterpret_cast<const __half2*>(&w.w);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        const float2 f2 = __half22float2(h2);
+        const float2 f3 = __half22float2(h3);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K);
+            const float4 xa = x4[i * 2];
+            const float4 xb = x4[i * 2 + 1];
+            acc[t] = fmaf(f0.x, xa.x, acc[t]);
+            acc[t] = fmaf(f0.y, xa.y, acc[t]);
+            acc[t] = fmaf(f1.x, xa.z, acc[t]);
+            acc[t] = fmaf(f1.y, xa.w, acc[t]);
+            acc[t] = fmaf(f2.x, xb.x, acc[t]);
+            acc[t] = fmaf(f2.y, xb.y, acc[t]);
+            acc[t] = fmaf(f3.x, xb.z, acc[t]);
+            acc[t] = fmaf(f3.y, xb.w, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float s = wave32_sum_dpp(acc[t]);
+        if (lane == 0) z[static_cast<size_t>(t) * R + r] = s;
+    }
+}
+
+// Multi-layer GPU FP16 Dense LoRA Step B: y[t, n] += scale * dot(B_f16[n, :], z[t, :])
+template <int T>
+__global__ void __launch_bounds__(128)
+mix_dense_lora_b_f16_kernel(
+    const uint16_t* __restrict__ B,
+    const float* __restrict__ z,
+    float* __restrict__ y,
+    int N,
+    int R,
+    float scale) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (n >= N) return;
+
+    const uint16_t* brow = B + static_cast<size_t>(n) * R;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+    for (int r = lane; r < R; r += 32) {
+        const __half h = *reinterpret_cast<const __half*>(&brow[r]);
+        const float bw = __half2float(h);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[t] = fmaf(bw, z[static_cast<size_t>(t) * R + r], acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float s = wave32_sum_dpp(acc[t]);
+        if (lane == 0) y[static_cast<size_t>(t) * N + n] += scale * s;
+    }
+}
+
+// Single-launch Fused MoE rank-2 FP16 LoRA down add directly into d_down_tmp[slot, 0..D-1]
+__global__ void __launch_bounds__(256)
+mix_moe_lora_down_r2_add_f16_kernel(
+    const uint16_t* __restrict__ A_exps,  // [n_exp, 2, n_ff]
+    const uint16_t* __restrict__ B_exps,  // [n_exp, D, 2]
+    const float* __restrict__ d_gu,       // [n_slots, 2 * n_ff]
+    const int32_t* __restrict__ top_ids,  // [n_slots]
+    float* __restrict__ d_down_tmp,       // [n_slots, D]
+    int n_ff,
+    int D,
+    float scale) {
+    __shared__ float s_z[2];
+    const int slot = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int e = top_ids[slot];
+
+    // Wave 0 computes z[0], z[1] = A[e] @ (silu(gate) * up)
+    if (tid < 32) {
+        const int lane = tid;
+        const float* gate_p = d_gu + static_cast<size_t>(slot) * (2 * n_ff);
+        const float* up_p = gate_p + n_ff;
+        const uint16_t* a0_p = A_exps + static_cast<size_t>(e) * (2 * n_ff);
+        const uint16_t* a1_p = a0_p + n_ff;
+        const int n4 = n_ff >> 2;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int i = lane; i < n4; i += 32) {
+            const float4 g = reinterpret_cast<const float4*>(gate_p)[i];
+            const float4 u = reinterpret_cast<const float4*>(up_p)[i];
+            const float h0 = (g.x / (1.0f + __expf(-g.x))) * u.x;
+            const float h1 = (g.y / (1.0f + __expf(-g.y))) * u.y;
+            const float h2 = (g.z / (1.0f + __expf(-g.z))) * u.z;
+            const float h3 = (g.w / (1.0f + __expf(-g.w))) * u.w;
+
+            const uint2 w0 = reinterpret_cast<const uint2*>(a0_p)[i];
+            const float2 f0a = __half22float2(*reinterpret_cast<const __half2*>(&w0.x));
+            const float2 f0b = __half22float2(*reinterpret_cast<const __half2*>(&w0.y));
+            acc0 = fmaf(f0a.x, h0, acc0);
+            acc0 = fmaf(f0a.y, h1, acc0);
+            acc0 = fmaf(f0b.x, h2, acc0);
+            acc0 = fmaf(f0b.y, h3, acc0);
+
+            const uint2 w1 = reinterpret_cast<const uint2*>(a1_p)[i];
+            const float2 f1a = __half22float2(*reinterpret_cast<const __half2*>(&w1.x));
+            const float2 f1b = __half22float2(*reinterpret_cast<const __half2*>(&w1.y));
+            acc1 = fmaf(f1a.x, h0, acc1);
+            acc1 = fmaf(f1a.y, h1, acc1);
+            acc1 = fmaf(f1b.x, h2, acc1);
+            acc1 = fmaf(f1b.y, h3, acc1);
+        }
+        acc0 = wave32_sum_dpp(acc0);
+        acc1 = wave32_sum_dpp(acc1);
+        if (lane == 0) {
+            s_z[0] = acc0 * scale;
+            s_z[1] = acc1 * scale;
+        }
+    }
+    __syncthreads();
+
+    const float z0 = s_z[0];
+    const float z1 = s_z[1];
+    const uint32_t* b2 = reinterpret_cast<const uint32_t*>(B_exps + static_cast<size_t>(e) * (2 * D));
+    float* out = d_down_tmp + static_cast<size_t>(slot) * D;
+    for (int d = tid; d < D; d += 256) {
+        const uint32_t bv = b2[d];
+        const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
+        out[d] += fmaf(bf.x, z0, bf.y * z1);
+    }
+}
+
 }  // namespace
 
 void mix_bf16_gemm_small_n_f32(
@@ -4705,6 +4963,102 @@ void mix_mad1_moe_prefill_wmma_bm64_f32(
         dim3(128),
         0, s,
         d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b);
+}
+
+void mix_router_topk_sg_f32(
+    const float* d_logits,
+    const float* d_x,
+    const float* d_sgw,
+    float* d_sg,
+    int32_t* d_idx,
+    float* d_w,
+    int N,
+    int E,
+    int D,
+    int top_k,
+    bool norm_topk,
+    void* stream) {
+    if (N <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_router_topk_sg_kernel,
+        dim3(static_cast<unsigned>(N)),
+        dim3(32),
+        0, s,
+        d_logits, d_x, d_sgw, d_sg, d_idx, d_w, E, D, top_k, norm_topk ? 1 : 0);
+}
+
+void mix_dense_lora_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_y,
+    int T,
+    int N_out,
+    int R,
+    int K_in,
+    float scale,
+    void* stream) {
+    if (T <= 0 || R <= 0 || scale == 0.0f) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 ga(static_cast<unsigned>((R + 3) / 4));
+    const dim3 gb(static_cast<unsigned>((N_out + 3) / 4));
+    switch (T) {
+        case 1:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<1>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_f16_kernel<1>), gb, dim3(128), 0, s, d_B_f16, d_z, d_y, N_out, R, scale);
+            break;
+        case 2:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<2>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_f16_kernel<2>), gb, dim3(128), 0, s, d_B_f16, d_z, d_y, N_out, R, scale);
+            break;
+        case 3:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<3>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_f16_kernel<3>), gb, dim3(128), 0, s, d_B_f16, d_z, d_y, N_out, R, scale);
+            break;
+        case 4:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<4>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_f16_kernel<4>), gb, dim3(128), 0, s, d_B_f16, d_z, d_y, N_out, R, scale);
+            break;
+        case 5:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<5>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_f16_kernel<5>), gb, dim3(128), 0, s, d_B_f16, d_z, d_y, N_out, R, scale);
+            break;
+        default:
+            for (int t = 0; t < T; ++t) {
+                mix_dense_lora_add_f16_f32(
+                    d_A_f16, d_B_f16,
+                    d_x + static_cast<size_t>(t) * K_in,
+                    d_z,
+                    d_y + static_cast<size_t>(t) * N_out,
+                    1, N_out, R, K_in, scale, stream);
+            }
+            break;
+    }
+}
+
+void mix_moe_lora_down_r2_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    float scale,
+    void* stream) {
+    const int n_slots = T * top_k;
+    if (n_slots <= 0 || scale == 0.0f) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_moe_lora_down_r2_add_f16_kernel,
+        dim3(static_cast<unsigned>(n_slots)),
+        dim3(256),
+        0, s,
+        d_A_exps_f16, d_B_exps_f16, d_gu, d_top_ids, d_down_tmp, n_ff, D, scale);
 }
 
 }  // namespace strata::kernels

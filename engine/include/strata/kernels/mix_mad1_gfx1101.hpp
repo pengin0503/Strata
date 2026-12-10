@@ -573,4 +573,50 @@ void mix_moe_swiglu_fwht128_batch_f16(
     int n_ff,
     void* stream);
 
+/// Prefill router post-pass after WMMA logits[N, E]: softmax + top-K (normalized) + shared gate sigmoid(dot(sgw, x)).
+void mix_router_topk_sg_f32(
+    const float* d_logits,
+    const float* d_x,
+    const float* d_sgw,
+    float* d_sg,
+    int32_t* d_idx,
+    float* d_w,
+    int N,
+    int E,
+    int D,
+    int top_k,
+    bool norm_topk,
+    void* stream);
+
+/// Multi-layer GPU FP16 dense LoRA add (handles arbitrary rank R <= 512, T <= 5):
+///   z[t, r] = dot(A_f16[r, :], x[t, :])
+///   y[t, n] += scale * dot(B_f16[n, :], z[t, :])
+void mix_dense_lora_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_y,
+    int T,
+    int N_out,
+    int R,
+    int K_in,
+    float scale,
+    void* stream);
+
+/// Fused MoE rank-2 GPU FP16 LoRA down add directly into d_down_tmp[T * top_k, D]:
+/// Computes silu(gate)*up on the fly from d_gu[slot, 2*n_ff], projects via A[e, 2, n_ff] & B[e, D, 2].
+void mix_moe_lora_down_r2_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    float scale,
+    void* stream);
+
 }  // namespace strata::kernels
