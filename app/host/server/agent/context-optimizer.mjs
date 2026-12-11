@@ -103,16 +103,30 @@ async function select(config, items, focus, signal) {
   return ids;
 }
 
+function combineSignals(signal, deadline) {
+  if (!signal) return { signal: deadline, cleanup: () => {} };
+  if (typeof AbortSignal.any === 'function') return { signal: AbortSignal.any([signal, deadline]), cleanup: () => {} };
+  const ctrl = new AbortController();
+  const onAbort = src => () => { if (!ctrl.signal.aborted) ctrl.abort(src.reason); };
+  if (signal.aborted) { ctrl.abort(signal.reason); return { signal: ctrl.signal, cleanup: () => {} }; }
+  if (deadline.aborted) { ctrl.abort(deadline.reason); return { signal: ctrl.signal, cleanup: () => {} }; }
+  const a = onAbort(signal), b = onAbort(deadline);
+  signal.addEventListener('abort', a, { once: true });
+  deadline.addEventListener('abort', b, { once: true });
+  return { signal: ctrl.signal, cleanup: () => { signal.removeEventListener('abort', a); deadline.removeEventListener('abort', b); } };
+}
+
 /** The settings check exercises the same request and response contract with synthetic text. */
 export async function probeContextOptimizer(config, signal) {
   if (!config.baseUrl || !config.model) return false;
   if (config.model === 'builtin') return true;
   const deadline = AbortSignal.timeout(config.timeoutMs);
+  const combined = combineSignals(signal, deadline);
   try {
-    await select(config, [{ id: 1, role: 'tool result', text: 'Test result: 3 passed.' }], 'Which tests passed?',
-      signal ? AbortSignal.any([signal, deadline]) : deadline);
+    await select(config, [{ id: 1, role: 'tool result', text: 'Test result: 3 passed.' }], 'Which tests passed?', combined.signal);
     return true;
   } catch { return false; }
+  finally { combined.cleanup(); }
 }
 
 function callTargetHint(argumentsJson) {
@@ -131,9 +145,10 @@ function excerpts(body) {
   const calls = new Map();
   let size = 0;
   for (const message of body) {
-    if (!['user', 'developer', 'assistant', 'tool'].includes(message.role) || !Array.isArray(message.content)) return null;
+    if (!message || !['user', 'developer', 'assistant', 'tool'].includes(message.role) || !Array.isArray(message.content)) return null;
     const pinned = message.role === 'user' || message.role === 'developer';
     for (const block of message.content) {
+      if (!block || typeof block !== 'object') return null;
       if (block.type === 'reasoning' && message.role === 'assistant') continue;
       if (message.role === 'developer' && ['tool-addition', 'tool-removal'].includes(block.type)) continue;
       let role = message.role;
@@ -184,8 +199,8 @@ function exactMatches(items, focus) {
 }
 
 /** Return a strictly smaller, extractive checkpoint or a reason to use the normal summarizer. */
-export async function optimizeContext(config, options) {
-  const { messages, maxTokens = 4096, signal } = options;
+export async function optimizeContext(config, options = {}) {
+  const { messages, maxTokens = 4096, signal } = options ?? {};
   signal?.throwIfAborted();
   if (!Array.isArray(messages) || messages.length < 3) return { reason: 'insufficient-history' };
   const body = messages.slice(messages[0]?.role === 'system' ? 1 : 0, -1);
@@ -203,7 +218,7 @@ export async function optimizeContext(config, options) {
   let remaining = limit - Buffer.byteLength(render(pinned));
   if (remaining < 256) return { reason: 'protected-history-budget' };
   const previousUser = body.findLast(message => message.role === 'user' && (message.source?.kind ?? 'user') === 'user');
-  const focus = previousUser?.content.map(block => block.text).join('\n').slice(-CHUNK_CHARS) ?? '';
+  const focus = previousUser?.content.map(block => block?.text ?? '').join('\n').slice(-CHUNK_CHARS) ?? '';
   const candidates = records.filter(item => !item.pinned);
   const scores = exactMatches(candidates, focus);
   const priority = (a, b) => scores.get(b.id) - scores.get(a.id) || b.id - a.id;
@@ -219,18 +234,21 @@ export async function optimizeContext(config, options) {
   if (batches[0].length === 0 || batches.length > MAX_BATCHES) return { reason: 'excerpt-budget' };
 
   const deadline = AbortSignal.timeout(config.timeoutMs);
-  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const combined = combineSignals(signal, deadline);
   const picks = [];
   try {
-    for (const batch of batches) picks.push(await select(config, batch.sort(priority), focus, bounded));
+    for (const batch of batches) picks.push(await select(config, batch.sort(priority), focus, combined.signal));
   } catch {
     signal?.throwIfAborted();
     return { reason: deadline.aborted ? 'timeout' : 'model-or-selection-failed' };
+  } finally {
+    combined.cleanup();
   }
   const kept = new Map();
   const keep = id => {
     if (id === undefined || kept.has(id)) return;
     const item = records[id - 1];
+    if (!item) return;
     const cost = Buffer.byteLength(entry(item)) + 2;
     if (cost > remaining) return;
     kept.set(id, item);
@@ -239,7 +257,7 @@ export async function optimizeContext(config, options) {
   // Preserve the strongest direct link to the user's last request alongside the model's semantic picks.
   const anchor = candidates.reduce((best, item) => !best || priority(item, best) < 0 ? item : best, null);
   if (scores.get(anchor?.id) > 0) keep(anchor.id);
-  const newestFirst = picks.toReversed();
+  const newestFirst = [...picks].reverse();
   // Consider the top-ranked excerpt of each batch first. Favor newer batches at equal rank.
   for (let rank = 0; rank < MAX_SELECTION; rank++) {
     for (const ids of newestFirst) keep(ids[rank]);

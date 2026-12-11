@@ -101,15 +101,22 @@ export class HarnessProcess {
     child.stderr.on('data', keep);
     const info = await new Promise((resolveInfo, reject) => {
       const timer = setTimeout(() => reject(new Error(`the agent did not print its address within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+      const onExitStart = code => { cleanup(); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); };
+      const onErrorStart = e => { cleanup(); reject(e); };
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.stdout.removeListener('data', onData);
+        child.removeListener('exit', onExitStart);
+        child.removeListener('error', onErrorStart);
+      };
       const onData = chunk => {
         keep(chunk);
         text += chunk.toString();
         const m = URL_PATTERN.exec(text);
         if (m) {
-          clearTimeout(timer);
+          cleanup();
           // The address is out: the rest of the agent's life streams its log to stdout, and nothing here reads it. Without
           // this the string and the regex grew with the whole uptime of one long session (the app's memory climbed until WebView2 OOMed).
-          child.stdout.removeListener('data', onData);
           child.stdout?.resume?.();
           text = '';
           resolveInfo({ port: Number(m[1]), token: m[2], baseUrl: `http://127.0.0.1:${m[1]}` });
@@ -118,8 +125,8 @@ export class HarnessProcess {
         }
       };
       child.stdout.on('data', onData);
-      child.on('exit', code => { clearTimeout(timer); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); });
-      child.on('error', e => { clearTimeout(timer); reject(e); });
+      child.on('exit', onExitStart);
+      child.on('error', onErrorStart);
     }).catch(async error => { await this.stop(); throw error; });
     this.info = info;
     if (this.pidFile) { try { writeFileSync(this.pidFile, JSON.stringify({ pid: child.pid, at: new Date().toISOString() })); } catch { /* the record is a courtesy */ } }
@@ -131,14 +138,21 @@ export class HarnessProcess {
     const child = this.#child;
     if (!child || this.exited) return;
     const done = new Promise(r => child.once('exit', r));
+    let killTimer = null, waitTimer = null;
     if (process.platform === 'win32') {
       // /T takes the shells and PTYs the agent started; /PID is this child only.
       taskkillTree(child.pid);
     } else {
       child.kill('SIGTERM');
-      setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs).unref();
+      killTimer = setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs);
+      killTimer.unref?.();
     }
-    await Promise.race([done, new Promise(r => setTimeout(r, graceMs + 2000))]);
+    try {
+      await Promise.race([done, new Promise(r => { waitTimer = setTimeout(r, graceMs + 2000); waitTimer.unref?.(); })]);
+    } finally {
+      clearTimeout(killTimer);
+      clearTimeout(waitTimer);
+    }
     if (this.pidFile) rmSync(this.pidFile, { force: true });
   }
 }
@@ -148,10 +162,12 @@ function commandLineOf(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === 'win32') {
     const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', utf8Script(`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`)], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-    return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+    const out = typeof r.stdout === 'string' ? r.stdout.trim() : '';
+    return r.status === 0 && out ? out : null;
   }
-  const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
-  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  const r = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 5000 });
+  const out = typeof r.stdout === 'string' ? r.stdout.trim() : '';
+  return r.status === 0 && out ? out : null;
 }
 
 /**

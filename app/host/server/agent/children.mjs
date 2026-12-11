@@ -114,6 +114,7 @@ export class ChildProjector {
   consume(item) {
     const frames = [];
     let row = false;
+    if (!item || typeof item !== 'object') return { frames, row };
     const set = (status) => {
       if (this.status !== status) { this.status = status; row = true; }
       if (status === 'working' && !this.workStartedAt) this.workStartedAt = this.now();
@@ -121,18 +122,18 @@ export class ChildProjector {
 
     if (item.type === 'assistant-stream') {
       const f = item.frame;
-      if (f.type === 'chunk' && f.chunk?.type === 'usage' && f.chunk.usage) {
+      if (f?.type === 'chunk' && f.chunk?.type === 'usage' && f.chunk.usage) {
         this.sawUsage = true;
         this.tokens += (Number(f.chunk.usage.inputTokens) || 0) + (Number(f.chunk.usage.outputTokens) || 0);
         row = true;
-      } else if (f.type === 'chunk' && (f.chunk?.type === 'text-delta' || f.chunk?.type === 'reasoning-delta')) {
+      } else if (f?.type === 'chunk' && (f.chunk?.type === 'text-delta' || f.chunk?.type === 'reasoning-delta')) {
         if (this.status === 'queued') set('working');
         const text = String(f.chunk?.text ?? '');
         if (text) { this.#step({ said: text }); row = true; }
       }
       return { frames, row };
     }
-    if (item.type !== 'event') return { frames, row };
+    if (item.type !== 'event' || !item.event) return { frames, row };
     const e = item.event;
     const d = e.data ?? {};
     switch (e.type) {
@@ -143,7 +144,8 @@ export class ChildProjector {
         if (this.finished) { this.endedAt = null; this.failure = null; this.workStartedAt = null; this.limitReached = false; this.progressStop = null; set('queued'); }
         break;
       case 'assistant/message': {
-        const text = (d.message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('').trim();
+        const content = Array.isArray(d.message?.content) ? d.message.content : [];
+        const text = content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('').trim();
         if (text) {
           this.closing = text;
           this.#step({ said: clip(text, 400) });
@@ -192,7 +194,7 @@ export class ChildProjector {
           const frame = this.#card(callId, {
             state: wasDenied ? 'denied' : d.message?.isError === true ? 'error' : 'done',
             result: wasDenied ? entry.card.result : resultText(d.message),
-            durationMs: Math.max(0, (e.time ?? 0) - entry.calledAt),
+            durationMs: Math.max(0, (e.time ?? 0) - (entry.calledAt ?? e.time ?? 0)),
           });
           if (frame) frames.push(frame);
         }

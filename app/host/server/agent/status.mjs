@@ -19,13 +19,15 @@ export const fillTemplate = (key, values = []) => String(key).replace(/\{(\d+)\}
  * so the page can translate it: `{ key: 'Writing {0}…', values: ['pagoda.html'] }`.
  */
 export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
+  const s = String(name ?? '');
+  const a = args && typeof args === 'object' ? args : {};
   const base = value => String(value ?? '').split(/[\\/]/).filter(Boolean).pop() ?? '';
-  const file = base(args.file_path ?? args.path ?? args.filePath);
+  const file = base(a.file_path ?? a.path ?? a.filePath);
   const kb = bytes >= 1500 ? (bytes / 1024).toFixed(bytes >= 10240 ? 0 : 1) : null;
   const act = (verb, noun) => file
     ? (kb ? { key: `${verb} {0}… ({1} KB)`, values: [file, kb] } : { key: `${verb} {0}…`, values: [file] })
     : (kb ? { key: `${verb} ${noun}… ({0} KB)`, values: [kb] } : { key: `${verb} ${noun}…`, values: [] });
-  switch (name) {
+  switch (s) {
     case 'write': return act('Writing', 'a file');
     case 'edit': return act('Changing', 'a file');
     case 'read': return file ? { key: 'Reading {0}…', values: [file] } : { key: 'Reading a file…', values: [] };
@@ -33,7 +35,7 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
     case 'pwsh': case 'bash': return { key: 'Running a command…', values: [] };
     case 'glob': case 'grep': return { key: 'Searching your files…', values: [] };
     case 'web_search': return { key: 'Searching the web…', values: [] };
-    case 'web_fetch': { let host = ''; try { host = new URL(args.url).hostname; } catch { /* partial address */ } return host ? { key: 'Opening {0}…', values: [host] } : { key: 'Opening a web page…', values: [] }; }
+    case 'web_fetch': { let host = ''; try { host = new URL(a.url).hostname; } catch { /* partial address */ } return host ? { key: 'Opening {0}…', values: [host] } : { key: 'Opening a web page…', values: [] }; }
     case 'create_goal': return { key: 'Setting the goal…', values: [] };
     case 'update_goal': return { key: 'Updating the goal…', values: [] };
     case 'get_goal': return { key: 'Checking the goal…', values: [] };
@@ -43,12 +45,12 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
     case 'workflow': return { key: 'Running a multi-step plan…', values: [] };
     case 'job_list': case 'job_output': case 'job_kill': return { key: 'Checking background tasks…', values: [] };
     default:
-      if (name.startsWith('mcp__browser__') || name.startsWith('mcp__strata-visual-browser__')) return (name.endsWith('navigate') || name.endsWith('__open')) ? (args.url ? { key: 'Opening {0}…', values: [String(args.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
-      if (name === 'mcp__strata-memory__workspace_search') return { key: 'Searching your files…', values: [] };
-      if (name === 'mcp__strata-memory__memory_remember') return { key: 'Saving to memory…', values: [] };
-      if (name.startsWith('mcp__strata-memory__')) return { key: 'Checking saved memory…', values: [] };
-      if (name.startsWith('mcp__strata-instructions__')) return { key: 'Reading your instructions…', values: [] };
-      if (name.startsWith('mcp__strata-commands__')) return { key: 'Running your tool…', values: [] };
+      if (s.startsWith('mcp__browser__') || s.startsWith('mcp__strata-visual-browser__')) return (s.endsWith('navigate') || s.endsWith('__open')) ? (a.url ? { key: 'Opening {0}…', values: [String(a.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
+      if (s === 'mcp__strata-memory__workspace_search') return { key: 'Searching your files…', values: [] };
+      if (s === 'mcp__strata-memory__memory_remember') return { key: 'Saving to memory…', values: [] };
+      if (s.startsWith('mcp__strata-memory__')) return { key: 'Checking saved memory…', values: [] };
+      if (s.startsWith('mcp__strata-instructions__')) return { key: 'Reading your instructions…', values: [] };
+      if (s.startsWith('mcp__strata-commands__')) return { key: 'Running your tool…', values: [] };
       return { key: 'Using a tool…', values: [] };
   }
 }
