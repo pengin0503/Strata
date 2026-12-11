@@ -44,10 +44,9 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "fused_gdn RDNA3/RDNA4 path require
 // Uses native RDNA3/RDNA4 DPP + permlanex16 (zero LDS traffic) on gfx11*/gfx12*,
 // falling back to __shfl_xor_sync on CUDA and other HIP targets.
 __device__ __forceinline__ float gdn_wave32_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_GDN_DPP(val, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), ctrl, 0xf, 0xf, false))
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#define STRATA_GDN_DPP(val, ctrl) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), ctrl, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += STRATA_GDN_DPP(v, 0x168);
     v += STRATA_GDN_DPP(v, 0x164);
     v += STRATA_GDN_DPP(v, 0x162);
@@ -482,6 +481,16 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kSplitVec2Cols * RG, 2) gdn_step_split2
 }
 
 namespace {
+bool gdn_step_split_enabled() {
+    static const bool v = env_eq1("STRATA_GDN_STEP_SPLIT");
+    return v;
+}
+
+bool gdn_state_vec2_enabled() {
+    static const bool v = env_eq1("STRATA_GDN_STATE_VEC2");
+    return v;
+}
+
 template <bool SILU>
 void step_norm(float* state, const float* q, const float* k, const float* v, const float* gate, const float* beta,
                const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, void* stream) {
@@ -489,8 +498,8 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
-    static const bool step_split = env_eq1("STRATA_GDN_STEP_SPLIT");
-    static const bool state_vec2 = env_eq1("STRATA_GDN_STATE_VEC2");
+    const bool step_split = gdn_step_split_enabled();
+    const bool state_vec2 = gdn_state_vec2_enabled();
     const bool use_vec2 = state_vec2 &&
                           (((reinterpret_cast<std::uintptr_t>(state) | reinterpret_cast<std::uintptr_t>(v) |
                              reinterpret_cast<std::uintptr_t>(y)) & 7u) == 0u);
