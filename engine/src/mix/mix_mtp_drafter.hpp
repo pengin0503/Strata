@@ -7,6 +7,7 @@
 // Mix1GpuModel's embed_row_f32 + i8 lm_head.
 #pragma once
 
+#include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/mix1_gpu_model.hpp"
 #include "strata/kernels/mix_mad1_gfx1101.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -106,7 +107,11 @@ struct MixMtpDrafter {
     bool ref_warmed[kMaxN + 1] = {};
     hipGraphExec_t ref_nohead_graph[kMaxN + 1] = {};
     bool ref_nohead_warmed[kMaxN + 1] = {};
-    int *d_ridx = nullptr, *d_arg = nullptr;
+    const float* ref_R_ptr[kMaxN + 1] = {};
+    const float* ref_nohead_R_ptr[kMaxN + 1] = {};
+    bool use_fused_moe = false;
+    bool legacy_r_copy = false;
+    int *d_ridx = nullptr, *d_arg = nullptr, *d_moe_ctr = nullptr;
 
     // Optional shared GPU lm_head LoRA (non-owning d_lora_A / d_lora_B, owning d_lora_B_fr / d_lora_z)
     const uint16_t* d_lora_A = nullptr;
@@ -320,7 +325,7 @@ struct MixMtpDrafter {
         const size_t win_b = al(strata::q4lite::attn_win_dev_bytes(as));
         const size_t vb_b = al(strata::q4lite::attn_verify_bytes(as));
         const size_t tail_b = al(static_cast<size_t>(3) * as.ixd * sizeof(float));
-        size_t total = al(M * c.top_k * 4) + al(16 * 4) + asc_b + ast_b + win_b + vb_b + tail_b;
+        size_t total = al(M * c.top_k * 4) + al(16 * 4) + al(32 * sizeof(int)) + asc_b + ast_b + win_b + vb_b + tail_b;
         for (size_t n : fl) total += al(n * 4);
         check(hipMalloc(&arena, total), "mtp arena");
         arena_bytes = total;
@@ -329,6 +334,7 @@ struct MixMtpDrafter {
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
         d_ridx = static_cast<int*>(take(M * c.top_k * 4));
         d_arg = static_cast<int*>(take(16 * 4));
+        d_moe_ctr = static_cast<int*>(take(32 * sizeof(int)));
         d_ix_tail_saved = static_cast<float*>(take(tail_b));
         for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
         bool ast_ok = false;
@@ -358,6 +364,7 @@ struct MixMtpDrafter {
             err = "MTP attn assign failed";
             return false;
         }
+        check(hipMemsetAsync(d_moe_ctr, 0, 32 * sizeof(int), stream), "mtp moe_ctr zero");
         strata::q4lite::attn_state_reset(as, ast, stream);
         if (!strata::q4lite::gpu::moe_init(0)) {
             err = "MTP moe_init failed";
@@ -373,6 +380,9 @@ struct MixMtpDrafter {
                          (fr_profile == "ja" || fr_profile == "48k-ja" || fr_profile == "balanced");
         const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
         use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
+        use_fused_moe = strata::core::resolve_fusion_flag("STRATA_MTP_MOE_FUSED", /*fallback_mega_fuse=*/true);
+        const char* env_legacy_r = std::getenv("STRATA_MTP_LEGACY_R_COPY");
+        legacy_r_copy = (env_legacy_r && std::atoi(env_legacy_r) != 0);
 
         if (use_frspec_48k) {
             const auto& head = target->lm_head();
@@ -531,15 +541,20 @@ struct MixMtpDrafter {
         strata::kernels::mix_bf16_gemv_batch_f32(sh_gate, d_x, d_sg, n, 1, kD, stream);
 
         strata::q4lite::gpu::fwht128(d_x, d_xr, n, kD, stream);
-        strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
-        strata::q4lite::gpu::moe_act(sec4, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
-        strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
+        if (use_fused_moe && n == 1 && d_moe_ctr &&
+            strata::q4lite::gpu::moe_experts_fused_ok(kTopK, kD, kIMoe)) {
+            strata::q4lite::gpu::moe_experts_fused(
+                sec4, d_experts, 0, d_ridx, kTopK, kD, kIMoe, d_xr, 0.0f, false, d_gu, d_ye, d_moe_ctr, slab_tab, stream);
+        } else {
+            strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
+            strata::q4lite::gpu::moe_act(sec4, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
+            strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
+        }
         strata::q4lite::gpu::moe_merge_inject(d_ye, d_rw, d_shy, d_sg, d_raw, n, kTopK, kD, kHc, d_Rm, stream);
 
-        // Save last row into d_Rsel for next draft step
-        check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * kHD, kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
-
         if (want_next) {
+            // Save last row into d_Rsel for next draft step (only read by last_stream() after want_next == true)
+            check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * kHD, kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
             hc_read(fhc, d_Rsel, 1);
             const auto& head = target->lm_head();
             if (use_frspec_48k && d_lm_q4 && d_fr_ids) {
@@ -595,38 +610,74 @@ struct MixMtpDrafter {
                 check(hipGraphLaunch(chain_graph, stream), "mtp cgraph launch");
             }
         } else if (use_graph && want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
-            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
             strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
-            if (!ref_warmed[n]) {
-                enqueue_body(d_R_in, n, true, true, pos0, true);
-                ref_warmed[n] = true;
-            } else {
-                if (!ref_graph[n]) {
-                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
+            if (legacy_r_copy) {
+                check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
+                if (!ref_warmed[n]) {
                     enqueue_body(d_R_in, n, true, true, pos0, true);
-                    hipGraph_t g = nullptr;
-                    check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
-                    check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
-                    (void)hipGraphDestroy(g);
+                    ref_warmed[n] = true;
+                } else {
+                    if (!ref_graph[n]) {
+                        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
+                        enqueue_body(d_R_in, n, true, true, pos0, true);
+                        hipGraph_t g = nullptr;
+                        check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
+                        check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
+                        (void)hipGraphDestroy(g);
+                    }
+                    check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
                 }
+            } else if (!ref_warmed[n]) {
+                enqueue_body(d_R, n, true, true, pos0, true);
+                ref_warmed[n] = true;
+            } else if (!ref_graph[n]) {
+                check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
+                enqueue_body(d_R, n, true, true, pos0, true);
+                hipGraph_t g = nullptr;
+                check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
+                check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
+                (void)hipGraphDestroy(g);
+                ref_R_ptr[n] = d_R;
                 check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
+            } else if (d_R == ref_R_ptr[n]) {
+                check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
+            } else {
+                enqueue_body(d_R, n, true, true, pos0, true);
             }
         } else if (use_graph && !want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
-            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
             strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
-            if (!ref_nohead_warmed[n]) {
-                enqueue_body(d_R_in, n, true, true, pos0, false);
-                ref_nohead_warmed[n] = true;
-            } else {
-                if (!ref_nohead_graph[n]) {
-                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
+            if (legacy_r_copy) {
+                check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
+                if (!ref_nohead_warmed[n]) {
                     enqueue_body(d_R_in, n, true, true, pos0, false);
-                    hipGraph_t g = nullptr;
-                    check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
-                    check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
-                    (void)hipGraphDestroy(g);
+                    ref_nohead_warmed[n] = true;
+                } else {
+                    if (!ref_nohead_graph[n]) {
+                        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
+                        enqueue_body(d_R_in, n, true, true, pos0, false);
+                        hipGraph_t g = nullptr;
+                        check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
+                        check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
+                        (void)hipGraphDestroy(g);
+                    }
+                    check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
                 }
+            } else if (!ref_nohead_warmed[n]) {
+                enqueue_body(d_R, n, true, true, pos0, false);
+                ref_nohead_warmed[n] = true;
+            } else if (!ref_nohead_graph[n]) {
+                check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
+                enqueue_body(d_R, n, true, true, pos0, false);
+                hipGraph_t g = nullptr;
+                check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
+                check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
+                (void)hipGraphDestroy(g);
+                ref_nohead_R_ptr[n] = d_R;
                 check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
+            } else if (d_R == ref_nohead_R_ptr[n]) {
+                check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
+            } else {
+                enqueue_body(d_R, n, true, true, pos0, false);
             }
         } else {
             if (!commit_kv) {
