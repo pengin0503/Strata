@@ -605,8 +605,27 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
-            for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
-            L::fwht128(I.xr, I.xlast, n_logits, D, st);
+            static const bool legacy_seg_gather = []() {
+                const char* e = std::getenv("STRATA_Q4_SEG_GATHER_LEGACY_COPY");
+                return e && e[0] == '1';
+            }();
+            if (!legacy_seg_gather) {
+                // Wave 8: zero-copy when segment rows are contiguous (including n_logits == 1), else single batched gather kernel
+                bool contig = true;
+                for (int j = 1; j < n_logits; ++j) {
+                    if (I.sg_lrow[j] != I.sg_lrow[0] + j) { contig = false; break; }
+                }
+                if (contig) {
+                    const float* xl = I.x + static_cast<size_t>(I.sg_lrow[0]) * D;
+                    L::fwht128(xl, I.xlast, n_logits, D, st);
+                } else {
+                    gpu::gather_rows_f32(I.x, I.xr, I.sg_lrow.data(), n_logits, D, st);
+                    L::fwht128(I.xr, I.xlast, n_logits, D, st);
+                }
+            } else {
+                for (int j = 0; j < n_logits; ++j) cudaMemcpyAsync(I.xr + static_cast<size_t>(j) * D, I.x + static_cast<size_t>(I.sg_lrow[j]) * D, static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                L::fwht128(I.xr, I.xlast, n_logits, D, st);
+            }
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
         } else if (n_logits > 0) {
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
@@ -1134,12 +1153,21 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     const Q4Cfg& c = m_->cfg;
     if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
-    if (!I.h_commit_stage && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_commit_stage), 2 * sizeof(int)), "commit stage pinned", err)) return false;
-    I.h_commit_stage[0] = keep;
-    I.h_commit_stage[1] = next_tok;
-    if (!cu_ok(cudaMemcpyAsync(I.d_keep, &I.h_commit_stage[0], sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
-        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &I.h_commit_stage[1], sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
-        return false;
+    static const bool legacy_scalar_h2d = []() {
+        const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+        return e && e[0] == '1';
+    }();
+    if (!legacy_scalar_h2d) {
+        // Wave 8: coalesce 2 tiny 4B H2D DMA copies into 1 kernarg launch (no pinned host staging needed)
+        gpu::spec_commit_init(I.d_keep, I.d_argmax + (keep - 1), keep, next_tok, s);
+    } else {
+        if (!I.h_commit_stage && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_commit_stage), 2 * sizeof(int)), "commit stage pinned", err)) return false;
+        I.h_commit_stage[0] = keep;
+        I.h_commit_stage[1] = next_tok;
+        if (!cu_ok(cudaMemcpyAsync(I.d_keep, &I.h_commit_stage[0], sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
+            !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &I.h_commit_stage[1], sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
+            return false;
+    }
     auto body = [&](cudaStream_t st) -> bool {
         if (!I.mix->commit_window(N, I.d_keep, st, err)) return false;
         if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, c.hcD(), c.ple_conv_k, c.ngram, st);
