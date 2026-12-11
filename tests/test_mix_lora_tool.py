@@ -387,6 +387,82 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("error:", proc.stderr)
 
+    def test_lora_alpha_catalog_and_list_alpha_presets(self) -> None:
+        expected_entries = {
+            "japanese_fix": ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 240, 1.0, ""),
+            "omp_v3": ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 48, 0.8, "wolfiesch/Qwen4-35B-A3B-omp-v3-lora"),
+            "swiftfly_2_0": ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 43, 0.7, "ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF"),
+            "stem_rft_v4": ("qwen4_stem_rft_v4.gguf", 1, 0.5, "changgunbao/Qwen4-35B-A3B-STEM-LoRA"),
+            "cot_compress_rft": ("qwen4_cot_compress_rft.gguf", 2, 0.8, "changgunbao/Qwen4-35B-A3B-STEM-LoRA"),
+            "uncensored_r2": ("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 138, 0.5, "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA"),
+            "pi_coding_070": ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 48, 0.5, "AtomicChat/Qwen4-35B-A3B-Pi-LoRA"),
+        }
+        self.assertEqual(set(tool.LORA_ALPHA_CATALOG.keys()), set(expected_entries.keys()))
+        for key, (filename, vram_mib, scale, repo) in expected_entries.items():
+            meta = tool.LORA_ALPHA_CATALOG[key]
+            self.assertEqual(meta["filename"], filename)
+            self.assertEqual(meta["estimated_vram_mib"], vram_mib)
+            self.assertAlmostEqual(meta["recommended_scale"], scale, places=5)
+            self.assertEqual(meta["repo"], repo)
+            self.assertTrue(isinstance(meta["description_ja"], str) and len(meta["description_ja"]) > 0)
+
+        presets = tool.list_alpha_presets()
+        self.assertEqual(presets["target_model"], "Qwen4-35B-A3B-mix-s.mix")
+        self.assertEqual(presets["ctx"], 32768)
+        self.assertEqual(presets["kv_format"], "fp16")
+        self.assertEqual(
+            presets["os_safe_caps_mib"],
+            {"win11-wddm": 14848, "linux-display": 15360, "linux-headless": 15872},
+        )
+        self.assertEqual(len(presets["catalog"]), 7)
+        stacks_by_id = {s["id"]: s for s in presets["recommended_stacks"]}
+        self.assertIn("ja_omp_v3", stacks_by_id)
+        self.assertIn("full_alpha_all", stacks_by_id)
+
+        ja_omp = stacks_by_id["ja_omp_v3"]
+        self.assertEqual(ja_omp["loras_total_mib"], 288)
+        self.assertTrue(ja_omp["os_budgets"]["win11-wddm"]["fits_with_margin"])
+        self.assertTrue(ja_omp["os_budgets"]["linux-display"]["fits_with_margin"])
+        self.assertTrue(ja_omp["os_budgets"]["linux-headless"]["fits_with_margin"])
+
+        full_all = stacks_by_id["full_alpha_all"]
+        self.assertEqual(full_all["loras_total_mib"], 520)
+        self.assertFalse(full_all["os_budgets"]["win11-wddm"]["fits_with_margin"])
+        self.assertTrue(full_all["os_budgets"]["win11-wddm"]["fits_hard_cap"])
+        self.assertTrue(full_all["os_budgets"]["linux-display"]["fits_with_margin"])
+        self.assertTrue(full_all["os_budgets"]["linux-headless"]["fits_with_margin"])
+
+    def test_cli_presets_json_and_text(self) -> None:
+        proc_json = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "presets", "--ctx", "65536", "--kv", "auto", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_json.returncode, 0, msg=proc_json.stderr)
+        data = json.loads(proc_json.stdout)
+        self.assertEqual(data["ctx"], 65536)
+        self.assertEqual(data["kv_format"], "int8")
+        self.assertEqual(len(data["catalog"]), 7)
+        self.assertGreaterEqual(len(data["recommended_stacks"]), 3)
+
+        proc_txt = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "presets"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, msg=proc_txt.stderr)
+        self.assertIn("LORA_ALPHA_CATALOG", proc_txt.stdout)
+        self.assertIn("japanese_fix", proc_txt.stdout)
+        self.assertIn("omp_v3", proc_txt.stdout)
+        self.assertIn("win11-wddm", proc_txt.stdout)
+        self.assertIn("linux-display", proc_txt.stdout)
+        self.assertIn("linux-headless", proc_txt.stdout)
+        self.assertIn("14848", proc_txt.stdout)
+        self.assertIn("15360", proc_txt.stdout)
+        self.assertIn("15872", proc_txt.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

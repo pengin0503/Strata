@@ -10,6 +10,10 @@ Subcommands:
       Compute exact FP16 VRAM budget for stacked LoRAs + mix-s base + runtime + KV cache,
       check against RX 7800 XT OS safe caps with 512 MiB safety margin, and emit ready-to-paste
       ``strata-mix`` CLI flags, ``STRATA_MIX_LORAS`` env string, and ``serve`` config JSON.
+
+  presets [--ctx ...] [--kv ...] [--json]
+      List the curated ``LORA_ALPHA_CATALOG`` and recommended multi-LoRA stacks with
+      RX 7800 XT VRAM budget checks across ``win11-wddm``, ``linux-display``, and ``linux-headless``.
 """
 
 from __future__ import annotations
@@ -53,6 +57,92 @@ OS_SAFE_CAPS_MIB: Dict[str, int] = {
     "linux-headless": 15872,
     "win11-wddm": 14848,
 }
+
+# Curated Qwen4-35B-A3B alpha LoRA catalog for RX 7800 XT strata-mix workflows.
+LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
+    "japanese_fix": {
+        "repo": "",
+        "filename": "Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf",
+        "recommended_scale": 1.0,
+        "estimated_vram_mib": 240,
+        "description_ja": "日本語出力の自然さ・語彙・文体を補正する日本語 Fix LoRA",
+    },
+    "omp_v3": {
+        "repo": "wolfiesch/Qwen4-35B-A3B-omp-v3-lora",
+        "filename": "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
+        "recommended_scale": 0.8,
+        "estimated_vram_mib": 48,
+        "description_ja": "推論品質・指示追従を強化する omp-v3 LoRA（GDN 融合 attn_qkv_gate 共有 A 対応）",
+    },
+    "swiftfly_2_0": {
+        "repo": "ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF",
+        "filename": "Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf",
+        "recommended_scale": 0.7,
+        "estimated_vram_mib": 43,
+        "description_ja": "高速・軽量な汎用チャットおよび推論強化 LoRA（Swiftfly 2.0）",
+    },
+    "stem_rft_v4": {
+        "repo": "changgunbao/Qwen4-35B-A3B-STEM-LoRA",
+        "filename": "qwen4_stem_rft_v4.gguf",
+        "recommended_scale": 0.5,
+        "estimated_vram_mib": 1,
+        "description_ja": "STEM（数学・科学・論理）推論を補強する超軽量 RFT LoRA（v4）",
+    },
+    "cot_compress_rft": {
+        "repo": "changgunbao/Qwen4-35B-A3B-STEM-LoRA",
+        "filename": "qwen4_cot_compress_rft.gguf",
+        "recommended_scale": 0.8,
+        "estimated_vram_mib": 2,
+        "description_ja": "思考連鎖（CoT）を圧縮してトークン効率を高める RFT LoRA",
+    },
+    "uncensored_r2": {
+        "repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
+        "filename": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        "recommended_scale": 0.5,
+        "estimated_vram_mib": 138,
+        "description_ja": "検閲解除・表現制約を緩和する Uncensored LoRA（r2）",
+    },
+    "pi_coding_070": {
+        "repo": "AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
+        "filename": "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
+        "recommended_scale": 0.5,
+        "estimated_vram_mib": 48,
+        "description_ja": "コーディング・エージェント対話（Pi）向け特化 LoRA",
+    },
+}
+
+RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "ja_omp_v3",
+        "name_ja": "日本語Fix + omp-v3 基本セット",
+        "description_ja": "日本語出力補正と推論・指示追従強化を両立する標準 2 段構成",
+        "adapters": ("japanese_fix", "omp_v3"),
+    },
+    {
+        "id": "ja_omp_stem",
+        "name_ja": "日本語Fix + omp-v3 + STEM/CoT圧縮セット",
+        "description_ja": "基本 2 段構成に超軽量 STEM RFT・CoT 圧縮を追加した理系・長文向け構成",
+        "adapters": ("japanese_fix", "omp_v3", "stem_rft_v4", "cot_compress_rft"),
+    },
+    {
+        "id": "coding_pi_compact",
+        "name_ja": "日本語Fix + Pi コーディング + CoT圧縮セット",
+        "description_ja": "コーディング・エージェント作業向けに Pi LoRA と CoT 圧縮を組み合わせた構成",
+        "adapters": ("japanese_fix", "pi_coding_070", "cot_compress_rft"),
+    },
+    {
+        "id": "ja_swiftfly_uncensored",
+        "name_ja": "日本語Fix + Swiftfly 2.0 + Uncensored r2 セット",
+        "description_ja": "創作・自由対話向けに制約緩和と汎用応答品質を強化した 3 段構成",
+        "adapters": ("japanese_fix", "swiftfly_2_0", "uncensored_r2"),
+    },
+    {
+        "id": "full_alpha_all",
+        "name_ja": "全 7 種フルスタック（参考上限）",
+        "description_ja": "カタログ全 7 アダプタ同時積載時の VRAM 上限確認用（Linux 推奨）",
+        "adapters": tuple(LORA_ALPHA_CATALOG.keys()),
+    },
+)
 
 # Measured KV footprint rates in MiB per 1K tokens (matches mix_serve_adapter.py).
 KV_MIB_PER_1K: Dict[str, float] = {
@@ -820,6 +910,81 @@ def plan_loras(
     }
 
 
+def list_alpha_presets(
+    *,
+    ctx: int = 32768,
+    kv: str = "auto",
+) -> Dict[str, Any]:
+    """Return ``LORA_ALPHA_CATALOG`` and recommended stacks with RX 7800 XT OS VRAM budget checks."""
+    if ctx <= 0:
+        raise ValueError(f"--ctx must be positive (got {ctx})")
+
+    kv_resolved = resolve_kv_format(ctx, kv)
+    kv_mib = (ctx / 1024.0) * KV_MIB_PER_1K[kv_resolved]
+    fixed_mib = BASE_MODEL_MIB + RUNTIME_FIXED_MIB + kv_mib
+
+    os_order = ("win11-wddm", "linux-display", "linux-headless")
+    stacks_out: List[Dict[str, Any]] = []
+    for stack in RECOMMENDED_ALPHA_STACKS:
+        adapter_items: List[Dict[str, Any]] = []
+        loras_total_mib = 0.0
+        env_parts: List[str] = []
+        for key in stack["adapters"]:
+            meta = LORA_ALPHA_CATALOG[key]
+            scale = float(meta["recommended_scale"])
+            est_mib = float(meta["estimated_vram_mib"])
+            loras_total_mib += est_mib
+            env_parts.append(f"{meta['filename']}@{scale:g}")
+            adapter_items.append({
+                "id": key,
+                "repo": meta["repo"],
+                "filename": meta["filename"],
+                "scale": scale,
+                "estimated_vram_mib": meta["estimated_vram_mib"],
+            })
+
+        total_vram_mib = fixed_mib + loras_total_mib
+        os_budgets: Dict[str, Dict[str, Any]] = {}
+        for os_name in os_order:
+            cap_mib = OS_SAFE_CAPS_MIB[os_name]
+            effective_budget_mib = cap_mib - int(SAFETY_MARGIN_MIB)
+            headroom_mib = effective_budget_mib - total_vram_mib
+            os_budgets[os_name] = {
+                "os_safe_cap_mib": cap_mib,
+                "safety_margin_mib": int(SAFETY_MARGIN_MIB),
+                "effective_budget_mib": effective_budget_mib,
+                "headroom_mib": round(headroom_mib, 3),
+                "fits_with_margin": total_vram_mib <= effective_budget_mib,
+                "fits_hard_cap": total_vram_mib <= cap_mib,
+            }
+
+        stacks_out.append({
+            "id": stack["id"],
+            "name_ja": stack["name_ja"],
+            "description_ja": stack["description_ja"],
+            "adapters": adapter_items,
+            "loras_total_mib": round(loras_total_mib, 3),
+            "total_vram_mib": round(total_vram_mib, 3),
+            "env_strata_mix_loras": ";".join(env_parts),
+            "os_budgets": os_budgets,
+        })
+
+    return {
+        "target_model": MODEL_TARGET,
+        "ctx": ctx,
+        "kv_requested": kv,
+        "kv_format": kv_resolved,
+        "base_model_mib": round(BASE_MODEL_MIB, 3),
+        "runtime_mib": round(RUNTIME_FIXED_MIB, 3),
+        "kv_cache_mib": round(kv_mib, 3),
+        "fixed_subtotal_mib": round(fixed_mib, 3),
+        "safety_margin_mib": int(SAFETY_MARGIN_MIB),
+        "os_safe_caps_mib": {k: OS_SAFE_CAPS_MIB[k] for k in os_order},
+        "catalog": {k: dict(v) for k, v in LORA_ALPHA_CATALOG.items()},
+        "recommended_stacks": stacks_out,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Human-Readable Formatting
 # ---------------------------------------------------------------------------
@@ -910,6 +1075,56 @@ def format_plan_text(plan: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_presets_text(presets_data: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    lines.append(
+        f"strata-mix Alpha LoRA Catalog & Presets "
+        f"(target={presets_data['target_model']}, ctx={presets_data['ctx']}, kv={presets_data['kv_format']})"
+    )
+    lines.append(
+        f"Base + Runtime + KV subtotal: {presets_data['fixed_subtotal_mib']:.2f} MiB "
+        f"(base={presets_data['base_model_mib']:.2f}, runtime={presets_data['runtime_mib']:.2f}, "
+        f"kv={presets_data['kv_cache_mib']:.2f})"
+    )
+    caps = presets_data["os_safe_caps_mib"]
+    margin = presets_data["safety_margin_mib"]
+    lines.append(
+        "OS Safe Caps (512 MiB margin): "
+        + ", ".join(f"{k}={v} MiB (eff {v - margin} MiB)" for k, v in caps.items())
+    )
+    lines.append("")
+    lines.append("Catalog (LORA_ALPHA_CATALOG):")
+    for key, meta in presets_data["catalog"].items():
+        repo_str = meta["repo"] or "(local / OS-Software)"
+        lines.append(
+            f"  - {key:18s} | scale={meta['recommended_scale']:<4g} | "
+            f"~{meta['estimated_vram_mib']:>3d} MiB | {meta['filename']}"
+        )
+        lines.append(f"      repo: {repo_str} — {meta['description_ja']}")
+
+    lines.append("")
+    lines.append("Recommended Stacks:")
+    for stack in presets_data["recommended_stacks"]:
+        lines.append(
+            f"  [{stack['id']}] {stack['name_ja']} "
+            f"(LoRAs ~{stack['loras_total_mib']:g} MiB, Total {stack['total_vram_mib']:.2f} MiB)"
+        )
+        lines.append(f"    {stack['description_ja']}")
+        lines.append(f"    STRATA_MIX_LORAS={shlex.quote(stack['env_strata_mix_loras'])}")
+        budget_parts = []
+        for os_name, b in stack["os_budgets"].items():
+            if b["fits_with_margin"]:
+                tag = "PASS"
+            elif b["fits_hard_cap"]:
+                tag = "TIGHT"
+            else:
+                tag = "OVER"
+            budget_parts.append(f"{os_name}: {tag} ({b['headroom_mib']:+.1f} MiB)")
+        lines.append("    VRAM Check: " + " | ".join(budget_parts))
+
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
@@ -943,6 +1158,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
+    p_presets = sub.add_parser(
+        "presets",
+        help="List curated alpha LoRA catalog and recommended stacks with VRAM budget check.",
+    )
+    p_presets.add_argument("--ctx", type=int, default=32768, help="Context length in tokens (default: 32768)")
+    p_presets.add_argument(
+        "--kv",
+        choices=("auto", "fp16", "int8", "k8v4"),
+        default="auto",
+        help="KV cache quantization format (default: auto)",
+    )
+    p_presets.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
     return parser
 
 
@@ -969,6 +1197,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(json.dumps(result, indent=2))
             else:
                 print(format_plan_text(result))
+            return 0
+
+        if args.command == "presets":
+            result = list_alpha_presets(ctx=args.ctx, kv=args.kv)
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_presets_text(result))
             return 0
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
