@@ -523,6 +523,11 @@ void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, f
     ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, N, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
+void ple_hist_advance(const float* gvn, const float* hist_in, float* hist_out, int N, int ch, int K, int dil, cudaStream_t s) {
+    const int H = (K - 1) * dil;
+    if (H <= 0 || ch <= 0) return;
+    ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist_in, hist_out, N, ch, H);
+}
 
 void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s) {
     if (spec_wave32_enabled() && (D & 3) == 0 && is_aligned16(h) && is_aligned16(w) && is_aligned16(hn)) {

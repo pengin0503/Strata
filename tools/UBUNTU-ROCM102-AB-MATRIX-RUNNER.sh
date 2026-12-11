@@ -35,6 +35,12 @@ Runs 1-variable Ubuntu 24.04.5 LTS / ROCm 10.2 A/B matrix for RX 7800 XT (gfx110
   5. interrupt_off       : HSA_ENABLE_INTERRUPT=0 (power-guarded: judge tok/s AND tok/J)
   6. zen5_pcores_ple_ram : taskset -c 0-7 + --ple-io ram (anonymous THP on 9700X)
   7. rocm_overlay        : LD_LIBRARY_PATH=<overlay>/lib (requires --enable-new-dtags)
+  8. wave1_conv_tile     : STRATA_Q4_CONV_TILE=1 (GDN L2 temporal-tiled conv)
+  9. wave2_bm64_split    : STRATA_MIX_BM64_TEMPLATE_SPLIT=1 (MAD1 BM64 template split)
+ 10. wave3_moe_vgpr128   : STRATA_MIX_MOE_DEDUP_VGPR128=1 (MoE dedup <=128 VGPR)
+ 11. wave4_gpu_route_plan: STRATA_MIX_PF_GPU_ROUTE_PLAN=1 (GPU prefill route plan)
+ 12. wave5_router_bf16_n : STRATA_Q4_ROUTER_N=1 (multi-token BF16 router & GDN pair)
+ 13. wave7_eager_verify  : STRATA_Q4_EAGER_VERIFY_OPT=1 (eager verify + direct PLE hist)
 
 Options:
   --bin <path>           Path to strata-mix binary
@@ -72,6 +78,12 @@ ALL_CASES=(
   "interrupt_off"
   "zen5_pcores_ple_ram"
   "rocm_overlay"
+  "wave1_conv_tile"
+  "wave2_bm64_split"
+  "wave3_moe_vgpr128"
+  "wave4_gpu_route_plan"
+  "wave5_router_bf16_n"
+  "wave7_eager_verify"
 )
 
 read_vmstat_triple() {
@@ -123,6 +135,30 @@ run_case() {
     rocm_overlay)
       env_prefix=("LD_LIBRARY_PATH=${OVERLAY_LIB}:${LD_LIBRARY_PATH:-}")
       note="Per-process ROCm overlay via DT_RUNPATH (--enable-new-dtags)"
+      ;;
+    wave1_conv_tile)
+      env_prefix=(STRATA_Q4_CONV_TILE=1)
+      note="Wave 1 opt-in: GDN L2 temporal-tiled depthwise conv (Delta-KLD=0)"
+      ;;
+    wave2_bm64_split)
+      env_prefix=(STRATA_MIX_BM64_TEMPLATE_SPLIT=1)
+      note="Wave 2 opt-in: MAD1 BM64 decode/prefill template split (Delta-KLD=0)"
+      ;;
+    wave3_moe_vgpr128)
+      env_prefix=(STRATA_MIX_MOE_DEDUP_VGPR128=1)
+      note="Wave 3 opt-in: MoE dedup <=128 VGPR Wave32 occupancy boost (Delta-KLD=0)"
+      ;;
+    wave4_gpu_route_plan)
+      env_prefix=(STRATA_MIX_PF_GPU_ROUTE_PLAN=1)
+      note="Wave 4 opt-in: zero-sync GPU prefill router sort/bucket plan (Delta-KLD=0)"
+      ;;
+    wave5_router_bf16_n)
+      env_prefix=(STRATA_Q4_ROUTER_N=1)
+      note="Wave 5 opt-in: N-token BF16 router & GDN a/b pair weight reuse (Delta-KLD=0)"
+      ;;
+    wave7_eager_verify)
+      env_prefix=(STRATA_Q4_EAGER_VERIFY_OPT=1)
+      note="Wave 7 opt-in: eager verify fused GEMV + direct PLE snapshot history advance"
       ;;
     *)
       printf '[ERROR] Unknown case: %s\n' "${name}" >&2
