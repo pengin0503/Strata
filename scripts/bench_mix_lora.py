@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import itertools
 import json
 import math
 import os
@@ -26,7 +27,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -52,6 +53,9 @@ _CSV_INT_RE = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
 
 DEFAULT_LORA_DIR = "models/loras"
 DEFAULT_KLD_WARN_THRESHOLD = 0.15  # nats
+DEFAULT_MAX_KLD = DEFAULT_KLD_WARN_THRESHOLD  # nats
+DEFAULT_SWEEP_GRID: Tuple[float, ...] = (0.0, 0.5, 1.0)
+DEFAULT_MAX_SWEEP_COMBINATIONS = 512
 
 # Built-in +α multi-LoRA stacking benchmark suite profiles for RX 7800 XT strata-mix.
 # Each adapter entry is (filename, scale, estimated_vram_mib).
@@ -97,6 +101,32 @@ STACK_BENCH_PROFILES: Dict[str, Dict[str, object]] = {
             ("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 0.5, 138.0),
             ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5, 48.0),
         ),
+    },
+    "alpha-compounding-1000x": {
+        "description": (
+            "1000x compounding full 7-LoRA stack with orthogonalized projection, "
+            "Q8_0 adapter storage, and fused multi-LoRA kernel dispatch"
+        ),
+        "adapters": (
+            ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0, 128.0),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 26.0),
+            ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.7, 23.0),
+            ("qwen4_stem_rft_v4.gguf", 0.5, 1.0),
+            ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
+            ("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 0.5, 74.0),
+            ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5, 26.0),
+        ),
+        "settings": {
+            "orthogonalized": True,
+            "quantization": "Q8_0",
+            "fused_kernel": True,
+            "max_kld_nats": DEFAULT_MAX_KLD,
+        },
+        "env": {
+            "STRATA_LORA_ORTHO": "1",
+            "STRATA_LORA_Q8_0": "1",
+            "STRATA_LORA_FUSED": "1",
+        },
     },
 }
 
@@ -151,6 +181,8 @@ _RE_ZERO_SSD = re.compile(
 class BenchCase:
     name: str
     loras: Tuple[LoraAdapterSpec, ...] = ()
+    extra_env: Tuple[Tuple[str, str], ...] = ()
+    profile_settings: Tuple[Tuple[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -224,7 +256,31 @@ class BenchCaseResult:
     logits_comparison: Optional[LogitsComparison] = None
     deltas_vs_base: Dict[str, Optional[float]] = field(default_factory=dict)
     interference: Optional[StackInterferenceReport] = None
+    profile_settings: Dict[str, object] = field(default_factory=dict)
     error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ScaleSweepPoint:
+    scales: Tuple[float, ...]
+    kld: float
+    capability_score: float
+    feasible: bool = True
+    pareto_optimal: bool = False
+    case_name: str = ""
+    vram_mib: Optional[float] = None
+    tg_tok_s: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class ParetoFrontierResult:
+    max_kld: float
+    adapter_names: Tuple[str, ...]
+    evaluated_count: int
+    feasible_count: int
+    frontier: Tuple[ScaleSweepPoint, ...]
+    optimal: Optional[ScaleSweepPoint]
+    all_points: Tuple[ScaleSweepPoint, ...]
 
 
 def parse_case_spec(raw: str) -> BenchCase:
@@ -295,7 +351,26 @@ def build_cases_from_stack_profiles(
                     vram_mib=float(vram_mib),
                 )
             )
-        cases.append(BenchCase(name=name, loras=tuple(specs)))
+        raw_env = profile.get("env")
+        extra_env: Tuple[Tuple[str, str], ...] = (
+            tuple((str(k), str(v)) for k, v in raw_env.items())
+            if isinstance(raw_env, Mapping)
+            else ()
+        )
+        raw_settings = profile.get("settings")
+        profile_settings: Tuple[Tuple[str, object], ...] = (
+            tuple((str(k), v) for k, v in raw_settings.items())
+            if isinstance(raw_settings, Mapping)
+            else ()
+        )
+        cases.append(
+            BenchCase(
+                name=name,
+                loras=tuple(specs),
+                extra_env=extra_env,
+                profile_settings=profile_settings,
+            )
+        )
     return cases
 
 
@@ -418,8 +493,18 @@ def build_bench_command(
     if dump_logits_path:
         argv.extend(["--dump-logits", dump_logits_path])
 
+    _PROTECTED_INVARIANT_KEYS = frozenset(
+        {"STRATA_DRIVE_TEMP", "STRATA_HC_Q8", "STRATA_KV_FP8", "STRATA_HIP_SAFE_CAP_MIB"}
+    )
     env = dict(serve_plan.env)
+    for key, val in case.extra_env:
+        if key in _PROTECTED_INVARIANT_KEYS:
+            continue
+        env[str(key)] = str(val)
+    # Re-assert RX 7800 XT hard invariants after any profile env overrides.
     env.pop("STRATA_DRIVE_TEMP", None)
+    env["STRATA_HC_Q8"] = "0"
+    env["STRATA_KV_FP8"] = "0"
 
     return BenchCommandPlan(
         case_name=case.name,
@@ -783,6 +868,542 @@ def _fmt_metric_with_delta(
     return f"{base_str} ({delta_pct:+.2f}%)"
 
 
+
+def generate_scale_grid(
+    num_adapters: int,
+    scale_values: Sequence[float] = DEFAULT_SWEEP_GRID,
+    *,
+    per_adapter_grids: Optional[Sequence[Sequence[float]]] = None,
+    max_combinations: int = DEFAULT_MAX_SWEEP_COMBINATIONS,
+) -> List[Tuple[float, ...]]:
+    """Generate a deterministic grid of non-negative LoRA scale combinations."""
+    if num_adapters <= 0:
+        raise ValueError(f"num_adapters must be positive, got {num_adapters!r}")
+    if max_combinations <= 0:
+        raise ValueError(f"max_combinations must be positive, got {max_combinations!r}")
+
+    if per_adapter_grids is not None:
+        if len(per_adapter_grids) != num_adapters:
+            raise ValueError(
+                f"per_adapter_grids length ({len(per_adapter_grids)}) must match "
+                f"num_adapters ({num_adapters})"
+            )
+        axes: List[Tuple[float, ...]] = []
+        for idx, axis in enumerate(per_adapter_grids):
+            cleaned = _validate_scale_axis(axis, axis_name=f"adapter[{idx}]")
+            axes.append(cleaned)
+    else:
+        cleaned_axis = _validate_scale_axis(scale_values, axis_name="scale_values")
+        axes = [cleaned_axis for _ in range(num_adapters)]
+
+    total = 1
+    for axis in axes:
+        total *= len(axis)
+        if total > max_combinations:
+            raise ValueError(
+                f"Scale sweep grid has > {max_combinations} combinations "
+                f"(num_adapters={num_adapters}). Use per-adapter grids "
+                f"('a1,a2;b1,b2'), uniform multipliers ('uniform:0.5,0.75,1.0'), "
+                f"or fewer values per adapter."
+            )
+
+    return [tuple(float(x) for x in combo) for combo in itertools.product(*axes)]
+
+
+def _validate_scale_axis(values: Sequence[float], *, axis_name: str) -> Tuple[float, ...]:
+    if not values:
+        raise ValueError(f"Scale grid axis {axis_name!r} must be non-empty.")
+    cleaned: List[float] = []
+    seen: set[float] = set()
+    for raw in values:
+        val = float(raw)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"Scale values in {axis_name!r} must be finite and >= 0.0, got {raw!r}"
+            )
+        if val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    return tuple(cleaned)
+
+
+def parse_sweep_scales_spec(
+    raw: str,
+    base_scales: Sequence[float],
+    *,
+    max_combinations: int = DEFAULT_MAX_SWEEP_COMBINATIONS,
+) -> List[Tuple[float, ...]]:
+    """Parse CLI ``--sweep-scales`` spec into concrete scale vectors.
+
+    Supported formats:
+    - ``"default"`` -> uniform grid ``(0.0, 0.5, 1.0)`` (or uniform multipliers if
+      ``3**N > max_combinations``).
+    - ``"uniform:0.5,0.75,1.0"`` -> multiplies ``base_scales`` element-wise by each factor.
+    - ``"0.5,0.8,1.0"`` -> Cartesian product across all adapters (falls back to uniform
+      multipliers if ``len(vals)**N > max_combinations`` and ``N > 4``).
+    - ``"0.8,1.0;0.4,0.8"`` -> per-adapter semicolon-separated grids.
+    """
+    num_adapters = len(base_scales)
+    if num_adapters <= 0:
+        raise ValueError("Cannot sweep scales on an empty LoRA stack (0 adapters).")
+
+    text = (raw or "").strip()
+    if not text or text.lower() == "default":
+        if len(DEFAULT_SWEEP_GRID) ** num_adapters <= max_combinations:
+            return generate_scale_grid(
+                num_adapters, DEFAULT_SWEEP_GRID, max_combinations=max_combinations
+            )
+        factors = (0.0, 0.25, 0.5, 0.75, 1.0)
+        return [
+            tuple(round(float(s) * f, 4) for s in base_scales)
+            for f in factors
+        ]
+
+    if text.lower().startswith("uniform:"):
+        rhs = text.split(":", 1)[1].strip()
+        factors_list = _validate_scale_axis(
+            [float(tok.strip()) for tok in rhs.split(",") if tok.strip()],
+            axis_name="uniform",
+        )
+        return [
+            tuple(round(float(s) * f, 4) for s in base_scales)
+            for f in factors_list
+        ]
+
+    if ";" in text:
+        parts = [p.strip() for p in text.split(";")]
+        per_adapter = [
+            [float(tok.strip()) for tok in p.split(",") if tok.strip()]
+            for p in parts
+        ]
+        return generate_scale_grid(
+            num_adapters,
+            per_adapter_grids=per_adapter,
+            max_combinations=max_combinations,
+        )
+
+    axis_vals = [float(tok.strip()) for tok in text.split(",") if tok.strip()]
+    cleaned_axis = _validate_scale_axis(axis_vals, axis_name="sweep_scales")
+    if len(cleaned_axis) ** num_adapters <= max_combinations:
+        return generate_scale_grid(
+            num_adapters, cleaned_axis, max_combinations=max_combinations
+        )
+    return [
+        tuple(round(float(s) * f, 4) for s in base_scales)
+        for f in cleaned_axis
+    ]
+
+
+def _coerce_sweep_point(raw: object) -> ScaleSweepPoint:
+    if isinstance(raw, ScaleSweepPoint):
+        scales = tuple(float(s) for s in raw.scales)
+        kld = float(raw.kld)
+        cap = float(raw.capability_score)
+        case_name = raw.case_name
+        vram_mib = raw.vram_mib
+        tg_tok_s = raw.tg_tok_s
+    elif isinstance(raw, Mapping):
+        raw_scales = raw.get("scales")
+        if not isinstance(raw_scales, Sequence) or isinstance(raw_scales, (str, bytes)):
+            raise ValueError(f"Sweep point 'scales' must be a sequence of floats, got {raw_scales!r}")
+        scales = tuple(float(s) for s in raw_scales)
+        kld = float(raw["kld"])  # type: ignore[arg-type]
+        cap = float(raw["capability_score"])  # type: ignore[arg-type]
+        case_name = str(raw.get("case_name", ""))
+        vram_mib = float(raw["vram_mib"]) if raw.get("vram_mib") is not None else None  # type: ignore[arg-type]
+        tg_tok_s = float(raw["tg_tok_s"]) if raw.get("tg_tok_s") is not None else None  # type: ignore[arg-type]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and len(raw) == 3:
+        raw_scales, raw_kld, raw_cap = raw
+        if not isinstance(raw_scales, Sequence) or isinstance(raw_scales, (str, bytes)):
+            raise ValueError(f"Sweep tuple first element must be a scale sequence, got {raw_scales!r}")
+        scales = tuple(float(s) for s in raw_scales)
+        kld = float(raw_kld)
+        cap = float(raw_cap)
+        case_name = ""
+        vram_mib = None
+        tg_tok_s = None
+    else:
+        raise TypeError(
+            f"Unsupported sweep candidate type {type(raw).__name__}; "
+            "expected ScaleSweepPoint, Mapping, or (scales, kld, capability_score) tuple."
+        )
+
+    if not math.isfinite(kld) or kld < 0.0:
+        raise ValueError(f"ΔKLD must be finite and >= 0.0, got {kld!r}")
+    if not math.isfinite(cap):
+        raise ValueError(f"capability_score must be finite, got {cap!r}")
+    for s in scales:
+        if not math.isfinite(s) or s < 0.0:
+            raise ValueError(f"Scale values must be finite and >= 0.0, got {s!r}")
+
+    return ScaleSweepPoint(
+        scales=scales,
+        kld=kld,
+        capability_score=cap,
+        case_name=case_name,
+        vram_mib=vram_mib,
+        tg_tok_s=tg_tok_s,
+    )
+
+
+def compute_kld_pareto_frontier(
+    candidates: Optional[Sequence[object]] = None,
+    *,
+    scale_grid: Optional[Sequence[Sequence[float]]] = None,
+    evaluator: Optional[Callable[[Tuple[float, ...]], object]] = None,
+    max_kld: float = DEFAULT_MAX_KLD,
+    adapter_names: Sequence[str] = (),
+) -> ParetoFrontierResult:
+    """Compute the KLD-Pareto frontier over LoRA scale combinations under ``max_kld``.
+
+    Minimizes ``ΔKLD`` (nats) while maximizing ``capability_score`` across all
+    feasible candidates satisfying ``kld <= max_kld`` (default ``0.15`` nats).
+
+    Accepts either:
+    - ``candidates``: pre-evaluated ``ScaleSweepPoint`` / dict / ``(scales, kld, capability_score)`` items, OR
+    - ``scale_grid`` + ``evaluator``: evaluates each scale vector via ``evaluator(scales)``
+      returning ``(kld, capability_score)``, a dict, or a ``ScaleSweepPoint``.
+    """
+    if not math.isfinite(max_kld) or max_kld < 0.0:
+        raise ValueError(f"max_kld must be finite and >= 0.0, got {max_kld!r}")
+
+    raw_points: List[ScaleSweepPoint] = []
+    if candidates is not None:
+        for item in candidates:
+            raw_points.append(_coerce_sweep_point(item))
+    elif scale_grid is not None and evaluator is not None:
+        for vec in scale_grid:
+            scales = tuple(float(s) for s in vec)
+            eval_out = evaluator(scales)
+            if isinstance(eval_out, ScaleSweepPoint):
+                raw_points.append(_coerce_sweep_point(eval_out))
+            elif isinstance(eval_out, Mapping):
+                merged = dict(eval_out)
+                merged.setdefault("scales", scales)
+                raw_points.append(_coerce_sweep_point(merged))
+            elif isinstance(eval_out, Sequence) and not isinstance(eval_out, (str, bytes)) and len(eval_out) == 2:
+                raw_points.append(_coerce_sweep_point((scales, eval_out[0], eval_out[1])))
+            else:
+                raise TypeError(
+                    "evaluator(scales) must return (kld, capability_score), a Mapping, or ScaleSweepPoint."
+                )
+    else:
+        raise ValueError(
+            "Provide either 'candidates' or both 'scale_grid' and 'evaluator'."
+        )
+
+    feasible_indices = [i for i, p in enumerate(raw_points) if p.kld <= max_kld]
+
+    # Non-dominated set over feasible points: minimize kld, maximize capability_score.
+    pareto_indices: set[int] = set()
+    for i in feasible_indices:
+        pi = raw_points[i]
+        dominated = False
+        for j in feasible_indices:
+            if i == j:
+                continue
+            pj = raw_points[j]
+            if (
+                pj.kld <= pi.kld
+                and pj.capability_score >= pi.capability_score
+                and (pj.kld < pi.kld or pj.capability_score > pi.capability_score)
+            ):
+                dominated = True
+                break
+        if not dominated:
+            pareto_indices.add(i)
+
+    annotated: List[ScaleSweepPoint] = []
+    for idx, p in enumerate(raw_points):
+        is_feas = p.kld <= max_kld
+        is_pareto = idx in pareto_indices
+        annotated.append(
+            ScaleSweepPoint(
+                scales=p.scales,
+                kld=p.kld,
+                capability_score=p.capability_score,
+                feasible=is_feas,
+                pareto_optimal=is_pareto,
+                case_name=p.case_name,
+                vram_mib=p.vram_mib,
+                tg_tok_s=p.tg_tok_s,
+            )
+        )
+
+    frontier = sorted(
+        (p for p in annotated if p.pareto_optimal),
+        key=lambda p: (p.kld, -p.capability_score, sum(s * s for s in p.scales)),
+    )
+
+    optimal: Optional[ScaleSweepPoint] = None
+    if frontier:
+        # Select highest capability_score under max_kld; tie-break by lowest KLD then lowest L2 scale norm.
+        optimal = max(
+            frontier,
+            key=lambda p: (p.capability_score, -p.kld, -sum(s * s for s in p.scales)),
+        )
+
+    return ParetoFrontierResult(
+        max_kld=max_kld,
+        adapter_names=tuple(str(n) for n in adapter_names),
+        evaluated_count=len(annotated),
+        feasible_count=len(feasible_indices),
+        frontier=tuple(frontier),
+        optimal=optimal,
+        all_points=tuple(annotated),
+    )
+
+
+def build_sweep_cases(
+    template_case: BenchCase,
+    scale_vectors: Sequence[Sequence[float]],
+) -> List[BenchCase]:
+    """Expand a template LoRA stack into ordered sweep ``BenchCase`` objects starting with ``base``."""
+    cases: List[BenchCase] = [BenchCase(name="base", loras=())]
+    n_adapters = len(template_case.loras)
+    for idx, vec in enumerate(scale_vectors):
+        if len(vec) != n_adapters:
+            raise ValueError(
+                f"Scale vector length ({len(vec)}) does not match adapter count ({n_adapters})"
+            )
+        active_loras: List[LoraAdapterSpec] = []
+        for spec, scale in zip(template_case.loras, vec):
+            s = float(scale)
+            if s > 0.0:
+                active_loras.append(
+                    LoraAdapterSpec(
+                        path=spec.path,
+                        scale=s,
+                        vram_mib=spec.vram_mib,
+                    )
+                )
+        scale_tag = "_".join(f"{float(s):g}" for s in vec)
+        cases.append(
+            BenchCase(
+                name=f"sweep_{idx:03d}_{scale_tag}",
+                loras=tuple(active_loras),
+                extra_env=template_case.extra_env,
+                profile_settings=template_case.profile_settings,
+            )
+        )
+    return cases
+
+
+def estimate_case_capability_score(
+    entry: Mapping[str, object],
+    *,
+    base_entry: Optional[Mapping[str, object]] = None,
+) -> float:
+    """Compute a deterministic capability score proxy in ``[0, 1+]`` from benchmark metrics."""
+    score = 0.0
+    lc = entry.get("logits_comparison")
+    if isinstance(lc, Mapping):
+        if lc.get("top1_match"):
+            score += 0.5
+        kld_val = lc.get("kld")
+        if kld_val is not None:
+            score += max(0.0, 0.25 * (1.0 - min(float(kld_val), 1.0)))  # type: ignore[arg-type]
+
+    inf = entry.get("interference")
+    if isinstance(inf, Mapping):
+        tr = inf.get("token_reduction_ratio")
+        if tr is not None:
+            score += max(-0.25, min(0.25, float(tr)))  # type: ignore[arg-type]
+
+    metrics = entry.get("metrics")
+    base_metrics = base_entry.get("metrics") if isinstance(base_entry, Mapping) else None
+    if isinstance(metrics, Mapping) and isinstance(base_metrics, Mapping):
+        base_tg = base_metrics.get("tg_tok_s")
+        cand_tg = metrics.get("tg_tok_s")
+        if base_tg is not None and cand_tg is not None and float(base_tg) > 0.0:  # type: ignore[arg-type]
+            score += 0.25 * min(1.5, float(cand_tg) / float(base_tg))  # type: ignore[arg-type]
+
+    return round(score, 6)
+
+
+def _pareto_result_to_dict(pareto: ParetoFrontierResult) -> Dict[str, object]:
+    return {
+        "max_kld": pareto.max_kld,
+        "adapter_names": list(pareto.adapter_names),
+        "evaluated_count": pareto.evaluated_count,
+        "feasible_count": pareto.feasible_count,
+        "optimal": asdict(pareto.optimal) if pareto.optimal is not None else None,
+        "frontier": [asdict(p) for p in pareto.frontier],
+        "all_points": [asdict(p) for p in pareto.all_points],
+    }
+
+
+def render_compounding_report(
+    report: Mapping[str, object],
+    *,
+    pareto: Optional[ParetoFrontierResult] = None,
+) -> str:
+    """Render a 1000x compounding Markdown report highlighting throughput, VRAM headroom, and ΔKLD."""
+    meta = report.get("meta", {})
+    assert isinstance(meta, Mapping)
+    cases = report.get("cases", [])
+    assert isinstance(cases, Sequence)
+
+    safe_cap = float(meta.get("safe_cap_mib", 0.0))  # type: ignore[arg-type]
+    safety_margin = float(meta.get("safety_margin_mib", PEAK_VRAM_SAFETY_MARGIN_MIB))  # type: ignore[arg-type]
+    kld_limit = float(meta.get("kld_warn_threshold", DEFAULT_MAX_KLD))  # type: ignore[arg-type]
+
+    lines: List[str] = [
+        "# RX 7800 XT 1000x Compounding LoRA Benchmark Report",
+        "",
+        (
+            f"- **OS Profile**: `{meta.get('os_profile')}` "
+            f"(Dual-OS safe cap `{safe_cap:.0f} MiB`, safety margin `{safety_margin:.0f} MiB`)"
+        ),
+        (
+            f"- **Config**: `ctx={meta.get('ctx')}`, `kv={meta.get('kv')}`, "
+            f"`n_gen={meta.get('n_gen')}`, `dry_run={meta.get('dry_run')}`, "
+            f"`max_kld={kld_limit:.3f} nats`"
+        ),
+        "- **Hard Invariants**: `0-SSD (unset STRATA_DRIVE_TEMP)`, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`",
+    ]
+
+    # Surface compounding stack settings if present in any case
+    for entry in cases:
+        if not isinstance(entry, Mapping):
+            continue
+        ps = entry.get("profile_settings")
+        if isinstance(ps, Mapping) and ps:
+            settings_desc = ", ".join(f"`{k}={v}`" for k, v in ps.items())
+            lines.append(f"- **Compounding Stack (`{entry.get('name')}`)**: {settings_desc}")
+
+    lines.extend(
+        [
+            "",
+            "## Throughput, VRAM Headroom & ΔKLD Summary",
+            "",
+            (
+                "| Case | Adapters | PP tok/s (Δ%) | TG tok/s (Δ%) | "
+                "Peak VRAM (MiB) | VRAM Headroom (MiB) | Margin | ΔKLD (nats) | KLD Status |"
+            ),
+            "|---|---:|---:|---:|---:|---:|:---:|---:|:---:|",
+        ]
+    )
+
+    for entry in cases:
+        assert isinstance(entry, Mapping)
+        name = str(entry["name"])
+        is_base = name == "base"
+        loras = entry.get("loras") or []
+        adapter_cnt = len(loras) if isinstance(loras, Sequence) else 0
+
+        metrics = entry.get("metrics") or {}
+        deltas = entry.get("deltas_vs_base") or {}
+        budget = entry.get("budget") or {}
+        assert isinstance(metrics, Mapping)
+        assert isinstance(deltas, Mapping)
+        assert isinstance(budget, Mapping)
+
+        pp_cell = _fmt_metric_with_delta(
+            metrics.get("pp_tok_s"), deltas.get("pp_tok_s_pct"), decimals=1, is_base=is_base  # type: ignore[arg-type]
+        )
+        tg_cell = _fmt_metric_with_delta(
+            metrics.get("tg_tok_s"), deltas.get("tg_tok_s_pct"), decimals=2, is_base=is_base  # type: ignore[arg-type]
+        )
+
+        measured_peak = metrics.get("peak_vram_mib")
+        est_peak = budget.get("estimated_peak_mib")
+        if measured_peak is not None:
+            peak_val = float(measured_peak)  # type: ignore[arg-type]
+            peak_cell = f"{peak_val:.1f}"
+        elif est_peak is not None:
+            peak_val = float(est_peak)  # type: ignore[arg-type]
+            peak_cell = f"{peak_val:.1f} (est.)"
+        else:
+            peak_val = None
+            peak_cell = "-"
+
+        if peak_val is not None and safe_cap > 0.0:
+            headroom = safe_cap - peak_val
+            headroom_cell = f"{headroom:+.1f}"
+            margin_cell = "PASS" if headroom >= safety_margin else "WARN"
+        else:
+            headroom_cell = "-"
+            margin_cell = "N/A"
+
+        lc = entry.get("logits_comparison")
+        if isinstance(lc, Mapping) and lc.get("kld") is not None:
+            kld_val = float(lc["kld"])  # type: ignore[arg-type]
+            kld_cell = f"{kld_val:.6f}"
+            kld_status = "PASS" if kld_val <= kld_limit else "WARN"
+        elif is_base:
+            kld_cell = "0.000000"
+            kld_status = "PASS"
+        else:
+            kld_cell = "-"
+            kld_status = "N/A"
+
+        lines.append(
+            f"| `{name}` | {adapter_cnt} | {pp_cell} | {tg_cell} | "
+            f"{peak_cell} | {headroom_cell} | {margin_cell} | {kld_cell} | {kld_status} |"
+        )
+
+    pareto_dict: Optional[Mapping[str, object]] = None
+    if pareto is not None:
+        pareto_dict = _pareto_result_to_dict(pareto)
+    elif isinstance(report.get("pareto_sweep"), Mapping):
+        pareto_dict = report["pareto_sweep"]  # type: ignore[assignment]
+
+    if pareto_dict is not None:
+        lines.extend(_render_pareto_section_lines(pareto_dict))
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_pareto_section_lines(pareto_dict: Mapping[str, object]) -> List[str]:
+    max_kld_val = float(pareto_dict.get("max_kld", DEFAULT_MAX_KLD))  # type: ignore[arg-type]
+    evaluated = int(pareto_dict.get("evaluated_count", 0))  # type: ignore[arg-type]
+    feasible = int(pareto_dict.get("feasible_count", 0))  # type: ignore[arg-type]
+    optimal = pareto_dict.get("optimal")
+    frontier = pareto_dict.get("frontier") or []
+
+    lines: List[str] = [
+        "",
+        f"## KLD-Pareto Scale Sweep Frontier (max ΔKLD <= {max_kld_val:.3f} nats)",
+        "",
+        f"- **Evaluated**: `{evaluated}` combinations (`{feasible}` feasible under `{max_kld_val:.3f} nats`)",
+    ]
+    if isinstance(optimal, Mapping):
+        opt_scales = ", ".join(f"{float(s):g}" for s in (optimal.get("scales") or []))
+        lines.append(
+            f"- **Pareto-Optimal Scale Vector**: `[{opt_scales}]` "
+            f"(ΔKLD=`{float(optimal['kld']):.6f} nats`, capability=`{float(optimal['capability_score']):.4f}`)"
+        )
+    else:
+        lines.append("- **Pareto-Optimal Scale Vector**: `(none feasible under max_kld)`")
+
+    if isinstance(frontier, Sequence) and frontier:
+        lines.extend(
+            [
+                "",
+                "| Scales | ΔKLD (nats) | Capability Score | Selected |",
+                "|---|---:|---:|:---:|",
+            ]
+        )
+        opt_scales_tuple = (
+            tuple(float(s) for s in optimal["scales"])
+            if isinstance(optimal, Mapping) and optimal.get("scales") is not None
+            else None
+        )
+        for pt in frontier:
+            if not isinstance(pt, Mapping):
+                continue
+            pt_scales = tuple(float(s) for s in (pt.get("scales") or []))
+            scales_str = "[" + ", ".join(f"{s:g}" for s in pt_scales) + "]"
+            is_sel = opt_scales_tuple is not None and pt_scales == opt_scales_tuple
+            lines.append(
+                f"| `{scales_str}` | {float(pt['kld']):.6f} | "
+                f"{float(pt['capability_score']):.4f} | {'OPTIMAL' if is_sel else '-'} |"
+            )
+
+    return lines
+
+
 def render_markdown_report(report: Mapping[str, object]) -> str:
     """Render a clean Markdown comparison table and optional dry-run command sheet."""
     meta = report.get("meta", {})
@@ -939,6 +1560,9 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
                     "STRATA_KV_FP8",
                     "STRATA_HIP_SAFE_CAP_MIB",
                     "STRATA_MIX_PREFILL_CHUNK",
+                    "STRATA_LORA_ORTHO",
+                    "STRATA_LORA_Q8_0",
+                    "STRATA_LORA_FUSED",
                 )
                 if k in env_ov
             )
@@ -946,6 +1570,10 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
             lines.append(f"env {unset_prefix} {key_env_str} {shlex.join(argv)}".strip())
             lines.append("```")
             lines.append("")
+
+    pareto_sweep = report.get("pareto_sweep")
+    if isinstance(pareto_sweep, Mapping):
+        lines.extend(_render_pareto_section_lines(pareto_sweep))
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1029,6 +1657,7 @@ def run_benchmark_suite(
                 env_overrides=extract_strata_env_overrides(plan.env),
                 unset_env=list(plan.unset_env),
                 dry_run=dry_run,
+                profile_settings=dict(case.profile_settings),
             )
 
             if dry_run:
@@ -1111,6 +1740,7 @@ def run_benchmark_suite(
                 "logits_comparison": asdict(r.logits_comparison) if r.logits_comparison else None,
                 "deltas_vs_base": r.deltas_vs_base,
                 "interference": asdict(r.interference) if r.interference else None,
+                "profile_settings": r.profile_settings,
                 "error": r.error,
             }
             for r in results
@@ -1189,6 +1819,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"ΔKLD drift warning threshold in nats for stack interference checks "
             f"(default: {DEFAULT_KLD_WARN_THRESHOLD})."
         ),
+    )
+    parser.add_argument(
+        "--sweep-scales",
+        default="",
+        help=(
+            "Evaluate a grid of LoRA scale combinations and compute the KLD-Pareto frontier "
+            "(e.g. '0.5,0.8,1.0', 'uniform:0.5,0.75,1.0', '0.8,1.0;0.4,0.8', or 'default')."
+        ),
+    )
+    parser.add_argument(
+        "--max-kld",
+        type=float,
+        default=DEFAULT_MAX_KLD,
+        help=(
+            f"Maximum allowed ΔKLD in nats for --sweep-scales Pareto frontier selection "
+            f"(default: {DEFAULT_MAX_KLD})."
+        ),
+    )
+    parser.add_argument(
+        "--compounding-report",
+        action="store_true",
+        help="Render Markdown output using render_compounding_report() (throughput, VRAM headroom, ΔKLD).",
     )
     parser.add_argument(
         "--os-profile",
@@ -1308,6 +1960,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         stack_profiles=args.stack_profile or None,
         lora_dir=args.lora_dir,
     )
+
+    sweep_scale_vectors: Optional[List[Tuple[float, ...]]] = None
+    sweep_adapter_names: Tuple[str, ...] = ()
+    if args.sweep_scales:
+        non_base = [c for c in cases if c.name != "base" and c.loras]
+        if not non_base:
+            default_cases = build_cases_from_stack_profiles(["ja_fix_omp"], lora_dir=args.lora_dir)
+            template_case = default_cases[1]
+        else:
+            template_case = non_base[-1]
+        base_scales = [sp.scale for sp in template_case.loras]
+        sweep_adapter_names = tuple(os.path.basename(sp.path) for sp in template_case.loras)
+        sweep_scale_vectors = parse_sweep_scales_spec(args.sweep_scales, base_scales)
+        cases = build_sweep_cases(template_case, sweep_scale_vectors)
+
     report = run_benchmark_suite(
         cases,
         binary_path=args.binary,
@@ -1329,7 +1996,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         kld_warn_threshold=args.kld_warn_threshold,
     )
 
-    md_text = render_markdown_report(report)
+    pareto_result: Optional[ParetoFrontierResult] = None
+    if sweep_scale_vectors is not None:
+        report_cases = report.get("cases", [])
+        assert isinstance(report_cases, Sequence)
+        base_entry = report_cases[0] if report_cases else None
+        sweep_points: List[ScaleSweepPoint] = []
+        for vec, entry in zip(sweep_scale_vectors, report_cases[1:]):
+            if not isinstance(entry, Mapping):
+                continue
+            lc = entry.get("logits_comparison")
+            if isinstance(lc, Mapping) and lc.get("kld") is not None:
+                kld_val = float(lc["kld"])  # type: ignore[arg-type]
+                cap_score = estimate_case_capability_score(
+                    entry, base_entry=base_entry if isinstance(base_entry, Mapping) else None
+                )
+                metrics = entry.get("metrics") if isinstance(entry.get("metrics"), Mapping) else {}
+                budget = entry.get("budget") if isinstance(entry.get("budget"), Mapping) else {}
+                vram_val = metrics.get("peak_vram_mib") if isinstance(metrics, Mapping) else None
+                if vram_val is None and isinstance(budget, Mapping):
+                    vram_val = budget.get("estimated_peak_mib")
+                tg_val = metrics.get("tg_tok_s") if isinstance(metrics, Mapping) else None
+                sweep_points.append(
+                    ScaleSweepPoint(
+                        scales=vec,
+                        kld=kld_val,
+                        capability_score=cap_score,
+                        case_name=str(entry.get("name", "")),
+                        vram_mib=float(vram_val) if vram_val is not None else None,  # type: ignore[arg-type]
+                        tg_tok_s=float(tg_val) if tg_val is not None else None,  # type: ignore[arg-type]
+                    )
+                )
+        pareto_result = compute_kld_pareto_frontier(
+            sweep_points,
+            max_kld=args.max_kld,
+            adapter_names=sweep_adapter_names,
+        )
+        report["pareto_sweep"] = _pareto_result_to_dict(pareto_result)
+
+    if args.compounding_report:
+        md_text = render_compounding_report(report, pareto=pareto_result)
+    else:
+        md_text = render_markdown_report(report)
     if args.json_out:
         _write_text_file(args.json_out, json.dumps(report, indent=2) + "\n")
     if args.md_out:
