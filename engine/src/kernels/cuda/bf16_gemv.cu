@@ -13,9 +13,24 @@ namespace {
 
 constexpr int THREADS = 256;
 
+__device__ __forceinline__ float warp_sum_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+#endif
+}
+
 /// One thread per output row, walking it contiguously.  Kept as the naive reference the split version is
 /// checked against, and used directly for the shapes where the output width is already large.
-__global__ void bf16_gemv_naive_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_naive_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                        float* __restrict__ y, long long n_in, long long n_out) {
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
@@ -29,7 +44,7 @@ __global__ void bf16_gemv_naive_kernel(const uint16_t* __restrict__ x, const uin
 /// One WARP per output row, lanes striding the reduction axis.  For a fixed `i` consecutive lanes touch
 /// consecutive addresses in this layout, so the load is coalesced - the property that took `gr_read` from
 /// 262 ms/token to 8.9.
-__global__ void bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                       float* __restrict__ y, long long n_in, long long n_out) {
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long o = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
@@ -39,13 +54,13 @@ __global__ void bf16_gemv_warp_kernel(const uint16_t* __restrict__ x, const uint
     float acc = 0.0f;
     for (long long i = lane; i < n_in; i += 32)
         acc += f32_from_bf16(x[i]) * f32_from_bf16(row[i]);
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    acc = warp_sum_f32(acc);
     if (lane == 0) y[o] = acc;
 }
 
 /// TPR lanes cooperate on ONE row's reduction: `threads_per_row` threads each take a strided slice and the
 /// block reduces through shared memory.  Used when the output width is too small to fill the machine.
-__global__ void bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(1024, 1) bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                        float* __restrict__ y, long long n_in, long long n_out, int tpr) {
     extern __shared__ float scratch[];
     const long long o = blockIdx.x;
@@ -69,7 +84,7 @@ __global__ void bf16_gemv_split_kernel(const uint16_t* __restrict__ x, const uin
 /// of `w1` and row `o` of `w2` with two independent accumulators over the SAME lane-strided loop, so each
 /// accumulator sees the addend sequence its standalone `bf16_gemv_warp_kernel` run gave it: bitwise equal
 /// (checked by `bf16_gemv_pair_parity`).  Rows past a matrix's `n_out` skip that accumulator only.
-__global__ void bf16_gemv_pair_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w1,
+__global__ void __launch_bounds__(THREADS, 4) bf16_gemv_pair_warp_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w1,
                                            float* __restrict__ y1, long long n_out1,
                                            const uint16_t* __restrict__ w2, float* __restrict__ y2,
                                            long long n_out2, long long n_in) {
@@ -88,13 +103,11 @@ __global__ void bf16_gemv_pair_warp_kernel(const uint16_t* __restrict__ x, const
         if (run2) acc2 += xv * f32_from_bf16(r2[i]);
     }
     if (run1) {
-        float a = acc1;
-        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        const float a = warp_sum_f32(acc1);
         if (lane == 0) y1[o] = a;
     }
     if (run2) {
-        float a = acc2;
-        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        const float a = warp_sum_f32(acc2);
         if (lane == 0) y2[o] = a;
     }
 }

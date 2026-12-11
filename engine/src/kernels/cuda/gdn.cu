@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -31,16 +32,43 @@ constexpr int JTHREADS = 32;   ///< threads along j, the state's fast axis
 /// The arithmetic does not change at all: the same columns are computed by the same code, in different blocks.
 constexpr int MAX_H = 1;       ///< heads staged in shared memory per block
 
-/// ggml_compute_softplus_f32: log1p(exp(x)), with the large-x branch that avoids overflow.
-__device__ __forceinline__ float softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+template <int O>
+__device__ __forceinline__ double shfl_xor_f64(double v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    int halves[2];
+    std::memcpy(halves, &v, sizeof(double));
+    if constexpr (O == 16) {
+        halves[0] = __builtin_amdgcn_permlanex16(halves[0], halves[0], 0x76543210u, 0xfedcba98u, false, false);
+        halves[1] = __builtin_amdgcn_permlanex16(halves[1], halves[1], 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        halves[0] = __builtin_amdgcn_mov_dpp(halves[0], 0x160 | O, 0xF, 0xF, false);
+        halves[1] = __builtin_amdgcn_mov_dpp(halves[1], 0x160 | O, 0xF, 0xF, false);
+    }
+    double out;
+    std::memcpy(&out, halves, sizeof(double));
+    return out;
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
+#endif
+}
+
+__device__ __forceinline__ double warp_sum_f64(double v) {
+    v += shfl_xor_f64<16>(v);
+    v += shfl_xor_f64<8>(v);
+    v += shfl_xor_f64<4>(v);
+    v += shfl_xor_f64<2>(v);
+    v += shfl_xor_f64<1>(v);
+    return v;
+}
 
 /// One step of the recurrence.  One thread per (h, j) column of the state.
 ///
 /// `ks`/`qs` stage `k[idx[h]]` and `q[idx[h]]` for the block's heads.  Within a warp h is constant and j
 /// varies, so the staged row is read with a single broadcast - which is also why the GLOBAL loads of
 /// `q`/`k` are done once per block into shared instead of once per thread.
-__global__ void gdn_step_kernel(float* __restrict__ state, const float* __restrict__ q,
+__global__ void __launch_bounds__(JTHREADS, 8) gdn_step_kernel(float* __restrict__ state, const float* __restrict__ q,
                                 const float* __restrict__ k, const float* __restrict__ v,
                                 const float* __restrict__ gate, const float* __restrict__ beta,
                                 float* __restrict__ o, int S, int h_k, int h_v) {
@@ -96,7 +124,7 @@ __global__ void gdn_step_kernel(float* __restrict__ state, const float* __restri
 
 /// `ggml_ssm_conv`: out[c] = sum_i inp[i][c] * kW[c*d_conv + i], inp = [conv_state | x], and the state slides.
 /// One thread per channel; d_conv is 4, so the serial work per thread is a 4-tap dot and an unrolled shift.
-__global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict__ x,
+__global__ void __launch_bounds__(256, 4) gdn_conv_kernel(float* __restrict__ cs, const float* __restrict__ x,
                                 const float* __restrict__ kW, float* __restrict__ out, int C, int dc) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -115,22 +143,18 @@ __global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict_
 /// The sum is accumulated in DOUBLE, as `ref/gdn.py` does (`l2_norm(q.astype(np.float64), eps)`), because the
 /// reference deliberately computes this one in float64 and then casts - so matching its precision is part of
 /// transcribing it.
-__global__ void gdn_l2_kernel(float* __restrict__ x, int cols, float eps) {
+__global__ void __launch_bounds__(32, 8) gdn_l2_kernel(float* __restrict__ x, int cols, float eps) {
     const int row = blockIdx.x;
     float* p = x + (size_t) row * cols;
     double acc = 0.0;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) acc += (double) p[i] * (double) p[i];
-    // warp reduction
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    __shared__ double ssum;
-    if (threadIdx.x == 0) ssum = acc;
-    __syncthreads();
+    const double ssum = warp_sum_f64(acc);
     const float inv = (float) (1.0 / sqrt(ssum + (double) eps));
     for (int i = threadIdx.x; i < cols; i += blockDim.x) p[i] *= inv;
 }
 
 /// y = rms_norm(o, eps) * ssm_norm * sigmoid(z), one warp per head, norm over that head's S values.
-__global__ void gdn_out_norm_kernel(const float* __restrict__ o, const float* __restrict__ z,
+__global__ void __launch_bounds__(32, 8) gdn_out_norm_kernel(const float* __restrict__ o, const float* __restrict__ z,
                                     const float* __restrict__ ssm_norm, float* __restrict__ y, int S,
                                     float eps) {
     const int h = blockIdx.x;
@@ -139,10 +163,7 @@ __global__ void gdn_out_norm_kernel(const float* __restrict__ o, const float* __
     float* py = y + (size_t) h * S;
     double acc = 0.0;
     for (int i = threadIdx.x; i < S; i += blockDim.x) acc += (double) po[i] * (double) po[i];
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    __shared__ double ssum;
-    if (threadIdx.x == 0) ssum = acc;
-    __syncthreads();
+    const double ssum = warp_sum_f64(acc);
     const float inv = (float) (1.0 / sqrt(ssum / (double) S + (double) eps));
     for (int i = threadIdx.x; i < S; i += blockDim.x)
         py[i] = po[i] * inv * ssm_norm[i] * sigmoid_f(pz[i]);
@@ -214,7 +235,7 @@ void gdn_l2_norm(float* x, int64_t rows, int64_t cols, float eps, void* stream) 
 /// the glue between the projection and the kernel was wrong, and `ref/gdn.py` (`beta = sigmoid(wbeta @ x)`) and
 /// `ref/model.py` (`beta = G.sigmoid(proj(...))`) both get it right - so the two transcriptions agreed with
 /// each other and neither was ever compared against the C++ that actually runs.
-__global__ void gdn_beta_gate_kernel(float* __restrict__ beta, int n) {
+__global__ void __launch_bounds__(128, 4) gdn_beta_gate_kernel(float* __restrict__ beta, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) beta[i] = sigmoid_f(beta[i]);
 }

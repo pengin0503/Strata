@@ -35,11 +35,21 @@ namespace strata::kernels {
 namespace {
 constexpr int N = strata::core::kCompiledGeometry.n_embd, H = strata::core::kCompiledGeometry.hc, D = N * H, HISTORY = 9;
 static_assert(N == strata::core::kCompiledGeometry.n_embd && H == strata::core::kCompiledGeometry.hc, "native_ple_postops is compiled for core/geometry.hpp");
-__device__ float warp_sum(float x) {
-    for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
+__device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
     return x;
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
+    return x;
+#endif
 }
-__global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
+__global__ void __launch_bounds__(512, 2) gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     float sums[8] = {};
@@ -66,11 +76,11 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
         gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
     }
 }
-__global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
+__global__ void __launch_bounds__(256, 4) broadcast_kernel(const float* value, const float* gate, float* gated) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
-__global__ void conv_residual_kernel(const float* history, const float* normalized,
+__global__ void __launch_bounds__(256, 4) conv_residual_kernel(const float* history, const float* normalized,
                                     const uint16_t* weights, const float* hidden,
                                     const float* gated, float* conv, float* result) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -90,12 +100,7 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
 }
 // ---- the batch: T tokens, the same arithmetic per element as the kernels above
 // weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
-__device__ float norm_warp_sum(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
-    return value;
-}
-__global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
+__global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
                                float* __restrict__ output) {
     constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
     const int tid = threadIdx.x;
@@ -109,13 +114,13 @@ __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __r
         partial += value * value;
     }
     __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
+    partial = warp_sum(partial);
     const int lane = tid % 32;
     if (lane == 0) sums[tid / 32] = partial;
     __syncthreads();
     partial = 0.0f;
     if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
+    partial = warp_sum(partial);
     const float mean = partial / N;
     const float scale = rsqrtf(mean + NG_RMS_EPS);
     for (int col = tid; col < N; col += BlockSize) output[col] = scale * input[col] * gamma[col];
@@ -123,7 +128,7 @@ __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __r
 // rms_rep_kernel with the column count as a RUN-TIME divisor, as weighted_rms_norm<1024> (native_gr_rms_norm_weighted,
 // the per-token path) divides: under --use_fast_math a division by the constant N may become a multiplication by its
 // rounded reciprocal, which is not bitwise the run-time division.
-__global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
+__global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
                                   float* __restrict__ output, int n_cols, float epsilon) {
     constexpr int BlockSize = 1024;
     const int tid = threadIdx.x;
@@ -137,25 +142,25 @@ __global__ void rms_rep_rt_kernel(const float* __restrict__ input, const float* 
         partial += value * value;
     }
     __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
+    partial = warp_sum(partial);
     const int lane = tid % 32;
     if (lane == 0) sums[tid / 32] = partial;
     __syncthreads();
     partial = 0.0f;
     if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
+    partial = warp_sum(partial);
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);
     for (int col = tid; col < n_cols; col += BlockSize) output[col] = scale * input[col] * gamma[col];
 }
-__global__ void broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
+__global__ void __launch_bounds__(256, 4) broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const size_t t = i / D, d = i % D;
     gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
-__global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
+__global__ void __launch_bounds__(256, 4) conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
                                            float* hidden, const float* gated, int T) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
@@ -173,7 +178,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
-__global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+__global__ void __launch_bounds__(256, 4) history_batch_kernel(float* history, const float* normalized, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h[HISTORY];
@@ -188,7 +193,7 @@ __global__ void history_batch_kernel(float* history, const float* normalized, in
 
 // history_batch_kernel that also writes the history after each of the T tokens (`snap`, T x 9 x 10240): pure copies,
 // the values T history advances (ple_history_advance) leave
-__global__ void history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) {
+__global__ void __launch_bounds__(256, 4) history_batch_snap_kernel(float* history, const float* normalized, int T, float* snap) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float h0[HISTORY];
