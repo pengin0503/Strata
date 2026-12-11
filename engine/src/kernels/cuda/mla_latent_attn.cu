@@ -1,30 +1,17 @@
-// mla_latent_attn.cu - Strata's own absorbed-MLA attention over a latent KV cache (see strata/kernels/mla_latent_attn.hpp).
-//
-// Clean-room design from the maths: S = scale * (q_abs . c + q_rope . k_pe), online softmax over key tiles, O += P c, split-K over the key
-// range with an exact (max, denominator) merge.  Sources used: the definition of absorbed MLA, the online-softmax identity, the
-// flash-decoding split-and-merge idea, NVIDIA's PTX ISA / CUDA programming guide for mma / ldmatrix / cp.async.  No other attention
-// kernel source was read.
-//
-// Kernels
-//   mla_fast_kernel<RM, SR, CT>   R = 512, P = 64.  One block = one query token x RM consecutive heads (RM = 16, or 8 where the shared
-//                                 memory limit is 64 KB), 256 threads, key tiles of 16 slots staged in shared memory (fp32), the RM
-//                                 queries resident in shared memory.  S tile: warp w owns (SR rows x 4 keys), lanes split the 576-wide
-//                                 dot product, a butterfly reduce-scatter leaves one score per lane.  PV: each thread owns
-//                                 (RM/4 rows x 8 columns).  Pure fp32 FMA: the accuracy path for fp32 caches.
-//   mla_generic_kernel<NC>        any R (multiple of 4, <= 1024) and P: one head per block, one warp per key.  Slow, simple, always right.
-//   mla_merge_kernel              combines the split-K partials (optional per-head sink in the denominator).
+// mla_latent_attn.cu - Absorbed-MLA attention over a latent KV cache (see strata/kernels/mla_latent_attn.hpp).
+// Clean-room online-softmax + split-K merge: S = scale * (q_abs . c + q_rope . k_pe), O += P c.
+// Kernels: mla_fast_kernel<RM,SR,CT> (R=512, P=64 fp32 SIMT), mla_generic_kernel<NC> (any R<=1024), mla_merge_kernel.
 #include "strata/kernels/mla_latent_attn.hpp"
 
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <utility>
-#include <vector>
 
 namespace strata::kernels {
 namespace {
@@ -34,9 +21,9 @@ constexpr int kBN = 16;           // slots per key tile
 constexpr int kUnit = 64;         // slots per round-robin unit of the split-K assignment
 constexpr int kPreCap = 1024;     // rows of one block resolved up front (shared-memory table)
 constexpr int kR = 512, kP = 64, kW = kR + kP;
-constexpr int kMaxSplit = 256;       // chunks of one call (the merge kernel loops over them)
-constexpr int kDefaultSplitCap = 64;   // the automatic rule keeps this cap for reserved lengths below kLongCtx (default arithmetic unchanged)
-constexpr int kLongCtx = 65536;        // from this reserved length the automatic rule may use up to kMaxSplit chunks (big cards at 64K+: more blocks than SMs)
+constexpr int kMaxSplit = 256;
+constexpr int kDefaultSplitCap = 64;
+constexpr int kLongCtx = 65536;
 __device__ __forceinline__ float neg_inf() { return __int_as_float(static_cast<int>(0xff800000u)); }
 
 struct DevArgs {
@@ -55,7 +42,7 @@ struct DevArgs {
     float scale;
 };
 
-// ---------------------------------------------------------------------------------------------------------------- shared device helpers
+// ---- shared device helpers
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -93,13 +80,6 @@ __device__ __forceinline__ int resolve_row(const DevArgs& a, int t, int nkv, int
     return slot;
 }
 
-// does any of the 64 slots of the unit starting at index u0 stay visible to the row's token?  Warp-wide: 2 slots a lane, one ballot.
-__device__ __forceinline__ bool unit_any(const DevArgs& a, int t, int nkv, int qpos, int u0, int end_idx, int lane) {
-    if (a.sel || !(a.kv_pos || a.sel_mask)) return true;   // causal-only: every slot below the end is visible; a gathered list has no order to exploit (dead entries are skipped tile by tile)
-    const int p0 = resolve_row(a, t, nkv, qpos, u0 + lane, end_idx), p1 = resolve_row(a, t, nkv, qpos, u0 + 32 + lane, end_idx);
-    return __ballot_sync(0xffffffffu, (p0 >= 0) | (p1 >= 0)) != 0u;
-}
-
 // same, over any row resolver (the pre-resolved shared-memory table or the global-memory path)
 template <class F>
 __device__ __forceinline__ bool unit_any_f(const DevArgs& a, F&& rowfn, int u0, int lane) {
@@ -119,7 +99,26 @@ __device__ __forceinline__ float final_mult(float m, float l, const float* sinks
     return l > 0.0f ? 1.0f / l : 0.0f;
 }
 
-// butterfly reduce-scatter: N values per lane -> after the steps lane `l` holds the full sum of output index (see callers)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_MLA_DPP_W32 1
+#else
+#define STRATA_MLA_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ float mla_shfl_xor(float v) {
+#if STRATA_MLA_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 | O, 0xf, 0xf, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+// butterfly reduce-scatter
 template <int N, int MASK> struct Rs {
     static __device__ __forceinline__ void run(float* v, int lane) {
         constexpr int H2 = N / 2;
@@ -128,14 +127,14 @@ template <int N, int MASK> struct Rs {
         for (int i = 0; i < H2; ++i) {
             const float send = hi ? v[i] : v[i + H2];
             const float keep = hi ? v[i + H2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, MASK);
+            v[i] = keep + mla_shfl_xor<MASK>(send);
         }
         Rs<H2, MASK / 2>::run(v, lane);
     }
 };
 template <int MASK> struct Rs<1, MASK> {
     static __device__ __forceinline__ void run(float* v, int lane) {
-        v[0] += __shfl_xor_sync(0xffffffffu, v[0], MASK);
+        v[0] += mla_shfl_xor<MASK>(v[0]);
         Rs<1, MASK / 2>::run(v, lane);
     }
 };
@@ -143,7 +142,7 @@ template <> struct Rs<1, 0> {
     static __device__ __forceinline__ void run(float*, int) {}
 };
 
-// ---------------------------------------------------------------------------------------------------------------- tile loaders (global -> regs -> fp32 smem)
+// ---- tile loaders (global -> regs -> fp32 smem)
 // A tile is 16 slots x 576 values.  `prow` holds the 16 physical rows (-1 = invalid: zero filled so 0 * p never meets garbage).
 template <int CT, int CS = kW> struct Loader;
 
@@ -308,7 +307,7 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
     }
 };
 
-// ---------------------------------------------------------------------------------------------------------------- the fast fp32 kernel
+// ---- fast fp32 kernel
 constexpr size_t fast_smem_bytes(int rm) {
     return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 20 + kPreCap * 4;
 }
@@ -473,8 +472,8 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             const int row = tid >> 4, key = tid & 15;
             const float sv = Ss[row * kBN + key];
             float cm = sv;
-#pragma unroll
-            for (int mk = 8; mk >= 1; mk >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, mk));
+            cm = fmaxf(cm, mla_shfl_xor<8>(cm)); cm = fmaxf(cm, mla_shfl_xor<4>(cm));
+            cm = fmaxf(cm, mla_shfl_xor<2>(cm)); cm = fmaxf(cm, mla_shfl_xor<1>(cm));
             const float mn = fmaxf(m_run, cm);
             float p, corr;
             if (mn == neg_inf()) { p = 0.0f; corr = 1.0f; }
@@ -483,8 +482,8 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
                 corr = (m_run == neg_inf()) ? 0.0f : expf(m_run - mn);
             }
             float ps = p;
-#pragma unroll
-            for (int mk = 8; mk >= 1; mk >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, mk);
+            ps += mla_shfl_xor<8>(ps); ps += mla_shfl_xor<4>(ps);
+            ps += mla_shfl_xor<2>(ps); ps += mla_shfl_xor<1>(ps);
             l_run = l_run * corr + ps;
             m_run = mn;
             Ps[key * RM + row] = p;
@@ -534,7 +533,6 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
     }
 
     // ---- epilogue
-    __syncthreads();
     if (tid < RM * kBN && (tid & 15) == 0) {
         Ss[tid >> 4] = l_run;
         Ss[RM + (tid >> 4)] = m_run;
@@ -569,7 +567,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
 #include "mla_latent_attn_tc.inc"
 #include "mla_latent_attn_wmma.inc"
 
-// ---------------------------------------------------------------------------------------------------------------- generic kernel
+// ---- generic kernel
 __device__ __forceinline__ float ld_lat(const DevArgs& a, int64_t pr, int i) {
     if (a.type == 0) return __ldg(static_cast<const float*>(a.lat) + pr * a.lat_stride + i);
     if (a.type == 1) return __half2float(__ldg(static_cast<const __half*>(a.lat) + pr * a.lat_stride + i));
@@ -617,8 +615,8 @@ __global__ void __launch_bounds__(kThreads) mla_generic_kernel(const DevArgs a) 
             sc = fmaf(qs[i < R ? i : 0], cv[c], sc);  // padded lanes have cv == 0
         }
         for (int i = lane; i < P; i += 32) sc = fmaf(qs[R + i], ld_pe(a, pr, i), sc);
-#pragma unroll
-        for (int mk = 16; mk >= 1; mk >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, mk);
+        sc += mla_shfl_xor<16>(sc); sc += mla_shfl_xor<8>(sc); sc += mla_shfl_xor<4>(sc);
+        sc += mla_shfl_xor<2>(sc); sc += mla_shfl_xor<1>(sc);
         sc *= a.scale;
         const float mn = fmaxf(m, sc);
         const float corr = (m == neg_inf()) ? 0.0f : expf(m - mn);
@@ -650,7 +648,7 @@ __global__ void __launch_bounds__(kThreads) mla_generic_kernel(const DevArgs a) 
     if (!a.direct && tid == 0) { a.pmd[base * 2] = M; a.pmd[base * 2 + 1] = L; }
 }
 
-// ---------------------------------------------------------------------------------------------------------------- merge
+// ---- merge
 __global__ void __launch_bounds__(128) mla_merge_kernel(const DevArgs a) {
     __shared__ float wsh[kMaxSplit], lsh[kMaxSplit];
     pdl_wait();
@@ -684,23 +682,26 @@ __global__ void __launch_bounds__(128) mla_merge_kernel(const DevArgs a) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------- host side
-struct DevInfo { bool init = false; int sm = 0, cc = 0, smem_optin = 0; };
-DevInfo& dev_info() {
+// ---- host side
+struct DevInfo { std::atomic<bool> init{false}; int sm = 0, cc = 0, smem_optin = 0; };
+const DevInfo& dev_info() {
     static DevInfo infos[32];
     static std::mutex mu;
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 32) dev = 0;
-    std::lock_guard<std::mutex> lk(mu);
     DevInfo& d = infos[dev];
-    if (!d.init) {
-        int sm = 0, maj = 0, mnr = 0, so = 0;
-        cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-        cudaDeviceGetAttribute(&so, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        d.sm = sm; d.cc = maj * 10 + mnr; d.smem_optin = so; d.init = true;
+    if (!d.init.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!d.init.load(std::memory_order_relaxed)) {
+            int sm = 0, maj = 0, mnr = 0, so = 0;
+            cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev);
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+            cudaDeviceGetAttribute(&so, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            d.sm = sm; d.cc = maj * 10 + mnr; d.smem_optin = so;
+            d.init.store(true, std::memory_order_release);
+        }
     }
     return d;
 }
@@ -763,13 +764,10 @@ bool mma_allowed(const MlaLatentArgs& a) {
     return a.allow_mma && !env_off;
 }
 
-// what kAuto does on this device / cache type (filled in from the measurements, see MLA-KERNEL.md)
-// fp32 caches stay on the scalar fp32 path (the accuracy reference; the split tensor-core path is only ~1.3x faster on the cards measured).  fp16 / Q8_0
-// caches carry their own rounding, so the split tensor-core path (about fp32 accuracy of the products) is the default there.
+// kAuto: fp32 stays scalar; fp16/Q8_0 use split TC on sm_80+.
 bool tc_by_default(const MlaLatentArgs& a, const DevInfo& d) { return d.cc >= 80 && a.type != MlaCacheType::kF32; }
 
-// Single-plane tensor-core kernel: `resident` blocks run at once (2 per SM for the 16-head tile, 1 for the 32-head tile).  A block with n chunks does ceil(units / n) units of 64 slots
-// plus a fixed cost (loading its queries, the prologue: about 0.8 of a unit); a call takes waves(n) block times, and every extra chunk adds merge traffic (0.05 of a unit).
+// Single-plane TC split-K cost model.
 int pick_splits_tc(long tiles, long resident, int units, int cap) {
     const int hi = units < cap ? units : cap;
     int best = 1;
@@ -798,19 +796,17 @@ Chosen choose(const MlaLatentArgs& a) {
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            static const int split_mt2 = [] { const char* e = std::getenv("STRATA_MLA_SPLIT_MT"); return e ? std::atoi(e) : 2; }();   // 32-head tiles in the split mode (bit-identical to 16 heads; STRATA_MLA_SPLIT_MT=0 turns them off)
-            c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;   // Q8_0 decode at 128 heads: the dequantisation repeats for every 16-head tile; measured: +13 % on the 110-SM sm_120 card, -12 % on the 48-SM sm_86 card   // 32 heads a block pays off with 16+ tiles of 32 heads (verify windows of 8+, prompts); decode and the per-query mode keep 16 (2 blocks per SM, more parallelism)
+            static const int split_mt2 = [] { const char* e = std::getenv("STRATA_MLA_SPLIT_MT"); return e ? std::atoi(e) : 2; }();
+            c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;
         }
     }
     const int max_idx = a.sel ? a.n_sel : a.max_kv;
     const int heads_per_blk = c.variant == kVarGeneric ? 1 : c.rm;
     const long tiles = static_cast<long>(a.bit_exact_per_query ? 1 : a.n_tok) * ceil_div(a.n_head, heads_per_blk);
-    // Chunks are round-robin units of kUnit slots, so the chunk count never needs to follow the real length: it follows the reserved length
-    // (graph replay) and the number of row tiles (bit_exact_per_query: as for one token), aiming at two waves of blocks.
     const int units = ceil_div(max_idx, kUnit);
-    const int cap = max_idx >= kLongCtx ? kMaxSplit : kDefaultSplitCap;   // long reserved contexts (128K / 256K): up to 256 chunks, so a card with more SMs than 2 x 64 blocks is not left idle
+    const int cap = max_idx >= kLongCtx ? kMaxSplit : kDefaultSplitCap;
     int ns;
-    if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;   // an explicit count is honoured exactly (a caller's merge expects that many chunks; extra ones are empty)
+    if (a.n_split > 0) ns = a.n_split < kMaxSplit ? a.n_split : kMaxSplit;
     else if (c.variant == kVarTcFast) {
         ns = pick_splits_tc(tiles, static_cast<long>(d.sm) * (c.rm == 32 ? 1 : 2), units, cap);
     } else {
@@ -842,22 +838,27 @@ cudaError_t launch_k(Kern k, dim3 g, dim3 b, size_t smem, cudaStream_t st, bool 
 #endif
 }
 
-// The attribute is set once per (kernel, device) so that a launch inside a captured graph does no host-side configuration after the first call.
+// Set max dynamic smem once per (kernel, device) with a lock-free fast path.
 template <typename K>
 void set_smem(K kernel, size_t bytes) {
     if (bytes <= 48 * 1024) return;
+    struct Entry { const void* key; int dev; };
+    static Entry done[128];
+    static std::atomic<int> n_done{0};
     static std::mutex mu;
-    static std::vector<std::pair<const void*, int>> done;
     int dev = 0;
     cudaGetDevice(&dev);
     const void* key = reinterpret_cast<const void*>(kernel);
+    int n = n_done.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return;
     std::lock_guard<std::mutex> lk(mu);
-    for (auto& p : done) if (p.first == key && p.second == dev) return;
+    n = n_done.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
 #if defined(STRATA_USE_HIP)
-    (void)hipGetLastError();   // a refused attribute must not become the error of the next launch
+    (void)hipGetLastError();
 #endif
-    done.emplace_back(key, dev);
+    if (n < 128) { done[n] = {key, dev}; n_done.store(n + 1, std::memory_order_release); }
 }
 
 template <int RM, int SR>
