@@ -656,4 +656,51 @@ void mix_pf_moe_combine_hc_inject_f32(
     int D,
     void* stream);
 
+
+/// Wave 16: GPU-side prefill MoE router plan builder (zero CPU sync, zero D2H/H2D DMA).
+/// d_plan_buf must hold at least (4 * E + 3) int32 elements; d_plan_buf[0] receives total n_tasks.
+void mix_pf_router_build_plan_gpu(
+    const int32_t* d_ridx,
+    const float* d_rw,
+    int32_t* d_plan_buf,
+    int32_t* d_gather,
+    int32_t* d_tok_slots,
+    float* d_scatter_w,
+    int32_t* d_slot_eid,
+    Mix1PrefillTask* d_tasks,
+    int M_slots,
+    int E,
+    int top_k,
+    int moe_tile,
+    void* stream);
+
+/// Device-task-count variant of mix_mad1_moe_prefill_wmma_f32 (launched with upper-bound max_tasks;
+/// blocks with blockIdx.y >= d_n_tasks[0] early-exit cleanly).
+void mix_mad1_moe_prefill_wmma_dev_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int max_tasks,
+    const int32_t* d_n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Device-task-count variant of mix_mad1_moe_prefill_wmma_bm64_f32 (honors STRATA_MIX_BM64_TEMPLATE_SPLIT=1).
+void mix_mad1_moe_prefill_wmma_bm64_dev_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int max_tasks,
+    const int32_t* d_n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
 }  // namespace strata::kernels

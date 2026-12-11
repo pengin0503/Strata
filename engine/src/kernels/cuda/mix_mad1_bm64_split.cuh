@@ -37,8 +37,11 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
     int N_out,
     int K,
     uint32_t mad_a,
-    uint32_t mad_b) {
+    uint32_t mad_b,
+    const int32_t* __restrict__ d_n_tasks = nullptr) {
     static_assert(B == 2 || B == 3 || B == 4, "bm64<B> only supports B in {2, 3, 4}");
+    if (d_n_tasks && static_cast<int>(blockIdx.y) >= d_n_tasks[0]) return;
+
     constexpr int BM = 64;
     constexpr int BN = 64;
     constexpr int STRIDE = 128;  // 64*128*2 + 64*128*2 = 32,768 B (exact 32.0 KiB)
@@ -186,20 +189,21 @@ inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(
     int K,
     uint32_t mad_a,
     uint32_t mad_b,
-    hipStream_t s) {
+    hipStream_t s,
+    const int32_t* d_n_tasks = nullptr) {
     const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
         (mix_mad1_moe_prefill_wmma_bm64_split_kernel<2>),
         grid, dim3(128), 0, s,
-        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b);
+        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, d_n_tasks);
     hipLaunchKernelGGL(
         (mix_mad1_moe_prefill_wmma_bm64_split_kernel<3>),
         grid, dim3(128), 0, s,
-        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b);
+        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, d_n_tasks);
     hipLaunchKernelGGL(
         (mix_mad1_moe_prefill_wmma_bm64_split_kernel<4>),
         grid, dim3(128), 0, s,
-        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b);
+        d_table, d_tasks, d_x_f16, d_out_f32, N_out, K, mad_a, mad_b, d_n_tasks);
 }
 
 #endif  // defined(__HIPCC__) || defined(__CUDACC__)

@@ -12,10 +12,12 @@
 //      Counts per-expert slot frequencies in LDS, runs an exact exclusive prefix-sum
 //      for exp_off[0..E] and task_off[0..E], initializes exp_cur[e] = exp_off[e],
 //      and stores total_tasks in device memory — zero CPU sync!
-//   2. Kernel 2 (mix_pf_router_scatter_tasks_kernel):
+//   2. Kernel 2 (mix_pf_router_scatter_slots_kernel):
 //      Assigns each routing slot s in [0, M_slots) its destination index via
-//      atomicAdd(&exp_cur[e], 1), writes p_gather[dst], p_tok_slots[s], p_slot_eid[dst],
-//      and emits Mix1PrefillTask{expert, count, offset} directly on GPU.
+//      atomicAdd(&exp_cur[e], 1), writes p_gather[dst], p_tok_slots[s] (or p_scatter_w[dst]),
+//      and optional p_slot_eid[dst] directly on GPU.
+//   3. Kernel 3 (mix_pf_router_emit_tasks_kernel):
+//      Emits Mix1PrefillTask{expert, count, offset} directly on GPU.
 //
 // Generalizes to any current or future MoE architecture with E <= 256 experts.
 
@@ -47,7 +49,6 @@ mix_pf_router_hist_scan_kernel(
     int moe_tile) {
     __shared__ int32_t s_cnt[256];
     __shared__ int32_t s_off[256];
-    __shared__ int32_t s_tcnt[256];
     __shared__ int32_t s_toff[256];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -66,7 +67,6 @@ mix_pf_router_hist_scan_kernel(
     const int tcnt = (cnt > 0) ? ((cnt + moe_tile - 1) / moe_tile) : 0;
     s_off[tid] = cnt;
     s_toff[tid] = tcnt;
-    s_tcnt[tid] = tcnt;
     __syncthreads();
 
     // Exact inclusive Hillis-Steele scan over 256 lanes in LDS (8 steps).
@@ -110,10 +110,12 @@ mix_pf_router_scatter_slots_kernel(
     float* __restrict__ p_scatter_w,
     int32_t* __restrict__ p_slot_eid,
     int M_slots,
+    int E,
     int top_k) {
     const int s = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (s >= M_slots) return;
     const int e = p_ridx[s];
+    if (e < 0 || e >= E) return;
     const int dst = atomicAdd(&d_exp_cur[e], 1);
     p_gather[dst] = s / top_k;
     if (p_tok_slots) p_tok_slots[s] = dst;
@@ -150,6 +152,55 @@ inline bool mix_pf_gpu_route_plan_enabled() noexcept {
         return v && v[0] == '1' && v[1] == '\0';
     }();
     return enabled;
+}
+
+/// Launches the 3-kernel GPU routing plan pipeline on stream `s` using a single flat
+/// device buffer `d_plan_buf` of at least (4 * E + 3) int32 elements:
+///   d_plan_buf[0]              -> d_n_tasks  [1]
+///   d_plan_buf[1 .. E]         -> d_exp_cnt  [E]
+///   d_plan_buf[1+E .. 1+2E]    -> d_exp_off  [E + 1]
+///   d_plan_buf[2+2E .. 1+3E]   -> d_exp_cur  [E]
+///   d_plan_buf[2+3E .. 2+4E]   -> d_task_off [E + 1]
+inline void launch_mix_pf_router_build_plan_gpu(
+    const int32_t* p_ridx,
+    const float* p_rw,
+    int32_t* d_plan_buf,
+    int32_t* p_gather,
+    int32_t* p_tok_slots,
+    float* p_scatter_w,
+    int32_t* p_slot_eid,
+    Mix1PrefillTask* p_tasks,
+    int M_slots,
+    int E,
+    int top_k,
+    int moe_tile,
+    hipStream_t s) {
+    int32_t* d_n_tasks  = d_plan_buf;
+    int32_t* d_exp_cnt  = d_plan_buf + 1;
+    int32_t* d_exp_off  = d_exp_cnt + E;
+    int32_t* d_exp_cur  = d_exp_off + (E + 1);
+    int32_t* d_task_off = d_exp_cur + E;
+
+    hipLaunchKernelGGL(
+        mix_pf_router_hist_scan_kernel,
+        dim3(1), dim3(256), 0, s,
+        p_ridx, d_exp_cnt, d_exp_off, d_exp_cur, d_task_off, d_n_tasks,
+        M_slots, E, moe_tile);
+
+    const unsigned scatter_blocks = static_cast<unsigned>((M_slots + 255) / 256);
+    if (scatter_blocks > 0) {
+        hipLaunchKernelGGL(
+            mix_pf_router_scatter_slots_kernel,
+            dim3(scatter_blocks), dim3(256), 0, s,
+            p_ridx, p_rw, d_exp_cur, p_gather, p_tok_slots, p_scatter_w, p_slot_eid,
+            M_slots, E, top_k);
+    }
+
+    hipLaunchKernelGGL(
+        mix_pf_router_emit_tasks_kernel,
+        dim3(1), dim3(256), 0, s,
+        d_exp_cnt, d_exp_off, d_task_off, p_tasks,
+        E, moe_tile);
 }
 
 #endif  // defined(__HIPCC__) || defined(__CUDACC__)
