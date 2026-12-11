@@ -92,20 +92,52 @@ bool read_header(std::ifstream& f, std::map<std::string, TInfo>& out, std::map<s
 }
 
 // ---- kernels
+template <int M>
+__device__ __forceinline__ float w32_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, M);
+#endif
+}
+
+__device__ __forceinline__ float w32_reduce_sum(float v) {
+    v += w32_shfl_xor_f32<16>(v);
+    v += w32_shfl_xor_f32<8>(v);
+    v += w32_shfl_xor_f32<4>(v);
+    v += w32_shfl_xor_f32<2>(v);
+    v += w32_shfl_xor_f32<1>(v);
+    return v;
+}
+
+__device__ __forceinline__ float w32_broadcast_lane0(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl(v, 0, 32);
+#else
+    return __shfl_sync(0xffffffffu, v, 0);
+#endif
+}
+
 __device__ __forceinline__ float block_sum(float v, float* sm) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    v = w32_reduce_sum(v);
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     if (lane == 0) sm[w] = v;
     __syncthreads();
     float t = lane < (blockDim.x >> 5) ? sm[lane] : 0.0f;
-    for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
-    t = __shfl_sync(0xffffffffu, t, 0);
+    t = w32_reduce_sum(t);
+    t = w32_broadcast_lane0(t);
     __syncthreads();
     return t;
 }
 
 // dn[t, k] = (m[t, k] - x[t, k]) * rsqrt(mean_k (m - x)^2 + eps) * w1[k]     grid (N)
-__global__ void k_dual_norm(const float* __restrict__ x, const float* __restrict__ m, const float* __restrict__ w1, float* __restrict__ dn, int hd, float eps) {
+__global__ void __launch_bounds__(kTG) k_dual_norm(const float* __restrict__ x, const float* __restrict__ m, const float* __restrict__ w1, float* __restrict__ dn, int hd, float eps) {
     __shared__ float sm[8];
     const size_t base = static_cast<size_t>(blockIdx.x) * hd;
     float s = 0.0f;
@@ -116,7 +148,7 @@ __global__ void k_dual_norm(const float* __restrict__ x, const float* __restrict
 }
 
 // tmp[t, r] = sum_k x[t, k] * A[r, k]     grid (rank, N)
-__global__ void k_proj_a(const float* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank) {
+__global__ void __launch_bounds__(kTG) k_proj_a(const float* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank) {
     __shared__ float sm[8];
     const int r = blockIdx.x, t = blockIdx.y;
     const float* xr = x + static_cast<size_t>(t) * in_dim;
@@ -127,19 +159,19 @@ __global__ void k_proj_a(const float* __restrict__ x, const float* __restrict__ 
     if (threadIdx.x == 0) tmp[static_cast<size_t>(t) * rank + r] = s;
 }
 
-__global__ void k_silu(float* __restrict__ v, int n) {
+__global__ void __launch_bounds__(256) k_silu(float* __restrict__ v, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { const float a = v[i]; v[i] = a / (1.0f + expf(-a)); }
 }
 
 // tmp[t, :] *= cd where flag[t] > 0.5     (the coda LoRA after </think>; the LoRA is linear in tmp)
-__global__ void k_scale_flag(float* __restrict__ tmp, int rank, int rows, const float* __restrict__ flag, float cd) {
+__global__ void __launch_bounds__(256) k_scale_flag(float* __restrict__ tmp, int rank, int rows, const float* __restrict__ flag, float cd) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows * rank && flag[i / rank] > 0.5f) tmp[i] *= cd;
 }
 
 // y[t, o] += sum_r tmp[t, r] * B[o, r]     grid (ceil(out / 256), N)
-__global__ void k_proj_b_add(const float* __restrict__ tmp, const float* __restrict__ b, float* __restrict__ y, int out_dim, int rank) {
+__global__ void __launch_bounds__(256) k_proj_b_add(const float* __restrict__ tmp, const float* __restrict__ b, float* __restrict__ y, int out_dim, int rank) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (o >= out_dim) return;
     const float* tr = tmp + static_cast<size_t>(t) * rank;
@@ -150,7 +182,7 @@ __global__ void k_proj_b_add(const float* __restrict__ tmp, const float* __restr
 }
 
 // h[t, j] += g[j] * sum_r tmp[t, r] * B[j, r]     grid (ceil(hd / 256), N)
-__global__ void k_mix_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ h, int hd, int rank) {
+__global__ void __launch_bounds__(256) k_mix_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ h, int hd, int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (j >= hd) return;
     const float* tr = tmp + static_cast<size_t>(t) * rank;

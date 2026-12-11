@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -20,7 +21,7 @@ void check(cudaError_t e, const char* what) {
 // dequantized weight or a masked attention score, which is exactly the kind of wrong-but-plausible value the
 // Phase 1 harnesses kept catching.
 #if !defined(STRATA_GPU_METAL)
-__global__ void poison_kernel(float* p, uint64_t n_floats) {
+__global__ __launch_bounds__(256) void poison_kernel(float* p, uint64_t n_floats) {
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
 }
@@ -67,6 +68,46 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 
 }  // namespace
 
+namespace detail {
+
+// Lock-free per-device cudaDeviceProp cache (0 = empty, 1 = populating, 2 = ready).
+// Avoids repeated driver round-trips on device_summary / gpu_arch_problem / device_info / budget_adapter.
+cudaError_t cached_device_properties(int ordinal, cudaDeviceProp& out) {
+    constexpr int kMaxCachedDevices = 16;
+    static cudaDeviceProp props[kMaxCachedDevices]{};
+    static std::atomic<int> state[kMaxCachedDevices]{};
+    if (ordinal < 0 || ordinal >= kMaxCachedDevices) {
+        return cudaGetDeviceProperties(&out, ordinal);
+    }
+    int st = state[ordinal].load(std::memory_order_acquire);
+    if (st == 2) {
+        out = props[ordinal];
+        return cudaSuccess;
+    }
+    int expected = 0;
+    if (state[ordinal].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        cudaDeviceProp tmp{};
+        const cudaError_t e = cudaGetDeviceProperties(&tmp, ordinal);
+        if (e == cudaSuccess) {
+            props[ordinal] = tmp;
+            state[ordinal].store(2, std::memory_order_release);
+            out = tmp;
+        } else {
+            state[ordinal].store(0, std::memory_order_release);
+        }
+        return e;
+    }
+    while ((st = state[ordinal].load(std::memory_order_acquire)) == 1) {
+    }
+    if (st == 2) {
+        out = props[ordinal];
+        return cudaSuccess;
+    }
+    return cudaGetDeviceProperties(&out, ordinal);
+}
+
+}  // namespace detail
+
 const char* compiled_gpu_archs() {
 #if defined(STRATA_USE_HIP)
     return STRATA_HIP_ARCHS;
@@ -93,7 +134,7 @@ int primary_device() { return g_primary_device; }
 
 bool device_summary(int ordinal, std::string& name, std::string& detail) {
     cudaDeviceProp p{};
-    if (ordinal < 0 || ordinal >= device_count() || cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+    if (ordinal < 0 || ordinal >= device_count() || detail::cached_device_properties(ordinal, p) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
@@ -160,6 +201,11 @@ std::atomic<int> g_dev{0};
 std::atomic<int> g_count{0};
 std::atomic<bool> g_installed{false};
 
+bool trace_enabled() noexcept {
+    static const bool on = std::getenv("STRATA_TRACE") != nullptr;
+    return on;
+}
+
 BOOL WINAPI handler(DWORD ctrl_type) {
     const int exit_code = (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? 130 : 143;
     const int prev = g_count.fetch_add(1, std::memory_order_acq_rel);
@@ -198,7 +244,7 @@ BOOL WINAPI handler(DWORD ctrl_type) {
     auto unreg = [&] { ranges = strata::core::pin_unregister_all_tracked(); };
     const strata::core::kfd_quiet::TeardownResult r =
         strata::core::kfd_quiet::teardown(stop, release, drain, unreg, now, strata::core::kfd_quiet::kExitBoundS);
-    if (std::getenv("STRATA_TRACE") != nullptr) {
+    if (trace_enabled()) {
         std::fprintf(stderr,
                      "strata trace: wddm quiet exit: ctrl %lu: waits released %s, device drained %s, %d arena ranges unregistered, %.0f ms\n",
                      (unsigned long) ctrl_type, r.released ? "yes" : "no", r.drained ? "yes" : "no", ranges, now() * 1000.0);
@@ -212,9 +258,13 @@ BOOL WINAPI handler(DWORD ctrl_type) {
 void install(int dev) {
     g_dev.store(dev, std::memory_order_relaxed);
     if (g_installed.exchange(true, std::memory_order_acq_rel)) return;
-    const char* env = std::getenv("STRATA_WDDM_QUIET_EXIT");
-    if (env != nullptr && env[0] == '0') return;
-    if (SetConsoleCtrlHandler(handler, TRUE) && std::getenv("STRATA_TRACE") != nullptr) {
+    static const bool quiet_exit_off = [] {
+        const char* env = std::getenv("STRATA_WDDM_QUIET_EXIT");
+        return env != nullptr && env[0] == '0';
+    }();
+    if (quiet_exit_off) return;
+    const bool trace = trace_enabled();   // eagerly initialize before console ctrl handler can fire
+    if (SetConsoleCtrlHandler(handler, TRUE) && trace) {
         std::fprintf(stderr,
                      "strata trace: wddm quiet exit: console ctrl handler installed (drains GPU up to %.0f s and unregisters pinned arena)\n",
                      strata::core::kfd_quiet::kExitBoundS);
@@ -232,7 +282,7 @@ IDXGIAdapter3* budget_adapter(int device) {
     if (tried[device]) return adapters[device];
     tried[device] = true;
     hipDeviceProp_t p{};
-    if (hipGetDeviceProperties(&p, device) != hipSuccess) {
+    if (strata::core::detail::cached_device_properties(device, p) != hipSuccess) {
         (void) hipGetLastError();
         return nullptr;
     }
@@ -331,7 +381,7 @@ std::string gpu_arch_problem(int ordinal) {
         return "";
     }
     cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+    if (detail::cached_device_properties(ordinal, p) != cudaSuccess) {
         cudaGetLastError();
         return "";
     }
@@ -378,7 +428,7 @@ DeviceInfo device_info(int ordinal) {
 #endif
 
     cudaDeviceProp p{};
-    check(cudaGetDeviceProperties(&p, ordinal), "cudaGetDeviceProperties");
+    check(detail::cached_device_properties(ordinal, p), "cudaGetDeviceProperties");
     d.name = p.name;
     d.cc_major = p.major;
     d.cc_minor = p.minor;
