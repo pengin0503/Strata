@@ -118,9 +118,7 @@ void validate(const QsaShapes& s, const char* who) {
 
 __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits); }
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
 #define STRATA_QSA_DPP_W32 1
 #else
 #define STRATA_QSA_DPP_W32 0
@@ -132,7 +130,7 @@ __device__ __forceinline__ int shfl_xor_i32(int v) {
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
@@ -174,7 +172,7 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
 
 // ================= 1. kv_append =================
 
-__global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+__global__ void __launch_bounds__(THREADS, 4) kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
                                  int head_dim, int page_size, KvHostPools host) {
@@ -207,7 +205,7 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
 /// `pos`, which forced `pos` to be a host scalar, which meant a captured graph would replay the first token's
 /// position forever.  Doing it here reads the position from `pos_dev` like every other kernel, so the grid and
 /// the arguments are the same for every token and the graph replays correctly.
-__global__ void indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
+__global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                                           int pos_base, const float* __restrict__ w_k_norm, float eps,
                                           float* __restrict__ tail, float* __restrict__ dead,
                                           float* __restrict__ pooled, int32_t* __restrict__ block_pos,
@@ -255,7 +253,6 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     }
 
     if (slot != r - 1) return;
-    __syncthreads();                     // the tail rows this thread is about to read are written above
 
     // The mean of this block's r raw keys, in CELL order: the r-1 tail rows (slots 0..r-2) then the incoming
     // cell (slot r-1).  The sum of r f32 values is exact in double, so the mean's order cannot matter here -
@@ -301,7 +298,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
 
 /// One warp per indexer head, one block per pooled row; thread 0 sums the relu'd dots IN HEAD ORDER and maps
 /// the row's score onto its cells.  The reference's Relu is PER HEAD, so the dots cannot be summed first.
-__global__ void qsa_index_kernel(const float* __restrict__ pooled,
+__global__ void __launch_bounds__(1024, 1) qsa_index_kernel(const float* __restrict__ pooled,
                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
                                  int idx_n_head, int idx_dim, long long r,
                                  const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
@@ -316,8 +313,6 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     // reading zeros and producing a plausible score for a block that does not exist.
     if (b > n_bid) return;
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (wid == 0) s_dot[lane] = 0.0;     // thread 0 reads all idx_n_head entries; zero the unused ones
-    __syncthreads();
 
     double acc = 0.0;
     for (int d = lane; d < idx_dim; d += 32)
@@ -363,12 +358,13 @@ __device__ __forceinline__ uint32_t order_key(float s) {
 
 constexpr int TOPK_THREADS = 256;
 
-__global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __restrict__ step,
+__global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __restrict__ scores, const int32_t* __restrict__ step,
                            int* __restrict__ out_ids) {
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     const long long width = (long long) __ldg(step + kStepWidth);
     __shared__ int s_a[TOPK_THREADS];
     __shared__ int s_b[TOPK_THREADS];
+    __shared__ int s_tot;
     __shared__ long long s_cgt;
     const int t = threadIdx.x;
     const long long chunk = (n_kv + TOPK_THREADS - 1) / TOPK_THREADS;
@@ -391,11 +387,10 @@ __global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __r
         if (wid == 0) {
             int wsum = (lane < kTopkWarps) ? s_a[lane] : 0;
             wsum = warp_sum_i32(wsum);
-            if (lane == 0) s_a[0] = wsum;
+            if (lane == 0) s_tot = wsum;
         }
         __syncthreads();
-        const int tot = s_a[0];
-        __syncthreads();     // before the next round (or post-loop gt/eq) overwrites s_a
+        const int tot = s_tot;
         if (tot >= (int) width) v = cand;
     }
     const uint32_t thr = v;
@@ -467,7 +462,7 @@ __global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __r
 
 // ================= 5. kv_gather =================
 
-__global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
+__global__ void __launch_bounds__(256, 4) kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                 uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
@@ -508,7 +503,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 /// One block per query head.  `s` holds the scores, which are then overwritten with the softmax weights.
-__global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
+__global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
                                   const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
                                  int n_head, int n_head_kv, int head_dim,
                                  float* __restrict__ attn, float* __restrict__ weights) {
@@ -581,7 +576,7 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
 
 // ================= 7. qsa_gate_apply =================
 
-__global__ void qsa_gate_apply_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+__global__ void __launch_bounds__(256, 2) qsa_gate_apply_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
                                       int n_head, int head_dim, uint16_t* __restrict__ out) {
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
@@ -860,7 +855,7 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
 
 /// The same multiply as `qsa_gate_apply_kernel` WITHOUT the fp16 round - see the header for why the caller
 /// whose weight is a K-quant needs the f32 form.  Identical arithmetic up to the last step.
-__global__ void qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+__global__ void __launch_bounds__(256, 2) qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
                                           int n_head, int head_dim, float* __restrict__ out) {
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
