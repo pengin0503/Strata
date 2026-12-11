@@ -20,6 +20,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace strata::q4lite {
@@ -470,7 +471,12 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+        const bool do_verify = verify_mode_ && N <= kGdnVerifyMax;
+        // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step.
+        // Kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1 restores the pj_qkv_ -> vb.qkv copy.
+        static const bool legacy_gdn_qkv_copy = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
+        float* qkv_dst = (do_verify && !legacy_gdn_qkv_copy && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        gemv_dense(W.qkv, xr, N, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
         static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
         if (N <= 4 || ((eager_verify_opt || mixers_wave32_enabled()) && N <= 16)) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
@@ -478,8 +484,8 @@ public:
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
         }
-        if (verify_mode_ && N <= kGdnVerifyMax) {
-            if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
+        if (do_verify) {
+            if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
             pending_n_[il] = N;
         } else {
@@ -560,11 +566,14 @@ public:
         if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+        // Wave 10: write QKV directly into g.vb.qkv so gdn_verify skips 30x D2D copies/step (kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1).
+        static const bool legacy_gdn_qkv_copy = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
+        float* qkv_dst = (!legacy_gdn_qkv_copy && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
-        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
+        if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, qkv_dst, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
         mixer_fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
         return true;
@@ -698,19 +707,24 @@ private:
         pool_start();
         const int K = std::min(KW_, B);
         fork_workers(B, s);
-        std::vector<std::string> errs(K);
-        std::vector<char> ok(K, 1);
+        // Wave 10: reuse preallocated worker error/status slots + raw thunk (eliminates 80+ heap allocs/token across 40 layers).
+        for (int k = 0; k < K; ++k) {
+            wok_[k] = 1;
+            if (!werrs_[k].empty()) werrs_[k].clear();
+        }
         pool_run(K, [&](int k) {
             for (int r = k; r < B; r += K)
-                if (!fn(r, k, wst_[k], errs[k])) { ok[k] = 0; return; }
+                if (!fn(r, k, wst_[k], werrs_[k])) { wok_[k] = 0; return; }
         });
         join_workers(B, s);
-        for (int k = 0; k < K; ++k) if (!ok[k]) { err = errs[k]; return false; }
+        for (int k = 0; k < K; ++k) if (!wok_[k]) { err = werrs_[k]; return false; }
         return true;
     }
     void pool_start() {
         if (pool_started_) return;
         pool_started_ = true;
+        werrs_.resize(static_cast<size_t>(KW_));
+        wok_.assign(static_cast<size_t>(KW_), 1);
         int dev = 0;
         cudaGetDevice(&dev);
         for (int k = 1; k < KW_; ++k)
@@ -723,18 +737,23 @@ private:
                     if (pstop_) return;
                     seen = pgen_;
                     const int act = pact_;
-                    const std::function<void(int)> job = pjob_;
+                    void (*const fn)(void*, int) = pjob_fn_;
+                    void* const ctx = pjob_ctx_;
                     lk.unlock();
-                    if (k < act) job(k);
+                    if (k < act) fn(ctx, k);
                     lk.lock();
                     if (k < act && --ppend_ == 0) pdone_.notify_all();
                 }
             });
     }
-    void pool_run(int K, const std::function<void(int)>& f) {
+    template <class Fn>
+    void pool_run(int K, Fn&& f) {
+        using Decayed = typename std::remove_reference<Fn>::type;
+        auto thunk = [](void* ctx, int k) { (*static_cast<Decayed*>(ctx))(k); };
         {
             std::lock_guard<std::mutex> lk(pm_);
-            pjob_ = f;
+            pjob_fn_ = thunk;
+            pjob_ctx_ = static_cast<void*>(&f);
             pact_ = K;
             ppend_ = K - 1;
             ++pgen_;
@@ -752,13 +771,18 @@ private:
         pcv_.notify_all();
         for (std::thread& t : pool_th_) if (t.joinable()) t.join();
         pool_th_.clear();
+        werrs_.clear();
+        wok_.clear();
         pool_started_ = false;
         pstop_ = false;
     }
     std::vector<std::thread> pool_th_;
+    std::vector<std::string> werrs_;
+    std::vector<char> wok_;
     std::mutex pm_;
     std::condition_variable pcv_, pdone_;
-    std::function<void(int)> pjob_;
+    void (*pjob_fn_)(void*, int) = nullptr;
+    void* pjob_ctx_ = nullptr;
     int pgen_ = 0, pact_ = 0, ppend_ = 0;
     bool pstop_ = false, pool_started_ = false;
     // fork: the workers wait for everything queued on s so far; join: s waits for the workers
