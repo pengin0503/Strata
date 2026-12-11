@@ -729,10 +729,7 @@ mix_q4_bf16g_gemv_kernel(
         sum = fmaf(acc1, gs1, sum);
     }
 
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_xor(sum, off, 32);
-    }
+    sum = wave32_sum_dpp(sum);
     if (lane == 0) {
         y[row] = sum;
     }
