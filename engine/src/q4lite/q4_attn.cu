@@ -412,7 +412,13 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
         }
         norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, N, qw, s.ixd);
+        static const bool raw_legacy_copy = [] {
+            const char* e = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const bool direct_raw = (vb != nullptr) && !raw_legacy_copy;
+        float* const raw_dst = direct_raw ? vb->raw : sc.raw;
+        split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, N, qw, s.ixd);
         if (s.ixh != s.nkv) {
             fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
         }
@@ -426,14 +432,16 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             steps_uploaded = true;
             kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);
         }
-        // 3. indexer append (a window keeps what it needs to be undone)
+        // 3. indexer append (a window keeps what it needs to be undone; Wave 9 writes split_idx directly to vb->raw)
         if (vb) {
             cudaMemcpyAsync(vb->tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(vb->raw, sc.raw, (size_t) N * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+            if (!direct_raw) {
+                cudaMemcpyAsync(vb->raw, sc.raw, (size_t) N * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+            }
             vb->n = N;
             vb->pos0 = pos0;
         }
-        indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream);
+        indexer_append(s, w, st, sc, raw_dst, N, pos0, opt, stream);
         if (!opt.ix_native) steps_uploaded = true;
         // 4. selection: scores + top-k per query (HF widths in the step records; O(1) active count, no heap vector)
         if (!steps_uploaded) {
@@ -610,15 +618,23 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
     try {
         K::native_qsa_rms_norm_rope(q_proj, 2 * s.hd, w.q_g, sc.q, n * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_q, stream);
         K::native_qsa_rms_norm_rope(k_proj, s.hd, w.k_g, sc.k, n * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), d.pos_k, stream);
-        split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, n, qw, s.ixd);
+        static const bool raw_legacy_copy = [] {
+            const char* e = std::getenv("STRATA_Q4_ATTN_RAW_LEGACY_COPY");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const bool direct_raw = !raw_legacy_copy;
+        float* const raw_dst = direct_raw ? vb.raw : sc.raw;
+        split_idx_kernel<<<(unsigned) (((size_t) n * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, n, qw, s.ixd);
         K::native_qsa_rms_norm_rope(sc.qi, s.ixd, w.ixq_g, sc.qi, n * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), d.pos_i, stream);
         if (st.kv_fmt == kKvFp16) kv_append_win_kernel<<<(unsigned) (((size_t) n * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
         else kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps, stream);   // --kv int8 | fp8 | k8v4 | q4_0: the window's cells go through the format's own append (device step records)
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);   // <Hq, Hk> = <q, k>
         cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        if (!direct_raw) {
+            cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        }
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
-        K::native_qsa_indexer_append_steps(sc.raw, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        K::native_qsa_indexer_append_steps(raw_dst, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
         K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
         K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
