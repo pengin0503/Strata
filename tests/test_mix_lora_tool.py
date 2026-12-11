@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Unit and CLI tests for scripts/mix_lora_tool.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, List, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "scripts" / "mix_lora_tool.py"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import mix_lora_tool as tool  # noqa: E402
+
+
+def _pack_gguf_str(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def write_synthetic_gguf(
+    path: Path,
+    *,
+    version: int = 3,
+    kv_entries: Sequence[Tuple[str, int, Any]] = (),
+    tensors: Sequence[Tuple[str, Sequence[int], int]] = (),
+) -> None:
+    """Write a valid GGUF v2/v3 header + metadata + tensor infos (no payload needed)."""
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", version, len(tensors), len(kv_entries))
+
+    for key, vtype, val in kv_entries:
+        buf += _pack_gguf_str(key)
+        buf += struct.pack("<I", vtype)
+        if vtype == 4:  # UINT32
+            buf += struct.pack("<I", int(val))
+        elif vtype == 6:  # FLOAT32
+            buf += struct.pack("<f", float(val))
+        elif vtype == 8:  # STRING
+            buf += _pack_gguf_str(str(val))
+        elif vtype == 9:  # ARRAY of (elem_type, items)
+            elem_type, items = val
+            buf += struct.pack("<IQ", elem_type, len(items))
+            for item in items:
+                if elem_type == 4:
+                    buf += struct.pack("<I", int(item))
+                elif elem_type == 8:
+                    buf += _pack_gguf_str(str(item))
+                else:
+                    raise AssertionError(f"Unsupported test array elem_type {elem_type}")
+        elif vtype == 12:  # FLOAT64
+            buf += struct.pack("<d", float(val))
+        else:
+            raise AssertionError(f"Unsupported test kv vtype {vtype}")
+
+    offset = 0
+    for name, dims, ttype in tensors:
+        buf += _pack_gguf_str(name)
+        buf += struct.pack("<I", len(dims))
+        for d in dims:
+            buf += struct.pack("<Q", int(d))
+        buf += struct.pack("<IQ", ttype, offset)
+        offset += 64
+
+    path.write_bytes(bytes(buf))
+
+
+def write_synthetic_lhl(
+    path: Path,
+    *,
+    version: int = 1,
+    rank: int = 29,
+    n_embd: int = 2048,
+    n_vocab: int = 248320,
+    alpha: float = 29.0,
+    dtype_code: int = 1,
+) -> None:
+    """Write a valid 28-byte .lhl v1 header (no payload needed for header inspection)."""
+    header = struct.pack("<4sIIIIfI", b"LHLR", version, rank, n_embd, n_vocab, alpha, dtype_code)
+    path.write_bytes(header)
+
+
+class MixLoraToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_full_synthetic_gguf(self, filename: str = "adapter_full.gguf") -> Path:
+        """Build a synthetic GGUF v3 LoRA with fused attn_qkv_gate, attn_q, ffn_down_shexp, output.weight, and skipped."""
+        gguf_path = self.tmp_dir / filename
+        tensors = [
+            # Fused GDN layer 0: attn_qkv_gate (2048 -> 12288, rank=16, F16=1)
+            ("blk.0.attn_qkv_gate.weight.lora_a", [2048, 16], 1),
+            ("blk.0.attn_qkv_gate.weight.lora_b", [16, 12288], 1),
+            # QSA layer 3 (3 % 4 == 3): attn_q (2048 -> 8192, rank=8, BF16=30)
+            ("blk.3.attn_q.weight.lora_a", [2048, 8], 30),
+            ("blk.3.attn_q.weight.lora_b", [8, 8192], 30),
+            # GDN layer 1: ffn_down_shexp (512 -> 2048, rank=32, F32=0)
+            ("blk.1.ffn_down_shexp.weight.lora_a", [512, 32], 0),
+            ("blk.1.ffn_down_shexp.weight.lora_b", [32, 2048], 0),
+            # Global LM head: output.weight (2048 -> 248320, rank=16, F16=1)
+            ("output.weight.lora_a", [2048, 16], 1),
+            ("output.weight.lora_b", [16, 248320], 1),
+            # Unsupported / skipped tensors
+            ("token_embd.weight.lora_a", [2048, 16], 1),
+            ("blk.0.ffn_gate_exps.weight.lora_a", [2048, 4, 256], 1),
+            ("blk.40.attn_q.weight.lora_a", [2048, 8], 1),
+            ("rope_freqs.weight", [64], 0),
+        ]
+        kv = [
+            ("general.alignment", 4, 32),
+            ("general.architecture", 8, "qwen4moe"),
+            ("adapter.type", 8, "lora"),
+            ("adapter.lora.alpha", 6, 32.0),
+            ("custom.tags", 9, (8, ["rx7800xt", "strata-mix"])),
+        ]
+        write_synthetic_gguf(gguf_path, version=3, kv_entries=kv, tensors=tensors)
+        return gguf_path
+
+    def test_inspect_gguf_v3_full_classification_and_vram(self) -> None:
+        gguf_path = self._make_full_synthetic_gguf()
+        info = tool.inspect_lora(str(gguf_path))
+
+        self.assertEqual(info["format"], "gguf")
+        self.assertEqual(info["format_version"], 3)
+        self.assertEqual(info["target_model"], "Qwen4-35B-A3B-mix-s.mix")
+        self.assertAlmostEqual(info["alpha"], 32.0, places=5)
+        self.assertEqual(info["tensor_count"], 12)
+        self.assertEqual(info["supported_pair_count"], 4)
+        # 4 pairs, with 1 fused attn_qkv_gate splitting into 2 effective pairs -> 5 total
+        self.assertEqual(info["effective_pair_count"], 5)
+        self.assertTrue(info["has_lm_head"])
+        self.assertTrue(info["compatible"])
+
+        # Layer classification: layer 3 is QSA (3 % 4 == 3); layers 0 and 1 are GDN
+        self.assertEqual(info["layers_hit"]["qsa"], [3])
+        self.assertEqual(info["layers_hit"]["gdn"], [0, 1])
+        self.assertEqual(info["layers_hit"]["qsa_count"], 1)
+        self.assertEqual(info["layers_hit"]["gdn_count"], 2)
+        self.assertEqual(info["layers_hit"]["total_count"], 3)
+
+        # Fused attn_qkv_gate detection & shared-A VRAM savings
+        fused = info["fused_attn_qkv_gate"]
+        self.assertTrue(fused["detected"])
+        self.assertEqual(fused["fused_count"], 1)
+        self.assertEqual(fused["split_pairs_count"], 2)
+        self.assertEqual(fused["layers"], [0])
+        expected_savings = 2048 * 16 * 2  # 65,536 bytes
+        self.assertEqual(fused["shared_a_savings_bytes"], expected_savings)
+        self.assertAlmostEqual(fused["shared_a_savings_mib"], expected_savings / (1024.0 * 1024.0), places=4)
+
+        # Dtypes and ranks
+        self.assertEqual(info["dtypes"], {"BF16": 2, "F16": 7, "F32": 3})
+        self.assertEqual(info["unsupported_dtypes"], [])
+        self.assertEqual(info["ranks"], [8, 16, 32])
+        self.assertEqual(info["max_rank"], 32)
+
+        # Skipped tensors
+        self.assertEqual(info["skipped_tensor_count"], 4)
+        self.assertEqual(
+            set(info["skipped_tensors"]),
+            {
+                "token_embd.weight.lora_a",
+                "blk.0.ffn_gate_exps.weight.lora_a",
+                "blk.40.attn_q.weight.lora_a",
+                "rope_freqs.weight",
+            },
+        )
+
+        # Exact FP16 VRAM bytes:
+        #   blk.0.attn_qkv_gate (shared A): (2048 + 12288) * 16 * 2 = 458,752
+        #   blk.3.attn_q:                   (2048 + 8192)  * 8  * 2 = 163,840
+        #   blk.1.ffn_down_shexp:           (512 + 2048)   * 32 * 2 = 163,840
+        #   output.weight:                  (2048 + 248320)* 16 * 2 = 8,011,776
+        expected_bytes = (
+            (2048 + 12288) * 16 * 2
+            + (2048 + 8192) * 8 * 2
+            + (512 + 2048) * 32 * 2
+            + (2048 + 248320) * 16 * 2
+        )
+        self.assertEqual(info["vram_fp16_bytes"], expected_bytes)
+        self.assertAlmostEqual(info["vram_fp16_mib"], expected_bytes / (1024.0 * 1024.0), places=4)
+
+    def test_inspect_gguf_v2_q8_0_and_moe_3d(self) -> None:
+        gguf_path = self.tmp_dir / "adapter_v2_q8.gguf"
+        tensors = [
+            # 3D MoE down expert LoRA: (512 -> 2048, n_exp=256, rank=2, Q8_0=8)
+            ("blk.2.ffn_down_exps.weight.lora_a", [512, 2, 256], 8),
+            ("blk.2.ffn_down_exps.weight.lora_b", [2, 2048, 256], 8),
+        ]
+        kv = [
+            ("adapter.lora.alpha", 12, 4.0),  # FLOAT64
+        ]
+        write_synthetic_gguf(gguf_path, version=2, kv_entries=kv, tensors=tensors)
+        info = tool.inspect_lora(str(gguf_path))
+
+        self.assertEqual(info["format_version"], 2)
+        self.assertAlmostEqual(info["alpha"], 4.0, places=5)
+        self.assertEqual(info["dtypes"], {"Q8_0": 2})
+        self.assertEqual(info["unsupported_dtypes"], ["Q8_0"])
+        self.assertFalse(info["compatible"])
+        self.assertEqual(info["slot_counts"], {"moe_down": 1})
+        expected_bytes = (512 + 2048) * 2 * 256 * 2  # 2,621,440 bytes = 2.5 MiB
+        self.assertEqual(info["vram_fp16_bytes"], expected_bytes)
+        self.assertAlmostEqual(info["vram_fp16_mib"], 2.5, places=4)
+
+    def test_inspect_lhl_v1(self) -> None:
+        lhl_path = self.tmp_dir / "multilingual_fix.lhl"
+        write_synthetic_lhl(lhl_path, rank=29, n_embd=2048, n_vocab=248320, alpha=29.0, dtype_code=1)
+        info = tool.inspect_lora(str(lhl_path))
+
+        self.assertEqual(info["format"], "lhl")
+        self.assertEqual(info["format_version"], 1)
+        self.assertTrue(info["has_lm_head"])
+        self.assertTrue(info["compatible"])
+        self.assertEqual(info["max_rank"], 29)
+        self.assertAlmostEqual(info["alpha"], 29.0, places=5)
+        self.assertEqual(info["dtypes"], {"F16": 2})
+        expected_bytes = (2048 + 248320) * 29 * 2  # 14,521,344 bytes
+        self.assertEqual(info["vram_fp16_bytes"], expected_bytes)
+        self.assertAlmostEqual(info["vram_fp16_mib"], 14521344 / (1024.0 * 1024.0), places=4)
+
+    def test_plan_multi_lora_budget_and_outputs(self) -> None:
+        gguf_path = self._make_full_synthetic_gguf()
+        lhl_path = self.tmp_dir / "lm_head.lhl"
+        write_synthetic_lhl(lhl_path, rank=29, n_embd=2048, n_vocab=248320, alpha=29.0, dtype_code=1)
+
+        plan = tool.plan_loras(
+            [f"{gguf_path}@0.85", str(lhl_path)],
+            os_profile="linux-display",
+            ctx=32768,
+            kv="auto",
+        )
+
+        self.assertEqual(plan["os_profile"], "linux-display")
+        self.assertEqual(plan["kv_format"], "fp16")
+        b = plan["vram_budget"]
+        self.assertEqual(b["os_safe_cap_mib"], 15360)
+        self.assertEqual(b["safety_margin_mib"], 512)
+        self.assertEqual(b["effective_budget_mib"], 14848)
+        self.assertAlmostEqual(b["base_model_mib"], 12.437 * 1024.0, places=3)
+        self.assertAlmostEqual(b["runtime_mib"], 0.44 * 1024.0, places=3)
+        self.assertAlmostEqual(b["kv_cache_mib"], 32.0 * 20.0, places=3)
+
+        gguf_bytes = tool.inspect_lora(str(gguf_path))["vram_fp16_bytes"]
+        lhl_bytes = tool.inspect_lora(str(lhl_path))["vram_fp16_bytes"]
+        self.assertEqual(b["loras_total_bytes"], gguf_bytes + lhl_bytes)
+        self.assertTrue(b["fits_with_margin"])
+        self.assertGreater(b["headroom_mib"], 0.0)
+
+        # CLI flags (--lora-scaled), STRATA_MIX_LORAS env, and serve config JSON
+        self.assertEqual(
+            plan["cli_flags"],
+            ["--lora-scaled", str(gguf_path), "0.85", "--lora-scaled", str(lhl_path), "1"],
+        )
+        self.assertIn("--lora-scaled", plan["cli_flags_str"])
+        self.assertEqual(plan["env_strata_mix_loras"], f"{gguf_path}@0.85;{lhl_path}@1")
+        self.assertEqual(
+            plan["serve_config"],
+            {
+                "loras": [
+                    {"path": str(gguf_path), "scale": 0.85},
+                    {"path": str(lhl_path), "scale": 1.0},
+                ]
+            },
+        )
+
+    def test_plan_os_caps_and_over_budget_detection(self) -> None:
+        lhl_path = self.tmp_dir / "lm_head.lhl"
+        write_synthetic_lhl(lhl_path, rank=29, n_embd=2048, n_vocab=248320, alpha=29.0, dtype_code=1)
+
+        # win11-wddm cap=14848, effective budget=14336; at ctx=98304 with fp16 KV (1920 MiB) -> over budget!
+        over_plan = tool.plan_loras(
+            [str(lhl_path)],
+            os_profile="win11-wddm",
+            ctx=98304,
+            kv="fp16",
+        )
+        self.assertEqual(over_plan["vram_budget"]["os_safe_cap_mib"], 14848)
+        self.assertEqual(over_plan["vram_budget"]["effective_budget_mib"], 14336)
+        self.assertFalse(over_plan["vram_budget"]["fits_with_margin"])
+        self.assertLess(over_plan["vram_budget"]["headroom_mib"], 0.0)
+        self.assertTrue(any("exceeds win11-wddm safe budget" in w for w in over_plan["warnings"]))
+
+        # linux-headless cap=15872, effective budget=15360; at ctx=131072 auto -> k8v4 (983.04 MiB) -> fits!
+        headless_plan = tool.plan_loras(
+            [str(lhl_path)],
+            os_profile="linux-headless",
+            ctx=131072,
+            kv="auto",
+        )
+        self.assertEqual(headless_plan["kv_format"], "k8v4")
+        self.assertEqual(headless_plan["vram_budget"]["os_safe_cap_mib"], 15872)
+        self.assertEqual(headless_plan["vram_budget"]["effective_budget_mib"], 15360)
+        self.assertTrue(headless_plan["vram_budget"]["fits_with_margin"])
+
+    def test_cli_inspect_and_plan_json_and_text(self) -> None:
+        gguf_path = self._make_full_synthetic_gguf()
+        lhl_path = self.tmp_dir / "lm_head.lhl"
+        write_synthetic_lhl(lhl_path, rank=29, n_embd=2048, n_vocab=248320, alpha=29.0, dtype_code=1)
+
+        # CLI inspect --json
+        proc_ins = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "inspect", str(gguf_path), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ins.returncode, 0, msg=proc_ins.stderr)
+        ins_data = json.loads(proc_ins.stdout)
+        self.assertEqual(ins_data["format"], "gguf")
+        self.assertTrue(ins_data["fused_attn_qkv_gate"]["detected"])
+        self.assertEqual(ins_data["fused_attn_qkv_gate"]["split_pairs_count"], 2)
+
+        # CLI inspect text
+        proc_ins_txt = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "inspect", str(lhl_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ins_txt.returncode, 0, msg=proc_ins_txt.stderr)
+        self.assertIn("LHL v1", proc_ins_txt.stdout)
+        self.assertIn("13.85 MiB", proc_ins_txt.stdout)
+
+        # CLI plan --json
+        proc_plan = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "plan",
+                f"{gguf_path}@0.75",
+                f"{lhl_path}@1.0",
+                "--os",
+                "linux-headless",
+                "--ctx",
+                "65536",
+                "--kv",
+                "auto",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_plan.returncode, 0, msg=proc_plan.stderr)
+        plan_data = json.loads(proc_plan.stdout)
+        self.assertEqual(plan_data["kv_format"], "int8")
+        self.assertEqual(plan_data["os_profile"], "linux-headless")
+        self.assertTrue(plan_data["vram_budget"]["fits_with_margin"])
+        self.assertEqual(len(plan_data["serve_config"]["loras"]), 2)
+        self.assertIn("--lora-scaled", plan_data["cli_flags_str"])
+        self.assertEqual(plan_data["env_strata_mix_loras"], f"{gguf_path}@0.75;{lhl_path}@1")
+
+        # CLI plan text
+        proc_plan_txt = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "plan", str(gguf_path), str(lhl_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_plan_txt.returncode, 0, msg=proc_plan_txt.stderr)
+        self.assertIn("STRATA_MIX_LORAS=", proc_plan_txt.stdout)
+        self.assertIn("--lora-scaled", proc_plan_txt.stdout)
+        self.assertIn('"loras":', proc_plan_txt.stdout)
+
+    def test_cli_error_on_invalid_file(self) -> None:
+        bad_path = self.tmp_dir / "bad.bin"
+        bad_path.write_bytes(b"NOPE12345678")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "inspect", str(bad_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("error:", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
