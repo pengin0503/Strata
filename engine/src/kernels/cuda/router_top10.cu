@@ -15,6 +15,8 @@
 // PR #19 Wave 2 (W2-05): ROCm 10.2 64-bit kWarpFullMask, Wave32 __launch_bounds__, <= 65536 B/CU LDS static checks,
 // deduplicated warp/block argmax & max reductions, deterministic lowest-index tie-breaking, and NaN-safe softmax
 // normalization (Delta-KLD = 0).
+// Wave 23: RDNA3/4 (gfx11/gfx12, !STRATA_HIP_GFX906) Wave32 DPP (v_permlanex16_b32 + row_xmask) warp max, argmax,
+// and bit-exact FP64 warp sum reductions; single-warp block_max_f fast path; redundant __syncthreads() removal.
 #include "strata/kernels/router_top10.hpp"
 
 #include <cuda_runtime.h>
@@ -23,6 +25,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -44,16 +47,76 @@ constexpr std::size_t kRouter512DynLdsBytes =
 static_assert(kRouterStaticLdsBytes + kRouter512DynLdsBytes <= kGfx1101MaxLdsBytes,
               "router_top10 512-expert LDS exceeds gfx1101 65536 B/CU budget");
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_ROUTER_DPP_W32 1
+#else
+#define STRATA_ROUTER_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ int router_shfl_xor_i32(int v) {
+#if STRATA_ROUTER_DPP_W32
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    }
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float router_shfl_xor_f32(float v) {
+#if STRATA_ROUTER_DPP_W32
+    return __int_as_float(router_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ double router_shfl_xor_f64(double v) {
+#if STRATA_ROUTER_DPP_W32
+    int halves[2];
+    memcpy(halves, &v, sizeof(double));
+    halves[0] = router_shfl_xor_i32<O>(halves[0]);
+    halves[1] = router_shfl_xor_i32<O>(halves[1]);
+    double out;
+    memcpy(&out, halves, sizeof(double));
+    return out;
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
+}
+
 __device__ __forceinline__ float warp_max_f(float v) {
+#if STRATA_ROUTER_DPP_W32
+    v = fmaxf(v, router_shfl_xor_f32<16>(v));
+    v = fmaxf(v, router_shfl_xor_f32<8>(v));
+    v = fmaxf(v, router_shfl_xor_f32<4>(v));
+    v = fmaxf(v, router_shfl_xor_f32<2>(v));
+    v = fmaxf(v, router_shfl_xor_f32<1>(v));
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v = fmaxf(v, __shfl_down_sync(kWarpFullMask, v, off));
     }
+#endif
     return v;
 }
 
 __device__ __forceinline__ float block_max_f(float v, float* s_red, int tid, int nt) {
     v = warp_max_f(v);
+    if (nt <= 32) {
+#if STRATA_ROUTER_DPP_W32
+        return v;
+#else
+        return __shfl_sync(kWarpFullMask, v, 0);
+#endif
+    }
     if ((tid & 31) == 0) s_red[tid >> 5] = v;
     __syncthreads();
     if (tid < 32) {
@@ -66,7 +129,28 @@ __device__ __forceinline__ float block_max_f(float v, float* s_red, int tid, int
     return s_red[0];
 }
 
+template <int O>
+__device__ __forceinline__ void warp_argmax_xor_step(float& bv, int& bi) {
+    const float ov = router_shfl_xor_f32<O>(bv);
+    const int oi = router_shfl_xor_i32<O>(bi);
+    if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+    }
+}
+
+__device__ __forceinline__ void warp_argmax_xor(float& bv, int& bi) {
+    warp_argmax_xor_step<16>(bv, bi);
+    warp_argmax_xor_step<8>(bv, bi);
+    warp_argmax_xor_step<4>(bv, bi);
+    warp_argmax_xor_step<2>(bv, bi);
+    warp_argmax_xor_step<1>(bv, bi);
+}
+
 __device__ __forceinline__ void warp_argmax_down(float& bv, int& bi) {
+#if STRATA_ROUTER_DPP_W32
+    warp_argmax_xor(bv, bi);
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(kWarpFullMask, bv, off);
@@ -76,18 +160,7 @@ __device__ __forceinline__ void warp_argmax_down(float& bv, int& bi) {
             bi = oi;
         }
     }
-}
-
-__device__ __forceinline__ void warp_argmax_xor(float& bv, int& bi) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(kWarpFullMask, bv, off);
-        const int oi = __shfl_xor_sync(kWarpFullMask, bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
+#endif
 }
 
 __device__ __forceinline__ void block_argmax(float bv, int bi, float* s_red, int* s_rid, int tid, int nt,
@@ -177,7 +250,6 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
         s_p[e] = (float) (s_ex[e] * inv);
         s_taken[e] = 0;
     }
-    __syncthreads();
 
     // k passes of deterministic block-wide argmax (ties broken by ascending expert index).
     for (int i = 0; i < k; ++i) {
@@ -196,7 +268,7 @@ router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert
             weights[(size_t) t * k + i] = win_v;
             s_taken[win_i] = 1;
         }
-        __syncthreads();
+        if (i + 1 < k) __syncthreads();
     }
 
     // Renormalise with ggml's 2**-14 lower clamp (order preserved, NaN-safe).
@@ -322,8 +394,11 @@ router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_e
         s_ex[e] = x;
         part += x;
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(kWarpFullMask, part, off);
+    part += router_shfl_xor_f64<16>(part);
+    part += router_shfl_xor_f64<8>(part);
+    part += router_shfl_xor_f64<4>(part);
+    part += router_shfl_xor_f64<2>(part);
+    part += router_shfl_xor_f64<1>(part);
     if (lane == 0) s_dred[warp] = part;
     __syncthreads();
     double tot = 0.0;
@@ -444,7 +519,6 @@ router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_ex
         s_p[e] = (float) (s_ex[e] * inv);
         s_taken[e] = 0;
     }
-    __syncthreads();
 
     const int k_scan = (k2 > k ? k2 : k);
     for (int i = 0; i < k_scan; ++i) {
@@ -466,7 +540,7 @@ router_decoupled_kernel(const float* __restrict__ logits, int n_tokens, int n_ex
             }
             if (i < k2 && isfinite(win_v)) s_ref_sum += (double) win_v;
         }
-        __syncthreads();
+        if (i + 1 < k_scan) __syncthreads();
     }
 
     if (tid == 0) {
