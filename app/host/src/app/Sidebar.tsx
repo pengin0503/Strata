@@ -115,7 +115,7 @@ export function Sidebar({ containerRef }: {
     const menuSession = sessions.find(s => s.id === menuId);
     const q = query.trim().toLowerCase();
     const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`.toLowerCase().includes(q);
-    const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
+    const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
     const matching = sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions);
     const allMatching = sessions.filter(matchesQuery).sort(sortSessions);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
@@ -129,6 +129,7 @@ export function Sidebar({ containerRef }: {
         {tr(collapsed ? <div className="nav-recent" aria-label={tr("Recent chats")}>{tr(recentChats(sessions, activeSession).map((session, index) => <RecentChatLink key={session.id} session={session} slot={index + 1} active={activeSession === session.id && location.route === 'chat'} unread={!working.has(session.id) && isUnread(session, activeSession)}/>))}</div> : null)}
         {!collapsed ? <div className="ws">
           <div className="ws__head">{tr(searchOpen ? <div className="nav-search"><Icon name="search" size={16}/><input ref={searchInput} className="st-input st-input--bare" type="search" placeholder={tr("Search chats…")} aria-label={tr("Search chats")} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Escape') {
                         e.preventDefault();
                         closeSearch();

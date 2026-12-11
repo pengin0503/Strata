@@ -55,6 +55,8 @@ function AppShell() {
     const lastAutoUpdateCheckAt = useStore((s) => s.lastAutoUpdateCheckAt);
     const connection = useStore((s) => s.connection);
     const installedVersions = useInstalledVersions();
+    const installedVersionsRef = useRef(installedVersions);
+    installedVersionsRef.current = installedVersions;
     const didAutoUpdateCheck = useRef(false);
     useEffect(() => {
         if (!autoUpdateCheck || connection !== 'live' || didAutoUpdateCheck.current)
@@ -64,11 +66,14 @@ function AppShell() {
         didAutoUpdateCheck.current = true;
         const controller = new AbortController();
         void fetchUpdateCheck(controller.signal).then((result) => {
-            publishUpdateCheck(result, installedVersions);
+            if (controller.signal.aborted) return;
+            publishUpdateCheck(result, installedVersionsRef.current);
             markAutoUpdateChecked(Date.now());
-        }).catch(() => undefined);
+        }).catch(() => {
+            if (controller.signal.aborted) didAutoUpdateCheck.current = false;
+        });
         return () => controller.abort();
-    }, [autoUpdateCheck, connection, lastAutoUpdateCheckAt, installedVersions]);
+    }, [autoUpdateCheck, connection, lastAutoUpdateCheckAt]);
     const paletteOpen = useStore((s) => s.paletteOpen);
     const focus = useStore((s) => s.focus);
     const firstRunOpen = useStore((s) => s.setupOpen);
@@ -189,7 +194,7 @@ function FocusBar() {
         {tr(phase === 'reading'
             ? 'reading prompt'
             : phase === 'generating'
-                ? `generating · ${(nativeCurrent ? nativeCurrent.metrics?.live?.tok_s ?? 0 : monitor?.outputTps ?? 0).toFixed(1)} tok/s`
+                ? `generating · ${((v => typeof v === 'number' && Number.isFinite(v) ? v : 0)(nativeCurrent ? nativeCurrent.metrics?.live?.tok_s : monitor?.outputTps)).toFixed(1)} tok/s`
                 : phase === 'thinking'
                     ? 'thinking'
                     : phase === 'error' ? 'engine error' : phase === 'unavailable' ? 'status unavailable' : phase === 'loading' ? 'loading' : model || nativeCurrent ? 'ready' : 'no model loaded')}
