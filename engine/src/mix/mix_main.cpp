@@ -29,20 +29,28 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -313,6 +321,22 @@ struct MixRuntime {
     strata::mix::MixL2PfConfig l2pf_cfg{};
     strata::kernels::L2PrefetchSet l2pf_sets[kLayers]{};
 
+    void reset() {
+        for (int l = 0; l < 40; ++l) {
+            if (!model.layers()[l].is_qsa) {
+                strata::q4lite::gdn_state_reset(gdn_shape, gdn_states[l], stream);
+            } else {
+                strata::q4lite::attn_state_reset(attn_shape, attn_states[l], stream);
+            }
+        }
+        if (d_ple_hist) {
+            check_hip(hipMemsetAsync(d_ple_hist, 0, sizeof(float) * 8192 * 9, stream), "reset ple_hist");
+        }
+        pos = 0;
+        step_h2d_inflight = false;
+        check_hip(hipStreamSynchronize(stream), "reset sync");
+    }
+
 #include "mix_runtime_init.inl"
 
 #include "mix_runtime_decode.inl"
@@ -403,6 +427,7 @@ int main(int argc, char** argv) {
     bool kv_cold_q4 = false;
     int kv_hybrid_vram_layers = -1;
     std::string dump_logits_path;
+    bool serve_mode = false;
     std::string ple_io_mode = "direct";
     bool ple_io_explicit = false;
     uint64_t ple_row_cache = 16777216ULL;  // 16M rows (~2.19 GiB for Q8_0)
@@ -418,7 +443,8 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--mix" && i + 1 < argc) mix_path = argv[++i];
+        if ((a == "--mix" || a == "--model") && i + 1 < argc) mix_path = argv[++i];
+        else if (a == "--serve") serve_mode = true;
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
         else if (a == "--ple-io" && i + 1 < argc) { ple_io_mode = argv[++i]; ple_io_explicit = true; }
         else if (a == "--ple-row-cache" && i + 1 < argc) { ple_row_cache = std::stoull(argv[++i]); ple_row_cache_explicit = true; }
@@ -439,7 +465,7 @@ int main(int argc, char** argv) {
         else if (a == "--ids" && i + 1 < argc) ids_csv = argv[++i];
         else if (a == "--ids-file" && i + 1 < argc) ids_file = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-        else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
+        else if ((a == "--max-ctx" || a == "--ctx") && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
         else if (a == "--prefill-chunk" && i + 1 < argc) {
             std::string cv = argv[++i];
             if (cv == "auto") { prefill_chunk = -1; prefill_chunk_explicit = true; }
@@ -545,8 +571,8 @@ int main(int argc, char** argv) {
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         ids_csv = std::move(content);
     }
-    if (mix_path.empty() || ids_csv.empty()) {
-        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] --ids <id1,id2,...> [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
+    if (mix_path.empty() || (!serve_mode && ids_csv.empty())) {
+        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] (--serve | --ids <id1,id2,...>) [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
         return 2;
     }
     if (!spec_auto && (spec_k < 0 || spec_k > 4)) {
@@ -555,20 +581,34 @@ int main(int argc, char** argv) {
     }
     const bool enable_spec = ((spec_k > 0 || spec_auto) && !mtp_path.empty());
 
-    auto prompt_ids = parse_csv_ids(ids_csv);
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "ERROR: empty --ids\n");
-        return 2;
-    }
-    if (prefill_repeat > static_cast<int>(prompt_ids.size())) {
-        const auto base = prompt_ids;
-        prompt_ids.reserve(static_cast<size_t>(prefill_repeat));
-        while (static_cast<int>(prompt_ids.size()) < prefill_repeat) {
-            prompt_ids.push_back(base[prompt_ids.size() % base.size()]);
+    FILE* proto_out = stdout;
+    if (serve_mode) {
+#ifndef _WIN32
+        int dup_fd = dup(STDOUT_FILENO);
+        if (dup_fd >= 0) {
+            proto_out = fdopen(dup_fd, "w");
+            dup2(STDERR_FILENO, STDOUT_FILENO);
         }
+#endif
     }
-    if (max_ctx < static_cast<int>(prompt_ids.size()) + max_tokens + 16) {
-        max_ctx = static_cast<int>(prompt_ids.size()) + max_tokens + 64;
+
+    std::vector<int32_t> prompt_ids;
+    if (!serve_mode) {
+        prompt_ids = parse_csv_ids(ids_csv);
+        if (prompt_ids.empty()) {
+            std::fprintf(stderr, "ERROR: empty --ids\n");
+            return 2;
+        }
+        if (prefill_repeat > static_cast<int>(prompt_ids.size())) {
+            const auto base = prompt_ids;
+            prompt_ids.reserve(static_cast<size_t>(prefill_repeat));
+            while (static_cast<int>(prompt_ids.size()) < prefill_repeat) {
+                prompt_ids.push_back(base[prompt_ids.size() % base.size()]);
+            }
+        }
+        if (max_ctx < static_cast<int>(prompt_ids.size()) + max_tokens + 16) {
+            max_ctx = static_cast<int>(prompt_ids.size()) + max_tokens + 64;
+        }
     }
 
     uint64_t sw_in0 = 0, sw_out0 = 0, sw_in1 = 0, sw_out1 = 0;
@@ -645,6 +685,11 @@ int main(int argc, char** argv) {
     const int32_t eos_id = rt.model.reader().vocab_eos();
     const int32_t eot_id = rt.model.reader().vocab_eot();
     const int32_t pad_id = rt.model.reader().vocab_pad();
+
+    if (serve_mode) {
+#include "mix_main_serve.inl"
+    }
+
     BpeByteDecoder bpe;
 
     std::printf("PROMPT (%zu tokens): ", prompt_ids.size());
