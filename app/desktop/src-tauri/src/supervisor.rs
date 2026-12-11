@@ -139,10 +139,22 @@ pub fn remove_session(only_if_pid: u32) {
     }
 }
 
+/// Parse Linux `/proc/<pid>/stat` state byte; zombies (`Z`) and dead tasks (`X`/`x`) are not alive.
+fn proc_stat_is_alive(stat: &str) -> bool {
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+        return true;
+    };
+    !matches!(after_comm.as_bytes().first().copied(), Some(b'Z' | b'X' | b'x'))
+}
+
 fn pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        let stat_path = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => proc_stat_is_alive(&stat),
+            Err(_) => false,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -703,6 +715,14 @@ mod tests {
     #[test]
     fn the_wait_for_the_old_app_covers_its_host_stop() {
         assert!(old_shell_wait() > Duration::from_secs(crate::HOST_STOP_SECONDS));
+    }
+
+    #[test]
+    fn zombie_and_dead_proc_stat_entries_are_not_treated_as_alive() {
+        assert!(proc_stat_is_alive("1234 (strata-desktop) S 1 1234 1234 0 -1"));
+        assert!(proc_stat_is_alive("1234 (WebKit (2)) R 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (strata-desktop) Z 1 1234 1234 0 -1"));
+        assert!(!proc_stat_is_alive("1234 (strata (1)) X 1 1234 1234 0 -1"));
     }
 
     #[test]
