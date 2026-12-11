@@ -14,11 +14,15 @@ if str(SERVE_DIR) not in sys.path:
 
 from mix_serve_adapter import (  # noqa: E402
     LORA_ALPHA_STACK_PRESETS,
+    TASK_LORA_ROUTE_PROFILES,
     LoraAdapterSpec,
     MixVramBudget,
     MockMixServeSession,
     build_mix_serve_plan,
+    classify_prompt_task_intent,
+    compute_lora_synergy_metrics,
     compute_mix_vram_budget,
+    compute_routed_lora_scales,
     compute_safe_prefill_chunk,
     estimate_lora_vram_mib,
     format_lora_env_specs,
@@ -457,6 +461,137 @@ class MixServeAdapterTests(unittest.TestCase):
             [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_fix_omp_all_alpha"]["loras"]],
             [1.0, 0.6, 0.5, 0.5, 0.5, 0.4, 0.35],
         )
+
+
+
+
+class Track7DynamicLoraRoutingTests(unittest.TestCase):
+    def test_task_lora_route_profiles_cover_all_seven_intents(self) -> None:
+        expected_intents = {
+            "vision",
+            "coding",
+            "math_stem",
+            "japanese_chat",
+            "uncensored_creative",
+            "fast_reasoning",
+            "full_synergy",
+        }
+        self.assertEqual(set(TASK_LORA_ROUTE_PROFILES.keys()), expected_intents)
+        self.assertEqual(TASK_LORA_ROUTE_PROFILES["vision"]["stem_rft_v4"], 0.0)
+
+    def test_classify_prompt_task_intent_deterministic_routing(self) -> None:
+        # Vision via has_images flag or multimodal image_url block
+        self.assertEqual(
+            classify_prompt_task_intent([{"role": "user", "content": "Describe this"}], has_images=True),
+            "vision",
+        )
+        self.assertEqual(
+            classify_prompt_task_intent(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What is in this chart?"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                        ],
+                    }
+                ]
+            ),
+            "vision",
+        )
+
+        # Coding via code fence / stacktrace / git diff
+        self.assertEqual(
+            classify_prompt_task_intent([{"role": "user", "content": "Fix this:\n```python\ndef foo(): pass\n```"}]),
+            "coding",
+        )
+        self.assertEqual(
+            classify_prompt_task_intent("Traceback (most recent call last): TypeError: bad arg"),
+            "coding",
+        )
+        self.assertEqual(
+            classify_prompt_task_intent("Review this git diff for regressions"),
+            "coding",
+        )
+
+        # Math / STEM via LaTeX or theorem/proof keywords
+        self.assertEqual(
+            classify_prompt_task_intent(r"Evaluate $$\frac{d}{dx} x^3$$ and prove that it is monotonic."),
+            "math_stem",
+        )
+        self.assertEqual(
+            classify_prompt_task_intent("Compute the eigenvalues of this symmetric matrix."),
+            "math_stem",
+        )
+
+        # Fast reasoning
+        self.assertEqual(
+            classify_prompt_task_intent("Think step by step and give a concise summary."),
+            "fast_reasoning",
+        )
+
+        # Uncensored creative
+        self.assertEqual(
+            classify_prompt_task_intent("Write a story about a starship navigator."),
+            "uncensored_creative",
+        )
+
+        # Japanese prose
+        self.assertEqual(
+            classify_prompt_task_intent("今日の天気と東京のおすすめのカフェを教えてください。"),
+            "japanese_chat",
+        )
+
+        # General fallback
+        self.assertEqual(
+            classify_prompt_task_intent("Hello, how are you today?"),
+            "full_synergy",
+        )
+
+    def test_compute_routed_lora_scales_and_vision_stem_zeroing(self) -> None:
+        all_alpha = LORA_ALPHA_STACK_PRESETS["ja_fix_omp_all_alpha"]["loras"]
+        vision_updates = compute_routed_lora_scales(all_alpha, "vision")
+        self.assertEqual(len(vision_updates), 7)
+        # Index 3 is qwen4_stem_rft_v4.gguf -> must be 0.0 on vision
+        self.assertIn((3, 0.0), vision_updates)
+        self.assertIn((0, 1.0), vision_updates)
+
+        # Custom overrides by index and role name take precedence
+        coding_updates = compute_routed_lora_scales(
+            all_alpha,
+            "coding",
+            custom_overrides={0: 0.9, "pi_lora": 0.95},
+        )
+        update_map = dict(coding_updates)
+        self.assertAlmostEqual(update_map[0], 0.9, places=4)
+        self.assertAlmostEqual(update_map[5], 0.95, places=4)
+
+        with self.assertRaises(ValueError):
+            compute_routed_lora_scales(all_alpha, "unknown_intent")
+        with self.assertRaises(ValueError):
+            compute_routed_lora_scales(all_alpha, "coding", custom_overrides={0: -0.5})
+
+    def test_compute_lora_synergy_metrics(self) -> None:
+        empty_metrics = compute_lora_synergy_metrics([], os_profile="win11-wddm")
+        self.assertEqual(empty_metrics["vram_mib"], 0.0)
+        self.assertEqual(empty_metrics["q8_0_savings_mib"], 0.0)
+        self.assertEqual(empty_metrics["fused_kernel_gain"], 1.0)
+        self.assertEqual(empty_metrics["multiplicative_synergy_index"], 1.0)
+        self.assertEqual(empty_metrics["safe_cap_mib"], 14848)
+        self.assertTrue(empty_metrics["fits_with_margin"])
+
+        all_alpha = LORA_ALPHA_STACK_PRESETS["ja_fix_omp_all_alpha"]["loras"]
+        metrics = compute_lora_synergy_metrics(all_alpha, os_profile="win11-wddm")
+        self.assertEqual(metrics["os_profile"], "win11-wddm")
+        self.assertEqual(metrics["safe_cap_mib"], 14848)
+        self.assertEqual(metrics["total_adapters"], 7)
+        self.assertEqual(metrics["active_adapters"], 7)
+        self.assertAlmostEqual(float(metrics["vram_mib"]), 521.0, places=2)
+        self.assertGreater(float(metrics["q8_0_savings_mib"]), 200.0)
+        self.assertAlmostEqual(float(metrics["q8_0_savings_pct"]), 46.0, places=1)
+        self.assertGreater(float(metrics["fused_kernel_gain"]), 1.4)
+        self.assertGreater(float(metrics["multiplicative_synergy_index"]), 2.0)
+        self.assertTrue(metrics["fits_with_margin"])
 
 
 if __name__ == "__main__":

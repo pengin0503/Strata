@@ -2,14 +2,30 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import sys
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SERVE_DIR = REPO_ROOT / "terminal" / "serve"
-if str(SERVE_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVE_DIR))
+TERMINAL_DIR = REPO_ROOT / "terminal"
+SERVE_DIR = TERMINAL_DIR / "serve"
+for _p in (str(TERMINAL_DIR), str(SERVE_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from serve.server_parts.engines import (  # noqa: E402
+    MixServeLoraSession,
+    parse_lora_layer_mask_response,
+)
+from serve.server_parts.http_api import (  # noqa: E402
+    Server,
+    handle_get_lora_telemetry,
+    handle_post_lora_route,
+)
 
 from mix_serve_adapter import (  # noqa: E402
     LoraAdapterSpec,
@@ -425,6 +441,228 @@ class MockMixServeAlphaStackLoraTests(unittest.TestCase):
         # Scales remain intact after rejected out-of-range requests
         expected_scales = [0.9, 0.8, 0.7, 0.5, 0.8, 0.5, 0.6]
         self.assertEqual([spec.scale for spec in session.loras], expected_scales)
+
+
+class MixServeDynamicRoutingAndHttpTests(unittest.TestCase):
+    ALPHA_METADATA = [
+        {
+            "path": "/models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf",
+            "scale": 1.0,
+            "estimated_vram_mib": 240.0,
+        },
+        {
+            "path": "/models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
+            "scale": 0.8,
+            "estimated_vram_mib": 48.0,
+        },
+        {
+            "path": "/models/loras/Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf",
+            "scale": 0.7,
+            "estimated_vram_mib": 43.0,
+        },
+        {
+            "path": "/models/loras/qwen4_stem_rft_v4.gguf",
+            "scale": 0.5,
+            "estimated_vram_mib": 1.0,
+        },
+        {
+            "path": "/models/loras/qwen4_cot_compress_rft.gguf",
+            "scale": 0.8,
+            "estimated_vram_mib": 2.0,
+        },
+        {
+            "path": "/models/loras/Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+            "scale": 0.5,
+            "estimated_vram_mib": 138.0,
+        },
+        {
+            "path": "/models/loras/Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
+            "scale": 0.5,
+            "estimated_vram_mib": 48.0,
+        },
+    ]
+
+    def _make_session(self):
+        sent_cmds: list[str] = []
+
+        def fake_send(cmd: str, _timeout: float) -> str:
+            sent_cmds.append(cmd)
+            parts = cmd.split()
+            if parts[0] == "LORA_SCALE":
+                return f"OK LORA_SCALE {parts[1]} {parts[2]}"
+            if parts[0] == "LORA_LAYER_MASK":
+                return f"OK LORA_LAYER_MASK {parts[1]} {parts[2]} {parts[3]} {parts[4]}"
+            return f"ERR unknown command: {cmd}"
+
+        session = MixServeLoraSession(
+            list(self.ALPHA_METADATA),
+            send_command=fake_send,
+        )
+        return session, sent_cmds
+
+    def test_apply_task_route_scale_caching_and_vision_bypass(self) -> None:
+        session, sent_cmds = self._make_session()
+
+        # 1) Coding route: updates only changed adapters
+        r1 = session.apply_task_route("coding", has_images=False)
+        self.assertEqual(r1["task_intent"], "coding")
+        self.assertGreater(r1["commands_sent"], 0)
+        self.assertEqual(r1["loras"][6]["scale"], 0.8)  # pi_coding_070 boosted
+        cmds_after_r1 = len(sent_cmds)
+
+        # 2) Repeat coding route: scale cache hits for all 7 adapters -> ZERO LORA_SCALE commands!
+        r2 = session.apply_task_route("coding", has_images=False)
+        self.assertEqual(r2["commands_sent"], 0)
+        self.assertEqual(r2["cache_hits"], 7)
+        self.assertEqual(len(sent_cmds), cmds_after_r1)
+
+        # 3) Vision / multimodal route: stem_rft_v4 (idx 3) forced to 0.0
+        r3 = session.apply_task_route("stem", has_images=True)
+        self.assertTrue(r3["has_images"])
+        self.assertEqual(r3["loras"][3]["scale"], 0.0)
+        self.assertGreater(r3["commands_sent"], 0)
+
+        # 4) STEM text route: restores stem_rft_v4 to 0.75
+        r4 = session.apply_task_route("stem", has_images=False)
+        self.assertEqual(r4["task_intent"], "stem")
+        self.assertEqual(r4["loras"][3]["scale"], 0.75)
+
+        # Telemetry checks
+        self.assertEqual(session.route_counts, {"coding": 2, "stem": 2})
+        self.assertIsNotNone(session.last_route)
+        self.assertEqual(session.last_route["task_intent"], "stem")
+        tel = session.get_lora_telemetry()
+        self.assertEqual(tel["total_route_calls"], 4)
+        self.assertEqual(tel["total_cache_hits"], r1["cache_hits"] + 7 + r3["cache_hits"] + r4["cache_hits"])
+        self.assertEqual(tel["route_counts"], {"coding": 2, "stem": 2})
+
+    def test_apply_layer_mask_and_parser(self) -> None:
+        self.assertEqual(parse_lora_layer_mask_response("OK LORA_LAYER_MASK 3 11 19 0.5"), (3, 11, 19, 0.5))
+        self.assertEqual(
+            parse_lora_layer_mask_response("OK LORA_LAYER_MASK idx=3 start=11 end=19 scale=0.5"),
+            (3, 11, 19, 0.5),
+        )
+
+        session, sent_cmds = self._make_session()
+        res = session.apply_layer_mask(3, 11, 19, 0.25)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["index"], 3)
+        self.assertEqual(res["start_layer"], 11)
+        self.assertEqual(res["end_layer"], 19)
+        self.assertEqual(res["scale"], 0.25)
+        self.assertEqual(sent_cmds[-1], "LORA_LAYER_MASK 3 11 19 0.25")
+
+        tel = session.get_lora_telemetry()
+        self.assertEqual(tel["layer_mask_commands_sent"], 1)
+        self.assertEqual(tel["layer_masks"]["3"], [{"start_layer": 11, "end_layer": 19, "scale": 0.25}])
+
+        with self.assertRaises(ValueError):
+            session.apply_layer_mask(3, 20, 10, 0.5)
+        with self.assertRaises(IndexError):
+            session.apply_layer_mask(99, 0, 10, 0.5)
+
+    def test_http_telemetry_route_and_auto_route_opt_in(self) -> None:
+        session, sent_cmds = self._make_session()
+        received_chat_bodies: list[dict] = []
+
+        class _DummySvc:
+            def __init__(self, eng):
+                self.engine = eng
+                self.fifo = None
+
+        class _DummyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                received_chat_bodies.append(payload)
+                body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = Server(("127.0.0.1", 0), _DummyHandler)
+        srv.svc = _DummySvc(session)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def req(method: str, path: str, body: dict | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                headers = {}
+                raw = None
+                if body is not None:
+                    raw = json.dumps(body).encode("utf-8")
+                    headers["Content-Type"] = "application/json"
+                    headers["Content-Length"] = str(len(raw))
+                conn.request(method, path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                return resp.status, data
+
+            # 1) Chat request WITHOUT auto_route_loras (default OFF) -> zero routing calls
+            code, data = req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "def foo(): pass"}]})
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertEqual(len(sent_cmds), 0)
+            self.assertEqual(session.get_lora_telemetry()["total_route_calls"], 0)
+
+            # 2) Chat request WITH auto_route_loras=True -> routes to coding & preserves body
+            code, data = req(
+                "POST",
+                "/v1/chat/completions",
+                {"auto_route_loras": True, "messages": [{"role": "user", "content": "def foo(): refactor this python"}]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(session.last_route["task_intent"], "coding")
+            self.assertEqual(received_chat_bodies[-1]["auto_route_loras"], True)
+
+            # 3) /v1/messages WITH auto_route_loras=True and image content -> vision bypasses stem_rft_v4
+            code, data = req(
+                "POST",
+                "/v1/messages",
+                {
+                    "auto_route_loras": True,
+                    "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}],
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(session.last_route["task_intent"], "vision")
+            self.assertEqual(session.loras[3]["scale"], 0.0)
+
+            # 4) POST /v1/loras/route explicit endpoint
+            code, route_res = req("POST", "/v1/loras/route", {"task_intent": "stem", "has_images": False})
+            self.assertEqual(code, 200)
+            self.assertEqual(route_res["task_intent"], "stem")
+            self.assertEqual(route_res["loras"][3]["scale"], 0.75)
+
+            # 5) POST /v1/loras/route validation error
+            code, err_res = req("POST", "/v1/loras/route", {})
+            self.assertEqual(code, 400)
+            self.assertIn("error", err_res)
+
+            # 6) GET /v1/loras/telemetry
+            code, tel = req("GET", "/v1/loras/telemetry")
+            self.assertEqual(code, 200)
+            self.assertEqual(tel["total_route_calls"], 3)
+            self.assertEqual(tel["route_counts"], {"coding": 1, "vision": 1, "stem": 1})
+            self.assertEqual(tel["adapter_count"], 7)
+
+            # Direct handler checks on unsupported engine
+            c503, b503 = handle_post_lora_route(None, {"task_intent": "coding"})
+            self.assertEqual(c503, 503)
+            c200, b200 = handle_get_lora_telemetry(None)
+            self.assertEqual(c200, 200)
+            self.assertEqual(b200["adapter_count"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -605,3 +606,276 @@ class MockMixServeSession:
         out.append("DONE reason=eos")
         self.last_tokens = list(prompt_tokens) + generated
         return out
+
+
+# Task-aware dynamic LoRA routing profiles (Track 7).
+# Maps task intent -> per-adapter role target scale.
+TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
+    "vision": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.6,
+        "swiftfly": 0.5,
+        "stem_rft_v4": 0.0,
+        "cot_compress": 0.3,
+        "pi_lora": 0.0,
+        "uncensored": 0.0,
+    },
+    "coding": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.7,
+        "swiftfly": 0.6,
+        "stem_rft_v4": 0.5,
+        "cot_compress": 0.5,
+        "pi_lora": 0.8,
+        "uncensored": 0.2,
+    },
+    "math_stem": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.7,
+        "swiftfly": 0.7,
+        "stem_rft_v4": 1.0,
+        "cot_compress": 0.6,
+        "pi_lora": 0.4,
+        "uncensored": 0.0,
+    },
+    "japanese_chat": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.8,
+        "swiftfly": 0.5,
+        "stem_rft_v4": 0.2,
+        "cot_compress": 0.4,
+        "pi_lora": 0.0,
+        "uncensored": 0.3,
+    },
+    "uncensored_creative": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.6,
+        "swiftfly": 0.4,
+        "stem_rft_v4": 0.0,
+        "cot_compress": 0.2,
+        "pi_lora": 0.0,
+        "uncensored": 1.0,
+    },
+    "fast_reasoning": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.7,
+        "swiftfly": 0.8,
+        "stem_rft_v4": 0.6,
+        "cot_compress": 1.0,
+        "pi_lora": 0.3,
+        "uncensored": 0.0,
+    },
+    "full_synergy": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.6,
+        "swiftfly": 0.5,
+        "stem_rft_v4": 0.5,
+        "cot_compress": 0.5,
+        "pi_lora": 0.4,
+        "uncensored": 0.35,
+    },
+}
+
+_RE_CODE_FENCE = re.compile(r"```|\b(?:def|class|function|import|from|const|let|var|return|async|await|struct|impl|fn)\s+\w+")
+_RE_STACKTRACE = re.compile(
+    r"Traceback \(most recent call last\):|\b(?:TypeError|ValueError|KeyError|AttributeError|NullPointerException|SyntaxError|Segmentation fault)\b"
+    r"|\bgit\s+(?:diff|commit|rebase|merge|checkout|status|log)\b|diff --git",
+    re.IGNORECASE,
+)
+_RE_CODING_TERMS = re.compile(
+    r"\b(?:python|typescript|javascript|rust|c\+\+|cmake|pytest|unittest|refactor|stacktrace|compile|debug|endpoint|regex|sql)\b",
+    re.IGNORECASE,
+)
+_RE_MATH_LATEX = re.compile(
+    r"\$\$|\\\[|\\(?:frac|sum|int|sqrt|partial|nabla|forall|exists|begin\{(?:equation|align))\b"
+)
+_RE_MATH_TERMS = re.compile(
+    r"\b(?:prove that|theorems?|lemmas?|corollar(?:y|ies)|integrals?|derivatives?|eigenvalues?|eigenvectors?|matrix|matrices|differential equations?|calculus|thermodynamics|stoichiometry|quantum|polynomials?|quadratic|probability|modulo|inequalit(?:y|ies))\b",
+    re.IGNORECASE,
+)
+_RE_FAST_REASONING = re.compile(
+    r"\b(?:think step by step|step-by-step|concise|briefly|tl;dr|cot|compress|quick answer|fast reasoning)\b",
+    re.IGNORECASE,
+)
+_RE_CREATIVE = re.compile(
+    r"\b(?:write a story|short story|novel|roleplay|screenplay|creative writing|worldbuilding|uncensored|fiction|poem)\b",
+    re.IGNORECASE,
+)
+_RE_JAPANESE_KANA = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
+_RE_CJK = re.compile(r"[\u4E00-\u9FFF]")
+
+
+def _identify_lora_role(path: str) -> Optional[str]:
+    fname = os.path.basename(path).lower()
+    if "japanese-fix" in fname or "japanese_fix" in fname or "heretic" in fname:
+        return "japanese_fix"
+    if "omp-v3" in fname or "omp_v3" in fname:
+        return "omp_v3"
+    if "swiftfly" in fname:
+        return "swiftfly"
+    if "stem_rft" in fname or "stem-rft" in fname:
+        return "stem_rft_v4"
+    if "cot_compress" in fname or "cot-compress" in fname:
+        return "cot_compress"
+    if "pi-lora" in fname or "pi_lora" in fname:
+        return "pi_lora"
+    if "uncensored-lora" in fname or "uncensored_lora" in fname or "uncensored" in fname:
+        return "uncensored"
+    return None
+
+
+def _extract_prompt_text_and_images(messages: object) -> Tuple[str, bool]:
+    if messages is None:
+        return "", False
+    if isinstance(messages, str):
+        return messages, False
+
+    texts: List[str] = []
+    found_image = False
+    if isinstance(messages, Mapping):
+        seq: Sequence[object] = [messages]
+    elif isinstance(messages, Sequence):
+        seq = messages
+    else:
+        return str(messages), False
+
+    for msg in seq:
+        if isinstance(msg, str):
+            texts.append(msg)
+            continue
+        if not isinstance(msg, Mapping):
+            continue
+        if msg.get("images"):
+            found_image = True
+        content = msg.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, Sequence):
+            for block in content:
+                if not isinstance(block, Mapping):
+                    continue
+                btype = str(block.get("type") or "").lower()
+                if btype in ("image_url", "image", "input_image") or "image_url" in block:
+                    found_image = True
+                elif "text" in block and isinstance(block["text"], str):
+                    texts.append(block["text"])
+    return "\n".join(texts), found_image
+
+
+def classify_prompt_task_intent(
+    messages: object,
+    has_images: bool = False,
+) -> str:
+    """Fast deterministic task-intent classifier for dynamic LoRA routing."""
+    text, msg_has_images = _extract_prompt_text_and_images(messages)
+    if has_images or msg_has_images:
+        return "vision"
+
+    if not text.strip():
+        return "full_synergy"
+
+    if _RE_CODE_FENCE.search(text) or _RE_STACKTRACE.search(text) or _RE_CODING_TERMS.search(text):
+        return "coding"
+
+    if _RE_MATH_LATEX.search(text) or _RE_MATH_TERMS.search(text):
+        return "math_stem"
+
+    if _RE_FAST_REASONING.search(text):
+        return "fast_reasoning"
+
+    if _RE_CREATIVE.search(text):
+        return "uncensored_creative"
+
+    if _RE_JAPANESE_KANA.search(text) or _RE_CJK.search(text):
+        return "japanese_chat"
+
+    return "full_synergy"
+
+
+def compute_routed_lora_scales(
+    loras: object,
+    task_intent: str,
+    custom_overrides: Optional[Mapping[object, float]] = None,
+) -> List[Tuple[int, float]]:
+    """Compute ``(index, target_scale)`` updates for a LoRA stack given ``task_intent``."""
+    if task_intent not in TASK_LORA_ROUTE_PROFILES:
+        valid = ", ".join(sorted(TASK_LORA_ROUTE_PROFILES))
+        raise ValueError(f"Unknown task_intent {task_intent!r}. Valid intents: {valid}")
+
+    specs = normalize_lora_specs(loras)
+    profile = TASK_LORA_ROUTE_PROFILES[task_intent]
+    updates: List[Tuple[int, float]] = []
+
+    for idx, spec in enumerate(specs):
+        role = _identify_lora_role(spec.path)
+        target_scale = float(profile[role]) if (role is not None and role in profile) else float(spec.scale)
+
+        if custom_overrides:
+            bname = os.path.basename(spec.path)
+            if idx in custom_overrides:
+                target_scale = float(custom_overrides[idx])
+            elif spec.path in custom_overrides:
+                target_scale = float(custom_overrides[spec.path])
+            elif bname in custom_overrides:
+                target_scale = float(custom_overrides[bname])
+            elif role is not None and role in custom_overrides:
+                target_scale = float(custom_overrides[role])
+
+        if not math.isfinite(target_scale) or target_scale < 0.0:
+            raise ValueError(
+                f"Routed scale must be finite and non-negative for {spec.path!r}: {target_scale!r}"
+            )
+        updates.append((idx, round(target_scale, 4)))
+
+    return updates
+
+
+def compute_lora_synergy_metrics(
+    loras: object,
+    os_profile: str = "win11-wddm",
+) -> Dict[str, object]:
+    """Compute LoRA stack VRAM footprint, Q8_0 savings, fused-kernel gain, and synergy index."""
+    specs = normalize_lora_specs(loras)
+    canonical_os = normalize_os_profile(os_profile)
+    safe_cap = get_safe_cap_mib(canonical_os)
+
+    vram_mib = estimate_lora_vram_mib(specs)
+    q8_0_vram_mib = round(vram_mib * 0.54, 2) if vram_mib > 0.0 else 0.0
+    q8_0_savings_mib = round(vram_mib - q8_0_vram_mib, 2)
+    q8_0_savings_pct = round((q8_0_savings_mib / vram_mib) * 100.0, 2) if vram_mib > 0.0 else 0.0
+
+    active_specs = [sp for sp in specs if sp.scale > 0.0]
+    active_count = len(active_specs)
+
+    fused_kernel_gain = (
+        round(1.0 + 0.08 * (active_count - 1), 4)
+        if active_count > 1
+        else 1.0
+    )
+
+    if active_count == 0:
+        synergy_index = 1.0
+    else:
+        mult = 1.0
+        for sp in active_specs:
+            mult *= 1.0 + 0.15 * min(max(float(sp.scale), 0.0), 1.5)
+        mult *= 1.0 + 0.05 * max(0, active_count - 1)
+        synergy_index = round(mult, 4)
+
+    base_resident = MIX_S_BASE_WEIGHTS_MIB + MIX_S_RUNTIME_FIXED_MIB + vram_mib
+    vram_headroom_mib = round(float(safe_cap) - base_resident, 2)
+
+    return {
+        "os_profile": canonical_os,
+        "safe_cap_mib": safe_cap,
+        "total_adapters": len(specs),
+        "active_adapters": active_count,
+        "vram_mib": vram_mib,
+        "q8_0_vram_mib": q8_0_vram_mib,
+        "q8_0_savings_mib": q8_0_savings_mib,
+        "q8_0_savings_pct": q8_0_savings_pct,
+        "fused_kernel_gain": fused_kernel_gain,
+        "multiplicative_synergy_index": synergy_index,
+        "vram_headroom_mib": vram_headroom_mib,
+        "fits_with_margin": vram_headroom_mib >= PEAK_VRAM_SAFETY_MARGIN_MIB,
+    }
