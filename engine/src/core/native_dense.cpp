@@ -86,41 +86,29 @@ bool hc_q8_env() {
         if (v != nullptr && v[0] == '1') return true;
         if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
 #if defined(STRATA_USE_HIP)
-        {   // Strix Halo (gfx1151): on by default (decode +9.5%, json/code/tool/chat/agent +7.9..+10.7%); the answers differ in
-            // near-tie tokens by about the size of the engine's own CPU-vs-GPU expert rounding (docs/AMD_HIP.md);
-            // STRATA_HC_Q8=0 keeps the bf16 read
-            int dev1151 = 0;
-            cudaDeviceProp p1151;
-            const bool g1151 = cudaGetDevice(&dev1151) == cudaSuccess && cudaGetDeviceProperties(&p1151, dev1151) == cudaSuccess &&
-                               strata::kernels::gfx_arch_is_gfx1151(p1151.gcnArchName);
-            (void) cudaGetLastError();
-            if (g1151) {
-                std::fprintf(stderr, "strata: Strix Halo (gfx1151): 8-bit hyper-connection weights are on (decode about 9%% faster, "
-                                     "answers can differ in near-tie tokens); STRATA_HC_Q8=0 keeps the bf16 read\n");
-                return true;
-            }
+        int dev = 0;
+        cudaDeviceProp p{};
+        const bool has_prop = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        (void) cudaGetLastError();
+        if (!has_prop) return false;
+        // Strix Halo (gfx1151): on by default (decode +9.5%, json/code/tool/chat/agent +7.9..+10.7%); the answers differ in
+        // near-tie tokens by about the size of the engine's own CPU-vs-GPU expert rounding (docs/AMD_HIP.md);
+        // STRATA_HC_Q8=0 keeps the bf16 read
+        if (strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName)) {
+            std::fprintf(stderr, "strata: Strix Halo (gfx1151): 8-bit hyper-connection weights are on (decode about 9%% faster, "
+                                 "answers can differ in near-tie tokens); STRATA_HC_Q8=0 keeps the bf16 read\n");
+            return true;
         }
-        {   // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102): Q8_0 hyper-connection projections halve verify HC memory traffic
-            if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026())) {
-                int dev11 = 0;
-                cudaDeviceProp p11;
-                const bool g11 = cudaGetDevice(&dev11) == cudaSuccess && cudaGetDeviceProperties(&p11, dev11) == cudaSuccess &&
-                                 !p11.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p11.gcnArchName);
-                (void) cudaGetLastError();
-                if (g11) {
-                    std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
-                                         "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
-                    return true;
-                }
-            }
+        // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102): Q8_0 hyper-connection projections halve verify HC memory traffic
+        if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026()) &&
+            !p.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName)) {
+            std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
+                                 "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
+            return true;
         }
         const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
         if (d != nullptr && d[0] == '0') return false;
-        int dev = 0;
-        cudaDeviceProp p;
-        const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                         strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
-        (void) cudaGetLastError();
+        const bool g12 = strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
         if (g12) std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
                                       "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
         return g12;
@@ -398,6 +386,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
         std::vector<Pending> pending;
+        std::vector<uint8_t> pack_host;
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
@@ -541,10 +530,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 DevicePtr data(allocation);
                 if (status == cudaSuccess) {
                     if (do_inplace) {
-                        std::vector<uint8_t> host(bytes);
-                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
+                        pack_host.resize(bytes);
+                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), pack_host.data(), (int) ref.ne0,
                                                                (int) ref.ne1);
-                        status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                        status = cudaMemcpy(data.get(), pack_host.data(), bytes, cudaMemcpyHostToDevice);
                     } else {
                         status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
                     }
@@ -568,14 +557,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
-                    std::vector<uint8_t> host(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
+                    pack_host.resize(bytes);
+                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), pack_host.data(), (int) ref.ne0,
                                                            (int) ref.ne1);
                     void* packed_allocation = nullptr;
                     auto packed_status = cudaMalloc(&packed_allocation, bytes);
                     packed.reset(packed_allocation);
                     if (packed_status == cudaSuccess)
-                        packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                        packed_status = cudaMemcpy(packed.get(), pack_host.data(), bytes, cudaMemcpyHostToDevice);
                     if (packed_status != cudaSuccess) {
                         err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
                         return false;
