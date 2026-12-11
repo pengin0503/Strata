@@ -71,36 +71,34 @@ static_assert(sizeof(Q81Block) == 36);
 #define STRATA_VHEAD_SM80 0
 #endif
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_VHEAD_DPP_W32 1
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 #else
-#define STRATA_VHEAD_DPP_W32 0
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
 
 template <int O>
 __device__ __forceinline__ int vhead_shfl_xor_i32(int v) {
-#if STRATA_VHEAD_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
 }
 
 template <int O>
 __device__ __forceinline__ float vhead_shfl_xor_f32(float v) {
-#if STRATA_VHEAD_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(vhead_shfl_xor_i32<O>(__float_as_int(v)));
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
 }
 
 template <int O>
 __device__ __forceinline__ double vhead_shfl_xor_f64(double v) {
-#if STRATA_VHEAD_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     int h[2];
     memcpy(h, &v, sizeof(double));
     h[0] = vhead_shfl_xor_i32<O>(h[0]);
@@ -109,7 +107,7 @@ __device__ __forceinline__ double vhead_shfl_xor_f64(double v) {
     memcpy(&out, h, sizeof(double));
     return out;
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(kWarpFullMask, v, O);
 #endif
 }
 
@@ -561,11 +559,12 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 
             float tile_lo = fmaxf(lo0, lo1);
             float tile_hi = fmaxf(hi0, hi1);
-#pragma unroll
-            for (int o = 4; o < 32; o <<= 1) {
-                tile_lo = fmaxf(tile_lo, __shfl_xor_sync(0xffffffffu, tile_lo, o));
-                tile_hi = fmaxf(tile_hi, __shfl_xor_sync(0xffffffffu, tile_hi, o));
-            }
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<4>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<4>(tile_hi));
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<8>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<8>(tile_hi));
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<16>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<16>(tile_hi));
             if (active && g == 0) {
                 d_tile_hi[(size_t) tc * (size_t) n_tiles + (size_t) tile] = tile_hi;
                 if (tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + tc))) {
