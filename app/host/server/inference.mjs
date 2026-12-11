@@ -253,7 +253,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   engine?.beginReading(0, engine.variantId);
   const messages = [
     ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-    ...history.filter((m) => ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content })),
+    ...history.filter((m) => m && ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content })),
     { role: 'user', content:images.length?[{type:'text',text:message},...images.map(i=>({type:'image_url',image_url:{url:i.url}}))]:message },
   ];
 
@@ -307,10 +307,13 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
         }).catch(() => {});
       }, 900)
     : null;
+  metricsTicker?.unref?.();
 
+  let streamDone = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      if (done) streamDone = true;
       buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
@@ -326,7 +329,8 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
         } catch {
           continue;
         }
-        if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
+        if (!parsed || typeof parsed !== 'object') continue;
+        if (parsed.error) throw new Error(typeof parsed.error === 'string' ? parsed.error : (parsed.error.message ?? 'Inference failed.'));
         if(parsed.strata_mcp)onFrame({type:'native-tool',event:parsed.strata_mcp});
         if(parsed.timings)timings=parsed.timings;
         if(parsed.choices?.[0]?.finish_reason)finishReason=parsed.choices[0].finish_reason;
@@ -362,7 +366,10 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     streaming = false;
     if (metricsTicker) clearInterval(metricsTicker);
     stopListening();
-    reader.releaseLock();
+    if (!streamDone) {
+      try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* already closed */ }
+    }
+    try { reader.releaseLock(); } catch { /* already released */ }
   }
 
   signal?.throwIfAborted();
@@ -502,19 +509,19 @@ async function demoCompletion({ message, modelLabel, onFrame, signal, engine, ca
   for (const tool of wantsPreviewExamples(message) ? [] : proposeTools(message, candidates)) {
     onFrame({ type: 'tool', tool });
   }
-  await engine.beginReading(promptTokens, engine.variantId);
+  await engine?.beginReading(promptTokens, engine?.variantId);
 
   const step = Math.max(1, Math.round(promptTokens / 14));
   for (let done = 0; done <= promptTokens; done += step) {
     signal?.throwIfAborted();
-    engine.progressReading(Math.min(done, promptTokens));
+    engine?.progressReading(Math.min(done, promptTokens));
     await sleep(CHUNK_MS * 2);
   }
-  engine.progressReading(promptTokens);
+  engine?.progressReading(promptTokens);
   await sleep(220);
   signal?.throwIfAborted();
 
-  engine.beginGenerating();
+  engine?.beginGenerating();
   const chunks = tokenize(demoAnswer(message, variety));
   const started = Date.now();
   let emitted = 0;

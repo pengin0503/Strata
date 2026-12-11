@@ -110,7 +110,7 @@ export async function config() {
 
 export function predict(beginner, hw, v, expert = getStore().expert ?? {}) {
   const notes = [];
-  const ctx = CONTEXT_TOKENS[beginner.contextLength] ?? 32768;
+  const ctx = CONTEXT_TOKENS[String(beginner?.contextLength ?? '').toLowerCase()] ?? 32768;
 
   const speed = beginner.priority === 'speed' ? 'Larger prompt batches' : beginner.priority === 'quality' ? 'Lower randomness' : beginner.priority === 'coding' ? 'Focused sampling' : 'Balanced';
   let memory = 'Recommended';
@@ -127,7 +127,7 @@ export function predict(beginner, hw, v, expert = getStore().expert ?? {}) {
     memory = 'Much higher — long context dominates memory';
     notes.push('Longer context allocates a larger KV cache. Actual usage varies by architecture and cache format.');
   }
-  if (beginner.gpuIdle !== 'never') {
+  if (typeof beginner.gpuIdle === 'string' && beginner.gpuIdle !== 'never') {
     notes.push(`Freeing the GPU after ${beginner.gpuIdle.replace('m', ' minutes').replace('1h', 'an hour')} means the next prompt reloads the model.`);
   } else {
     notes.push('Keeping the model loaded avoids a model reload between requests. Prompt reading still takes time.');
