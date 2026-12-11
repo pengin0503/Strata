@@ -177,7 +177,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
 /// same arithmetic, the same order), only the stores are wider; the Turing build measured this kernel at 18% of the
 /// row's bandwidth.  (0.1.42's Q8_0 kernel below already writes coalesced and is left as it is.)
 template <int TYPE, typename T, bool VEC>
-__global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
+__global__ void __launch_bounds__(256) dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
                                int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= rows * groups_per_row) return;
@@ -271,7 +271,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
     }
 }
 template <int TYPE, typename T>
-__global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
+__global__ void __launch_bounds__(256) dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
                                     uint32_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;   // launch(): 4 * rows * groups_per_row < 2^31
     const uint32_t g = i >> 2, r = g / groups_per_row, gi = g - r * groups_per_row;
@@ -284,38 +284,68 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
-int g_dequant_wide = -1;   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
-bool dequant_wide_on() {
-    static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
-    if (g_dequant_wide >= 0) return g_dequant_wide != 0;
-    if (env >= 0) return env != 0;
+std::atomic<int> g_dequant_wide{-1};   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
 #if defined(__HIPCC__)
-    static const bool hip_wide = [] {
+bool hip_dequant_wide_env() {
+    static const bool on = [] {
         const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
         return v != nullptr && v[0] == '1';
     }();
-    if (hip_wide) return true;
+    return on;
+}
+#endif
+bool dequant_wide_on() {
+    static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    const int mode = g_dequant_wide.load(std::memory_order_acquire);
+    if (mode >= 0) return mode != 0;
+    if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
+    if (hip_dequant_wide_env()) return true;
 #endif
     // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40), sm_86 (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%,
     // bitwise) and sm_80 (CMP 170HX: a 3,259-token prompt 857 -> 792 ms of GPU time, prompts +4-7%, bitwise)
-    static int per_dev[64];
+    static std::atomic<int> per_dev[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    if (!per_dev[dev]) {
+    int st_d = per_dev[dev].load(std::memory_order_acquire);
+    if (st_d == 0) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
         // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had
-        per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
-                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ? 2 : 1;
+        st_d = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
+               (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ? 2 : 1;
+        per_dev[dev].store(st_d, std::memory_order_release);
     }
-    return per_dev[dev] == 2;
+    return st_d == 2;
+}
+bool dequant_vec_on() {
+#if defined(__HIPCC__)
+    if (hip_dequant_wide_env()) return true;
+#endif
+    static std::atomic<int> vec_dev[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int st_v = vec_dev[dev].load(std::memory_order_acquire);
+    if (st_v == 0) {
+        int cmaj = 0, cmin = 0;
+        bool ok = false;
+        if (cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            ok = strata::core::tc_sm75_enabled(cmaj, cmin);
+        } else {
+            (void) cudaGetLastError();
+        }
+        st_v = ok ? 2 : 1;
+        vec_dev[dev].store(st_v, std::memory_order_release);
+    }
+    return st_v == 2;
 }
 
 // Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
 template <typename T>
-__global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
+__global__ void __launch_bounds__(256) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
                                     int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t gpr = (uint32_t) groups_per_row;
@@ -338,7 +368,7 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
 }
 
 template <typename T, bool VEC_OUT>
-__global__ void dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
+__global__ void __launch_bounds__(256) dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
                                            int64_t row0, int64_t rows, int64_t cols, int64_t groups_per_row,
                                            int64_t ld, T* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -450,38 +480,8 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     }
     // sm_75 (and only cc 7.5) takes the vectorised-store form when every group's 32 outputs start on 16 bytes (an
     // aligned `out` and a row stride of whole 16-byte units); every other SM model keeps the plain kernel
-    static std::atomic<int> vec_dev[64]{};
     const bool aligned16 = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0;
-    bool vec = false;
-    if (aligned16) {
-        int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-            int st_v = vec_dev[dev].load(std::memory_order_acquire);
-            if (st_v == 0) {
-                int cmaj = 0, cmin = 0;
-                bool ok = false;
-#if defined(__HIPCC__)
-                static const bool hip_wide_vec = [] {
-                    const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
-                    return v != nullptr && v[0] == '1';
-                }();
-                if (hip_wide_vec) ok = true;
-#endif
-                if (!ok &&
-                    cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-                    ok = strata::core::tc_sm75_enabled(cmaj, cmin);
-                } else if (!ok) {
-                    (void) cudaGetLastError();
-                }
-                st_v = ok ? 2 : 1;
-                vec_dev[dev].store(st_v, std::memory_order_release);
-            }
-            vec = (st_v == 2);
-        } else {
-            (void) cudaGetLastError();
-        }
-    }
+    const bool vec = aligned16 && dequant_vec_on();
 #define STRATA_DQ(TY)                                                                                     \
     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);    \
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);       \
@@ -506,7 +506,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
 
 }  // namespace
 
-void dequant_set_wide(int mode) { g_dequant_wide = mode; }
+void dequant_set_wide(int mode) { g_dequant_wide.store(mode, std::memory_order_release); }
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
     int a, b;
