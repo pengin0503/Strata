@@ -118,6 +118,7 @@ struct MixMtpDrafter {
     const uint16_t* d_lora_A = nullptr;
     const uint16_t* d_lora_B = nullptr;
     uint16_t* d_lora_B_fr = nullptr;
+    size_t lora_b_fr_bytes = 0;
     float* d_lora_z = nullptr;
     int lora_rank = 0;
     float lora_eff_scale = 0.0f;
@@ -464,6 +465,16 @@ struct MixMtpDrafter {
         if (!d_A || !d_B || rank <= 0 || rank > 64 || eff_scale == 0.0f) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
+        if (d_lora_z) {
+            (void)hipFree(d_lora_z);
+            d_lora_z = nullptr;
+        }
+        if (d_lora_B_fr) {
+            (void)hipFree(d_lora_B_fr);
+            d_lora_B_fr = nullptr;
+            if (q4_lm_bytes >= lora_b_fr_bytes) q4_lm_bytes -= lora_b_fr_bytes;
+            lora_b_fr_bytes = 0;
+        }
         d_lora_A = d_A;
         d_lora_B = d_B;
         lora_rank = rank;
@@ -473,6 +484,7 @@ struct MixMtpDrafter {
             const size_t b_fr_bytes = static_cast<size_t>(frspec_rows) * static_cast<size_t>(rank) * sizeof(uint16_t);
             check(hipMalloc(&d_lora_B_fr, b_fr_bytes), "mtp d_lora_B_fr");
             strata::kernels::mix_gather_f16_rows_f32(d_B, d_fr_ids, d_lora_B_fr, frspec_rows, rank, stream);
+            lora_b_fr_bytes = b_fr_bytes;
             q4_lm_bytes += b_fr_bytes;
             check(hipStreamSynchronize(stream), "mtp lora gather sync");
         }
@@ -592,7 +604,8 @@ struct MixMtpDrafter {
     // commit_kv = true  : advances MTP KV + indexer state (prefill / refresh of kept rows).
     // commit_kv = false : speculative chain step (writes KV at pos0 without advancing indexer tail).
     // If want_next: runs final mixer + target lm_head on the last row and returns its greedy token.
-    int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
+    void enqueue_step_common(const float* d_R, const int32_t* host_toks, int n, int pos0,
+                             bool commit_kv, bool want_next, bool& out_nohead_force_sync) {
         if (emb_h2d_inflight) {
             check(hipEventSynchronize(ev_emb_h2d), "mtp wait prev emb h2d");
             emb_h2d_inflight = false;
@@ -607,6 +620,7 @@ struct MixMtpDrafter {
             const char* v = std::getenv("STRATA_MTP_NOHEAD_SYNC");
             return v && std::atoi(v) != 0;
         }();
+        out_nohead_force_sync = nohead_force_sync;
         if (!want_next && !nohead_force_sync && ev_emb_h2d) {
             check(hipEventRecord(ev_emb_h2d, stream), "mtp record emb h2d");
             emb_h2d_inflight = true;
@@ -707,6 +721,11 @@ struct MixMtpDrafter {
             }
         }
 
+    }
+
+    int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
+        bool nohead_force_sync = false;
+        enqueue_step_common(d_R, host_toks, n, pos0, commit_kv, want_next, nohead_force_sync);
         if (!want_next) {
             if (nohead_force_sync || !ev_emb_h2d) {
                 check(hipStreamSynchronize(stream), "mtp step sync");
@@ -718,10 +737,19 @@ struct MixMtpDrafter {
         return *h_arg_pinned;
     }
 
+    // Wave 19: Fused draft step + single logits D2H + single stream sync (eliminates argmax D2H + double sync).
+    void step_logits(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, float* h_logits_out) {
+        bool nohead_force_sync = false;
+        enqueue_step_common(d_R, host_toks, n, pos0, commit_kv, /*want_next=*/true, nohead_force_sync);
+        const int rows = logits_vocab_size();
+        check(hipMemcpyAsync(h_logits_out, d_lg, static_cast<size_t>(rows) * sizeof(float), hipMemcpyDeviceToHost, stream),
+              "mtp step_logits d2h");
+        check(hipStreamSynchronize(stream), "mtp step_logits sync");
+    }
+
     const float* last_stream() const { return d_Rsel; }
 
     // Wave 18 (Muse #8 SPEC_PROB): expose draft logits and FR-Spec ID map for probabilistic sampling.
-    const float* logits_dev() const noexcept { return d_lg; }
     int logits_vocab_size() const noexcept { return (use_frspec_48k && d_lm_q4 && d_fr_ids) ? frspec_rows : kV; }
     const int32_t* frspec_ids_host() const noexcept {
         return (use_frspec_48k && !h_fr_ids.empty()) ? h_fr_ids.data() : nullptr;
