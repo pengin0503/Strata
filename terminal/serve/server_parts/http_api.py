@@ -46,7 +46,8 @@ class Server(ThreadingHTTPServer):
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
-        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+        handler_cls = _wrap_lora_routes(RequestHandlerClass)
+        super().__init__(server_address, handler_cls, bind_and_activate)
 
     def server_bind(self):
         # http.server's own server_bind also asks socket.getfqdn(host) for a server_name nothing here reads; on a Mac whose reverse lookup
@@ -920,3 +921,183 @@ def apply_rx7800xt_autotune_request_overrides(req: dict, sampling: dict) -> dict
         if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
             out["temperature"] = max(0.0, min(2.0, float(raw_temp)))
     return out
+
+
+def handle_get_loras(engine) -> tuple[int, dict]:
+    """Handle ``GET /v1/loras`` for the active engine (empty list when none loaded; default OFF)."""
+    from serve.server_parts.engines import engine_list_loras
+
+    return 200, engine_list_loras(engine)
+
+
+def handle_post_lora_scale(engine, payload) -> tuple[int, dict]:
+    """Handle ``POST /v1/loras/scale`` accepting ``{"index": int, "scale": float}``."""
+    from serve.server_parts.engines import (
+        EngineDied,
+        engine_set_lora_scale,
+        is_mix_serve_engine,
+        validate_lora_scale_request,
+    )
+
+    if not isinstance(payload, dict):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "request body must be a JSON object",
+            }
+        }
+    if "index" not in payload or "scale" not in payload:
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "missing required field 'index' or 'scale'",
+            }
+        }
+    try:
+        idx, scale_f = validate_lora_scale_request(payload["index"], payload["scale"])
+    except ValueError as exc:
+        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+
+    supports_lora = engine is not None and (
+        (hasattr(engine, "set_lora_scale") and callable(engine.set_lora_scale))
+        or is_mix_serve_engine(engine)
+    )
+    if not supports_lora:
+        return 503, {
+            "error": {
+                "type": "server_error",
+                "message": "active engine does not support runtime LoRA scaling",
+            }
+        }
+
+    try:
+        updated = engine_set_lora_scale(engine, idx, scale_f)
+    except IndexError as exc:
+        return 404, {"error": {"type": "not_found_error", "message": str(exc)}}
+    except ValueError as exc:
+        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+    except (NotImplementedError, EngineDied, RuntimeError) as exc:
+        return 503, {"error": {"type": "server_error", "message": str(exc)}}
+
+    if isinstance(updated, dict):
+        return 200, updated
+    return 200, {"status": "ok", "index": idx, "scale": scale_f}
+
+
+def _send_lora_json(handler, code: int, obj: dict) -> None:
+    if hasattr(handler, "_json") and callable(handler._json):
+        handler._json(code, obj)
+        return
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]:
+    try:
+        if hasattr(handler, "_read_body") and callable(handler._read_body):
+            raw = handler._read_body()
+        else:
+            raw_len = handler.headers.get("Content-Length") if handler.headers else None
+            length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
+            raw = handler.rfile.read(length) if length > 0 else b""
+    except BadBody as exc:
+        return None, (
+            exc.status,
+            {"error": {"type": "invalid_request_error", "message": str(exc)}},
+        )
+    except (ValueError, OSError) as exc:
+        return None, (
+            400,
+            {"error": {"type": "invalid_request_error", "message": f"invalid request body: {exc}"}},
+        )
+    if not raw:
+        return None, (
+            400,
+            {"error": {"type": "invalid_request_error", "message": "empty JSON body"}},
+        )
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return None, (
+            400,
+            {"error": {"type": "invalid_request_error", "message": f"invalid JSON: {exc}"}},
+        )
+    return parsed, None
+
+
+def _wrap_lora_routes(handler_cls):
+    """Wrap a request handler class to expose ``GET /v1/loras`` and ``POST /v1/loras/scale``."""
+    if not isinstance(handler_cls, type) or getattr(handler_cls, "_strata_lora_routes_wrapped", False):
+        return handler_cls
+
+    class _LoraRouteHandler(handler_cls):
+        _strata_lora_routes_wrapped = True
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/v1/loras":
+                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
+                    if self._foreign_page(body=False):
+                        return
+                if hasattr(self, "_authorized") and callable(self._authorized):
+                    if not self._authorized():
+                        return
+                svc = getattr(self.server, "svc", None)
+                engine = getattr(svc, "engine", None) if svc is not None else getattr(self.server, "engine", None)
+                code, body = handle_get_loras(engine)
+                _send_lora_json(self, code, body)
+                return
+            parent_get = getattr(super(), "do_GET", None)
+            if callable(parent_get):
+                return parent_get()
+            _send_lora_json(self, 404, {"error": {"message": "not found"}})
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/v1/loras/scale":
+                if hasattr(self, "_authorized") and callable(self._authorized):
+                    if not self._authorized():
+                        return
+                if hasattr(self, "_foreign_page") and callable(self._foreign_page):
+                    if self._foreign_page():
+                        return
+                payload, err = _read_lora_json_body(self)
+                if err is not None:
+                    _send_lora_json(self, err[0], err[1])
+                    return
+                svc = getattr(self.server, "svc", None)
+                engine = getattr(svc, "engine", None) if svc is not None else getattr(self.server, "engine", None)
+                fifo = getattr(svc, "fifo", None) if svc is not None else None
+                if fifo is not None and hasattr(fifo, "acquire") and hasattr(fifo, "release"):
+                    wait_s = float(getattr(svc, "vram_wait_s", 30.0))
+                    if not fifo.acquire(timeout=wait_s):
+                        _send_lora_json(
+                            self,
+                            503,
+                            {
+                                "error": {
+                                    "type": "server_error",
+                                    "message": "a request is still running; try again when it has finished",
+                                }
+                            },
+                        )
+                        return
+                    try:
+                        code, body = handle_post_lora_scale(engine, payload)
+                    finally:
+                        fifo.release()
+                else:
+                    code, body = handle_post_lora_scale(engine, payload)
+                _send_lora_json(self, code, body)
+                return
+            parent_post = getattr(super(), "do_POST", None)
+            if callable(parent_post):
+                return parent_post()
+            _send_lora_json(self, 404, {"error": {"message": "not found"}})
+
+    _LoraRouteHandler.__name__ = handler_cls.__name__
+    return _LoraRouteHandler
