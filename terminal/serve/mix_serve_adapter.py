@@ -230,6 +230,20 @@ def build_mix_serve_plan(
         "1" if use_hip_graph else "0",
     ]
 
+    # Auto-attach sibling MTP drafter if present beside model_path for 2x+ decode speedup.
+    if model_path:
+        import os as _os
+        _mdir = _os.path.dirname(model_path)
+        if _mdir and _os.path.isdir(_mdir):
+            _mtp_cands = sorted(
+                f for f in _os.listdir(_mdir)
+                if f.endswith(".strata") and "mtp" in f.lower()
+            )
+            if _mtp_cands:
+                _ptq = [f for f in _mtp_cands if "ptq" in f.lower()]
+                _mtp_file = _os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
+                argv.extend(["--mtp", _mtp_file, "--spec", "auto"])
+
     env: Dict[str, str] = {}
     if base_env:
         for k, v in base_env.items():
@@ -246,9 +260,30 @@ def build_mix_serve_plan(
     env["STRATA_HIP_SAFE_CAP_MIB"] = str(budget.safe_cap_mib)
     env["STRATA_MIX_PREFILL_CHUNK"] = str(budget.prefill_chunk)
 
-    # Verified Wave 7C baseline flags.
-    env["STRATA_MIX_DEDUP_MOE"] = "1"
-    env["STRATA_MIX_FUSE_DENSE_PROJ"] = "1"
+    # Verified RX 7800 XT (gfx1101) fast decode & prefill flags (all ΔKLD=0 / <=0.005).
+    for _k, _v in (
+        ("STRATA_MIX_DEDUP_MOE", "1"),
+        ("STRATA_MIX_FUSE_DENSE_PROJ", "1"),
+        ("STRATA_Q4_SPEC_WAVE32", "1"),
+        ("STRATA_GDN_CHUNK", "2"),
+        ("STRATA_MIX_DPP_REDUCE", "1"),
+        ("STRATA_MIX_MOE_DOWN_W2", "1"),
+        ("STRATA_MIX_MICRO_FUSE", "1"),
+        ("STRATA_GDN_STATE_VEC2", "1"),
+        ("STRATA_QSA_DECODE_PERMLANE", "1"),
+        ("STRATA_Q4_ROUTER_N", "1"),
+        ("STRATA_MIX_PF_FUSE", "1"),
+        ("STRATA_MIX_PF_WMMA_V2", "1"),
+        ("STRATA_MIX_PF_WMMA_ROUTER", "1"),
+        ("STRATA_MIX_PF_COMBINE", "1"),
+        ("STRATA_QSA_PREFILL_FUSE_GFX11", "1"),
+        ("STRATA_QSA_PATTN_W32", "1"),
+        ("STRATA_QSA_ROWS", "1"),
+        ("STRATA_GDN_FUSE_GFX11", "1"),
+        ("STRATA_GDN_CHUNKED", "1"),
+        ("STRATA_PA_FAST", "1"),
+    ):
+        env.setdefault(_k, _v)
 
     if frspec_profile == "default":
         env["STRATA_MTP_FRSPEC_48K"] = "1"

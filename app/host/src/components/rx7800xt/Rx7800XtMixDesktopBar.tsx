@@ -204,12 +204,13 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: 8,
-        padding: "8px 10px",
-        borderRadius: 10,
-        border: "1px solid var(--border, rgba(148,163,184,0.28))",
-        background: "var(--surface-elevated, #18181b)",
-        color: "var(--text-primary, #f4f4f5)",
+        gap: 10,
+        padding: "12px 14px",
+        borderRadius: 14,
+        border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+        background: "var(--surface, #ffffff)",
+        color: "var(--ink, #111827)",
+        boxShadow: "0 12px 32px rgba(15, 23, 42, 0.12)",
         fontSize: 12,
       }}
     >
@@ -226,15 +227,15 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 aria-pressed={active}
                 onClick={() => handlePresetClick(id)}
                 style={{
-                  padding: "3px 8px",
-                  borderRadius: 6,
+                  padding: "4px 10px",
+                  borderRadius: 999,
                   border: active
-                    ? "1px solid var(--accent, #38bdf8)"
-                    : "1px solid transparent",
-                  background: active ? "rgba(56,189,248,0.16)" : "transparent",
-                  color: "inherit",
+                    ? "1px solid var(--accent, #2563eb)"
+                    : "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+                  background: active ? "var(--accent-soft, rgba(37, 99, 235, 0.10))" : "var(--bg-subtle, #f8fafc)",
+                  color: active ? "var(--accent, #1d4ed8)" : "inherit",
                   cursor: "pointer",
-                  fontWeight: active ? 600 : 400,
+                  fontWeight: active ? 600 : 500,
                 }}
               >
                 {item.labelJa}
@@ -252,7 +253,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               hasUserInteractedRef.current = true;
               setKvFormat(e.target.value as DesktopKvRequest);
             }}
-            style={{ fontSize: 12, padding: "2px 4px", borderRadius: 4 }}
+            style={{
+              fontSize: 12,
+              padding: "3px 8px",
+              borderRadius: 8,
+              border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
+              background: "var(--bg-subtle, #f8fafc)",
+              color: "inherit",
+            }}
           >
             {DESKTOP_KV_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
@@ -289,18 +297,19 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             type="range"
             aria-label="思考トークン上限"
             data-testid="rx7800xt-think-budget-slider"
-            min={DESKTOP_THINK_BUDGET_SLIDER.min}
+            min={0}
             max={DESKTOP_THINK_BUDGET_SLIDER.max}
             step={DESKTOP_THINK_BUDGET_SLIDER.step}
-            value={config.thinkBudget}
+            value={thinkBudget === 0 ? 0 : config.thinkBudget}
             onChange={(e) => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(clampThinkBudget(Number(e.target.value)));
+              const v = Number(e.target.value);
+              setThinkBudget(v <= 0 ? 0 : clampThinkBudget(v));
             }}
             style={{ width: 120 }}
           />
-          <span style={{ minWidth: 54, fontVariantNumeric: "tabular-nums" }}>
-            {config.thinkBudget} tok
+          <span style={{ minWidth: 58, fontVariantNumeric: "tabular-nums" }}>
+            {thinkBudget === 0 ? "上限なし" : `${config.thinkBudget} tok`}
           </span>
         </label>
 
@@ -310,9 +319,17 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-extend-think-step"
             onClick={() => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(extendThinkingBudget(config.thinkBudget, "step"));
+              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : config.thinkBudget, "step"));
             }}
-            style={{ padding: "2px 6px", borderRadius: 5, fontSize: 11, cursor: "pointer" }}
+            style={{
+              padding: "3px 8px",
+              borderRadius: 999,
+              border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
+              background: "var(--bg-subtle, #f8fafc)",
+              color: "inherit",
+              fontSize: 11,
+              cursor: "pointer",
+            }}
           >
             +512
           </button>
@@ -321,9 +338,17 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-extend-think-double"
             onClick={() => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(extendThinkingBudget(config.thinkBudget, "double"));
+              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : config.thinkBudget, "double"));
             }}
-            style={{ padding: "2px 6px", borderRadius: 5, fontSize: 11, cursor: "pointer" }}
+            style={{
+              padding: "3px 8px",
+              borderRadius: 999,
+              border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
+              background: "var(--bg-subtle, #f8fafc)",
+              color: "inherit",
+              fontSize: 11,
+              cursor: "pointer",
+            }}
           >
             2倍
           </button>
@@ -385,7 +410,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           title={`ピーク予測 ${config.budget.estimatedPeakMib} / ${config.budget.safeCeilingMib} MiB (上限 ${config.budget.safeCapMib} MiB, MTP: ${config.mtpMode})${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
           style={{ opacity: 0.85, marginLeft: "auto" }}
         >
-          {config.summaryBadgeJa}
+          {thinkBudget === 0
+            ? config.summaryBadgeJa.replace(/思考:\d+/, "思考:上限なし")
+            : config.summaryBadgeJa}
         </span>
       </div>
 
