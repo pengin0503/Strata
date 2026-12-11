@@ -494,7 +494,7 @@ moe_batched_down_combine_batch_kernel(
         if (tid < kDownChunk) {
             total = fmaf(tw[slot], val, total);
         }
-        __syncthreads();
+        if (slot + 1 < top_k) __syncthreads();
     }
 
     if (tid < kDownChunk) {
@@ -733,23 +733,14 @@ mix_hc_up_mix_bf16_batch_kernel(
     float* __restrict__ x_out,
     int hc,
     int D) {
-    // Process 4 consecutive d columns per block -> 4x fewer s_t LDS loads & barriers + 4-way w_up MLP!
-    __shared__ float s_t[T][256];
-    __shared__ float s_acc[4][T][4];  // [k][t][warp]
+    // Process 4 consecutive d columns per block; read t_in (<=5 KiB, L0/L1-resident) directly
+    // to eliminate 4-way s_t LDS bank conflicts & barrier, and pad s_acc inner dim to 5 (conflict-free).
+    __shared__ float s_acc[4][T][5];  // [k][t][warp], padded to avoid 2-3-way bank conflicts
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int d0 = static_cast<int>(blockIdx.x) * 4;
     const int HD = hc * D;
-
-    if (tid < 64) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            reinterpret_cast<float4*>(s_t[t])[tid] =
-                reinterpret_cast<const float4*>(t_in + static_cast<size_t>(t) * 256u)[tid];
-        }
-    }
-    __syncthreads();
 
     if (warp < hc) {
         const size_t row0 = static_cast<size_t>(warp) * D + d0;
@@ -763,8 +754,9 @@ mix_hc_up_mix_bf16_batch_kernel(
         float4 xa[T], xb[T];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            xa[t] = reinterpret_cast<const float4*>(s_t[t])[lane * 2];
-            xb[t] = reinterpret_cast<const float4*>(s_t[t])[lane * 2 + 1];
+            const float4* t4 = reinterpret_cast<const float4*>(t_in + static_cast<size_t>(t) * 256u);
+            xa[t] = t4[lane * 2];
+            xb[t] = t4[lane * 2 + 1];
         }
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
