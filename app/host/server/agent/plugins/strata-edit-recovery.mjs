@@ -31,9 +31,12 @@ function extractReadPath(data, message) {
 /** Look for a real Edit conflict or a later successful Read in this session.
  * Match the resolved path reported by the filesystem, even after a cwd change. */
 function needsRead(log, target) {
+  if (!Array.isArray(log)) return false;
   const outcomes = new Map();
   for (let i = log.length - 1; i >= 0; i--) {
-    const { type, data } = log[i];
+    const entry = log[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const { type, data } = entry;
     if (type === 'tool/result') {
       const message = data?.message;
       const id = message?.toolCallId;
@@ -56,7 +59,7 @@ export function apply(ctx) {
   ctx.on('tools/pre-execute', (exec, next) => {
     const session = exec.agent?.session;
     const file = exec.arguments?.file_path;
-    if (!session || !['edit', 'write'].includes(exec.name) || typeof file !== 'string' || !file.trim() || exec.signal.aborted) return next();
+    if (!session || !['edit', 'write'].includes(exec.name) || typeof file !== 'string' || !file.trim() || exec.signal?.aborted) return next();
     const target = pathKey(resolve(ctx.workingDirectory.get(session), file));
     if (!needsRead(session.log, target)) return next();
     return { kind: 'deny', reason: 'A previous edit could not find its original text. ' + guidance };
@@ -64,8 +67,9 @@ export function apply(ctx) {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next();
-    if (decision.kind !== 'accept' || exec.name !== 'edit' || !result.isError || exec.signal.aborted
-      || !missingText.test(result.error?.message)) return decision;
-    return { ...decision, content: [...(decision.content ?? result.content), { type: 'text', text: guidance }] };
+    if (decision.kind !== 'accept' || exec.name !== 'edit' || !result?.isError || exec.signal?.aborted
+      || !missingText.test(result.error?.message ?? '')) return decision;
+    const baseContent = Array.isArray(decision.content) ? decision.content : Array.isArray(result.content) ? result.content : [];
+    return { ...decision, content: [...baseContent, { type: 'text', text: guidance }] };
   });
 }

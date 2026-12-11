@@ -321,8 +321,8 @@ export const WEB_REFUSAL = 'The person did not allow web access, so nothing was 
  * @param {{provider?: string}} [options] provider is the search service's name as the person knows it
  */
 export function webDecision(exec, options = {}) {
-  const tool = String(exec.name ?? '');
-  const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const tool = String(exec?.name ?? '');
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
   if (tool === 'web_search') {
     const queries = Array.isArray(args.queries) ? args.queries : [args.query ?? args.q];
     const words = clip(queries.filter(q => typeof q === 'string' && q.trim()).join('; '), 160);
@@ -338,8 +338,8 @@ export function webDecision(exec, options = {}) {
  * @returns {{kind:'ask', reason:string, web?:true}|null}
  */
 export function manualDecision(exec, options = {}) {
-  const tool = String(exec.name ?? '');
-  const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const tool = String(exec?.name ?? '');
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
   if (WEB_TOOLS.has(tool)) return webDecision(exec, options);
   if (READ_ONLY_TOOLS.has(tool)) return null;
   if (SHELL_TOOLS.has(tool)) {
@@ -388,7 +388,7 @@ function visualBrowserDecision(name, args) {
  * @returns {{kind:'deny', reason:string}|null}
  */
 export function planDecision(exec) {
-  const tool = String(exec.name ?? '');
+  const tool = String(exec?.name ?? '');
   if (!tool.startsWith('mcp__') || tool.startsWith(LOOK_ONLY_SERVER)) return null;
   if (tool.startsWith(MEMORY_SERVER) && MEMORY_LOOKING.has(tool.slice(MEMORY_SERVER.length))) return null;
   if (tool.startsWith(VISUAL_BROWSER_SERVER) && VISUAL_BROWSER_LOOKING.has(tool.slice(VISUAL_BROWSER_SERVER.length))) return null;
@@ -425,7 +425,7 @@ export function blockedFolderIn(exec, blocked = []) {
         let at = t.indexOf(form);
         while (at >= 0) {
           const before = at === 0 ? '' : t[at - 1], after = t[at + form.length] ?? '';
-          if (!/[a-z0-9_]/.test(before) && (after === '' || /[/\s"'`;,|)>]/.test(after))) return folder.shown ?? form;
+          if (!/[a-z0-9_]/.test(before) && (after === '' || form.endsWith('/') || /[/\s"'`;,|)&>}]/.test(after))) return folder.shown ?? form;
           at = t.indexOf(form, at + 1);
         }
       }
@@ -467,7 +467,7 @@ export function apply(ctx, config = {}) {
       question.then(forget, forget);
     }
     const outcome = await question;
-    if (outcome === 'allowed-once') { webAllowed.add(chat); return null; }
+    if (outcome === 'allowed-once') { webAllowed.add(chat); if (webAllowed.size > 512) webAllowed.delete(webAllowed.values().next().value); return null; }
     if (outcome === 'cancelled') return { kind: 'cancel' };
     return { kind: 'deny', reason: WEB_REFUSAL };
   }
