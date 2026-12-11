@@ -119,7 +119,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 }
 
 namespace {
-__global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
+__global__ void __launch_bounds__(32) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
                                   const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
     const int t = blockIdx.y;
     const int64_t b = blockIdx.x;
@@ -378,13 +378,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         int dev = 0;
-        cudaDeviceProp p;
-        const bool ok = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
-        const bool g12 = ok && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        const IqDevProps* dp = (cudaGetDevice(&dev) == cudaSuccess) ? iq_dev_props(dev) : nullptr;
+        const bool g12 = dp != nullptr && strata::kernels::gfx_arch_is_gfx12(dp->gcn_arch);
 #if defined(_WIN32)
         // round 0215 (Strix Halo, Windows gfx1151, UD-Q4_K_XL, DFlash2 serve, 16 request pairs): window time -4.0 % (16 of 16 pairs faster,
         // mean x1.040, range x1.020-1.056, the same window and token count in every pair); STRATA_EXPERT_V2K=0 turns it off
-        const bool strix = ok && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName);
+        const bool strix = dp != nullptr && strata::kernels::gfx_arch_is_gfx1151(dp->gcn_arch);
 #else
         const bool strix = false;
 #endif
