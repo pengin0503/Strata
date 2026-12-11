@@ -108,7 +108,8 @@ public:
         const size_t start = (repeat_last_n > 0 && history.size() > static_cast<size_t>(repeat_last_n))
                                  ? (history.size() - static_cast<size_t>(repeat_last_n))
                                  : 0;
-        std::vector<int32_t> seen;
+        thread_local std::vector<int32_t> seen;
+        seen.clear();
         seen.reserve(history.size() - start);
         for (size_t i = start; i < history.size(); ++i) {
             const int32_t tid = history[i];
@@ -284,11 +285,11 @@ public:
             config.dry_multiplier > 0.0f && std::isfinite(config.dry_base) &&
             config.dry_base > 0.0f;
 
-        std::vector<float> logits_copy;
+        thread_local std::vector<float> logits_copy;
         const float* logits_ptr = raw_logits.data();
         const size_t vocab_size = raw_logits.size();
         if (need_repeat || need_dry) {
-            logits_copy = raw_logits;
+            logits_copy.assign(raw_logits.begin(), raw_logits.end());
             if (need_repeat) {
                 apply_repeat_penalty(logits_copy, history, config.repeat_penalty, config.repeat_last_n);
             }
@@ -369,7 +370,8 @@ public:
 
         // Temperature-scaled numerically stable softmax.
         const double max_logit = static_cast<double>(candidates[0].logit);
-        std::vector<double> probs_d(candidates.size(), 0.0);
+        thread_local std::vector<double> probs_d;
+        probs_d.assign(candidates.size(), 0.0);
 
         if (std::isinf(max_logit) && max_logit > 0.0) {
             // One or more +Inf logits: assign uniform mass across all +Inf ties.
