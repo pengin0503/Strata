@@ -28,10 +28,16 @@ export const inject = ['tokenMeter', 'llm'];
 
 /** Real prompt measurements per session: { real, estimated } for the last answer the model server reported. */
 const samples = new WeakMap();
+const MAX_SESSION_ENTRIES = 256;
 const bySessionId = new Map();
 const wrapped = new WeakSet();
 /** Densities that made a summary request fail on this server, per session id (the next request starts from a more careful one). */
 const careful = new Map();
+const setBounded = (map, key, value) => {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_SESSION_ENTRIES) map.delete(map.keys().next().value);
+};
 
 /** Give a new model the visible transcript and tool evidence. Native reasoning
  * remains on disk and is replayed verbatim only to the same provider and model. */
@@ -39,10 +45,11 @@ export function projectForeignReasoning(options) {
   if (!options?.provider || !options.model || !Array.isArray(options.messages)) return options;
   let changed = false;
   const messages = options.messages.flatMap(message => {
+    if (!message || typeof message !== 'object' || !Array.isArray(message.content)) return [message];
     const source = message.source;
     if (message.role !== 'assistant' || !source?.provider || !source.model
         || (source.provider === options.provider && source.model === options.model)) return [message];
-    const content = message.content.filter(block => block.type !== 'reasoning');
+    const content = message.content.filter(block => block?.type !== 'reasoning');
     if (content.length === message.content.length && source.replayState === undefined) return [message];
     changed = true;
     const { replayState: _native, ...neutral } = source;
@@ -98,7 +105,7 @@ export function apply(ctx, config = {}) {
         if (!(estimated > 0)) return;
         const sample = { real, estimated };
         samples.set(session, sample);
-        if (session.id) bySessionId.set(String(session.id), sample);
+        if (session.id) setBounded(bySessionId, String(session.id), sample);
       } catch (e) { log('warn', `could not record a measurement: ${e.message}`); }
     });
   }
@@ -232,7 +239,7 @@ export function apply(ctx, config = {}) {
       const first = await drain(original.call(this, options));
       if (!refusedForSize(first.finish)) { for (const chunk of first.chunks) yield chunk; return; }
       density = Math.min(MAX_DENSITY, density * 1.6);
-      careful.set(key, density);
+      if (key) setBounded(careful, key, density);
       log('warn', 'the summary request did not fit the window; asking in pieces');
     }
     // In pieces. The instruction is the last message; the system prompt, when there is one, the first.
@@ -265,7 +272,7 @@ export function apply(ctx, config = {}) {
       }
       if (!failed || attempt >= 3) throw Object.assign(new Error(failed?.failure?.message ?? 'the summary request does not fit the window'), { code: 'CONTEXT_WINDOW_EXCEEDED' });
       density = Math.min(MAX_DENSITY, density * 1.6);
-      careful.set(key, density);
+      if (key) setBounded(careful, key, density);
       budget = Math.max(1024, budget / 2);
       log('warn', `a piece did not fit; asking again with pieces of about ${Math.round(budget)} tokens`);
     }

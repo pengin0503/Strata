@@ -49,7 +49,9 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
   // A long tool run may fill the tail without a new human instruction or
   // checklist. Look those up in the full log without replaying tool payloads.
   for (let index = log.length - 1; index >= 0; index--) {
-    const { type, data = {}, seq, time } = log[index];
+    const entry = log[index];
+    if (!entry || typeof entry !== 'object') continue;
+    const { type, data = {}, seq, time } = entry;
     if (type === 'user/message' && requests.length < 2 && human(data)) {
       const text = clip(firstText(data), 360);
       if (text) requests.unshift({ text, at: at(time), seq });
@@ -64,6 +66,7 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
   const inProgress = items.filter(item => item?.status === 'in_progress');
   const openTasks = [...inProgress, ...items.filter(item => item?.status === 'pending')].slice(0, 4);
   for (const event of log.slice(-HISTORY_EVENTS)) {
+    if (!event || typeof event !== 'object') continue;
     const data = event.data ?? {};
     switch (event.type) {
       case 'tool/call': {
@@ -152,7 +155,7 @@ export function detectExternalChanges(log) {
   if (!Array.isArray(log)) return [];
   const seen = new Map();
   for (const event of log.slice(-HISTORY_EVENTS)) {
-    if (event.type !== 'tool/result') continue;
+    if (!event || event.type !== 'tool/result') continue;
     const data = event.data ?? {};
     if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
     const observed = extractObservedFile(data);
@@ -191,7 +194,7 @@ export function apply(ctx) {
     const decision = await next();
     // Only attach memory to a turn the user is already starting. A memory note
     // never wakes the agent or starts a new model request at the end of a turn.
-    if (decision.kind !== 'enter' || signal.aborted || step !== 1) return decision;
+    if (decision.kind !== 'enter' || signal?.aborted || step !== 1) return decision;
     const directions = decision.messages.filter(human);
     if (!directions.length) return decision;
     const session = agent.session;
