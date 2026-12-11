@@ -20,6 +20,24 @@ export type DesktopLoraStackPresetId =
   | "ja_fix_omp_coding_max"
   | "ja_fix_omp_all_alpha";
 export type ExtendThinkingMode = "step" | "double";
+export type DesktopLoraMergeMethod = "additive" | "ties" | "dare" | "orthogonal";
+export type DesktopLoraOutDtype = "f16" | "q8_0";
+export type DesktopLoraRoleId =
+  | "japanese_fix"
+  | "omp_v3"
+  | "swiftfly"
+  | "stem_rft_v4"
+  | "cot_compress"
+  | "pi_lora"
+  | "uncensored";
+export type DesktopLoraTaskRouteId =
+  | "vision"
+  | "coding"
+  | "math_stem"
+  | "japanese_chat"
+  | "uncensored_creative"
+  | "fast_reasoning"
+  | "full_synergy";
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -75,6 +93,60 @@ export interface LoraScaleApiRequest {
   };
 }
 
+export interface DesktopLoraTaskRoute {
+  readonly id: DesktopLoraTaskRouteId;
+  readonly labelJa: string;
+  readonly labelEn: string;
+  readonly descriptionJa: string;
+  readonly recommendedMethod: DesktopLoraMergeMethod;
+  readonly scales: Readonly<Record<DesktopLoraRoleId, number>>;
+  readonly entries: readonly Readonly<DesktopMixLoraEntry>[];
+}
+
+export interface DesktopLoraSynergyScore {
+  activeCount: number;
+  totalAdapters: number;
+  osProfile: DesktopOsProfileId;
+  safeCapMib: number;
+  loraVramMib: number;
+  q8_0VramMib: number;
+  q8_0SavingsMib: number;
+  q8_0SavingsPct: number;
+  fusedKernelGain: number;
+  multiplicativeSynergyIndex: number;
+  vramHeadroomMib: number;
+  effectiveScaleSum: number;
+  synergyScore: number;
+  interferenceRisk: number;
+  recommendedMethod: DesktopLoraMergeMethod;
+  recommendedOutDtype: DesktopLoraOutDtype;
+  fitsVram: boolean;
+  warnings: string[];
+}
+
+export interface LoraRouteApiRequest {
+  method: "POST";
+  path: "/v1/loras/route";
+  body: {
+    task_intent: DesktopLoraTaskRouteId;
+    has_images: boolean;
+    recommended_method: DesktopLoraMergeMethod;
+    scales: Record<DesktopLoraRoleId, number>;
+    loras: Array<{ path: string; scale: number }>;
+  };
+}
+
+export interface LoraMergeCliCommand {
+  script: string;
+  argv: string[];
+  command: string;
+  method: DesktopLoraMergeMethod;
+  outPath: string;
+  outDtype: DesktopLoraOutDtype;
+  svdEnergy: number | null;
+  inputCount: number;
+}
+
 export interface DesktopMixLoraValidationResult {
   valid: boolean;
   warnings: string[];
@@ -87,6 +159,8 @@ export interface DesktopMixUiPrefs {
   temperature?: number;
   kvFormat: DesktopKvRequest;
   loras?: DesktopMixLoraEntry[];
+  loraAutoRoute: boolean;
+  loraMergeMethod: DesktopLoraMergeMethod;
 }
 
 export interface ThinkingSpeedSummary {
@@ -145,6 +219,11 @@ export const DESKTOP_LORA_PRESETS: Readonly<Record<DesktopLoraPresetId, DesktopL
 export const DESKTOP_LORA_STACK_PRESETS: Readonly<
   Record<DesktopLoraStackPresetId, DesktopLoraStackPreset>
 >;
+export const DESKTOP_LORA_MERGE_METHODS: readonly DesktopLoraMergeMethod[];
+export const DESKTOP_LORA_OUT_DTYPES: readonly DesktopLoraOutDtype[];
+export const DESKTOP_LORA_TASK_ROUTES: Readonly<
+  Record<DesktopLoraTaskRouteId, DesktopLoraTaskRoute>
+>;
 export const LAST_LOADED_MODEL_STORAGE_KEY: string;
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY: string;
 export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMixPreset>>;
@@ -159,6 +238,23 @@ export function validateDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraE
 export function formatDesktopMixLorasEnv(loras?: readonly Partial<DesktopMixLoraEntry>[]): string;
 export function formatDesktopMixCliFlags(loras?: readonly Partial<DesktopMixLoraEntry>[]): string[];
 export function buildLoraScaleApiRequest(index: number, scale: number): LoraScaleApiRequest;
+export function computeDesktopLoraSynergyScore(
+  loras?: readonly Partial<DesktopMixLoraEntry>[],
+  osProfile?: string
+): DesktopLoraSynergyScore;
+export function buildLoraRouteApiRequest(
+  taskIntent?: string,
+  hasImages?: boolean
+): LoraRouteApiRequest;
+export function buildLoraMergeCliCommand(
+  loras: readonly Partial<DesktopMixLoraEntry>[],
+  opts?: {
+    method?: DesktopLoraMergeMethod;
+    outPath?: string;
+    outDtype?: DesktopLoraOutDtype;
+    svdEnergy?: number;
+  }
+): LoraMergeCliCommand;
 
 export function saveLastLoadedModel(
   model: { path: string; name?: string; plePath?: string | null; format?: string; loadedAt?: string },

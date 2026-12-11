@@ -163,6 +163,169 @@ export const DESKTOP_LORA_STACK_PRESETS = Object.freeze({
   }),
 });
 
+export const DESKTOP_LORA_MERGE_METHODS = Object.freeze([
+  "additive",
+  "ties",
+  "dare",
+  "orthogonal",
+]);
+
+export const DESKTOP_LORA_OUT_DTYPES = Object.freeze([
+  "f16",
+  "q8_0",
+]);
+
+function makeTaskRoute(id, labelJa, labelEn, descriptionJa, recommendedMethod, roleScales) {
+  const roleToPreset = {
+    japanese_fix: DESKTOP_LORA_PRESETS.japanese_fix,
+    omp_v3: DESKTOP_LORA_PRESETS.omp_v3,
+    swiftfly: DESKTOP_LORA_PRESETS.swiftfly_2_0,
+    stem_rft_v4: DESKTOP_LORA_PRESETS.stem_rft_v4,
+    cot_compress: DESKTOP_LORA_PRESETS.cot_compress_rft,
+    pi_lora: DESKTOP_LORA_PRESETS.pi_coding_070,
+    uncensored: DESKTOP_LORA_PRESETS.uncensored_r2,
+  };
+  const entries = Object.freeze(
+    Object.entries(roleScales)
+      .filter(([, scale]) => scale > 0)
+      .map(([role, scale]) => {
+        const preset = roleToPreset[role];
+        return Object.freeze({
+          path: preset.defaultFilename,
+          scale,
+          enabled: true,
+          label: preset.labelJa,
+          estimatedVramMib: preset.estimatedVramMib,
+        });
+      })
+  );
+  return Object.freeze({
+    id,
+    labelJa,
+    labelEn,
+    descriptionJa,
+    recommendedMethod,
+    scales: Object.freeze({ ...roleScales }),
+    entries,
+  });
+}
+
+// Parity with TASK_LORA_ROUTE_PROFILES in terminal/serve/mix_serve_adapter.py
+export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
+  vision: makeTaskRoute(
+    "vision",
+    "画像・マルチモーダル",
+    "Vision / Multimodal",
+    "視覚エンコーダとの干渉を抑えたマルチモーダル向け安全構成",
+    "orthogonal",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.6,
+      swiftfly: 0.5,
+      stem_rft_v4: 0.0,
+      cot_compress: 0.3,
+      pi_lora: 0.0,
+      uncensored: 0.0,
+    }
+  ),
+  coding: makeTaskRoute(
+    "coding",
+    "コード生成・デバッグ",
+    "Coding",
+    "Pi Coding LoRAとomp-v3/Swiftflyを直交合成する開発向け構成",
+    "orthogonal",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.7,
+      swiftfly: 0.6,
+      stem_rft_v4: 0.5,
+      cot_compress: 0.5,
+      pi_lora: 0.8,
+      uncensored: 0.2,
+    }
+  ),
+  math_stem: makeTaskRoute(
+    "math_stem",
+    "STEM・数学・科学推論",
+    "Math / STEM",
+    "STEM RFT v4とCoT圧縮を中心に数理推論を強化する構成",
+    "orthogonal",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.7,
+      swiftfly: 0.7,
+      stem_rft_v4: 1.0,
+      cot_compress: 0.6,
+      pi_lora: 0.4,
+      uncensored: 0.0,
+    }
+  ),
+  japanese_chat: makeTaskRoute(
+    "japanese_chat",
+    "日本語チャット",
+    "Japanese Chat",
+    "日本語出力品質と指示追従を重視した日常会話構成",
+    "orthogonal",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.8,
+      swiftfly: 0.5,
+      stem_rft_v4: 0.2,
+      cot_compress: 0.4,
+      pi_lora: 0.0,
+      uncensored: 0.3,
+    }
+  ),
+  uncensored_creative: makeTaskRoute(
+    "uncensored_creative",
+    "創作・制約緩和ライティング",
+    "Uncensored Creative",
+    "日本語FixとUncensored r2を協調適用する創作向け構成",
+    "ties",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.6,
+      swiftfly: 0.4,
+      stem_rft_v4: 0.0,
+      cot_compress: 0.2,
+      pi_lora: 0.0,
+      uncensored: 1.0,
+    }
+  ),
+  fast_reasoning: makeTaskRoute(
+    "fast_reasoning",
+    "高速・圧縮推論",
+    "Fast Reasoning",
+    "CoT圧縮とSwiftfly 2.0を優先し高速推論を行う構成",
+    "orthogonal",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.7,
+      swiftfly: 0.8,
+      stem_rft_v4: 0.6,
+      cot_compress: 1.0,
+      pi_lora: 0.3,
+      uncensored: 0.0,
+    }
+  ),
+  full_synergy: makeTaskRoute(
+    "full_synergy",
+    "全載せシナジー構成",
+    "Full Synergy",
+    "全7種のLoRAをバランス良く統合適用するフルスタック構成",
+    "orthogonal",
+    {
+      japanese_fix: 1.0,
+      omp_v3: 0.6,
+      swiftfly: 0.5,
+      stem_rft_v4: 0.5,
+      cot_compress: 0.5,
+      pi_lora: 0.4,
+      uncensored: 0.35,
+    }
+  ),
+});
+
 export const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY = "strata.rx7800xt.mixUiPrefs.v1";
 
@@ -404,6 +567,238 @@ export function buildLoraScaleApiRequest(index, scale) {
   };
 }
 
+function shellQuoteArg(arg) {
+  const str = String(arg);
+  if (/^[A-Za-z0-9_./:@=-]+$/.test(str)) {
+    return str;
+  }
+  return `"${str.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+function classifyLoraRole(path) {
+  const lower = String(path || "").toLowerCase();
+  if (lower.includes("japanese-fix") || lower.includes("heretic")) return "japanese_fix";
+  if (lower.includes("uncensored-lora") || lower.includes("uncensored_lora")) return "uncensored_r2";
+  if (lower.includes("omp-v3")) return "omp_v3";
+  if (lower.includes("swiftfly")) return "swiftfly_2_0";
+  if (lower.includes("stem_rft") || lower.includes("stem-rft")) return "stem_rft_v4";
+  if (lower.includes("cot_compress") || lower.includes("cot-compress")) return "cot_compress_rft";
+  if (lower.includes("pi-lora") || lower.includes("pi_lora")) return "pi_coding_070";
+  return "custom";
+}
+
+export function computeDesktopLoraSynergyScore(loras, osProfile = "ubuntu_2404_display") {
+  const resolvedOs =
+    osProfile && Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)
+      ? osProfile
+      : "windows_11_wddm";
+  const safeCapMib = resolveDesktopSafeCapMib(resolvedOs);
+
+  const normalized = normalizeDesktopMixLoras(loras).filter(
+    (item) => item.enabled && item.path.length > 0
+  );
+  const active = normalized.filter((item) => item.scale > 0);
+  const activeCount = active.length;
+
+  const loraVramMib = estimateDesktopLorasVramMib(active);
+  const q8_0VramMib = loraVramMib > 0 ? Number((loraVramMib * 0.54).toFixed(2)) : 0;
+  const q8_0SavingsMib = Number((loraVramMib - q8_0VramMib).toFixed(2));
+  const q8_0SavingsPct = loraVramMib > 0 ? Number(((q8_0SavingsMib / loraVramMib) * 100.0).toFixed(2)) : 0;
+
+  const fusedKernelGain =
+    activeCount > 1 ? Number((1.0 + 0.08 * (activeCount - 1)).toFixed(4)) : 1.0;
+
+  let multiplicativeSynergyIndex = 1.0;
+  if (activeCount > 0) {
+    let mult = 1.0;
+    for (const sp of active) {
+      mult *= 1.0 + 0.15 * Math.min(Math.max(sp.scale, 0.0), 1.5);
+    }
+    mult *= 1.0 + 0.05 * Math.max(0, activeCount - 1);
+    multiplicativeSynergyIndex = Number(mult.toFixed(4));
+  }
+
+  const baseResidentMib = MIX_S_BASE_WEIGHTS_MIB + MIX_S_RUNTIME_FIXED_MIB + loraVramMib;
+  const vramHeadroomMib = Number((safeCapMib - baseResidentMib).toFixed(2));
+  const fitsVram = vramHeadroomMib >= PEAK_VRAM_SAFETY_MARGIN_MIB;
+
+  if (activeCount === 0) {
+    return {
+      activeCount: 0,
+      totalAdapters: normalized.length,
+      osProfile: resolvedOs,
+      safeCapMib,
+      loraVramMib: 0,
+      q8_0VramMib: 0,
+      q8_0SavingsMib: 0,
+      q8_0SavingsPct: 0,
+      fusedKernelGain: 1.0,
+      multiplicativeSynergyIndex: 1.0,
+      vramHeadroomMib,
+      effectiveScaleSum: 0,
+      synergyScore: 1,
+      interferenceRisk: 0,
+      recommendedMethod: "additive",
+      recommendedOutDtype: "f16",
+      fitsVram,
+      warnings: [],
+    };
+  }
+
+  const effectiveScaleSum = Number(
+    active.reduce((acc, item) => acc + item.scale, 0).toFixed(4)
+  );
+  const roles = active.map((item) => classifyLoraRole(item.path));
+  const warnings = [];
+
+  let retention = 1.0;
+  if (activeCount > 1) {
+    retention *= Math.pow(0.95, activeCount - 1);
+  }
+  if (roles.includes("japanese_fix") && roles.includes("uncensored_r2")) {
+    retention *= 0.88;
+    warnings.push("Japanese-Fix (Heretic) and Uncensored-r2 share alignment directions; orthogonal or TIES merge recommended.");
+  }
+  if (roles.includes("omp_v3") && roles.includes("swiftfly_2_0")) {
+    retention *= 0.94;
+  }
+  if (effectiveScaleSum > 2.5) {
+    const excess = effectiveScaleSum - 2.5;
+    retention *= Math.max(0.55, 1.0 - excess * 0.12);
+    warnings.push(`High cumulative LoRA scale (${effectiveScaleSum.toFixed(2)}); consider scaling down or orthogonal projection.`);
+  }
+  if (!fitsVram) {
+    retention *= 0.75;
+    warnings.push(
+      `LoRA VRAM (${loraVramMib} MiB) exceeds ${resolvedOs} safety margin (${vramHeadroomMib.toFixed(0)} MiB headroom); use --out-dtype q8_0.`
+    );
+  }
+
+  const synergyScore = Number(Math.max(0, Math.min(1, retention)).toFixed(4));
+  const interferenceRisk = Number((1 - synergyScore).toFixed(4));
+
+  let recommendedMethod = "additive";
+  if (activeCount >= 2) {
+    recommendedMethod = activeCount >= 5 && synergyScore < 0.65 ? "ties" : "orthogonal";
+  }
+  const recommendedOutDtype = !fitsVram || loraVramMib >= 256 ? "q8_0" : "f16";
+
+  return {
+    activeCount,
+    totalAdapters: normalized.length,
+    osProfile: resolvedOs,
+    safeCapMib,
+    loraVramMib,
+    q8_0VramMib,
+    q8_0SavingsMib,
+    q8_0SavingsPct,
+    fusedKernelGain,
+    multiplicativeSynergyIndex,
+    vramHeadroomMib,
+    effectiveScaleSum,
+    synergyScore,
+    interferenceRisk,
+    recommendedMethod,
+    recommendedOutDtype,
+    fitsVram,
+    warnings,
+  };
+}
+
+export function buildLoraRouteApiRequest(taskIntent = "full_synergy", hasImages = false) {
+  const rawIntent = typeof taskIntent === "string" ? taskIntent.trim().toLowerCase() : "";
+  const imagesPresent = Boolean(hasImages);
+  const resolvedKey = imagesPresent
+    ? "vision"
+    : Object.prototype.hasOwnProperty.call(DESKTOP_LORA_TASK_ROUTES, rawIntent)
+      ? rawIntent
+      : "full_synergy";
+  const route = DESKTOP_LORA_TASK_ROUTES[resolvedKey];
+
+  return {
+    method: "POST",
+    path: "/v1/loras/route",
+    body: {
+      task_intent: route.id,
+      has_images: imagesPresent,
+      recommended_method: route.recommendedMethod,
+      scales: { ...route.scales },
+      loras: route.entries.map((entry) => ({
+        path: entry.path,
+        scale: entry.scale,
+      })),
+    },
+  };
+}
+
+export function buildLoraMergeCliCommand(
+  loras,
+  {
+    method = "orthogonal",
+    outPath = "merged_lora.gguf",
+    outDtype = "f16",
+    svdEnergy = undefined,
+  } = {}
+) {
+  const cleanMethod = String(method ?? "orthogonal").trim().toLowerCase();
+  if (!DESKTOP_LORA_MERGE_METHODS.includes(cleanMethod)) {
+    throw new RangeError(
+      `Unsupported LoRA merge method '${method}' (expected one of: ${DESKTOP_LORA_MERGE_METHODS.join(", ")})`
+    );
+  }
+  const cleanOutDtype = String(outDtype ?? "f16").trim().toLowerCase();
+  if (!DESKTOP_LORA_OUT_DTYPES.includes(cleanOutDtype)) {
+    throw new RangeError(
+      `Unsupported LoRA outDtype '${outDtype}' (expected one of: ${DESKTOP_LORA_OUT_DTYPES.join(", ")})`
+    );
+  }
+  const cleanOutPath =
+    typeof outPath === "string" && outPath.trim() ? outPath.trim() : "merged_lora.gguf";
+
+  const active = normalizeDesktopMixLoras(loras).filter(
+    (item) => item.enabled && item.path.length > 0 && item.scale > 0
+  );
+  if (active.length < 2) {
+    throw new RangeError(
+      `buildLoraMergeCliCommand requires at least 2 active LoRAs, got ${active.length}`
+    );
+  }
+
+  const argv = [
+    "python3",
+    "scripts/mix_lora_merge.py",
+    "merge",
+    ...active.map((item) => `${item.path}@${item.scale}`),
+    "-o",
+    cleanOutPath,
+    "--method",
+    cleanMethod,
+    "--out-dtype",
+    cleanOutDtype,
+  ];
+
+  let resolvedSvdEnergy = null;
+  if (svdEnergy !== undefined && svdEnergy !== null && svdEnergy !== "") {
+    const numEnergy = Number(svdEnergy);
+    if (!Number.isFinite(numEnergy) || numEnergy <= 0 || numEnergy > 1) {
+      throw new RangeError(`svdEnergy must be in (0, 1], got: ${svdEnergy}`);
+    }
+    resolvedSvdEnergy = Number(numEnergy.toFixed(4));
+    argv.push("--svd-energy", String(resolvedSvdEnergy));
+  }
+
+  return {
+    script: "scripts/mix_lora_merge.py",
+    argv,
+    command: argv.map(shellQuoteArg).join(" "),
+    method: cleanMethod,
+    outPath: cleanOutPath,
+    outDtype: cleanOutDtype,
+    svdEnergy: resolvedSvdEnergy,
+    inputCount: active.length,
+  };
+}
+
 export function saveLastLoadedModel(model, storage) {
   const store = resolveStorage(storage);
   if (!store || !model || typeof model.path !== "string" || model.path.trim() === "") {
@@ -462,6 +857,11 @@ export function clearLastLoadedModel(storage) {
   }
 }
 
+function normalizeLoraMergeMethod(value) {
+  const method = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return DESKTOP_LORA_MERGE_METHODS.includes(method) ? method : "orthogonal";
+}
+
 export function loadDesktopMixUiPrefs(storage) {
   const defaults = {
     alwaysShowMixBar: false,
@@ -470,6 +870,8 @@ export function loadDesktopMixUiPrefs(storage) {
     temperature: undefined,
     kvFormat: "auto",
     loras: [],
+    loraAutoRoute: false,
+    loraMergeMethod: "orthogonal",
   };
   const store = resolveStorage(storage);
   if (!store) return defaults;
@@ -494,6 +896,8 @@ export function loadDesktopMixUiPrefs(storage) {
         : undefined,
       kvFormat,
       loras: normalizeDesktopMixLoras(parsed.loras),
+      loraAutoRoute: Boolean(parsed.loraAutoRoute),
+      loraMergeMethod: normalizeLoraMergeMethod(parsed.loraMergeMethod),
     };
   } catch {
     return defaults;
@@ -519,6 +923,8 @@ export function saveDesktopMixUiPrefs(prefs, storage) {
       : undefined,
     kvFormat,
     loras: normalizeDesktopMixLoras(prefs.loras),
+    loraAutoRoute: Boolean(prefs.loraAutoRoute),
+    loraMergeMethod: normalizeLoraMergeMethod(prefs.loraMergeMethod),
   };
   try {
     store.setItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY, JSON.stringify(clean));

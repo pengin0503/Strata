@@ -2,10 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  DESKTOP_LORA_MERGE_METHODS,
+  DESKTOP_LORA_OUT_DTYPES,
   DESKTOP_LORA_PRESETS,
   DESKTOP_LORA_STACK_PRESETS,
+  DESKTOP_LORA_TASK_ROUTES,
   buildDesktopMixRuntimeConfig,
+  buildLoraMergeCliCommand,
+  buildLoraRouteApiRequest,
   buildLoraScaleApiRequest,
+  computeDesktopLoraSynergyScore,
   clampTemperature,
   clampThinkBudget,
   clearLastLoadedModel,
@@ -648,4 +654,155 @@ test("formatDesktopMixCliFlags formats scaled entries from new stack presets", (
       "0.5",
     ]
   );
+});
+
+test("DESKTOP_LORA_TASK_ROUTES exposes frozen route profiles matching TASK_LORA_ROUTE_PROFILES and buildLoraRouteApiRequest handles hasImages", () => {
+  assert.equal(Object.isFrozen(DESKTOP_LORA_TASK_ROUTES), true);
+  assert.deepEqual(Object.keys(DESKTOP_LORA_TASK_ROUTES), [
+    "vision",
+    "coding",
+    "math_stem",
+    "japanese_chat",
+    "uncensored_creative",
+    "fast_reasoning",
+    "full_synergy",
+  ]);
+  for (const route of Object.values(DESKTOP_LORA_TASK_ROUTES)) {
+    assert.equal(Object.isFrozen(route), true);
+    assert.equal(Object.isFrozen(route.scales), true);
+    assert.equal(Object.isFrozen(route.entries), true);
+    assert.equal(validateDesktopMixLoras(route.entries).valid, true);
+  }
+
+  const codeReq = buildLoraRouteApiRequest("coding", false);
+  assert.equal(codeReq.method, "POST");
+  assert.equal(codeReq.path, "/v1/loras/route");
+  assert.equal(codeReq.body.task_intent, "coding");
+  assert.equal(codeReq.body.has_images, false);
+  assert.equal(codeReq.body.recommended_method, "orthogonal");
+  assert.equal(codeReq.body.scales.pi_lora, 0.8);
+  assert.equal(codeReq.body.scales.japanese_fix, 1.0);
+  assert.ok(codeReq.body.loras.length === 7);
+
+  // hasImages=true always routes to vision-safe profile
+  const visionReq = buildLoraRouteApiRequest("coding", true);
+  assert.equal(visionReq.body.task_intent, "vision");
+  assert.equal(visionReq.body.has_images, true);
+  assert.equal(visionReq.body.scales.uncensored, 0.0);
+  assert.equal(visionReq.body.scales.pi_lora, 0.0);
+
+  // Unknown intent falls back to full_synergy
+  const fallbackReq = buildLoraRouteApiRequest("unknown_task", false);
+  assert.equal(fallbackReq.body.task_intent, "full_synergy");
+});
+
+test("computeDesktopLoraSynergyScore scores VRAM headroom, multiplicative index, and recommends merge strategy", () => {
+  const empty = computeDesktopLoraSynergyScore([], "ubuntu_2404_display");
+  assert.equal(empty.activeCount, 0);
+  assert.equal(empty.synergyScore, 1);
+  assert.equal(empty.multiplicativeSynergyIndex, 1.0);
+  assert.equal(empty.fusedKernelGain, 1.0);
+  assert.equal(empty.fitsVram, true);
+  assert.equal(empty.recommendedMethod, "additive");
+
+  const twoGood = computeDesktopLoraSynergyScore(
+    DESKTOP_LORA_STACK_PRESETS.ja_fix_plus_omp_v3.entries,
+    "ubuntu_2404_display"
+  );
+  assert.equal(twoGood.activeCount, 2);
+  assert.equal(twoGood.loraVramMib, 288);
+  assert.equal(twoGood.q8_0VramMib, 155.52);
+  assert.equal(twoGood.q8_0SavingsPct, 46);
+  assert.equal(twoGood.fusedKernelGain, 1.08);
+  // (1 + 0.15*1.0) * (1 + 0.15*1.0) * (1 + 0.05*1) = 1.15 * 1.15 * 1.05 = 1.388625 -> 1.3886
+  assert.equal(twoGood.multiplicativeSynergyIndex, 1.3886);
+  assert.equal(twoGood.fitsVram, true);
+  assert.equal(twoGood.recommendedMethod, "orthogonal");
+  assert.equal(twoGood.recommendedOutDtype, "q8_0");
+  assert.ok(twoGood.synergyScore > 0.8 && twoGood.synergyScore < 1.0);
+
+  // Conflict warning when japanese_fix + uncensored_r2 are stacked
+  const fullStack = computeDesktopLoraSynergyScore(
+    DESKTOP_LORA_STACK_PRESETS.ja_fix_omp_all_alpha.entries,
+    "windows_11_wddm"
+  );
+  assert.equal(fullStack.activeCount, 7);
+  assert.equal(fullStack.recommendedMethod, "ties");
+  assert.equal(fullStack.recommendedOutDtype, "q8_0");
+  assert.ok(fullStack.warnings.length >= 2);
+  assert.ok(fullStack.synergyScore < twoGood.synergyScore);
+});
+
+test("buildLoraMergeCliCommand builds scripts/mix_lora_merge.py commands for ties, dare, orthogonal, and q8_0", () => {
+  assert.deepEqual(DESKTOP_LORA_MERGE_METHODS, ["additive", "ties", "dare", "orthogonal"]);
+  assert.deepEqual(DESKTOP_LORA_OUT_DTYPES, ["f16", "q8_0"]);
+
+  const loras = [
+    { path: "/models/ja.gguf", scale: 1.0, enabled: true },
+    { path: "/models/omp.gguf", scale: 0.8, enabled: true },
+    { path: "/models/disabled.gguf", scale: 0.5, enabled: false },
+  ];
+
+  const orthCmd = buildLoraMergeCliCommand(loras, {
+    method: "orthogonal",
+    outPath: "/models/merged_orth_q8.gguf",
+    outDtype: "q8_0",
+    svdEnergy: 0.99,
+  });
+  assert.deepEqual(orthCmd.argv, [
+    "python3",
+    "scripts/mix_lora_merge.py",
+    "merge",
+    "/models/ja.gguf@1",
+    "/models/omp.gguf@0.8",
+    "-o",
+    "/models/merged_orth_q8.gguf",
+    "--method",
+    "orthogonal",
+    "--out-dtype",
+    "q8_0",
+    "--svd-energy",
+    "0.99",
+  ]);
+  assert.match(orthCmd.command, /--method orthogonal/);
+  assert.match(orthCmd.command, /--out-dtype q8_0/);
+  assert.match(orthCmd.command, /--svd-energy 0\.99/);
+
+  const tiesCmd = buildLoraMergeCliCommand(loras, { method: "ties", outPath: "out.gguf" });
+  assert.equal(tiesCmd.method, "ties");
+  assert.equal(tiesCmd.outDtype, "f16");
+
+  const dareCmd = buildLoraMergeCliCommand(loras, { method: "dare", outDtype: "q8_0" });
+  assert.equal(dareCmd.method, "dare");
+  assert.equal(dareCmd.outDtype, "q8_0");
+
+  assert.throws(() => buildLoraMergeCliCommand([loras[0]], { method: "orthogonal" }), RangeError);
+  assert.throws(() => buildLoraMergeCliCommand(loras, { method: "invalid" }), RangeError);
+  assert.throws(() => buildLoraMergeCliCommand(loras, { outDtype: "bf16" }), RangeError);
+  assert.throws(() => buildLoraMergeCliCommand(loras, { svdEnergy: 1.5 }), RangeError);
+});
+
+test("desktop UI prefs persist loraAutoRoute (default false) and loraMergeMethod (default orthogonal)", () => {
+  const storage = makeMockStorage();
+  const initial = loadDesktopMixUiPrefs(storage);
+  assert.equal(initial.loraAutoRoute, false);
+  assert.equal(initial.loraMergeMethod, "orthogonal");
+
+  saveDesktopMixUiPrefs(
+    {
+      presetId: "code",
+      loraAutoRoute: true,
+      loraMergeMethod: "ties",
+    },
+    storage
+  );
+  const restored = loadDesktopMixUiPrefs(storage);
+  assert.equal(restored.loraAutoRoute, true);
+  assert.equal(restored.loraMergeMethod, "ties");
+
+  // Invalid loraMergeMethod falls back cleanly to "orthogonal"
+  saveDesktopMixUiPrefs({ loraMergeMethod: "unknown_method" }, storage);
+  const fallback = loadDesktopMixUiPrefs(storage);
+  assert.equal(fallback.loraAutoRoute, false);
+  assert.equal(fallback.loraMergeMethod, "orthogonal");
 });

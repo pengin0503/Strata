@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -90,6 +91,99 @@ class MixServeDesktopParityTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
 
+
+    def test_track9_lora_composition_and_routing_parity(self) -> None:
+        bridge_src = JS_BRIDGE.read_text(encoding="utf-8")
+        dts_src = (REPO_ROOT / "app" / "host" / "src" / "lib" / "mixServeDesktopBridge.d.mts").read_text(encoding="utf-8")
+        merge_cli_src = (REPO_ROOT / "scripts" / "mix_lora_merge.py").read_text(encoding="utf-8")
+
+        for symbol in (
+            "DESKTOP_LORA_TASK_ROUTES",
+            "DESKTOP_LORA_MERGE_METHODS",
+            "DESKTOP_LORA_OUT_DTYPES",
+            "computeDesktopLoraSynergyScore",
+            "buildLoraRouteApiRequest",
+            "buildLoraMergeCliCommand",
+            "loraAutoRoute",
+            "loraMergeMethod",
+        ):
+            self.assertIn(symbol, bridge_src, f"Missing {symbol} in mixServeDesktopBridge.mjs")
+            self.assertIn(symbol, dts_src, f"Missing {symbol} in mixServeDesktopBridge.d.mts")
+
+        # Merge CLI methods and out-dtypes must stay in lockstep with scripts/mix_lora_merge.py
+        for method in ("additive", "ties", "dare", "orthogonal"):
+            self.assertIn(f'"{method}"', merge_cli_src)
+            self.assertIn(f'"{method}"', bridge_src)
+        for dtype in ("f16", "q8_0"):
+            self.assertIn(f'"{dtype}"', merge_cli_src)
+            self.assertIn(f'"{dtype}"', bridge_src)
+
+        # If TASK_LORA_ROUTE_PROFILES is defined in mix_serve_adapter.py, assert route key parity
+        import mix_serve_adapter  # noqa: E402
+        py_routes = getattr(mix_serve_adapter, "TASK_LORA_ROUTE_PROFILES", None)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available on this host")
+
+        probe = (
+            "import * as b from './app/host/src/lib/mixServeDesktopBridge.mjs';\n"
+            "const prefs = b.loadDesktopMixUiPrefs({ getItem: () => null, setItem: () => {} });\n"
+            "const cmd = b.buildLoraMergeCliCommand([\n"
+            "  { path: 'a.gguf', scale: 1.0, enabled: true },\n"
+            "  { path: 'b.gguf', scale: 0.75, enabled: true },\n"
+            "], { method: 'orthogonal', outPath: 'out.gguf', outDtype: 'q8_0', svdEnergy: 0.99 });\n"
+            "const route = b.buildLoraRouteApiRequest('coding', false);\n"
+            "const syn = b.computeDesktopLoraSynergyScore(b.DESKTOP_LORA_STACK_PRESETS.ja_fix_plus_omp_v3.entries, 'ubuntu_2404_display');\n"
+            "const routeScales = Object.fromEntries(Object.entries(b.DESKTOP_LORA_TASK_ROUTES).map(([k, v]) => [k, v.scales]));\n"
+            "console.log(JSON.stringify({\n"
+            "  routeKeys: Object.keys(b.DESKTOP_LORA_TASK_ROUTES),\n"
+            "  routeScales,\n"
+            "  prefs,\n"
+            "  cmd,\n"
+            "  route,\n"
+            "  syn,\n"
+            "}));\n"
+        )
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", probe],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+
+        self.assertFalse(data["prefs"]["loraAutoRoute"])
+        self.assertEqual(data["prefs"]["loraMergeMethod"], "orthogonal")
+        self.assertEqual(data["route"]["path"], "/v1/loras/route")
+        self.assertEqual(data["route"]["body"]["task_intent"], "coding")
+        self.assertIn("--method", data["cmd"]["argv"])
+        self.assertIn("orthogonal", data["cmd"]["argv"])
+        self.assertIn("--out-dtype", data["cmd"]["argv"])
+        self.assertIn("q8_0", data["cmd"]["argv"])
+        self.assertIn("--svd-energy", data["cmd"]["argv"])
+        self.assertEqual(data["syn"]["activeCount"], 2)
+        self.assertTrue(data["syn"]["fitsVram"])
+
+        if isinstance(py_routes, dict):
+            self.assertEqual(set(data["routeKeys"]), set(py_routes.keys()))
+            for key, py_scales in py_routes.items():
+                self.assertEqual(data["routeScales"][key], py_scales, f"Scale mismatch for route {key}")
+
+        py_syn_fn = getattr(mix_serve_adapter, "compute_lora_synergy_metrics", None)
+        if callable(py_syn_fn):
+            py_syn = py_syn_fn(
+                mix_serve_adapter.LORA_ALPHA_STACK_PRESETS["ja_fix_plus_omp_v3"]["loras"],
+                os_profile="ubuntu_2404_display",
+            )
+            self.assertEqual(data["syn"]["activeCount"], py_syn["active_adapters"])
+            self.assertEqual(data["syn"]["loraVramMib"], py_syn["vram_mib"])
+            self.assertEqual(data["syn"]["q8_0VramMib"], py_syn["q8_0_vram_mib"])
+            self.assertEqual(data["syn"]["fusedKernelGain"], py_syn["fused_kernel_gain"])
+            self.assertEqual(data["syn"]["multiplicativeSynergyIndex"], py_syn["multiplicative_synergy_index"])
+            self.assertEqual(data["syn"]["vramHeadroomMib"], py_syn["vram_headroom_mib"])
+            self.assertEqual(data["syn"]["fitsVram"], py_syn["fits_with_margin"])
 
 if __name__ == "__main__":
     unittest.main()
