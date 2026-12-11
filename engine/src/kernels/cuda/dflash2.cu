@@ -4,7 +4,6 @@
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/per_device_flag.hpp"
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -13,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -290,14 +290,14 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
 }
 
 // rows [ncols][K] -> planar; grid (ceil(K / 32 / 8), ncols), 256 threads (a warp per block)
-__global__ void quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void __launch_bounds__(256) quant_rows_kernel(const float* __restrict__ x, int K, int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), col = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= K) return;
     quant_block(x[(size_t) col * K + blk * 32 + lane], blk, col, K, xq, xd);
 }
 
 // RMS norm of row `col` (N values) then the planar quantization of the normalized values; also writes them when xn != null.  One block of 256 per row.
-__global__ void rms_quant_kernel(const float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int N, float eps,
+__global__ void __launch_bounds__(256) rms_quant_kernel(const float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int N, float eps,
                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float red[8];
@@ -318,7 +318,7 @@ __global__ void rms_quant_kernel(const float* __restrict__ h, const float* __res
 }
 
 // conv (as conv_kernel, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 threads
-__global__ void conv_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base, int H, int group,
+__global__ void __launch_bounds__(256) conv_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base, int H, int group,
                                   int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= H) return;
@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
 }
 
 // q and k of the block: per (row, head) RMS norm and rope; blockIdx.y < q_heads is a q head (-> qo, row-major rows), the rest k heads (-> ko)
-__global__ void norm_rope_qk_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ gq, const float* __restrict__ gk,
+__global__ void __launch_bounds__(HD) norm_rope_qk_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ gq, const float* __restrict__ gk,
                                     const float* __restrict__ table, float* __restrict__ qo, float* __restrict__ ko, int q_heads, int k_heads, float eps) {
     const int r = blockIdx.x, hh = blockIdx.y, d = threadIdx.x;
     const bool isq = hh < q_heads;
@@ -404,7 +404,7 @@ __global__ void norm_rope_qk_kernel(const float* __restrict__ q, const float* __
 }
 
 // the context update's ring write: K norm + rope of (row, head) and the V copy, both into the head-major ring slot pos % slots
-__global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk, const int32_t* __restrict__ pos,
+__global__ void __launch_bounds__(HD) kv_ring_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk, const int32_t* __restrict__ pos,
                                const float* __restrict__ table, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
                                int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
@@ -428,7 +428,7 @@ __global__ void kv_ring_kernel(const float* __restrict__ kin, const float* __res
 }
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
-__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void __launch_bounds__(256) swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up, int I, int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= I) return;
     const size_t i = (size_t) b * I + blk * 32 + lane;
@@ -437,7 +437,7 @@ __global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float*
 }
 
 // GGUF Q8_0 blocks (34 bytes: fp16 d, 32 int8) of a [n_out][n_in] matrix -> the tiled qs plane (n_out * n_in bytes) and the tiled d plane; one thread per block
-__global__ void q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
+__global__ void __launch_bounds__(256) q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
     const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= count) return;
     const int nb = n_in / 32;
@@ -454,7 +454,7 @@ __global__ void q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __res
 
 // ggml Q4_0 blocks (18 bytes: fp16 d, 16 bytes with value i in the low nibble of byte i and value i + 16 in the high nibble) of a [n_out][n_in] matrix -> the
 // nibble plane (n_out * n_in / 2 bytes, the layout above) and the tiled d plane; one thread per block
-__global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
+__global__ void __launch_bounds__(256) q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
     const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= count) return;
     const int nb = n_in / 32;
@@ -485,7 +485,7 @@ __global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __re
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
-__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+__global__ void __launch_bounds__(256) topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
     __shared__ int wi[8];
@@ -520,7 +520,7 @@ __global__ void topk_part_kernel(const float* __restrict__ logits, int n, float*
     }
 }
 
-__global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
+__global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
                                   float* __restrict__ val, int32_t* __restrict__ tok) {
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
     __shared__ float sv[NC];
@@ -565,7 +565,7 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
 
 // ---- the selector's walk: one block of 256 threads
 template <bool Q4>
-__global__ void select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
+__global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
     __shared__ float vp[256];
@@ -613,7 +613,7 @@ __global__ void select_kernel(const float* __restrict__ hp, const float* __restr
     }
 }
 
-__global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
+__global__ void __launch_bounds__(256) tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (i >= n) return;
@@ -622,7 +622,7 @@ __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__
     out[(size_t) r * out_stride + i] = s / (float) hc;
 }
 
-__global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, const float* __restrict__ bo, int64_t bo_stride,
+__global__ void __launch_bounds__(256) tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, const float* __restrict__ bo, int64_t bo_stride,
                               const float* __restrict__ inject, int64_t inj_stride, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -667,17 +667,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
-    static const bool tc_ok = [] {
-        if (const char* e = std::getenv("STRATA_DF2_ATTN_TC"); e && e[0] == '0') return false;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major >= 8;
+    static const bool tc_env_ok = [] {
+        const char* e = std::getenv("STRATA_DF2_ATTN_TC");
+        return !(e && e[0] == '0');
     }();
-    if (tc_ok && nh == 32 && nkv == 8) {
+    const Df2DevicePropsEntry* props = tc_env_ok ? df2_current_device_props() : nullptr;
+    if (props != nullptr && props->cc_major >= 8 && nh == 32 && nkv == 8) {
         attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
         check("attn_part_tc");
     } else
@@ -734,15 +729,8 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
 static int df2_q4_auto(int rows) {
 #if defined(STRATA_USE_HIP)
-    static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
-    const bool rdna34 = rdna34_dev.get(dev, [](int d) {
-        cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
-               (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
-    });
-    if (rdna34) return rows <= 640 ? 31 : 26;
+    const Df2DevicePropsEntry* props = df2_current_device_props();
+    if (props != nullptr && props->is_rdna34) return rows <= 640 ? 31 : 26;
 #endif
     (void) rows;
     return 17;
@@ -766,16 +754,8 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     cudaStream_t st = (cudaStream_t) stream;
     if (ncols > 8) {
 #if !defined(__HIPCC__)
-        static const bool batch_tc_ok = [] {
-            int dev = 0, major = 0;
-            if (cudaGetDevice(&dev) != cudaSuccess ||
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            return major >= 8;
-        }();
-        if (batch_tc_ok && (rows & 15) == 0) {
+        const Df2DevicePropsEntry* props = df2_current_device_props();
+        if (props != nullptr && props->cc_major >= 8 && (rows & 15) == 0) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -800,18 +780,12 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         return;
     }
 #if !defined(__HIPCC__)
-    static const bool tc_gemm_ok = [] {
+    static const bool tc_gemm_env_ok = [] {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return major >= 8;
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
-    if (tc_gemm_ok && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
+    const Df2DevicePropsEntry* props = tc_gemm_env_ok ? df2_current_device_props() : nullptr;
+    if (props != nullptr && props->cc_major >= 8 && g_gemm_variant == 0 && ncols >= 2 && rows >= 1024 && (rows & 15) == 0) {
         if (mats[0].q4) {
             gemm_tc_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
             check("gemm4_tc");
