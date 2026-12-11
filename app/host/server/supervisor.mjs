@@ -125,7 +125,7 @@ function log(stream, line) {
 }
 
 export function logs(limit = 200) {
-  return state.logs.slice(-limit);
+  return limit <= 0 ? [] : state.logs.slice(-limit);
 }
 
 /**
@@ -152,10 +152,12 @@ export async function stop() {
   hubRef?.send('engine-status', status());
   const proc = child;
   proc.kill('SIGTERM');
+  let killTimer;
   const exited = await Promise.race([
     new Promise((r) => proc.once('exit', () => r(true))),
-    new Promise((r) => setTimeout(() => r(false), 4000)),
+    new Promise((r) => { killTimer = setTimeout(() => r(false), 4000); killTimer.unref?.(); }),
   ]);
+  clearTimeout(killTimer);
   if (!exited) {
     log('supervisor', 'engine ignored SIGTERM — killing');
     proc.kill('SIGKILL');
@@ -202,6 +204,7 @@ function parsePrometheus(text) {
 
 /** Original Strata serves JSON; llama.cpp serves Prometheus. Preserve the original dashboard facts. */
 export function parseEngineMetrics(text) {
+  if (typeof text !== 'string') throw new Error('Unrecognized engine metrics');
   if(text.trim().startsWith('{')) {
     const dashboard=JSON.parse(text);
     if(!dashboard.engine||!dashboard.live)throw new Error('Unrecognized engine metrics');

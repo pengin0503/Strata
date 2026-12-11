@@ -156,6 +156,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     save(id, sessionText, { baseRev = null, durable = true } = {}) {
       if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
+      if (typeof sessionText !== 'string') return Promise.reject(new ChatStoreError('The chat must be JSON.', 400, 'bad-json'));
       let session;
       try { session = JSON.parse(sessionText); } catch { return Promise.reject(new ChatStoreError('The chat must be JSON.', 400, 'bad-json')); }
       if (!session || typeof session !== 'object' || Array.isArray(session) || session.id !== id) return Promise.reject(new ChatStoreError('The chat does not match its id.', 400, 'bad-chat'));

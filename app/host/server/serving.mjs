@@ -171,9 +171,10 @@ export function open({ client, endpoint, tokensIn = null, model, instanceId, gpu
   };
   if (entry.cancellable) cancellations.set(entry.id, cancel);
   requests.push(entry);
-  if (requests.length > MAX_REQUESTS) {
+  while (requests.length > MAX_REQUESTS) {
     const oldestCompleted = requests.findIndex(r => !['generating', 'queued'].includes(r.state));
-    if (oldestCompleted >= 0) requests.splice(oldestCompleted, 1);
+    if (oldestCompleted < 0) break;
+    requests.splice(oldestCompleted, 1);
   }
   emit();
   return entry;
@@ -205,7 +206,7 @@ export function cancel(id) {
   if (!['generating', 'queued'].includes(entry.state)) return state();
   const abort = cancellations.get(id);
   if (!abort) throw new Error('This request cannot be cancelled by this host.');
-  if (!entry.cancelRequested) { entry.cancelRequested = true; abort(); }
+  if (!entry.cancelRequested) { entry.cancelRequested = true; try { abort(); } catch { /* already ended */ } }
   emit();
   return state();
 }
