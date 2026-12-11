@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -38,12 +39,71 @@ constexpr int THREADS = 256;
 bool native_bf16 = false;
 bool native_postops = false;
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kPleWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kPleWarpFullMask = 0xffffffffu;
+#endif
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_PLE_DPP_W32 1
+#define STRATA_PLE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_PLE_DPP_W32 0
+#define STRATA_PLE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+template <int O>
+__device__ __forceinline__ int ple_shfl_xor_i32(int v) {
+#if STRATA_PLE_DPP_W32
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    }
+#else
+    return __shfl_xor_sync(kPleWarpFullMask, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ double ple_shfl_xor_f64(double v) {
+#if STRATA_PLE_DPP_W32
+    int halves[2];
+    memcpy(halves, &v, sizeof(double));
+    halves[0] = ple_shfl_xor_i32<O>(halves[0]);
+    halves[1] = ple_shfl_xor_i32<O>(halves[1]);
+    double out;
+    memcpy(&out, halves, sizeof(double));
+    return out;
+#else
+    return __shfl_xor_sync(kPleWarpFullMask, v, O);
+#endif
+}
+
+__device__ __forceinline__ double ple_warp_sum_f64(double v) {
+#if STRATA_PLE_DPP_W32
+    v += ple_shfl_xor_f64<16>(v);
+    v += ple_shfl_xor_f64<8>(v);
+    v += ple_shfl_xor_f64<4>(v);
+    v += ple_shfl_xor_f64<2>(v);
+    v += ple_shfl_xor_f64<1>(v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kPleWarpFullMask, v, off);
+#endif
+    return v;
+}
+
 bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
     const uintptr_t aa = reinterpret_cast<uintptr_t>(a), bb = reinterpret_cast<uintptr_t>(b);
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= NG_HC_DIM) return;
@@ -77,13 +137,12 @@ __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x));
 __device__ double block_sum(double v, double* scratch) {
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    v = ple_warp_sum_f64(v);
     if (lane == 0) scratch[warp] = v;
     __syncthreads();
     const int nw = ((int) blockDim.x + 31) >> 5;
     v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0;
-    if (warp == 0)
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    if (warp == 0) v = ple_warp_sum_f64(v);
     if (threadIdx.x == 0) scratch[0] = v;
     __syncthreads();
     return scratch[0];
@@ -92,6 +151,7 @@ __device__ double block_sum(double v, double* scratch) {
 /// `grouped_norm`, ONE BLOCK PER STREAM.  The ggml form is `reshape_3d(x, n_embd, hc, T)` then
 /// `rms_norm(..., eps) * w`, so ne0 = n_embd is the reduction axis and each hc stream is normalised on its
 /// own.  In the flat ggml layout (ne0 fastest) stream c occupies [c*n_embd, (c+1)*n_embd).
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                              float* __restrict__ y, int n_embd, float eps) {
     __shared__ double scratch[8];
@@ -115,6 +175,7 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
 ///
 /// `mag = sqrt(clamp(|s|, 1e-6, inf))` and `gate = sigmoid(sgn(s) * mag)`.  The clamp is a floor on |s|, so
 /// it only bites near zero; the SIGN is carried separately, which is what keeps the gate symmetric about 0.5.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void gate_kernel(const float* __restrict__ key, const float* __restrict__ query,
                             float* __restrict__ gate, int n_embd, float inv_sqrt_n) {
     __shared__ double scratch[8];
@@ -130,6 +191,7 @@ __global__ void gate_kernel(const float* __restrict__ key, const float* __restri
 }
 
 /// `gated[c][d] = value[d] * gate[c]` - the value broadcast across the hc streams.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void bcast_kernel(const float* __restrict__ value, const float* __restrict__ gate,
                              float* __restrict__ gated, int n_embd, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -147,6 +209,7 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
 /// `kW` IS GGML-NATIVE: `kW[k + kern*c]`.  The manifest's shape is [4, 10240] with ne0 = 4 fast, and
 /// `ref/ngram.py`'s (4, 10240) numpy `kernel[k][c]` is the TRANSPOSE of that.  The source's own view
 /// (`ggml_view_2d(model.layers[il].ple_conv1d, 1, hc_dim, nb[1], k*nb[0])`) settles which one is meant.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void conv_kernel(const float* __restrict__ hist, const float* __restrict__ norm,
                             const uint16_t* __restrict__ kW, float* __restrict__ out, int hc_dim, int kern,
                             int dil, int nhist) {
@@ -166,6 +229,7 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
 }
 
 /// `result = hidden + gated + conv`, elementwise over hc_dim.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void add3_kernel(const float* __restrict__ hidden, const float* __restrict__ gated,
                             const float* __restrict__ conv, float* __restrict__ result, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -175,6 +239,7 @@ __global__ void add3_kernel(const float* __restrict__ hidden, const float* __res
 /// `y[o] = sum_i bf16(x[i]) * bf16(w[o*n_in + i])`.  The weight is BF16 and so is the ACTIVATION, which is
 /// the contract for a BF16 tensor (`docs/activation-contract.md`); with both sides bf16 the products are
 /// exact in f32 and only the summation order differs from ggml's.
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                  float* __restrict__ y, int n_in, int n_out) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
@@ -185,6 +250,7 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t*
     y[o] = (float) acc;
 }
 
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 2)
 __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = bf16_bits(x[i]);
@@ -394,6 +460,7 @@ namespace {
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 // one thread a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: low nibble of
 // qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
+STRATA_PLE_LAUNCH_BOUNDS(256, 2)
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
