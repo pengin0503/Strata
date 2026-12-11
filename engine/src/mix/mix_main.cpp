@@ -138,6 +138,21 @@ std::vector<int32_t> parse_csv_ids(const std::string& s) {
     return out;
 }
 
+struct ScopedHostPin {
+    void* ptr = nullptr;
+    bool pinned = false;
+    ScopedHostPin(void* p, size_t bytes) : ptr(p) {
+        if (ptr && bytes > 0) {
+            pinned = (hipHostRegister(ptr, bytes, hipHostRegisterDefault) == hipSuccess);
+        }
+    }
+    ~ScopedHostPin() {
+        if (pinned && ptr) (void)hipHostUnregister(ptr);
+    }
+    ScopedHostPin(const ScopedHostPin&) = delete;
+    ScopedHostPin& operator=(const ScopedHostPin&) = delete;
+};
+
 struct MixRuntime {
     static constexpr int kLayers = 40;
     static constexpr int kD = 2048;
@@ -195,9 +210,12 @@ struct MixRuntime {
     int32_t* h_win_ids_pinned = nullptr;
     int32_t* h_spec_out_pinned = nullptr;  // [kMaxN + 1] coalesced pinned D2H buffer
     int32_t* h_keep_pinned = nullptr;      // alias to h_spec_out_pinned + kMaxN when enable_spec
-    bool spec_enabled = false;
     hipGraphExec_t verify_graph_exec[kMaxN + 1] = {};
     bool verify_warmed[kMaxN + 1] = {};
+    hipGraphExec_t verify_body_graph_exec[kMaxN + 1] = {};
+    bool verify_body_warmed[kMaxN + 1] = {};
+    hipGraphExec_t commit_graph_exec[kMaxN + 1] = {};
+    bool commit_warmed[kMaxN + 1] = {};
 
     bool use_graph = false;
     hipGraphExec_t decode_graph_exec = nullptr;
@@ -208,11 +226,9 @@ struct MixRuntime {
     float* d_h = nullptr;        // [HD]
     float* d_hn = nullptr;       // [HD]
     float* d_t = nullptr;        // [hc_rank]
-    float* d_u = nullptr;        // [HD]
     float* d_raw = nullptr;      // [hc]
     float* d_x = nullptr;        // [D]
     float* d_xr = nullptr;       // [D]
-    float* d_xr_moe = nullptr;   // [D]
     float* d_y = nullptr;        // [D]
     float* d_qkv = nullptr;      // [8192]
     float* d_z = nullptr;        // [4096]
@@ -310,6 +326,8 @@ struct MixRuntime {
         }
         for (int i = 0; i <= kMaxN; ++i) {
             if (verify_graph_exec[i]) (void)hipGraphExecDestroy(verify_graph_exec[i]);
+            if (verify_body_graph_exec[i]) (void)hipGraphExecDestroy(verify_body_graph_exec[i]);
+            if (commit_graph_exec[i]) (void)hipGraphExecDestroy(commit_graph_exec[i]);
         }
         if (decode_graph_exec) (void)hipGraphExecDestroy(decode_graph_exec);
         if (ev_step_h2d) (void)hipEventDestroy(ev_step_h2d);
@@ -328,8 +346,6 @@ struct MixRuntime {
             freep(d_spec_out);
             d_argmax = nullptr;
             d_keep = nullptr;
-        } else {
-            freep(d_keep);
         }
         if (h_win_ids_pinned) (void)hipHostFree(h_win_ids_pinned);
         if (h_spec_out_pinned) {
@@ -337,11 +353,9 @@ struct MixRuntime {
             h_spec_out_pinned = nullptr;
             h_argmax_pinned = nullptr;
             h_keep_pinned = nullptr;
-        } else if (h_keep_pinned) {
-            (void)hipHostFree(h_keep_pinned);
         }
-        freep(d_embed); freep(d_h); freep(d_hn); freep(d_t); freep(d_u); freep(d_raw);
-        freep(d_x); freep(d_xr); freep(d_xr_moe); freep(d_y);
+        freep(d_embed); freep(d_h); freep(d_hn); freep(d_t); freep(d_raw);
+        freep(d_x); freep(d_xr); freep(d_y);
         freep(d_qkv); freep(d_z); freep(d_a); freep(d_b); freep(d_mix_out); freep(d_mix_rot);
         freep(d_k); freep(d_v); freep(d_ixqk);
         freep(d_rlog); freep(d_rw); freep(d_sg); freep(d_ridx); freep(d_rctr);
@@ -349,6 +363,12 @@ struct MixRuntime {
         freep(d_sh_g); freep(d_sh_u); freep(d_sh_a); freep(d_sh_ar); freep(d_sh_y);
         freep(d_logits); freep(d_argmax);
         freep(d_lora_A); freep(d_lora_B); freep(d_lora_z);
+        freep(d_layer_lora_z); freep(d_layer_lora_z2);
+        for (auto& ll : layer_loras) {
+            freep(ll.attn_A); freep(ll.attn_B);
+            freep(ll.sh_A); freep(ll.sh_B);
+            freep(ll.moe_A); freep(ll.moe_B);
+        }
         freep(d_ple_emb); freep(d_ple_key); freep(d_ple_kn); freep(d_ple_qn);
         freep(d_ple_val); freep(d_ple_gv); freep(d_ple_gvn); freep(d_ple_hist); freep(d_ple_tmp);
         if (h_embed_pinned) (void)hipHostFree(h_embed_pinned);
@@ -612,7 +632,11 @@ int main(int argc, char** argv) {
             if (rt.lora_rank > 0) {
                 rt.lora_eff_scale *= tb.active_lora_scale;
                 if (enable_spec && rt.d_lora_A && rt.d_lora_B && rt.lora_rank > 0) {
-                    mtp.attach_lora(rt.d_lora_A, rt.d_lora_B, rt.lora_rank, rt.lora_eff_scale);
+                    if (mtp.d_lora_A) {
+                        mtp.lora_eff_scale = rt.lora_eff_scale;
+                    } else {
+                        mtp.attach_lora(rt.d_lora_A, rt.d_lora_B, rt.lora_rank, rt.lora_eff_scale);
+                    }
                 }
             }
             if (rt.has_layer_lora) rt.layer_lora_scale *= tb.active_lora_scale;
@@ -699,20 +723,6 @@ int main(int argc, char** argv) {
         const bool use_track14_sampler =
             (track14_facade && track14_cfg.enable_lossless_sampler &&
              track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy);
-        struct ScopedHostPin {
-            void* ptr = nullptr;
-            bool pinned = false;
-            ScopedHostPin(void* p, size_t bytes) : ptr(p) {
-                if (ptr && bytes > 0) {
-                    pinned = (hipHostRegister(ptr, bytes, hipHostRegisterDefault) == hipSuccess);
-                }
-            }
-            ~ScopedHostPin() {
-                if (pinned && ptr) (void)hipHostUnregister(ptr);
-            }
-            ScopedHostPin(const ScopedHostPin&) = delete;
-            ScopedHostPin& operator=(const ScopedHostPin&) = delete;
-        };
         std::vector<float> track14_h_logits;
         std::vector<int32_t> track14_history;
         if (max_tokens > 0 && use_track14_sampler) {
@@ -720,20 +730,16 @@ int main(int argc, char** argv) {
             track14_history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
             track14_history.assign(prompt_ids.begin(), prompt_ids.end());
         }
-        // Wave 13a: pin logits host buffer once and use stream-async D2H DMA + stream sync
-        // instead of default-stream synchronous hipMemcpy on every sampled token.
+        // Wave 13a/19: pin logits host buffer once and fuse step + logits D2H into one sync.
         ScopedHostPin track14_logits_pin(
             (max_tokens > 0 && use_track14_sampler) ? track14_h_logits.data() : nullptr,
             track14_h_logits.size() * sizeof(float));
-        auto copy_track14_logits = [&]() {
+        if (max_tokens > 0 && use_track14_sampler) {
             check_hip(hipMemcpyAsync(track14_h_logits.data(), rt.d_logits,
                                      static_cast<size_t>(rt.kV) * sizeof(float),
                                      hipMemcpyDeviceToHost, rt.stream),
                       "track14 logits D2H");
             check_hip(hipStreamSynchronize(rt.stream), "track14 logits sync");
-        };
-        if (max_tokens > 0 && use_track14_sampler) {
-            copy_track14_logits();
             next_tok = strata::mix::LosslessSampler::sample(
                 track14_h_logits, track14_history, track14_facade->active_sampler_config(), track14_rng);
         }
@@ -747,11 +753,12 @@ int main(int argc, char** argv) {
             }
             if (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id) break;
             if (g + 1 < max_tokens) {
-                next_tok = rt.step(next_tok, true);
                 if (use_track14_sampler) {
-                    copy_track14_logits();
+                    rt.step_logits(next_tok, track14_h_logits.data());
                     next_tok = strata::mix::LosslessSampler::sample(
                         track14_h_logits, track14_history, track14_facade->active_sampler_config(), track14_rng);
+                } else {
+                    next_tok = rt.step(next_tok, true);
                 }
             }
         }
@@ -774,19 +781,25 @@ int main(int argc, char** argv) {
             (track14_facade && track14_cfg.enable_lossless_sampler &&
              spec_prob_cfg.active_for(track14_facade->active_sampler_config()));
         strata::mix::SpecProbGate spec_prob_gate{};
+        strata::mix::SpecProbScratch sp_scratch{};
         std::vector<float> sp_target_logits;
         std::vector<float> sp_draft_logits;
-        std::vector<std::vector<float>> sp_draft_q;
         std::vector<int32_t> sp_history;
         bool sp_has_draft_q = false;
         if (spec_prob_eligible) {
             sp_target_logits.resize(static_cast<size_t>(rt.kMaxN) * static_cast<size_t>(rt.kV));
             sp_draft_logits.resize(static_cast<size_t>(rt.kV));
-            sp_draft_q.resize(4);
-            sp_history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
+            sp_scratch.init(rt.kV, 4);
+            sp_history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens) + 8);
             sp_history.assign(prompt_ids.begin(), prompt_ids.end());
             sp_history.push_back(next_tok);
         }
+        ScopedHostPin sp_target_pin(
+            spec_prob_eligible ? sp_target_logits.data() : nullptr,
+            sp_target_logits.size() * sizeof(float));
+        ScopedHostPin sp_draft_pin(
+            spec_prob_eligible ? sp_draft_logits.data() : nullptr,
+            sp_draft_logits.size() * sizeof(float));
 
         while (!stopped && static_cast<int>(gen_ids.size()) < max_tokens) {
             const int N = active_k + 1;
@@ -798,7 +811,7 @@ int main(int argc, char** argv) {
             if (run_spec_prob) {
                 rt.verify_logits_step(win, N, sp_target_logits.data());
                 const auto sp_res = strata::mix::verify_spec_prob_round(
-                    draft, active_k, sp_draft_q, sp_target_logits.data(), rt.kV,
+                    draft, active_k, sp_scratch, sp_target_logits.data(), rt.kV,
                     sp_history, track14_facade->active_sampler_config(), track14_rng);
                 keep = std::max(1, std::min(N, static_cast<int>(sp_res.tokens.size())));
                 for (int j = 0; j < keep; ++j) am[j] = sp_res.tokens[static_cast<size_t>(j)];
@@ -882,22 +895,27 @@ int main(int argc, char** argv) {
             } else {
                 const bool sample_q = spec_prob_eligible && !spec_prob_gate.tripped;
                 const float d_temp = sample_q ? spec_prob_cfg.effective_draft_temp(track14_facade->active_sampler_config()) : 0.0f;
-                draft[0] = mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/true);
                 if (sample_q) {
-                    mtp.copy_logits_sync(sp_draft_logits.data());
+                    mtp.step_logits(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, sp_draft_logits.data());
                     draft[0] = strata::mix::sample_spec_prob_draft(
                         sp_draft_logits.data(), mtp.logits_vocab_size(), mtp.frspec_ids_host(),
-                        rt.kV, d_temp, track14_rng, sp_draft_q[0]);
-                }
-                for (int j = 1; j < cur_k; ++j) {
-                    draft[j] = mtp.step(mtp.last_stream(), &draft[j - 1], 1,
+                        rt.kV, d_temp, track14_rng, sp_scratch.draft_q[0], sp_scratch.draft_q_touched[0]);
+                    for (int j = 1; j < cur_k; ++j) {
+                        mtp.step_logits(mtp.last_stream(), &draft[j - 1], 1,
                                         pos_before + keep + j - 1,
-                                        /*commit_kv=*/false, /*want_next=*/true);
-                    if (sample_q) {
-                        mtp.copy_logits_sync(sp_draft_logits.data());
+                                        /*commit_kv=*/false, sp_draft_logits.data());
                         draft[j] = strata::mix::sample_spec_prob_draft(
                             sp_draft_logits.data(), mtp.logits_vocab_size(), mtp.frspec_ids_host(),
-                            rt.kV, d_temp, track14_rng, sp_draft_q[static_cast<size_t>(j)]);
+                            rt.kV, d_temp, track14_rng,
+                            sp_scratch.draft_q[static_cast<size_t>(j)],
+                            sp_scratch.draft_q_touched[static_cast<size_t>(j)]);
+                    }
+                } else {
+                    draft[0] = mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/true);
+                    for (int j = 1; j < cur_k; ++j) {
+                        draft[j] = mtp.step(mtp.last_stream(), &draft[j - 1], 1,
+                                            pos_before + keep + j - 1,
+                                            /*commit_kv=*/false, /*want_next=*/true);
                     }
                 }
                 sp_has_draft_q = sample_q;
