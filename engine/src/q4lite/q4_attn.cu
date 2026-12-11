@@ -416,7 +416,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         // 1. q / k norm + rope (q rows are the per-head [query | gate] rows of q_proj: stride 2*hd, the gate half is skipped), index split
         fill_pos_kernel<<<(N * s.nh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nh, s.nh, pos0);
         norm_rope_rows(q_proj, 2 * s.hd, w.q_g, sc.q, N * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        if (s.nkv != s.nh) {
+        if ((N > 1 && s.nkv != s.nh) || (N == 1 && s.nkv > s.nh)) {
             fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
         }
         norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
@@ -427,7 +427,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         const bool direct_raw = (vb != nullptr) && !raw_legacy_copy;
         float* const raw_dst = direct_raw ? vb->raw : sc.raw;
         split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, raw_dst, N, qw, s.ixd);
-        if (s.ixh != s.nkv) {
+        if ((N > 1 && s.ixh != s.nkv) || (N == 1 && s.ixh > s.nh)) {
             fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
         }
         norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
@@ -641,8 +641,11 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);   // <Hq, Hk> = <q, k>
         // Wave 11: when preserve_tail is true (verify+commit pair), run speculative indexer append on vb.tail_save
         // so st.ix_tail stays untouched and attn_window_commit_dev skips 10x per-round restore D2D copies.
-        const bool use_scratch_tail = preserve_tail && !attn_tail_legacy_copy_enabled();
-        cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        const bool tail_legacy_copy = attn_tail_legacy_copy_enabled();
+        const bool use_scratch_tail = preserve_tail && !tail_legacy_copy;
+        if (preserve_tail || tail_legacy_copy) {
+            cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        }
         if (!direct_raw) {
             cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
         }
