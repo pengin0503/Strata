@@ -50,7 +50,7 @@ rl.on('line', async line => {
   if (!trimmed) return;
   let req;
   try { req = JSON.parse(trimmed); } catch { return; }
-  if (req.id === undefined || req.id === null) return;
+  if (!req || typeof req !== 'object' || req.id === undefined || req.id === null) return;
 
   try {
     if (req.method === 'initialize') {
@@ -63,6 +63,10 @@ rl.on('line', async line => {
           serverInfo: { name: 'strata-visual-browser', version: '1.0.0' },
         },
       });
+      return;
+    }
+    if (req.method === 'ping') {
+      write({ jsonrpc: '2.0', id: req.id, result: {} });
       return;
     }
     if (req.method === 'tools/list') {
@@ -102,3 +106,4 @@ rl.on('line', async line => {
     write({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: String(err?.message ?? err) } });
   }
 });
+rl.on('close', () => process.exit(0));

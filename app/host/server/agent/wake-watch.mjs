@@ -38,7 +38,7 @@ export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs 
   };
   stream = gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
     onItem: item => {
-      if (done) return;
+      if (done || !item || typeof item !== 'object') return;
       // A re-opened stream (the socket came back) starts with a fresh snapshot: a turn that began while it was away is in its records.
       if (item.type === 'snapshot') {
         if (!ready) {
@@ -55,7 +55,9 @@ export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs 
     },
     onError: () => close(),
   });
-  timer = setTimeout(close, maxMs);
-  timer.unref?.();
+  if (!done) {
+    timer = setTimeout(close, maxMs);
+    timer.unref?.();
+  }
   return { close, get active() { return !done; } };
 }
