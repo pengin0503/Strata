@@ -252,48 +252,42 @@ bool cur_dev_volta() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
+    int8_t v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = major == 7 && minor == 0 ? 2 : 1;
+        v = major == 7 && minor == 0 ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] == 2;
+    return v == 2;
 #endif
 }
 
-// The tokens a down kernel may carry in one launch on the current card, and the plain read's tile: the plain read
-// stages n_tok * TILEV floats ((N / 2) on sm_75, N elsewhere), staged two tiles of n_tok * H_TILE.  The shared-memory
-// opt-in is set here once per device (a per-DEVICE setting: a layer split runs these kernels on two cards).
+// Per-device dynamic smem opt-in and token-chunk capacity for down kernels.
 int down_chunk(bool staged, int* tile_out) {
-    static bool attr[64] = {};
-    static int chunk[64] = {};   // tokens the plain down kernel may carry in one launch on this card
-    static int chunk_staged[64] = {};  // the same for staged
-    static int tile[64] = {};    // the plain down kernel's TILEV on this card ((N / 2) on sm_75, N elsewhere)
+    static std::atomic<int8_t> attr[64]{};
+    static std::atomic<int> chunk[64]{};
+    static std::atomic<int> chunk_staged[64]{};
+    static std::atomic<int> tile[64]{};
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
         *tile_out = N;
         return kFusedGrMaxT;
     }
-    if (!attr[dev]) {
+    if (!attr[dev].load(std::memory_order_acquire)) {
         int optin = 0;
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        optin = strata::smem_optin_of(optin);   // STRATA_EMULATE_CC (tests only)
-        // the down kernel stages n_tok*TILEV floats of dynamic shared memory - 80 KB at the full 8 tokens of the
-        // CUDA tile.  sm_75 gets the smaller tile: all eight tokens fit one 40 KiB launch there (no more slicing),
-        // the TQ-5 prefetch holds half the registers, and the smaller blocks raise how many of the 41-block grid
-        // share an SM.  Cards whose opt-in is still below that (or that report no opt-in at all) slice the tokens;
-        // the down kernel's outputs (lo, inject_out) are strictly per-token, so the chunk boundaries are safe, and
-        // the up kernel below still sees every token of the batch in one launch.
+        optin = strata::smem_optin_of(optin);
 #if defined(__HIPCC__)
 #if defined(STRATA_HIP_GFX906)
-        const bool small_tile = false;  // gfx906: 64 KiB LDS, the N tile as before (8 tokens slice into launches)
+        const bool small_tile = false;
 #else
-        const bool small_tile = true;   // all eight tokens fit gfx1100's 64 KiB LDS at this tile
+        const bool small_tile = true;
 #endif
 #else
         int cc_maj = 0, cc_min = 0;
@@ -302,7 +296,7 @@ int down_chunk(bool staged, int* tile_out) {
         const bool small_tile = strata::cc_of(cc_maj, cc_min) == 75;
 #endif
         const int tv = small_tile ? (N / 2) : N;
-        tile[dev] = tv;
+        tile[dev].store(tv, std::memory_order_relaxed);
         int want = (int) (kFusedGrMaxT * tv * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         if (small_tile) {
@@ -329,11 +323,7 @@ int down_chunk(bool staged, int* tile_out) {
         set_staged_attr(gr_down_staged_kernel<6, true>, 6);
         set_staged_attr(gr_down_staged_kernel<4, false>, 4);
         set_staged_attr(gr_down_staged_kernel<kFusedGrMaxT, false>, kFusedGrMaxT);
-        cudaGetLastError();      // drop any error the attempt left behind
-        // The opt-in is a promise a pre-Volta card does not keep: an sm_60 answers 65536 and accepts the
-        // cudaFuncSetAttribute for 61440 B, then fails the LAUNCH with "invalid argument".  What such a card
-        // will launch is its per-block limit, so the capacity comes from that below sm_70 - the same tokens
-        // the "no opt-in" branch assumes, but taken from the attribute that is actually enforced.
+        cudaGetLastError();
 #if defined(__HIPCC__)
         const int usable = optin > 0 ? optin : 48 * 1024;
 #else
@@ -344,13 +334,14 @@ int down_chunk(bool staged, int* tile_out) {
         const int usable = (cc >= 7 && optin > 0) ? optin : per_block;
 #endif
         const int capacity = usable / (int) (tv * sizeof(float));
-        chunk[dev] = capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity);
+        chunk[dev].store(capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity), std::memory_order_relaxed);
         const int capacity_staged = usable / (int) (2 * H_TILE * sizeof(float));
-        chunk_staged[dev] = capacity_staged < 1 ? 1 : (capacity_staged > kFusedGrMaxT ? kFusedGrMaxT : capacity_staged);
-        attr[dev] = true;
+        chunk_staged[dev].store(capacity_staged < 1 ? 1 : (capacity_staged > kFusedGrMaxT ? kFusedGrMaxT : capacity_staged), std::memory_order_relaxed);
+        attr[dev].store(1, std::memory_order_release);
     }
-    *tile_out = tile[dev] ? tile[dev] : N;
-    return staged ? chunk_staged[dev] : chunk[dev];
+    const int tv = tile[dev].load(std::memory_order_relaxed);
+    *tile_out = tv ? tv : N;
+    return (staged ? chunk_staged[dev] : chunk[dev]).load(std::memory_order_relaxed);
 }
 
 // The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as
@@ -381,15 +372,17 @@ bool norm_fast_on() {
 #if defined(__HIPCC__)
     static const int env = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
+    int8_t v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                       (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
+        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+            (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] == 2;
+    return v == 2;
 #else
     // CUDA: opt-in with STRATA_GR_NORM_FAST=1 (measured on sm_70 only)
     static const bool on = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr && std::atoi(e) != 0; }();
@@ -411,17 +404,18 @@ bool up75_on() {
 #if defined(__HIPCC__)
     return false;   // default OFF on HIP; STRATA_GR_UP75=1 opts in on gfx1101
 #else
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
+    int8_t v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        // Turing (STRATA_SM75_PERF=1), and a 12.0 card (sm120_series.hpp: RTX PRO 5000, a 4-token verify round -1.7%)
-        per_dev[dev] = strata::sm75_default(major, minor) || strata::sm12x_default(major, minor, strata::kGb10GrUp75) ? 2 : 1;
+        v = strata::sm75_default(major, minor) || strata::sm12x_default(major, minor, strata::kGb10GrUp75) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] == 2;
+    return v == 2;
 #endif
 }
 // sm_75 / a 12.0 card: the staged down kernel's tokens per block (gridDim.y = ct / tg), 0 = one block row for all of them.
@@ -434,24 +428,21 @@ int down_tg(int ct) {
     static const int env = [] { const char* v = std::getenv("STRATA_GR_DOWN_TG"); return v ? std::atoi(v) : -1; }();
     if (ct < 2) return 0;
     if (env >= 0) return env > 0 && env <= 3 && ct % env == 0 ? env : 0;
-    // fused_gr_bench cold on an RTX 2080 Ti (down incl. a stamp): T 4 29.1 -> 27.3 us, T 6 38.5 -> 32.2 with pairs;
-    // one token per block is slower at every T (the weights are read from L2 once per group)
-    static int per_dev[64];   // 0 unknown, 1 no, 2 sm_75, 3 a 12.0 card with 80+ SMs, 4 a smaller 12.0 card
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 sm_75, 3 sm_120 80+ SMs, 4 smaller sm_120
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
-    if (!per_dev[dev]) {
+    int8_t v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         int major = 0, minor = 0, sms = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        per_dev[dev] = strata::sm75_default(major, minor) ? 2 : strata::sm12x_default(major, minor, strata::kGb10GrDownTg) ? (sms >= 80 ? 3 : 4) : 1;   // Turing, STRATA_SM75_PERF=1
+        v = strata::sm75_default(major, minor) ? 2 : strata::sm12x_default(major, minor, strata::kGb10GrDownTg) ? (sms >= 80 ? 3 : 4) : 1;
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    // a 12.0 card (sm120_series.hpp) with 80+ SMs: one token a block row for every launch of 2+ tokens (RTX PRO 5000, fixed
-    // rounds against token pairs: 2 tokens -2.1%, 3 -2.3%, 4 -0.2%, 5 -2.5%; pairs against no split at 4 tokens -2.4%); a
-    // smaller one (RTX 5070, 48 SMs: 1 and 2 could not be told apart, an earlier run leaned to 2) token pairs at every even launch
-    if (per_dev[dev] == 3) return ct >= 2 ? 1 : 0;
-    if (per_dev[dev] == 4) return ct % 2 == 0 ? 2 : 0;
-    return per_dev[dev] == 2 && (ct == 4 || ct == 6) ? 2 : 0;
+    if (v == 3) return ct >= 2 ? 1 : 0;
+    if (v == 4) return ct % 2 == 0 ? 2 : 0;
+    return v == 2 && (ct == 4 || ct == 6) ? 2 : 0;
 #endif
 }
 // STRATA_GR_R2 (v3 read, 5..8-token launches; default 2): 0 = the generic kernels as before, 1 / 2 / 4 = the exact-T kernels with that many down
@@ -484,9 +475,13 @@ constexpr bool kV70Shape = LR == 320 && HC == 4 && (D / 8) % 32 == 0 && N % V70_
 #define STRATA_GR_V70_DEVICE 1
 #endif
 __device__ __forceinline__ float v70_xor8(float v) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return strata::kernels::s26ts::tplain<4>(v);
+#else
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 template <int T>
 __global__ void __launch_bounds__(32 * T) gr_down_ts_kernel(GrMulti m) {
@@ -858,13 +853,17 @@ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
 // 4, 2, 1 are shuffles inside the 8 - the same tree, bitwise the same sum, 3 shuffles a token instead of 5 and no
 // idle lanes on the tail chunks.  A block's 64 rows are 2 passes of 32 groups, their weights loaded up front.
 __device__ __forceinline__ float xor8(float v) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return strata::kernels::s26ts::tplain<4>(v);
+#elif defined(__HIPCC__)
 #pragma unroll
-#if defined(__HIPCC__)
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
-#else
-    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-#endif
     return v;
+#else
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
 }
 __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
@@ -1000,7 +999,7 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
         if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
     }
 }
-__global__ void gr_down_finish_kernel(GrMulti m) {
+__global__ void __launch_bounds__(256) gr_down_finish_kernel(GrMulti m) {
     const float* part = g_gr_part;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int k = i / GS_ROWS, r = i - k * GS_ROWS;
