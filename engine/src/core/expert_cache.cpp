@@ -1,7 +1,9 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
 #include "strata/core/wddm_anti_sawtooth.hpp"
+#endif
 #include "strata/core/mira_hot_stage_cache.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
@@ -138,16 +140,6 @@ uint64_t safe_hip_cap_bytes_if_enabled() noexcept {
     return 0ULL;
 }
 
-// Low-overhead lock-free hotset hit/miss counters (strictly opt-in via STRATA_ONLINE_HOTSET_TRACKER=1).
-bool hotset_telemetry_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ONLINE_HOTSET_TRACKER");
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }();
-    return on;
-}
-std::atomic<uint64_t> g_hotset_hits{0};
-std::atomic<uint64_t> g_hotset_misses{0};
 }  // namespace
 
 // See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
@@ -961,15 +953,7 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const int32_t slot = residency_[(size_t) (layer * n_expert_ + expert)];
     // Deterministic eviction guard: a slot outside [0, live_slots_) is never treated as resident.
-    const int32_t effective = (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
-    if (hotset_telemetry_enabled()) {
-        if (effective != kNotResident) {
-            g_hotset_hits.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            g_hotset_misses.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    return effective;
+    return (slot >= 0 && slot < live_slots_) ? slot : kNotResident;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
