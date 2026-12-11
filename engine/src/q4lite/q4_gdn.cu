@@ -280,13 +280,19 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         if (!launch_ok(err, "gdn_run(chunk)")) return false;
 #endif
     }
+    // Single-pass tail recurrence: gdn_step_norm_multi(..., sc.keep, stream, /*t_out_begin=*/0)
+    // computes identical y outputs AND commits st.S in 1 pass (eliminates 2x duplicate 60 MB GDN state read).
+    // Kill-switch: STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL=1 restores the legacy 2-pass call for A/B debugging.
+    static const bool legacy_double_tail = env_int("STRATA_Q4_GDN_LEGACY_DOUBLE_TAIL", 0) != 0;
     for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);
         set_keep(sc, n, stream);
+        if (legacy_double_tail) {
+            K::gdn_step_norm_multi(st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
+                                   kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr, stream);   // legacy outputs-only pass
+        }
         K::gdn_step_norm_multi(st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
-                               kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr, stream);       // outputs, state untouched
-        K::gdn_step_norm_multi(st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
-                               kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, sc.keep, stream);       // commit: state advances n tokens
+                               kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, sc.keep, stream);       // outputs + state commit in 1 pass
     }
     return launch_ok(err, "gdn_run(tail)");
 }
@@ -299,7 +305,11 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     namespace K = strata::kernels;
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
     cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    // State-only commit (t_out_begin=n) never reads vb.z; skip 30x per-step D2D copy unless legacy output commit is forced.
+    static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
+    if (!commit_state_only) {
+        cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    }
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
     vb.n = N;
@@ -315,7 +325,9 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     namespace K = strata::kernels;
     const int C = s.conv_dim();
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
+    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream,
+                           commit_state_only ? n : 0);
     return launch_ok(err, "gdn_commit_dev");
 }
 
@@ -327,7 +339,9 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     const int C = s.conv_dim();
     set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
-    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream);
+    static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
+    K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream,
+                           commit_state_only ? vb.n : 0);
     vb.n = 0;
     return launch_ok(err, "gdn_commit");
 }
