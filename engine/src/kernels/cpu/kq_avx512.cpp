@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 namespace strata::kernels::cpu {
 namespace {
@@ -273,6 +274,22 @@ inline void q80_tile_n(int k, const Q80Exp* e, int nb, const void* const* act, c
 
 // The part of a Q4_K token's mins term that does not depend on the row: ggml's hadd of a block's 16 bsums (eight 32-value sums), once a call for every token and block (q8s[t * nb + i]),
 // not once a row.  A call of up to 8 tokens and 32 blocks keeps them on the stack.
+struct AlignedScratch {
+    void* data = nullptr;
+    size_t cap_bytes = 0;
+    ~AlignedScratch() {
+        if (data) ::operator delete(data, std::align_val_t{64});
+    }
+    void* get_bytes(size_t need_bytes) {
+        if (need_bytes > cap_bytes) {
+            if (data) ::operator delete(data, std::align_val_t{64});
+            data = ::operator new(need_bytes, std::align_val_t{64});
+            cap_bytes = need_bytes;
+        }
+        return data;
+    }
+};
+
 constexpr size_t kQ8sStack = 256;
 inline void q8s_prep(const void* const* act, int nt, int nb, __m128i* q8s) {
     for (int t = 0; t < nt; ++t)
@@ -311,8 +328,9 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
     }
     Q4KExp eg[kMaxNbK], eu[kMaxNbK];
     alignas(64) __m128i q8s_stack[kQ8sStack];
+    thread_local AlignedScratch q8s_tls;
     const size_t need = (size_t) nt * (size_t) nb;
-    __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
+    __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(q8s_tls.get_bytes(need * sizeof(__m128i)));
     q8s_prep(act, nt, nb, q8s);
     const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
     for (int r = r0; r < r1; ++r) {
@@ -331,7 +349,6 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
             for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }
-    if (q8s != q8s_stack) std::free(q8s);
 }
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
@@ -341,8 +358,9 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         if (nb > kMaxNbK) { kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1); return; }
         Q4KExp e[kMaxNbK];
         alignas(64) __m128i q8s_stack[kQ8sStack];
+        thread_local AlignedScratch q8s_tls;
         const size_t need = (size_t) nt * (size_t) nb;
-        __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
+        __m128i* q8s = need <= kQ8sStack ? q8s_stack : static_cast<__m128i*>(q8s_tls.get_bytes(need * sizeof(__m128i)));
         q8s_prep(act, nt, nb, q8s);
         const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
         for (int r = r0; r < r1; ++r) {
@@ -355,7 +373,6 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
             }
         }
-        if (q8s != q8s_stack) std::free(q8s);
         return;
     }
     const int nb = n / 32;
@@ -366,8 +383,9 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     if (type == 7) {
         Q51Exp e[kMaxNb32];
         alignas(64) float yt_stack[kYStack];
+        thread_local AlignedScratch yt_tls;
         const size_t need = 2 * (size_t) nt * (size_t) nb;
-        float* yt = need <= kYStack ? yt_stack : (float*) std::malloc(need * sizeof(float));
+        float* yt = need <= kYStack ? yt_stack : static_cast<float*>(yt_tls.get_bytes(need * sizeof(float)));
         q51_prep(act, nt, nb, yt);
         const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
         for (int r = r0; r < r1; ++r) {
@@ -380,12 +398,12 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
             }
         }
-        if (yt != yt_stack) std::free(yt);
     } else {
         Q80Exp e[kMaxNb32];
         alignas(64) float yd_stack[kYStack];
+        thread_local AlignedScratch yd_tls;
         const size_t need = (size_t) nt * (size_t) nb;
-        float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
+        float* yd = need <= kYStack ? yd_stack : static_cast<float*>(yd_tls.get_bytes(need * sizeof(float)));
         q80_prep(act, nt, nb, yd);
         const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
         for (int r = r0; r < r1; ++r) {
@@ -398,7 +416,6 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
                 for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
             }
         }
-        if (yd != yd_stack) std::free(yd);
     }
 }
 
