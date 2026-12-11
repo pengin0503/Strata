@@ -125,6 +125,8 @@ struct MixMtpDrafter {
     int* h_arg_pinned = nullptr;
 
     hipStream_t stream = nullptr;
+    hipEvent_t ev_emb_h2d = nullptr;
+    bool emb_h2d_inflight = false;
     const strata::core::Mix1GpuModel* target = nullptr;
     int max_ctx = 4096;
     double load_sec = 0.0;
@@ -372,6 +374,7 @@ struct MixMtpDrafter {
         }
         check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * kD * sizeof(float)), "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
+        check(hipEventCreateWithFlags(&ev_emb_h2d, hipEventDisableTiming), "mtp ev_emb_h2d");
 
         const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
         const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
@@ -588,10 +591,24 @@ struct MixMtpDrafter {
     // commit_kv = false : speculative chain step (writes KV at pos0 without advancing indexer tail).
     // If want_next: runs final mixer + target lm_head on the last row and returns its greedy token.
     int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
+        if (emb_h2d_inflight) {
+            check(hipEventSynchronize(ev_emb_h2d), "mtp wait prev emb h2d");
+            emb_h2d_inflight = false;
+        }
         for (int i = 0; i < n; ++i) {
             target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * kD);
         }
         check(hipMemcpyAsync(d_E, h_embed_pinned, static_cast<size_t>(n) * kD * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
+        // Wave 15a: For want_next==false (AutoSAM/SuffixV3 KV commit & eager prefill),
+        // guard h_embed_pinned with an event instead of stalling stream before verify_step.
+        static const bool nohead_force_sync = []() {
+            const char* v = std::getenv("STRATA_MTP_NOHEAD_SYNC");
+            return v && std::atoi(v) != 0;
+        }();
+        if (!want_next && !nohead_force_sync && ev_emb_h2d) {
+            check(hipEventRecord(ev_emb_h2d, stream), "mtp record emb h2d");
+            emb_h2d_inflight = true;
+        }
 
         if (use_graph && want_next && has_saved_tail && !commit_kv && n == 1 && d_R == d_Rsel) {
             strata::q4lite::attn_win_set_pos(as, win, pos0, 1, stream);
@@ -689,7 +706,9 @@ struct MixMtpDrafter {
         }
 
         if (!want_next) {
-            check(hipStreamSynchronize(stream), "mtp step sync");
+            if (nohead_force_sync || !ev_emb_h2d) {
+                check(hipStreamSynchronize(stream), "mtp step sync");
+            }
             return -1;
         }
         check(hipMemcpyAsync(h_arg_pinned, d_arg, sizeof(int), hipMemcpyDeviceToHost, stream), "mtp arg d2h");
@@ -702,6 +721,11 @@ struct MixMtpDrafter {
     double total_mib() const { return (w_bytes + expert_bytes + arena_bytes + q4_lm_bytes) / 1048576.0; }
 
     ~MixMtpDrafter() {
+        if (emb_h2d_inflight && stream) {
+            (void)hipStreamSynchronize(stream);
+            emb_h2d_inflight = false;
+        }
+        if (ev_emb_h2d) (void)hipEventDestroy(ev_emb_h2d);
         if (chain_graph) (void)hipGraphExecDestroy(chain_graph);
         for (int i = 0; i <= kMaxN; ++i) {
             if (ref_graph[i]) (void)hipGraphExecDestroy(ref_graph[i]);
