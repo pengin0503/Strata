@@ -2,8 +2,12 @@
 so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
+import math
 import os
+import queue
+import time
 import platform
 import re
 import signal
@@ -1264,6 +1268,7 @@ def prepare_mix_serve_launch(
     env = dict(plan.env)
     for k in plan.unset_env:
         env.pop(k, None)
+    _record_mix_launch_loras(args, build_mix_lora_metadata(plan.loras))
     return args, env
 
 
@@ -1280,3 +1285,386 @@ def validate_resume_prefix_extension(
     if list(prompt_tokens[:reported_reused]) != list(prev_tokens[:reported_reused]):
         return 0
     return int(reported_reused)
+
+
+_MIX_LAUNCH_LORAS_LOCK = threading.Lock()
+_MIX_LAUNCH_LORAS_BY_ARGS: dict[tuple[str, ...], list[dict]] = {}
+
+
+def _record_mix_launch_loras(args: list[str] | tuple[str, ...], loras: list[dict]) -> None:
+    key = tuple(str(a) for a in args)
+    with _MIX_LAUNCH_LORAS_LOCK:
+        if len(_MIX_LAUNCH_LORAS_BY_ARGS) >= 64:
+            _MIX_LAUNCH_LORAS_BY_ARGS.clear()
+        _MIX_LAUNCH_LORAS_BY_ARGS[key] = [dict(item) for item in loras]
+
+
+def build_mix_lora_metadata(loras: object) -> list[dict]:
+    """Normalize configured LoRAs into runtime metadata dicts (index, path, scale, estimated_vram_mib)."""
+    from serve import mix_serve_adapter
+
+    specs = mix_serve_adapter.normalize_lora_specs(loras)
+    out: list[dict] = []
+    for idx, spec in enumerate(specs):
+        est_mib = mix_serve_adapter.estimate_lora_vram_mib([spec])
+        out.append(
+            {
+                "index": idx,
+                "path": spec.path,
+                "scale": float(spec.scale),
+                "estimated_vram_mib": float(est_mib),
+            }
+        )
+    return out
+
+
+def extract_mix_loras_from_args(args: list[str] | tuple[str, ...] | None) -> list[dict]:
+    """Extract configured LoRA metadata from ``strata-mix`` CLI arguments."""
+    if not args:
+        return []
+    seq = [str(a) for a in args]
+    with _MIX_LAUNCH_LORAS_LOCK:
+        cached = _MIX_LAUNCH_LORAS_BY_ARGS.get(tuple(seq))
+    if cached is not None:
+        return [dict(item) for item in cached]
+
+    raw_specs: list[dict] = []
+    i = 0
+    while i < len(seq):
+        tok = seq[i]
+        if tok == "--lora" and i + 1 < len(seq):
+            path = seq[i + 1]
+            scale = 1.0
+            i += 2
+            if i + 1 < len(seq) and seq[i] == "--lora-scale":
+                try:
+                    scale = float(seq[i + 1])
+                except ValueError:
+                    scale = 1.0
+                i += 2
+            raw_specs.append({"path": path, "scale": scale})
+        elif tok == "--lora-scaled" and i + 2 < len(seq):
+            path = seq[i + 1]
+            try:
+                scale = float(seq[i + 2])
+            except ValueError:
+                scale = 1.0
+            raw_specs.append({"path": path, "scale": scale})
+            i += 3
+        else:
+            i += 1
+    return build_mix_lora_metadata(raw_specs)
+
+
+def validate_lora_scale_request(
+    index: object,
+    scale: object,
+    lora_count: int | None = None,
+) -> tuple[int, float]:
+    """Validate runtime LoRA scale inputs hardware-free.
+
+    Raises:
+        ValueError: invalid type, negative index, non-finite scale, or invalid lora_count.
+        IndexError: index >= lora_count when lora_count is provided.
+    """
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ValueError(f"index must be an integer >= 0, got {index!r}")
+    if index < 0:
+        raise ValueError(f"index must be >= 0, got {index}")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        raise ValueError(f"scale must be a finite number, got {scale!r}")
+    scale_f = float(scale)
+    if not math.isfinite(scale_f):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+    if lora_count is not None:
+        if isinstance(lora_count, bool) or not isinstance(lora_count, int) or lora_count < 0:
+            raise ValueError(f"lora_count must be an integer >= 0, got {lora_count!r}")
+        if index >= lora_count:
+            raise IndexError(f"LoRA index {index} out of range (loaded={lora_count})")
+    return index, scale_f
+
+
+def parse_lora_scale_response(line: str) -> tuple[int, float]:
+    """Parse one response line from ``strata-mix --serve`` for ``LORA_SCALE <idx> <scale>``."""
+    text = (line or "").strip()
+    if not text:
+        raise RuntimeError("empty response from engine for LORA_SCALE")
+    if text.startswith("ERR"):
+        msg = text[3:].strip() or "engine refused LORA_SCALE command"
+        low = msg.lower()
+        if "invalid lora idx" in low or "out of range" in low:
+            raise IndexError(msg)
+        raise ValueError(msg)
+    parts = text.split()
+    if len(parts) >= 4 and parts[0] == "OK" and parts[1] == "LORA_SCALE":
+        try:
+            idx = int(parts[2])
+            scale_f = float(parts[3])
+        except ValueError:
+            raise RuntimeError(f"malformed LORA_SCALE response: {text!r}") from None
+        if idx < 0 or not math.isfinite(scale_f):
+            raise RuntimeError(f"invalid LORA_SCALE response values: {text!r}")
+        return idx, scale_f
+    raise RuntimeError(f"unexpected LORA_SCALE response: {text!r}")
+
+
+class MixServeLoraSession:
+    """Thread-safe runtime LoRA state and ``LORA_SCALE`` controller for ``strata-mix --serve``."""
+
+    def __init__(
+        self,
+        loras: object = (),
+        *,
+        proc=None,
+        lines=None,
+        lock=None,
+        exclusive_control=None,
+        send_command=None,
+        timeout: float = 30.0,
+    ) -> None:
+        self._loras: list[dict] = self._normalize_initial_loras(loras)
+        self._lock = lock if lock is not None else threading.RLock()
+        self._exclusive_control = exclusive_control
+        self.proc = proc
+        self.lines = lines
+        self._send_command = send_command
+        self.timeout = float(timeout)
+
+    @staticmethod
+    def _normalize_initial_loras(loras: object) -> list[dict]:
+        if isinstance(loras, list) and all(
+            isinstance(item, dict)
+            and "path" in item
+            and "scale" in item
+            and "estimated_vram_mib" in item
+            for item in loras
+        ):
+            out = []
+            for idx, item in enumerate(loras):
+                out.append(
+                    {
+                        "index": idx,
+                        "path": str(item["path"]),
+                        "scale": float(item["scale"]),
+                        "estimated_vram_mib": float(item["estimated_vram_mib"]),
+                    }
+                )
+            return out
+        return build_mix_lora_metadata(loras)
+
+    @property
+    def loras(self) -> list[dict]:
+        with self._lock:
+            return [dict(item) for item in self._loras]
+
+    @property
+    def estimated_vram_mib(self) -> float:
+        with self._lock:
+            return round(
+                sum(float(item.get("estimated_vram_mib", 0.0)) for item in self._loras),
+                2,
+            )
+
+    def list_loras(self) -> dict:
+        """Return OpenAI-style list payload describing configured/active LoRAs."""
+        with self._lock:
+            items = [dict(item) for item in self._loras]
+            est = round(
+                sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
+                2,
+            )
+            return {
+                "object": "list",
+                "data": items,
+                "count": len(items),
+                "estimated_vram_mib": est,
+            }
+
+    def _exchange_command(self, cmd: str, timeout: float) -> str:
+        if self._send_command is not None:
+            return str(self._send_command(cmd, timeout))
+        proc = self.proc
+        if proc is None:
+            raise EngineDied("the engine is not running")
+        poll = getattr(proc, "poll", None)
+        if callable(poll) and poll() is not None:
+            raise EngineDied("the engine is not running")
+        stdin = getattr(proc, "stdin", None)
+        if stdin is None:
+            raise EngineDied("the engine stdin is not available")
+        try:
+            stdin.write(cmd + "\n")
+            stdin.flush()
+        except OSError as exc:
+            raise EngineDied(f"failed to send command to engine: {exc}") from exc
+
+        if self.lines is not None:
+            deadline = time.monotonic() + max(0.1, float(timeout))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EngineDied("the engine did not answer the LORA_SCALE command")
+                try:
+                    line = self.lines.get(timeout=min(remaining, 1.0))
+                except queue.Empty:
+                    continue
+                if line is None:
+                    raise EngineDied("the engine ended")
+                if str(line).strip():
+                    return str(line)
+
+        stdout = getattr(proc, "stdout", None)
+        if stdout is None:
+            raise EngineDied("the engine stdout is not available")
+        raw = stdout.readline()
+        if raw is None or raw == "":
+            raise EngineDied("the engine ended")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        return str(raw)
+
+    def set_lora_scale(
+        self,
+        index: int,
+        scale: float,
+        *,
+        timeout: float | None = None,
+    ) -> dict:
+        """Send ``LORA_SCALE <index> <scale>`` to ``strata-mix --serve`` and update tracked scale."""
+        wait_s = self.timeout if timeout is None else float(timeout)
+        with self._lock:
+            idx, scale_f = validate_lora_scale_request(
+                index,
+                scale,
+                lora_count=len(self._loras),
+            )
+            ctl_ctx = self._exclusive_control() if callable(self._exclusive_control) else nullcontext()
+            with ctl_ctx:
+                cmd = f"LORA_SCALE {idx} {scale_f:g}"
+                response_line = self._exchange_command(cmd, wait_s)
+            resp_idx, resp_scale = parse_lora_scale_response(response_line)
+            if resp_idx != idx:
+                raise RuntimeError(
+                    f"LORA_SCALE response index mismatch: expected {idx}, got {resp_idx}"
+                )
+            self._loras[idx]["scale"] = resp_scale
+            items = [dict(item) for item in self._loras]
+            est = round(
+                sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
+                2,
+            )
+            return {
+                "status": "ok",
+                "index": idx,
+                "scale": resp_scale,
+                "lora": dict(self._loras[idx]),
+                "loras": items,
+                "count": len(items),
+                "estimated_vram_mib": est,
+            }
+
+
+def is_mix_serve_engine(engine) -> bool:
+    """Return True when ``engine`` is a ``strata-mix --serve`` engine/session."""
+    if engine is None:
+        return False
+    if isinstance(engine, MixServeLoraSession):
+        return True
+    spawn = getattr(engine, "spawn", None)
+    if isinstance(spawn, (tuple, list)) and spawn:
+        if os.path.basename(str(spawn[0])).lower().startswith("strata-mix"):
+            return True
+    info = getattr(engine, "info", None)
+    if isinstance(info, dict) and str(info.get("engine") or "").lower().startswith("strata-mix"):
+        return True
+    return False
+
+
+def get_mix_serve_lora_session(engine) -> MixServeLoraSession | None:
+    """Return or lazily attach a ``MixServeLoraSession`` for a ``strata-mix --serve`` engine."""
+    if engine is None:
+        return None
+    if isinstance(engine, MixServeLoraSession):
+        return engine
+    if not is_mix_serve_engine(engine):
+        return None
+    session = getattr(engine, "_mix_lora_session", None)
+    if not isinstance(session, MixServeLoraSession):
+        spawn = getattr(engine, "spawn", None)
+        args = spawn[1] if isinstance(spawn, (tuple, list)) and len(spawn) > 1 else []
+        initial_loras = getattr(engine, "loras", None)
+        if initial_loras is None:
+            initial_loras = extract_mix_loras_from_args(args)
+        session = MixServeLoraSession(
+            initial_loras,
+            proc=getattr(engine, "proc", None),
+            lines=getattr(engine, "lines", None),
+            lock=getattr(engine, "_lock", None),
+            exclusive_control=getattr(engine, "_exclusive_control", None),
+        )
+        try:
+            engine._mix_lora_session = session
+        except Exception:
+            pass
+    else:
+        session.proc = getattr(engine, "proc", session.proc)
+        session.lines = getattr(engine, "lines", session.lines)
+    return session
+
+
+def engine_list_loras(engine) -> dict:
+    """Return the active engine's LoRA list payload (empty list when unsupported or none loaded)."""
+    if engine is None:
+        return {"object": "list", "data": [], "count": 0, "estimated_vram_mib": 0.0}
+    if hasattr(engine, "list_loras") and callable(engine.list_loras):
+        res = engine.list_loras()
+        if isinstance(res, dict) and "data" in res:
+            data = list(res.get("data") or [])
+            return {
+                "object": str(res.get("object") or "list"),
+                "data": data,
+                "count": int(res.get("count", len(data))),
+                "estimated_vram_mib": round(
+                    float(
+                        res.get(
+                            "estimated_vram_mib",
+                            sum(float(item.get("estimated_vram_mib", 0.0)) for item in data if isinstance(item, dict)),
+                        )
+                    ),
+                    2,
+                ),
+            }
+        if isinstance(res, list):
+            est = round(
+                sum(float(item.get("estimated_vram_mib", 0.0)) for item in res if isinstance(item, dict)),
+                2,
+            )
+            return {"object": "list", "data": res, "count": len(res), "estimated_vram_mib": est}
+    session = get_mix_serve_lora_session(engine)
+    if session is not None:
+        return session.list_loras()
+    return {"object": "list", "data": [], "count": 0, "estimated_vram_mib": 0.0}
+
+
+def engine_set_lora_scale(
+    engine,
+    index: int,
+    scale: float,
+    *,
+    timeout: float | None = None,
+) -> dict:
+    """Forward a validated runtime LoRA scale update to the active engine."""
+    idx, scale_f = validate_lora_scale_request(index, scale)
+    if engine is None:
+        raise NotImplementedError("active engine does not support runtime LoRA scaling")
+    if hasattr(engine, "set_lora_scale") and callable(engine.set_lora_scale):
+        if timeout is not None:
+            try:
+                return engine.set_lora_scale(idx, scale_f, timeout=timeout)
+            except TypeError:
+                pass
+        return engine.set_lora_scale(idx, scale_f)
+    session = get_mix_serve_lora_session(engine)
+    if session is not None:
+        return session.set_lora_scale(idx, scale_f, timeout=timeout)
+    raise NotImplementedError("active engine does not support runtime LoRA scaling")
