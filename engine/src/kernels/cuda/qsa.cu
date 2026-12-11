@@ -50,6 +50,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -116,6 +117,60 @@ void validate(const QsaShapes& s, const char* who) {
 }
 
 __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits); }
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_QSA_DPP_W32 1
+#else
+#define STRATA_QSA_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ int shfl_xor_i32(int v) {
+#if STRATA_QSA_DPP_W32
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float shfl_xor_f32(float v) {
+#if STRATA_QSA_DPP_W32
+    return __int_as_float(shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ double shfl_xor_f64(double v) {
+#if STRATA_QSA_DPP_W32
+    int halves[2];
+    memcpy(halves, &v, sizeof(double));
+    halves[0] = shfl_xor_i32<O>(halves[0]);
+    halves[1] = shfl_xor_i32<O>(halves[1]);
+    double out;
+    memcpy(&out, halves, sizeof(double));
+    return out;
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+__device__ __forceinline__ int warp_sum_i32(int v) {
+    v += shfl_xor_i32<16>(v);
+    v += shfl_xor_i32<8>(v);
+    v += shfl_xor_i32<4>(v);
+    v += shfl_xor_i32<2>(v);
+    v += shfl_xor_i32<1>(v);
+    return v;
+}
 
 // ================= 1. kv_append =================
 
@@ -268,7 +323,11 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     for (int d = lane; d < idx_dim; d += 32)
         acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
                                        (double) q_idx[(size_t) wid * idx_dim + d]));
-    for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+    acc = __dadd_rn(acc, shfl_xor_f64<16>(acc));
+    acc = __dadd_rn(acc, shfl_xor_f64<8>(acc));
+    acc = __dadd_rn(acc, shfl_xor_f64<4>(acc));
+    acc = __dadd_rn(acc, shfl_xor_f64<2>(acc));
+    acc = __dadd_rn(acc, shfl_xor_f64<1>(acc));
     if (lane == 0) s_dot[wid] = acc;
     __syncthreads();
 
@@ -319,19 +378,24 @@ __global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __r
 
     // ---- binary lifting: the largest key v with count(key >= v) >= width.  Monotone in v, so setting the
     // bits from the top down lands on exactly that value, and count(>= v) >= width > count(>= v+1).
+    const int lane = t & 31, wid = t >> 5;
+    constexpr int kTopkWarps = TOPK_THREADS / 32;
     uint32_t v = 0u;
     for (int bit = 31; bit >= 0; --bit) {
         const uint32_t cand = v | (1u << bit);
         int c = 0;
         for (long long j = lo; j < hi; ++j) if (order_key(scores[j]) >= cand) ++c;
-        s_a[t] = c;
+        c = warp_sum_i32(c);
+        if (lane == 0) s_a[wid] = c;
         __syncthreads();
-        for (int s = TOPK_THREADS / 2; s > 0; s >>= 1) {
-            if (t < s) s_a[t] += s_a[t + s];
-            __syncthreads();
+        if (wid == 0) {
+            int wsum = (lane < kTopkWarps) ? s_a[lane] : 0;
+            wsum = warp_sum_i32(wsum);
+            if (lane == 0) s_a[0] = wsum;
         }
+        __syncthreads();
         const int tot = s_a[0];
-        __syncthreads();     // before the next round overwrites s_a
+        __syncthreads();     // before the next round (or post-loop gt/eq) overwrites s_a
         if (tot >= (int) width) v = cand;
     }
     const uint32_t thr = v;
@@ -426,12 +490,20 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
 // ================= 6. qsa_attend =================
 
 __device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    v = fmaxf(v, shfl_xor_f32<16>(v));
+    v = fmaxf(v, shfl_xor_f32<8>(v));
+    v = fmaxf(v, shfl_xor_f32<4>(v));
+    v = fmaxf(v, shfl_xor_f32<2>(v));
+    v = fmaxf(v, shfl_xor_f32<1>(v));
     return v;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    v += shfl_xor_f32<16>(v);
+    v += shfl_xor_f32<8>(v);
+    v += shfl_xor_f32<4>(v);
+    v += shfl_xor_f32<2>(v);
+    v += shfl_xor_f32<1>(v);
     return v;
 }
 
@@ -497,7 +569,6 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
     }
     __syncthreads();
     const float inv = red[0];
-    __syncthreads();
 
     float acc = 0.0f;
     for (long long j = 0; j < n_ids; ++j)
@@ -666,14 +737,13 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     // exactly what it wants.  The opt-in therefore happens once, for the capacity.
     const size_t smem = (size_t) (max_ids + 32) * sizeof(float);
     // per DEVICE: the opt-in is a device setting (a layer split runs this on two cards)
-    static size_t s_configured_dev[64] = {};
+    static std::atomic<size_t> s_configured_dev[64] = {};
     int cur_dev = 0;
     cudaGetDevice(&cur_dev);
-    size_t& s_configured = s_configured_dev[(cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0];
-    if (smem > s_configured) {
-        int dev = 0, max_shared = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    std::atomic<size_t>& s_configured = s_configured_dev[(cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0];
+    if (smem > s_configured.load(std::memory_order_acquire)) {
+        int max_shared = 0;
+        cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur_dev);
         max_shared = strata::smem_optin_of(max_shared);
         if ((int) smem > max_shared) {
             std::fprintf(stderr, "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit\n",
@@ -686,7 +756,7 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
             std::fprintf(stderr, "qsa: qsa_attend: shared opt-in: %s\n", cudaGetErrorString(e));
             std::exit(1);
         }
-        s_configured = smem;
+        s_configured.store(smem, std::memory_order_release);
     }
     qsa_attend_kernel<<<(unsigned) s.n_head, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
         q, k_scratch, v_scratch, step, (int) s.n_head, (int) s.n_head_kv, (int) s.head_dim, attn, weights);
