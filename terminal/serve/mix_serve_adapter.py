@@ -73,6 +73,53 @@ class LoraAdapterSpec:
     vram_mib: Optional[float] = None
 
 
+# Curated +alpha LoRA stack presets for Qwen4-35B-A3B on RX 7800 XT (16 GiB).
+LORA_ALPHA_STACK_PRESETS: Dict[str, Dict[str, object]] = {
+    "ja_fix_plus_omp_v3": {
+        "id": "ja_fix_plus_omp_v3",
+        "estimated_vram_mib": 288.0,
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 1.0),
+        ),
+    },
+    "ja_fix_omp_swiftfly_stem": {
+        "id": "ja_fix_omp_swiftfly_stem",
+        "estimated_vram_mib": 333.0,
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8),
+            LoraAdapterSpec("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.7),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5),
+        ),
+    },
+    "ja_fix_omp_coding_max": {
+        "id": "ja_fix_omp_coding_max",
+        "estimated_vram_mib": 381.0,
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.7),
+            LoraAdapterSpec("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.6),
+            LoraAdapterSpec("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5),
+        ),
+    },
+    "ja_fix_omp_all_alpha": {
+        "id": "ja_fix_omp_all_alpha",
+        "estimated_vram_mib": 521.0,
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.6),
+            LoraAdapterSpec("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.5),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5),
+            LoraAdapterSpec("qwen4_cot_compress_rft.gguf", 0.5),
+            LoraAdapterSpec("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.4),
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 0.35),
+        ),
+    },
+}
+
+
 @dataclass(frozen=True)
 class MixServeLaunchPlan:
     argv: List[str]
@@ -162,10 +209,23 @@ def estimate_lora_vram_mib(loras: object) -> float:
             mib = min(max(0.0, size_mib), LORA_VRAM_FILE_CAP_MIB)
         else:
             fname = os.path.basename(spec.path).lower()
-            if "omp-v3" in fname:
-                mib = 48.0
-            elif "japanese-fix" in fname or "heretic" in fname:
+            if "japanese-fix" in fname or "heretic" in fname:
                 mib = 240.0
+            elif "omp-v3" in fname:
+                mib = 48.0
+            elif "swiftfly" in fname:
+                mib = 43.0
+            elif (
+                "stem_rft" in fname
+                or "stem-rft" in fname
+                or "cot_compress" in fname
+                or "cot-compress" in fname
+            ):
+                mib = 2.0
+            elif "uncensored-lora" in fname or "uncensored_lora" in fname:
+                mib = 138.0
+            elif "pi-lora" in fname or "pi_lora" in fname:
+                mib = 48.0
             else:
                 mib = LORA_VRAM_DEFAULT_MIB
         total_mib += mib
@@ -422,6 +482,26 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
                 k, v = item.split("=", 1)
                 kv[k] = v
         return {"kind": tag, "fields": kv}
+    if tag == "OK" and len(parts) >= 2:
+        kv = {}
+        for item in parts[2:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                kv[k] = v
+        return {"kind": "OK", "command": parts[1], "fields": kv}
+    if tag == "LORA" and len(parts) >= 2:
+        try:
+            idx = int(parts[1])
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
+        kv = {}
+        for item in parts[2:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                kv[k] = v
+        return {"kind": "LORA", "index": idx, "fields": kv}
+    if tag == "ERR":
+        return {"kind": "ERR", "message": stripped[3:].strip()}
     return {"kind": "UNKNOWN", "raw": stripped}
 
 
@@ -431,12 +511,16 @@ class MockMixServeSession:
 
     max_ctx: int = 196608
     kv_format: str = "k8v4"
+    loras: List[LoraAdapterSpec] = field(default_factory=list)
     last_tokens: List[int] = field(default_factory=list)
     closed: bool = False
 
+    def __post_init__(self) -> None:
+        self.loras = list(self.loras)
+
     def startup_lines(self) -> List[str]:
         return [
-            f"INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip kv={self.kv_format}",
+            f"INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip kv={self.kv_format} loras={len(self.loras)}",
             f"READY {self.max_ctx} stop",
         ]
 
@@ -449,10 +533,43 @@ class MockMixServeSession:
         if stripped == "QUIT":
             self.closed = True
             return []
-        if not stripped.startswith("GEN "):
-            raise ValueError(f"Unsupported command: {stripped!r}")
 
         parts = stripped.split()
+        if parts[0] == "LORA_LIST":
+            if len(parts) != 1:
+                return ["ERR LORA_LIST takes no arguments"]
+            lines = [
+                f"LORA {idx} scale={spec.scale:g} path={spec.path}"
+                for idx, spec in enumerate(self.loras)
+            ]
+            lines.append(f"OK LORA_LIST count={len(self.loras)}")
+            return lines
+
+        if parts[0] == "LORA_SCALE":
+            if len(parts) != 3:
+                return ["ERR LORA_SCALE requires <idx> <scale>"]
+            try:
+                idx = int(parts[1])
+            except ValueError:
+                return [f"ERR invalid lora index: {parts[1]}"]
+            if idx < 0 or idx >= len(self.loras):
+                return [f"ERR lora index out of range: {idx} (count={len(self.loras)})"]
+            try:
+                scale = float(parts[2])
+            except ValueError:
+                return [f"ERR invalid lora scale: {parts[2]}"]
+            if not math.isfinite(scale):
+                return [f"ERR lora scale must be finite: {parts[2]}"]
+            old = self.loras[idx]
+            self.loras[idx] = LoraAdapterSpec(
+                path=old.path,
+                scale=scale,
+                vram_mib=old.vram_mib,
+            )
+            return [f"OK LORA_SCALE idx={idx} scale={scale:g}"]
+
+        if not stripped.startswith("GEN "):
+            raise ValueError(f"Unsupported command: {stripped!r}")
         if len(parts) < 3:
             raise ValueError("GEN requires <max_new> and comma-separated token IDs.")
         max_new = int(parts[1])

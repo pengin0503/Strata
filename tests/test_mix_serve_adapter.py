@@ -13,6 +13,7 @@ if str(SERVE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVE_DIR))
 
 from mix_serve_adapter import (  # noqa: E402
+    LORA_ALPHA_STACK_PRESETS,
     LoraAdapterSpec,
     MixVramBudget,
     MockMixServeSession,
@@ -384,6 +385,78 @@ class MixServeAdapterTests(unittest.TestCase):
                 ),
                 96.0,
             )
+
+
+    def test_alpha_lora_filename_vram_heuristics(self) -> None:
+        cases = [
+            # japanese-fix / heretic must match BEFORE generic uncensored
+            ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 240.0),
+            ("custom-heretic-v2.gguf", 240.0),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 48.0),
+            ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 43.0),
+            ("qwen4_stem_rft_v4.gguf", 2.0),
+            ("qwen4-stem-rft-v4.gguf", 2.0),
+            ("qwen4_cot_compress_rft.gguf", 2.0),
+            ("qwen4-cot-compress-rft.gguf", 2.0),
+            ("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 138.0),
+            ("Qwen4_35B_A3B_Uncensored_LoRA.gguf", 138.0),
+            ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 48.0),
+            ("Qwen4_35B_A3B_Pi_LoRA_f16.gguf", 48.0),
+            ("unknown-custom-adapter.gguf", 64.0),
+        ]
+        for fname, expected_mib in cases:
+            with self.subTest(fname=fname):
+                self.assertEqual(estimate_lora_vram_mib([f"/models/{fname}"]), expected_mib)
+
+    def test_lora_alpha_stack_presets_and_invariants(self) -> None:
+        expected_presets = {
+            "ja_fix_plus_omp_v3": (2, 288.0),
+            "ja_fix_omp_swiftfly_stem": (4, 333.0),
+            "ja_fix_omp_coding_max": (5, 381.0),
+            "ja_fix_omp_all_alpha": (7, 521.0),
+        }
+        self.assertEqual(set(LORA_ALPHA_STACK_PRESETS.keys()), set(expected_presets.keys()))
+
+        for preset_id, (expected_count, expected_vram) in expected_presets.items():
+            with self.subTest(preset=preset_id):
+                preset = LORA_ALPHA_STACK_PRESETS[preset_id]
+                self.assertEqual(preset["id"], preset_id)
+                self.assertEqual(preset["estimated_vram_mib"], expected_vram)
+                loras = preset["loras"]
+                self.assertEqual(len(loras), expected_count)
+                self.assertEqual(estimate_lora_vram_mib(loras), expected_vram)
+
+                plan = build_mix_serve_plan(
+                    binary_path="/opt/strata/strata-mix",
+                    model_path="/models/Qwen4-35B-A3B-mix-s.mix",
+                    ple_path="/models/ple.gguf",
+                    n_ctx=32768,
+                    kv_format="auto",
+                    os_profile="linux-display",
+                    loras=loras,
+                    base_env={"STRATA_DRIVE_TEMP": "/tmp/forbidden"},
+                )
+                self.assertEqual(plan.budget.lora_vram_mib, expected_vram)
+                self.assertTrue(plan.budget.fits_with_margin)
+                self.assertLessEqual(plan.budget.estimated_peak_mib, 15360.0 - 512.0)
+                self.assertNotIn("STRATA_DRIVE_TEMP", plan.env)
+                self.assertEqual(plan.env["STRATA_HC_Q8"], "0")
+                self.assertEqual(plan.env["STRATA_KV_FP8"], "0")
+                self.assertEqual(plan.env["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+
+        # Verify exact scales on multi-adapter presets
+        self.assertEqual(
+            [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_fix_omp_swiftfly_stem"]["loras"]],
+            [1.0, 0.8, 0.7, 0.5],
+        )
+        self.assertEqual(
+            [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_fix_omp_coding_max"]["loras"]],
+            [1.0, 0.7, 0.6, 0.5, 0.5],
+        )
+        self.assertEqual(
+            [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_fix_omp_all_alpha"]["loras"]],
+            [1.0, 0.6, 0.5, 0.5, 0.5, 0.4, 0.35],
+        )
 
 
 if __name__ == "__main__":
