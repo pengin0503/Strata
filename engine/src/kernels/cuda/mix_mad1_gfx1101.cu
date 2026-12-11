@@ -297,11 +297,7 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
     // Reduce across Wave32 ONCE per output row after all K-blocks are accumulated.
 #pragma unroll
     for (int r = 0; r < CHUNK_ROWS; ++r) {
-        float acc = row_acc[r];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            acc += __shfl_xor(acc, off, 32);
-        }
+        const float acc = wave32_sum_dpp(row_acc[r]);
         if (lane == 0) smem[wave_id][r] = acc;
     }
     __syncthreads();
@@ -428,7 +424,7 @@ moe_batched_down_combine_kernel(
         if (tid < kChunkRows) {
             total = fmaf(top_weights[slot], val, total);
         }
-        __syncthreads();
+        if (slot + 1 < top_k) __syncthreads();
     }
 
     if (tid < kChunkRows) {
@@ -618,25 +614,19 @@ mix_hc_up_mix_bf16_kernel(
     float* __restrict__ x_out,
     int hc,
     int D) {
-    __shared__ float s_t[256];
     __shared__ float s_acc[4];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int d = static_cast<int>(blockIdx.x);
 
-    // Load t[0..255] into LDS once per block
+    // Read t[0..255] (1 KiB, L0/L1-resident) directly to avoid 4-way LDS bank conflicts & extra barrier
     const float4* t4 = reinterpret_cast<const float4*>(t_in);
-    if (tid < 64) {
-        reinterpret_cast<float4*>(s_t)[tid] = t4[tid];
-    }
-    __syncthreads();
-
     if (warp < hc) {
         const size_t row = static_cast<size_t>(warp) * D + d;
         const uint4 w = reinterpret_cast<const uint4*>(w_up + row * 256u)[lane];
-        const float4 xa = reinterpret_cast<const float4*>(s_t)[lane * 2];
-        const float4 xb = reinterpret_cast<const float4*>(s_t)[lane * 2 + 1];
+        const float4 xa = t4[lane * 2];
+        const float4 xb = t4[lane * 2 + 1];
         float sum = bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)) * xa.x;
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x >> 16)), xa.y, sum);
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xa.z, sum);
@@ -674,18 +664,6 @@ __global__ void mix_swiglu_mul_kernel(
     if (i >= n) return;
     const float g = gate[i];
     out[i] = (g / (1.0f + expf(-g))) * up[i];
-}
-
-__global__ void mix_moe_add_shared_kernel(
-    const float* __restrict__ routed,
-    const float* __restrict__ shared,
-    const float* __restrict__ sg,
-    float* __restrict__ y,
-    int n) {
-    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float s = 1.0f / (1.0f + __expf(-sg[0]));
-    y[i] = routed[i] + s * shared[i];
 }
 
 __global__ void __launch_bounds__(256)
@@ -892,18 +870,6 @@ void mix_swiglu_mul_f32(
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((n + 255) / 256));
     hipLaunchKernelGGL(mix_swiglu_mul_kernel, grid, dim3(256), 0, s, d_gate, d_up, d_out, n);
-}
-
-void mix_moe_add_shared_f32(
-    const float* d_routed,
-    const float* d_shared,
-    const float* d_sg,
-    float* d_y,
-    int n,
-    void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>((n + 255) / 256));
-    hipLaunchKernelGGL(mix_moe_add_shared_kernel, grid, dim3(256), 0, s, d_routed, d_shared, d_sg, d_y, n);
 }
 
 void mix_moe_add_shared_hc_inject_f32(
