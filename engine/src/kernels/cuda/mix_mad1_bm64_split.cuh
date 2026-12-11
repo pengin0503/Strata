@@ -11,13 +11,14 @@
 //      from each kernel binary; mixed-bitwidth expert tables are handled cleanly
 //      via early-exit (if (desc.bits != B) return;) across 3 lightweight launches
 //      on the same stream with zero host-side task re-sorting.
-//   2. STRIDE=128 + 16-element XOR-swizzle (col ^ ((row & 7) << 4)) reduces
-//      total LDS from 34,816 B (34.0 KiB) to exact 32,768 B (32.0 KiB).
+//   2. STRIDE=128 + 8-element XOR-swizzle (col ^ ((row & 7) << 3)) reduces
+//      total LDS from 34,816 B (34.0 KiB) to exact 32,768 B (32.0 KiB) and
+//      eliminates 4-way LDS bank conflicts (down to hardware-minimum 2-way).
 //   3. #pragma unroll 2 on the inner WMMA kk-loop caps live VGPR pressure <= 128.
 //
 // Mathematical equivalence:
-//   For every row r in 0..63 and every 16-element WMMA chunk kk in {0,16,...,112},
-//   (kk ^ ((r & 7) << 4)) is a bijection on {0,16,...,112}, matching
+//   For every row r in 0..63 and every 8-element uint4 chunk c in {0,8,...,120},
+//   (c ^ ((r & 7) << 3)) is a 16-byte-aligned bijection on {0,8,...,120}, matching
 //   dequant_mad1_run16_to_lds<B, 128, true> bit-for-bit (dKLD = 0.000000).
 
 #include <cstdint>
@@ -78,14 +79,16 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
         const int k0 = blk_k * kBlockK;
         auto load_strip_swizzled = [&](int base_r) {
             const int r = base_r + x_row0;
-            const int dst_col = x_col ^ ((r & 7) << 4);
+            const int swz = (r & 7) << 3;
+            const int dst0 = x_col ^ swz;
+            const int dst1 = (x_col + 8) ^ swz;
             if (r < m_len) {
                 const uint16_t* src = X_f16 + static_cast<size_t>(eo + r) * K + k0 + x_col;
-                *reinterpret_cast<uint4*>(&sX[r][dst_col])     = *reinterpret_cast<const uint4*>(src);
-                *reinterpret_cast<uint4*>(&sX[r][dst_col + 8]) = *reinterpret_cast<const uint4*>(src + 8);
+                *reinterpret_cast<uint4*>(&sX[r][dst0]) = *reinterpret_cast<const uint4*>(src);
+                *reinterpret_cast<uint4*>(&sX[r][dst1]) = *reinterpret_cast<const uint4*>(src + 8);
             } else {
-                *reinterpret_cast<uint4*>(&sX[r][dst_col])     = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(&sX[r][dst_col + 8]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sX[r][dst0]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&sX[r][dst1]) = make_uint4(0, 0, 0, 0);
             }
         };
         load_strip_swizzled(0);
@@ -98,16 +101,24 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
         __syncthreads();
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-        const int swz_sub = (sub & 7) << 4;
+        const int swz_sub = (sub & 7) << 3;
+        auto ld16_swz = [&](const uint16_t* row_ptr, int sk0, int sk1) -> mix_h16 {
+            const uint4 ab[2] = {
+                *reinterpret_cast<const uint4*>(row_ptr + sk0),
+                *reinterpret_cast<const uint4*>(row_ptr + sk1),
+            };
+            return __builtin_bit_cast(mix_h16, ab);
+        };
         if (m_len > 48) {
 #pragma unroll 2
             for (int kk = 0; kk < 128; kk += 16) {
-                const int sk = kk ^ swz_sub;
-                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][sk]);
-                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][sk]);
-                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][sk]);
-                const mix_h16 a2 = mix_wmma_ld16(&sX[32 + sub][sk]);
-                const mix_h16 a3 = mix_wmma_ld16(&sX[48 + sub][sk]);
+                const int sk0 = kk ^ swz_sub;
+                const int sk1 = (kk + 8) ^ swz_sub;
+                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
+                const mix_h16 a1 = ld16_swz(sX[16 + sub], sk0, sk1);
+                const mix_h16 a2 = ld16_swz(sX[32 + sub], sk0, sk1);
+                const mix_h16 a3 = ld16_swz(sX[48 + sub], sk0, sk1);
                 acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
                 acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
                 acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, acc2);
@@ -116,11 +127,12 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
         } else if (m_len > 32) {
 #pragma unroll 2
             for (int kk = 0; kk < 128; kk += 16) {
-                const int sk = kk ^ swz_sub;
-                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][sk]);
-                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][sk]);
-                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][sk]);
-                const mix_h16 a2 = mix_wmma_ld16(&sX[32 + sub][sk]);
+                const int sk0 = kk ^ swz_sub;
+                const int sk1 = (kk + 8) ^ swz_sub;
+                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
+                const mix_h16 a1 = ld16_swz(sX[16 + sub], sk0, sk1);
+                const mix_h16 a2 = ld16_swz(sX[32 + sub], sk0, sk1);
                 acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
                 acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
                 acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a2, b, acc2);
@@ -128,24 +140,26 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
         } else if (m_len > 16) {
 #pragma unroll 2
             for (int kk = 0; kk < 128; kk += 16) {
-                const int sk = kk ^ swz_sub;
-                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][sk]);
-                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][sk]);
-                const mix_h16 a1 = mix_wmma_ld16(&sX[16 + sub][sk]);
+                const int sk0 = kk ^ swz_sub;
+                const int sk1 = (kk + 8) ^ swz_sub;
+                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
+                const mix_h16 a1 = ld16_swz(sX[16 + sub], sk0, sk1);
                 acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
                 acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
             }
         } else {
 #pragma unroll 2
             for (int kk = 0; kk < 128; kk += 16) {
-                const int sk = kk ^ swz_sub;
-                const mix_h16 b  = mix_wmma_ld16(&sW[wave_id][sub][sk]);
-                const mix_h16 a0 = mix_wmma_ld16(&sX[sub][sk]);
+                const int sk0 = kk ^ swz_sub;
+                const int sk1 = (kk + 8) ^ swz_sub;
+                const mix_h16 b  = ld16_swz(sW[wave_id][sub], sk0, sk1);
+                const mix_h16 a0 = ld16_swz(sX[sub], sk0, sk1);
                 acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
             }
         }
 #endif
-        __syncthreads();
+        if (blk_k + 1 < nkb) __syncthreads();
     }
 
     const int col = wave_row_base + sub;
