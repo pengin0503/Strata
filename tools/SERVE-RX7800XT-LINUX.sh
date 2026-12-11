@@ -273,6 +273,10 @@ ALL_OPT_IN_VARS=(
   STRATA_QSA_DECODE_PERMLANE STRATA_RDNA3_WMMA_SWIZZLE STRATA_GDN_VGPR_VERIFY
   STRATA_Q4_BF16_ROUTER STRATA_Q4_ELASTIC_MTP STRATA_SYSFS_VRAM_ACCOUNTING
   STRATA_EXPERT_CACHE_PER_LAYER
+  STRATA_ZEN5_FAST_POOL STRATA_ZERO_SYNC_DECODE STRATA_ZERO_COPY_MOE_MAILBOX
+  STRATA_DECODE_MEGA_FUSE
+  STRATA_Q4_CONV_TILE STRATA_Q4_ROUTER_N STRATA_Q4_EAGER_VERIFY_OPT
+  STRATA_MIX_MOE_DEDUP_VGPR128 STRATA_MIX_BM64_TEMPLATE_SPLIT STRATA_MIX_PF_GPU_ROUTE_PLAN
 )
 for v in "${ALL_OPT_IN_VARS[@]}"; do
   unset "${v}" || true
@@ -327,6 +331,8 @@ add_env "STRATA_PREFILL_CPU_SHARE" "0"
 add_env "STRATA_PLE_AUTO_RAM" "0"
 add_env "STRATA_ARENA_RAM_FALLBACK" "0"
 add_env "STRATA_SSD_KEEPALIVE" "0"
+add_env "STRATA_HC_Q8" "0"
+add_env "STRATA_KV_FP8" "0"
 
 apply_wave_stu_flags() {
   # Adopted Step 17 + Wave L Zero-KLD Invariants
@@ -392,6 +398,18 @@ apply_wave_x_flags() {
   add_env "STRATA_Q4_ELASTIC_MTP" "1"
   add_env "STRATA_SYSFS_VRAM_ACCOUNTING" "1"
   add_env "STRATA_EXPERT_CACHE_PER_LAYER" "1"
+  # Wave 17 Windows->Linux parity (bit-exact, Delta-KLD=0.0): Linux SYS_futex fast pool + zero-sync/mailbox/mega-fuse
+  add_env "STRATA_ZEN5_FAST_POOL" "1"
+  add_env "STRATA_ZERO_SYNC_DECODE" "1"
+  add_env "STRATA_ZERO_COPY_MOE_MAILBOX" "1"
+  add_env "STRATA_DECODE_MEGA_FUSE" "1"
+  # Waves 11-16 bit-exact opt-in RDNA3/gfx1101 compute & launch-reduction flags
+  add_env "STRATA_Q4_CONV_TILE" "1"
+  add_env "STRATA_Q4_ROUTER_N" "1"
+  add_env "STRATA_Q4_EAGER_VERIFY_OPT" "1"
+  add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "1"
+  add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "1"
+  add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "1"
 }
 
 case "${PROFILE}" in
@@ -530,6 +548,16 @@ case "${PROFILE}" in
     add_env "STRATA_Q4_ELASTIC_MTP" "0"
     add_env "STRATA_SYSFS_VRAM_ACCOUNTING" "0"
     add_env "STRATA_EXPERT_CACHE_PER_LAYER" "0"
+    add_env "STRATA_ZEN5_FAST_POOL" "0"
+    add_env "STRATA_ZERO_SYNC_DECODE" "0"
+    add_env "STRATA_ZERO_COPY_MOE_MAILBOX" "0"
+    add_env "STRATA_DECODE_MEGA_FUSE" "0"
+    add_env "STRATA_Q4_CONV_TILE" "0"
+    add_env "STRATA_Q4_ROUTER_N" "0"
+    add_env "STRATA_Q4_EAGER_VERIFY_OPT" "0"
+    add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "0"
+    add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "0"
+    add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "0"
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
