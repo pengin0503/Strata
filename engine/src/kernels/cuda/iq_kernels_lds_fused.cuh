@@ -145,8 +145,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_down_lds_kernel(const unsigned l
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         float v = s[j];
-#pragma unroll
-                        for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        v = iq_dpp_sum_f32<4>(v);
                         if (slane == 0) {
                             if constexpr (TD == 40) v *= sd;
                             out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
@@ -202,8 +201,7 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_down_lds_kernel(const unsigned l
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             float v = s[j];
-#pragma unroll
-                            for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                            v = iq_dpp_sum_f32<8>(v);
                             if (t16 == 0) {
                                 if constexpr (TD == 40) v *= sd;
                                 out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
@@ -437,11 +435,8 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_fused_kernel(const unsigned l
             const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
 #endif
             float amax = fabsf(xi), sum = xi;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-                sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            }
+            amax = iq_dpp_max_f32<16>(amax);
+            sum = iq_dpp_sum_f32<16>(sum);
             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
             const int8_t q = q8_1_quant(xi, d, amax);
             block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
@@ -475,35 +470,29 @@ int exp_mode() {
     // Mode 8 keeps the grid and the group's activations in shared memory with SwiGLU + q8_1 fused.  Volta can opt in;
     // GB10 takes it with the sm_121 defaults (IQ3_S, fixed 512-token MTP workload, 8 balanced pairs: decode +11.7%
     // paired median, 6/8 wins, identical output).  Every other CUDA card keeps the CUDA layout.
-    static int per_dev[64];   // 0 unknown, else mode + 1
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, else mode + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return kExpModeDefault;
-    if (!per_dev[dev] && gfx1151_exp8(dev)) per_dev[dev] = 1 + 8;
-    if (!per_dev[dev]) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        const char* sm70 = std::getenv("STRATA_SM70_TABLE");   // PR 1401: Volta's mode 8 is opt-in until confirmed on a V100
-        // Pascal GP100 (sm_60): mode 8 too, on by default (Tesla P100: bitwise equal on the model's layers, the down
-        // projection 116 -> 94 us and IQ3_S gate/up 360 -> 229 us in a 28-group VRAM call); STRATA_SM60_TABLE=0 keeps the CUDA layout
-        const char* sm60 = std::getenv("STRATA_SM60_TABLE");
-        const bool p100 = major == 6 && minor == 0 && (sm60 == nullptr || std::atoi(sm60) != 0);
-        // Pascal with dp4a (sm_61): mode 8 as well, on by default (Tesla P40, native_expert_bench on the IQ3_S pack's
-        // layers, an 18-group call at 2 tokens: IQ3_S 390 -> 255 us, IQ3_XXS 345 -> 252 us, IQ2_S 290 -> 238 us,
-        // IQ4_XS 328 -> 261 us, bitwise equal); STRATA_SM61_TABLE=0 keeps the CUDA layout
-        const char* sm61 = std::getenv("STRATA_SM61_TABLE");
-        const bool p40 = major == 6 && minor == 1 && (sm61 == nullptr || std::atoi(sm61) != 0);
-        const char* sm121 = std::getenv("STRATA_SM121_PERF");
-        const bool gb10 = major == 12 && minor == 1 && !strata::qwen_defaults_026() &&
-                          (sm121 == nullptr || std::atoi(sm121) != 0);
-        // Turing (sm_75): mode 4 (native_expert_bench, real Q2_0 rows of Flash-Next, bitwise equal to mode 0 on an RTX
-        // 2080 Ti: 10 experts x 1 entry 47.3 -> 41.4 us, 30 x 1 120.2 -> 100.2 us); the down projection keeps the CUDA
-        // layout in windows of 4+ tokens (sm75_down_em below).  STRATA_SM75_EXP=0 keeps the CUDA layout.
-        // (off unless STRATA_SM75_PERF=1; STRATA_SM75_EXP=0 / 1 forces it off / on)
-        const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
-        per_dev[dev] = 1 + ((major == 7 && minor == 0 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 || gb10 ? 8 : turing ? 4 : kExpModeDefault);
+    int cached = per_dev[dev].load(std::memory_order_acquire);
+    if (!cached) {
+        if (gfx1151_exp8(dev)) {
+            cached = 1 + 8;
+        } else {
+            const IqDevProps* dp = iq_dev_props(dev);
+            const int major = dp ? dp->major : 0, minor = dp ? dp->minor : 0;
+            static const bool sm70_on = [] { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }();
+            static const bool sm60_on = [] { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }();
+            static const bool sm61_on = [] { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }();
+            static const bool sm121_on = [] { const char* v = std::getenv("STRATA_SM121_PERF"); return v == nullptr || std::atoi(v) != 0; }();
+            const bool p100 = major == 6 && minor == 0 && sm60_on;
+            const bool p40 = major == 6 && minor == 1 && sm61_on;
+            const bool gb10 = major == 12 && minor == 1 && !strata::qwen_defaults_026() && sm121_on;
+            const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
+            cached = 1 + ((major == 7 && minor == 0 && sm70_on) || p100 || p40 || gb10 ? 8 : turing ? 4 : kExpModeDefault);
+        }
+        per_dev[dev].store(cached, std::memory_order_release);
     }
-    return per_dev[dev] - 1;
+    return cached - 1;
 #endif
 }
 #endif
@@ -514,11 +503,10 @@ int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 
 int sm75_down_em(int em0, int64_t cap_groups) {
     static const bool exp_mode_env_set = std::getenv("STRATA_EXP_MODE") != nullptr;
     if (em0 != 4 || g_exp_mode >= 0 || exp_mode_env_set || cap_groups <= 30) return em0;
-    int dev = 0, major = 0, minor = 0;
+    int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return em0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return strata::is_sm75(major, minor) ? 0 : em0;
+    const IqDevProps* dp = iq_dev_props(dev);
+    return (dp && strata::is_sm75(dp->major, dp->minor)) ? 0 : em0;
 }
 #else
 int sm75_down_em(int em0, int64_t) { return em0; }
