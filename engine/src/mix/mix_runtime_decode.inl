@@ -526,17 +526,32 @@
             step_h2d_inflight = false;
         }
         std::string err;
+        // Wave 21: Issue Direct-IO NVMe PLE reads before CPU embed + H2D to overlap latency.
+        uint32_t rows16[16];
+        const bool ple_async = (has_ple && ple_table && ple_table->mode() == strata::kernels::PleIo::Direct);
+        bool ple_issued = false;
+        if (ple_async) {
+            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
+            ple_issued = ple_table->issue(rows16);
+        }
+
         // 1. Host embed dequant + H2D
         model.embed_row_f32(token_id, h_embed_pinned);
         check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, kD * sizeof(float), hipMemcpyHostToDevice, stream), "embed H2D");
 
-        // 2. Host PLE gather + H2D (if enabled)
+        // 2. Host PLE collect/gather + H2D (if enabled)
         if (has_ple) {
-            uint32_t rows16[16];
-            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
-            if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
-                std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
-                std::exit(1);
+            if (ple_issued) {
+                if (!ple_table->collect(h_ple_pinned, err)) {
+                    std::fprintf(stderr, "ERROR: PLE collect: %s\n", err.c_str());
+                    std::exit(1);
+                }
+            } else {
+                if (!ple_async) ple_hash.rows(&token_id, 1, ple_ctx, rows16);
+                if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
+                    std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
+                    std::exit(1);
+                }
             }
             ple_ctx[0] = ple_ctx[1];
             ple_ctx[1] = token_id;
@@ -599,14 +614,28 @@
             step_h2d_inflight = false;
         }
         std::string err;
+        // Wave 21: Issue Direct-IO NVMe PLE reads before CPU embed + H2D to overlap latency.
+        uint32_t rows16[16];
+        const bool ple_async = (has_ple && ple_table && ple_table->mode() == strata::kernels::PleIo::Direct);
+        bool ple_issued = false;
+        if (ple_async) {
+            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
+            ple_issued = ple_table->issue(rows16);
+        }
         model.embed_row_f32(token_id, h_embed_pinned);
         check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, kD * sizeof(float), hipMemcpyHostToDevice, stream), "embed H2D");
         if (has_ple) {
-            uint32_t rows16[16];
-            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
-            if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
-                std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
-                std::exit(1);
+            if (ple_issued) {
+                if (!ple_table->collect(h_ple_pinned, err)) {
+                    std::fprintf(stderr, "ERROR: PLE collect: %s\n", err.c_str());
+                    std::exit(1);
+                }
+            } else {
+                if (!ple_async) ple_hash.rows(&token_id, 1, ple_ctx, rows16);
+                if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
+                    std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
+                    std::exit(1);
+                }
             }
             ple_ctx[0] = ple_ctx[1];
             ple_ctx[1] = token_id;
