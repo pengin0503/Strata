@@ -50,23 +50,27 @@ export function normalizeTrack14OptIn(raw, { strict = false } = {}) {
   }
   let samplerPreset = null;
   const rawPreset = obj.samplerPreset ?? obj.sampler_preset ?? null;
-  if (rawPreset !== null && rawPreset !== undefined && String(rawPreset).trim() !== "") {
+  if (rawPreset !== null && rawPreset !== undefined && typeof rawPreset !== "symbol") {
     const clean = String(rawPreset).trim();
-    if (DESKTOP_TRACK14_SAMPLER_PRESETS.includes(clean)) {
-      samplerPreset = clean;
-    } else if (strict) {
-      throw new Error(`Unsupported Track 1-4 sampler preset: ${rawPreset}`);
+    if (clean !== "") {
+      if (DESKTOP_TRACK14_SAMPLER_PRESETS.includes(clean)) {
+        samplerPreset = clean;
+      } else if (strict) {
+        throw new Error(`Unsupported Track 1-4 sampler preset: ${clean}`);
+      }
     }
+  } else if (typeof rawPreset === "symbol" && strict) {
+    throw new Error("Unsupported Track 1-4 sampler preset: Symbol");
   }
   let yarnTargetCtx = null;
   const rawYarn = obj.yarnTargetCtx ?? obj.yarn_target_ctx ?? null;
   if (rawYarn !== null && rawYarn !== undefined && rawYarn !== "") {
-    const n = Number(rawYarn);
+    const n = isNumericInput(rawYarn) ? Number(rawYarn) : NaN;
     if (Number.isInteger(n) && DESKTOP_TRACK14_YARN_TARGET_CTX_OPTIONS.includes(n)) {
       yarnTargetCtx = n;
     } else if (strict) {
       throw new Error(
-        `Unsupported Track 1-4 YaRN target context: ${rawYarn} (expected 262144, 524288, or 1048576)`
+        `Unsupported Track 1-4 YaRN target context: ${typeof rawYarn === "symbol" ? "Symbol" : rawYarn} (expected 262144, 524288, or 1048576)`
       );
     }
   }
@@ -341,11 +345,30 @@ export function formatThinkingSpeedSummary({
   };
 }
 
-function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_display") {
-  if (osProfile && Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)) {
-    return DESKTOP_OS_CAPS_MIB[osProfile];
+const OS_PROFILE_ALIASES = Object.freeze({
+  windows_11_wddm: "windows_11_wddm",
+  win11_wddm: "windows_11_wddm",
+  win11: "windows_11_wddm",
+  ubuntu_2404_display: "ubuntu_2404_display",
+  linux_rocm_display: "ubuntu_2404_display",
+  "linux-display": "ubuntu_2404_display",
+  ubuntu_2404_headless: "ubuntu_2404_headless",
+  linux_rocm_headless: "ubuntu_2404_headless",
+  "linux-headless": "ubuntu_2404_headless",
+});
+
+export function normalizeDesktopOsProfile(osProfile = "ubuntu_2404_display") {
+  if (typeof osProfile === "string") {
+    const key = osProfile.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(OS_PROFILE_ALIASES, key)) {
+      return OS_PROFILE_ALIASES[key];
+    }
   }
-  return DESKTOP_OS_CAPS_MIB.windows_11_wddm;
+  return "windows_11_wddm";
+}
+
+function resolveDesktopSafeCapMib(osProfile = "ubuntu_2404_display") {
+  return DESKTOP_OS_CAPS_MIB[normalizeDesktopOsProfile(osProfile)];
 }
 
 export function selectDesktopKvFormat(nCtx, requested = "auto") {
@@ -398,9 +421,7 @@ export function computeDesktopMixVramBudget({
   }
 
   return {
-    osProfile: Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, osProfile)
-      ? osProfile
-      : "windows_11_wddm",
+    osProfile: normalizeDesktopOsProfile(osProfile),
     safeCapMib,
     safeCeilingMib: ceilingMib,
     nCtx: safeCtx,

@@ -81,8 +81,8 @@ let temperatures={cpuTempC:null,ssdTempC:null};
 const sampleSystem=createSystemSampler();
 const finite = value => typeof value==='number'&&Number.isFinite(value);
 function aggregate(readings,key,mode='sum') {
-  const values=readings.map(g=>g[key]);
-  if(!values.length||values.some(v=>!finite(v)))return null;
+  const values=readings.map(g=>g[key]).filter(finite);
+  if(!values.length)return null;
   return mode==='max'?Math.max(...values):values.reduce((n,v)=>n+v,0)/(mode==='mean'?values.length:1);
 }
 
@@ -91,16 +91,23 @@ function hardwareSnapshot() {
   const devices=cachedHardware()?.gpus??hwCache?.gpus??[];
   const memoryPools=Math.max(1,devices.filter(g=>!g.unified).length+Number(devices.some(g=>g.unified)));
   const readings=demo?devices.map((gpu,i)=>({id:gpu.id??`${gpu.vendor}:${gpu.index}`,source:'demo',sampledAt:new Date().toISOString(),utilizationPct:Math.round(clamp(hw.gpuLoad+i*2,0,100)),temperatureC:Math.round(hw.gpuTempC+i),memoryUsedGb:round(Math.min(gpu.vramGb,hw.vramUsedGb/memoryPools),2),powerW:gpu.unified?null:round(35+hw.gpuLoad*2,0),powerLimitW:gpu.unified?null:300,pcieGen:gpu.unified?null:4,pcieGenMax:gpu.unified?null:4,pcieWidth:gpu.unified?null:16,pcieRxMbs:gpu.unified?null:round(hw.gpuLoad*1.2,1),fanPct:gpu.unified?null:Math.round(30+hw.gpuLoad*0.5),clockMhz:gpu.unified?null:Math.round(1400+hw.gpuLoad*14)})):hw.gpus.map(g=>({...g}));
-  const memory = gpuMemoryTotals(devices,readings);
+  const discreteDevices=devices.filter(g=>!g.unified);
+  const discreteIds=new Set(discreteDevices.map(g=>g.id??`${g.vendor}:${g.index}`));
+  const discreteReadings=discreteDevices.length?readings.filter(r=>discreteIds.has(r.id)):readings;
+  const primaryReadings=discreteReadings.length?discreteReadings:readings;
+  let memory = gpuMemoryTotals(devices,readings);
+  if(memory.used===null&&discreteDevices.length>0&&discreteDevices.length<devices.length) {
+    memory = gpuMemoryTotals(discreteDevices,discreteReadings);
+  }
   return {
     gpus:readings,cpus:systemReading?.cpus??[],cpuLoad:systemReading?.cpuLoad??null,
-    gpuLoad:aggregate(readings,'utilizationPct','mean'),
+    gpuLoad:aggregate(primaryReadings,'utilizationPct','mean')??aggregate(readings,'utilizationPct','mean'),
     vramUsedGb:memory.used,
     vramTotalGb:memory.total,
     ramUsedGb:systemReading?.ramUsedGb??null,ramTotalGb:systemReading?.ramTotalGb??hw.ramTotalGb,
-    gpuTempC:aggregate(readings,'temperatureC','max'),tempLimitC:hw.tempLimitC,
+    gpuTempC:aggregate(primaryReadings,'temperatureC','max')??aggregate(readings,'temperatureC','max'),tempLimitC:hw.tempLimitC,
     powerW:reportedPowerW(readings),powerLimitW:reportedPowerW(readings,'powerLimitW'),
-    pcieRxMbs:aggregate(readings,'pcieRxMbs'),
+    pcieRxMbs:aggregate(primaryReadings,'pcieRxMbs')??aggregate(readings,'pcieRxMbs'),
     cpuTempC:demo?54:temperatures.cpuTempC,ssdTempC:demo?41:temperatures.ssdTempC,energyWh:round(energyWh(),3),
     diskReadGbs:systemReading?.diskReadGbs??null,diskWriteMbs:systemReading?.diskWriteMbs??null,
   };
@@ -199,11 +206,11 @@ function tick() {
   hw.gpuTempC = clamp(approach(hw.gpuTempC, tempTarget, 0.05) + (Math.random() - 0.5), 32, hw.tempLimitC);
 
   const demo = process.env.STRATA_REAL_ENGINE !== '1';
-  state.telemetry.thermals = demo ? 'demo' : 'none';
-  state.telemetry.memory = demo ? 'demo' : state.variantId ? 'estimated' : 'none';
   const outNow = state.phase === 'generating' ? state.target.outputTps : 0;
   const promptNow = state.phase === 'reading' ? state.target.promptTps : 0;
   const measuredHardware=hardwareSnapshot();
+  state.telemetry.thermals = demo ? 'demo' : measuredHardware.gpuTempC !== null ? 'sensor' : 'none';
+  state.telemetry.memory = demo ? 'demo' : measuredHardware.vramUsedGb !== null ? 'sensor' : state.variantId ? 'estimated' : 'none';
 
   state.history = [
     ...state.history.slice(-(HISTORY - 1)),
@@ -263,7 +270,7 @@ export function snapshot() {
 }
 
 export function setContextMax(max) {
-  state.context.maxTokens = max;
+  if (Number.isFinite(max) && max > 0) state.context.maxTokens = max;
 }
 
 export function setRecordedContext({ tokensIn, tokensOut, usageSource, requestId, sessionId }) {
@@ -394,7 +401,7 @@ export function record({ tokensIn, tokensOut, durationMs = 0, ttftMs = null, cac
   }
 
   // Time to first token, averaged the same way as throughput.
-  if (typeof ttftMs === 'number' && ttftMs >= 0) {
+  if (Number.isFinite(ttftMs) && ttftMs >= 0) {
     const n = ++state.totals.latencyRequests;
     state.totals.ttftMs = Math.round(((state.totals.ttftMs * (n - 1)) + ttftMs) / n);
   }
