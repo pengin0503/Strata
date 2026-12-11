@@ -12,9 +12,12 @@ if str(SERVE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVE_DIR))
 
 from mix_serve_adapter import (  # noqa: E402
+    LoraAdapterSpec,
     MockMixServeSession,
     build_mix_serve_plan,
     compute_safe_prefill_chunk,
+    format_lora_env_specs,
+    normalize_lora_specs,
     parse_mix_serve_line,
     select_kv_format,
 )
@@ -192,6 +195,54 @@ class MixServeAdapterTests(unittest.TestCase):
             {"temperature": 0.0},
         )
         self.assertEqual(s2["temperature"], 0.0)
+
+    def test_multi_lora_stacking_argv_and_engines_wiring(self) -> None:
+        term_dir = str(REPO_ROOT / "terminal")
+        if term_dir not in sys.path:
+            sys.path.insert(0, term_dir)
+        from serve.server_parts.engines import prepare_mix_serve_launch
+
+        # Normalization of mixed string / dict / disabled entries
+        specs = normalize_lora_specs(
+            [
+                "/models/os-ja.gguf",
+                {"path": "/models/omp-v3.gguf", "scale": 0.85, "enabled": True},
+                {"path": "/models/disabled.gguf", "scale": 1.0, "enabled": False},
+            ]
+        )
+        self.assertEqual(
+            specs,
+            (
+                LoraAdapterSpec("/models/os-ja.gguf", 1.0),
+                LoraAdapterSpec("/models/omp-v3.gguf", 0.85),
+            ),
+        )
+        self.assertEqual(
+            format_lora_env_specs(specs),
+            "/models/os-ja.gguf@1;/models/omp-v3.gguf@0.85",
+        )
+
+        # Semicolon-delimited STRATA_MIX_LORAS string roundtrip
+        from_env = normalize_lora_specs("/models/os-ja.gguf@1;/models/omp-v3.gguf@0.85")
+        self.assertEqual(from_env, specs)
+
+        # Engine launch argv emits --lora and --lora-scaled in order
+        cfg = {
+            "arch": "qwen4exp_mix1",
+            "model": "/models/Qwen4-35B-A3B-mix-s.mix",
+            "ple": "/models/ple.gguf",
+            "n_ctx": 32768,
+            "loras": [
+                {"path": "/models/os-ja.gguf", "scale": 1.0},
+                {"path": "/models/omp-v3.gguf", "scale": 0.8},
+            ],
+        }
+        args, _env = prepare_mix_serve_launch(cfg, "/opt/strata/strata-mix", {})
+        self.assertIn("--lora", args)
+        self.assertIn("/models/os-ja.gguf", args)
+        idx_scaled = args.index("--lora-scaled")
+        self.assertEqual(args[idx_scaled + 1], "/models/omp-v3.gguf")
+        self.assertEqual(args[idx_scaled + 2], "0.8")
 
 
 if __name__ == "__main__":

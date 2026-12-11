@@ -11,8 +11,9 @@ Hardware-free module that provides:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 OS_VRAM_CAPS_MIB: Dict[str, int] = {
     "win11-wddm": 14848,
@@ -57,11 +58,78 @@ class MixServeBudget:
 
 
 @dataclass(frozen=True)
+class LoraAdapterSpec:
+    path: str
+    scale: float = 1.0
+
+
+@dataclass(frozen=True)
 class MixServeLaunchPlan:
     argv: List[str]
     env: Dict[str, str]
     unset_env: Tuple[str, ...]
     budget: MixServeBudget
+    loras: Tuple[LoraAdapterSpec, ...] = ()
+
+
+def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraAdapterSpec, ...]:
+    """Normalize single or stacked LoRA specs (str, dict, LoraAdapterSpec, or list) for strata-mix."""
+    if raw is None:
+        return ()
+    items: List[object]
+    if isinstance(raw, (str, Mapping, LoraAdapterSpec)):
+        items = [raw]
+    elif isinstance(raw, Iterable):
+        items = list(raw)
+    else:
+        raise ValueError(f"Unsupported loras value: {type(raw).__name__}")
+
+    out: List[LoraAdapterSpec] = []
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, LoraAdapterSpec):
+            path = item.path.strip()
+            scale = float(item.scale)
+            enabled = True
+        elif isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            # Support semicolon-delimited STRATA_MIX_LORAS strings as well as single paths.
+            if ";" in text:
+                out.extend(normalize_lora_specs(text.split(";"), default_scale=default_scale))
+                continue
+            path = text
+            scale = float(default_scale)
+            if "@" in text:
+                cand_path, cand_scale = text.rsplit("@", 1)
+                if cand_path.strip():
+                    try:
+                        parsed = float(cand_scale.strip())
+                        path = cand_path.strip()
+                        scale = parsed
+                    except ValueError:
+                        pass
+            enabled = True
+        elif isinstance(item, Mapping):
+            enabled = bool(item.get("enabled", True))
+            path = str(item.get("path") or "").strip()
+            scale = float(item.get("scale", default_scale))
+        else:
+            raise ValueError(f"Unsupported LoRA entry type: {type(item).__name__}")
+
+        if not enabled or not path:
+            continue
+        if not math.isfinite(scale):
+            raise ValueError(f"LoRA scale must be finite for {path!r}: {scale!r}")
+        out.append(LoraAdapterSpec(path=path, scale=scale))
+    return tuple(out)
+
+
+def format_lora_env_specs(loras: Sequence[LoraAdapterSpec]) -> str:
+    """Serialize LoRA specs to STRATA_MIX_LORAS format ('path@scale;...')."""
+    return ";".join(f"{sp.path}@{sp.scale:g}" for sp in loras if sp.path)
 
 
 def normalize_os_profile(os_profile: str) -> str:
@@ -150,6 +218,7 @@ def build_mix_serve_plan(
     enable_mtp_rejection_sampling: bool = True,
     requested_prefill_chunk: int = 2048,
     use_hip_graph: bool = True,
+    loras: object = None,
     base_env: Optional[Mapping[str, str]] = None,
 ) -> MixServeLaunchPlan:
     """Build ``strata-mix --serve`` argv and sanitized environment variables."""
@@ -191,6 +260,13 @@ def build_mix_serve_plan(
                 _ptq = [f for f in _mtp_cands if "ptq" in f.lower()]
                 _mtp_file = _os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
                 argv.extend(["--mtp", _mtp_file, "--spec", "auto"])
+
+    resolved_loras = normalize_lora_specs(loras)
+    for spec in resolved_loras:
+        if abs(spec.scale - 1.0) < 1e-6:
+            argv.extend(["--lora", spec.path])
+        else:
+            argv.extend(["--lora-scaled", spec.path, f"{spec.scale:g}"])
 
     env: Dict[str, str] = {}
     if base_env:
@@ -246,6 +322,7 @@ def build_mix_serve_plan(
         env=env,
         unset_env=("STRATA_DRIVE_TEMP",),
         budget=budget,
+        loras=resolved_loras,
     )
 
 
