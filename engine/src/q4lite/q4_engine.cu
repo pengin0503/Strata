@@ -561,7 +561,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const MoeLayer& e = m_->layers[il].moe;
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
-        const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
+        static const bool one_stream_env = std::getenv("STRATA_Q4_ONE_STREAM") != nullptr;
+        const bool two = !opt.profile && I.s2 && !one_stream_env;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
 #if defined(STRATA_USE_HIP)
@@ -572,7 +573,6 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         static const bool sh_fwht_fuse = env_starts_one("STRATA_Q4_D_SH_FWHT");
-        const bool no_fuse = env_set("STRATA_Q4_NOFUSE");
         if (sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
             L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
@@ -584,7 +584,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         }
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
-        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
+        const bool fused_router = !no_fuse && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router) {
@@ -785,7 +785,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         auto seg_begin_layer = [&](int il) {};
         (void)seg_begin_layer;
         // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather
-        const bool attn_in_graph = I.mix->decode_graph_ok() && !std::getenv("STRATA_Q4_ATTN_EAGER");
+        static const bool attn_eager_env = std::getenv("STRATA_Q4_ATTN_EAGER") != nullptr;
+        const bool attn_in_graph = I.mix->decode_graph_ok() && !attn_eager_env;
         if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int il = 0;
         bool carry_sub1 = false;   // layer il's attention mixer has just run eagerly: its inject and the mlp half come first in the next segment
@@ -1211,15 +1212,21 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
                                         : I.mix->rollback(I.spec_pos0, n_keep, err);
     if (!rb_ok) return false;
     if ((n_keep < I.spec_n || eager_verify_opt) && I.ple_hist) {
-        // PLE: restore pre-window conv history (needed when n_keep < spec_n, and also on full-accept under STRATA_Q4_EAGER_VERIFY_OPT=1 where forward_spec ran ple_conv_only), then advance by n_keep
-        const size_t hist_bytes = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
-        if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
-        for (const Layer& Ly : m_->layers)
-            if (Ly.ple.present) {
-                gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
-                break;
-            }
-        if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
+        // PLE: advance history by n_keep directly from pre-window snapshot (I.ple_snap -> I.ple_hist) on stream I.s.
+        // Eliminates redundant D2D restore memcpy, discarded ple_conv_add compute into I.hn, and host pipeline stall.
+        static const bool legacy_ple_commit = env_starts_one("STRATA_Q4_SPEC_COMMIT_LEGACY_PLE");
+        if (legacy_ple_commit) {
+            const size_t hist_bytes = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
+            if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
+            for (const Layer& Ly : m_->layers)
+                if (Ly.ple.present) {
+                    gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
+                    break;
+                }
+            if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
+        } else {
+            gpu::ple_hist_advance(I.ple_gvn, I.ple_snap, I.ple_hist, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);
+        }
     }
     if (n_keep < I.spec_n) {
         I.ple_ctx[0] = I.ple_ctx_save[0];
