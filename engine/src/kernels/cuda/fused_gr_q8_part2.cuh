@@ -489,9 +489,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
         const float ss_blk = warp_sum(r * r);
         if (rg == 0 && lane == 0) red_b[k][b] = ss_blk;
         const float xv = r * a.w_norm[col];
-        float amax = fabsf(xv);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float amax = warp_max(fabsf(xv));
         const float dx = amax * (1.0f / 127.0f);
         const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
         int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
@@ -661,9 +659,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         }
         const float x = sum / (float) HC;
         const float xv = x / (1.0f + __expf(-x));
-        float amax = fabsf(xv);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float amax = warp_max(fabsf(xv));
         const float dx = amax * (1.0f / 127.0f);
         const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
         int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
