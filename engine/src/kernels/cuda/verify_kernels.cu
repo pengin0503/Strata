@@ -44,6 +44,49 @@ void check(const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
+
+// Wave 24: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask),
+// replacing ds_bpermute LDS shuffles in verify GDN/head reductions (excluded on gfx906 / CUDA).
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_VK_DPP_W32 1
+#else
+#define STRATA_VK_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ int vk_shfl_xor_i32(int v) {
+#if STRATA_VK_DPP_W32
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float vk_shfl_xor_f32(float v) {
+#if STRATA_VK_DPP_W32
+    return __int_as_float(vk_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+__device__ __forceinline__ float vk_warp_sum_f32(float v) {
+    v += vk_shfl_xor_f32<16>(v);
+    v += vk_shfl_xor_f32<8>(v);
+    v += vk_shfl_xor_f32<4>(v);
+    v += vk_shfl_xor_f32<2>(v);
+    v += vk_shfl_xor_f32<1>(v);
+    return v;
+}
+
 }  // namespace
 
 #include "verify_kernels_gdn.cuh"
@@ -51,7 +94,7 @@ void check(const char* what) {
 
 namespace {
 
-__global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
+__global__ void __launch_bounds__(256) embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                                             const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
                                             int64_t n, int code_bits, int code_bias, int group_elems,
                                             unsigned long long row_codes, unsigned long long row_groups,
@@ -71,14 +114,14 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
     out[(size_t) t * n + i] = __fadd_rn(product, of ? of[group] : 0.0f);
 }
 
-__global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
+__global__ void __launch_bounds__(256) broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
     R[(size_t) t * n * hc + i] = x[(size_t) t * n + i % n];
 }
 
-__global__ void hc_mean_streams_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t n, int hc) {
+__global__ void __launch_bounds__(256) hc_mean_streams_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t n, int hc) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float s = 0.0f;
@@ -86,7 +129,7 @@ __global__ void hc_mean_streams_kernel(const float* __restrict__ R, float* __res
     out[i] = s / (float) hc;
 }
 
-__global__ void route_marginal_stats_kernel(const int32_t* __restrict__ ids, int n, int k, unsigned long long* acc) {
+__global__ void __launch_bounds__(32) route_marginal_stats_kernel(const int32_t* __restrict__ ids, int n, int k, unsigned long long* acc) {
     const int r = threadIdx.x;
     if (r >= n) return;
     int fresh = 0;
@@ -101,7 +144,7 @@ __global__ void route_marginal_stats_kernel(const int32_t* __restrict__ ids, int
     atomicAdd(acc + r, (unsigned long long) fresh);
 }
 
-__global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
+__global__ void __launch_bounds__(256) copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
                                     const int32_t* __restrict__ index, int64_t n) {
     const int idx = *index;
     if (idx < 0) return;
@@ -109,7 +152,7 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
         dst[i] = src[(size_t) idx * stride + i];
 }
 
-__global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+__global__ void __launch_bounds__(256) fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
     const long long total = (long long) *n * per;
     long long kd = -1;
@@ -125,17 +168,17 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
     }
 }
 
-__global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
+__global__ void __launch_bounds__(256) res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
 }
 
-__global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
+__global__ void __launch_bounds__(128) rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
                                    const unsigned long long* dst2) {
     const int k = threadIdx.x;
     if (k < *n) ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes;
 }
 
-__global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
+__global__ void __launch_bounds__(256) add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
                                              float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -145,7 +188,7 @@ __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const 
 
 // E = the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
 template<typename E>
-__global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(256) gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
                                    long long n, E* __restrict__ dst) {
     const long long total = n * row_e;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
@@ -203,7 +246,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 
 
 namespace {
-__global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
+__global__ void __launch_bounds__(256) window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;
     const int n_kv = st[1];
@@ -224,7 +267,7 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 namespace {
 // window_ids with a floor read from (mapped) memory when the kernel RUNS: the captured graph keeps the pointer, the
 // value changes between sessions.  A floor of 0 gives window_ids' selection exactly (strata::kernels::window_start).
-__global__ void window_ids_floor_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
+__global__ void __launch_bounds__(256) window_ids_floor_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
                                         const volatile int32_t* floor_cell) {
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;
@@ -260,7 +303,7 @@ __device__ __forceinline__ unsigned long long strata_now_ns() {
     return t;
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+__global__ void __launch_bounds__(1) wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
 #if defined(__HIPCC__) && defined(_WIN32)
     // Windows WDDM enforces a strict 2,000 ms TdrDelay; cap a single spin to 1,200 ms so an extreme
     // host/NVMe stall never resets the display driver.
@@ -280,7 +323,7 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
 // the overlapped split's hand-off wait, bounded: spin until *flag >= value, or give up after timeout_ns (0: never),
 // marking *err = 1 (mapped) so the host fails the window instead of using a stale hand-off.  The window's later
 // kernels still run (on whatever the hand-off buffer holds) so the graph completes and no stream is left hanging.
-__global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err,
+__global__ void __launch_bounds__(1) wait_handoff_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err,
                                     unsigned long long timeout_ns) {
 #if defined(__HIPCC__) && defined(_WIN32)
     constexpr unsigned long long kWddmCapNs = 1'200'000'000ull;
@@ -298,7 +341,7 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
     __threadfence_system();
 }
 
-__global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
+__global__ void __launch_bounds__(256) handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
                                        int64_t nb, const float* __restrict__ c, int64_t nc, uint32_t* counter,
                                        uint32_t* flag, const volatile uint32_t* drop) {
     const int64_t n = na + nb + nc;
@@ -321,7 +364,7 @@ __global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, 
 }
 
 // wait_flag_ge, with the GPU's clock as it arrives (t_in) and as it leaves (t_out), either may be null
-__global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint32_t value, volatile unsigned long long* t_in,
+__global__ void __launch_bounds__(1) wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint32_t value, volatile unsigned long long* t_in,
                                             volatile unsigned long long* t_out) {
     if (t_in != nullptr) *t_in = strata_now_ns();
     while (*flag < value) strata_spin_pause();
@@ -680,17 +723,17 @@ __global__ void __launch_bounds__(32) route_cold_dynamic_topk_kernel(int32_t* __
         }
     }
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void __launch_bounds__(1) wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
     while (*flag < value) strata_spin_pause();
     __threadfence_system();
 }
-__global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
+__global__ void __launch_bounds__(128) copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
                                        const uint32_t* skip, uint32_t value) {
     if (*skip == value) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
-__global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
+__global__ void __launch_bounds__(256) copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
     const bool zero = *skip == value;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
@@ -779,7 +822,7 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
-__global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
+__global__ void __launch_bounds__(128) wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) {
 #if defined(__HIPCC__) && defined(_WIN32)
@@ -814,7 +857,7 @@ namespace {
 constexpr unsigned kL2PfChunk = 16384;   // bytes one bulk prefetch covers
 // BW-5: one thread per 16 KiB chunk (strided); the hint is asynchronous, so the kernel itself ends in a few microseconds
 // while the L2 fills.  Nothing is read into registers and nothing is written.
-__global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks) {
+__global__ void __launch_bounds__(128) l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks) {
 #if !defined(__HIPCC__)
     for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < total_chunks; c += gridDim.x * blockDim.x) {
         int r = 0;
@@ -851,7 +894,7 @@ __global__ void l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks)
 #if defined(__HIPCC__)
 // STRATA_L2_PF=2 (Wave 10 opt-in, default OFF): coalesced 128 B cache-line MALL/Infinity Cache prefetch.
 // Adjacent lanes touch consecutive 128 B lines instead of striding 16 KiB apart per thread (bit-exact).
-__global__ void l2_prefetch_coalesced_kernel(const L2PrefetchSet s) {
+__global__ void __launch_bounds__(128) l2_prefetch_coalesced_kernel(const L2PrefetchSet s) {
     const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned stride = gridDim.x * blockDim.x;
     uint32_t sink = 0;
@@ -937,7 +980,7 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 // stretch, the stamp lets the next kernel launch at once and takes its time when the one before it has finished.
 namespace {
 template <bool Pdl>
-__global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
+__global__ void __launch_bounds__(1) gpu_stamp_kernel(unsigned long long* buf, int i) {
     if constexpr (Pdl) {
         pdl_trigger();
         pdl_wait();
@@ -954,7 +997,7 @@ __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 }
 }  // namespace
 namespace {
-__global__ void noop_kernel() {}
+__global__ void __launch_bounds__(32) noop_kernel() {}
 }  // namespace
 void gpu_noop(void* stream) { noop_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(); }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
@@ -963,7 +1006,7 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
 }
 
 namespace {
-__global__ void copy_rows_strided_kernel(float4* __restrict__ dst, const float4* __restrict__ src, long long rows,
+__global__ void __launch_bounds__(256) copy_rows_strided_kernel(float4* __restrict__ dst, const float4* __restrict__ src, long long rows,
                                          int w4, int src_w4) {
     const long long total = rows * w4;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
