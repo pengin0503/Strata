@@ -100,7 +100,7 @@ namespace strata::prefill {
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
 // operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
-__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __restrict__ out, int64_t n) {
+__global__ void __launch_bounds__(256) bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float f = __uint_as_float((uint32_t) in[i] << 16);
@@ -114,7 +114,7 @@ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) 
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
 #if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
-__global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
+__global__ void __launch_bounds__(256) bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
 }
@@ -182,7 +182,7 @@ constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per
 // largest, 21 MiB more than that path's own), the activations through its slices.
 // Opt-in, and on Pascal (compute capability 6.x) only: the equality belongs to the cuBLAS build, so run
 // gemm_f32_parity with yours before turning it on; newer cards have tensor cores for the FP16 call.
-__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
+__global__ void __launch_bounds__(256) f16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __half2float(__ushort_as_half(in[i]));
 }
@@ -263,11 +263,11 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
 //   mixed layer split); =all turns it on for every AMD card (A/B arms, tests); unset or 0 is the native path.  The
 //   author ran it as the gfx103x default (RX 6800 343 -> 534 tok/s); it is not bit-identical to the native call.
 namespace {
-__global__ void rdna2_bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
+__global__ void __launch_bounds__(256) rdna2_bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
 }
-__global__ void rdna2_f16_to_f32_kernel(const __half* __restrict__ in, float* __restrict__ out, int64_t n) {
+__global__ void __launch_bounds__(256) rdna2_f16_to_f32_kernel(const __half* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __half2float(in[i]);
 }
@@ -345,13 +345,13 @@ bool Gemm::bf16_converts_x() const {
     return bf16_path() == 1;
 #endif
 }
-__global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+__global__ void __launch_bounds__(256) f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
 #if defined(__HIPCC__)
 template <bool kBf16>
-__global__ void hip_gemm_fallback_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+__global__ void __launch_bounds__(256) hip_gemm_fallback_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                                          float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                                          int64_t ldx, float beta) {
     const int64_t n = blockIdx.x;
@@ -371,6 +371,26 @@ __global__ void hip_gemm_fallback_kernel(const uint16_t* __restrict__ X, const u
         }
         sum = fmaf(wv, xv, sum);
     }
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_GEMM_DPP(v, m) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), (m), 0xf, 0xf, false))
+    sum += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(sum), __float_as_int(sum), 0x76543210u, 0xfedcba98u, false, false));
+    sum += STRATA_GEMM_DPP(sum, 0x168); sum += STRATA_GEMM_DPP(sum, 0x164);
+    sum += STRATA_GEMM_DPP(sum, 0x162); sum += STRATA_GEMM_DPP(sum, 0x161);
+    __shared__ float wsum[8];
+    if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        float s = wsum[threadIdx.x];
+        s += STRATA_GEMM_DPP(s, 0x164); s += STRATA_GEMM_DPP(s, 0x162); s += STRATA_GEMM_DPP(s, 0x161);
+        if (threadIdx.x == 0) {
+            float* dst = Y + t * ldy + n;
+            *dst = (beta == 0.0f) ? s : fmaf(beta, *dst, s);
+        }
+    }
+#undef STRATA_GEMM_DPP
+#else
     __shared__ float smem[256];
     smem[threadIdx.x] = sum;
     __syncthreads();
@@ -382,6 +402,7 @@ __global__ void hip_gemm_fallback_kernel(const uint16_t* __restrict__ X, const u
         float* dst = Y + t * ldy + n;
         *dst = (beta == 0.0f) ? smem[0] : fmaf(beta, *dst, smem[0]);
     }
+#endif
 }
 #endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
