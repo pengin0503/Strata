@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  DESKTOP_LORA_PRESETS,
   buildDesktopMixRuntimeConfig,
   clampTemperature,
   clampThinkBudget,
   clearLastLoadedModel,
   computeDesktopMixVramBudget,
+  estimateDesktopLorasVramMib,
   extendThinkingBudget,
   clampLoraScale,
   formatDesktopMixLorasEnv,
@@ -17,6 +19,7 @@ import {
   saveDesktopMixUiPrefs,
   saveLastLoadedModel,
   selectDesktopKvFormat,
+  validateDesktopMixLoras,
 } from "../src/lib/mixServeDesktopBridge.mjs";
 
 function makeMockStorage() {
@@ -52,6 +55,7 @@ test("computeDesktopMixVramBudget caps 192K on display and 256K on headless with
   assert.ok(display192k.prefillChunk < 2048);
   assert.equal(display192k.fitsWithMargin, true);
   assert.ok(display192k.estimatedPeakMib <= 15360 - 512);
+  assert.equal(display192k.loraVramMib, 0);
 
   // With accurate 12.437 GiB mix-s base weights, 256K k8v4 exceeds display 14848 MiB safe ceiling
   // and fits within the 512 MiB margin on headless (15360 MiB safe ceiling) at chunk=256.
@@ -195,15 +199,17 @@ test("multi-LoRA stack normalization, env serialization, and persistence work cl
   const baseCfg = buildDesktopMixRuntimeConfig({ presetId: "chat" });
   assert.equal(baseCfg.env.STRATA_MIX_LORAS, undefined);
   assert.equal(baseCfg.loras.length, 0);
+  assert.equal(baseCfg.budget.loraVramMib, 0);
   assert.doesNotMatch(baseCfg.summaryBadgeJa, /LoRA:/);
 
-  // Active stacked LoRAs emit STRATA_MIX_LORAS and badge count
+  // Active stacked LoRAs emit STRATA_MIX_LORAS, badge count, and VRAM estimate
   const stackedCfg = buildDesktopMixRuntimeConfig({ presetId: "code", loras });
   assert.equal(
     stackedCfg.env.STRATA_MIX_LORAS,
     "/models/os-ja.gguf@1;/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.85"
   );
   assert.equal(stackedCfg.loras.length, 2);
+  assert.equal(stackedCfg.budget.loraVramMib, 112); // 64 (default) + 48 (omp-v3)
   assert.match(stackedCfg.summaryBadgeJa, /LoRA:2/);
 
   // Persisted through UI prefs
@@ -211,4 +217,129 @@ test("multi-LoRA stack normalization, env serialization, and persistence work cl
   const restored = loadDesktopMixUiPrefs(storage);
   assert.equal(restored.loras.length, 3);
   assert.equal(normalizeDesktopMixLoras(restored.loras)[1].scale, 0.85);
+});
+
+test("DESKTOP_LORA_PRESETS exposes frozen quick-add templates", () => {
+  assert.equal(Object.isFrozen(DESKTOP_LORA_PRESETS), true);
+  assert.equal(Object.isFrozen(DESKTOP_LORA_PRESETS.japanese_fix), true);
+  assert.equal(Object.isFrozen(DESKTOP_LORA_PRESETS.omp_v3), true);
+
+  assert.deepEqual(DESKTOP_LORA_PRESETS.japanese_fix, {
+    id: "japanese_fix",
+    labelJa: "日本語Fix LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf",
+    scale: 1.0,
+    estimatedVramMib: 240,
+  });
+  assert.deepEqual(DESKTOP_LORA_PRESETS.omp_v3, {
+    id: "omp_v3",
+    labelJa: "omp-v3 LoRA",
+    defaultFilename: "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
+    scale: 1.0,
+    estimatedVramMib: 48,
+  });
+});
+
+test("estimateDesktopLorasVramMib sums active LoRAs with explicit overrides and heuristics", () => {
+  assert.equal(estimateDesktopLorasVramMib([]), 0);
+  assert.equal(estimateDesktopLorasVramMib(null), 0);
+
+  // Inactive rows (disabled, empty path, scale === 0) contribute 0
+  assert.equal(
+    estimateDesktopLorasVramMib([
+      { path: "/models/a.gguf", scale: 1.0, enabled: false },
+      { path: "", scale: 1.0, enabled: true },
+      { path: "/models/b.gguf", scale: 0, enabled: true },
+    ]),
+    0
+  );
+
+  // Explicit estimatedVramMib takes precedence over filename heuristic
+  assert.equal(
+    estimateDesktopLorasVramMib([
+      { path: "/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf", scale: 1.0, enabled: true, estimatedVramMib: 128 },
+    ]),
+    128
+  );
+
+  // Filename heuristics: omp-v3 -> 48, japanese-fix/heretic -> 240, else -> 64
+  assert.equal(
+    estimateDesktopLorasVramMib([
+      { path: "/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf", scale: 1.0, enabled: true },
+      { path: "/models/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", scale: 1.0, enabled: true },
+      { path: "/models/custom-heretic-v1.lhl", scale: 0.75, enabled: true },
+      { path: "/models/other-adapter.gguf", scale: 0.5, enabled: true },
+    ]),
+    48 + 240 + 240 + 64
+  );
+});
+
+test("validateDesktopMixLoras catches unsupported extensions, empty enabled paths, and duplicates", () => {
+  assert.deepEqual(validateDesktopMixLoras([]), { valid: true, warnings: [] });
+
+  const validStack = validateDesktopMixLoras([
+    { path: "/models/a.gguf", scale: 1.0, enabled: true },
+    { path: "/models/b.LHL", scale: 0.8, enabled: true },
+    { path: "", scale: 1.0, enabled: false },
+  ]);
+  assert.equal(validStack.valid, true);
+  assert.deepEqual(validStack.warnings, []);
+
+  const invalidStack = validateDesktopMixLoras([
+    { path: "", scale: 1.0, enabled: true },
+    { path: "/models/bad.safetensors", scale: 1.0, enabled: true },
+    { path: "C:\\Models\\dup.gguf", scale: 1.0, enabled: true },
+    { path: "c:/models/dup.gguf", scale: 0.5, enabled: true },
+  ]);
+  assert.equal(invalidStack.valid, false);
+  assert.equal(invalidStack.warnings.length, 3);
+  assert.match(invalidStack.warnings[0], /empty/i);
+  assert.match(invalidStack.warnings[1], /unsupported extension/i);
+  assert.match(invalidStack.warnings[2], /duplicate/i);
+});
+
+test("computeDesktopMixVramBudget and buildDesktopMixRuntimeConfig incorporate loraVramMib", () => {
+  const base = computeDesktopMixVramBudget({
+    nCtx: 32768,
+    kvFormat: "fp16",
+    osProfile: "ubuntu_2404_display",
+  });
+  const withLora = computeDesktopMixVramBudget({
+    nCtx: 32768,
+    kvFormat: "fp16",
+    osProfile: "ubuntu_2404_display",
+    loraVramMib: 288,
+  });
+  assert.equal(base.loraVramMib, 0);
+  assert.equal(withLora.loraVramMib, 288);
+  assert.equal(Number((withLora.residentMib - base.residentMib).toFixed(2)), 288);
+
+  const cfgNoLora = buildDesktopMixRuntimeConfig({
+    presetId: "chat",
+    osProfile: "ubuntu_2404_display",
+  });
+  const cfgWithPresets = buildDesktopMixRuntimeConfig({
+    presetId: "chat",
+    osProfile: "ubuntu_2404_display",
+    loras: [
+      {
+        path: `/models/${DESKTOP_LORA_PRESETS.japanese_fix.defaultFilename}`,
+        scale: DESKTOP_LORA_PRESETS.japanese_fix.scale,
+        enabled: true,
+        estimatedVramMib: DESKTOP_LORA_PRESETS.japanese_fix.estimatedVramMib,
+      },
+      {
+        path: `/models/${DESKTOP_LORA_PRESETS.omp_v3.defaultFilename}`,
+        scale: DESKTOP_LORA_PRESETS.omp_v3.scale,
+        enabled: true,
+        estimatedVramMib: DESKTOP_LORA_PRESETS.omp_v3.estimatedVramMib,
+      },
+    ],
+  });
+  assert.equal(cfgNoLora.budget.loraVramMib, 0);
+  assert.equal(cfgWithPresets.budget.loraVramMib, 288);
+  assert.equal(
+    Number((cfgWithPresets.budget.residentMib - cfgNoLora.budget.residentMib).toFixed(2)),
+    288
+  );
 });

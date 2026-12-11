@@ -12,6 +12,7 @@ Hardware-free module that provides:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -44,6 +45,10 @@ PEAK_VRAM_SAFETY_MARGIN_MIB: float = 512.0
 PREFILL_SCRATCH_MIB_PER_TOKEN: float = 0.45
 PREFILL_CHUNK_LADDER: Tuple[int, ...] = (2048, 1536, 1024, 512, 256)
 
+# LoRA VRAM estimation bounds & filename heuristics (MiB).
+LORA_VRAM_FILE_CAP_MIB: float = 2048.0
+LORA_VRAM_DEFAULT_MIB: float = 64.0
+
 
 @dataclass(frozen=True)
 class MixServeBudget:
@@ -55,12 +60,17 @@ class MixServeBudget:
     resident_mib: float
     estimated_peak_mib: float
     fits_with_margin: bool
+    lora_vram_mib: float = 0.0
+
+
+MixVramBudget = MixServeBudget
 
 
 @dataclass(frozen=True)
 class LoraAdapterSpec:
     path: str
     scale: float = 1.0
+    vram_mib: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -88,9 +98,11 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
     for item in items:
         if item is None:
             continue
+        vram_mib: Optional[float] = None
         if isinstance(item, LoraAdapterSpec):
             path = item.path.strip()
             scale = float(item.scale)
+            vram_mib = item.vram_mib
             enabled = True
         elif isinstance(item, str):
             text = item.strip()
@@ -116,6 +128,8 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
             enabled = bool(item.get("enabled", True))
             path = str(item.get("path") or "").strip()
             scale = float(item.get("scale", default_scale))
+            if item.get("vram_mib") is not None:
+                vram_mib = float(item["vram_mib"])
         else:
             raise ValueError(f"Unsupported LoRA entry type: {type(item).__name__}")
 
@@ -123,8 +137,39 @@ def normalize_lora_specs(raw: object, default_scale: float = 1.0) -> Tuple[LoraA
             continue
         if not math.isfinite(scale):
             raise ValueError(f"LoRA scale must be finite for {path!r}: {scale!r}")
-        out.append(LoraAdapterSpec(path=path, scale=scale))
+        if vram_mib is not None:
+            vram_mib = float(vram_mib)
+            if not math.isfinite(vram_mib) or vram_mib < 0.0:
+                raise ValueError(f"LoRA vram_mib must be finite and non-negative for {path!r}: {vram_mib!r}")
+        out.append(LoraAdapterSpec(path=path, scale=scale, vram_mib=vram_mib))
     return tuple(out)
+
+
+def estimate_lora_vram_mib(loras: object) -> float:
+    """Estimate total resident VRAM (MiB) for active LoRA adapters."""
+    specs = normalize_lora_specs(loras)
+    if not specs:
+        return 0.0
+
+    total_mib = 0.0
+    for spec in specs:
+        if spec.scale == 0.0:
+            continue
+        if spec.vram_mib is not None:
+            mib = float(spec.vram_mib)
+        elif os.path.isfile(spec.path):
+            size_mib = os.path.getsize(spec.path) / 1048576.0
+            mib = min(max(0.0, size_mib), LORA_VRAM_FILE_CAP_MIB)
+        else:
+            fname = os.path.basename(spec.path).lower()
+            if "omp-v3" in fname:
+                mib = 48.0
+            elif "japanese-fix" in fname or "heretic" in fname:
+                mib = 240.0
+            else:
+                mib = LORA_VRAM_DEFAULT_MIB
+        total_mib += mib
+    return round(total_mib, 2)
 
 
 def format_lora_env_specs(loras: Sequence[LoraAdapterSpec]) -> str:
@@ -164,10 +209,14 @@ def compute_safe_prefill_chunk(
     kv_format: str,
     os_profile: str = "linux-display",
     requested_chunk: int = 2048,
+    lora_vram_mib: float = 0.0,
 ) -> MixServeBudget:
     """Compute resident/peak VRAM and step down prefill chunk to preserve 512 MiB margin."""
     if n_ctx <= 0:
         raise ValueError("n_ctx must be positive.")
+    lora_vram = float(lora_vram_mib)
+    if not math.isfinite(lora_vram) or lora_vram < 0.0:
+        raise ValueError(f"lora_vram_mib must be finite and non-negative: {lora_vram_mib!r}")
     fmt = select_kv_format(n_ctx, kv_format)
     canonical_profile = normalize_os_profile(os_profile)
     safe_cap = OS_VRAM_CAPS_MIB[canonical_profile]
@@ -175,6 +224,7 @@ def compute_safe_prefill_chunk(
         MIX_S_BASE_WEIGHTS_MIB
         + MIX_S_RUNTIME_FIXED_MIB
         + (n_ctx / 1024.0) * KV_MIB_PER_1K[fmt]
+        + lora_vram
     )
     ceiling_mib = float(safe_cap) - PEAK_VRAM_SAFETY_MARGIN_MIB
 
@@ -202,7 +252,11 @@ def compute_safe_prefill_chunk(
         resident_mib=round(resident_mib, 2),
         estimated_peak_mib=round(chosen_peak, 2),
         fits_with_margin=fits,
+        lora_vram_mib=round(lora_vram, 2),
     )
+
+
+compute_mix_vram_budget = compute_safe_prefill_chunk
 
 
 def build_mix_serve_plan(
@@ -225,11 +279,15 @@ def build_mix_serve_plan(
     if frspec_profile not in VALID_FRSPEC_PROFILES:
         raise ValueError(f"Unsupported FR-Spec profile: {frspec_profile!r}")
 
-    budget = compute_safe_prefill_chunk(
+    resolved_loras = normalize_lora_specs(loras)
+    lora_vram_mib = estimate_lora_vram_mib(resolved_loras)
+
+    budget = compute_mix_vram_budget(
         n_ctx=n_ctx,
         kv_format=kv_format,
         os_profile=os_profile,
         requested_chunk=requested_prefill_chunk,
+        lora_vram_mib=lora_vram_mib,
     )
 
     argv: List[str] = [
@@ -249,19 +307,17 @@ def build_mix_serve_plan(
 
     # Auto-attach sibling MTP drafter if present beside model_path for 2x+ decode speedup.
     if model_path:
-        import os as _os
-        _mdir = _os.path.dirname(model_path)
-        if _mdir and _os.path.isdir(_mdir):
+        _mdir = os.path.dirname(model_path)
+        if _mdir and os.path.isdir(_mdir):
             _mtp_cands = sorted(
-                f for f in _os.listdir(_mdir)
+                f for f in os.listdir(_mdir)
                 if f.endswith(".strata") and "mtp" in f.lower()
             )
             if _mtp_cands:
                 _ptq = [f for f in _mtp_cands if "ptq" in f.lower()]
-                _mtp_file = _os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
+                _mtp_file = os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
                 argv.extend(["--mtp", _mtp_file, "--spec", "auto"])
 
-    resolved_loras = normalize_lora_specs(loras)
     for spec in resolved_loras:
         if abs(spec.scale - 1.0) < 1e-6:
             argv.extend(["--lora", spec.path])

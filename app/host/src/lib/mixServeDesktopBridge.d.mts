@@ -6,6 +6,7 @@ export type DesktopOsProfileId =
 export type DesktopKvFormat = "fp16" | "int8" | "k8v4";
 export type DesktopKvRequest = "auto" | DesktopKvFormat;
 export type DesktopMixPresetId = "chat" | "code" | "deep" | "longctx";
+export type DesktopLoraPresetId = "japanese_fix" | "omp_v3";
 export type ExtendThinkingMode = "step" | "double";
 
 export interface StorageLike {
@@ -29,11 +30,25 @@ export interface RememberedModelRecord {
   loadedAt: string;
 }
 
+export interface DesktopLoraPreset {
+  readonly id: DesktopLoraPresetId;
+  readonly labelJa: string;
+  readonly defaultFilename: string;
+  readonly scale: number;
+  readonly estimatedVramMib: number;
+}
+
 export interface DesktopMixLoraEntry {
   path: string;
   scale: number;
   enabled: boolean;
   label?: string;
+  estimatedVramMib?: number;
+}
+
+export interface DesktopMixLoraValidationResult {
+  valid: boolean;
+  warnings: string[];
 }
 
 export interface DesktopMixUiPrefs {
@@ -69,6 +84,7 @@ export interface DesktopMixVramBudget {
   nCtx: number;
   kvFormat: DesktopKvFormat;
   prefillChunk: number;
+  loraVramMib: number;
   residentMib: number;
   estimatedPeakMib: number;
   fitsWithMargin: boolean;
@@ -96,6 +112,7 @@ export const DESKTOP_THINK_BUDGET_OPTIONS: readonly number[];
 export const DESKTOP_THINK_BUDGET_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_TEMPERATURE_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_LORA_SCALE_SLIDER: Readonly<SliderSpec>;
+export const DESKTOP_LORA_PRESETS: Readonly<Record<DesktopLoraPresetId, DesktopLoraPreset>>;
 export const LAST_LOADED_MODEL_STORAGE_KEY: string;
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY: string;
 export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMixPreset>>;
@@ -105,6 +122,8 @@ export function clampTemperature(value: number): number;
 export function extendThinkingBudget(current: number, mode?: ExtendThinkingMode): number;
 export function clampLoraScale(value: number): number;
 export function normalizeDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraEntry>[]): DesktopMixLoraEntry[];
+export function estimateDesktopLorasVramMib(loras?: readonly Partial<DesktopMixLoraEntry>[]): number;
+export function validateDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraEntry>[]): DesktopMixLoraValidationResult;
 export function formatDesktopMixLorasEnv(loras?: readonly Partial<DesktopMixLoraEntry>[]): string;
 
 export function saveLastLoadedModel(
@@ -135,6 +154,7 @@ export function computeDesktopMixVramBudget(opts?: {
   kvFormat?: string;
   osProfile?: string;
   requestedChunk?: number;
+  loraVramMib?: number;
 }): DesktopMixVramBudget;
 export function buildDesktopMixRuntimeConfig(opts?: {
   presetId?: DesktopMixPresetId;

@@ -44,6 +44,23 @@ export const DESKTOP_LORA_SCALE_SLIDER = Object.freeze({
   default: 1.0,
 });
 
+export const DESKTOP_LORA_PRESETS = Object.freeze({
+  japanese_fix: Object.freeze({
+    id: "japanese_fix",
+    labelJa: "日本語Fix LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf",
+    scale: 1.0,
+    estimatedVramMib: 240,
+  }),
+  omp_v3: Object.freeze({
+    id: "omp_v3",
+    labelJa: "omp-v3 LoRA",
+    defaultFilename: "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
+    scale: 1.0,
+    estimatedVramMib: 48,
+  }),
+});
+
 export const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY = "strata.rx7800xt.mixUiPrefs.v1";
 
@@ -155,14 +172,86 @@ export function normalizeDesktopMixLoras(loras) {
     const label = typeof item.label === "string" && item.label.trim()
       ? item.label.trim()
       : (path.split(/[\\/]/).filter(Boolean).pop() || "");
-    out.push({
+    const normalized = {
       path,
       scale: clampLoraScale(item.scale),
       enabled: item.enabled !== false,
       label,
-    });
+    };
+    const est = Number(item.estimatedVramMib);
+    if (Number.isFinite(est) && est > 0) {
+      normalized.estimatedVramMib = est;
+    }
+    out.push(normalized);
   }
   return out;
+}
+
+export function estimateDesktopLorasVramMib(loras) {
+  if (!Array.isArray(loras) || loras.length === 0) return 0;
+  let total = 0;
+  for (const item of loras) {
+    if (!item || typeof item !== "object") continue;
+    const enabled = item.enabled !== false;
+    const path = typeof item.path === "string" ? item.path.trim() : "";
+    const scale = clampLoraScale(item.scale);
+    if (!enabled || path.length === 0 || scale === 0) continue;
+
+    const explicit = Number(item.estimatedVramMib);
+    if (Number.isFinite(explicit) && explicit > 0) {
+      total += explicit;
+      continue;
+    }
+
+    const filename = (path.split(/[\\/]/).filter(Boolean).pop() || path).toLowerCase();
+    if (filename.includes("omp-v3")) {
+      total += 48;
+    } else if (filename.includes("japanese-fix") || filename.includes("heretic")) {
+      total += 240;
+    } else {
+      total += 64;
+    }
+  }
+  return Number(total.toFixed(2));
+}
+
+export function validateDesktopMixLoras(loras) {
+  if (!Array.isArray(loras) || loras.length === 0) {
+    return { valid: true, warnings: [] };
+  }
+  const warnings = [];
+  const seenNormalizedPaths = new Set();
+
+  loras.forEach((item, index) => {
+    if (!item || typeof item !== "object") return;
+    const enabled = item.enabled !== false;
+    const path = typeof item.path === "string" ? item.path.trim() : "";
+
+    if (enabled && path.length === 0) {
+      warnings.push(`LoRA #${index + 1}: path is empty`);
+      return;
+    }
+
+    if (path.length === 0) {
+      return;
+    }
+
+    if (!/\.(gguf|lhl)$/i.test(path)) {
+      warnings.push(`LoRA #${index + 1} (${path}): unsupported extension (expected .gguf or .lhl)`);
+    }
+
+    const normalizedPath = path.replace(/\\/g, "/").toLowerCase();
+    if (seenNormalizedPaths.has(normalizedPath)) {
+      warnings.push(`LoRA #${index + 1} (${path}): duplicate path`);
+    } else {
+      seenNormalizedPaths.add(normalizedPath);
+    }
+  });
+
+  return {
+    valid: warnings.length === 0,
+    warnings,
+  };
 }
 
 export function formatDesktopMixLorasEnv(loras) {
@@ -353,14 +442,20 @@ export function computeDesktopMixVramBudget({
   kvFormat = "auto",
   osProfile = "ubuntu_2404_display",
   requestedChunk = 2048,
+  loraVramMib = 0,
 } = {}) {
   const safeCtx = Math.max(1024, Math.floor(Number(nCtx) || 32768));
   const resolvedKv = selectDesktopKvFormat(safeCtx, kvFormat);
   const safeCapMib = resolveDesktopSafeCapMib(osProfile);
+  const safeLoraMib =
+    Number.isFinite(Number(loraVramMib)) && Number(loraVramMib) > 0
+      ? Number(loraVramMib)
+      : 0;
   const residentMib =
     MIX_S_BASE_WEIGHTS_MIB +
     MIX_S_RUNTIME_FIXED_MIB +
-    (safeCtx / 1024.0) * DESKTOP_KV_MIB_PER_1K[resolvedKv];
+    (safeCtx / 1024.0) * DESKTOP_KV_MIB_PER_1K[resolvedKv] +
+    safeLoraMib;
   const ceilingMib = safeCapMib - PEAK_VRAM_SAFETY_MARGIN_MIB;
 
   const capReq = Math.max(256, Math.floor(Number(requestedChunk) || 2048));
@@ -389,6 +484,7 @@ export function computeDesktopMixVramBudget({
     nCtx: safeCtx,
     kvFormat: resolvedKv,
     prefillChunk,
+    loraVramMib: Number(safeLoraMib.toFixed(2)),
     residentMib: Number(residentMib.toFixed(2)),
     estimatedPeakMib: Number(estimatedPeakMib.toFixed(2)),
     fitsWithMargin,
@@ -419,10 +515,14 @@ export function buildDesktopMixRuntimeConfig({
       : preset.thinkBudget;
   const targetFrspec = frspecProfile || preset.frspecProfile;
 
+  const activeLoras = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
+  const loraVramMib = estimateDesktopLorasVramMib(activeLoras);
+
   const budget = computeDesktopMixVramBudget({
     nCtx: targetCtx,
     kvFormat: targetKv,
     osProfile,
+    loraVramMib,
   });
 
   const isWin11 = budget.osProfile === "windows_11_wddm";
@@ -443,7 +543,6 @@ export function buildDesktopMixRuntimeConfig({
   if (targetFrspec === "default") {
     env.STRATA_MTP_FRSPEC_48K = "1";
   }
-  const activeLoras = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
   const loraEnv = formatDesktopMixLorasEnv(activeLoras);
   if (loraEnv) {
     env.STRATA_MIX_LORAS = loraEnv;

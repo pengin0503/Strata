@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,9 +14,12 @@ if str(SERVE_DIR) not in sys.path:
 
 from mix_serve_adapter import (  # noqa: E402
     LoraAdapterSpec,
+    MixVramBudget,
     MockMixServeSession,
     build_mix_serve_plan,
+    compute_mix_vram_budget,
     compute_safe_prefill_chunk,
+    estimate_lora_vram_mib,
     format_lora_env_specs,
     normalize_lora_specs,
     parse_mix_serve_line,
@@ -243,6 +247,143 @@ class MixServeAdapterTests(unittest.TestCase):
         idx_scaled = args.index("--lora-scaled")
         self.assertEqual(args[idx_scaled + 1], "/models/omp-v3.gguf")
         self.assertEqual(args[idx_scaled + 2], "0.8")
+
+    def test_lora_vram_budget_default_off_unchanged(self) -> None:
+        self.assertEqual(estimate_lora_vram_mib(None), 0.0)
+        self.assertEqual(estimate_lora_vram_mib([]), 0.0)
+        self.assertEqual(
+            estimate_lora_vram_mib(
+                [
+                    LoraAdapterSpec("/models/OS-Software-Japanese-Fix.gguf", scale=0.0),
+                    {"path": "/models/omp-v3.gguf", "scale": 0.0},
+                ]
+            ),
+            0.0,
+        )
+
+        plan_default = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/models/Qwen4-35B-A3B-mix-s.mix",
+            ple_path="/models/ple.gguf",
+            n_ctx=196608,
+            kv_format="auto",
+            os_profile="linux-display",
+        )
+        direct_budget = compute_mix_vram_budget(
+            n_ctx=196608,
+            kv_format="k8v4",
+            os_profile="linux-display",
+            requested_chunk=2048,
+        )
+        self.assertIsInstance(plan_default.budget, MixVramBudget)
+        self.assertEqual(plan_default.budget.lora_vram_mib, 0.0)
+        self.assertEqual(plan_default.budget, direct_budget)
+
+    def test_stacked_os_software_and_omp_v3_vram_accounting_and_step_down(self) -> None:
+        stacked_loras = [
+            "/models/OS-Software-Qwen4-35B-A3B-Japanese-Fix-Heretic.gguf",
+            {"path": "/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf", "scale": 0.85},
+        ]
+        # 240.0 (japanese-fix/heretic) + 48.0 (omp-v3) = 288.0 MiB
+        self.assertEqual(estimate_lora_vram_mib(stacked_loras), 288.0)
+        self.assertEqual(estimate_lora_vram_mib(["/models/custom-adapter.gguf"]), 64.0)
+
+        # 96K on linux-display: baseline fits 1024 chunk, stacked LoRAs step down to 512 with margin intact
+        base_96k = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/models/Qwen4-35B-A3B-mix-s.mix",
+            ple_path="/models/ple.gguf",
+            n_ctx=98304,
+            kv_format="auto",
+            os_profile="linux-display",
+        )
+        stacked_96k = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/models/Qwen4-35B-A3B-mix-s.mix",
+            ple_path="/models/ple.gguf",
+            n_ctx=98304,
+            kv_format="auto",
+            os_profile="linux-display",
+            loras=stacked_loras,
+        )
+        self.assertEqual(stacked_96k.budget.lora_vram_mib, 288.0)
+        self.assertAlmostEqual(
+            stacked_96k.budget.resident_mib - base_96k.budget.resident_mib,
+            288.0,
+            places=2,
+        )
+        self.assertLess(stacked_96k.budget.prefill_chunk, base_96k.budget.prefill_chunk)
+        self.assertTrue(stacked_96k.budget.fits_with_margin)
+        self.assertEqual(
+            stacked_96k.env["STRATA_MIX_PREFILL_CHUNK"],
+            str(stacked_96k.budget.prefill_chunk),
+        )
+        self.assertEqual(stacked_96k.env["STRATA_HC_Q8"], "0")
+        self.assertEqual(stacked_96k.env["STRATA_KV_FP8"], "0")
+
+        # 192K on linux-display: tight headroom -> adding 288 MiB floors chunk at 256 and flags margin breach
+        base_192k_disp = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/models/Qwen4-35B-A3B-mix-s.mix",
+            ple_path="/models/ple.gguf",
+            n_ctx=196608,
+            kv_format="auto",
+            os_profile="linux-display",
+        )
+        stacked_192k_disp = build_mix_serve_plan(
+            binary_path="/opt/strata/strata-mix",
+            model_path="/models/Qwen4-35B-A3B-mix-s.mix",
+            ple_path="/models/ple.gguf",
+            n_ctx=196608,
+            kv_format="auto",
+            os_profile="linux-display",
+            loras=stacked_loras,
+        )
+        self.assertTrue(base_192k_disp.budget.fits_with_margin)
+        self.assertEqual(stacked_192k_disp.budget.lora_vram_mib, 288.0)
+        self.assertAlmostEqual(
+            stacked_192k_disp.budget.resident_mib - base_192k_disp.budget.resident_mib,
+            288.0,
+            places=2,
+        )
+        self.assertEqual(stacked_192k_disp.budget.prefill_chunk, 256)
+        self.assertFalse(stacked_192k_disp.budget.fits_with_margin)
+
+        # 192K on linux-headless: steps down prefill_chunk (1536 -> 512) while keeping 512 MiB safety margin
+        base_192k_hl = compute_mix_vram_budget(
+            n_ctx=196608, kv_format="k8v4", os_profile="linux-headless"
+        )
+        stacked_192k_hl = compute_mix_vram_budget(
+            n_ctx=196608,
+            kv_format="k8v4",
+            os_profile="linux-headless",
+            lora_vram_mib=288.0,
+        )
+        self.assertLess(stacked_192k_hl.prefill_chunk, base_192k_hl.prefill_chunk)
+        self.assertTrue(stacked_192k_hl.fits_with_margin)
+        self.assertLessEqual(stacked_192k_hl.estimated_peak_mib, 15872.0 - 512.0)
+
+    def test_lora_vram_explicit_override_and_existing_file_size(self) -> None:
+        # Explicit vram_mib override via LoraAdapterSpec and dict
+        explicit_specs = [
+            LoraAdapterSpec("/models/omp-v3.gguf", scale=1.0, vram_mib=120.5),
+            {"path": "/models/unknown.gguf", "scale": 0.5, "vram_mib": 79.5},
+        ]
+        self.assertEqual(estimate_lora_vram_mib(explicit_specs), 200.0)
+
+        # Existing file size estimation (size_bytes / 1048576.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lora_file = Path(tmpdir) / "real-adapter.gguf"
+            # Exactly 12 MiB
+            lora_file.write_bytes(b"\x00" * (12 * 1048576))
+            self.assertEqual(estimate_lora_vram_mib([str(lora_file)]), 12.0)
+            # Explicit vram_mib takes precedence over on-disk file size
+            self.assertEqual(
+                estimate_lora_vram_mib(
+                    [LoraAdapterSpec(str(lora_file), scale=1.0, vram_mib=96.0)]
+                ),
+                96.0,
+            )
 
 
 if __name__ == "__main__":
