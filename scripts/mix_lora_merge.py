@@ -1,29 +1,44 @@
 #!/usr/bin/env python3
-"""Zero-dependency GGUF LoRA algebraic merger and HuggingFace PEFT safetensors converter
-for RX 7800 XT ``strata-mix`` workflows.
+"""Algebraic GGUF LoRA composition engine and HuggingFace PEFT safetensors converter
+for RX 7800 XT ``strata-mix`` workflows (stdlib + optional NumPy acceleration with
+full pure-Python fallback).
 
 Subcommands:
   merge <lora1[@weight]> <lora2[@weight]> [...] -o <output.gguf>
-      Algebraically merge 2+ GGUF v2/v3 LoRA adapters (F32, F16, BF16, Q8_0) without
-      rank loss into a single FP16 GGUF v3 LoRA adapter.
+      Compose 2+ GGUF v2/v3 LoRA adapters (F32, F16, BF16, Q8_0) using additive,
+      TIES, DARE, or Gram-Schmidt orthogonal projection, with optional SVD rank/energy
+      compression (2D & 3D MoE) and native FP16 or Q8_0 GGUF v3 output.
+
+  synergy-matrix <lora1[@weight]> <lora2[@weight]> [...]
+      Compute pairwise cosine overlap, interference matrix, and recommended
+      orthogonalized scales for a list of GGUF LoRAs.
 
   from-safetensors [adapter_dir] [--safetensors PATH] [--config PATH] -o <output.gguf>
       Convert a HuggingFace PEFT LoRA adapter (FP16/BF16/FP32 safetensors +
-      adapter_config.json) for Qwen3.5/Qwen4 into a ``strata-mix`` FP16 GGUF v3 LoRA.
+      adapter_config.json) for Qwen3.5/Qwen4 into a ``strata-mix`` GGUF v3 LoRA.
 """
 
 from __future__ import annotations
 
 import argparse
 from array import array
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import struct
 import sys
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import numpy as np  # type: ignore[import-not-found]
+    HAS_NUMPY = True
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+    HAS_NUMPY = False
 
 # ---------------------------------------------------------------------------
 # GGUF v3 Constants
@@ -75,6 +90,9 @@ GGML_TYPE_NAMES: Dict[int, str] = {
     GGML_TYPE_BF16: "BF16",
 }
 
+VALID_MERGE_METHODS = ("additive", "ties", "dare", "orthogonal")
+VALID_OUT_DTYPES = ("f16", "q8_0")
+
 Q8_0_BLOCK_ELEMS = 32
 Q8_0_BLOCK_BYTES = 34  # 2-byte f16 scale + 32 int8 quants
 
@@ -114,8 +132,12 @@ _HF_LM_HEAD_KEY_RE = re.compile(
 
 
 # ---------------------------------------------------------------------------
-# Pure-Stdlib Numeric & Binary Helpers
+# Numeric, Binary & Quantization Helpers (NumPy + Pure-Python Fallback)
 # ---------------------------------------------------------------------------
+
+def _use_numpy(force_pure_python: bool = False) -> bool:
+    return HAS_NUMPY and not force_pure_python
+
 
 def _align_up(value: int, alignment: int) -> int:
     if alignment <= 1:
@@ -203,11 +225,77 @@ def f32_to_f16_bytes(values: Sequence[float]) -> bytes:
     n = len(values)
     if n == 0:
         return b""
+    if _use_numpy():
+        arr = np.asarray(values, dtype=np.float32)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=FP16_MAX, neginf=-FP16_MAX)
+        arr = np.clip(arr, -FP16_MAX, FP16_MAX)
+        return arr.astype("<f2").tobytes()
     try:
         return struct.pack(f"<{n}e", *values)
     except OverflowError:
         clamped = [_clamp_f16(v) for v in values]
         return struct.pack(f"<{n}e", *clamped)
+
+
+def f32_to_q8_0_bytes(values: Sequence[float], *, force_pure_python: bool = False) -> bytes:
+    """Quantize float values into native GGML Q8_0 blocks (FP16 scale + 32 int8 = 34 bytes/block)."""
+    n = len(values)
+    if n == 0:
+        return b""
+    if n % Q8_0_BLOCK_ELEMS != 0:
+        raise ValueError(
+            f"Q8_0 element count ({n}) must be divisible by {Q8_0_BLOCK_ELEMS}"
+        )
+    n_blocks = n // Q8_0_BLOCK_ELEMS
+    if _use_numpy(force_pure_python):
+        arr = np.asarray(values, dtype=np.float32)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=FP16_MAX, neginf=-FP16_MAX)
+        blocks = arr.reshape(n_blocks, Q8_0_BLOCK_ELEMS)
+        amax = np.max(np.abs(blocks), axis=1)
+        d_f16 = np.clip(amax / 127.0, 0.0, FP16_MAX).astype("<f2")
+        d_f32 = d_f16.astype(np.float32)
+        inv_d = np.where(d_f32 != 0.0, 1.0 / d_f32, 0.0)[:, None]
+        qs = np.clip(np.rint(blocks * inv_d), -127, 127).astype(np.int8)
+        packed = np.empty(
+            n_blocks,
+            dtype=np.dtype([("d", "<f2"), ("qs", "i1", (Q8_0_BLOCK_ELEMS,))]),
+        )
+        packed["d"] = d_f16
+        packed["qs"] = qs
+        return packed.tobytes()
+
+    block_struct = struct.Struct("<e32b")
+    out = bytearray(n_blocks * Q8_0_BLOCK_BYTES)
+    for b in range(n_blocks):
+        start = b * Q8_0_BLOCK_ELEMS
+        block = [_clamp_f16(float(x)) for x in values[start:start + Q8_0_BLOCK_ELEMS]]
+        amax = max(abs(x) for x in block)
+        d = _clamp_f16(amax / 127.0) if amax > 0.0 else 0.0
+        d_f16 = struct.unpack("<e", struct.pack("<e", d))[0]
+        inv_d = (1.0 / d_f16) if d_f16 != 0.0 else 0.0
+        qs = [max(-127, min(127, int(round(x * inv_d)))) for x in block]
+        block_struct.pack_into(out, b * Q8_0_BLOCK_BYTES, d_f16, *qs)
+    return bytes(out)
+
+
+def _encode_output_tensor(
+    values: Sequence[float],
+    out_dtype: str,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[int, bytes, bool]:
+    """Encode float values to GGML_TYPE_F16 or GGML_TYPE_Q8_0.
+
+    Returns ``(ggml_type, raw_bytes, fell_back_to_f16)``.
+    If ``out_dtype == 'q8_0'`` and ``len(values) % 32 != 0``, falls back cleanly to F16.
+    """
+    if out_dtype == "q8_0":
+        if len(values) % Q8_0_BLOCK_ELEMS == 0:
+            return GGML_TYPE_Q8_0, f32_to_q8_0_bytes(values, force_pure_python=force_pure_python), False
+        return GGML_TYPE_F16, f32_to_f16_bytes(values), True
+    if out_dtype == "f16":
+        return GGML_TYPE_F16, f32_to_f16_bytes(values), False
+    raise ValueError(f"Unsupported out_dtype {out_dtype!r} (expected one of {VALID_OUT_DTYPES})")
 
 
 def bf16_bytes_to_f32_array(raw: bytes, n_elems: int) -> array:
@@ -233,6 +321,13 @@ def f16_bytes_to_f32_array(raw: bytes, n_elems: int) -> array:
         raise ValueError(f"F16 byte length mismatch: expected {expected}, got {len(raw)}")
     if n_elems == 0:
         return array("f")
+    if _use_numpy():
+        arr_np = np.frombuffer(raw, dtype="<f2").astype("<f4")
+        out = array("f")
+        out.frombytes(arr_np.tobytes())
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out
     return array("f", struct.unpack(f"<{n_elems}e", raw))
 
 
@@ -248,7 +343,7 @@ def f32_bytes_to_f32_array(raw: bytes, n_elems: int) -> array:
     return arr
 
 
-def q8_0_bytes_to_f32_array(raw: bytes, n_elems: int) -> array:
+def q8_0_bytes_to_f32_array(raw: bytes, n_elems: int, *, force_pure_python: bool = False) -> array:
     """Dequantize GGML Q8_0 blocks (2-byte f16 scale + 32 int8) into ``array('f')``."""
     if n_elems % Q8_0_BLOCK_ELEMS != 0:
         raise ValueError(f"Q8_0 element count ({n_elems}) must be divisible by {Q8_0_BLOCK_ELEMS}")
@@ -256,6 +351,17 @@ def q8_0_bytes_to_f32_array(raw: bytes, n_elems: int) -> array:
     expected = n_blocks * Q8_0_BLOCK_BYTES
     if len(raw) != expected:
         raise ValueError(f"Q8_0 byte length mismatch: expected {expected}, got {len(raw)}")
+    if n_elems == 0:
+        return array("f")
+    if _use_numpy(force_pure_python):
+        dt = np.dtype([("d", "<f2"), ("qs", "i1", (Q8_0_BLOCK_ELEMS,))])
+        blocks = np.frombuffer(raw, dtype=dt)
+        dequant = (blocks["d"].astype(np.float32)[:, None] * blocks["qs"].astype(np.float32)).reshape(-1)
+        out = array("f")
+        out.frombytes(dequant.astype("<f4").tobytes())
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out
     out = array("f")
     block_struct = struct.Struct("<e32b")
     for b in range(n_blocks):
@@ -287,6 +393,609 @@ def decode_ggml_tensor_f32(raw: bytes, ttype: int, n_elems: int) -> array:
     if ttype == GGML_TYPE_BF16:
         return bf16_bytes_to_f32_array(raw, n_elems)
     raise ValueError(f"Unsupported GGML tensor type {ttype} (expected F32=0, F16=1, Q8_0=8, or BF16=30)")
+
+
+# ---------------------------------------------------------------------------
+# Linear Algebra Engine (NumPy + Pure-Python Fallback)
+# ---------------------------------------------------------------------------
+
+def _matmul_f64_pure(
+    b_flat: Sequence[float],
+    a_flat: Sequence[float],
+    n_out: int,
+    rank: int,
+    k_in: int,
+    scale: float = 1.0,
+) -> List[List[float]]:
+    """Compute ``scale * (B @ A)`` returning a 2D list of shape ``[n_out][k_in]``."""
+    out: List[List[float]] = []
+    for o in range(n_out):
+        b_off = o * rank
+        row = [0.0] * k_in
+        for r in range(rank):
+            bv = b_flat[b_off + r] * scale
+            if bv == 0.0:
+                continue
+            a_off = r * k_in
+            for k in range(k_in):
+                row[k] += bv * a_flat[a_off + k]
+        out.append(row)
+    return out
+
+
+def _pair_slice_inner_product(
+    a1: Sequence[float],
+    b1: Sequence[float],
+    r1: int,
+    s1: float,
+    a2: Sequence[float],
+    b2: Sequence[float],
+    r2: int,
+    s2: float,
+    n_out: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> float:
+    """Compute exact Frobenius inner product ``<s1*(B1@A1), s2*(B2@A2)>_F`` in O((n_out+k_in)*r1*r2).
+
+    Uses the trace identity ``tr((B1 A1)^T (B2 A2)) = sum((B1^T B2) * (A1 A2^T))`` without
+    materializing the ``n_out x k_in`` dense delta matrices.
+    """
+    if s1 == 0.0 or s2 == 0.0:
+        return 0.0
+    if _use_numpy(force_pure_python):
+        np_a1 = np.asarray(a1, dtype=np.float64).reshape(r1, k_in)
+        np_b1 = np.asarray(b1, dtype=np.float64).reshape(n_out, r1)
+        np_a2 = np.asarray(a2, dtype=np.float64).reshape(r2, k_in)
+        np_b2 = np.asarray(b2, dtype=np.float64).reshape(n_out, r2)
+        mb = np_b1.T @ np_b2  # (r1, r2)
+        ma = np_a1 @ np_a2.T  # (r1, r2)
+        return float(s1 * s2 * np.sum(mb * ma))
+
+    # Pure-Python O((n_out + k_in) * r1 * r2)
+    mb = [[0.0] * r2 for _ in range(r1)]
+    for o in range(n_out):
+        off1 = o * r1
+        off2 = o * r2
+        for p in range(r1):
+            v1 = b1[off1 + p]
+            if v1 == 0.0:
+                continue
+            mb_p = mb[p]
+            for q in range(r2):
+                mb_p[q] += v1 * b2[off2 + q]
+
+    total = 0.0
+    for p in range(r1):
+        a1_off = p * k_in
+        mb_p = mb[p]
+        for q in range(r2):
+            mb_pq = mb_p[q]
+            if mb_pq == 0.0:
+                continue
+            a2_off = q * k_in
+            ma_pq = 0.0
+            for k in range(k_in):
+                ma_pq += a1[a1_off + k] * a2[a2_off + k]
+            total += mb_pq * ma_pq
+    return s1 * s2 * total
+
+
+def _gram_schmidt_from_gram(
+    gram: Sequence[Sequence[float]],
+    eps: float = 1e-12,
+) -> Tuple[List[List[float]], List[float], List[float]]:
+    """Run two-pass Modified Gram-Schmidt using only the ``m x m`` Gram matrix ``G[i][j] = <ΔW_i, ΔW_j>_F``.
+
+    Returns:
+        proj_coefs: ``m x m`` where ``ΔW_i^⊥ = sum_p proj_coefs[i][p] * ΔW_p``
+        final_weights: length-``m`` weights ``alpha_p`` such that ``sum_i ΔW_i^⊥ = sum_p alpha_p * ΔW_p``
+        ortho_ratios: length-``m`` ratios ``||ΔW_i^⊥||_F / ||ΔW_i||_F`` in ``[0.0, 1.0]``
+    """
+    m = len(gram)
+    basis: List[List[float]] = []
+    proj_coefs: List[List[float]] = []
+    ortho_ratios: List[float] = []
+
+    def _vec_inner(c1: Sequence[float], c2: Sequence[float]) -> float:
+        total = 0.0
+        for a in range(m):
+            ca = c1[a]
+            if ca == 0.0:
+                continue
+            row = gram[a]
+            acc = 0.0
+            for b in range(m):
+                cb = c2[b]
+                if cb != 0.0:
+                    acc += row[b] * cb
+            total += ca * acc
+        return total
+
+    for i in range(m):
+        norm_orig_sq = max(0.0, float(gram[i][i]))
+        norm_orig = math.sqrt(norm_orig_sq)
+        if norm_orig <= eps:
+            proj_coefs.append([0.0] * m)
+            ortho_ratios.append(0.0)
+            continue
+
+        v = [0.0] * m
+        v[i] = 1.0
+
+        # Two-pass Modified Gram-Schmidt for numerical stability
+        for _ in range(2):
+            for q in basis:
+                dot = _vec_inner(v, q)
+                if dot != 0.0:
+                    for p in range(m):
+                        v[p] -= dot * q[p]
+
+        norm_v_sq = max(0.0, _vec_inner(v, v))
+        norm_v = math.sqrt(norm_v_sq)
+        if norm_v <= eps * norm_orig:
+            proj_coefs.append([0.0] * m)
+            ortho_ratios.append(0.0)
+        else:
+            proj_coefs.append(v)
+            ortho_ratios.append(min(1.0, norm_v / norm_orig))
+            inv_norm = 1.0 / norm_v
+            basis.append([c * inv_norm for c in v])
+
+    final_weights = [sum(proj_coefs[i][p] for i in range(m)) for p in range(m)]
+    return proj_coefs, final_weights, ortho_ratios
+
+
+def _symmetric_jacobi_eigen_pure(
+    mat: List[List[float]],
+    max_sweeps: int = 100,
+    tol: float = 1e-13,
+) -> Tuple[List[float], List[List[float]]]:
+    """Pure-Python cyclic Jacobi eigendecomposition for a real symmetric ``p x p`` matrix.
+
+    Returns ``(eigenvalues_desc, eigenvectors_cols)`` where ``eigenvectors_cols[r][k]``
+    is component ``r`` of the ``k``-th unit eigenvector.
+    """
+    p = len(mat)
+    if p == 0:
+        return [], []
+    a = [row[:] for row in mat]
+    v = [[1.0 if i == j else 0.0 for j in range(p)] for i in range(p)]
+
+    for _sweep in range(max_sweeps):
+        max_off = 0.0
+        max_diag = 0.0
+        for i in range(p):
+            d = abs(a[i][i])
+            if d > max_diag:
+                max_diag = d
+            for j in range(i + 1, p):
+                off = abs(a[i][j])
+                if off > max_off:
+                    max_off = off
+        if max_off <= tol * max(1.0, max_diag):
+            break
+
+        for i in range(p - 1):
+            for j in range(i + 1, p):
+                aij = a[i][j]
+                if abs(aij) <= tol * max(1.0, max_diag):
+                    continue
+                aii = a[i][i]
+                ajj = a[j][j]
+                tau = (ajj - aii) / (2.0 * aij)
+                if tau >= 0.0:
+                    t = 1.0 / (tau + math.sqrt(1.0 + tau * tau))
+                else:
+                    t = -1.0 / (-tau + math.sqrt(1.0 + tau * tau))
+                c = 1.0 / math.sqrt(1.0 + t * t)
+                s = t * c
+
+                a[i][i] = aii - t * aij
+                a[j][j] = ajj + t * aij
+                a[i][j] = 0.0
+                a[j][i] = 0.0
+
+                for k in range(p):
+                    if k == i or k == j:
+                        continue
+                    aki = a[k][i]
+                    akj = a[k][j]
+                    new_ki = c * aki - s * akj
+                    new_kj = s * aki + c * akj
+                    a[k][i] = new_ki
+                    a[i][k] = new_ki
+                    a[k][j] = new_kj
+                    a[j][k] = new_kj
+
+                for k in range(p):
+                    vki = v[k][i]
+                    vkj = v[k][j]
+                    v[k][i] = c * vki - s * vkj
+                    v[k][j] = s * vki + c * vkj
+
+    order = sorted(range(p), key=lambda idx: a[idx][idx], reverse=True)
+    evals = [a[idx][idx] for idx in order]
+    evecs = [[v[r][idx] for idx in order] for r in range(p)]
+    return evals, evecs
+
+
+def _qr_thin_pure(mat: List[List[float]]) -> Tuple[List[List[float]], List[List[float]]]:
+    """Pure-Python Modified Gram-Schmidt thin QR for ``m x n`` matrix (``m >= n``)."""
+    m = len(mat)
+    n = len(mat[0]) if m > 0 else 0
+    q_cols: List[List[float]] = []
+    r_mat = [[0.0] * n for _ in range(n)]
+
+    for j in range(n):
+        v = [mat[i][j] for i in range(m)]
+        # Two-pass MGS
+        for _ in range(2):
+            for k in range(j):
+                qk = q_cols[k]
+                dot = sum(v[i] * qk[i] for i in range(m))
+                r_mat[k][j] += dot
+                if dot != 0.0:
+                    for i in range(m):
+                        v[i] -= dot * qk[i]
+        norm = math.sqrt(sum(x * x for x in v))
+        r_mat[j][j] = norm
+        if norm > 1e-14:
+            inv_n = 1.0 / norm
+            q_cols.append([x * inv_n for x in v])
+        else:
+            q_cols.append([0.0] * m)
+
+    q_mat = [[q_cols[j][i] for j in range(n)] for i in range(m)]
+    return q_mat, r_mat
+
+
+def _svd_dense_pure(
+    mat: List[List[float]],
+) -> Tuple[List[List[float]], List[float], List[List[float]]]:
+    """Pure-Python thin SVD of ``m x n`` matrix ``mat = U @ diag(S) @ Vt``."""
+    m = len(mat)
+    n = len(mat[0]) if m > 0 else 0
+    p = min(m, n)
+    if p == 0:
+        return [], [], []
+
+    if m <= n:
+        # G = M @ M^T (m x m)
+        g = [[0.0] * m for _ in range(m)]
+        for i in range(m):
+            mi = mat[i]
+            for j in range(i, m):
+                mj = mat[j]
+                val = sum(mi[k] * mj[k] for k in range(n))
+                g[i][j] = val
+                g[j][i] = val
+        evals, u_mat = _symmetric_jacobi_eigen_pure(g)
+        s_vals = [math.sqrt(max(0.0, ev)) for ev in evals]
+        vt_mat: List[List[float]] = []
+        for k in range(m):
+            sk = s_vals[k]
+            if sk > 1e-12:
+                inv_s = 1.0 / sk
+                row = [0.0] * n
+                for i in range(m):
+                    uik = u_mat[i][k] * inv_s
+                    if uik == 0.0:
+                        continue
+                    mi = mat[i]
+                    for j in range(n):
+                        row[j] += uik * mi[j]
+                vt_mat.append(row)
+            else:
+                vt_mat.append([0.0] * n)
+        return u_mat, s_vals, vt_mat
+
+    # m > n: G = M^T @ M (n x n)
+    g = [[0.0] * n for _ in range(n)]
+    for r in range(m):
+        mr = mat[r]
+        for i in range(n):
+            mri = mr[i]
+            if mri == 0.0:
+                continue
+            gi = g[i]
+            for j in range(i, n):
+                gi[j] += mri * mr[j]
+    for i in range(n):
+        for j in range(i):
+            g[i][j] = g[j][i]
+
+    evals, v_mat = _symmetric_jacobi_eigen_pure(g)
+    s_vals = [math.sqrt(max(0.0, ev)) for ev in evals]
+    u_mat = [[0.0] * n for _ in range(m)]
+    for k in range(n):
+        sk = s_vals[k]
+        if sk > 1e-12:
+            inv_s = 1.0 / sk
+            for i in range(m):
+                mi = mat[i]
+                u_mat[i][k] = sum(mi[j] * v_mat[j][k] for j in range(n)) * inv_s
+    vt_mat = [[v_mat[j][k] for j in range(n)] for k in range(n)]
+    return u_mat, s_vals, vt_mat
+
+
+def _select_svd_rank(
+    singular_values: Sequence[float],
+    svd_rank: Optional[int],
+    svd_energy: Optional[float],
+    default_rank: int,
+) -> int:
+    """Choose target SVD rank from ``svd_rank``, ``svd_energy``, or ``default_rank``."""
+    max_r = len(singular_values)
+    if max_r == 0:
+        return 1
+
+    r_target: Optional[int] = None
+    if svd_energy is not None:
+        total_e = sum(float(s) * float(s) for s in singular_values)
+        if total_e <= 0.0:
+            r_e = 1
+        else:
+            cum = 0.0
+            r_e = max_r
+            thresh = svd_energy * total_e - 1e-12 * total_e
+            for idx, s in enumerate(singular_values):
+                cum += float(s) * float(s)
+                if cum >= thresh:
+                    r_e = idx + 1
+                    break
+        r_target = r_e
+
+    if svd_rank is not None:
+        r_target = min(r_target, svd_rank) if r_target is not None else svd_rank
+
+    if r_target is None:
+        r_target = default_rank
+
+    return max(1, min(r_target, max_r))
+
+
+def _svd_decompose_slice(
+    dense_dw: Any,
+    n_out: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[Any, List[float], Any]:
+    """Compute thin SVD ``(U, S_list, Vt)`` of a dense ``(n_out, k_in)`` delta matrix."""
+    if _use_numpy(force_pure_python):
+        arr = np.asarray(dense_dw, dtype=np.float64).reshape(n_out, k_in)
+        u, s, vt = np.linalg.svd(arr, full_matrices=False)
+        return u, [float(x) for x in s], vt
+    u, s, vt = _svd_dense_pure(dense_dw)
+    return u, s, vt
+
+
+def _svd_decompose_low_rank_slice(
+    b_flat: Sequence[float],
+    a_flat: Sequence[float],
+    n_out: int,
+    r_sum: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[Any, List[float], Any]:
+    """Compute thin SVD of ``B @ A`` using QR acceleration when ``r_sum < min(n_out, k_in)``."""
+    if _use_numpy(force_pure_python):
+        b_np = np.asarray(b_flat, dtype=np.float64).reshape(n_out, r_sum)
+        a_np = np.asarray(a_flat, dtype=np.float64).reshape(r_sum, k_in)
+        if r_sum < min(n_out, k_in):
+            qb, rb = np.linalg.qr(b_np, mode="reduced")
+            qa, ra = np.linalg.qr(a_np.T, mode="reduced")
+            core = rb @ ra.T
+            um, s, vtm = np.linalg.svd(core, full_matrices=False)
+            u = qb @ um
+            vt = vtm @ qa.T
+            return u, [float(x) for x in s], vt
+        dw = b_np @ a_np
+        u, s, vt = np.linalg.svd(dw, full_matrices=False)
+        return u, [float(x) for x in s], vt
+
+    if r_sum < min(n_out, k_in):
+        b_mat = [list(b_flat[o * r_sum:(o + 1) * r_sum]) for o in range(n_out)]
+        at_mat = [[a_flat[r * k_in + k] for r in range(r_sum)] for k in range(k_in)]
+        qb, rb = _qr_thin_pure(b_mat)
+        qa, ra = _qr_thin_pure(at_mat)
+        # core = rb @ ra^T (r_sum x r_sum)
+        core = [
+            [sum(rb[i][t] * ra[j][t] for t in range(r_sum)) for j in range(r_sum)]
+            for i in range(r_sum)
+        ]
+        um, s, vtm = _svd_dense_pure(core)
+        # u = qb @ um (n_out x r_sum)
+        u = [
+            [sum(qb[o][t] * um[t][j] for t in range(r_sum)) for j in range(r_sum)]
+            for o in range(n_out)
+        ]
+        # vt = vtm @ qa^T (r_sum x k_in)
+        vt = [
+            [sum(vtm[i][t] * qa[k][t] for t in range(r_sum)) for k in range(k_in)]
+            for i in range(r_sum)
+        ]
+        return u, s, vt
+
+    dw = _matmul_f64_pure(b_flat, a_flat, n_out, r_sum, k_in)
+    return _svd_dense_pure(dw)
+
+
+def _factors_from_svd(
+    u: Any,
+    s_vals: Sequence[float],
+    vt: Any,
+    n_out: int,
+    k_in: int,
+    target_rank: int,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[array, array]:
+    """Reconstruct balanced LoRA factors ``(a_flat, b_flat)`` of rank ``target_rank`` from SVD.
+
+    Splits ``sqrt(S)`` symmetrically between ``B = U * sqrt(S)`` and ``A = sqrt(S) * Vt``
+    so ``B @ A == U[:, :r] @ diag(S[:r]) @ Vt[:r, :]`` with optimal dynamic range for F16/Q8_0.
+    """
+    avail = min(target_rank, len(s_vals))
+    if _use_numpy(force_pure_python):
+        sq = np.sqrt(np.maximum(0.0, np.asarray(s_vals[:avail], dtype=np.float64)))
+        b_np = np.zeros((n_out, target_rank), dtype=np.float64)
+        a_np = np.zeros((target_rank, k_in), dtype=np.float64)
+        b_np[:, :avail] = u[:, :avail] * sq[None, :]
+        a_np[:avail, :] = sq[:, None] * vt[:avail, :]
+        a_out = array("f")
+        a_out.frombytes(a_np.astype("<f4").tobytes())
+        b_out = array("f")
+        b_out.frombytes(b_np.astype("<f4").tobytes())
+        if sys.byteorder != "little":
+            a_out.byteswap()
+            b_out.byteswap()
+        return a_out, b_out
+
+    sq_list = [math.sqrt(max(0.0, s_vals[j])) for j in range(avail)]
+    a_out = array("f", [0.0] * (target_rank * k_in))
+    b_out = array("f", [0.0] * (n_out * target_rank))
+    for j in range(avail):
+        sq = sq_list[j]
+        vt_j = vt[j]
+        a_off = j * k_in
+        for k in range(k_in):
+            a_out[a_off + k] = sq * vt_j[k]
+        for o in range(n_out):
+            b_out[o * target_rank + j] = u[o][j] * sq
+    return a_out, b_out
+
+
+def _ties_merge_deltas(
+    deltas: Sequence[Any],
+    n_out: int,
+    k_in: int,
+    density: float,
+    *,
+    force_pure_python: bool = False,
+) -> Any:
+    """TIES-Merging on dense delta matrices: Trim -> Elect dominant sign -> Disjoint Merge."""
+    n_elems = n_out * k_in
+    if n_elems == 0:
+        return np.zeros((n_out, k_in), dtype=np.float64) if _use_numpy(force_pure_python) else []
+
+    keep_k = max(1, min(n_elems, int(round(density * n_elems))))
+
+    if _use_numpy(force_pure_python):
+        trimmed_list = []
+        for dw in deltas:
+            flat = np.asarray(dw, dtype=np.float64).reshape(-1)
+            if density < 1.0 and keep_k < n_elems:
+                abs_flat = np.abs(flat)
+                # Partition to keep top keep_k magnitudes cleanly
+                idx_keep = np.argpartition(abs_flat, n_elems - keep_k)[n_elems - keep_k:]
+                t = np.zeros_like(flat)
+                t[idx_keep] = flat[idx_keep]
+            else:
+                t = flat.copy()
+            trimmed_list.append(t)
+
+        stacked = np.stack(trimmed_list, axis=0)  # (m, n_elems)
+        # Step 2: Elect dominant sign via aggregate signed sum
+        agg_sum = np.sum(stacked, axis=0)
+        elected_sign = np.sign(agg_sum)  # -1, 0, +1
+        # Step 3: Disjoint Merge (mean of non-zero trimmed entries matching elected sign)
+        agree = (stacked * elected_sign[None, :]) > 0.0
+        agree_sum = np.sum(np.where(agree, stacked, 0.0), axis=0)
+        agree_cnt = np.sum(agree, axis=0)
+        merged = np.where(agree_cnt > 0, agree_sum / np.maximum(1, agree_cnt), 0.0)
+        return merged.reshape(n_out, k_in)
+
+    # Pure-Python path
+    trimmed_flat: List[List[float]] = []
+    for dw in deltas:
+        flat = [dw[o][k] for o in range(n_out) for k in range(k_in)]
+        if density < 1.0 and keep_k < n_elems:
+            top_indices = sorted(range(n_elems), key=lambda idx: abs(flat[idx]), reverse=True)[:keep_k]
+            t = [0.0] * n_elems
+            for idx in top_indices:
+                t[idx] = flat[idx]
+        else:
+            t = flat
+        trimmed_flat.append(t)
+
+    merged_flat = [0.0] * n_elems
+    m = len(trimmed_flat)
+    for idx in range(n_elems):
+        agg = 0.0
+        for c in range(m):
+            agg += trimmed_flat[c][idx]
+        if agg == 0.0:
+            continue
+        sign = 1.0 if agg > 0.0 else -1.0
+        acc = 0.0
+        cnt = 0
+        for c in range(m):
+            v = trimmed_flat[c][idx]
+            if v * sign > 0.0:
+                acc += v
+                cnt += 1
+        if cnt > 0:
+            merged_flat[idx] = acc / cnt
+
+    return [merged_flat[o * k_in:(o + 1) * k_in] for o in range(n_out)]
+
+
+def _derive_subseed(seed: int, base: str, expert_idx: int, contrib_idx: int) -> int:
+    h = hashlib.blake2b(
+        f"{seed}:{base}:{expert_idx}:{contrib_idx}".encode("utf-8"),
+        digest_size=8,
+    ).digest()
+    return int.from_bytes(h, "little")
+
+
+def _dare_merge_deltas(
+    deltas: Sequence[Any],
+    n_out: int,
+    k_in: int,
+    drop_rate: float,
+    seed: int,
+    base: str,
+    expert_idx: int,
+    *,
+    force_pure_python: bool = False,
+) -> Any:
+    """DARE-Merging: randomly drop entries with probability ``p`` and rescale by ``1/(1-p)``."""
+    keep_prob = 1.0 - drop_rate
+    inv_keep = 1.0 / keep_prob
+
+    if _use_numpy(force_pure_python):
+        merged = np.zeros((n_out, k_in), dtype=np.float64)
+        for c_idx, dw in enumerate(deltas):
+            arr = np.asarray(dw, dtype=np.float64).reshape(n_out, k_in)
+            if drop_rate == 0.0:
+                merged += arr
+            else:
+                rng = np.random.default_rng(_derive_subseed(seed, base, expert_idx, c_idx))
+                mask = rng.random((n_out, k_in)) >= drop_rate
+                merged += np.where(mask, arr * inv_keep, 0.0)
+        return merged
+
+    merged_py = [[0.0] * k_in for _ in range(n_out)]
+    for c_idx, dw in enumerate(deltas):
+        if drop_rate == 0.0:
+            for o in range(n_out):
+                row_m = merged_py[o]
+                row_d = dw[o]
+                for k in range(k_in):
+                    row_m[k] += row_d[k]
+        else:
+            rng_py = random.Random(_derive_subseed(seed, base, expert_idx, c_idx))
+            for o in range(n_out):
+                row_m = merged_py[o]
+                row_d = dw[o]
+                for k in range(k_in):
+                    if rng_py.random() >= drop_rate:
+                        row_m[k] += row_d[k] * inv_keep
+    return merged_py
 
 
 # ---------------------------------------------------------------------------
@@ -646,15 +1355,253 @@ def _reconcile_fused_qkv_gate(adapters: List[Dict[str, Any]]) -> List[int]:
     return conflict_layers
 
 
+def _extract_expert_slice(
+    pair: Dict[str, Any],
+    expert_idx: int,
+) -> Tuple[Sequence[float], Sequence[float]]:
+    """Return ``(a_slice, b_slice)`` for a 2D pair (``expert_idx=0``) or expert ``e`` of a 3D pair."""
+    if pair["n_exp"] == 0:
+        return pair["a"], pair["b"]
+    r = pair["rank"]
+    k_in = pair["k_in"]
+    n_out = pair["n_out"]
+    a_stride = r * k_in
+    b_stride = n_out * r
+    return (
+        pair["a"][expert_idx * a_stride:(expert_idx + 1) * a_stride],
+        pair["b"][expert_idx * b_stride:(expert_idx + 1) * b_stride],
+    )
+
+
+def _concat_slice_factors(
+    slices: Sequence[Tuple[Sequence[float], Sequence[float], int, float]],
+    n_out: int,
+    k_in: int,
+) -> Tuple[array, array, int]:
+    """Block-concatenate ``(a_i, b_i, r_i, scale_i)`` for a single 2D or expert slice."""
+    r_sum = sum(r_i for _a, _b, r_i, _s in slices)
+    a_cat = array("f")
+    for a_i, _b, _r, _s in slices:
+        a_cat.extend(a_i)
+    b_cat = array("f")
+    for o in range(n_out):
+        for _a, b_i, r_i, s_i in slices:
+            start = o * r_i
+            row = b_i[start:start + r_i]
+            if s_i == 1.0:
+                b_cat.extend(row)
+            elif s_i == 0.0:
+                b_cat.extend([0.0] * r_i)
+            else:
+                b_cat.extend(v * s_i for v in row)
+    return a_cat, b_cat, r_sum
+
+
+def _compose_pair_tensors(
+    base: str,
+    contributors: Sequence[Tuple[Dict[str, Any], float, str]],
+    *,
+    method: str,
+    ties_density: float,
+    dare_drop_rate: float,
+    seed: int,
+    svd_rank: Optional[int],
+    svd_energy: Optional[float],
+    force_pure_python: bool = False,
+) -> Tuple[array, array, int, List[int], List[int]]:
+    """Compose all contributing adapters for a single 2D or 3D LoRA tensor pair.
+
+    Returns ``(a_merged, b_merged, r_merged, dims_a, dims_b)``.
+    """
+    ref = contributors[0][0]
+    k_in = ref["k_in"]
+    n_out = ref["n_out"]
+    n_exp = ref["n_exp"]
+    n_slices = n_exp if n_exp > 0 else 1
+
+    eff_scales = [
+        compute_effective_scale(pair["alpha"], pair["rank"], weight)
+        for pair, weight, _p in contributors
+    ]
+    r_sum = sum(pair["rank"] for pair, _w, _p in contributors)
+    wants_svd = (svd_rank is not None) or (svd_energy is not None)
+
+    # Fast exact concatenation path for additive without SVD (100% backward-compatible)
+    if method == "additive" and not wants_svd:
+        a_merged = array("f")
+        b_merged = array("f")
+        for e in range(n_slices):
+            slice_inputs = [
+                (*_extract_expert_slice(pair, e), pair["rank"], scale_i)
+                for (pair, _w, _p), scale_i in zip(contributors, eff_scales)
+            ]
+            a_e, b_e, _ = _concat_slice_factors(slice_inputs, n_out, k_in)
+            a_merged.extend(a_e)
+            b_merged.extend(b_e)
+        dims_a = [k_in, r_sum] if n_exp == 0 else [k_in, r_sum, n_exp]
+        dims_b = [r_sum, n_out] if n_exp == 0 else [r_sum, n_out, n_exp]
+        return a_merged, b_merged, r_sum, dims_a, dims_b
+
+    # Orthogonal projection without SVD: exact Gram-Schmidt weights folded into B_i
+    if method == "orthogonal" and not wants_svd:
+        a_merged = array("f")
+        b_merged = array("f")
+        m = len(contributors)
+        for e in range(n_slices):
+            extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
+            gram = [[0.0] * m for _ in range(m)]
+            for i in range(m):
+                ai, bi = extracted[i]
+                ri = contributors[i][0]["rank"]
+                si = eff_scales[i]
+                for j in range(i, m):
+                    aj, bj = extracted[j]
+                    rj = contributors[j][0]["rank"]
+                    sj = eff_scales[j]
+                    val = _pair_slice_inner_product(
+                        ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
+                        force_pure_python=force_pure_python,
+                    )
+                    gram[i][j] = val
+                    gram[j][i] = val
+            _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
+            slice_inputs = [
+                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
+                for i in range(m)
+            ]
+            a_e, b_e, _ = _concat_slice_factors(slice_inputs, n_out, k_in)
+            a_merged.extend(a_e)
+            b_merged.extend(b_e)
+        dims_a = [k_in, r_sum] if n_exp == 0 else [k_in, r_sum, n_exp]
+        dims_b = [r_sum, n_out] if n_exp == 0 else [r_sum, n_out, n_exp]
+        return a_merged, b_merged, r_sum, dims_a, dims_b
+
+    # SVD-backed paths:
+    #   - additive + SVD
+    #   - orthogonal + SVD
+    #   - ties (with or without explicit SVD args)
+    #   - dare (with or without explicit SVD args)
+    default_rank = min(r_sum, min(n_out, k_in))
+    per_slice_svd: List[Tuple[Any, List[float], Any]] = []
+    per_slice_ranks: List[int] = []
+    m = len(contributors)
+
+    for e in range(n_slices):
+        extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
+        if method == "additive":
+            slice_inputs = [
+                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i])
+                for i in range(m)
+            ]
+            a_cat, b_cat, r_cat = _concat_slice_factors(slice_inputs, n_out, k_in)
+            u, s_vals, vt = _svd_decompose_low_rank_slice(
+                b_cat, a_cat, n_out, r_cat, k_in, force_pure_python=force_pure_python
+            )
+        elif method == "orthogonal":
+            gram = [[0.0] * m for _ in range(m)]
+            for i in range(m):
+                ai, bi = extracted[i]
+                ri = contributors[i][0]["rank"]
+                si = eff_scales[i]
+                for j in range(i, m):
+                    aj, bj = extracted[j]
+                    rj = contributors[j][0]["rank"]
+                    sj = eff_scales[j]
+                    val = _pair_slice_inner_product(
+                        ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
+                        force_pure_python=force_pure_python,
+                    )
+                    gram[i][j] = val
+                    gram[j][i] = val
+            _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
+            slice_inputs = [
+                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
+                for i in range(m)
+            ]
+            a_cat, b_cat, r_cat = _concat_slice_factors(slice_inputs, n_out, k_in)
+            u, s_vals, vt = _svd_decompose_low_rank_slice(
+                b_cat, a_cat, n_out, r_cat, k_in, force_pure_python=force_pure_python
+            )
+        elif method in ("ties", "dare"):
+            deltas: List[Any] = []
+            for i in range(m):
+                ai, bi = extracted[i]
+                ri = contributors[i][0]["rank"]
+                si = eff_scales[i]
+                if _use_numpy(force_pure_python):
+                    b_np = np.asarray(bi, dtype=np.float64).reshape(n_out, ri)
+                    a_np = np.asarray(ai, dtype=np.float64).reshape(ri, k_in)
+                    deltas.append((b_np @ a_np) * si)
+                else:
+                    deltas.append(_matmul_f64_pure(bi, ai, n_out, ri, k_in, scale=si))
+            if method == "ties":
+                dw_merged = _ties_merge_deltas(
+                    deltas, n_out, k_in, ties_density, force_pure_python=force_pure_python
+                )
+            else:
+                dw_merged = _dare_merge_deltas(
+                    deltas, n_out, k_in, dare_drop_rate, seed, base, e,
+                    force_pure_python=force_pure_python,
+                )
+            u, s_vals, vt = _svd_decompose_slice(
+                dw_merged, n_out, k_in, force_pure_python=force_pure_python
+            )
+        else:
+            raise ValueError(f"Unsupported merge method {method!r}")
+
+        r_e = _select_svd_rank(s_vals, svd_rank, svd_energy, default_rank)
+        per_slice_svd.append((u, s_vals, vt))
+        per_slice_ranks.append(r_e)
+
+    # All experts in a 3D MoE tensor share a single rectangular rank dimension
+    r_out = max(per_slice_ranks)
+    if svd_rank is not None:
+        r_out = min(r_out, svd_rank)
+    r_out = max(1, min(r_out, min(n_out, k_in)))
+
+    a_merged = array("f")
+    b_merged = array("f")
+    for u, s_vals, vt in per_slice_svd:
+        a_e, b_e = _factors_from_svd(
+            u, s_vals, vt, n_out, k_in, r_out, force_pure_python=force_pure_python
+        )
+        a_merged.extend(a_e)
+        b_merged.extend(b_e)
+
+    dims_a = [k_in, r_out] if n_exp == 0 else [k_in, r_out, n_exp]
+    dims_b = [r_out, n_out] if n_exp == 0 else [r_out, n_out, n_exp]
+    return a_merged, b_merged, r_out, dims_a, dims_b
+
+
 def merge_gguf_loras(
     specs: Sequence[str],
     output_path: str,
     *,
     architecture: Optional[str] = None,
+    method: str = "additive",
+    ties_density: float = 0.5,
+    dare_drop_rate: float = 0.2,
+    seed: int = 42,
+    svd_rank: Optional[int] = None,
+    svd_energy: Optional[float] = None,
+    out_dtype: str = "f16",
+    force_pure_python: bool = False,
 ) -> Dict[str, Any]:
-    """Algebraically merge 2+ GGUF LoRA adapters into a single FP16 GGUF v3 LoRA."""
+    """Algebraically compose 2+ GGUF LoRA adapters into a single FP16 or Q8_0 GGUF v3 LoRA."""
     if len(specs) < 2:
         raise ValueError(f"merge requires at least 2 input LoRA adapters (got {len(specs)})")
+    if method not in VALID_MERGE_METHODS:
+        raise ValueError(f"Unsupported merge method {method!r} (expected one of {VALID_MERGE_METHODS})")
+    if out_dtype not in VALID_OUT_DTYPES:
+        raise ValueError(f"Unsupported out_dtype {out_dtype!r} (expected one of {VALID_OUT_DTYPES})")
+    if not math.isfinite(ties_density) or ties_density <= 0.0 or ties_density > 1.0:
+        raise ValueError(f"--ties-density must be in (0.0, 1.0] (got {ties_density!r})")
+    if not math.isfinite(dare_drop_rate) or dare_drop_rate < 0.0 or dare_drop_rate >= 1.0:
+        raise ValueError(f"--dare-drop-rate must be in [0.0, 1.0) (got {dare_drop_rate!r})")
+    if svd_rank is not None and svd_rank <= 0:
+        raise ValueError(f"--svd-rank must be >= 1 (got {svd_rank!r})")
+    if svd_energy is not None and (not math.isfinite(svd_energy) or svd_energy <= 0.0 or svd_energy > 1.0):
+        raise ValueError(f"--svd-energy must be in (0.0, 1.0] (got {svd_energy!r})")
 
     parsed_specs = [parse_lora_spec(s) for s in specs]
     adapters: List[Dict[str, Any]] = []
@@ -683,6 +1630,9 @@ def merge_gguf_loras(
     merged_tensors: List[Tuple[str, List[int], int, bytes]] = []
     merged_ranks: Dict[str, int] = {}
     pair_summaries: Dict[str, Dict[str, Any]] = {}
+    f16_fallback_tensors: List[str] = []
+    total_payload_bytes = 0
+    equivalent_f16_bytes = 0
 
     for base in all_bases:
         contributors = [
@@ -703,58 +1653,34 @@ def merge_gguf_loras(
                     f"expected ({k_in}, {n_out}, {n_exp})"
                 )
 
-        r_merged = sum(pair["rank"] for pair, _w, _p in contributors)
-        eff_scales = [
-            compute_effective_scale(pair["alpha"], pair["rank"], weight)
-            for pair, weight, _p in contributors
-        ]
+        a_merged, b_merged, r_merged, dims_a, dims_b = _compose_pair_tensors(
+            base,
+            contributors,
+            method=method,
+            ties_density=ties_density,
+            dare_drop_rate=dare_drop_rate,
+            seed=seed,
+            svd_rank=svd_rank,
+            svd_energy=svd_energy,
+            force_pure_python=force_pure_python,
+        )
 
-        # Build A_merged:
-        #   2D: row-major (r_merged, k_in) -> GGUF dims [k_in, r_merged]
-        #   3D: row-major (n_exp, r_merged, k_in) -> GGUF dims [k_in, r_merged, n_exp]
-        a_merged = array("f")
-        if n_exp == 0:
-            for pair, _w, _p in contributors:
-                a_merged.extend(pair["a"])
-            dims_a = [k_in, r_merged]
-        else:
-            for e in range(n_exp):
-                for pair, _w, _p in contributors:
-                    stride = pair["rank"] * k_in
-                    start = e * stride
-                    a_merged.extend(pair["a"][start:start + stride])
-            dims_a = [k_in, r_merged, n_exp]
+        a_ttype, a_bytes, a_fb = _encode_output_tensor(
+            a_merged, out_dtype, force_pure_python=force_pure_python
+        )
+        b_ttype, b_bytes, b_fb = _encode_output_tensor(
+            b_merged, out_dtype, force_pure_python=force_pure_python
+        )
+        if a_fb:
+            f16_fallback_tensors.append(f"{base}.lora_a")
+        if b_fb:
+            f16_fallback_tensors.append(f"{base}.lora_b")
 
-        # Build B_merged with effective scale s_i folded cleanly into B_i:
-        #   2D: row-major (n_out, r_merged) -> GGUF dims [r_merged, n_out]
-        #   3D: row-major (n_exp, n_out, r_merged) -> GGUF dims [r_merged, n_out, n_exp]
-        b_merged = array("f")
-        if n_exp == 0:
-            for o in range(n_out):
-                for (pair, _w, _p), scale_i in zip(contributors, eff_scales):
-                    r_i = pair["rank"]
-                    start = o * r_i
-                    row = pair["b"][start:start + r_i]
-                    if scale_i == 1.0:
-                        b_merged.extend(row)
-                    else:
-                        b_merged.extend(v * scale_i for v in row)
-            dims_b = [r_merged, n_out]
-        else:
-            for e in range(n_exp):
-                for o in range(n_out):
-                    for (pair, _w, _p), scale_i in zip(contributors, eff_scales):
-                        r_i = pair["rank"]
-                        start = (e * n_out + o) * r_i
-                        row = pair["b"][start:start + r_i]
-                        if scale_i == 1.0:
-                            b_merged.extend(row)
-                        else:
-                            b_merged.extend(v * scale_i for v in row)
-            dims_b = [r_merged, n_out, n_exp]
+        total_payload_bytes += len(a_bytes) + len(b_bytes)
+        equivalent_f16_bytes += (len(a_merged) + len(b_merged)) * 2
 
-        merged_tensors.append((f"{base}.lora_a", dims_a, GGML_TYPE_F16, f32_to_f16_bytes(a_merged)))
-        merged_tensors.append((f"{base}.lora_b", dims_b, GGML_TYPE_F16, f32_to_f16_bytes(b_merged)))
+        merged_tensors.append((f"{base}.lora_a", dims_a, a_ttype, a_bytes))
+        merged_tensors.append((f"{base}.lora_b", dims_b, b_ttype, b_bytes))
         merged_ranks[base] = r_merged
         pair_summaries[base] = {
             "k_in": k_in,
@@ -763,6 +1689,8 @@ def merge_gguf_loras(
             "rank": r_merged,
             "source_count": len(contributors),
             "effective_alpha": float(r_merged),
+            "a_dtype": GGML_TYPE_NAMES[a_ttype],
+            "b_dtype": GGML_TYPE_NAMES[b_ttype],
         }
 
     unique_ranks = sorted(set(merged_ranks.values()))
@@ -785,11 +1713,27 @@ def merge_gguf_loras(
             per_tensor_alpha_overrides[key] = r_m
 
     bytes_written = write_gguf_v3(output_path, kv_entries, merged_tensors, alignment=GGUF_DEFAULT_ALIGNMENT)
+    vram_savings_pct = (
+        round((1.0 - (total_payload_bytes / equivalent_f16_bytes)) * 100.0, 2)
+        if equivalent_f16_bytes > 0
+        else 0.0
+    )
 
     return {
         "command": "merge",
+        "method": method,
+        "out_dtype": out_dtype,
+        "ties_density": ties_density if method == "ties" else None,
+        "dare_drop_rate": dare_drop_rate if method == "dare" else None,
+        "seed": seed if method == "dare" else None,
+        "svd_rank": svd_rank,
+        "svd_energy": svd_energy,
         "output_path": output_path,
         "bytes_written": bytes_written,
+        "tensor_payload_bytes": total_payload_bytes,
+        "equivalent_f16_payload_bytes": equivalent_f16_bytes,
+        "estimated_vram_savings_pct": vram_savings_pct,
+        "f16_fallback_tensors": f16_fallback_tensors,
         "architecture": out_arch,
         "alignment": GGUF_DEFAULT_ALIGNMENT,
         "adapter_lora_alpha": global_alpha,
@@ -802,6 +1746,181 @@ def merge_gguf_loras(
         "split_conflict_layers": split_conflict_layers,
         "pairs": pair_summaries,
     }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: synergy-matrix
+# ---------------------------------------------------------------------------
+
+def compute_synergy_matrix(
+    specs: Sequence[str],
+    *,
+    force_pure_python: bool = False,
+) -> Dict[str, Any]:
+    """Compute pairwise cosine overlap, interference matrix, and recommended orthogonalized
+    scales for a list of 2+ GGUF LoRA adapters."""
+    if len(specs) < 2:
+        raise ValueError(f"synergy-matrix requires at least 2 input LoRA adapters (got {len(specs)})")
+
+    parsed_specs = [parse_lora_spec(s) for s in specs]
+    adapters: List[Dict[str, Any]] = []
+    for path, weight in parsed_specs:
+        loaded = read_gguf_lora(path)
+        loaded["weight"] = weight
+        adapters.append(loaded)
+
+    split_conflict_layers = _reconcile_fused_qkv_gate(adapters)
+    all_bases = sorted({base for ad in adapters for base in ad["pairs"]})
+    if not all_bases:
+        raise ValueError("No LoRA tensor pairs found across input adapters")
+
+    n = len(adapters)
+    gram_global = [[0.0] * n for _ in range(n)]
+    per_tensor_cosine: Dict[str, List[List[float]]] = {}
+
+    for base in all_bases:
+        present = [i for i in range(n) if base in adapters[i]["pairs"]]
+        ref = adapters[present[0]]["pairs"][base]
+        k_in = ref["k_in"]
+        n_out = ref["n_out"]
+        n_exp = ref["n_exp"]
+        n_slices = n_exp if n_exp > 0 else 1
+
+        for idx in present[1:]:
+            p = adapters[idx]["pairs"][base]
+            if (p["k_in"], p["n_out"], p["n_exp"]) != (k_in, n_out, n_exp):
+                raise ValueError(
+                    f"Shape mismatch for {base!r} in {adapters[idx]['path']!r}: "
+                    f"got ({p['k_in']}, {p['n_out']}, {p['n_exp']}), "
+                    f"expected ({k_in}, {n_out}, {n_exp})"
+                )
+
+        gram_base = [[0.0] * n for _ in range(n)]
+        for ii, i in enumerate(present):
+            pi = adapters[i]["pairs"][base]
+            si = compute_effective_scale(pi["alpha"], pi["rank"], adapters[i]["weight"])
+            for j in present[ii:]:
+                pj = adapters[j]["pairs"][base]
+                sj = compute_effective_scale(pj["alpha"], pj["rank"], adapters[j]["weight"])
+                acc = 0.0
+                for e in range(n_slices):
+                    ai, bi = _extract_expert_slice(pi, e)
+                    aj, bj = _extract_expert_slice(pj, e)
+                    acc += _pair_slice_inner_product(
+                        ai, bi, pi["rank"], si, aj, bj, pj["rank"], sj, n_out, k_in,
+                        force_pure_python=force_pure_python,
+                    )
+                gram_base[i][j] = acc
+                gram_base[j][i] = acc
+                gram_global[i][j] += acc
+                gram_global[j][i] += acc if i != j else 0.0
+
+        # Per-tensor cosine matrix
+        norms_b = [math.sqrt(max(0.0, gram_base[i][i])) for i in range(n)]
+        cos_b = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                denom = norms_b[i] * norms_b[j]
+                if denom > 0.0:
+                    val = max(-1.0, min(1.0, gram_base[i][j] / denom))
+                    cos_b[i][j] = round(val, 6)
+                else:
+                    cos_b[i][j] = 1.0 if (i == j and norms_b[i] > 0.0) else 0.0
+        per_tensor_cosine[base] = cos_b
+
+    norms = [math.sqrt(max(0.0, gram_global[i][i])) for i in range(n)]
+    cosine_matrix = [[0.0] * n for _ in range(n)]
+    interference_matrix = [[0.0] * n for _ in range(n)]
+    destructive_interference_matrix = [[0.0] * n for _ in range(n)]
+
+    off_diag_interferences: List[float] = []
+    for i in range(n):
+        for j in range(n):
+            denom = norms[i] * norms[j]
+            if denom > 0.0:
+                c = max(-1.0, min(1.0, gram_global[i][j] / denom))
+            else:
+                c = 1.0 if (i == j and norms[i] > 0.0) else 0.0
+            cosine_matrix[i][j] = round(c, 6)
+            if i == j:
+                interference_matrix[i][j] = 0.0
+                destructive_interference_matrix[i][j] = 0.0
+            else:
+                interf = abs(c)
+                interference_matrix[i][j] = round(interf, 6)
+                destructive_interference_matrix[i][j] = round(max(0.0, -c), 6)
+                off_diag_interferences.append(interf)
+
+    _proj, _final_weights, ortho_ratios = _gram_schmidt_from_gram(gram_global)
+    recommended_scales: List[Dict[str, Any]] = []
+    for i, (path, weight) in enumerate(parsed_specs):
+        ratio = ortho_ratios[i]
+        rec_scale = weight * ratio
+        recommended_scales.append({
+            "index": i,
+            "path": path,
+            "input_weight": weight,
+            "frobenius_norm": round(norms[i], 6),
+            "orthogonal_ratio": round(ratio, 6),
+            "recommended_scale": round(rec_scale, 6),
+        })
+
+    mean_interference = (
+        sum(off_diag_interferences) / len(off_diag_interferences)
+        if off_diag_interferences
+        else 0.0
+    )
+
+    return {
+        "command": "synergy-matrix",
+        "input_count": n,
+        "inputs": [{"path": p, "weight": w} for p, w in parsed_specs],
+        "pair_count": len(all_bases),
+        "split_conflict_layers": split_conflict_layers,
+        "cosine_matrix": cosine_matrix,
+        "interference_matrix": interference_matrix,
+        "destructive_interference_matrix": destructive_interference_matrix,
+        "mean_interference": round(mean_interference, 6),
+        "synergy_score": round(1.0 - mean_interference, 6),
+        "recommended_scales": recommended_scales,
+        "per_tensor_cosine": per_tensor_cosine,
+    }
+
+
+def _format_synergy_report(result: Dict[str, Any]) -> str:
+    """Format a human-readable synergy matrix report."""
+    lines: List[str] = []
+    n = result["input_count"]
+    labels = [f"[{i}] {Path(inp['path']).name}" for i, inp in enumerate(result["inputs"])]
+    lines.append(
+        f"Synergy Matrix ({n} LoRAs, {result['pair_count']} target pairs, "
+        f"synergy_score={result['synergy_score']:.4f}, mean_interference={result['mean_interference']:.4f})"
+    )
+    lines.append("Adapters:")
+    for item in result["recommended_scales"]:
+        lines.append(
+            f"  [{item['index']}] {item['path']} (w={item['input_weight']:g}, "
+            f"||dW||_F={item['frobenius_norm']:.4f})"
+        )
+
+    def _render_matrix(title: str, mat: Sequence[Sequence[float]]) -> None:
+        lines.append(f"\n{title}:")
+        header = "       " + " ".join(f"{f'[{j}]':>8s}" for j in range(n))
+        lines.append(header)
+        for i in range(n):
+            row_str = " ".join(f"{mat[i][j]:8.4f}" for j in range(n))
+            lines.append(f"  [{i}]  {row_str}   ({labels[i]})")
+
+    _render_matrix("Pairwise Cosine Overlap", result["cosine_matrix"])
+    _render_matrix("Interference Matrix (|cos|)", result["interference_matrix"])
+
+    lines.append("\nRecommended Orthogonalized Scales:")
+    for item in result["recommended_scales"]:
+        lines.append(
+            f"  [{item['index']}] {Path(item['path']).name}@{item['recommended_scale']:.4f} "
+            f"(ortho_ratio={item['orthogonal_ratio']:.4f})"
+        )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -846,6 +1965,16 @@ def read_safetensors_header(fp: BinaryIO) -> Tuple[int, Dict[str, Any]]:
     return 8 + header_len, header
 
 
+def _safetensors_raw_to_f32_array(raw: bytes, dtype: str, n_elems: int) -> array:
+    if dtype == "F16":
+        return f16_bytes_to_f32_array(raw, n_elems)
+    if dtype == "BF16":
+        return bf16_bytes_to_f32_array(raw, n_elems)
+    if dtype == "F32":
+        return f32_bytes_to_f32_array(raw, n_elems)
+    raise ValueError(f"Unsupported safetensors dtype {dtype!r} (expected F16, BF16, or F32)")
+
+
 def _safetensors_raw_to_f16_bytes(raw: bytes, dtype: str, n_elems: int) -> bytes:
     if dtype == "F16":
         expected = n_elems * 2
@@ -868,8 +1997,12 @@ def convert_safetensors_to_gguf(
     architecture: str = "qwen4moe",
     alpha_override: Optional[float] = None,
     strict: bool = False,
+    out_dtype: str = "f16",
 ) -> Dict[str, Any]:
-    """Convert HuggingFace PEFT safetensors + adapter_config.json to FP16 GGUF v3 LoRA."""
+    """Convert HuggingFace PEFT safetensors + adapter_config.json to FP16 or Q8_0 GGUF v3 LoRA."""
+    if out_dtype not in VALID_OUT_DTYPES:
+        raise ValueError(f"Unsupported out_dtype {out_dtype!r} (expected one of {VALID_OUT_DTYPES})")
+
     if adapter_dir:
         base_dir = Path(adapter_dir)
         if not safetensors_path:
@@ -907,6 +2040,7 @@ def convert_safetensors_to_gguf(
     mapped_pairs: Dict[str, Dict[str, Any]] = {}
     skipped_keys: List[str] = []
     source_dtypes: Dict[str, int] = {}
+    f16_fallback_tensors: List[str] = []
 
     with open(safetensors_path, "rb") as fp:
         data_base, header = read_safetensors_header(fp)
@@ -933,7 +2067,14 @@ def convert_safetensors_to_gguf(
 
             fp.seek(data_base + start)
             raw = _read_exact(fp, end - start)
-            f16_bytes = _safetensors_raw_to_f16_bytes(raw, dtype, n_elems)
+            if out_dtype == "f16":
+                out_ttype = GGML_TYPE_F16
+                out_bytes = _safetensors_raw_to_f16_bytes(raw, dtype, n_elems)
+            else:
+                vals_f32 = _safetensors_raw_to_f32_array(raw, dtype, n_elems)
+                out_ttype, out_bytes, fb = _encode_output_tensor(vals_f32, out_dtype)
+                if fb:
+                    f16_fallback_tensors.append(gguf_name)
             source_dtypes[dtype] = source_dtypes.get(dtype, 0) + 1
 
             # PyTorch row-major [rank, in_dim] -> GGUF dims [in_dim, rank]
@@ -942,7 +2083,7 @@ def convert_safetensors_to_gguf(
             gguf_dims = list(reversed(shape))
 
             slot = mapped_pairs.setdefault(base, {"a": None, "b": None})
-            slot["a" if role == "lora_a" else "b"] = (gguf_name, gguf_dims, f16_bytes)
+            slot["a" if role == "lora_a" else "b"] = (gguf_name, gguf_dims, out_ttype, out_bytes)
 
     if not mapped_pairs:
         raise ValueError(f"No supported Qwen3.5/Qwen4 LoRA tensors found in {safetensors_path!r}")
@@ -955,8 +2096,8 @@ def convert_safetensors_to_gguf(
             raise ValueError(
                 f"Incomplete LoRA pair for {base!r} (missing {'lora_a' if slot['a'] is None else 'lora_b'})"
             )
-        name_a, dims_a, bytes_a = slot["a"]
-        name_b, dims_b, bytes_b = slot["b"]
+        name_a, dims_a, ttype_a, bytes_a = slot["a"]
+        name_b, dims_b, ttype_b, bytes_b = slot["b"]
         if len(dims_a) != len(dims_b):
             raise ValueError(f"Dimension count mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
         if dims_a[1] != dims_b[0] or dims_a[1] <= 0:
@@ -964,8 +2105,8 @@ def convert_safetensors_to_gguf(
         if len(dims_a) == 3 and (dims_a[2] != dims_b[2] or dims_a[2] <= 0):
             raise ValueError(f"3D expert count mismatch for {base!r}: A dims={dims_a}, B dims={dims_b}")
         ranks_seen.add(dims_a[1])
-        output_tensors.append((name_a, dims_a, GGML_TYPE_F16, bytes_a))
-        output_tensors.append((name_b, dims_b, GGML_TYPE_F16, bytes_b))
+        output_tensors.append((name_a, dims_a, ttype_a, bytes_a))
+        output_tensors.append((name_b, dims_b, ttype_b, bytes_b))
 
     kv_entries: List[Tuple[str, int, Any]] = [
         ("general.type", GGUF_TYPE_STRING, "adapter"),
@@ -989,6 +2130,8 @@ def convert_safetensors_to_gguf(
 
     return {
         "command": "from-safetensors",
+        "out_dtype": out_dtype,
+        "f16_fallback_tensors": f16_fallback_tensors,
         "safetensors_path": safetensors_path,
         "config_path": config_path,
         "output_path": output_path,
@@ -1011,13 +2154,13 @@ def convert_safetensors_to_gguf(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mix_lora_merge.py",
-        description="Merge GGUF LoRAs algebraically or convert HF PEFT safetensors to GGUF v3 FP16.",
+        description="Algebraic GGUF LoRA composition engine (additive/TIES/DARE/orthogonal, SVD, Q8_0, synergy-matrix) and HF PEFT converter.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_merge = sub.add_parser(
         "merge",
-        help="Algebraically merge 2+ GGUF LoRA adapters into a single FP16 GGUF v3 LoRA.",
+        help="Compose 2+ GGUF LoRA adapters into a single FP16 or Q8_0 GGUF v3 LoRA.",
     )
     p_merge.add_argument(
         "inputs",
@@ -1025,17 +2168,71 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="lora[@weight]",
         help="2+ input GGUF LoRA paths with optional @weight suffix (e.g. a.gguf@1.0 b.gguf@0.8)",
     )
-    p_merge.add_argument("-o", "--output", required=True, help="Output FP16 GGUF v3 path")
+    p_merge.add_argument("-o", "--output", required=True, help="Output GGUF v3 path")
     p_merge.add_argument(
         "--architecture",
         default=None,
         help="Override general.architecture metadata (default: inherited from first input or qwen4moe)",
     )
+    p_merge.add_argument(
+        "--method",
+        choices=VALID_MERGE_METHODS,
+        default="additive",
+        help="Composition method: additive (default), ties, dare, or orthogonal (Gram-Schmidt)",
+    )
+    p_merge.add_argument(
+        "--ties-density",
+        type=float,
+        default=0.5,
+        help="Fraction of top-magnitude delta weights kept per adapter for --method ties (default: 0.5)",
+    )
+    p_merge.add_argument(
+        "--dare-drop-rate",
+        type=float,
+        default=0.2,
+        help="Elementwise drop probability p in [0, 1) before 1/(1-p) rescale for --method dare (default: 0.2)",
+    )
+    p_merge.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="PRNG seed for --method dare (default: 42)",
+    )
+    p_merge.add_argument(
+        "--svd-rank",
+        type=int,
+        default=None,
+        help="Target SVD rank cap for merged 2D & 3D MoE tensors",
+    )
+    p_merge.add_argument(
+        "--svd-energy",
+        type=float,
+        default=None,
+        help="Target cumulative Frobenius energy threshold in (0, 1] (e.g. 0.99) for SVD rank compression",
+    )
+    p_merge.add_argument(
+        "--out-dtype",
+        choices=VALID_OUT_DTYPES,
+        default="f16",
+        help="Output tensor dtype: f16 (default) or q8_0 (~47%% VRAM savings)",
+    )
     p_merge.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary")
+
+    p_syn = sub.add_parser(
+        "synergy-matrix",
+        help="Compute pairwise cosine overlap, interference matrix, and recommended orthogonalized scales.",
+    )
+    p_syn.add_argument(
+        "inputs",
+        nargs="+",
+        metavar="lora[@weight]",
+        help="2+ input GGUF LoRA paths with optional @weight suffix",
+    )
+    p_syn.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
 
     p_st = sub.add_parser(
         "from-safetensors",
-        help="Convert a HuggingFace PEFT safetensors LoRA adapter into a strata-mix FP16 GGUF v3 LoRA.",
+        help="Convert a HuggingFace PEFT safetensors LoRA adapter into a strata-mix GGUF v3 LoRA.",
     )
     p_st.add_argument(
         "adapter_dir",
@@ -1045,13 +2242,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_st.add_argument("--safetensors", default=None, help="Explicit path to adapter_model.safetensors")
     p_st.add_argument("--config", default=None, help="Explicit path to adapter_config.json")
-    p_st.add_argument("-o", "--output", required=True, help="Output FP16 GGUF v3 path")
+    p_st.add_argument("-o", "--output", required=True, help="Output GGUF v3 path")
     p_st.add_argument(
         "--architecture",
         default="qwen4moe",
         help="general.architecture metadata value (default: qwen4moe)",
     )
     p_st.add_argument("--alpha", type=float, default=None, help="Override adapter.lora.alpha")
+    p_st.add_argument(
+        "--out-dtype",
+        choices=VALID_OUT_DTYPES,
+        default="f16",
+        help="Output tensor dtype: f16 (default) or q8_0",
+    )
     p_st.add_argument(
         "--strict",
         action="store_true",
@@ -1071,15 +2274,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.inputs,
                 args.output,
                 architecture=args.architecture,
+                method=args.method,
+                ties_density=args.ties_density,
+                dare_drop_rate=args.dare_drop_rate,
+                seed=args.seed,
+                svd_rank=args.svd_rank,
+                svd_energy=args.svd_energy,
+                out_dtype=args.out_dtype,
             )
             if args.as_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(
-                    f"Merged {result['input_count']} LoRAs -> {result['output_path']} "
+                    f"Merged {result['input_count']} LoRAs ({result['method']}, {result['out_dtype']}) "
+                    f"-> {result['output_path']} "
                     f"({result['pair_count']} pairs, ranks={result['ranks']}, "
-                    f"alpha={result['adapter_lora_alpha']:g}, {result['bytes_written']} bytes)"
+                    f"alpha={result['adapter_lora_alpha']:g}, {result['bytes_written']} bytes, "
+                    f"vram_savings={result['estimated_vram_savings_pct']:.1f}%)"
                 )
+            return 0
+
+        if args.command == "synergy-matrix":
+            result = compute_synergy_matrix(args.inputs)
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(_format_synergy_report(result))
             return 0
 
         if args.command == "from-safetensors":
@@ -1091,6 +2311,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 architecture=args.architecture,
                 alpha_override=args.alpha,
                 strict=args.strict,
+                out_dtype=args.out_dtype,
             )
             if args.as_json:
                 print(json.dumps(result, indent=2))
