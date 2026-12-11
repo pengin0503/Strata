@@ -259,8 +259,10 @@ public:
         if (std::isnan(config.temperature) || config.temperature <= 0.0f) {
             int32_t best_id = 0;
             float best_logit = clean_logit(logits_ptr[0]);
+            // IEEE-754: (NaN > best_logit) is always false when best_logit is non-NaN,
+            // so zero per-element isnan() checks are needed across the 248K vocab scan.
             for (size_t i = 1; i < vocab_size; ++i) {
-                const float v = clean_logit(logits_ptr[i]);
+                const float v = logits_ptr[i];
                 if (v > best_logit) {
                     best_logit = v;
                     best_id = static_cast<int32_t>(i);
@@ -287,10 +289,11 @@ public:
                 candidates.push_back(TokenCandidate{static_cast<int32_t>(i), clean_logit(logits_ptr[i]), 0.0f});
             }
             std::make_heap(candidates.begin(), candidates.end(), cmp_desc);
+            // IEEE-754: initial k elements are sanitized above, so worst.logit is never NaN;
+            // (NaN > worst.logit) is always false in hardware without per-element isnan().
             for (size_t i = k; i < vocab_size; ++i) {
-                const float v = clean_logit(logits_ptr[i]);
-                const TokenCandidate& worst = candidates.front();
-                if (v > worst.logit) {
+                const float v = logits_ptr[i];
+                if (v > candidates.front().logit) {
                     std::pop_heap(candidates.begin(), candidates.end(), cmp_desc);
                     candidates.back() = TokenCandidate{static_cast<int32_t>(i), v, 0.0f};
                     std::push_heap(candidates.begin(), candidates.end(), cmp_desc);

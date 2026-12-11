@@ -534,13 +534,23 @@ private:
     };
 
     struct ParserState {
-        std::array<ContainerKind, kMaxNestingDepth> stack{};
+        uint64_t stack_bits = 0;    // 1 bit per nesting level (0=Object, 1=Array); 16B total vs 72B
         uint8_t depth = 0;
         JsonExpect expect = JsonExpect::RootOpen;
         NumPhase num_phase = NumPhase::IntDigits;
         uint8_t lit_kind = 0;       // 0 = true, 1 = false, 2 = null
         uint8_t lit_pos = 0;
         uint8_t u_hex_remaining = 0;
+
+        ContainerKind top_kind() const noexcept {
+            return ((stack_bits >> (depth - 1u)) & 1ULL) ? ContainerKind::Array : ContainerKind::Object;
+        }
+        void push_kind(ContainerKind k) noexcept {
+            const uint64_t mask = 1ULL << depth;
+            if (k == ContainerKind::Array) stack_bits |= mask;
+            else stack_bits &= ~mask;
+            ++depth;
+        }
     };
 
     static constexpr bool is_ws(char c) noexcept {
@@ -567,7 +577,7 @@ private:
     static void transition_after_value(ParserState& st) noexcept {
         if (st.depth == 0) {
             st.expect = JsonExpect::Done;
-        } else if (st.stack[st.depth - 1] == ContainerKind::Object) {
+        } else if (st.top_kind() == ContainerKind::Object) {
             st.expect = JsonExpect::ObjectCommaOrClose;
         } else {
             st.expect = JsonExpect::ArrayCommaOrClose;
@@ -579,7 +589,7 @@ private:
             if (st.depth >= kMaxNestingDepth) {
                 return false;
             }
-            st.stack[st.depth++] = ContainerKind::Object;
+            st.push_kind(ContainerKind::Object);
             st.expect = JsonExpect::ObjectKeyOrClose;
             return true;
         }
@@ -587,7 +597,7 @@ private:
             if (st.depth >= kMaxNestingDepth) {
                 return false;
             }
-            st.stack[st.depth++] = ContainerKind::Array;
+            st.push_kind(ContainerKind::Array);
             st.expect = JsonExpect::ArrayValueOrClose;
             return true;
         }
@@ -642,7 +652,7 @@ private:
                     if (st.depth >= kMaxNestingDepth) {
                         return false;
                     }
-                    st.stack[st.depth++] = ContainerKind::Object;
+                    st.push_kind(ContainerKind::Object);
                     st.expect = JsonExpect::ObjectKeyOrClose;
                     return true;
                 }
@@ -659,7 +669,7 @@ private:
                     return true;
                 }
                 if (c == '}') {
-                    if (st.depth == 0 || st.stack[st.depth - 1] != ContainerKind::Object) {
+                    if (st.depth == 0 || st.top_kind() != ContainerKind::Object) {
                         return false;
                     }
                     --st.depth;
@@ -703,7 +713,7 @@ private:
                     return true;
                 }
                 if (c == '}') {
-                    if (st.depth == 0 || st.stack[st.depth - 1] != ContainerKind::Object) {
+                    if (st.depth == 0 || st.top_kind() != ContainerKind::Object) {
                         return false;
                     }
                     --st.depth;
@@ -717,7 +727,7 @@ private:
                     return true;
                 }
                 if (c == ']') {
-                    if (st.depth == 0 || st.stack[st.depth - 1] != ContainerKind::Array) {
+                    if (st.depth == 0 || st.top_kind() != ContainerKind::Array) {
                         return false;
                     }
                     --st.depth;
@@ -735,7 +745,7 @@ private:
                     return true;
                 }
                 if (c == ']') {
-                    if (st.depth == 0 || st.stack[st.depth - 1] != ContainerKind::Array) {
+                    if (st.depth == 0 || st.top_kind() != ContainerKind::Array) {
                         return false;
                     }
                     --st.depth;

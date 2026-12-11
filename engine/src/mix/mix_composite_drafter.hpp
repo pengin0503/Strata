@@ -73,22 +73,14 @@ class SuffixV3Drafter {
             const uint64_t new_key = hash_suffix_ending_at(new_pos);
             if (ngram_index_.size() < config_.max_index_keys ||
                 ngram_index_.find(new_key) != ngram_index_.end()) {
-              auto& bucket = ngram_index_[new_key];
-              bucket.push_back(new_pos);
-              if (config_.bucket_cap > 0 && bucket.size() > config_.bucket_cap) {
-                bucket.erase(bucket.begin());
-              }
+              ngram_index_[new_key].push(new_pos, config_.bucket_cap);
             }
           }
           return;
         }
       }
       const uint64_t key = hash_suffix_ending_at(pos);
-      auto& bucket = ngram_index_[key];
-      bucket.push_back(pos);
-      if (config_.bucket_cap > 0 && bucket.size() > config_.bucket_cap) {
-        bucket.erase(bucket.begin());
-      }
+      ngram_index_[key].push(pos, config_.bucket_cap);
     }
   }
 
@@ -141,9 +133,10 @@ class SuffixV3Drafter {
     std::size_t best_end = 0;
     bool found = false;
 
-    // Iterate newest -> oldest so ties automatically favor the most recent match.
-    for (std::size_t idx = candidates.size(); idx > 0; --idx) {
-      const std::size_t cand_end = candidates[idx - 1];
+    // Iterate newest -> oldest in O(1) per element so ties favor the most recent match.
+    const std::size_t cand_cnt = candidates.size();
+    for (std::size_t step = 0; step < cand_cnt; ++step) {
+      const std::size_t cand_end = candidates.newest(step);
       if (cand_end >= query_end) {
         continue;  // Must have at least 1 continuation token after cand_end.
       }
@@ -236,11 +229,7 @@ class SuffixV3Drafter {
             : (config_.min_match_len - 1);
     for (std::size_t p = start_pos; p < history_.size(); ++p) {
       const uint64_t k = hash_suffix_ending_at(p);
-      auto& bucket = ngram_index_[k];
-      bucket.push_back(p);
-      if (config_.bucket_cap > 0 && bucket.size() > config_.bucket_cap) {
-        bucket.erase(bucket.begin());
-      }
+      ngram_index_[k].push(p, config_.bucket_cap);
     }
   }
 
@@ -256,9 +245,33 @@ class SuffixV3Drafter {
     return h;
   }
 
+  struct BucketRing {
+    std::vector<std::size_t> buf;
+    std::size_t head = 0;  // Next write position when buf.size() == cap
+
+    void push(std::size_t pos, std::size_t cap) {
+      if (cap == 0 || buf.size() < cap) {
+        buf.push_back(pos);
+        if (cap > 0 && buf.size() == cap) head = 0;
+      } else {
+        buf[head] = pos;
+        head = (head + 1 == cap) ? 0 : (head + 1);
+      }
+    }
+
+    std::size_t size() const noexcept { return buf.size(); }
+
+    // step == 0 returns most recently pushed element; step == size()-1 returns oldest.
+    std::size_t newest(std::size_t step) const noexcept {
+      const std::size_t n = buf.size();
+      const std::size_t last = (head == 0) ? (n - 1) : (head - 1);
+      return buf[(last + n - step) % n];
+    }
+  };
+
   Config config_;
   std::vector<TokenId> history_;
-  std::unordered_map<uint64_t, std::vector<std::size_t>> ngram_index_;
+  std::unordered_map<uint64_t, BucketRing> ngram_index_;
 };
 
 // -----------------------------------------------------------------------------
