@@ -177,7 +177,9 @@ void LoopAdapter::destroy() {
     core_.clear();
     coda_.clear();
     cd_.clear();
-    d_ns_ = d_tmp_ = d_flag_ = nullptr;
+    d_ns_ = d_tmp_ = d_flag_ = d_ones_ = nullptr;
+    flag_state_ = kFlagMixed;
+    flag_valid_n_ = 0;
     passes_ = 0;
 }
 
@@ -263,6 +265,11 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
     LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_flag_), static_cast<size_t>(max_tokens) * sizeof(float)), err);
     allocs_.push_back(d_flag_);
     LP_CK(cudaMemset(d_flag_, 0, static_cast<size_t>(max_tokens) * sizeof(float)), err);
+    std::vector<float> ones(static_cast<size_t>(max_tokens), 1.0f);
+    d_ones_ = up(ones, err);
+    if (!d_ones_) return false;
+    flag_state_ = kFlagZero;
+    flag_valid_n_ = max_tokens;
     h_flag_.assign(max_tokens, 0.0f);
     char b[200];
     std::snprintf(b, sizeof b, "loop T=%d core=[%d,%d) coda=%d (%s) mixer rank %d, %zu LoRA pairs", passes, core_start_, core_end_, coda_n_, coda.c_str(), rank_mix_, core_.size() / 2 + coda_.size() / 2);
@@ -272,12 +279,36 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
 
 void LoopAdapter::set_flags(const int* ids, int N, int pos0, cudaStream_t s) {
     if (pos0 == 0 || pos0 <= close_pos_) close_pos_ = INT64_MAX;   // a new sequence, or a rewind to / before the first </think>
+    if (close_pos_ == INT64_MAX) {
+        for (int t = 0; t < N; ++t) {
+            if (ids[t] == kThinkEnd) {
+                close_pos_ = static_cast<int64_t>(pos0) + t;
+                break;
+            }
+        }
+    }
+    // Wave 14b: avoid per-step cudaStreamSynchronize(s) and redundant H2D on uniform all-zero / all-one spans.
+    if (close_pos_ == INT64_MAX || static_cast<int64_t>(pos0) + N <= close_pos_) {
+        if (flag_state_ == kFlagZero && N <= flag_valid_n_) return;
+        cudaMemsetAsync(d_flag_, 0, static_cast<size_t>(N) * sizeof(float), s);
+        flag_state_ = kFlagZero;
+        flag_valid_n_ = N;
+        return;
+    }
+    if (static_cast<int64_t>(pos0) >= close_pos_) {
+        if (flag_state_ == kFlagOne && N <= flag_valid_n_) return;
+        cudaMemcpyAsync(d_flag_, d_ones_, static_cast<size_t>(N) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        flag_state_ = kFlagOne;
+        flag_valid_n_ = N;
+        return;
+    }
     for (int t = 0; t < N; ++t) {
-        if (close_pos_ == INT64_MAX && ids[t] == kThinkEnd) close_pos_ = static_cast<int64_t>(pos0) + t;
         h_flag_[t] = static_cast<int64_t>(pos0) + t >= close_pos_ ? 1.0f : 0.0f;
     }
     cudaMemcpyAsync(d_flag_, h_flag_.data(), static_cast<size_t>(N) * sizeof(float), cudaMemcpyHostToDevice, s);
-    cudaStreamSynchronize(s);   // h_flag_ is reused by the next call
+    cudaStreamSynchronize(s);   // h_flag_ is reused by the next call (transition chunk only)
+    flag_state_ = kFlagMixed;
+    flag_valid_n_ = 0;
 }
 
 void LoopAdapter::mixer(int il, float* h, const float* mprev, int N, cudaStream_t s) {
