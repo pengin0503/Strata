@@ -37,6 +37,13 @@ export const DESKTOP_TEMPERATURE_SLIDER = Object.freeze({
   default: 0.6,
 });
 
+export const DESKTOP_LORA_SCALE_SLIDER = Object.freeze({
+  min: 0.0,
+  max: 2.0,
+  step: 0.05,
+  default: 1.0,
+});
+
 export const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY = "strata.rx7800xt.mixUiPrefs.v1";
 
@@ -129,6 +136,41 @@ export function extendThinkingBudget(current, mode = "step") {
   return clampThinkBudget(next);
 }
 
+export function clampLoraScale(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return DESKTOP_LORA_SCALE_SLIDER.default;
+  }
+  const snapped = Math.round(num / DESKTOP_LORA_SCALE_SLIDER.step) * DESKTOP_LORA_SCALE_SLIDER.step;
+  const clamped = Math.min(DESKTOP_LORA_SCALE_SLIDER.max, Math.max(DESKTOP_LORA_SCALE_SLIDER.min, snapped));
+  return Number(clamped.toFixed(2));
+}
+
+export function normalizeDesktopMixLoras(loras) {
+  if (!Array.isArray(loras)) return [];
+  const out = [];
+  for (const item of loras) {
+    if (!item || typeof item !== "object") continue;
+    const path = typeof item.path === "string" ? item.path.trim() : "";
+    const label = typeof item.label === "string" && item.label.trim()
+      ? item.label.trim()
+      : (path.split(/[\\/]/).filter(Boolean).pop() || "");
+    out.push({
+      path,
+      scale: clampLoraScale(item.scale),
+      enabled: item.enabled !== false,
+      label,
+    });
+  }
+  return out;
+}
+
+export function formatDesktopMixLorasEnv(loras) {
+  const active = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
+  if (active.length === 0) return "";
+  return active.map((item) => `${item.path}@${item.scale}`).join(";");
+}
+
 export function saveLastLoadedModel(model, storage) {
   const store = resolveStorage(storage);
   if (!store || !model || typeof model.path !== "string" || model.path.trim() === "") {
@@ -194,6 +236,7 @@ export function loadDesktopMixUiPrefs(storage) {
     thinkBudget: undefined,
     temperature: undefined,
     kvFormat: "auto",
+    loras: [],
   };
   const store = resolveStorage(storage);
   if (!store) return defaults;
@@ -217,6 +260,7 @@ export function loadDesktopMixUiPrefs(storage) {
         ? clampTemperature(parsed.temperature)
         : undefined,
       kvFormat,
+      loras: normalizeDesktopMixLoras(parsed.loras),
     };
   } catch {
     return defaults;
@@ -241,6 +285,7 @@ export function saveDesktopMixUiPrefs(prefs, storage) {
       ? clampTemperature(prefs.temperature)
       : undefined,
     kvFormat,
+    loras: normalizeDesktopMixLoras(prefs.loras),
   };
   try {
     store.setItem(DESKTOP_MIX_UI_PREFS_STORAGE_KEY, JSON.stringify(clean));
@@ -359,6 +404,7 @@ export function buildDesktopMixRuntimeConfig({
   thinkBudget,
   temperature,
   frspecProfile,
+  loras = [],
 } = {}) {
   const preset = DESKTOP_MIX_PRESETS[presetId] ?? DESKTOP_MIX_PRESETS.chat;
   const targetCtx = Number.isFinite(Number(nCtx)) && Number(nCtx) > 0 ? Number(nCtx) : preset.nCtx;
@@ -397,6 +443,12 @@ export function buildDesktopMixRuntimeConfig({
   if (targetFrspec === "default") {
     env.STRATA_MTP_FRSPEC_48K = "1";
   }
+  const activeLoras = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
+  const loraEnv = formatDesktopMixLorasEnv(activeLoras);
+  if (loraEnv) {
+    env.STRATA_MIX_LORAS = loraEnv;
+  }
+  const loraBadge = activeLoras.length > 0 ? ` | LoRA:${activeLoras.length}` : "";
 
   return {
     presetId: preset.id,
@@ -406,9 +458,10 @@ export function buildDesktopMixRuntimeConfig({
     thinkBudget: targetThink,
     frspecProfile: targetFrspec,
     mtpMode,
+    loras: activeLoras,
     budget,
     env,
     unsetEnv: ["STRATA_DRIVE_TEMP"],
-    summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk} | 0-SSD`,
+    summaryBadgeJa: `${preset.labelJa} | KV:${budget.kvFormat.toUpperCase()} | 思考:${targetThink} | Temp:${targetTemp.toFixed(2)} | Chunk:${budget.prefillChunk}${loraBadge} | 0-SSD`,
   };
 }

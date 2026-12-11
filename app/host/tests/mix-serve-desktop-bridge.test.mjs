@@ -8,7 +8,10 @@ import {
   clearLastLoadedModel,
   computeDesktopMixVramBudget,
   extendThinkingBudget,
+  clampLoraScale,
+  formatDesktopMixLorasEnv,
   formatThinkingSpeedSummary,
+  normalizeDesktopMixLoras,
   loadDesktopMixUiPrefs,
   loadLastLoadedModel,
   saveDesktopMixUiPrefs,
@@ -170,4 +173,42 @@ test("formatThinkingSpeedSummary formats token count, elapsed time, and live spe
   assert.match(res.headerLabelJa, /上限到達/);
   assert.equal(res.speedBadge, "PP 1789 / TG 136.2 tok/s");
   assert.equal(res.isTruncated, true);
+});
+
+test("multi-LoRA stack normalization, env serialization, and persistence work cleanly", () => {
+  const storage = makeMockStorage();
+  assert.equal(clampLoraScale(-0.5), 0);
+  assert.equal(clampLoraScale(0.82), 0.8);
+  assert.equal(clampLoraScale(3.5), 2);
+
+  const loras = [
+    { path: "/models/os-ja.gguf", scale: 1.0, enabled: true },
+    { path: "/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf", scale: 0.85, enabled: true },
+    { path: "/models/off.gguf", scale: 0.5, enabled: false },
+  ];
+  assert.equal(
+    formatDesktopMixLorasEnv(loras),
+    "/models/os-ja.gguf@1;/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.85"
+  );
+
+  // Default OFF when no LoRAs passed
+  const baseCfg = buildDesktopMixRuntimeConfig({ presetId: "chat" });
+  assert.equal(baseCfg.env.STRATA_MIX_LORAS, undefined);
+  assert.equal(baseCfg.loras.length, 0);
+  assert.doesNotMatch(baseCfg.summaryBadgeJa, /LoRA:/);
+
+  // Active stacked LoRAs emit STRATA_MIX_LORAS and badge count
+  const stackedCfg = buildDesktopMixRuntimeConfig({ presetId: "code", loras });
+  assert.equal(
+    stackedCfg.env.STRATA_MIX_LORAS,
+    "/models/os-ja.gguf@1;/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.85"
+  );
+  assert.equal(stackedCfg.loras.length, 2);
+  assert.match(stackedCfg.summaryBadgeJa, /LoRA:2/);
+
+  // Persisted through UI prefs
+  saveDesktopMixUiPrefs({ presetId: "code", loras }, storage);
+  const restored = loadDesktopMixUiPrefs(storage);
+  assert.equal(restored.loras.length, 3);
+  assert.equal(normalizeDesktopMixLoras(restored.loras)[1].scale, 0.85);
 });

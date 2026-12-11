@@ -29,12 +29,20 @@ export interface RememberedModelRecord {
   loadedAt: string;
 }
 
+export interface DesktopMixLoraEntry {
+  path: string;
+  scale: number;
+  enabled: boolean;
+  label?: string;
+}
+
 export interface DesktopMixUiPrefs {
   alwaysShowMixBar: boolean;
   presetId: DesktopMixPresetId;
   thinkBudget?: number;
   temperature?: number;
   kvFormat: DesktopKvRequest;
+  loras?: DesktopMixLoraEntry[];
 }
 
 export interface ThinkingSpeedSummary {
@@ -75,6 +83,7 @@ export interface DesktopMixRuntimeConfig {
   thinkBudget: number;
   frspecProfile: string;
   mtpMode: "rejection" | "greedy";
+  loras: DesktopMixLoraEntry[];
   budget: DesktopMixVramBudget;
   env: Record<string, string>;
   unsetEnv: string[];
@@ -86,6 +95,7 @@ export const DESKTOP_KV_MIB_PER_1K: Readonly<Record<DesktopKvFormat, number>>;
 export const DESKTOP_THINK_BUDGET_OPTIONS: readonly number[];
 export const DESKTOP_THINK_BUDGET_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_TEMPERATURE_SLIDER: Readonly<SliderSpec>;
+export const DESKTOP_LORA_SCALE_SLIDER: Readonly<SliderSpec>;
 export const LAST_LOADED_MODEL_STORAGE_KEY: string;
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY: string;
 export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMixPreset>>;
@@ -93,6 +103,9 @@ export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMix
 export function clampThinkBudget(value: number): number;
 export function clampTemperature(value: number): number;
 export function extendThinkingBudget(current: number, mode?: ExtendThinkingMode): number;
+export function clampLoraScale(value: number): number;
+export function normalizeDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraEntry>[]): DesktopMixLoraEntry[];
+export function formatDesktopMixLorasEnv(loras?: readonly Partial<DesktopMixLoraEntry>[]): string;
 
 export function saveLastLoadedModel(
   model: { path: string; name?: string; plePath?: string | null; format?: string; loadedAt?: string },
@@ -131,4 +144,5 @@ export function buildDesktopMixRuntimeConfig(opts?: {
   thinkBudget?: number;
   temperature?: number;
   frspecProfile?: string;
+  loras?: readonly Partial<DesktopMixLoraEntry>[];
 }): DesktopMixRuntimeConfig;
