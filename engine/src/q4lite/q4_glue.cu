@@ -486,6 +486,19 @@ __global__ void ple_hist_kernel(const float* __restrict__ gvn, const float* __re
     const int p = N + k - H;   // position in the concatenated [hist(H), batch(N)] sequence minus H
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
+// In-place per-channel PLE history shift (H <= 16): eliminates scratch traffic and D2D memcpy launch.
+__global__ void __launch_bounds__(256) ple_hist_inplace_kernel(const float* __restrict__ gvn, float* __restrict__ hist, int N, int ch, int H) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float tmp[16];
+    for (int k = 0; k < H; ++k) {
+        const int p = N + k - H;
+        tmp[k] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
+    }
+    for (int k = 0; k < H; ++k) {
+        hist[static_cast<size_t>(c) * H + k] = tmp[k];
+    }
+}
 }  // namespace
 
 void ple_gate(const float* key_n, const float* q_n, const float* value, int N, int hc, int D, float* gv, cudaStream_t s) {
@@ -501,6 +514,11 @@ void ple_conv_add(float* h, const float* gv, const float* gvn, const float* w, f
         ple_conv_w32_kernel<<<dim3(((ch >> 2) + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
     } else {
         ple_conv_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, N, ch, K, dil);
+    }
+    static const bool legacy_copy = env_is_one("STRATA_Q4_PLE_HIST_LEGACY_COPY");
+    if (!legacy_copy && H > 0 && H <= 16) {
+        ple_hist_inplace_kernel<<<(ch + 255) / 256, 256, 0, s>>>(gvn, hist, N, ch, H);
+        return;
     }
     ple_hist_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, N, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
