@@ -297,6 +297,17 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
 
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = (size_t) st.max_ctx / 4;
+    const size_t tail_sz = al16((size_t) kTail * s.ixd * 4);
+    const size_t dead_sz = al16((size_t) s.ixd * 4);
+    const size_t pooled_sz = al16((pages + 1) * s.ixd * 4);
+    const uint8_t* p0 = reinterpret_cast<const uint8_t*>(st.ix_tail);
+    // Coalesce contiguous indexer state buffers into a single cudaMemsetAsync (saves 3 DMA launches/layer).
+    if (reinterpret_cast<const uint8_t*>(st.ix_dead) == p0 + tail_sz &&
+        reinterpret_cast<const uint8_t*>(st.ix_pooled) == p0 + tail_sz + dead_sz &&
+        reinterpret_cast<const uint8_t*>(st.ix_block_pos) == p0 + tail_sz + dead_sz + pooled_sz) {
+        cudaMemsetAsync(st.ix_tail, 0, tail_sz + dead_sz + pooled_sz + 4, stream);
+        return;
+    }
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);
     cudaMemsetAsync(st.ix_dead, 0, (size_t) s.ixd * 4, stream);
     cudaMemsetAsync(st.ix_pooled, 0, (pages + 1) * s.ixd * 4, stream);
@@ -397,16 +408,22 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         // 1. q / k norm + rope (q rows are the per-head [query | gate] rows of q_proj: stride 2*hd, the gate half is skipped), index split
         fill_pos_kernel<<<(N * s.nh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nh, s.nh, pos0);
         norm_rope_rows(q_proj, 2 * s.hd, w.q_g, sc.q, N * s.nh, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
+        if (s.nkv != s.nh) {
+            fill_pos_kernel<<<(N * s.nkv + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nkv, s.nkv, pos0);
+        }
         norm_rope_rows(k_proj, s.hd, w.k_g, sc.k, N * s.nkv, s.hd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         split_idx_kernel<<<(unsigned) (((size_t) N * (qw + s.ixd) + 255) / 256), 256, 0, stream>>>(idx_qk, sc.qi, sc.raw, N, qw, s.ixd);
-        fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
+        if (s.ixh != s.nkv) {
+            fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
+        }
         norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
-        // 2. KV append
+        // 2. KV append (build device step records once and reuse across kv_append_fmt, indexer, and selection)
+        bool steps_uploaded = false;
         if (st.kv_fmt == kKvFp16) {
             kv_append_batch_kernel<<<(unsigned) (((size_t) N * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
         } else {
             upload_steps(s, sc, N, pos0, stream);
+            steps_uploaded = true;
             kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);
         }
         // 3. indexer append (a window keeps what it needs to be undone)
@@ -417,14 +434,15 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             vb->pos0 = pos0;
         }
         indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream);
-        // 4. selection: scores + top-k per query (HF widths in the step records)
-        upload_steps(s, sc, N, pos0, stream);
-        std::vector<int32_t> nbid(N);
-        for (int t = 0; t < N; ++t) nbid[t] = (pos0 + t + 1) / s.ixb;
+        if (!opt.ix_native) steps_uploaded = true;
+        // 4. selection: scores + top-k per query (HF widths in the step records; O(1) active count, no heap vector)
+        if (!steps_uploaded) {
+            upload_steps(s, sc, N, pos0, stream);
+        }
         for (int t0 = 0; t0 < N; t0 += sc.sel_batch) {
             const int nb = std::min(sc.sel_batch, N - t0);
             const int32_t* steps0 = sc.steps + (size_t) t0 * K::kStepCount;
-            const int64_t active = (int64_t) nbid[t0 + nb - 1] + 1;
+            const int64_t active = (int64_t) ((pos0 + t0 + nb) / s.ixb) + 1;
             const float* qi0 = sc.qi + (size_t) t0 * qw;
             if (!(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
                 K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);

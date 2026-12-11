@@ -332,14 +332,16 @@ __global__ void logits_filter_rows_kernel(const float* __restrict__ lg, int V, f
     __syncthreads();
 
     float mx = -3.402823466e38f;
+    int has_nan = 0;
     for (int base_i = 0; base_i < V; base_i += blockDim.x) {
         const int i = base_i + tid;
         if (i < V) {
             const float x = row_lg[i];
-            if (x != x) atomicOr(&sh_nan, 1);
+            has_nan |= (x != x);
             mx = fmaxf(mx, x);
         }
     }
+    if (__ballot_sync(0xffffffffu, has_nan) != 0u && lane == 0) atomicOr(&sh_nan, 1);
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     if (lane == 0) sh_max[warp] = mx;
     __syncthreads();
