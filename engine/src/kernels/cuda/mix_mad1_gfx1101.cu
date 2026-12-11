@@ -5164,35 +5164,46 @@ mix_dense_lora_a_f16_kernel(
     const int r = static_cast<int>(blockIdx.x) * 4 + warp;
     if (r >= R) return;
 
-    const uint4* a8 = reinterpret_cast<const uint4*>(A + static_cast<size_t>(r) * K);
-    const int k8 = K >> 3;
     float acc[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
 
-    for (int i = lane; i < k8; i += 32) {
-        const uint4 w = a8[i];
-        const __half2 h0 = *reinterpret_cast<const __half2*>(&w.x);
-        const __half2 h1 = *reinterpret_cast<const __half2*>(&w.y);
-        const __half2 h2 = *reinterpret_cast<const __half2*>(&w.z);
-        const __half2 h3 = *reinterpret_cast<const __half2*>(&w.w);
-        const float2 f0 = __half22float2(h0);
-        const float2 f1 = __half22float2(h1);
-        const float2 f2 = __half22float2(h2);
-        const float2 f3 = __half22float2(h3);
+    if ((K & 7) == 0) {
+        const uint4* a8 = reinterpret_cast<const uint4*>(A + static_cast<size_t>(r) * K);
+        const int k8 = K >> 3;
+        for (int i = lane; i < k8; i += 32) {
+            const uint4 w = a8[i];
+            const __half2 h0 = *reinterpret_cast<const __half2*>(&w.x);
+            const __half2 h1 = *reinterpret_cast<const __half2*>(&w.y);
+            const __half2 h2 = *reinterpret_cast<const __half2*>(&w.z);
+            const __half2 h3 = *reinterpret_cast<const __half2*>(&w.w);
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K);
-            const float4 xa = x4[i * 2];
-            const float4 xb = x4[i * 2 + 1];
-            acc[t] = fmaf(f0.x, xa.x, acc[t]);
-            acc[t] = fmaf(f0.y, xa.y, acc[t]);
-            acc[t] = fmaf(f1.x, xa.z, acc[t]);
-            acc[t] = fmaf(f1.y, xa.w, acc[t]);
-            acc[t] = fmaf(f2.x, xb.x, acc[t]);
-            acc[t] = fmaf(f2.y, xb.y, acc[t]);
-            acc[t] = fmaf(f3.x, xb.z, acc[t]);
-            acc[t] = fmaf(f3.y, xb.w, acc[t]);
+            for (int t = 0; t < T; ++t) {
+                const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K);
+                const float4 xa = x4[i * 2];
+                const float4 xb = x4[i * 2 + 1];
+                acc[t] = fmaf(f0.x, xa.x, acc[t]);
+                acc[t] = fmaf(f0.y, xa.y, acc[t]);
+                acc[t] = fmaf(f1.x, xa.z, acc[t]);
+                acc[t] = fmaf(f1.y, xa.w, acc[t]);
+                acc[t] = fmaf(f2.x, xb.x, acc[t]);
+                acc[t] = fmaf(f2.y, xb.y, acc[t]);
+                acc[t] = fmaf(f3.x, xb.z, acc[t]);
+                acc[t] = fmaf(f3.y, xb.w, acc[t]);
+            }
+        }
+    } else {
+        const uint16_t* a_row = A + static_cast<size_t>(r) * K;
+        for (int k = lane; k < K; k += 32) {
+            const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[k]));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                acc[t] = fmaf(aw, x[static_cast<size_t>(t) * K + k], acc[t]);
+            }
         }
     }
 #pragma unroll
@@ -5306,6 +5317,154 @@ mix_moe_lora_down_r2_add_f16_kernel(
     }
 }
 
+// Fused Stage-2 for paired dense LoRAs sharing the same z[T, R]:
+//   blocks [0, blocks1):            out1[t, n] += scale1 * dot(B1[n, :], z[t, :])
+//   blocks [blocks1, blocks1+b2):   out2[t, n] += scale2 * dot(B2[n, :], z[t, :])
+template <int T>
+__global__ void __launch_bounds__(128)
+mix_dense_lora_b_pair_f16_kernel(
+    const uint16_t* __restrict__ B1,
+    const uint16_t* __restrict__ B2,
+    const float* __restrict__ z,
+    float* __restrict__ out1,
+    float* __restrict__ out2,
+    int N1,
+    int N2,
+    int R,
+    float scale1,
+    float scale2,
+    int blocks1) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int bx = static_cast<int>(blockIdx.x);
+    const bool is_first = (bx < blocks1);
+    const int n = (is_first ? bx : (bx - blocks1)) * 4 + warp;
+    const int N = is_first ? N1 : N2;
+    if (n >= N) return;
+
+    const uint16_t* B = is_first ? B1 : B2;
+    float* y = is_first ? out1 : out2;
+    const float scale = is_first ? scale1 : scale2;
+
+    const uint16_t* brow = B + static_cast<size_t>(n) * R;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+
+    for (int r = lane; r < R; r += 32) {
+        const __half h = *reinterpret_cast<const __half*>(&brow[r]);
+        const float bw = __half2float(h);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[t] = fmaf(bw, z[static_cast<size_t>(t) * R + r], acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float s = wave32_sum_dpp(acc[t]);
+        if (lane == 0) y[static_cast<size_t>(t) * N + n] += scale * s;
+    }
+}
+
+// Single-launch Fused MoE general-rank (1 <= R <= 64) FP16 LoRA down add directly into d_down_tmp[slot, 0..D-1]
+__global__ void __launch_bounds__(256)
+mix_moe_lora_down_general_add_f16_kernel(
+    const uint16_t* __restrict__ A_exps,  // [n_exp, R, n_ff]
+    const uint16_t* __restrict__ B_exps,  // [n_exp, D, R]
+    const float* __restrict__ d_gu,       // [n_slots, 2 * n_ff]
+    const int32_t* __restrict__ top_ids,  // [n_slots]
+    float* __restrict__ d_down_tmp,       // [n_slots, D]
+    int n_ff,
+    int D,
+    int R,
+    float scale) {
+    __shared__ alignas(16) float s_h[256];
+    __shared__ float s_z[64];
+
+    const int slot = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int e = top_ids[slot];
+    if (e < 0) return;
+
+    if (tid < R) s_z[tid] = 0.0f;
+
+    const float* gate_p = d_gu + static_cast<size_t>(slot) * 2 * n_ff;
+    const float* up_p = gate_p + n_ff;
+    const uint16_t* A_e = A_exps + static_cast<size_t>(e) * R * n_ff;
+    const bool nff_aligned4 = ((n_ff & 3) == 0);
+
+    // Stage 1: tile silu(gate)*up into s_h[256] so activation is computed once across all R ranks.
+    for (int k_base = 0; k_base < n_ff; k_base += 256) {
+        const int tile_len = (k_base + 256 <= n_ff) ? 256 : (n_ff - k_base);
+        if (tid < tile_len) {
+            const float g = gate_p[k_base + tid];
+            const float u = up_p[k_base + tid];
+            s_h[tid] = (g / (1.0f + __expf(-g))) * u;
+        }
+        __syncthreads();
+
+        for (int r = wid; r < R; r += 8) {
+            const uint16_t* a_row = A_e + static_cast<size_t>(r) * n_ff + k_base;
+            float acc = 0.0f;
+            if (tile_len == 256 && nff_aligned4) {
+                const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
+                const float4* h4 = reinterpret_cast<const float4*>(s_h);
+                for (int i = lane; i < 64; i += 32) {
+                    const uint2 w = a2[i];
+                    const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
+                    const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
+                    const float4 hv = h4[i];
+                    acc = fmaf(fa.x, hv.x, acc);
+                    acc = fmaf(fa.y, hv.y, acc);
+                    acc = fmaf(fb.x, hv.z, acc);
+                    acc = fmaf(fb.y, hv.w, acc);
+                }
+            } else {
+                for (int j = lane; j < tile_len; j += 32) {
+                    const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
+                    acc = fmaf(aw, s_h[j], acc);
+                }
+            }
+            acc = wave32_sum_dpp(acc);
+            if (lane == 0) s_z[r] += acc;
+        }
+        __syncthreads();
+    }
+
+    if (tid < R) s_z[tid] *= scale;
+    __syncthreads();
+
+    // Stage 2: d_down_tmp[slot, d] += dot(B[e, d, :], s_z[:])
+    const uint16_t* B_e = B_exps + static_cast<size_t>(e) * D * R;
+    float* out = d_down_tmp + static_cast<size_t>(slot) * D;
+    if ((R & 1) == 0) {
+        const int r2 = R >> 1;
+        for (int d = tid; d < D; d += 256) {
+            const uint32_t* b2 = reinterpret_cast<const uint32_t*>(B_e + static_cast<size_t>(d) * R);
+            float sum = 0.0f;
+            for (int i = 0; i < r2; ++i) {
+                const uint32_t bv = b2[i];
+                const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
+                sum = fmaf(bf.x, s_z[i * 2], sum);
+                sum = fmaf(bf.y, s_z[i * 2 + 1], sum);
+            }
+            out[d] += sum;
+        }
+    } else {
+        for (int d = tid; d < D; d += 256) {
+            const uint16_t* b_row = B_e + static_cast<size_t>(d) * R;
+            float sum = 0.0f;
+            for (int r = 0; r < R; ++r) {
+                const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r]));
+                sum = fmaf(bw, s_z[r], sum);
+            }
+            out[d] += sum;
+        }
+    }
+}
+
 }  // namespace
 
 void mix_bf16_gemm_small_n_f32(
@@ -5413,7 +5572,7 @@ void mix_dense_lora_add_f16_f32(
     int K_in,
     float scale,
     void* stream) {
-    if (T <= 0 || R <= 0 || scale == 0.0f) return;
+    if (T <= 0 || N_out <= 0 || R <= 0 || K_in <= 0 || scale == 0.0f) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 ga(static_cast<unsigned>((R + 3) / 4));
     const dim3 gb(static_cast<unsigned>((N_out + 3) / 4));
@@ -5472,6 +5631,111 @@ void mix_moe_lora_down_r2_add_f16_f32(
         dim3(256),
         0, s,
         d_A_exps_f16, d_B_exps_f16, d_gu, d_top_ids, d_down_tmp, n_ff, D, scale);
+}
+
+void mix_dense_lora_pair_shared_a_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B1_f16,
+    const uint16_t* d_B2_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_out1,
+    float* d_out2,
+    int T,
+    int N1_out,
+    int N2_out,
+    int R,
+    int K_in,
+    float scale1,
+    float scale2,
+    void* stream) {
+    if (T <= 0 || R <= 0 || K_in <= 0 || !d_A_f16 || !d_x || !d_z) return;
+    const bool do1 = (d_B1_f16 != nullptr && d_out1 != nullptr && N1_out > 0 && scale1 != 0.0f);
+    const bool do2 = (d_B2_f16 != nullptr && d_out2 != nullptr && N2_out > 0 && scale2 != 0.0f);
+    if (!do1 && !do2) return;
+    if (do1 && !do2) {
+        mix_dense_lora_add_f16_f32(d_A_f16, d_B1_f16, d_x, d_z, d_out1, T, N1_out, R, K_in, scale1, stream);
+        return;
+    }
+    if (!do1 && do2) {
+        mix_dense_lora_add_f16_f32(d_A_f16, d_B2_f16, d_x, d_z, d_out2, T, N2_out, R, K_in, scale2, stream);
+        return;
+    }
+
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 ga(static_cast<unsigned>((R + 3) / 4));
+    const int blocks1 = (N1_out + 3) / 4;
+    const int blocks2 = (N2_out + 3) / 4;
+    const dim3 gb(static_cast<unsigned>(blocks1 + blocks2));
+    switch (T) {
+        case 1:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<1>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_pair_f16_kernel<1>), gb, dim3(128), 0, s,
+                               d_B1_f16, d_B2_f16, d_z, d_out1, d_out2, N1_out, N2_out, R, scale1, scale2, blocks1);
+            break;
+        case 2:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<2>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_pair_f16_kernel<2>), gb, dim3(128), 0, s,
+                               d_B1_f16, d_B2_f16, d_z, d_out1, d_out2, N1_out, N2_out, R, scale1, scale2, blocks1);
+            break;
+        case 3:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<3>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_pair_f16_kernel<3>), gb, dim3(128), 0, s,
+                               d_B1_f16, d_B2_f16, d_z, d_out1, d_out2, N1_out, N2_out, R, scale1, scale2, blocks1);
+            break;
+        case 4:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<4>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_pair_f16_kernel<4>), gb, dim3(128), 0, s,
+                               d_B1_f16, d_B2_f16, d_z, d_out1, d_out2, N1_out, N2_out, R, scale1, scale2, blocks1);
+            break;
+        case 5:
+            hipLaunchKernelGGL((mix_dense_lora_a_f16_kernel<5>), ga, dim3(128), 0, s, d_A_f16, d_x, d_z, R, K_in);
+            hipLaunchKernelGGL((mix_dense_lora_b_pair_f16_kernel<5>), gb, dim3(128), 0, s,
+                               d_B1_f16, d_B2_f16, d_z, d_out1, d_out2, N1_out, N2_out, R, scale1, scale2, blocks1);
+            break;
+        default:
+            for (int t = 0; t < T; ++t) {
+                mix_dense_lora_pair_shared_a_add_f16_f32(
+                    d_A_f16, d_B1_f16, d_B2_f16,
+                    d_x + static_cast<size_t>(t) * K_in,
+                    d_z,
+                    d_out1 + static_cast<size_t>(t) * N1_out,
+                    d_out2 + static_cast<size_t>(t) * N2_out,
+                    1, N1_out, N2_out, R, K_in, scale1, scale2, stream);
+            }
+            break;
+    }
+}
+
+void mix_moe_lora_down_general_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    void* stream) {
+    const int n_slots = T * top_k;
+    if (n_slots <= 0 || n_ff <= 0 || D <= 0 || R <= 0 || R > 64 || scale == 0.0f) return;
+    if (!d_A_exps_f16 || !d_B_exps_f16 || !d_gu || !d_top_ids || !d_down_tmp) return;
+    if (R == 2 && (n_ff & 3) == 0) {
+        mix_moe_lora_down_r2_add_f16_f32(
+            d_A_exps_f16, d_B_exps_f16, d_gu, d_top_ids, d_down_tmp,
+            T, top_k, n_ff, D, scale, stream);
+        return;
+    }
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(
+        mix_moe_lora_down_general_add_f16_kernel,
+        dim3(static_cast<unsigned>(n_slots)),
+        dim3(256),
+        0, s,
+        d_A_exps_f16, d_B_exps_f16, d_gu, d_top_ids, d_down_tmp, n_ff, D, R, scale);
 }
 
 }  // namespace strata::kernels

@@ -26,7 +26,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
@@ -252,6 +254,8 @@ struct MixRuntime {
         uint16_t* B = nullptr;
         int rank = 0;
         float scale = 0.0f;
+        float base_ratio = 1.0f;
+        int adapter_id = -1;
     };
     std::vector<DenseLoraGpu> lm_head_loras;
     std::vector<uint16_t*> lora_gpu_allocs;  // owns all uploaded LoRA A/B device buffers
@@ -264,6 +268,13 @@ struct MixRuntime {
     float lora_eff_scale = 0.0f;
     double lora_mib = 0.0;
     int loaded_lora_count = 0;
+    struct LoadedLoraMeta {
+        std::string path;
+        float scale = 0.0f;
+        int max_rank = 0;
+        int tensor_count = 0;
+    };
+    std::vector<LoadedLoraMeta> loaded_loras;
 
     // Optional multi-layer stacked GGUF LoRAs (all Qwen4 mix-s dense targets + MoE down_exps)
     struct LayerLoraGpu {
@@ -277,6 +288,7 @@ struct MixRuntime {
         std::vector<DenseLoraGpu> sh_up;
         std::vector<DenseLoraGpu> sh_down;
         std::vector<DenseLoraGpu> moe_down;
+        bool shared_a_pair = false;
     };
     std::vector<LayerLoraGpu> layer_loras;
     float* d_layer_lora_z = nullptr;   // [kMaxN * layer_lora_z_cap] on stream
@@ -623,7 +635,35 @@ struct MixRuntime {
         }
     }
 
+    void apply_gdn_qkv_z_lora(const LayerLoraGpu& layer, const float* d_in,
+                              float* d_z_buf, float* d_out_qkv, float* d_out_z,
+                              int T, int N_qkv, int N_z, int K_in, hipStream_t st) const {
+        if (layer.shared_a_pair) {
+            for (size_t i = 0; i < layer.gdn_qkv.size(); ++i) {
+                const auto& q = layer.gdn_qkv[i];
+                const auto& z = layer.gdn_z[i];
+                if (!q.A || !q.B || !z.B || q.rank <= 0) continue;
+                if (q.scale == 0.0f && z.scale == 0.0f) continue;
+                if (q.scale != 0.0f && z.scale != 0.0f) {
+                    strata::kernels::mix_dense_lora_pair_shared_a_add_f16_f32(
+                        q.A, q.B, z.B, d_in, d_z_buf, d_out_qkv, d_out_z,
+                        T, N_qkv, N_z, q.rank, K_in, q.scale, z.scale, st);
+                } else if (q.scale != 0.0f) {
+                    strata::kernels::mix_dense_lora_add_f16_f32(
+                        q.A, q.B, d_in, d_z_buf, d_out_qkv, T, N_qkv, q.rank, K_in, q.scale, st);
+                } else {
+                    strata::kernels::mix_dense_lora_add_f16_f32(
+                        z.A, z.B, d_in, d_z_buf, d_out_z, T, N_z, z.rank, K_in, z.scale, st);
+                }
+            }
+            return;
+        }
+        apply_dense_lora_list(layer.gdn_qkv, d_in, d_z_buf, d_out_qkv, T, N_qkv, K_in, st);
+        apply_dense_lora_list(layer.gdn_z, d_in, d_z_buf, d_out_z, T, N_z, K_in, st);
+    }
+
     bool load_lora(const std::string& lhl_path, float user_scale, std::string& err) {
+        const int adapter_id = loaded_lora_count;
         size_t added_bytes = 0;
         auto upload_u16 = [&](const std::vector<uint16_t>& v, const char* tag) -> uint16_t* {
             if (v.empty()) return nullptr;
@@ -659,7 +699,22 @@ struct MixRuntime {
         if (strata::mix::GgufLoraHost::is_gguf_file(lhl_path)) {
             strata::mix::GgufLoraHost g;
             if (!g.load_from_file(lhl_path, kLayers, err, user_scale)) return false;
+            int adapter_max_rank = g.lm_head.valid() ? g.lm_head.rank : 0;
+            for (const auto& gl : g.layers) {
+                if (gl.attn_q.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.attn_q.rank);
+                if (gl.attn_k.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.attn_k.rank);
+                if (gl.attn_v.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.attn_v.rank);
+                if (gl.gdn_qkv.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.gdn_qkv.rank);
+                if (gl.gdn_z.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.gdn_z.rank);
+                if (gl.attn_out.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.attn_out.rank);
+                if (gl.sh_gate.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.sh_gate.rank);
+                if (gl.sh_up.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.sh_up.rank);
+                if (gl.sh_down.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.sh_down.rank);
+                if (gl.moe_down.valid()) adapter_max_rank = std::max(adapter_max_rank, gl.moe_down.rank);
+            }
+            const int adapter_tensors = g.loaded_pair_count * 2;
             if (user_scale == 0.0f) {
+                loaded_loras.push_back({lhl_path, user_scale, adapter_max_rank, adapter_tensors});
                 ++loaded_lora_count;
                 std::fprintf(stderr, "GGUF LORA SKIPPED (scale=0.0): %s (validated %d pairs)\n",
                              lhl_path.c_str(), g.loaded_pair_count);
@@ -675,6 +730,8 @@ struct MixRuntime {
                 entry.B = upload_u16(g.lm_head.b_f16, "gguf lm_head B");
                 entry.rank = g.lm_head.rank;
                 entry.scale = g.lm_head.eff_scale;
+                entry.base_ratio = strata::mix::GgufLoraHost::compute_effective_scale(g.lm_head.alpha, entry.rank, 1.0f);
+                entry.adapter_id = adapter_id;
                 ensure_lm_head_z(entry.rank);
                 lm_head_loras.push_back(entry);
                 if (!d_lora_A) {
@@ -695,6 +752,8 @@ struct MixRuntime {
                 entry.B = upload_u16(src.b_f16, tag);
                 entry.rank = src.rank;
                 entry.scale = src.eff_scale;
+                entry.base_ratio = strata::mix::GgufLoraHost::compute_effective_scale(src.alpha, entry.rank, 1.0f);
+                entry.adapter_id = adapter_id;
                 dst.push_back(entry);
                 max_lora_rank = std::max(max_lora_rank, entry.rank);
                 return true;
@@ -711,10 +770,12 @@ struct MixRuntime {
                 // Share device A between gdn_qkv and gdn_z when identical (split from attn_qkv_gate)
                 if (src.gdn_qkv.valid() && src.gdn_z.valid() && src.gdn_qkv.a_f16 == src.gdn_z.a_f16) {
                     uint16_t* shared_A = upload_u16(src.gdn_qkv.a_f16, "gguf gdn_qkv_gate A");
+                    const float br_qkv = strata::mix::GgufLoraHost::compute_effective_scale(src.gdn_qkv.alpha, src.gdn_qkv.rank, 1.0f);
+                    const float br_z = strata::mix::GgufLoraHost::compute_effective_scale(src.gdn_z.alpha, src.gdn_z.rank, 1.0f);
                     DenseLoraGpu qkv_e{shared_A, upload_u16(src.gdn_qkv.b_f16, "gguf gdn_qkv B"),
-                                       src.gdn_qkv.rank, src.gdn_qkv.eff_scale};
+                                       src.gdn_qkv.rank, src.gdn_qkv.eff_scale, br_qkv, adapter_id};
                     DenseLoraGpu z_e{shared_A, upload_u16(src.gdn_z.b_f16, "gguf gdn_z B"),
-                                     src.gdn_z.rank, src.gdn_z.eff_scale};
+                                     src.gdn_z.rank, src.gdn_z.eff_scale, br_z, adapter_id};
                     dst.gdn_qkv.push_back(qkv_e);
                     dst.gdn_z.push_back(z_e);
                     max_lora_rank = std::max(max_lora_rank, std::max(qkv_e.rank, z_e.rank));
@@ -722,6 +783,15 @@ struct MixRuntime {
                 } else {
                     any |= append_pair(src.gdn_qkv, dst.gdn_qkv, "gguf gdn_qkv");
                     any |= append_pair(src.gdn_z, dst.gdn_z, "gguf gdn_z");
+                }
+                dst.shared_a_pair = (!dst.gdn_qkv.empty() && dst.gdn_qkv.size() == dst.gdn_z.size());
+                if (dst.shared_a_pair) {
+                    for (size_t i = 0; i < dst.gdn_qkv.size(); ++i) {
+                        if (dst.gdn_qkv[i].A != dst.gdn_z[i].A || dst.gdn_qkv[i].rank != dst.gdn_z[i].rank) {
+                            dst.shared_a_pair = false;
+                            break;
+                        }
+                    }
                 }
                 any |= append_pair(src.attn_out, dst.attn_out, "gguf attn_out");
                 any |= append_pair(src.sh_gate, dst.sh_gate, "gguf sh_gate");
@@ -734,6 +804,7 @@ struct MixRuntime {
                 ensure_layer_z(max_lora_rank);
                 has_layer_lora = true;
             }
+            loaded_loras.push_back({lhl_path, user_scale, adapter_max_rank, adapter_tensors});
             ++loaded_lora_count;
             const double this_mib = static_cast<double>(added_bytes) / 1048576.0;
             lora_mib += this_mib;
@@ -759,6 +830,7 @@ struct MixRuntime {
             return false;
         }
         if (user_scale == 0.0f) {
+            loaded_loras.push_back({lhl_path, user_scale, static_cast<int>(lora.rank), 2});
             ++loaded_lora_count;
             return true;
         }
@@ -776,7 +848,9 @@ struct MixRuntime {
         entry.A = upload_u16(a_f16, "lhl d_lora_A");
         entry.B = upload_u16(b_f16, "lhl d_lora_B");
         entry.rank = static_cast<int>(lora.rank);
-        entry.scale = lora.effective_scale(user_scale);
+        entry.base_ratio = lora.effective_scale(1.0f);
+        entry.scale = entry.base_ratio * user_scale;
+        entry.adapter_id = adapter_id;
         ensure_lm_head_z(entry.rank);
         lm_head_loras.push_back(entry);
         if (!d_lora_A) {
@@ -786,8 +860,60 @@ struct MixRuntime {
             lora_eff_scale = entry.scale;
         }
         max_lora_rank = std::max(max_lora_rank, entry.rank);
+        loaded_loras.push_back({lhl_path, user_scale, entry.rank, 2});
         ++loaded_lora_count;
         lora_mib += static_cast<double>(added_bytes) / 1048576.0;
+        return true;
+    }
+
+    void invalidate_graphs() {
+        if (stream) (void)hipStreamSynchronize(stream);
+        if (decode_graph_exec) {
+            (void)hipGraphExecDestroy(decode_graph_exec);
+            decode_graph_exec = nullptr;
+        }
+        for (int i = 0; i <= kMaxN; ++i) {
+            if (verify_graph_exec[i]) {
+                (void)hipGraphExecDestroy(verify_graph_exec[i]);
+                verify_graph_exec[i] = nullptr;
+            }
+        }
+    }
+
+    bool set_lora_scale(int adapter_id, float new_user_scale) {
+        if (adapter_id < 0 || adapter_id >= loaded_lora_count || !std::isfinite(new_user_scale)) {
+            return false;
+        }
+        if (static_cast<size_t>(adapter_id) < loaded_loras.size()) {
+            loaded_loras[static_cast<size_t>(adapter_id)].scale = new_user_scale;
+        }
+        auto update_vec = [&](std::vector<DenseLoraGpu>& v) {
+            for (auto& e : v) {
+                if (e.adapter_id == adapter_id) {
+                    e.scale = e.base_ratio * new_user_scale;
+                }
+            }
+        };
+        update_vec(lm_head_loras);
+        for (const auto& lp : lm_head_loras) {
+            if (lp.A == d_lora_A) {
+                lora_eff_scale = lp.scale;
+                break;
+            }
+        }
+        for (auto& L : layer_loras) {
+            update_vec(L.attn_q);
+            update_vec(L.attn_k);
+            update_vec(L.attn_v);
+            update_vec(L.gdn_qkv);
+            update_vec(L.gdn_z);
+            update_vec(L.attn_out);
+            update_vec(L.sh_gate);
+            update_vec(L.sh_up);
+            update_vec(L.sh_down);
+            update_vec(L.moe_down);
+        }
+        invalidate_graphs();
         return true;
     }
 
@@ -847,8 +973,8 @@ struct MixRuntime {
                                                              kMadA, kMadB, stream);
                 }
                 if (has_layer_lora) {
-                    apply_dense_lora_list(layer_loras[il].gdn_qkv, d_x, d_layer_lora_z, gdn_vb[il].qkv, N, L.gdn.qkv.N, kD, stream);
-                    apply_dense_lora_list(layer_loras[il].gdn_z, d_x, d_layer_lora_z, gdn_vb[il].z, N, L.gdn.z.N, kD, stream);
+                    apply_gdn_qkv_z_lora(layer_loras[il], d_x, d_layer_lora_z,
+                                         gdn_vb[il].qkv, gdn_vb[il].z, N, L.gdn.qkv.N, L.gdn.z.N, kD, stream);
                 }
                 if (use_micro_fuse) {
                     strata::kernels::mix_gdn_ab_gates_batch_f32(
@@ -961,10 +1087,10 @@ struct MixRuntime {
                     d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
                 if (has_layer_lora) {
                     for (const auto& mp : layer_loras[il].moe_down) {
-                        if (mp.rank == 2 && mp.scale != 0.0f) {
-                            strata::kernels::mix_moe_lora_down_r2_add_f16_f32(
+                        if (mp.rank >= 1 && mp.rank <= 64 && mp.scale != 0.0f) {
+                            strata::kernels::mix_moe_lora_down_general_add_f16_f32(
                                 mp.A, mp.B, d_gu, d_ridx, d_down_tmp,
-                                N, kTopK, kIMoe, kD, mp.scale, stream);
+                                N, kTopK, kIMoe, kD, mp.rank, mp.scale, stream);
                         }
                     }
                 }
@@ -1103,8 +1229,8 @@ struct MixRuntime {
                                                    L.gdn.z.N, L.gdn.z.K, L.gdn.z.bits, L.gdn.z.group_bf16,
                                                    kMadA, kMadB, stream);
                 if (has_layer_lora) {
-                    apply_dense_lora_list(layer_loras[il].gdn_qkv, d_x, d_layer_lora_z, d_qkv, 1, L.gdn.qkv.N, kD, stream);
-                    apply_dense_lora_list(layer_loras[il].gdn_z, d_x, d_layer_lora_z, d_z, 1, L.gdn.z.N, kD, stream);
+                    apply_gdn_qkv_z_lora(layer_loras[il], d_x, d_layer_lora_z,
+                                         d_qkv, d_z, 1, L.gdn.qkv.N, L.gdn.z.N, kD, stream);
                 }
                 strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, 1, d_a, d_b, stream);
 
@@ -1302,6 +1428,11 @@ struct MixRuntime {
                                 + 4ULL * kIShared + kD + kTopK * (kD + 2ULL * kIMoe + kIMoe + kD) + kD) * 4ULL;
                     ws += cc * (2ULL * kTopK + 1ULL) * 4ULL + (cc * kTopK + kNExp) * sizeof(strata::kernels::Mix1PrefillTask);
                     if (has_ple) ws += cc * (kPleDim + 5ULL * kHD + kD) * 4ULL;
+                    if (has_layer_lora) {
+                        const size_t pf_lora_cap = std::max<size_t>(512ULL, static_cast<size_t>(max_lora_rank));
+                        ws += cc * pf_lora_cap * (sizeof(float) + sizeof(uint16_t))  // p_lora_z + p_lora_z16
+                            + cc * kTopK * sizeof(int);                              // p_slot_eid
+                    }
                     ws += strata::q4lite::gdn_scratch_bytes(gdn_shape, cand);
                     ws += strata::q4lite::attn_scratch_bytes(attn_shape, cand, max_ctx);
                     if (ws <= headroom_b) {
@@ -1790,10 +1921,10 @@ struct MixRuntime {
                 }
                 if (has_layer_lora) {
                     for (const auto& mp : layer_loras[il].moe_down) {
-                        if (mp.rank == 2 && mp.scale != 0.0f) {
-                            strata::kernels::mix_moe_lora_down_r2_add_f16_f32(
+                        if (mp.rank >= 1 && mp.rank <= 64 && mp.scale != 0.0f) {
+                            strata::kernels::mix_moe_lora_down_general_add_f16_f32(
                                 mp.A, mp.B, p_gu, p_slot_eid, p_dn_out,
-                                n, kTopK, kIMoe, kD, mp.scale, stream);
+                                n, kTopK, kIMoe, kD, mp.rank, mp.scale, stream);
                         }
                     }
                 }
@@ -1879,6 +2010,7 @@ int main(int argc, char** argv) {
     std::string ple_path;
     std::string mtp_path;
     std::vector<strata::mix::GgufLoraSpec> lora_specs;
+    std::string lora_info_path;
     float pending_lora_scale = 1.0f;
     bool has_pending_lora_scale = false;
     std::string ids_csv;
@@ -1925,6 +2057,7 @@ int main(int argc, char** argv) {
                 has_pending_lora_scale = true;
             }
         }
+        else if (a == "--lora-info" && i + 1 < argc) lora_info_path = argv[++i];
         else if (a == "--spec" && i + 1 < argc) {
             const std::string sv = argv[++i];
             if (sv == "auto") {
@@ -1953,6 +2086,26 @@ int main(int argc, char** argv) {
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--debug") debug = true;
     }
+    if (!lora_info_path.empty()) {
+        strata::mix::GgufLoraInspectReport rep{};
+        std::string ierr;
+        if (!strata::mix::GgufLoraHost::inspect_file(lora_info_path, 40, rep, ierr)) {
+            std::fprintf(stderr, "ERROR: --lora-info failed (%s): %s\n",
+                         lora_info_path.c_str(), ierr.c_str());
+            return 1;
+        }
+        std::printf("LORA INFO: %s\n", lora_info_path.c_str());
+        std::printf("  tensors:      %d total, %d matched pairs (%d split attn_qkv_gate), %d skipped\n",
+                    rep.total_tensors, rep.matched_pairs, rep.split_qkv_gate_pairs, rep.skipped_tensors);
+        std::printf("  alpha_default: %.4f, max_rank: %d\n", rep.alpha_default, rep.max_rank);
+        std::printf("  targets:      lm_head=%d attn_q=%d attn_k=%d attn_v=%d gdn_qkv=%d gdn_z=%d attn_out=%d sh_gate=%d sh_up=%d sh_down=%d moe_down=%d\n",
+                    rep.lm_head, rep.attn_q, rep.attn_k, rep.attn_v, rep.gdn_qkv, rep.gdn_z,
+                    rep.attn_out, rep.sh_gate, rep.sh_up, rep.sh_down, rep.moe_down);
+        std::printf("  est_vram_fp16: %.2f MiB (%llu bytes)\n",
+                    static_cast<double>(rep.estimated_vram_bytes) / 1048576.0,
+                    static_cast<unsigned long long>(rep.estimated_vram_bytes));
+        return 0;
+    }
     if (!prefill_chunk_explicit) {
         if (const char* env_chunk = std::getenv("STRATA_MIX_PREFILL_CHUNK")) {
             const int v = std::atoi(env_chunk);
@@ -1979,7 +2132,7 @@ int main(int argc, char** argv) {
         ids_csv = std::move(content);
     }
     if (mix_path.empty() || (!serve_mode && ids_csv.empty())) {
-        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] (--serve | --ids <id1,id2,...>) [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
+        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--lora <file.gguf>] [--lora-scaled <file@scale>] [--lora-info <file.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] (--serve | --ids <id1,id2,...>) [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
         return 2;
     }
     if (!spec_auto && (spec_k < 0 || spec_k > 4)) {
@@ -2063,12 +2216,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: MTP init failed: %s\n", err.c_str());
             return 1;
         }
-        if (rt.d_lora_A && rt.d_lora_B && rt.lora_rank > 0) {
-            mtp.attach_lora(rt.d_lora_A, rt.d_lora_B, rt.lora_rank, rt.lora_eff_scale);
+        for (const auto& lp : rt.lm_head_loras) {
+            if (lp.A && lp.B && lp.rank > 0 && lp.scale != 0.0f) {
+                mtp.add_lora(lp.A, lp.B, lp.rank, lp.scale);
+            }
         }
         std::printf("MTP LOADED: %s (%.1f MiB VRAM, BF16 trunk + 256 experts%s) in %.2f s\n",
                     mtp_path.c_str(), mtp.total_mib(),
-                    (mtp.d_lora_A ? " + GPU LoRA" : ""), mtp.load_sec);
+                    (!mtp.lm_head_loras.empty() ? " + GPU LoRA" : ""), mtp.load_sec);
     }
 
     size_t free1 = 0, total1 = 0;
@@ -2133,8 +2288,8 @@ int main(int argc, char** argv) {
         std::string model_base = mix_path;
         auto slash = model_base.find_last_of("/\\");
         if (slash != std::string::npos) model_base = model_base.substr(slash + 1);
-        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0",
-              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off");
+        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0 loras=%d",
+              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off", rt.loaded_lora_count);
         proto("READY %d stop", rt.max_ctx);
 
         std::vector<int32_t> resident;
@@ -2149,6 +2304,57 @@ int main(int argc, char** argv) {
             }
             if (line.empty()) continue;
             if (line == "QUIT") break;
+            if (line == "LORA_LIST") {
+                for (size_t i = 0; i < rt.loaded_loras.size(); ++i) {
+                    const auto& lm = rt.loaded_loras[i];
+                    proto("LORA %zu scale=%.6f rank=%d tensors=%d path=%s",
+                          i, lm.scale, lm.max_rank, lm.tensor_count, lm.path.c_str());
+                }
+                proto("OK LORA_LIST count=%zu", rt.loaded_loras.size());
+                continue;
+            }
+            if (line == "LORA_SCALE" || line.rfind("LORA_SCALE ", 0) == 0) {
+                std::istringstream lss(line);
+                std::string lcmd, idx_str, scale_str, extra;
+                if (!(lss >> lcmd >> idx_str)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                errno = 0;
+                char* idx_end = nullptr;
+                const long idx_val = std::strtol(idx_str.c_str(), &idx_end, 10);
+                if (idx_end == idx_str.c_str() || *idx_end != '\0' || errno == ERANGE ||
+                    idx_val < 0 || idx_val >= static_cast<long>(rt.loaded_lora_count)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                const int idx = static_cast<int>(idx_val);
+                if (!(lss >> scale_str) || (lss >> extra)) {
+                    proto("ERR invalid_lora_scale");
+                    continue;
+                }
+                errno = 0;
+                char* scale_end = nullptr;
+                const float new_scale = std::strtof(scale_str.c_str(), &scale_end);
+                if (scale_end == scale_str.c_str() || *scale_end != '\0' || !std::isfinite(new_scale)) {
+                    proto("ERR invalid_lora_scale");
+                    continue;
+                }
+                if (!rt.set_lora_scale(idx, new_scale)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                if (enable_spec && !rt.lm_head_loras.empty()) {
+                    for (size_t li = 0; li < rt.lm_head_loras.size() && li < mtp.lm_head_loras.size(); ++li) {
+                        mtp.lm_head_loras[li].scale = rt.lm_head_loras[li].scale;
+                    }
+                    if (!mtp.lm_head_loras.empty()) {
+                        mtp.lora_eff_scale = mtp.lm_head_loras[0].scale;
+                    }
+                }
+                proto("OK LORA_SCALE idx=%d scale=%.6f", idx, new_scale);
+                continue;
+            }
             if (line.rfind("GEN ", 0) != 0) {
                 proto("ERR unknown command");
                 continue;
