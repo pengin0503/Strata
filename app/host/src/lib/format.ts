@@ -1,8 +1,10 @@
 import {localeTag} from './i18n';
 /** Small formatting helpers used across screens. */
-export const gb = (n: number, digits = 1) => `${n.toLocaleString(localeTag(), { minimumFractionDigits: digits, maximumFractionDigits: digits })} GB`;
+export const gb = (n: number, digits = 1) => typeof n === 'number' && Number.isFinite(n) ? `${n.toLocaleString(localeTag(), { minimumFractionDigits: digits, maximumFractionDigits: digits })} GB` : '—';
 /** Human file size from a KB value. */
 export const fileSize = (kb: number) => {
+    if (typeof kb !== 'number' || !Number.isFinite(kb) || kb < 0)
+        return '—';
     if (kb < 1)
         return `${Math.max(1, Math.round(kb * 1024))} B`;
     if (kb < 1024)
@@ -10,17 +12,21 @@ export const fileSize = (kb: number) => {
     return `${(kb / 1024).toFixed(1)} MB`;
 };
 /** Human size for model files: keeps one decimal below 1 GB. */
-export const sizeGb = (n: number) => (n < 1 ? `${n.toFixed(1)} GB` : `${Math.round(n)} GB`);
-export const gbShort = (n: number) => n >= 100 ? `${Math.round(n)}` : `${n.toFixed(n < 10 ? 1 : 0)}`;
-export const pct = (n: number, digits = 0) => `${n.toFixed(digits)}%`;
-export const num = (n: number) => n.toLocaleString(localeTag());
-export const tps = (n: number) => n >= 1000 ? `${Math.round(n).toLocaleString(localeTag())}` : n.toFixed(1);
+export const sizeGb = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : (n < 1 ? `${n.toFixed(1)} GB` : `${Math.round(n)} GB`);
+export const gbShort = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : n >= 100 ? `${Math.round(n)}` : `${n.toFixed(n < 10 ? 1 : 0)}`;
+export const pct = (n: number, digits = 0) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : `${n.toFixed(digits)}%`;
+export const num = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : n.toLocaleString(localeTag());
+export const tps = (n: number) => typeof n !== 'number' || !Number.isFinite(n) ? '—' : n >= 1000 ? `${Math.round(n).toLocaleString(localeTag())}` : n.toFixed(1);
 export function clockTime(iso: string | number | Date): string {
     const d = new Date(iso);
+    if (!Number.isFinite(d.getTime()))
+        return '—';
     return d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 export function relTime(iso: string | number | Date): string {
     const then = new Date(iso).getTime();
+    if (!Number.isFinite(then))
+        return '';
     const diff = Date.now() - then;
     if (diff < 45000)
         return 'just now';
@@ -61,6 +67,8 @@ export function relTimeShort(iso: string | number | Date): string {
     return new Date(iso).toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
 }
 export function duration(ms: number): string {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+        return '—';
     if (ms < 1000)
         return `${Math.round(ms)} ms`;
     if (ms < 60000)
@@ -69,6 +77,8 @@ export function duration(ms: number): string {
     return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 export function uptime(sec: number): string {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0)
+        return '—';
     if (sec < 60)
         return `${Math.round(sec)}s`;
     const m = Math.floor(sec / 60);
@@ -90,7 +100,7 @@ export function tokens(n: number | null | undefined): string {
         return `${(n / 1000).toFixed(1)}k`;
     return `${Math.round(n)}`;
 }
-export const contextLabel = (max: number) => (max >= 1024 ? `${Math.round(max / 1024)}K` : `${max}`);
+export const contextLabel = (max: number) => typeof max !== 'number' || !Number.isFinite(max) ? '—' : (max >= 1024 ? `${Math.round(max / 1024)}K` : `${max}`);
 /**
  * Whether a model can actually run on this computer.
  *

@@ -22,11 +22,23 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as unknown) : undefined;
+  let data: unknown = undefined;
+  let parseErr = false;
+  if (text) {
+    try {
+      data = JSON.parse(text) as unknown;
+    } catch {
+      parseErr = true;
+    }
+  }
   if (!res.ok) {
+    const fallback = !parseErr ? undefined : text.trim().startsWith('<') ? undefined : text.trim().slice(0, 240) || undefined;
     const message =
-      (data as { error?: string } | undefined)?.error ?? `Request failed (${res.status} ${res.statusText})`;
-    throw new ApiError(message, res.status, data);
+      (data as { error?: string } | undefined)?.error ?? fallback ?? `Request failed (${res.status} ${res.statusText})`;
+    throw new ApiError(message, res.status, parseErr ? text : data);
+  }
+  if (parseErr) {
+    throw new ApiError(`Invalid JSON response (${res.status} ${res.statusText})`, res.status, text);
   }
   return data as T;
 }
@@ -46,23 +58,28 @@ export interface StreamEvent {
 
 /** Subscribe to the host event stream. Returns an unsubscribe function. */
 export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live' | 'offline') => void) {
-  let source: EventSource;
+  let source: EventSource | undefined;
+  let closed = false;
   let seenAt = Date.now();
   const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
   const connect = () => {
+    if (closed) return;
     source?.close();
     seenAt = Date.now();
-    source = new EventSource(`${BASE}/api/events`);
+    const current = new EventSource(`${BASE}/api/events`);
+    source = current;
     for (const name of names) {
-      source.addEventListener(name, ((ev: MessageEvent) => {
+      current.addEventListener(name, ((ev: MessageEvent) => {
+        if (closed || source !== current) return;
         seenAt = Date.now();
         try { handler({ event: name, data: JSON.parse(ev.data) as Record<string, unknown> }); }
         catch { /* Ignore malformed frames without losing valid state. */ }
       }) as EventListener);
     }
-    source.addEventListener('open', () => { seenAt = Date.now(); onStatus?.('live'); });
-    source.addEventListener('error', () => onStatus?.('offline'));
-    source.addEventListener('message', ev => {
+    current.addEventListener('open', () => { if (closed || source !== current) return; seenAt = Date.now(); onStatus?.('live'); });
+    current.addEventListener('error', () => { if (closed || source !== current) return; onStatus?.('offline'); });
+    current.addEventListener('message', ev => {
+      if (closed || source !== current) return;
       seenAt = Date.now();
       try { handler({ event: 'message', data: JSON.parse((ev as MessageEvent).data) as Record<string, unknown> }); }
       catch { /* Ignore malformed frames. */ }
@@ -72,11 +89,11 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   // The host sends monitor frames each second. Some proxies leave a dead SSE
   // socket open, so silence must also invalidate readings and retry the stream.
   const watchdog = setInterval(() => {
-    if (Date.now() - seenAt <= 10000) return;
+    if (closed || Date.now() - seenAt <= 10000) return;
     onStatus?.('offline');
     connect();
   }, 5000);
-  return () => { clearInterval(watchdog); source.close(); };
+  return () => { closed = true; clearInterval(watchdog); source?.close(); };
 }
 
 /** POST a JSON body and consume an NDJSON/SSE-ish stream of JSON frames. */
@@ -99,27 +116,37 @@ export async function streamPost(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, idx).trim();
-      buffer = buffer.slice(idx + 1);
-      if (!line) continue;
-      try {
-        onFrame(JSON.parse(line) as Record<string, unknown>);
-      } catch {
-        /* ignore partial frame */
+  let streamDone = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        streamDone = true;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        try {
+          onFrame(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          /* ignore partial frame */
+        }
       }
     }
-  }
-  if (buffer.trim()) {
-    try {
-      onFrame(JSON.parse(buffer.trim()) as Record<string, unknown>);
-    } catch {
-      /* ignore */
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      try {
+        onFrame(JSON.parse(buffer.trim()) as Record<string, unknown>);
+      } catch {
+        /* ignore */
+      }
     }
+  } finally {
+    if (!streamDone) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }

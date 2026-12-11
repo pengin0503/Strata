@@ -79,9 +79,9 @@ export function getSlashCommands() {
   })));
 }
 export function handleAppShortcut(e: KeyboardEvent) {
-  if (e.defaultPrevented || e.isComposing || getState().shortcutsOpen) return;
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || getState().shortcutsOpen) return;
   const meta = e.metaKey || e.ctrlKey;
-  const typing = (e.target as HTMLElement)?.matches('input, textarea, [contenteditable="true"]');
+  const typing = e.target instanceof Element && e.target.matches('input, textarea, [contenteditable="true"]');
   if (!meta) {
     if (e.key === '?' && !typing) { e.preventDefault(); setShortcuts(true); }
     if (e.key === 'Escape') {
