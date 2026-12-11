@@ -674,8 +674,9 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
     } else {
-        if (!attn_window_dev(as, aw, ast, asc, win, vb, n, pq, pk, pv, pix, po, s, err)) return false;
-        if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
+        const bool is_commit = (mode == 2);
+        if (!attn_window_dev(as, aw, ast, asc, win, vb, n, pq, pk, pv, pix, po, s, err, /*preserve_tail=*/is_commit)) return false;
+        if (is_commit && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err, /*tail_preserved=*/true)) return false;
     }
     sec("attn_run");
     L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
@@ -1095,20 +1096,20 @@ void SpecDecoder::resume_at(int start) {
 }
 
 bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {
-    std::vector<int> nt(n);
-    for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
-    nt[n - 1] = next_tok;
-    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, nullptr, err)) return false;
+    nt_buf_.resize(static_cast<size_t>(n));
+    if (n > 1) std::memcpy(nt_buf_.data(), ids + 1, static_cast<size_t>(n - 1) * sizeof(int));
+    nt_buf_[n - 1] = next_tok;
+    if (!mtp_.step(eng_.streams_dev(), nt_buf_.data(), n, done, nullptr, err)) return false;
     mtp_pos_ = done + n;
     return true;
 }
 
 bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::string& err) {
-    std::vector<int> nt(n);
-    for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
-    nt[n - 1] = first_tok;
+    nt_buf_.resize(static_cast<size_t>(n));
+    if (n > 1) std::memcpy(nt_buf_.data(), ids + 1, static_cast<size_t>(n - 1) * sizeof(int));
+    nt_buf_[n - 1] = first_tok;
     int d1 = 0;
-    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, &d1, err)) return false;
+    if (!mtp_.step(eng_.streams_dev(), nt_buf_.data(), n, done, &d1, err)) return false;
     mtp_pos_ = done + n;
     if (!mtp_.spec_init(K_, err)) return false;
     return mtp_.spec_prime(eng_.pos(), d1, dr_, err);
@@ -1367,15 +1368,16 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         return true;
     }
     // eager cycle (forward_spec / spec_commit, the drafter steps on the host): the reference for the graph one
+    std::vector<int> nt_buf;
     for (int done = 0; done < P;) {
         const int n = std::min(maxt, P - done);
         const bool last = done + n == P;
         if (!eng.forward(prompt + done, n, last ? 1 : 0, nullptr, err, last ? am : nullptr)) return false;
-        std::vector<int> nt(n);
-        for (int i = 0; i + 1 < n; ++i) nt[i] = prompt[done + i + 1];
-        nt[n - 1] = last ? am[0] : prompt[done + n];
+        nt_buf.resize(static_cast<size_t>(n));
+        if (n > 1) std::memcpy(nt_buf.data(), prompt + done + 1, static_cast<size_t>(n - 1) * sizeof(int));
+        nt_buf[n - 1] = last ? am[0] : prompt[done + n];
         if (last) cur = am[0];
-        if (!mtp.step(eng.streams_dev(), nt.data(), n, done, last ? &d[0] : nullptr, err)) return false;
+        if (!mtp.step(eng.streams_dev(), nt_buf.data(), n, done, last ? &d[0] : nullptr, err)) return false;
         done += n;
     }
     const auto t_start = clk::now();
