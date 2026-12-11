@@ -304,10 +304,13 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
-    cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    // Wave 10: skip 30x per-step D2D copy when caller already wrote QKV directly into vb.qkv (qkv == vb.qkv).
+    if (qkv != vb.qkv) {
+        cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    }
     // State-only commit (t_out_begin=n) never reads vb.z; skip 30x per-step D2D copy unless legacy output commit is forced.
     static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
-    if (!commit_state_only) {
+    if (!commit_state_only && z != vb.z) {
         cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written

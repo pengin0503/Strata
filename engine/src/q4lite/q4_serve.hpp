@@ -264,21 +264,39 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
 inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, float eff_temp_override = -1.0f) {
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     if (eff_temp <= 0.0f) {
+        // Wave 10: register-held best_v avoids 248K redundant lg[best] reloads per greedy token (bit-identical, incl. NaN).
         int best = 0;
-        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+        float best_v = lg[0];
+        for (int i = 1; i < V; ++i) {
+            const float x = lg[i];
+            if (x > best_v) { best_v = x; best = i; }
+        }
         return best;
     }
     const int K = std::min(std::max(1, q.top_k), 64);
-    int idx[64];
-    float val[64];
+    int idx[64]{};
+    float val[64]{};
+    // Wave 10: split top-K scan (fill initial K, then register-held threshold skips >99.97% of vocab in 1 compare).
+    const int init_n = std::min(K, V);
     int n = 0;
-    for (int i = 0; i < V; ++i) {   // insertion into a sorted list of the K best (descending value, ascending index on ties)
+    for (int i = 0; i < init_n; ++i) {   // insertion into a sorted list of the K best (descending value, ascending index on ties)
         const float x = lg[i];
-        if (n == K && !(x > val[n - 1])) continue;
-        int p = n < K ? n++ : n - 1;
+        int p = n++;
         while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
         val[p] = x;
         idx[p] = i;
+    }
+    if (V > init_n) {
+        float thresh = val[K - 1];
+        for (int i = init_n; i < V; ++i) {
+            const float x = lg[i];
+            if (!(x > thresh)) continue;
+            int p = K - 1;
+            while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
+            val[p] = x;
+            idx[p] = i;
+            thresh = val[K - 1];
+        }
     }
     double pr[64], z = 0;
     for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += pr[i]; }
