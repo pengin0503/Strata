@@ -421,7 +421,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     };
     std::vector<CoreLinux> all_cpus;
     std::vector<std::pair<long, long>> seen_phys;
-    long max_cap = 0, min_cap = 1000000;
+    long max_cap = 0;
 
     for (int cpu : allowed) {
         CoreLinux cl;
@@ -431,7 +431,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         cl.cap = cap_read(cpu);
         if (cl.cap > 0) {
             max_cap = (std::max)(max_cap, cl.cap);
-            min_cap = (std::min)(min_cap, cl.cap);
         }
         if (cl.pkg >= 0 && cl.core >= 0) {
             const std::pair<long, long> key{cl.pkg, cl.core};
