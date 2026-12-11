@@ -403,6 +403,12 @@ int main(int argc, char** argv) {
     bool kv_cold_q4 = false;
     int kv_hybrid_vram_layers = -1;
     std::string dump_logits_path;
+    std::string ple_io_mode = "direct";
+    bool ple_io_explicit = false;
+    uint64_t ple_row_cache = 16777216ULL;  // 16M rows (~2.19 GiB for Q8_0)
+    bool ple_row_cache_explicit = false;
+    uint32_t ple_inflight = 256;
+    double ple_keepalive_ms = 0.0;
 
     // Track 1-4 opt-in runtime facade config (strictly default OFF -> exact baseline).
     const auto track14_env = strata::mix::parse_config_from_process_env();
@@ -414,6 +420,10 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--mix" && i + 1 < argc) mix_path = argv[++i];
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
+        else if (a == "--ple-io" && i + 1 < argc) { ple_io_mode = argv[++i]; ple_io_explicit = true; }
+        else if (a == "--ple-row-cache" && i + 1 < argc) { ple_row_cache = std::stoull(argv[++i]); ple_row_cache_explicit = true; }
+        else if (a == "--ple-inflight" && i + 1 < argc) { ple_inflight = static_cast<uint32_t>(std::stoul(argv[++i])); }
+        else if (a == "--ple-keepalive-ms" && i + 1 < argc) { ple_keepalive_ms = std::stod(argv[++i]); }
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
         else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
         else if (a == "--lora-scale" && i + 1 < argc) lora_scale = std::stof(argv[++i]);
@@ -473,6 +483,32 @@ int main(int argc, char** argv) {
             if (v > 0) prefill_chunk = v;
         }
     }
+    if (!ple_io_explicit) {
+        if (const char* env_pio = std::getenv("STRATA_MIX_PLE_IO")) {
+            if (*env_pio) ple_io_mode = env_pio;
+        }
+    }
+    if (!ple_row_cache_explicit) {
+        if (const char* env_prc = std::getenv("STRATA_MIX_PLE_ROW_CACHE")) {
+            if (*env_prc) ple_row_cache = std::strtoull(env_prc, nullptr, 10);
+        }
+    }
+    if (ple_io_mode != "direct" && ple_io_mode != "mmap" && ple_io_mode != "ram") {
+        std::fprintf(stderr, "ERROR: unknown --ple-io '%s' (expected: direct, mmap, ram)\n", ple_io_mode.c_str());
+        return 2;
+    }
+    if (ple_inflight < 1) {
+        std::fprintf(stderr, "ERROR: --ple-inflight must be >= 1\n");
+        return 2;
+    }
+    strata::kernels::PleIoOptions ple_io{};
+    ple_io.mode = (ple_io_mode == "mmap" || ple_io_mode == "ram")
+                      ? strata::kernels::PleIo::Mmap
+                      : strata::kernels::PleIo::Direct;
+    ple_io.lock = (ple_io_mode == "ram");
+    ple_io.cache_rows = ple_row_cache;
+    ple_io.max_inflight = ple_inflight;
+    ple_io.keepalive_ms = ple_keepalive_ms;
     int kv_fmt = strata::q4lite::kKvFp16;
     if (!strata::q4lite::attn_parse_kv_format(kv_name.c_str(), kv_fmt)) {
         std::fprintf(stderr, "ERROR: unknown --kv format '%s' (supported: fp16, int8, k8v4)\n", kv_name.c_str());
@@ -563,7 +599,7 @@ int main(int argc, char** argv) {
     rt.kv_hybrid_enabled = kv_hybrid;
     rt.kv_cold_q4_enabled = kv_cold_q4;
     rt.kv_hybrid_vram_layers = kv_hybrid_vram_layers;
-    rt.init(mix_path, ple_path, max_ctx, cap_mib, enable_spec);
+    rt.init(mix_path, ple_path, max_ctx, cap_mib, enable_spec, ple_io);
 
     if (!lora_path.empty()) {
         std::string lerr;
@@ -973,6 +1009,16 @@ int main(int argc, char** argv) {
         }
     } else if (track14_print_status) {
         std::printf("Track14 : baseline=1 (exact 0.000000, opt-in OFF)\n");
+    }
+    if (rt.ple_table) {
+        const std::string ple_rep = rt.ple_table->io_report();
+        if (!ple_rep.empty()) {
+            std::printf("PLE IO  : %s\n", ple_rep.c_str());
+        } else {
+            std::printf("PLE IO  : mode=%s, bytes_read=%llu\n",
+                        (rt.ple_table->mode() == strata::kernels::PleIo::Direct) ? "direct" : (rt.ple_table->locked() ? "ram" : "mmap"),
+                        static_cast<unsigned long long>(rt.ple_table->bytes_read()));
+        }
     }
     std::printf("0-SSD   : pswpin_delta=%llu, pswpout_delta=%llu (%s)\n",
                 static_cast<unsigned long long>(sw_in1 - sw_in0),
