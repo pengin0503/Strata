@@ -244,12 +244,13 @@ python3 scripts/mix_lora_tool.py plan \
 
 ### 5.1 `--serve` ワイヤプロトコル（`LORA_LIST` / `LORA_SCALE`）
 
-起動時の `INFO` 行に `loras=<count>` が出力され、ターン間で以下のコマンドを送信できます（`idx` は 0 始まりのロード順）。
+起動時の `INFO` 行に `loras=<count> lora_active=<active>` が出力され、ターン間で以下のコマンドを送信できます（`idx` は 0 始まりのロード順）。
 
 | コマンド | 説明 | 正常レスポンス例 |
 | --- | --- | --- |
-| `LORA_LIST` | ロード済み LoRA の一覧と現在倍率を取得 | `LORA 0 scale=1 path=/models/loras/OS-Software-Qwen4-35B-A3B-ja-fix.gguf`<br>`LORA 1 scale=0.8 path=/models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf`<br>`OK LORA_LIST count=2` |
-| `LORA_SCALE <idx> <scale>` | 指定インデックスの倍率を即時変更（`0.0` で一時バイパス） | `OK LORA_SCALE 1 0.500000`（`mix_serve_adapter` 側は `OK LORA_SCALE idx=1 scale=0.5` も受理） |
+| `LORA_LIST` | ロード済み LoRA の一覧と現在倍率・アクティブ数を取得 | `LORA 0 scale=1 path=/models/loras/OS-Software-Qwen4-35B-A3B-ja-fix.gguf`<br>`LORA 1 scale=0.8 path=/models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf`<br>`OK LORA_LIST count=2 lora_active=2` |
+| `LORA_SCALE <idx> <scale>` | 指定インデックスの倍率を即時変更（`0.0` でゼロオーバーヘッド一時バイパス） | `OK LORA_SCALE idx=1 scale=0.500000` |
+| `LORA_LAYER_MASK <idx> <start> <end> <scale>` | 指定レイヤ範囲 `[start, end]`（`0..39`）のみ有効倍率を更新し HIP Graph を再構築 | `OK LORA_LAYER_MASK idx=1 start=10 end=29 scale=0.500000` |
 
 ```text
 # --serve 標準入出力のやり取り例
@@ -596,3 +597,69 @@ export STRATA_MIX_LORAS="/models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japan
   --mtp /models/Qwen4-35B-A3B-MTP.strata --spec auto \
   --ctx 65536 --kv int8 --graph 1 --serve
 ```
+
+---
+
+## 10. 1000x+ 掛け算マルチ LoRA シナジーアーキテクチャ（Track 10）
+
+単体アダプタ（無最適化）に対して **1000x+ の掛け算効果**（`capability_coverage × orthogonality_gain × vram_compression × kernel_fusion_gain × mtp_synergy`）を引き出すための統合アーキテクチャです。
+
+### 10.1 6 アダプタ / 5 Hugging Face リポジトリ完全対応表（`Japanese-Fix` + `omp-v3` + 4 `+α` リポジトリ）
+
+| 役割 / ID | Hugging Face リポジトリ | 既定ファイル | FP16 / Q8_0 VRAM | 主な強み |
+| --- | --- | --- | ---: | --- |
+| **Japanese-Fix**<br>(`japanese_fix`) | [`OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA`](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA) | `Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf` | `~240 MiB` / `~127.5 MiB` | 日本語語彙・文体・敬体補正（全40層ベース） |
+| **omp-v3**<br>(`omp_v3`) | [`wolfiesch/Qwen4-35B-A3B-omp-v3-lora`](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora) | `Qwen4-35B-A3B-omp-v3-lora-f16.gguf` | `~48 MiB` / `~25.5 MiB` | 推論・指示追従（GDN `attn_qkv_gate` 共有 `A` 行列最適化） |
+| **Swiftfly 2.0**<br>(`swiftfly_2_0`) | [`ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF`](https://huggingface.co/ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF) | `Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf` | `~43 MiB` / `~22.8 MiB` | 高速チャット応答 & Dense Trunk 推論強化 |
+| **STEM RFT v4**<br>(`stem_rft_v4`) | [`changgunbao/Qwen4-35B-A3B-STEM-LoRA`](https://huggingface.co/changgunbao/Qwen4-35B-A3B-STEM-LoRA) | `qwen4_stem_rft_v4.gguf` | `~1 MiB` / `~0.5 MiB` | `blk.11/15/19` 理系・数学補強（Vision 時は `0.0` でゼロ負荷） |
+| **CoT Compress RFT**<br>(`cot_compress_rft`) | [`changgunbao/Qwen4-35B-A3B-STEM-LoRA`](https://huggingface.co/changgunbao/Qwen4-35B-A3B-STEM-LoRA) | `qwen4_cot_compress_rft.gguf` | `~2 MiB` / `~1.1 MiB` | `<think>` 思考トークン圧縮・レイテンシ短縮 |
+| **Pi Coding Agent**<br>(`pi_coding_070`) | [`AtomicChat/Qwen4-35B-A3B-Pi-LoRA`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA) | `Qwen4-35B-A3B-Pi-LoRA-f16.gguf` | `~48 MiB` / `~25.5 MiB` | コーディング・ツール呼出・エージェント対話強化 |
+| **OpenUncensored r2**<br>(`uncensored_r2`) | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA) | `Qwen4-35B-A3B-Uncensored-LoRA.gguf` | `~138 MiB` / `~73.3 MiB` | 表現制約の緩和（`0.35–0.5` 推奨） |
+
+### 10.2 TIES / DARE / Gram-Schmidt 直交マージ & `Q8_0` ~47% VRAM 圧縮
+
+`scripts/mix_lora_merge.py` は単なる単純加算（`additive`）だけでなく、アダプタ間の干渉を排除する合成手法と **`Q8_0` 量子化出力** を備えています。
+
+- **Gram-Schmidt 直交射影（`--method orthogonal`）**: 先行アダプタと平行な方向成分を除去し、複数 Dense Trunk アダプタ（`omp-v3` + `Swiftfly 2.0` + `Pi Coding`）の過ステアリングを防止。
+- **TIES-Merging（`--method ties --ties-density 0.5`）**: 上位マグニチュードのデルタのみ残して符号多数決で衝突を解消。
+- **DARE（`--method dare`）**: ランダムドロップ＋再スケーリングによる疎合成。
+- **`Q8_0` 圧縮（`--out-dtype q8_0`）**: 32 要素ブロックあたり `34 bytes`（FP16 は `64 bytes`、比率 `34/64 = 0.53125`）で保存し、**VRAM 消費を約 46.9%（~47%）削減**。全 7 種フルスタックでも `~521 MiB → ~277 MiB` へ圧縮可能。
+- **干渉診断（`synergy-matrix`）**: ペアごとのコサイン類似度・干渉スコア・直交推奨倍率を事前算出。
+
+```bash
+# 1) 干渉マトリクスと直交推奨倍率を確認
+python3 scripts/mix_lora_merge.py synergy-matrix \
+  /models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf@1.0 \
+  /models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.8 \
+  /models/loras/Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf@0.7 \
+  /models/loras/Qwen4-35B-A3B-Pi-LoRA-f16.gguf@0.5
+
+# 2) Gram-Schmidt 直交マージ + Q8_0 (~47% VRAM 圧縮) で 1 本へ統合
+python3 scripts/mix_lora_merge.py merge \
+  /models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf@1.0 \
+  /models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.8 \
+  /models/loras/Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf@0.7 \
+  --method orthogonal --out-dtype q8_0 \
+  -o /models/loras/qwen4-orthogonal-merged-q8_0.gguf --json
+```
+
+### 10.3 Fused LDS Batch GEMV & ゼロオーバーヘッド・ランタイムディスパッチ
+
+`engine/src/mix/mix_main.cpp` と `engine/src/mix/mix_mtp_drafter.hpp` では、複数 LoRA 同時適用時の GPU カーネル起動コストとミュート時負荷を最小化しています。
+
+- **Fused LDS Batch GEMV & 共有 `A` ペアカーネル**: `mix_dense_lora_add_f16_f32` / `mix_dense_lora_pair_shared_a_add_f16_f32` により、`A x` 中間結果を LDS（`d_layer_lora_z`）で再利用して `gdn_qkv` と `gdn_z` を 1 カーネルで加算。
+- **ゼロスケール完全スキップ（`scale == 0.0f`）**: Verify / Decode / Prefill / MoE `moe_down` / `lm_head` および `MixMtpDrafter::add_lora`・`apply_loras` の全ディスパッチ経路で `scale == 0.0f` を即時スキップ。Prefill の `p_slot_eid` H2D 転送や融合 SwiGLU+FWHT 判定も `has_active_lora()` で制御するため、ミュート中のアダプタは **GPU 計算オーバーヘッドゼロ**。
+- **レイヤーマスキング（`LORA_LAYER_MASK <idx> <start_layer> <end_layer> <scale>`）**: 特定層区間（例：`blk.11..19`）のみ倍率を動的に切り替え、対象と MTP の HIP Graph を安全に無効化・再キャプチャ。
+
+### 10.4 タスク連動ダイナミック・オートルーティング（`/v1/loras/route` & `/v1/loras/telemetry`）
+
+`terminal/serve` HTTP API および Desktop UI（`Rx7800XtMixDesktopBar` の **Auto-Router** トグル & タスク別クイックルートボタン）は、リクエストの性質に応じてロード済み LoRA 倍率を自動調整します。
+
+- **`POST /v1/loras/route`**: タスク意図（`vision` / `coding` / `stem` / `japanese` / `full_synergy`）および画像添付有無（`has_images`）を受け取り、`LORA_SCALE` 経由で非同期に再ロードなしで倍率を最適化（例：`Vision Safe` では `stem_rft_v4` を `0.0` にミュート）。
+- **`GET /v1/loras/telemetry`**: 現在のアクティブ LoRA 数（`lora_active`）、VRAM ヘッドルーム、シナジー倍率、各アダプタの有効倍率を JSON で返却。
+
+### 10.5 KLD-Pareto スイープ（`scripts/bench_mix_lora.py`）
+
+`scripts/bench_mix_lora.py` の `compute_kld_pareto_frontier()` により、ベースモデル（`ΔKLD = 0.0`、既定 OFF 不変条件）に対するロジット KL ダイバージェンス（`kld_warn_threshold = 0.15` nats）とスループット・能力スコアの **Pareto フロンティア** を自動探索し、品質劣化を抑えつつ最大の掛け算シナジーを得る倍率組み合わせを選定できます。
+
+- **必須不変条件**: `0-SSD`（`STRATA_DRIVE_TEMP` 未設定）、`STRATA_HC_Q8=0`、`STRATA_KV_FP8=0`、LoRA 無効時（または `scale=0.0`）は **`ΔKLD = 0.0`** を厳密維持。

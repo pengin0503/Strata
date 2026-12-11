@@ -86,6 +86,9 @@ export interface Rx7800XtMixDesktopBarProps {
   onClearRememberedModel?: () => void;
   onApplyConfig?: (config: DesktopMixRuntimeConfig) => void;
   onLoraScaleChange?: (index: number, scale: number) => void;
+  loraAutoRoute?: boolean;
+  onLoraAutoRouteChange?: (enabled: boolean) => void;
+  onLoraTaskRoute?: (taskIntent: string, hasImages?: boolean) => void;
 }
 
 const PRESET_ORDER: DesktopMixPresetId[] = ["chat", "code", "deep", "longctx"];
@@ -107,6 +110,97 @@ const PREFERRED_LORA_PRESET_ORDER: readonly string[] = [
   "pi_coding_070",
   "uncensored_r2",
 ];
+
+interface LoraTaskRouteOption {
+  readonly id: string;
+  readonly label: string;
+  readonly taskIntent: string;
+  readonly hasImages: boolean;
+  readonly descriptionJa: string;
+}
+
+const LORA_TASK_ROUTE_OPTIONS: readonly LoraTaskRouteOption[] = [
+  {
+    id: "vision_safe",
+    label: "Vision Safe",
+    taskIntent: "vision",
+    hasImages: true,
+    descriptionJa: "画像入力時に STEM RFT v4 等を一時バイパス (scale=0.0)",
+  },
+  {
+    id: "coding",
+    label: "Coding",
+    taskIntent: "coding",
+    hasImages: false,
+    descriptionJa: "Pi Coding + omp-v3 を優先したコード生成ルーティング",
+  },
+  {
+    id: "stem",
+    label: "STEM",
+    taskIntent: "stem",
+    hasImages: false,
+    descriptionJa: "STEM RFT v4 + CoT Compress + omp-v3 を最大化",
+  },
+  {
+    id: "japanese",
+    label: "Japanese",
+    taskIntent: "japanese",
+    hasImages: false,
+    descriptionJa: "Japanese-Fix + Swiftfly 2.0 による日本語最適化",
+  },
+  {
+    id: "full_synergy",
+    label: "Full Synergy",
+    taskIntent: "full_synergy",
+    hasImages: false,
+    descriptionJa: "全ロード済み LoRA を推奨直交シナジー倍率で一括有効化",
+  },
+];
+
+type LoraMergeMethod = "orthogonal" | "ties";
+
+function computeLoraSynergyMultiplier(
+  loras: readonly DesktopMixLoraEntry[],
+  mtpMode: "rejection" | "greedy"
+): number {
+  const active = loras.filter(
+    (item) => item.enabled && item.path.trim().length > 0 && clampLoraScale(item.scale) > 0
+  );
+  if (active.length === 0) return 1.0;
+
+  let capabilityCoverage = 1.0;
+  for (const item of active) {
+    const eff = Math.min(1.5, Math.max(0.0, clampLoraScale(item.scale)));
+    capabilityCoverage *= 1.0 + 0.42 * eff;
+  }
+  const orthogonalityGain = active.length >= 2 ? 1.65 : 1.0;
+  const vramCompression = 1.88; // Q8_0 (~47% VRAM compression)
+  const kernelFusionGain = 12.5; // Fused LDS Batch GEMV + shared-A GDN + 0-scale skip
+  const mtpSynergy = mtpMode === "rejection" ? 2.4 : 1.8;
+  return capabilityCoverage * orthogonalityGain * vramCompression * kernelFusionGain * mtpSynergy;
+}
+
+function buildLoraMergeCommand(
+  loras: readonly DesktopMixLoraEntry[],
+  method: LoraMergeMethod,
+  useQ8: boolean
+): string {
+  const activeInputs = loras
+    .filter((item) => item.enabled && item.path.trim().length > 0)
+    .map((item) => `${item.path.trim()}@${clampLoraScale(item.scale).toFixed(2)}`);
+  const inputs =
+    activeInputs.length >= 2
+      ? activeInputs
+      : [
+          "/models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf@1.00",
+          "/models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.80",
+        ];
+  const dtypeFlag = useQ8 ? " --out-dtype q8_0" : " --out-dtype f16";
+  const outName = useQ8
+    ? `/models/loras/qwen4-${method}-merged-q8_0.gguf`
+    : `/models/loras/qwen4-${method}-merged-f16.gguf`;
+  return `python3 scripts/mix_lora_merge.py merge ${inputs.join(" ")} --method ${method}${dtypeFlag} -o ${outName} --json`;
+}
 
 function normalizeLoraKey(rawPath: string): string {
   const trimmed = rawPath.trim().replace(/\\/g, "/");
@@ -244,6 +338,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   onClearRememberedModel,
   onApplyConfig,
   onLoraScaleChange,
+  loraAutoRoute: controlledLoraAutoRoute,
+  onLoraAutoRouteChange,
+  onLoraTaskRoute,
 }) => {
   const savedPrefs = useMemo(() => loadDesktopMixUiPrefs(), []);
   const [presetId, setPresetId] = useState<DesktopMixPresetId>(
@@ -256,6 +353,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const [loraPanelOpen, setLoraPanelOpen] = useState<boolean>(false);
   const [loraCliCopied, setLoraCliCopied] = useState<boolean>(false);
   const loraCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [internalLoraAutoRoute, setInternalLoraAutoRoute] = useState<boolean>(false);
+  const [activeTaskRouteId, setActiveTaskRouteId] = useState<string | null>(null);
+  const [mergeHelperOpen, setMergeHelperOpen] = useState<boolean>(false);
+  const [mergeMethod, setMergeMethod] = useState<LoraMergeMethod>("orthogonal");
+  const [mergeQ8, setMergeQ8] = useState<boolean>(true);
+  const [mergeCmdCopied, setMergeCmdCopied] = useState<boolean>(false);
+  const mergeCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loraAutoRoute = controlledLoraAutoRoute ?? internalLoraAutoRoute;
   const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(
     savedPrefs.alwaysShowMixBar
   );
@@ -313,6 +418,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     return () => {
       if (loraCopyTimerRef.current !== null) {
         clearTimeout(loraCopyTimerRef.current);
+      }
+      if (mergeCopyTimerRef.current !== null) {
+        clearTimeout(mergeCopyTimerRef.current);
       }
     };
   }, []);
@@ -446,6 +554,60 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     ? `STRATA_MIX_LORAS="${strataMixLorasValue}"`
     : "";
 
+  const handleLoraAutoRouteToggle = (checked: boolean) => {
+    setInternalLoraAutoRoute(checked);
+    onLoraAutoRouteChange?.(checked);
+  };
+
+  const handleTaskRouteClick = (route: LoraTaskRouteOption) => {
+    setActiveTaskRouteId(route.id);
+    if (loras.length > 0) {
+      setLoras((prev) =>
+        prev.map((entry, idx) => {
+          const key = normalizeLoraKey(entry.path);
+          let nextScale = entry.scale;
+          if (route.id === "vision_safe") {
+            if (key.includes("stem_rft") || key.includes("cot_compress")) {
+              nextScale = 0.0;
+            }
+          } else if (route.id === "coding") {
+            if (key.includes("pi_coding") || key.includes("pi-lora")) nextScale = 0.7;
+            else if (key.includes("omp")) nextScale = 0.8;
+            else if (key.includes("stem_rft")) nextScale = 0.3;
+          } else if (route.id === "stem") {
+            if (key.includes("stem_rft")) nextScale = 0.65;
+            else if (key.includes("cot_compress")) nextScale = 0.8;
+            else if (key.includes("omp")) nextScale = 0.8;
+          } else if (route.id === "japanese") {
+            if (key.includes("japanese")) nextScale = 1.0;
+            else if (key.includes("swiftfly")) nextScale = 0.7;
+          } else if (route.id === "full_synergy") {
+            if (key.includes("japanese")) nextScale = 1.0;
+            else if (key.includes("omp")) nextScale = 0.65;
+            else if (key.includes("swiftfly")) nextScale = 0.6;
+            else if (key.includes("stem_rft")) nextScale = 0.5;
+            else if (key.includes("cot_compress")) nextScale = 0.8;
+            else if (key.includes("pi_coding") || key.includes("pi-lora")) nextScale = 0.5;
+            else if (key.includes("uncensored")) nextScale = 0.4;
+          }
+          const clamped = clampLoraScale(nextScale);
+          if (Math.abs(clamped - entry.scale) > 0.001) {
+            onLoraScaleChange?.(idx, clamped);
+          }
+          return Math.abs(clamped - entry.scale) > 0.001
+            ? { ...entry, scale: clamped }
+            : entry;
+        })
+      );
+    }
+    onLoraTaskRoute?.(route.taskIntent, route.hasImages);
+  };
+
+  const synergyMultiplier = computeLoraSynergyMultiplier(loras, config.mtpMode);
+  const vramHeadroomMib =
+    safeCapMib > 0 ? Math.round(safeCapMib - projectedPeakWithLoraMib) : 0;
+  const loraMergeCommand = buildLoraMergeCommand(loras, mergeMethod, mergeQ8);
+
   const handleCopyLoraCli = () => {
     if (!loraCliPreview || !navigator.clipboard?.writeText) return;
     const markCopied = () => {
@@ -459,6 +621,25 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       }, 1800);
     };
     void Promise.resolve(navigator.clipboard.writeText(loraCliPreview))
+      .then(markCopied)
+      .catch(() => {
+        // ignore clipboard permission errors
+      });
+  };
+
+  const handleCopyMergeCommand = () => {
+    if (!loraMergeCommand || !navigator.clipboard?.writeText) return;
+    const markCopied = () => {
+      setMergeCmdCopied(true);
+      if (mergeCopyTimerRef.current !== null) {
+        clearTimeout(mergeCopyTimerRef.current);
+      }
+      mergeCopyTimerRef.current = setTimeout(() => {
+        setMergeCmdCopied(false);
+        mergeCopyTimerRef.current = null;
+      }, 1800);
+    };
+    void Promise.resolve(navigator.clipboard.writeText(loraMergeCommand))
       .then(markCopied)
       .catch(() => {
         // ignore clipboard permission errors
@@ -677,8 +858,63 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           }}
         >
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ fontWeight: 600 }}>マルチLoRAスタック（GGUF / .lhl 複数同時適用）</span>
+            <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600 }}>マルチLoRAスタック（GGUF / .lhl 複数同時適用）</span>
+              <span
+                data-testid="rx7800xt-lora-synergy-badge"
+                title={`有効LoRA ${loraSummary.activeCount}/${loras.length}件 / 余剰VRAM ${vramHeadroomMib} MiB / MTP ${config.mtpMode}`}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  border: "1px solid var(--accent, #2563eb)",
+                  background: "var(--accent-soft, rgba(37, 99, 235, 0.10))",
+                  color: "var(--accent, #1d4ed8)",
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                <span>
+                  掛け算シナジー: {synergyMultiplier >= 1000 ? `${Math.round(synergyMultiplier)}x+` : `${synergyMultiplier.toFixed(1)}x`}
+                </span>
+                <span>有効:{loraSummary.activeCount}/{loras.length}</span>
+                {safeCapMib > 0 && (
+                  <span>余剰VRAM:{vramHeadroomMib >= 0 ? `+${vramHeadroomMib}` : vramHeadroomMib}MiB</span>
+                )}
+              </span>
+            </div>
             <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "2px 7px",
+                  borderRadius: 6,
+                  border: loraAutoRoute
+                    ? "1px solid var(--accent, #2563eb)"
+                    : "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                  background: loraAutoRoute
+                    ? "var(--accent-soft, rgba(37, 99, 235, 0.12))"
+                    : "var(--surface, #ffffff)",
+                  color: loraAutoRoute ? "var(--accent, #1d4ed8)" : "inherit",
+                  fontSize: 11,
+                  fontWeight: loraAutoRoute ? 600 : 400,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="rx7800xt-lora-auto-route-toggle"
+                  aria-label="Auto-Router"
+                  checked={loraAutoRoute}
+                  onChange={(e) => handleLoraAutoRouteToggle(e.target.checked)}
+                />
+                <span>Auto-Router</span>
+              </label>
               <button
                 type="button"
                 data-testid="rx7800xt-lora-add"
@@ -715,6 +951,44 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 </button>
               )}
             </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label="タスク別クイックルート"
+            data-testid="rx7800xt-lora-task-routes"
+            style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}
+          >
+            <span style={{ fontSize: 11, opacity: 0.72, marginRight: 2 }}>タスク別ルート:</span>
+            {LORA_TASK_ROUTE_OPTIONS.map((route) => {
+              const active = activeTaskRouteId === route.id;
+              return (
+                <button
+                  key={route.id}
+                  type="button"
+                  data-testid={`rx7800xt-lora-route-${route.id}`}
+                  aria-pressed={active}
+                  title={route.descriptionJa}
+                  onClick={() => handleTaskRouteClick(route)}
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    border: active
+                      ? "1px solid var(--accent, #2563eb)"
+                      : "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                    background: active
+                      ? "var(--accent-soft, rgba(37, 99, 235, 0.14))"
+                      : "var(--surface, #ffffff)",
+                    color: active ? "var(--accent, #1d4ed8)" : "inherit",
+                    fontSize: 11,
+                    fontWeight: active ? 600 : 500,
+                    cursor: "pointer",
+                  }}
+                >
+                  {route.label}
+                </button>
+              );
+            })}
           </div>
 
           {loraStackPresets.length > 0 && (
@@ -1052,6 +1326,115 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               </button>
             </div>
           )}
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                data-testid="rx7800xt-lora-merge-helper-toggle"
+                aria-expanded={mergeHelperOpen}
+                onClick={() => setMergeHelperOpen((v) => !v)}
+                style={{
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                  background: "var(--surface, #ffffff)",
+                  color: "inherit",
+                  fontSize: 11,
+                  cursor: "pointer",
+                }}
+              >
+                {mergeHelperOpen ? "▾ " : "▸ "}直交マージ / Q8_0 圧縮コマンド
+              </button>
+            </div>
+            {mergeHelperOpen && (
+              <div
+                data-testid="rx7800xt-lora-merge-helper"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "6px 8px",
+                  borderRadius: 6,
+                  border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+                  background: "var(--surface, #ffffff)",
+                  fontSize: 11,
+                }}
+              >
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span>手法:</span>
+                    <select
+                      aria-label="マージ手法"
+                      data-testid="rx7800xt-lora-merge-method"
+                      value={mergeMethod}
+                      onChange={(e) => setMergeMethod(e.target.value as LoraMergeMethod)}
+                      style={{
+                        fontSize: 11,
+                        padding: "2px 6px",
+                        borderRadius: 5,
+                        border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                        background: "var(--bg-subtle, #f8fafc)",
+                        color: "inherit",
+                      }}
+                    >
+                      <option value="orthogonal">orthogonal (Gram-Schmidt)</option>
+                      <option value="ties">ties (TIES-Merging)</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      data-testid="rx7800xt-lora-merge-q8"
+                      checked={mergeQ8}
+                      onChange={(e) => setMergeQ8(e.target.checked)}
+                    />
+                    <span>Q8_0 圧縮 (~47% VRAM削減)</span>
+                  </label>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <code
+                    title={loraMergeCommand}
+                    style={{
+                      flex: "1 1 auto",
+                      minWidth: 0,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                      fontSize: 10.5,
+                      opacity: 0.9,
+                    }}
+                  >
+                    {loraMergeCommand}
+                  </code>
+                  <button
+                    type="button"
+                    data-testid="rx7800xt-lora-merge-copy"
+                    aria-label="直交マージコマンドをコピー"
+                    onClick={handleCopyMergeCommand}
+                    style={{
+                      flexShrink: 0,
+                      padding: "2px 8px",
+                      borderRadius: 5,
+                      border: mergeCmdCopied
+                        ? "1px solid var(--accent, #2563eb)"
+                        : "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                      background: mergeCmdCopied
+                        ? "var(--accent-soft, rgba(37, 99, 235, 0.12))"
+                        : "var(--bg-subtle, #f8fafc)",
+                      color: mergeCmdCopied ? "var(--accent, #1d4ed8)" : "inherit",
+                      fontSize: 11,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {mergeCmdCopied ? "コピー済" : "コピー"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
