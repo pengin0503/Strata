@@ -1,6 +1,7 @@
 // src/q4lite/q4_glue.cu - see q4_glue.hpp
 #include "q4_glue.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -12,34 +13,35 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
+inline bool dev_is_warp32(int dev) {
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp prop{};
+    const bool ok = cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.warpSize == 32;
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
+
 // ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
-    static const bool on = [] {
-        if (!env_is_one("STRATA_Q4_SPEC_WAVE32")) return false;
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
-        return true;
-    }();
-    return on;
+    static const bool env_on = env_is_one("STRATA_Q4_SPEC_WAVE32");
+    if (!env_on) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    return dev_is_warp32(dev);
 }
 
 inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_GLUE_DPP_W32 1
-#else
-#define STRATA_Q4_GLUE_DPP_W32 0
-#endif
-
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if STRATA_Q4_GLUE_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
@@ -52,7 +54,7 @@ __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
 
 template <int M>
 __device__ __forceinline__ int w32_shfl_xor_i32(int v) {
-#if STRATA_Q4_GLUE_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_mov_dpp(v, 0x160 | M, 0xF, 0xF, false);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
@@ -132,7 +134,7 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 }
 
 // grid (N, hc), block 256: one group of D values per block
-__global__ void hc_norm_kernel(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn) {
+__global__ void __launch_bounds__(256) hc_norm_kernel(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn) {
     __shared__ float sh[32];
     const size_t base = (static_cast<size_t>(blockIdx.x) * hc + blockIdx.y) * D;
     const size_t wb = static_cast<size_t>(blockIdx.y) * D;
@@ -177,7 +179,7 @@ __global__ void __launch_bounds__(256) hc_norm_w32_kernel(const float* __restric
     }
 }
 
-__global__ void hc_down_act_kernel(float* __restrict__ t, int total, float inv_hc) {
+__global__ void __launch_bounds__(256) hc_down_act_kernel(float* __restrict__ t, int total, float inv_hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) t[i] = siluf_(t[i] * inv_hc);
 }
@@ -190,7 +192,7 @@ __global__ void __launch_bounds__(256) hc_down_act_w32_kernel(float* __restrict_
     t4[i] = make_float4(siluf_(v.x * inv_hc), siluf_(v.y * inv_hc), siluf_(v.z * inv_hc), siluf_(v.w * inv_hc));
 }
 
-__global__ void hc_mix_kernel(const float* __restrict__ u, const float* __restrict__ hn, int hc, int D, float* __restrict__ x) {
+__global__ void __launch_bounds__(256) hc_mix_kernel(const float* __restrict__ u, const float* __restrict__ hn, int hc, int D, float* __restrict__ x) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     float s = 0.0f;
@@ -222,7 +224,7 @@ __global__ void __launch_bounds__(256) hc_mix_w32_kernel(const float* __restrict
     reinterpret_cast<float4*>(x)[static_cast<size_t>(t) * D4 + d4] = make_float4(s0 / fhc, s1 / fhc, s2 / fhc, s3 / fhc);
 }
 
-__global__ void hc_inject_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw, int hc, int D) {
+__global__ void __launch_bounds__(256) hc_inject_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw, int hc, int D) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const float yv = y[static_cast<size_t>(t) * D + d];
@@ -252,7 +254,7 @@ __global__ void __launch_bounds__(256) hc_inject_w32_kernel(float* __restrict__ 
     }
 }
 
-__global__ void hc_repeat_kernel(const float* __restrict__ x, int hc, int D, float* __restrict__ h) {
+__global__ void __launch_bounds__(256) hc_repeat_kernel(const float* __restrict__ x, int hc, int D, float* __restrict__ h) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const float v = x[static_cast<size_t>(t) * D + d];
@@ -270,7 +272,7 @@ __global__ void __launch_bounds__(256) hc_repeat_w32_kernel(const float* __restr
 }
 
 // one block per token, E <= 1024 threads (one expert per thread); the top_k rounds pick the max (lowest index on ties)
-__global__ void route_topk_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
+__global__ void __launch_bounds__(1024) route_topk_kernel(const float* __restrict__ logits, int E, int top_k, int norm_topk, int* __restrict__ idx, float* __restrict__ w) {
     extern __shared__ float sm[];   // [E] probabilities, then 2 x 32 reduction scratch
     float* p = sm;
     float* redv = sm + E;
@@ -384,7 +386,7 @@ __global__ void __launch_bounds__(MAX_THR) route_topk_w32_kernel(const float* __
         for (int k = 0; k < top_k; ++k) w[t * top_k + k] = norm_topk ? s_outv[k] / chosen_sum : s_outv[k];
 }
 
-__global__ void moe_merge_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, int top_k, int D, float* __restrict__ y) {
+__global__ void __launch_bounds__(256) moe_merge_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, int top_k, int D, float* __restrict__ y) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     float s = 0.0f;
@@ -416,7 +418,7 @@ __global__ void __launch_bounds__(256) moe_merge_w32_kernel(const float* __restr
 }
 
 // grid (hc, N), block 256
-__global__ void ple_gate_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
+__global__ void __launch_bounds__(256) ple_gate_kernel(const float* __restrict__ key_n, const float* __restrict__ q_n, const float* __restrict__ value, int hc, int D, float* __restrict__ gv) {
     __shared__ float sh[32];
     const int c = blockIdx.x, t = blockIdx.y;
     const size_t base = (static_cast<size_t>(t) * hc + c) * D;
@@ -457,7 +459,7 @@ __global__ void __launch_bounds__(256) ple_gate_w32_kernel(const float* __restri
 }
 
 // grid (ceil(ch/256), N): element (t, ch)
-__global__ void ple_conv_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist, int N, int ch, int K,
+__global__ void __launch_bounds__(256) ple_conv_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, const float* __restrict__ hist, int N, int ch, int K,
                                 int dil) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= ch) return;
@@ -509,7 +511,7 @@ __global__ void __launch_bounds__(256) ple_conv_w32_kernel(float* __restrict__ h
     reinterpret_cast<float4*>(h)[at4] = hv;
 }
 
-__global__ void ple_hist_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, int N, int ch, int H) {
+__global__ void __launch_bounds__(256) ple_hist_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out, int N, int ch, int H) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ch * H) return;
     const int c = i / H, k = i % H;
@@ -618,7 +620,7 @@ void moe_merge(const float* ye, const float* w, const float* sh, const float* sg
 
 // moe_merge + hc_inject for one token: h[c*D + d] += y[d] * 2 * sigmoid(raw[c] / hc) with y = sum_k w_k ye_k + sigmoid(sg) * sh (the same float operations as the two kernels)
 namespace {
-__global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc,
+__global__ void __launch_bounds__(256) moe_merge_inject_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc,
                                         float* __restrict__ h) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
