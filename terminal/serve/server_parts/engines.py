@@ -1408,6 +1408,206 @@ def parse_lora_scale_response(line: str) -> tuple[int, float]:
     raise RuntimeError(f"unexpected LORA_SCALE response: {text!r}")
 
 
+def parse_lora_layer_mask_response(line: str) -> tuple[int, int, int, float]:
+    """Parse one response line from ``strata-mix --serve`` for ``LORA_LAYER_MASK <idx> <start> <end> <scale>``."""
+    text = (line or "").strip()
+    if not text:
+        raise RuntimeError("empty response from engine for LORA_LAYER_MASK")
+    if text.startswith("ERR"):
+        msg = text[3:].strip() or "engine refused LORA_LAYER_MASK command"
+        low = msg.lower()
+        if "invalid lora idx" in low or "out of range" in low:
+            raise IndexError(msg)
+        raise ValueError(msg)
+    parts = text.split()
+    if len(parts) >= 6 and parts[0] == "OK" and parts[1] == "LORA_LAYER_MASK":
+        try:
+            kv = {}
+            for tok in parts[2:]:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kv[k] = v
+            if kv and {"idx", "start", "end", "scale"}.issubset(kv.keys()):
+                idx = int(kv["idx"])
+                start_l = int(kv["start"])
+                end_l = int(kv["end"])
+                scale_f = float(kv["scale"])
+            else:
+                idx = int(parts[2])
+                start_l = int(parts[3])
+                end_l = int(parts[4])
+                scale_f = float(parts[5])
+        except ValueError:
+            raise RuntimeError(f"malformed LORA_LAYER_MASK response: {text!r}") from None
+        if idx < 0 or start_l < 0 or end_l < start_l or not math.isfinite(scale_f):
+            raise RuntimeError(f"invalid LORA_LAYER_MASK response values: {text!r}")
+        return idx, start_l, end_l, scale_f
+    raise RuntimeError(f"unexpected LORA_LAYER_MASK response: {text!r}")
+
+
+_TASK_INTENT_ALIASES: dict[str, str] = {
+    "default": "general",
+    "chat": "general",
+    "general": "general",
+    "japanese": "general",
+    "japanese_chat": "general",
+    "code": "coding",
+    "coding": "coding",
+    "agent": "coding",
+    "pi_coding": "coding",
+    "stem": "stem",
+    "math": "stem",
+    "science": "stem",
+    "reasoning": "stem",
+    "logic": "stem",
+    "vision": "vision",
+    "multimodal": "vision",
+    "image": "vision",
+    "creative": "creative",
+    "uncensored": "creative",
+    "story": "creative",
+    "writing": "creative",
+    "roleplay": "creative",
+}
+
+_ROUTE_SCALE_PROFILES: dict[str, dict[str, float]] = {
+    "general": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.8,
+        "swiftfly_2_0": 0.7,
+        "stem_rft_v4": 0.5,
+        "cot_compress_rft": 0.8,
+        "uncensored_r2": 0.35,
+        "pi_coding_070": 0.5,
+    },
+    "coding": {
+        "japanese_fix": 0.95,
+        "omp_v3": 0.65,
+        "swiftfly_2_0": 0.55,
+        "stem_rft_v4": 0.55,
+        "cot_compress_rft": 0.85,
+        "uncensored_r2": 0.25,
+        "pi_coding_070": 0.8,
+    },
+    "stem": {
+        "japanese_fix": 0.95,
+        "omp_v3": 0.85,
+        "swiftfly_2_0": 0.5,
+        "stem_rft_v4": 0.75,
+        "cot_compress_rft": 0.7,
+        "uncensored_r2": 0.25,
+        "pi_coding_070": 0.55,
+    },
+    "vision": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.6,
+        "swiftfly_2_0": 0.6,
+        "stem_rft_v4": 0.0,
+        "cot_compress_rft": 0.7,
+        "uncensored_r2": 0.3,
+        "pi_coding_070": 0.4,
+    },
+    "creative": {
+        "japanese_fix": 1.0,
+        "omp_v3": 0.6,
+        "swiftfly_2_0": 0.75,
+        "stem_rft_v4": 0.25,
+        "cot_compress_rft": 0.5,
+        "uncensored_r2": 0.5,
+        "pi_coding_070": 0.3,
+    },
+}
+
+_CODING_KEYWORDS = (
+    "```", "def ", "class ", "function ", "import ", "pytest", "unittest",
+    "refactor", "debug", "compile", "typescript", "python", "rust", "c++",
+    "sql", "git ", "コーディング", "コード", "バグ", "リファクタ", "実装",
+)
+_STEM_KEYWORDS = (
+    "theorem", "proof", "integral", "derivative", "equation", "matrix",
+    "physics", "chemistry", "calculate", "probability", "eigenvalue",
+    "数学", "証明", "微分", "積分", "方程式", "物理", "化学", "推論",
+)
+_CREATIVE_KEYWORDS = (
+    "story", "novel", "poem", "roleplay", "creative", "uncensored",
+    "小説", "創作", "物語", "詩",
+)
+
+
+def _extract_message_text_and_images(messages: object) -> tuple[str, bool]:
+    if not isinstance(messages, (list, tuple)):
+        return "", False
+    chunks: list[str] = []
+    found_images = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            chunks.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get("type") or "").lower()
+                if btype in ("image_url", "image", "input_image"):
+                    found_images = True
+                elif btype in ("text", "input_text"):
+                    txt = block.get("text")
+                    if isinstance(txt, str):
+                        chunks.append(txt)
+    return "\n".join(chunks).lower(), found_images
+
+
+def classify_lora_task_intent(
+    task_intent: str | None = None,
+    *,
+    messages: object = None,
+    has_images: bool = False,
+) -> tuple[str, bool]:
+    """Resolve a canonical task intent and effective ``has_images`` flag."""
+    text, detected_images = _extract_message_text_and_images(messages)
+    effective_images = bool(has_images) or detected_images
+
+    if task_intent is not None and str(task_intent).strip():
+        raw = str(task_intent).strip().lower()
+        canonical = _TASK_INTENT_ALIASES.get(raw, raw)
+        if canonical not in _ROUTE_SCALE_PROFILES:
+            canonical = "general"
+        if effective_images and canonical == "general":
+            canonical = "vision"
+        return canonical, effective_images
+
+    if effective_images:
+        return "vision", True
+    if any(kw in text for kw in _CODING_KEYWORDS):
+        return "coding", False
+    if any(kw in text for kw in _STEM_KEYWORDS):
+        return "stem", False
+    if any(kw in text for kw in _CREATIVE_KEYWORDS):
+        return "creative", False
+    return "general", False
+
+
+def _identify_lora_role(path: str) -> str | None:
+    low = os.path.basename(str(path)).lower()
+    if "japanese-fix" in low or "ja-fix" in low or "os-ja" in low:
+        return "japanese_fix"
+    if "omp-v3" in low or "omp_v3" in low:
+        return "omp_v3"
+    if "swiftfly" in low:
+        return "swiftfly_2_0"
+    if "stem_rft" in low or "stem-lora" in low:
+        return "stem_rft_v4"
+    if "cot_compress" in low or "cot-compress" in low:
+        return "cot_compress_rft"
+    if "uncensored-lora" in low or "uncensored_r2" in low or "openuncensored" in low:
+        return "uncensored_r2"
+    if "pi-lora" in low or "pi_coding" in low:
+        return "pi_coding_070"
+    return None
+
+
 class MixServeLoraSession:
     """Thread-safe runtime LoRA state and ``LORA_SCALE`` controller for ``strata-mix --serve``."""
 
@@ -1429,6 +1629,17 @@ class MixServeLoraSession:
         self.lines = lines
         self._send_command = send_command
         self.timeout = float(timeout)
+        self._initial_scales: dict[int, float] = {
+            item["index"]: float(item["scale"]) for item in self._loras
+        }
+        self._cached_scales: dict[int, float] = dict(self._initial_scales)
+        self._route_counts: dict[str, int] = {}
+        self._last_route: dict | None = None
+        self._total_route_calls: int = 0
+        self._total_scale_commands_sent: int = 0
+        self._total_cache_hits: int = 0
+        self._layer_mask_commands_sent: int = 0
+        self._layer_masks: dict[int, list[dict]] = {}
 
     @staticmethod
     def _normalize_initial_loras(loras: object) -> list[dict]:
@@ -1548,6 +1759,7 @@ class MixServeLoraSession:
                     f"LORA_SCALE response index mismatch: expected {idx}, got {resp_idx}"
                 )
             self._loras[idx]["scale"] = resp_scale
+            self._cached_scales[idx] = resp_scale
             items = [dict(item) for item in self._loras]
             est = round(
                 sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
@@ -1561,6 +1773,174 @@ class MixServeLoraSession:
                 "loras": items,
                 "count": len(items),
                 "estimated_vram_mib": est,
+            }
+
+
+    @property
+    def route_counts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._route_counts)
+
+    @property
+    def last_route(self) -> dict | None:
+        with self._lock:
+            return dict(self._last_route) if self._last_route is not None else None
+
+    def get_lora_telemetry(self) -> dict:
+        """Return runtime LoRA routing, cache-hit, and layer-mask telemetry."""
+        with self._lock:
+            items = [dict(item) for item in self._loras]
+            est = round(
+                sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
+                2,
+            )
+            return {
+                "adapter_count": len(items),
+                "estimated_vram_mib": est,
+                "total_route_calls": self._total_route_calls,
+                "total_scale_commands_sent": self._total_scale_commands_sent,
+                "total_cache_hits": self._total_cache_hits,
+                "layer_mask_commands_sent": self._layer_mask_commands_sent,
+                "route_counts": dict(self._route_counts),
+                "last_route": dict(self._last_route) if self._last_route is not None else None,
+                "layer_masks": {str(k): [dict(m) for m in v] for k, v in self._layer_masks.items()},
+                "loras": items,
+            }
+
+    def apply_task_route(
+        self,
+        task_intent: str | None = None,
+        has_images: bool = False,
+        *,
+        messages: object = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Dynamically route LoRA scales for ``task_intent`` / ``has_images`` with scale-caching.
+
+        Unchanged adapter scales send zero ``LORA_SCALE`` commands.
+        """
+        canonical_intent, effective_images = classify_lora_task_intent(
+            task_intent,
+            messages=messages,
+            has_images=has_images,
+        )
+        profile = _ROUTE_SCALE_PROFILES.get(canonical_intent, _ROUTE_SCALE_PROFILES["general"])
+        wait_s = self.timeout if timeout is None else float(timeout)
+
+        with self._lock:
+            commands_sent = 0
+            cache_hits = 0
+            changed_indices: list[int] = []
+
+            for item in self._loras:
+                idx = int(item["index"])
+                role = _identify_lora_role(item["path"])
+                if role is not None and role in profile:
+                    target_scale = float(profile[role])
+                else:
+                    target_scale = float(self._initial_scales.get(idx, item["scale"]))
+
+                # Vision safety invariant: STEM RFT is always bypassed when images are present.
+                if effective_images and role == "stem_rft_v4":
+                    target_scale = 0.0
+
+                cached = self._cached_scales.get(idx, float(item["scale"]))
+                if abs(target_scale - cached) <= 1e-6 and abs(target_scale - float(item["scale"])) <= 1e-6:
+                    cache_hits += 1
+                    continue
+
+                ctl_ctx = self._exclusive_control() if callable(self._exclusive_control) else nullcontext()
+                with ctl_ctx:
+                    cmd = f"LORA_SCALE {idx} {target_scale:g}"
+                    response_line = self._exchange_command(cmd, wait_s)
+                resp_idx, resp_scale = parse_lora_scale_response(response_line)
+                if resp_idx != idx:
+                    raise RuntimeError(
+                        f"LORA_SCALE response index mismatch: expected {idx}, got {resp_idx}"
+                    )
+                self._loras[idx]["scale"] = resp_scale
+                self._cached_scales[idx] = resp_scale
+                commands_sent += 1
+                changed_indices.append(idx)
+
+            self._total_route_calls += 1
+            self._total_scale_commands_sent += commands_sent
+            self._total_cache_hits += cache_hits
+            self._route_counts[canonical_intent] = self._route_counts.get(canonical_intent, 0) + 1
+
+            items = [dict(item) for item in self._loras]
+            scales = [float(item["scale"]) for item in items]
+            route_record = {
+                "task_intent": canonical_intent,
+                "requested_intent": task_intent,
+                "has_images": effective_images,
+                "commands_sent": commands_sent,
+                "cache_hits": cache_hits,
+                "changed_indices": changed_indices,
+                "scales": scales,
+                "timestamp": time.time(),
+            }
+            self._last_route = dict(route_record)
+
+            return {
+                "status": "ok",
+                **route_record,
+                "route_counts": dict(self._route_counts),
+                "loras": items,
+            }
+
+    def apply_layer_mask(
+        self,
+        index: int,
+        start_layer: int,
+        end_layer: int,
+        scale: float,
+        *,
+        timeout: float | None = None,
+    ) -> dict:
+        """Send ``LORA_LAYER_MASK <index> <start_layer> <end_layer> <scale>`` to ``strata-mix --serve``."""
+        if isinstance(start_layer, bool) or not isinstance(start_layer, int) or start_layer < 0:
+            raise ValueError(f"start_layer must be an integer >= 0, got {start_layer!r}")
+        if isinstance(end_layer, bool) or not isinstance(end_layer, int) or end_layer < start_layer:
+            raise ValueError(f"end_layer must be an integer >= start_layer ({start_layer}), got {end_layer!r}")
+
+        wait_s = self.timeout if timeout is None else float(timeout)
+        with self._lock:
+            idx, scale_f = validate_lora_scale_request(
+                index,
+                scale,
+                lora_count=len(self._loras),
+            )
+            ctl_ctx = self._exclusive_control() if callable(self._exclusive_control) else nullcontext()
+            with ctl_ctx:
+                cmd = f"LORA_LAYER_MASK {idx} {start_layer} {end_layer} {scale_f:g}"
+                response_line = self._exchange_command(cmd, wait_s)
+            resp_idx, resp_start, resp_end, resp_scale = parse_lora_layer_mask_response(response_line)
+            if resp_idx != idx:
+                raise RuntimeError(
+                    f"LORA_LAYER_MASK response index mismatch: expected {idx}, got {resp_idx}"
+                )
+
+            masks = [
+                m
+                for m in self._layer_masks.get(idx, [])
+                if not (m["start_layer"] == resp_start and m["end_layer"] == resp_end)
+            ]
+            masks.append({
+                "start_layer": resp_start,
+                "end_layer": resp_end,
+                "scale": resp_scale,
+            })
+            self._layer_masks[idx] = masks
+            self._layer_mask_commands_sent += 1
+
+            return {
+                "status": "ok",
+                "index": idx,
+                "start_layer": resp_start,
+                "end_layer": resp_end,
+                "scale": resp_scale,
+                "layer_masks": [dict(m) for m in masks],
             }
 
 
@@ -1668,3 +2048,88 @@ def engine_set_lora_scale(
     if session is not None:
         return session.set_lora_scale(idx, scale_f, timeout=timeout)
     raise NotImplementedError("active engine does not support runtime LoRA scaling")
+def engine_lora_telemetry(engine) -> dict:
+    """Return runtime LoRA telemetry for the active engine."""
+    if engine is None:
+        return {
+            "adapter_count": 0,
+            "estimated_vram_mib": 0.0,
+            "total_route_calls": 0,
+            "total_scale_commands_sent": 0,
+            "total_cache_hits": 0,
+            "layer_mask_commands_sent": 0,
+            "route_counts": {},
+            "last_route": None,
+            "layer_masks": {},
+            "loras": [],
+        }
+    if hasattr(engine, "get_lora_telemetry") and callable(engine.get_lora_telemetry):
+        return engine.get_lora_telemetry()
+    session = get_mix_serve_lora_session(engine)
+    if session is not None:
+        return session.get_lora_telemetry()
+    listed = engine_list_loras(engine)
+    return {
+        "adapter_count": listed.get("count", 0),
+        "estimated_vram_mib": listed.get("estimated_vram_mib", 0.0),
+        "total_route_calls": 0,
+        "total_scale_commands_sent": 0,
+        "total_cache_hits": 0,
+        "layer_mask_commands_sent": 0,
+        "route_counts": {},
+        "last_route": None,
+        "layer_masks": {},
+        "loras": listed.get("data", []),
+    }
+
+
+def engine_route_loras(
+    engine,
+    task_intent: str | None = None,
+    *,
+    messages: object = None,
+    has_images: bool = False,
+    timeout: float | None = None,
+) -> dict:
+    """Apply dynamic task-based LoRA scale routing to the active engine."""
+    if engine is None:
+        raise NotImplementedError("active engine does not support runtime LoRA routing")
+    if hasattr(engine, "apply_task_route") and callable(engine.apply_task_route):
+        try:
+            return engine.apply_task_route(
+                task_intent,
+                has_images=has_images,
+                messages=messages,
+                timeout=timeout,
+            )
+        except TypeError:
+            return engine.apply_task_route(task_intent, has_images=has_images)
+    session = get_mix_serve_lora_session(engine)
+    if session is not None:
+        return session.apply_task_route(
+            task_intent,
+            has_images=has_images,
+            messages=messages,
+            timeout=timeout,
+        )
+    raise NotImplementedError("active engine does not support runtime LoRA routing")
+
+
+def engine_set_lora_layer_mask(
+    engine,
+    index: int,
+    start_layer: int,
+    end_layer: int,
+    scale: float,
+    *,
+    timeout: float | None = None,
+) -> dict:
+    """Forward a validated ``LORA_LAYER_MASK`` command to the active engine."""
+    if engine is None:
+        raise NotImplementedError("active engine does not support runtime LoRA layer masking")
+    if hasattr(engine, "apply_layer_mask") and callable(engine.apply_layer_mask):
+        return engine.apply_layer_mask(index, start_layer, end_layer, scale, timeout=timeout)
+    session = get_mix_serve_lora_session(engine)
+    if session is not None:
+        return session.apply_layer_mask(index, start_layer, end_layer, scale, timeout=timeout)
+    raise NotImplementedError("active engine does not support runtime LoRA layer masking")

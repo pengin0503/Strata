@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import os
 import re
@@ -647,7 +648,6 @@ MODEL_CARD_SAMPLING = {
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
 
-
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
 CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 SAMPLING_PARAM_KEYS = (
@@ -984,6 +984,117 @@ def handle_post_lora_scale(engine, payload) -> tuple[int, dict]:
     return 200, {"status": "ok", "index": idx, "scale": scale_f}
 
 
+def handle_get_lora_telemetry(engine) -> tuple[int, dict]:
+    """Handle ``GET /v1/loras/telemetry`` for the active engine."""
+    from serve.server_parts.engines import engine_lora_telemetry
+
+    return 200, engine_lora_telemetry(engine)
+
+
+def handle_post_lora_route(engine, payload) -> tuple[int, dict]:
+    """Handle ``POST /v1/loras/route`` accepting ``task_intent`` or ``messages`` + ``has_images``."""
+    from serve.server_parts.engines import (
+        EngineDied,
+        engine_route_loras,
+        is_mix_serve_engine,
+    )
+
+    if not isinstance(payload, dict):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "request body must be a JSON object",
+            }
+        }
+
+    task_intent = payload.get("task_intent")
+    messages = payload.get("messages")
+    has_images = payload.get("has_images", False)
+
+    if task_intent is not None and not isinstance(task_intent, str):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "'task_intent' must be a string",
+            }
+        }
+    if messages is not None and not isinstance(messages, list):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "'messages' must be a list",
+            }
+        }
+    if not isinstance(has_images, bool):
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "'has_images' must be a boolean",
+            }
+        }
+    if (task_intent is None or not task_intent.strip()) and messages is None and not has_images:
+        return 400, {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "missing required field 'task_intent' or 'messages'",
+            }
+        }
+
+    supports_lora = engine is not None and (
+        (hasattr(engine, "apply_task_route") and callable(engine.apply_task_route))
+        or is_mix_serve_engine(engine)
+    )
+    if not supports_lora:
+        return 503, {
+            "error": {
+                "type": "server_error",
+                "message": "active engine does not support runtime LoRA routing",
+            }
+        }
+
+    try:
+        routed = engine_route_loras(
+            engine,
+            task_intent=task_intent,
+            messages=messages,
+            has_images=has_images,
+        )
+    except ValueError as exc:
+        return 400, {"error": {"type": "invalid_request_error", "message": str(exc)}}
+    except (NotImplementedError, EngineDied, RuntimeError) as exc:
+        return 503, {"error": {"type": "server_error", "message": str(exc)}}
+
+    return 200, routed
+
+
+def _maybe_auto_route_request(engine, req: dict) -> dict | None:
+    """Opt-in per-request LoRA routing when ``auto_route_loras: true`` (default OFF)."""
+    if not isinstance(req, dict) or req.get("auto_route_loras") is not True:
+        return None
+    from serve.server_parts.engines import engine_route_loras, is_mix_serve_engine
+
+    supports_lora = engine is not None and (
+        (hasattr(engine, "apply_task_route") and callable(engine.apply_task_route))
+        or is_mix_serve_engine(engine)
+    )
+    if not supports_lora:
+        return None
+
+    messages = req.get("messages")
+    if messages is None and isinstance(req.get("input"), list):
+        messages = req.get("input")
+    has_images = bool(req.get("has_images", False))
+    task_intent = req.get("task_intent")
+    if task_intent is not None and not isinstance(task_intent, str):
+        task_intent = None
+    return engine_route_loras(
+        engine,
+        task_intent=task_intent,
+        messages=messages,
+        has_images=has_images,
+    )
+
+
 def _send_lora_json(handler, code: int, obj: dict) -> None:
     if hasattr(handler, "_json") and callable(handler._json):
         handler._json(code, obj)
@@ -1029,26 +1140,72 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
     return parsed, None
 
 
+_AUTO_ROUTE_CHAT_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/v1/messages",
+    "/v1/responses",
+})
+
+
 def _wrap_lora_routes(handler_cls):
-    """Wrap a request handler class to expose ``GET /v1/loras`` and ``POST /v1/loras/scale``."""
+    """Wrap a request handler class to expose LoRA management, routing, and telemetry routes."""
     if not isinstance(handler_cls, type) or getattr(handler_cls, "_strata_lora_routes_wrapped", False):
         return handler_cls
 
     class _LoraRouteHandler(handler_cls):
         _strata_lora_routes_wrapped = True
 
+        def _lora_engine_and_fifo(self):
+            svc = getattr(self.server, "svc", None)
+            engine = getattr(svc, "engine", None) if svc is not None else getattr(self.server, "engine", None)
+            fifo = getattr(svc, "fifo", None) if svc is not None else None
+            return svc, engine, fifo
+
+        def _run_with_fifo(self, svc, fifo, fn):
+            if fifo is not None and hasattr(fifo, "acquire") and hasattr(fifo, "release"):
+                wait_s = float(getattr(svc, "vram_wait_s", 30.0))
+                if not fifo.acquire(timeout=wait_s):
+                    return 503, {
+                        "error": {
+                            "type": "server_error",
+                            "message": "a request is still running; try again when it has finished",
+                        }
+                    }
+                try:
+                    return fn()
+                finally:
+                    fifo.release()
+            return fn()
+
+        def _peek_and_replay_body(self) -> bytes | None:
+            try:
+                if hasattr(self, "_body") and callable(self._body):
+                    raw = self._body()
+                    self._body = lambda _b=raw: _b
+                else:
+                    raw_len = self.headers.get("Content-Length") if self.headers else None
+                    length = int(raw_len) if raw_len is not None and str(raw_len).strip().isdigit() else 0
+                    raw = self.rfile.read(length) if length > 0 else b""
+                self.rfile = io.BytesIO(raw)
+                return raw
+            except Exception:
+                return None
+
         def do_GET(self):
             path = self.path.split("?", 1)[0].rstrip("/")
-            if path == "/v1/loras":
+            if path in ("/v1/loras", "/v1/loras/telemetry"):
                 if hasattr(self, "_foreign_page") and callable(self._foreign_page):
                     if self._foreign_page(body=False):
                         return
                 if hasattr(self, "_authorized") and callable(self._authorized):
                     if not self._authorized():
                         return
-                svc = getattr(self.server, "svc", None)
-                engine = getattr(svc, "engine", None) if svc is not None else getattr(self.server, "engine", None)
-                code, body = handle_get_loras(engine)
+                _, engine, _ = self._lora_engine_and_fifo()
+                if path == "/v1/loras/telemetry":
+                    code, body = handle_get_lora_telemetry(engine)
+                else:
+                    code, body = handle_get_loras(engine)
                 _send_lora_json(self, code, body)
                 return
             parent_get = getattr(super(), "do_GET", None)
@@ -1058,7 +1215,7 @@ def _wrap_lora_routes(handler_cls):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0].rstrip("/")
-            if path == "/v1/loras/scale":
+            if path in ("/v1/loras/scale", "/v1/loras/route"):
                 if hasattr(self, "_authorized") and callable(self._authorized):
                     if not self._authorized():
                         return
@@ -1069,31 +1226,31 @@ def _wrap_lora_routes(handler_cls):
                 if err is not None:
                     _send_lora_json(self, err[0], err[1])
                     return
-                svc = getattr(self.server, "svc", None)
-                engine = getattr(svc, "engine", None) if svc is not None else getattr(self.server, "engine", None)
-                fifo = getattr(svc, "fifo", None) if svc is not None else None
-                if fifo is not None and hasattr(fifo, "acquire") and hasattr(fifo, "release"):
-                    wait_s = float(getattr(svc, "vram_wait_s", 30.0))
-                    if not fifo.acquire(timeout=wait_s):
-                        _send_lora_json(
-                            self,
-                            503,
-                            {
-                                "error": {
-                                    "type": "server_error",
-                                    "message": "a request is still running; try again when it has finished",
-                                }
-                            },
-                        )
-                        return
-                    try:
-                        code, body = handle_post_lora_scale(engine, payload)
-                    finally:
-                        fifo.release()
+                svc, engine, fifo = self._lora_engine_and_fifo()
+                if path == "/v1/loras/scale":
+                    code, body = self._run_with_fifo(
+                        svc, fifo, lambda: handle_post_lora_scale(engine, payload)
+                    )
                 else:
-                    code, body = handle_post_lora_scale(engine, payload)
+                    code, body = self._run_with_fifo(
+                        svc, fifo, lambda: handle_post_lora_route(engine, payload)
+                    )
                 _send_lora_json(self, code, body)
                 return
+
+            if path in _AUTO_ROUTE_CHAT_PATHS:
+                raw = self._peek_and_replay_body()
+                if raw:
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        req = None
+                    if isinstance(req, dict) and req.get("auto_route_loras") is True:
+                        svc, engine, fifo = self._lora_engine_and_fifo()
+                        self._run_with_fifo(
+                            svc, fifo, lambda: (200, _maybe_auto_route_request(engine, req) or {})
+                        )
+
             parent_post = getattr(super(), "do_POST", None)
             if callable(parent_post):
                 return parent_post()
