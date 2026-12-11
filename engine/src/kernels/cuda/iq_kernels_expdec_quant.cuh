@@ -136,8 +136,7 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             s[r][c] = __fadd_rn(s[r][c], s16[r][c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
+            s[r][c] = iq_dpp_sum_f32<8>(s[r][c]);
         }
 }
 
@@ -278,8 +277,7 @@ __device__ __forceinline__ void ed_d20_rows(const uint8_t* const* wr, const int2
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
+            s[r][c] = iq_dpp_sum_f32<4>(s[r][c]);
 }
 
 // R Q2_0 down rows, lane t of a 16-lane sub-warp: row_dot_20_sub16's tree (call t; call t + 16 for t < 4 into s16).
@@ -326,8 +324,7 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             s[r][c] = __fadd_rn(s[r][c], s16[r][c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[r][c] += __shfl_xor_sync(0xffffffffu, s[r][c], o);
+            s[r][c] = iq_dpp_sum_f32<8>(s[r][c]);
         }
 }
 
@@ -444,11 +441,8 @@ __global__ void __launch_bounds__(256, 4) sm86_down_iq4nl_clean_kernel(const uns
 // value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
 __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restrict__ y, const long long i) {
     float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
+    amax = iq_dpp_max_f32<16>(amax);
+    sum = iq_dpp_sum_f32<16>(sum);
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
     const long long ib = i / 32, iqs = i % 32;
@@ -456,7 +450,7 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-__global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
+__global__ void __launch_bounds__(256) quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     q8_1_store(x[i], y, i);

@@ -26,20 +26,10 @@ int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_ra
 // the current device's gcnArchName, read once per device (a HIP card; "" on a CUDA card)
 const char* i8_device_gcn() {
 #if defined(__HIPCC__)
-    static std::mutex mu;
-    static char names[16][64];
-    static std::atomic<bool> done[16]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return "";
-    if (!done[dev].load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!done[dev].load(std::memory_order_relaxed)) {
-            cudaDeviceProp p{};
-            if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) std::snprintf(names[dev], sizeof(names[dev]), "%s", p.gcnArchName);
-            done[dev].store(true, std::memory_order_release);
-        }
-    }
-    return names[dev];
+    if (cudaGetDevice(&dev) != cudaSuccess) return "";
+    const IqDevProps* dp = iq_dev_props(dev);
+    return dp ? dp->gcn_arch : "";
 #else
     return "";
 #endif
@@ -55,22 +45,11 @@ I8Volta i8_volta() {
     return {};
 #else
     static const int sw = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_SM70"));
-    static std::mutex mu;
-    static I8Volta per[64];
-    static bool done[64] = {};
     int dev = 0;
-    if (!strata::kernels::i8_volta_rule_on(sw) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return {};
-    std::lock_guard<std::mutex> lk(mu);
-    if (!done[dev]) {
-        done[dev] = true;
-        int major = 0, minor = 0, sm = 0, res = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
-        if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess) { cudaGetLastError(); res = 0; }
-        per[dev] = {strata::cc_of(major, minor) == 70 && sm > 0, (size_t) sm, (size_t) res};
-    }
-    return per[dev];
+    if (!strata::kernels::i8_volta_rule_on(sw) || cudaGetDevice(&dev) != cudaSuccess) return {};
+    const IqDevProps* dp = iq_dev_props(dev);
+    if (dp == nullptr) return {};
+    return {strata::cc_of(dp->major, dp->minor) == 70 && dp->smem_sm > 0, dp->smem_sm, dp->smem_reserved};
 #endif
 }
 }  // namespace
@@ -106,11 +85,10 @@ void native_expert_i8_set_mmq_free() noexcept { g_i8_mmq_free.store(true, std::m
 bool native_expert_i8_floor_gated() noexcept {
     if (i8_switch_raw() != -1 || !g_i8_mmq_free.load(std::memory_order_relaxed)) return false;   // before any device query
 #if !defined(__HIPCC__)
-    int dev = 0, major = 0, minor = 0;
+    int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return major == 6 && minor == 0;
+    const IqDevProps* dp = iq_dev_props(dev);
+    return dp != nullptr && dp->major == 6 && dp->minor == 0;
 #else
     return false;
 #endif
@@ -125,8 +103,10 @@ int native_expert_i8_few_rows_limit() noexcept {
 #if !defined(__HIPCC__)
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess) {
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        if (const IqDevProps* dp = iq_dev_props(dev)) {
+            major = dp->major;
+            minor = dp->minor;
+        }
     }
 #endif
     return i8_fewrows_limit(text, i8_fewrows_class_default(major, minor));
@@ -156,7 +136,7 @@ namespace {
 struct I8RecArg {
     uint32_t w[kI8PutRecordMax / 4];
 };
-__global__ void i8_put_record_kernel(const I8RecArg a, uint32_t* __restrict__ dst, int nw) {
+__global__ void __launch_bounds__(128) i8_put_record_kernel(const I8RecArg a, uint32_t* __restrict__ dst, int nw) {
     for (int i = threadIdx.x; i < nw; i += blockDim.x) dst[i] = a.w[i];
 }
 }  // namespace
