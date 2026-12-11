@@ -294,20 +294,6 @@ enum class DrafterKind : uint8_t {
   DFlash2 = 3,   // DFlash2 lightweight block drafter
 };
 
-inline constexpr std::string_view drafter_name(DrafterKind kind) noexcept {
-  switch (kind) {
-    case DrafterKind::None:
-      return "None";
-    case DrafterKind::SuffixV3:
-      return "SuffixV3";
-    case DrafterKind::MTP:
-      return "MTP";
-    case DrafterKind::DFlash2:
-      return "DFlash2";
-  }
-  return "Unknown";
-}
-
 class CompositeDrafterPolicy {
  public:
   // Tree-Verify is explicitly disabled because cloning/rolling back the

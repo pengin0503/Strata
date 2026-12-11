@@ -1,6 +1,5 @@
 // Extracted from mix_main.cpp (MixRuntime initialization & LoRA loaders).
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib, bool enable_spec = false) {
-        spec_enabled = enable_spec;
         max_ctx = ((ctx_len + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
@@ -84,10 +83,7 @@
         strata::q4lite::gdn_scratch_assign(gdn_shape, alloc_n, d_gdn_scratch_buf, gdn_scratch);
 
         // Allocate QSA attention states (10 layers) and scratch
-        const bool use_kv_hybrid = kv_hybrid_enabled || []() {
-            const char* v = std::getenv("STRATA_MIX_KV_HYBRID");
-            return v && std::atoi(v) != 0;
-        }();
+        const bool use_kv_hybrid = use_kv_hybrid_res;
         const bool use_kv_cold_q4 = kv_cold_q4_enabled || []() {
             const char* v = std::getenv("STRATA_MIX_KV_COLD_Q4");
             return v && std::atoi(v) != 0;
@@ -239,11 +235,9 @@
         alloc_f(&d_h, N * kHD, "d_h");
         alloc_f(&d_hn, N * kHD, "d_hn");
         alloc_f(&d_t, N * kHcRank, "d_t");
-        alloc_f(&d_u, N * kHD, "d_u");
         alloc_f(&d_raw, N * kHc, "d_raw");
         alloc_f(&d_x, N * kD, "d_x");
         alloc_f(&d_xr, N * kD, "d_xr");
-        alloc_f(&d_xr_moe, N * kD, "d_xr_moe");
         alloc_f(&d_y, N * kD, "d_y");
         alloc_f(&d_qkv, N * 8192, "d_qkv");
         alloc_f(&d_z, N * 4096, "d_z");
