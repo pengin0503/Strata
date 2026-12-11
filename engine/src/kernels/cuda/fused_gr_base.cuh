@@ -27,27 +27,35 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 #endif
 }
-// warp_sum of 8 independent values at once, token t's total ending in every lane whose bits 4..2 spell t ((lane >> 2) & 7).  The same
-// additions as warp_sum(a[t]) in the same order (offset 16, 8, 4, 2, 1; a + b = b + a, so a lane adding its partner's value to its own gets the
-// bits the plain butterfly gets): each level only exchanges the half of the values the partner keeps, 4 + 2 + 1 + 1 + 1 shuffles instead of 40.
+__device__ __forceinline__ float warp_max(float v) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    namespace ts = strata::kernels::s26ts;
+    v = fmaxf(v, ts::xmov<16>(v)); v = fmaxf(v, ts::xmov<8>(v)); v = fmaxf(v, ts::xmov<4>(v));
+    v = fmaxf(v, ts::xmov<2>(v)); return fmaxf(v, ts::xmov<1>(v));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+#endif
+}
+template <int O = 16>
+__device__ __forceinline__ void warp_sum4(float (&p)[4]) {
+    if constexpr (O >= 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) p[i] += strata::kernels::s26ts::xmov<O>(p[i]);
+        warp_sum4<O / 2>(p);
+    }
+}
+// warp_sum of 8 independent values at once; token t's total ends in lanes with ((lane >> 2) & 7) == t (4+2+1+1+1 moves).
 __device__ __forceinline__ float warp_sum8(const float (&a)[8], int lane) {
+    namespace ts = strata::kernels::s26ts;
     const bool h4 = (lane & 16) != 0, h3 = (lane & 8) != 0, h2 = (lane & 4) != 0;
     float b[4], c[2];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float send = h4 ? a[j] : a[j + 4], keep = h4 ? a[j + 4] : a[j];
-        b[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
-    }
+    for (int j = 0; j < 4; ++j) b[j] = (h4 ? a[j + 4] : a[j]) + ts::xmov<16>(h4 ? a[j] : a[j + 4]);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const float send = h3 ? b[j] : b[j + 2], keep = h3 ? b[j + 2] : b[j];
-        c[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
-    }
-    const float send = h2 ? c[0] : c[1], keep = h2 ? c[1] : c[0];
-    float d = keep + __shfl_xor_sync(0xffffffffu, send, 4);
-    d += __shfl_xor_sync(0xffffffffu, d, 2);
-    d += __shfl_xor_sync(0xffffffffu, d, 1);
-    return d;
+    for (int j = 0; j < 2; ++j) c[j] = (h3 ? b[j + 2] : b[j]) + ts::xmov<8>(h3 ? b[j] : b[j + 2]);
+    return ts::tplain<2>((h2 ? c[1] : c[0]) + ts::xmov<4>(h2 ? c[0] : c[1]));
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -246,11 +254,7 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     if (warp >= m.T) return;
     const int c0 = (d0 / 32) * 32;
     const float xi = *reinterpret_cast<const volatile float*>(m.a[warp].mixed + c0 + lane);
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
     const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
     GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + c0 / 32;
@@ -462,17 +466,19 @@ bool gr_up_wide_on() {
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
+    int8_t v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = strata::gr_up_wide_default(false, major, minor, strata::qwen_defaults_026()) ? 2 : 1;
-        cudaGetLastError();   // drop what an attribute query on a CPU-only box leaves behind
+        v = strata::gr_up_wide_default(false, major, minor, strata::qwen_defaults_026()) ? 2 : 1;
+        cudaGetLastError();
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] == 2;
+    return v == 2;
 #endif
 }
 
@@ -591,11 +597,7 @@ gr_up75_kernel(GrMulti m) {
                 }
                 p[i] = acc;
             }
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-#pragma unroll
-                for (int i = 0; i < 4; ++i) p[i] += __shfl_xor_sync(0xffffffffu, p[i], o);
-            }
+            warp_sum4(p);
             if (lane == k) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) mine[4 * bt + i] = p[i];
@@ -700,11 +702,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
     // quantizer of gr_q8_tail (native_quantize_q8_1's: XOR-tree max and sum, d = amax / 127, roundf(x / d)).
     if (warp < T) {
         const float xi = mixed_s[warp][lane];
-        float amax = fabsf(xi), sum = xi;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
         const float d = q8_1_finite(q81_div(amax, 127.0f));
         const int8_t q = q8_1_quant(xi, d, amax);
         GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
