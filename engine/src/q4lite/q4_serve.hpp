@@ -65,9 +65,24 @@ struct ServeCfg {
 namespace serve_detail {
 
 #ifndef _MSC_VER
+inline void proto_buf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif
 inline FILE* g_out = nullptr;   // the protocol stream (a dup of the original stdout: every other printf of the process is moved to stderr in serve mode)
+inline void proto_flush() {
+    FILE* o = g_out ? g_out : stdout;
+    fflush(o);
+}
+inline void proto_buf(const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    FILE* o = g_out ? g_out : stdout;
+    fputs(buf, o);
+    fputc('\n', o);
+}
 inline void proto(const char* fmt, ...) {
     char buf[2048];
     va_list ap;
@@ -78,6 +93,16 @@ inline void proto(const char* fmt, ...) {
     fputs(buf, o);
     fputc('\n', o);
     fflush(o);
+}
+
+// Wave 19: cache env-derived serve flags once per process (no test toggles them inside a running serve process).
+inline bool dev_argmax_enabled() noexcept {
+    static const bool enabled = strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true);
+    return enabled;
+}
+inline const strata::core::PhaseSamplingState& env_phase_sampling() noexcept {
+    static const strata::core::PhaseSamplingState st = strata::core::PhaseSamplingState::from_env();
+    return st;
 }
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -419,7 +444,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
-        const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         // ---- prefix reuse
@@ -484,9 +508,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool have_stats = false;
         strata::core::PhaseSamplingState phase = (q.think_temp >= 0.0f || q.answer_temp >= 0.0f)
             ? strata::core::PhaseSamplingState::from_params(q.think_temp, q.answer_temp, q.temperature, q.think_start_id, q.think_end_id)
-            : strata::core::PhaseSamplingState::from_env();
+            : env_phase_sampling();
         if (phase.enabled) phase.init_from_prompt(tok);
-        const bool dev_greedy = strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true) &&
+        const bool dev_greedy = dev_argmax_enabled() &&
                                 !q.has_penalty() && !phase.may_sample_stochastic(q.temperature);
         int dev_next = -1;
         const char* finish = "length";
@@ -519,16 +543,17 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(tok, made, limit, sp, rng,
                                   [&](int t) {
-                                      proto("T %d", t);
+                                      proto_buf("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
                                       if (in.stop.load()) finish = "cancel";
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
+                                  [&]() { proto_flush(); if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
+                proto_flush();
                 for (int j = 0; j < 8; ++j) { spec_offered += sstats.tried[j]; spec_accepted += sstats.accepted[j]; }   // MTP windows (the default path: unchanged) ...
                 spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
                 fed = E.pos();
@@ -563,7 +588,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);
-        (void)t_req;
     }
     return 0;
 }
