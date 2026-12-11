@@ -49,7 +49,7 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
     float y = sum / (1.0f + __expf(-sum));
     if ((int) bx < qk_heads) {
         float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        sq = vk_warp_sum_f32(sq);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -64,7 +64,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
-__global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
+__global__ void __launch_bounds__(256) gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -170,8 +170,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     for (int t = 0; t < MAX_T; ++t) {
         if (!EXACT_T && t >= T) break;
         float a = acc[t];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        a = vk_warp_sum_f32(a);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -250,7 +249,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
 }
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
-__global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
+__global__ void __launch_bounds__(256) gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
                                               long long qkv_stride, int C, const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -316,10 +315,16 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 #pragma clang fp contract(off)
 #endif
     float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    amax = fmaxf(amax, vk_shfl_xor_f32<16>(amax));
+    amax = fmaxf(amax, vk_shfl_xor_f32<8>(amax));
+    amax = fmaxf(amax, vk_shfl_xor_f32<4>(amax));
+    amax = fmaxf(amax, vk_shfl_xor_f32<2>(amax));
+    amax = fmaxf(amax, vk_shfl_xor_f32<1>(amax));
+    sum += vk_shfl_xor_f32<16>(sum);
+    sum += vk_shfl_xor_f32<8>(sum);
+    sum += vk_shfl_xor_f32<4>(sum);
+    sum += vk_shfl_xor_f32<2>(sum);
+    sum += vk_shfl_xor_f32<1>(sum);
     const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit (#3948: and its division)
     const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
@@ -409,7 +414,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
         // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        sq_part = vk_warp_sum_f32(sq_part);
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
         __syncthreads();
         if (rg == 0) {
@@ -582,7 +587,7 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
         oc = y[(size_t) t * value_dim + head * S + col];
         sq_part = oc * oc;
     }
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    sq_part = vk_warp_sum_f32(sq_part);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
     __syncthreads();
     if (rg == 0) {
@@ -612,9 +617,11 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_128_kernel(const float* __r
     const int value_dim = S * h_v;
     const size_t idx = (size_t) t * value_dim + head * S + col;
     const float oc = y[idx];
-    float sq_part = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
-#pragma unroll
-    for (int o2 = 8; o2 > 0; o2 >>= 1) sq_part = __fadd_rn(sq_part, __shfl_xor_sync(0xffffffffu, sq_part, o2));
+    float sq_part = __fmaf_rn(oc, oc, vk_shfl_xor_f32<16>(__fmul_rn(oc, oc)));
+    sq_part = __fadd_rn(sq_part, vk_shfl_xor_f32<8>(sq_part));
+    sq_part = __fadd_rn(sq_part, vk_shfl_xor_f32<4>(sq_part));
+    sq_part = __fadd_rn(sq_part, vk_shfl_xor_f32<2>(sq_part));
+    sq_part = __fadd_rn(sq_part, vk_shfl_xor_f32<1>(sq_part));
     if ((col & 31) == 0) wsum[col >> 5] = sq_part;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
@@ -699,10 +706,10 @@ static int gdn_ab_fast() {
         return e != nullptr ? ((std::atoi(e) >> 1) & 1) : -1;
     }();
     if (env >= 0) return env;
-    static int per_dev[64];   // 0 unknown, else bit + 1
 #if defined(__HIPCC__)
     return 0;
 #else
+    static int per_dev[64];   // 0 unknown, else bit + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (!per_dev[dev]) {
