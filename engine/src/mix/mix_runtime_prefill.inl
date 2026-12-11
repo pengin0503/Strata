@@ -83,11 +83,24 @@
         float *p_lora_z = nullptr;
         uint16_t *p_lora_z16 = nullptr;
 
+        static const bool use_pf_combine = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
+            return v && std::atoi(v) != 0;
+        }();
+        static const bool use_pf_async_ple = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
+            return v && std::atoi(v) != 0;
+        }();
+        static const bool use_pf_gpu_route_plan = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+
         af(&p_emb, C * kD, "pf emb"); af(&p_h, C * kHD, "pf h"); af(&p_hn, C * kHD, "pf hn");
         af(&p_t, C * kHcRank, "pf t"); af(&p_u, C * kHD, "pf u"); af(&p_raw, C * kHc, "pf raw");
         af(&p_x, C * kD, "pf x"); af(&p_xr, C * kD, "pf xr"); af(&p_y, C * kD, "pf y");
         af(&p_qkv, C * 8192, "pf qkv"); af(&p_z, C * 4096, "pf z"); af(&p_a, C * 32, "pf a"); af(&p_b, C * 32, "pf b");
-        af(&p_mout, C * 4096, "pf mout"); af(&p_mrot, C * 4096, "pf mrot");
+        af(&p_mout, C * 4096, "pf mout"); if (!use_pf_fuse) af(&p_mrot, C * 4096, "pf mrot");
         af(&p_k, C * 512, "pf k"); af(&p_v, C * 512, "pf v"); af(&p_ix, C * 640, "pf ix");
         auto align8 = [](size_t x) -> size_t { return (x + 7u) & ~size_t(7u); };
         const size_t moe_meta_max_bytes =
@@ -100,11 +113,11 @@
         check_hip(hipMalloc(&p_moe_meta, moe_meta_max_bytes), "pf moe_meta");
         af(&p_shg, C * kIShared, "pf shg"); af(&p_shu, C * kIShared, "pf shu");
         af(&p_sha, C * kIShared, "pf sha"); af(&p_shar, C * kIShared, "pf shar"); af(&p_shy, C * kD, "pf shy");
-        af(&p_moe_in, C * kTopK * kD, "pf moe_in");
+        if (!use_pf_fuse) af(&p_moe_in, C * kTopK * kD, "pf moe_in");
         af(&p_gu, C * kTopK * 2 * kIMoe, "pf gu");
-        af(&p_hrot, C * kTopK * kIMoe, "pf hrot");
+        if (!use_pf_fuse) af(&p_hrot, C * kTopK * kIMoe, "pf hrot");
         af(&p_dn_out, C * kTopK * kD, "pf dn_out");
-        af(&p_moe_out, C * kD, "pf moe_out");
+        if (!use_pf_combine) af(&p_moe_out, C * kD, "pf moe_out");
         if (has_ple) {
             af(&p_ple_emb, C * kPleDim, "pf ple_emb");
             af(&p_ple_key, C * kHD, "pf ple_key"); af(&p_ple_kn, C * kHD, "pf ple_kn");
@@ -125,18 +138,6 @@
         check_hip(hipMalloc(&p_attn_sc_buf, strata::q4lite::attn_scratch_bytes(attn_shape, Cmax, max_ctx)), "pf attn_sc");
         strata::q4lite::attn_scratch_assign(attn_shape, Cmax, max_ctx, p_attn_sc_buf, pf_attn_sc);
 
-        static const bool use_pf_combine = []() {
-            const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
-            return v && std::atoi(v) != 0;
-        }();
-        static const bool use_pf_async_ple = []() {
-            const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
-            return v && std::atoi(v) != 0;
-        }();
-        static const bool use_pf_gpu_route_plan = []() {
-            const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
-            return v && v[0] == '1' && v[1] == '\0';
-        }();
         if (use_pf_gpu_route_plan) {
             check_hip(hipMalloc(&p_gpu_route_plan, static_cast<size_t>(4 * kNExp + 3) * sizeof(int32_t)), "pf gpu_route_plan");
         }
@@ -150,8 +151,10 @@
 
         uint32_t* h_route_d2h_p = nullptr;
         uint8_t* h_moe_meta_p = nullptr;
-        check_hip(hipHostMalloc(&h_route_d2h_p, 2 * C * kTopK * sizeof(uint32_t)), "pf h_route_d2h");
-        check_hip(hipHostMalloc(&h_moe_meta_p, moe_meta_max_bytes), "pf h_moe_meta");
+        if (!use_pf_gpu_route_plan) {
+            check_hip(hipHostMalloc(&h_route_d2h_p, 2 * C * kTopK * sizeof(uint32_t)), "pf h_route_d2h");
+            check_hip(hipHostMalloc(&h_moe_meta_p, moe_meta_max_bytes), "pf h_moe_meta");
+        }
         std::vector<uint32_t> h_ple_rows_buf[2];
         h_ple_rows_buf[0].resize(C * 16);
         if (use_pf_async_ple) h_ple_rows_buf[1].resize(C * 16);
@@ -308,7 +311,7 @@
             int* const p_ridx = reinterpret_cast<int*>(p_route_d2h);
             float* const p_rw = reinterpret_cast<float*>(p_route_d2h + M_slots);
             int32_t* const h_ridx_p = reinterpret_cast<int32_t*>(h_route_d2h_p);
-            float* const h_rw_p = reinterpret_cast<float*>(h_route_d2h_p + M_slots);
+            float* const h_rw_p = h_route_d2h_p ? reinterpret_cast<float*>(h_route_d2h_p + M_slots) : nullptr;
 
             for (int il = 0; il < kLayers; ++il) {
                 const auto& L = model.layers()[il];
