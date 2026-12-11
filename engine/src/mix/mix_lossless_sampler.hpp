@@ -270,10 +270,11 @@ public:
     }
 
     static std::vector<TokenCandidate> compute_candidates(
-        const std::vector<float>& raw_logits,
+        const float* raw_logits_data,
+        size_t vocab_size,
         const std::vector<int32_t>& history,
         const SamplerConfig& config) {
-        if (raw_logits.empty()) {
+        if (!raw_logits_data || vocab_size == 0) {
             throw std::invalid_argument("raw_logits must not be empty");
         }
 
@@ -286,10 +287,9 @@ public:
             config.dry_base > 0.0f;
 
         thread_local std::vector<float> logits_copy;
-        const float* logits_ptr = raw_logits.data();
-        const size_t vocab_size = raw_logits.size();
+        const float* logits_ptr = raw_logits_data;
         if (need_repeat || need_dry) {
-            logits_copy.assign(raw_logits.begin(), raw_logits.end());
+            logits_copy.assign(raw_logits_data, raw_logits_data + vocab_size);
             if (need_repeat) {
                 apply_repeat_penalty(logits_copy, history, config.repeat_penalty, config.repeat_last_n);
             }
@@ -487,6 +487,13 @@ public:
         return candidates;
     }
 
+    static std::vector<TokenCandidate> compute_candidates(
+        const std::vector<float>& raw_logits,
+        const std::vector<int32_t>& history,
+        const SamplerConfig& config) {
+        return compute_candidates(raw_logits.data(), raw_logits.size(), history, config);
+    }
+
     static std::vector<float> compute_dense_probs(
         const std::vector<float>& raw_logits,
         const std::vector<int32_t>& history,
@@ -580,7 +587,8 @@ public:
         if (target_p.size() != draft_q.size() || target_p.empty()) {
             throw std::invalid_argument("target_p and draft_q must have equal non-zero size");
         }
-        std::vector<double> residual(target_p.size(), 0.0);
+        thread_local std::vector<double> residual;
+        residual.assign(target_p.size(), 0.0);
         double sum = 0.0;
         for (size_t i = 0; i < target_p.size(); ++i) {
             const double tp = (std::isfinite(target_p[i]) && target_p[i] > 0.0f)
