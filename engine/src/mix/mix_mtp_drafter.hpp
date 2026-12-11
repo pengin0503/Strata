@@ -72,11 +72,15 @@ struct MixMtpDrafter {
     const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
     const uint16_t *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
 
-    // 256 routed experts (Section 4 of MTP.strata)
+    // 256 routed experts (Section 4 of MTP.strata; Wave 22: optional pinned DDR5 RAM tier)
     uint8_t* sec4 = nullptr;
+    uint8_t* h_sec4_ram_pinned = nullptr;
+    const uint8_t* sec4_dev_base = nullptr;
     strata::q4lite::ExpertDesc* d_experts = nullptr;
     const uint8_t** slab_tab = nullptr;
     size_t expert_bytes = 0;
+    size_t expert_ram_bytes = 0;
+    int expert_ram_count = 0;
 
     // Scratch & KV arena
     void* arena = nullptr;
@@ -256,6 +260,8 @@ struct MixMtpDrafter {
         w_bytes = f32_tot + bf16_tot;
 
         // 3. Section 4 experts (repack with fp16 S_xd = 1.0 prefix, identical to Q4Mtp::load)
+        // Wave 22: Optional / auto-budgeted cold MTP MoE expert DDR5 RAM tiering via slab_tab
+        // (zero kernel changes, 0 B SSD writes; default off to preserve --baseline/--tuned).
         {
             const uint64_t tot = f.section_bytes(4), base = f.section_offset(4);
             const size_t sx = static_cast<size_t>(c.I_moe) * 2;
@@ -266,8 +272,7 @@ struct MixMtpDrafter {
                 if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
             }
             std::vector<strata::q4lite::ExpertDesc> desc(c.n_exp);
-            std::vector<size_t> offs(c.n_exp);
-            size_t cur = 0;
+            size_t total_packed = 0;
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
                 const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
@@ -276,24 +281,112 @@ struct MixMtpDrafter {
                 d.dn_code = en.dn_code_id;
                 d.dn_off = static_cast<int>(sx + en.dn_offset);
                 d.body_bytes = static_cast<int>((sx + en.dn_offset + dn_b + 255) / 256 * 256);
-                d.off = cur;
-                offs[e] = cur;
-                cur += static_cast<size_t>(d.body_bytes);
+                total_packed += static_cast<size_t>(d.body_bytes);
                 desc[e] = d;
             }
-            std::vector<uint8_t> packed(cur, 0);
+
+            // Decide how many hot experts stay in VRAM vs cold experts tiered to pinned DDR5 RAM.
+            int vram_keep = c.n_exp;
+            if (const char* env_tier = std::getenv("STRATA_MIX_MTP_EXPERT_RAM_TIER")) {
+                if (std::strcmp(env_tier, "0") == 0 || std::strcmp(env_tier, "off") == 0 ||
+                    std::strcmp(env_tier, "false") == 0) {
+                    vram_keep = c.n_exp;
+                } else if (std::strcmp(env_tier, "auto") == 0) {
+                    size_t free_b = 0, total_b = 0;
+                    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+                        size_t reserve_mib = 1024;
+                        if (const char* env_res = std::getenv("STRATA_MIX_MTP_EXPERT_VRAM_RESERVE_MIB")) {
+                            const long r = std::strtol(env_res, nullptr, 10);
+                            if (r >= 0 && r <= 16384) reserve_mib = static_cast<size_t>(r);
+                        }
+                        const size_t reserve_b = reserve_mib << 20;
+                        if (free_b < reserve_b + total_packed) {
+                            const size_t budget = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+                            size_t used = 0;
+                            vram_keep = 0;
+                            for (int e = 0; e < c.n_exp; ++e) {
+                                const size_t eb = static_cast<size_t>(desc[e].body_bytes);
+                                if (used + eb > budget) break;
+                                used += eb;
+                                ++vram_keep;
+                            }
+                        }
+                    }
+                } else if (std::strcmp(env_tier, "1") == 0 || std::strcmp(env_tier, "on") == 0 ||
+                           std::strcmp(env_tier, "true") == 0 || std::strcmp(env_tier, "all") == 0) {
+                    vram_keep = 0;
+                    if (const char* env_keep = std::getenv("STRATA_MIX_MTP_EXPERT_VRAM_COUNT")) {
+                        char* endp = nullptr;
+                        const long k = std::strtol(env_keep, &endp, 10);
+                        if (endp != env_keep) {
+                            vram_keep = static_cast<int>(std::max<long>(0, std::min<long>(k, c.n_exp)));
+                        }
+                    }
+                } else {
+                    char* endp = nullptr;
+                    const long offload = std::strtol(env_tier, &endp, 10);
+                    if (endp != env_tier && offload > 0) {
+                        const int off_clamped = static_cast<int>(std::min<long>(offload, c.n_exp));
+                        vram_keep = c.n_exp - off_clamped;
+                    }
+                }
+            }
+
+            std::vector<uint8_t> in_vram(static_cast<size_t>(c.n_exp), 1);
+            std::vector<size_t> pool_offs(static_cast<size_t>(c.n_exp), 0);
+            size_t vram_cur = 0, ram_cur = 0;
+            for (int e = 0; e < c.n_exp; ++e) {
+                const size_t eb = static_cast<size_t>(desc[e].body_bytes);
+                if (e < vram_keep) {
+                    in_vram[e] = 1;
+                    pool_offs[e] = vram_cur;
+                    desc[e].off = vram_cur;
+                    vram_cur += eb;
+                } else {
+                    in_vram[e] = 0;
+                    pool_offs[e] = ram_cur;
+                    desc[e].off = ram_cur;
+                    ram_cur += eb;
+                }
+            }
+
+            const uint8_t* d_sec4_ram = nullptr;
+            if (ram_cur > 0) {
+                check(hipHostMalloc(&h_sec4_ram_pinned, ram_cur, hipHostMallocMapped), "mtp sec4 ram pinned");
+                std::memset(h_sec4_ram_pinned, 0, ram_cur);
+                void* d_ram_ptr = nullptr;
+                check(hipHostGetDevicePointer(&d_ram_ptr, h_sec4_ram_pinned, 0), "mtp sec4 ram devptr");
+                d_sec4_ram = static_cast<const uint8_t*>(d_ram_ptr);
+            }
+
+            std::vector<uint8_t> packed_vram(vram_cur, 0);
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
-                uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + offs[e]);
+                uint8_t* dst = in_vram[e] ? (packed_vram.data() + pool_offs[e]) : (h_sec4_ram_pinned + pool_offs[e]);
+                uint16_t* sxd = reinterpret_cast<uint16_t*>(dst);
                 for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;  // fp16 1.0
                 const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
-                std::memcpy(packed.data() + offs[e] + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
+                std::memcpy(dst + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
             }
-            check(hipMalloc(&sec4, cur), "mtp sec4");
-            check(hipMemcpy(sec4, packed.data(), cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
-            expert_bytes = cur;
+
+            if (vram_cur > 0) {
+                check(hipMalloc(&sec4, vram_cur), "mtp sec4");
+                check(hipMemcpy(sec4, packed_vram.data(), vram_cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
+            }
+            sec4_dev_base = sec4 ? sec4 : d_sec4_ram;
+            expert_bytes = vram_cur;
+            expert_ram_bytes = ram_cur;
+            expert_ram_count = c.n_exp - vram_keep;
+            if (expert_ram_count > 0) {
+                std::fprintf(stderr,
+                             "MTP expert RAM tier: %d/%d cold experts in pinned DDR5 RAM (%.1f MiB RAM, %.1f MiB VRAM, 0 B SSD)\n",
+                             expert_ram_count, c.n_exp, ram_cur / 1048576.0, vram_cur / 1048576.0);
+            }
+
             std::vector<const uint8_t*> slabs(c.n_exp);
-            for (int e = 0; e < c.n_exp; ++e) slabs[e] = sec4 + desc[e].off;
+            for (int e = 0; e < c.n_exp; ++e) {
+                slabs[e] = in_vram[e] ? (sec4 + pool_offs[e]) : (d_sec4_ram + pool_offs[e]);
+            }
             check(hipMalloc(&d_experts, desc.size() * sizeof(strata::q4lite::ExpertDesc)), "mtp d_experts");
             check(hipMemcpy(d_experts, desc.data(), desc.size() * sizeof(strata::q4lite::ExpertDesc), hipMemcpyHostToDevice), "mtp d_experts h2d");
             check(hipMalloc(&slab_tab, slabs.size() * sizeof(void*)), "mtp slab_tab");
@@ -323,7 +416,15 @@ struct MixMtpDrafter {
             &d_lg
         };
         const size_t asc_b = al(strata::q4lite::attn_scratch_bytes(as, kMaxN, max_ctx));
-        const bool mtp_kv_ram = kv_hybrid && (max_ctx >= 262144);
+        int mtp_kv_ram_min_ctx = 65536;
+        if (const char* env_kv_min = std::getenv("STRATA_MIX_MTP_KV_RAM_MIN_CTX")) {
+            char* endp = nullptr;
+            const long v = std::strtol(env_kv_min, &endp, 10);
+            if (endp != env_kv_min && v >= 0 && v <= (1L << 24)) {
+                mtp_kv_ram_min_ctx = static_cast<int>(v);
+            }
+        }
+        const bool mtp_kv_ram = kv_hybrid && (max_ctx >= mtp_kv_ram_min_ctx);
         const size_t ast_b = al(mtp_kv_ram ? strata::q4lite::attn_state_bytes_ext(as, max_ctx)
                                            : strata::q4lite::attn_state_bytes(as, max_ctx));
         const size_t win_b = al(strata::q4lite::attn_win_dev_bytes(as));
@@ -558,14 +659,15 @@ struct MixMtpDrafter {
         strata::kernels::mix_bf16_gemv_batch_f32(sh_gate, d_x, d_sg, n, 1, kD, stream);
 
         strata::q4lite::gpu::fwht128(d_x, d_xr, n, kD, stream);
+        const uint8_t* moe_base = sec4_dev_base ? sec4_dev_base : sec4;
         if (use_fused_moe && n == 1 && d_moe_ctr &&
             strata::q4lite::gpu::moe_experts_fused_ok(kTopK, kD, kIMoe)) {
             strata::q4lite::gpu::moe_experts_fused(
-                sec4, d_experts, 0, d_ridx, kTopK, kD, kIMoe, d_xr, 0.0f, false, d_gu, d_ye, d_moe_ctr, slab_tab, stream);
+                moe_base, d_experts, 0, d_ridx, kTopK, kD, kIMoe, d_xr, 0.0f, false, d_gu, d_ye, d_moe_ctr, slab_tab, stream);
         } else {
-            strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
-            strata::q4lite::gpu::moe_act(sec4, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
-            strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
+            strata::q4lite::gpu::moe_gu(moe_base, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
+            strata::q4lite::gpu::moe_act(moe_base, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
+            strata::q4lite::gpu::moe_dn(moe_base, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
         }
         strata::q4lite::gpu::moe_merge_inject(d_ye, d_rw, d_shy, d_sg, d_raw, n, kTopK, kD, kHc, d_Rm, stream);
 
@@ -762,6 +864,7 @@ struct MixMtpDrafter {
     }
 
     double total_mib() const { return (w_bytes + expert_bytes + arena_bytes + q4_lm_bytes) / 1048576.0; }
+    double expert_ram_mib() const { return expert_ram_bytes / 1048576.0; }
 
     ~MixMtpDrafter() {
         if (emb_h2d_inflight && stream) {
@@ -783,6 +886,7 @@ struct MixMtpDrafter {
         if (h_embed_pinned) (void)hipHostFree(h_embed_pinned);
         if (h_arg_pinned) (void)hipHostFree(h_arg_pinned);
         if (h_mtp_kv_pinned) (void)hipHostFree(h_mtp_kv_pinned);
+        if (h_sec4_ram_pinned) (void)hipHostFree(h_sec4_ram_pinned);
     }
 };
 
