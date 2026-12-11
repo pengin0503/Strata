@@ -420,6 +420,7 @@ export function Dialog({ open, title, onClose, children, actions, headerActions,
         if (!open)
             return;
         const close = (e: KeyboardEvent) => {
+            if (e.isComposing || e.keyCode === 229) return;
             if (e.key === 'Escape' && !e.defaultPrevented && isTopSurface(ref.current)) {
                 e.preventDefault();
                 e.stopImmediatePropagation();

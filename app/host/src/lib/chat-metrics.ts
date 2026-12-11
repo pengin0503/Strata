@@ -11,13 +11,13 @@ export function chatMetrics(session:Session|null, monitor:MonitorState|null, con
   const active=!remote&&!!session&&!!monitor&&(monitor.context?.sessionId===session.id||(working&&['reading','thinking','generating'].includes(monitor.phase)));
   // One source: what the context held after the last reply (the engine's own count for that request); the monitor's live figure only while a reply streams.
   const finished=latest?(latest.contextUsed??latest.inputTokens!+(latest.tokens??0)):null;
-  const liveUsed=active&&Number.isFinite(monitor!.context.usedTokens)&&monitor!.context.usedTokens>0?monitor!.context.usedTokens:null;
+  const liveUsed=active&&Number.isFinite(monitor!.context?.usedTokens)&&monitor!.context!.usedTokens>0?monitor!.context!.usedTokens:null;
   const live=replies.some(m=>m.streaming)||(active&&['reading','thinking','generating'].includes(monitor!.phase));
   // While a turn runs, its own figure comes first: the host reports what the context holds after each model request of the turn. The engine's live
   // figure belongs to the request in flight (a small one between two tools read as 1%), and `finished` to an earlier reply.
   const turnUsed=replies.find(m=>m.streaming&&Number.isFinite(m.contextUsed)&&m.contextUsed!>0)?.contextUsed??null;
   const used=live?(turnUsed??liveUsed??finished):(finished??liveUsed);
-  const max=remote?(replies.at(-1)?.contextMax||null):configuredContext??(active?monitor!.context.maxTokens:latest?.contextMax??null);
+  const max=remote?(replies.at(-1)?.contextMax||null):configuredContext??(active?(monitor!.context?.maxTokens??null):latest?.contextMax??null);
   const streaming=replies.find(m=>m.streaming);
   // Answer speed: everything the model generated over its decode time. While a reply streams it is that reply's; after it, the LAST reply's own
   // (never an older reply's number under the words "last reply").
@@ -34,9 +34,9 @@ export function chatMetrics(session:Session|null, monitor:MonitorState|null, con
     thinkMs:replies.reduce((n,m)=>n+(m.reasoningMs??(m.streaming&&m.reasoningStartedAt?Math.max(0,now-m.reasoningStartedAt):0)),0),
     toolMs:replies.reduce((n,m)=>n+(m.tools??[]).reduce((v,t)=>v+(t.durationMs??0),0),0),
     ttft:ttfts.length?ttfts.reduce((n,v)=>n+v,0)/ttfts.length:null,
-    used,max,pct:used!==null&&max?Math.min(100,100*used/max):null,
+    used,max,pct:used!==null&&Number.isFinite(used)&&typeof max==='number'&&Number.isFinite(max)&&max>0?Math.max(0,Math.min(100,100*used/max)):null,
     turns:messages.filter(m=>m.role==='user').length,
     steps:messages.reduce((n,m)=>n+(m.tools?.length??0),0)};
 }
-export const compactTokens=(n:number|null)=>n===null?'—':new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(n);
-export function elapsed(ms:number){if(ms<1000)return `${Math.round(ms)} ms`;const sec=Math.round(ms/1000);return sec<60?`${sec}s`:`${Math.floor(sec/60)}m ${sec%60}s`;}
+export const compactTokens=(n:number|null)=>n===null||!Number.isFinite(n)?'—':new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(n);
+export function elapsed(ms:number){if(!Number.isFinite(ms)||ms<0)return '—';if(ms<1000)return `${Math.round(ms)} ms`;const sec=Math.round(ms/1000);return sec<60?`${sec}s`:`${Math.floor(sec/60)}m ${sec%60}s`;}
