@@ -141,18 +141,38 @@ function normalizeTelemetry(sample) {
       ? sample.tMemC
       : sample.T_mem !== undefined
         ? sample.T_mem
-        : sample.memTempC;
+        : sample.memTempC !== undefined
+          ? sample.memTempC
+          : sample.t_mem_c;
 
   const tJunctionC =
     sample.tJunctionC !== undefined
       ? sample.tJunctionC
       : sample.T_junction !== undefined
         ? sample.T_junction
-        : sample.junctionTempC;
+        : sample.junctionTempC !== undefined
+          ? sample.junctionTempC
+          : sample.t_junction_c !== undefined
+            ? sample.t_junction_c
+            : sample.t_junc_c;
 
-  const gpuPowerW = sample.gpuPowerW;
+  const gpuPowerW =
+    sample.gpuPowerW !== undefined
+      ? sample.gpuPowerW
+      : sample.powerW !== undefined
+        ? sample.powerW
+        : sample.power_w !== undefined
+          ? sample.power_w
+          : sample.tbp_watts;
   const cpuPowerW = sample.cpuPowerW === undefined ? 0 : sample.cpuPowerW;
-  const tokPerSec = sample.tokPerSec === undefined ? 0 : sample.tokPerSec;
+  const tokPerSec =
+    sample.tokPerSec !== undefined
+      ? sample.tokPerSec
+      : sample.tokensPerSec !== undefined
+        ? sample.tokensPerSec
+        : sample.decodeTokS !== undefined
+          ? sample.decodeTokS
+          : 0;
   const timestampMs =
     sample.timestampMs === undefined ? null : sample.timestampMs;
 

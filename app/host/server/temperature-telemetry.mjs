@@ -13,10 +13,10 @@ import { readFile, readdir } from 'node:fs/promises';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
-import { createPowerShellLoop, endWithHost } from './windows-poll.mjs';
+import { createPowerShellLoop, endWithHost, untrackWithHost } from './windows-poll.mjs';
 import { stateRoot } from './platform-paths.mjs';
 
-const CPU_SENSORS = new Set(['coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'cpu-thermal']);
+const CPU_SENSORS = new Set(['coretemp', 'k10temp', 'zenpower', 'zenpower3', 'cpu_thermal', 'cpu-thermal']);
 const DISK_SENSORS = new Set(['nvme', 'drivetemp']);
 const plausible = c => Number.isFinite(c) && c > 0 && c < 150;
 
@@ -42,7 +42,9 @@ export async function readLinuxTemperatures({ base = '/sys/class/hwmon', read = 
       if (!CPU_SENSORS.has(name) && !DISK_SENSORS.has(name)) continue;
       const files = (await list(`${base}/${folder}`)).filter(f => /^temp\d+_input$/.test(f));
       const temps = [];
-      for (const file of files) temps.push(Number(String(await read(`${base}/${folder}/${file}`, 'utf8')).trim()));
+      for (const file of files) {
+        try { temps.push(Number(String(await read(`${base}/${folder}/${file}`, 'utf8')).trim())); } catch { /* skip unreadable channel */ }
+      }
       entries.push({ name, temps });
     } catch { /* a sensor that disappears is skipped */ }
   }
@@ -154,7 +156,7 @@ let linuxCache = { at: 0, value: { cpuTempC: null, ssdTempC: null } };
 /** The temperatures this PC can give now: { cpuTempC, ssdTempC } (null where unreadable). Cheap to call every few seconds. */
 export async function readTemperatures({ platform = process.platform, now = Date.now } = {}) {
   if (platform === 'linux') {
-    if (now() - linuxCache.at > 10_000) linuxCache = { at: now(), value: await readLinuxTemperatures() };
+    if (linuxCache.at === 0 || now() - linuxCache.at > 10_000) linuxCache = { at: now(), value: await readLinuxTemperatures() };
     return linuxCache.value;
   }
   if (platform === 'win32') {
@@ -166,5 +168,5 @@ export async function readTemperatures({ platform = process.platform, now = Date
 
 /** Ends the Windows drive-temperature loop (the Monitor has not been open for a while); the next read starts it again. */
 export function stopTemperatures() {
-  if (windowsReader) { windowsReader.stop(); windowsReader = null; }
+  if (windowsReader) { windowsReader.stop(); untrackWithHost(windowsReader); windowsReader = null; }
 }

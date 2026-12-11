@@ -7,7 +7,7 @@ import { availableMemoryGb } from './hardware.mjs';
 import { probe } from './util.mjs';
 
 export function cpuUtilization(previous, current, ids) {
-  if (!previous || !ids.length) return null;
+  if (!Array.isArray(previous) || !Array.isArray(current) || !Array.isArray(ids) || !ids.length) return null;
   let total=0,idle=0;
   for (const id of ids) {
     const before=previous[id]?.times,after=current[id]?.times;
@@ -21,16 +21,18 @@ export function cpuUtilization(previous, current, ids) {
 
 export function diskRate(previous, current, time) {
   const elapsed=previous?((current?.at??time)-(previous.counters?.at??previous.time))/1000:0;
-  if(elapsed<=0||!current||!previous?.counters)return {readMbs:null,writeMbs:null};
+  if(!Number.isFinite(elapsed)||elapsed<=0||!current||!previous?.counters)return {readMbs:null,writeMbs:null};
   const read=current.read-previous.counters.read,write=current.write-previous.counters.write;
-  return {readMbs:read>=0?read/1024**2/elapsed:null,writeMbs:write>=0?write/1024**2/elapsed:null};
+  return {readMbs:Number.isFinite(read)&&read>=0?read/1024**2/elapsed:null,writeMbs:Number.isFinite(write)&&write>=0?write/1024**2/elapsed:null};
 }
 
 export function parseLinuxDiskCounters(raw, devices) {
+  if(typeof raw!=='string'||!Array.isArray(devices)||!devices.length)return null;
+  const deviceSet=new Set(devices);
   let read=0,write=0,found=false;
   for(const line of raw.trim().split('\n')) {
     const fields=line.trim().split(/\s+/);
-    if(!devices.includes(fields[2])||fields.length<14)continue;
+    if(!deviceSet.has(fields[2])||fields.length<14)continue;
     const reads=Number(fields[5]),writes=Number(fields[9]);
     if(!Number.isFinite(reads)||!Number.isFinite(writes))continue;
     read+=reads*512; write+=writes*512; found=true;
@@ -39,6 +41,7 @@ export function parseLinuxDiskCounters(raw, devices) {
 }
 
 export function parseMacDiskCounters(raw) {
+  if(typeof raw!=='string')return null;
   const reads=[...raw.matchAll(/"Bytes \(Read\)"\s*=\s*(\d+)/g)],writes=[...raw.matchAll(/"Bytes \(Write\)"\s*=\s*(\d+)/g)];
   return reads.length&&writes.length?{read:reads.reduce((n,m)=>n+Number(m[1]),0),write:writes.reduce((n,m)=>n+Number(m[1]),0)}:null;
 }
@@ -50,15 +53,16 @@ export function parseWindowsDiskLine(line) {
 
 /** The disk counters, read by one long-lived PowerShell (windows-poll.mjs; #3939). */
 export function createWindowsDiskReader({ spawnFn=spawn, intervalSec=4, maxStarts=3, now=Date.now }={}) {
+  const safeInterval=Number.isFinite(intervalSec)&&intervalSec>0?intervalSec:4;
   let latest=null;
-  const script=`while($true){$d=Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'";if($d){[Console]::Out.WriteLine(([string]$d.DiskReadBytesPersec)+' '+([string]$d.DiskWriteBytesPersec));[Console]::Out.Flush()};Start-Sleep -Seconds ${intervalSec}}`;
+  const script=`while($true){$d=Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'";if($d){[Console]::Out.WriteLine(([string]$d.DiskReadBytesPersec)+' '+([string]$d.DiskWriteBytesPersec));[Console]::Out.Flush()};Start-Sleep -Seconds ${safeInterval}}`;
   const loop=createPowerShellLoop({script,spawnFn,maxStarts,onLine:line=>{
     const parsed=parseWindowsDiskLine(line);
     if(parsed)latest={...parsed,at:now()};
     return !!parsed;
   }});
   return {
-    read() { loop.start(); return latest&&now()-latest.at<5*intervalSec*1000?latest:null; },
+    read() { loop.start(); return latest&&now()-latest.at<5*safeInterval*1000?latest:null; },
     stop() { loop.stop(); },
     get starts() { return loop.starts; },
   };
@@ -99,7 +103,8 @@ export function createSystemSampler() {
   return async (processors, { windowsPoll = true } = {}) => {
     const current=os.cpus(),time=Date.now();
     const cpuLoad=cpuUtilization(previousCpu,current,current.map((_,i)=>i));
-    const cpus=processors.map(p=>({id:p.id,utilizationPct:cpuUtilization(previousCpu,current,p.logicalIds??(processors.length===1?current.map((_,i)=>i):[]))}));
+    const procList=Array.isArray(processors)?processors:[];
+    const cpus=procList.map(p=>({id:p.id,utilizationPct:cpuUtilization(previousCpu,current,p.logicalIds??(procList.length===1?current.map((_,i)=>i):[]))}));
     previousCpu=current;
     const [available,counters]=await Promise.all([availableMemoryGb(process.platform),disks({ windowsPoll })]);
     let rate=lastRate;

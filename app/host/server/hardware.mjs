@@ -91,7 +91,7 @@ export async function detect({ force = false } = {}) {
       totalGb: round(totalGb, 1),
       freeGb: round(freeGb, 1),
       usedGb: round(totalGb - freeGb, 1),
-      pressure: freeGb / totalGb > 0.35 ? 'low' : freeGb / totalGb > 0.18 ? 'medium' : 'high',
+      pressure: totalGb > 0 && freeGb / totalGb > 0.35 ? 'low' : totalGb > 0 && freeGb / totalGb > 0.18 ? 'medium' : 'high',
     },
     disk: {
       path: MODELS_DIR,
@@ -250,9 +250,30 @@ async function detectGpus(platform, totalGb) {
     }
     for (const gpu of drm) {
       const existing = gpu.busId ? byBus.get(gpu.busId) : null;
-      if (existing) existing.sensorPath = gpu.sensorPath;
-      else gpus.push(gpu);
+      if (existing) {
+        existing.sensorPath = gpu.sensorPath;
+        continue;
+      }
+      if (gpu.vendor === 'amd' && gpu.sensorPath) {
+        try {
+          const devId = (await readFile(`${gpu.sensorPath}/device`, 'utf8')).trim().toLowerCase();
+          if (devId) gpu.deviceId = devId;
+          if (devId === '0x747e') gpu.arch = 'gfx1101';
+        } catch {}
+      }
+      gpus.push(gpu);
     }
+    // Tag AMD integrated GPUs (e.g. Ryzen 7 9700X Raphael/Granite Ridge iGPU <= 4 GB) as unified
+    // when a discrete GPU (>= 8 GB or PCI 0x747e) is present, and order discrete GPUs first.
+    const hasDiscrete = gpus.some((g) => !g.unified && (g.vramGb >= 8 || g.deviceId === '0x747e'));
+    if (hasDiscrete) {
+      for (const g of gpus) {
+        if (g.vendor === 'amd' && g.deviceId !== '0x747e' && g.vramGb <= 4) {
+          g.unified = true;
+        }
+      }
+    }
+    gpus.sort((a, b) => Number(Boolean(a.unified)) - Number(Boolean(b.unified)) || (b.vramGb ?? 0) - (a.vramGb ?? 0));
   }
   if (platform === 'win32') {
     const raw = await probe('powershell.exe', [...PS_BASE_ARGS, PS_GPU_SCRIPT]);
