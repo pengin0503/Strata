@@ -181,11 +181,13 @@ __device__ __forceinline__ void conv_body(float* part, int bx, int by, const flo
         win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    const float4 wv = reinterpret_cast<const float4*>(w)[c];
+    const float sum = v0 * wv.x + v1 * wv.y + v2 * wv.z + x * wv.w;
     float y = sum / (1.0f + __expf(-sum));
-    float sq = y * y;
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
-    if ((vtid & 31) == 0) part[vtid >> 5] = sq;
+    if (bx < qk_heads) {
+        const float sq = warp_sum(y * y);
+        if ((vtid & 31) == 0) part[vtid >> 5] = sq;
+    }
     __syncthreads();
     if (bx < qk_heads) {
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -228,9 +230,7 @@ __device__ __forceinline__ void ab_body(int bx, const float* __restrict__ x, con
     }
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
-        float a = acc[t];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        const float a = warp_sum(acc[t]);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -250,11 +250,8 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
@@ -329,13 +326,12 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
             sh.red_o[rg][col] = o;
         }
         __syncthreads();
-        float oc = 0.0f, sq_part = 0.0f;
+        float oc = 0.0f;
         if (rg0 == 0) {
             oc = (sh.red_o[0][col] + sh.red_o[1][col] + sh.red_o[2][col] + sh.red_o[3][col]) * rsqrtf((float) S);
-            sq_part = oc * oc;
+            const float sq_part = warp_sum(oc * oc);
+            if ((col & 31) == 0) sh.wsum[col >> 5] = sq_part;
         }
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-        if (rg0 == 0 && (col & 31) == 0) sh.wsum[col >> 5] = sq_part;
         __syncthreads();
         if (rg0 == 0) {
             const float ss = sh.wsum[0] + sh.wsum[1] + sh.wsum[2] + sh.wsum[3];
@@ -377,7 +373,6 @@ __device__ __forceinline__ void phase_wait(unsigned* done, unsigned items, unsig
         }
     }
     __syncthreads();
-    __threadfence();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 }
 
@@ -537,49 +532,13 @@ void launch(const MkGdnArgs& a, cudaStream_t s) {
 
 #endif  // __HIP_PLATFORM_AMD__ && !STRATA_HIP_GFX906
 
-template <int NCOLS>
-__global__ void __launch_bounds__(256) q80_mapped_kernel(const Q80Block* w, MkMat m, const Q81Block* x, float* y,
-                                                         int n_in, int n_out) {
-    gemv_q80_body<NCOLS, true>(w, x, y, n_in, n_out, (int) blockIdx.x, (int) threadIdx.x, 0, &m);
-}
-
 }  // namespace
-
-void q80_mmvq_mapped(const void* w, const MkMat& m, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    cudaStream_t s = (cudaStream_t) stream;
-    const unsigned g = (unsigned) ((n_out + 7) / 8);
-    const Q80Block* W = (const Q80Block*) w;
-    const Q81Block* X = (const Q81Block*) xq;
-    switch (ncols) {
-        case 1: q80_mapped_kernel<1><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 2: q80_mapped_kernel<2><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 3: q80_mapped_kernel<3><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 4: q80_mapped_kernel<4><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 5: q80_mapped_kernel<5><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 6: q80_mapped_kernel<6><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 7: q80_mapped_kernel<7><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        case 8: q80_mapped_kernel<8><<<g, 256, 0, s>>>(W, m, X, y, n_in, n_out); break;
-        default: std::fprintf(stderr, "q80_mmvq_mapped: %d columns\n", ncols); std::exit(1);
-    }
-}
 
 unsigned* mk_counters_alloc() {
     unsigned* p = nullptr;
     if (cudaMalloc((void**) &p, 64) != cudaSuccess) return nullptr;
     cudaMemset(p, 0, 64);
     return p;
-}
-
-int mk_gdn_grid(int n_tok) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const int d = (dev >= 0 && dev < 64) ? dev : 0;
-    return g_grid[d][0][n_tok < 1 ? 1 : (n_tok > 8 ? 8 : n_tok)];
-#else
-    (void) n_tok;
-    return 0;
-#endif
 }
 
 void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
