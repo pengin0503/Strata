@@ -4,6 +4,7 @@
 #include "q4_tier.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -23,13 +24,15 @@ std::string describe_profile(const Q4File& f) {
         r += b;
         for (size_t i = 0; i < std::min<size_t>(64, v.size()); ++i) { std::snprintf(b, sizeof b, " %02x", v[i]); r += b; }
         r += "\n";
-        if (std::string(name) == "sq.expert_profile_strp" && v.size() >= 8 && std::memcmp(v.data(), "STRP", 4) == 0) {   // the records decoded: which field the order should follow
+        if (std::strcmp(name, "sq.expert_profile_strp") == 0 && v.size() >= 8 && std::memcmp(v.data(), "STRP", 4) == 0) {   // the records decoded: which field the order should follow
             uint32_t cnt = 0;
             std::memcpy(&cnt, v.data() + 4, 4);
             struct Rec { uint16_t il, eid; float p, pb; uint32_t bytes; };
+            const size_t max_rec = std::min<size_t>(cnt, (v.size() - 8) / 16);
             std::vector<Rec> rec;
-            for (uint32_t i = 0; i < cnt && 8 + (static_cast<size_t>(i) + 1) * 16 <= v.size(); ++i) {
-                const uint8_t* q = v.data() + 8 + static_cast<size_t>(i) * 16;
+            rec.reserve(max_rec);
+            for (size_t i = 0; i < max_rec; ++i) {
+                const uint8_t* q = v.data() + 8 + i * 16;
                 Rec x;
                 std::memcpy(&x.il, q, 2); std::memcpy(&x.eid, q + 2, 2); std::memcpy(&x.p, q + 4, 4); std::memcpy(&x.pb, q + 8, 4); std::memcpy(&x.bytes, q + 12, 4);
                 rec.push_back(x);
@@ -48,7 +51,9 @@ std::string describe_profile(const Q4File& f) {
                 double bp = 0, mp = 0, bpb = 0, mpb = 0;
                 for (uint32_t i : by_p) { if (bp + rec[i].bytes > frac * tot_b) break; bp += rec[i].bytes; mp += rec[i].p; }
                 for (uint32_t i : by_pb) { if (bpb + rec[i].bytes > frac * tot_b) break; bpb += rec[i].bytes; mpb += rec[i].p; }
-                std::snprintf(b, sizeof b, "  strp: card holds %2.0f %% of the bytes: p_hit order captures %.2f %% of the hit mass, per_byte order %.2f %%\n", frac * 100, 100.0 * mp / tot_p, 100.0 * mpb / tot_p);
+                const double pct_p = tot_p > 0.0 ? 100.0 * mp / tot_p : 0.0;
+                const double pct_pb = tot_p > 0.0 ? 100.0 * mpb / tot_p : 0.0;
+                std::snprintf(b, sizeof b, "  strp: card holds %2.0f %% of the bytes: p_hit order captures %.2f %% of the hit mass, per_byte order %.2f %%\n", frac * 100, pct_p, pct_pb);
                 r += b;
             }
         }
@@ -64,30 +69,40 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
     std::vector<uint8_t> v;
     std::string err;
     if (!f.read_tensor(*t, 1, v, err) || v.size() < 8 || std::memcmp(v.data(), "STRP", 4) != 0) return false;
-    uint32_t cnt;
+    uint32_t cnt = 0;
     std::memcpy(&cnt, v.data() + 4, 4);
     const int L = f.cfg().n_layers, E = f.cfg().n_exp;
+    if (L <= 0 || E <= 0) return false;
     const size_t n = static_cast<size_t>(L) * E;
     if (cnt != n || v.size() != 8 + static_cast<size_t>(cnt) * 16) return false;
-    struct Rec { float score; uint32_t k, idx; };
+    struct Rec { float score; uint32_t bytes; uint32_t k; };
     std::vector<Rec> r(n);
     std::vector<uint8_t> seen(n, 0);
     for (size_t i = 0; i < n; ++i) {
         const uint8_t* p = v.data() + 8 + i * 16;
-        uint16_t il, eid;
-        float sc;
-        uint32_t bytes;
+        uint16_t il = 0, eid = 0;
+        float p_hit = 0.0f, sc = 0.0f;
+        uint32_t bytes = 0;
         std::memcpy(&il, p, 2);
         std::memcpy(&eid, p + 2, 2);
+        std::memcpy(&p_hit, p + 4, 4);
         std::memcpy(&sc, p + 8, 4);   // the hit rate per byte of the slab (p_hit / bytes), the owner's "STRP marginal hit per byte": a card of fixed size holds the most hits that way (the p_hit order, field 3, captures 0.4 to 0.9 points less of the hit mass at 20 to 30 percent of the bytes: --info)
         std::memcpy(&bytes, p + 12, 4);
         if (il >= L || eid >= E) return false;
         const uint32_t k = static_cast<uint32_t>(il) * E + eid;
         if (seen[k] || bytes != f.expert(il, eid).body_bytes) return false;   // a pair twice, or a record that is not about this file's slab
         seen[k] = 1;
-        r[i] = {sc, k, static_cast<uint32_t>(i)};
+        // Sanitize p_hit_per_byte so NaN/Inf never breaks strict weak ordering; fallback to p_hit / bytes if needed.
+        if (!std::isfinite(sc) || (sc <= 0.0f && std::isfinite(p_hit) && p_hit > 0.0f && bytes > 0))
+            sc = (std::isfinite(p_hit) && p_hit > 0.0f && bytes > 0) ? (p_hit / static_cast<float>(bytes)) : 0.0f;
+        if (!std::isfinite(sc) || sc < 0.0f) sc = 0.0f;
+        r[i] = {sc, bytes, k};
     }
-    std::stable_sort(r.begin(), r.end(), [](const Rec& a, const Rec& b) { return a.score > b.score; });
+    // Primary key: descending p_hit_per_byte; exact tie-breaker: smaller slab bytes first to maximize boundary packing.
+    std::stable_sort(r.begin(), r.end(), [](const Rec& a, const Rec& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.bytes < b.bytes;
+    });
     order.resize(n);
     for (size_t i = 0; i < n; ++i) order[i] = r[i].k;
     return true;
@@ -97,17 +112,23 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
 bool order_from_rank_map(const Q4File& f, std::vector<uint32_t>& order) {
     const TensorInfo* t = f.man().find("sq.rank_map");
     const int L = f.cfg().n_layers, E = f.cfg().n_exp;
-    if (!t) return false;
+    if (!t || L <= 0 || E <= 0) return false;
+    const size_t n = static_cast<size_t>(L) * E;
     std::vector<uint8_t> v;
     std::string err;
-    if (!f.read_tensor(*t, 1, v, err) || v.size() != static_cast<size_t>(L) * E * 2) return false;
+    if (!f.read_tensor(*t, 1, v, err) || v.size() != n * 2) return false;
     const uint16_t* m = reinterpret_cast<const uint16_t*>(v.data());
     order.clear();
+    order.reserve(n);
+    std::vector<uint8_t> seen(n, 0);
     for (int r = 0; r < E; ++r)
         for (int il = 0; il < L; ++il) {
             const int eid = m[static_cast<size_t>(il) * E + r];
             if (eid >= E) return false;
-            order.push_back(static_cast<uint32_t>(il) * E + eid);
+            const uint32_t k = static_cast<uint32_t>(il) * E + eid;
+            if (seen[k]) return false;
+            seen[k] = 1;
+            order.push_back(k);
         }
     return true;
 }
