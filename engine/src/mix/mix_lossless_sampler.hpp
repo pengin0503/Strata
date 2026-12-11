@@ -8,8 +8,6 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace strata {
@@ -156,12 +154,67 @@ public:
         const size_t end_idx = history.size() - 1;
         const int32_t last_token = history[end_idx];
 
-        std::unordered_set<int32_t> breakers(sequence_breakers.begin(), sequence_breakers.end());
-        if (breakers.find(last_token) != breakers.end()) {
+        // Wave 8: zero-allocation flat breaker lookup (linear scan for <=32 breakers,
+        // thread_local sorted vector + binary_search for larger lists) replacing per-token unordered_set.
+        static constexpr size_t kSmallBreakerLimit = 32;
+        const size_t n_breakers = sequence_breakers.size();
+        const int32_t* breaker_ptr = sequence_breakers.data();
+        thread_local std::vector<int32_t> tl_sorted_breakers;
+        bool use_sorted_breakers = false;
+        if (n_breakers > kSmallBreakerLimit) {
+            tl_sorted_breakers.assign(sequence_breakers.begin(), sequence_breakers.end());
+            std::sort(tl_sorted_breakers.begin(), tl_sorted_breakers.end());
+            tl_sorted_breakers.erase(
+                std::unique(tl_sorted_breakers.begin(), tl_sorted_breakers.end()),
+                tl_sorted_breakers.end());
+            use_sorted_breakers = true;
+        }
+        auto is_breaker = [&](int32_t tok) -> bool {
+            if (n_breakers == 0) return false;
+            if (!use_sorted_breakers) {
+                for (size_t i = 0; i < n_breakers; ++i) {
+                    if (breaker_ptr[i] == tok) return true;
+                }
+                return false;
+            }
+            return std::binary_search(tl_sorted_breakers.begin(), tl_sorted_breakers.end(), tok);
+        };
+
+        if (is_breaker(last_token)) {
             return;
         }
 
-        std::unordered_map<int32_t, int> max_match_len;
+        // Wave 8: stack-allocated flat map for <=32 distinct matching tokens (zero heap alloc
+        // on the common path), spilling cleanly to a reusable thread_local vector if needed.
+        static constexpr size_t kSmallMatchCap = 32;
+        std::pair<int32_t, int> small_matches[kSmallMatchCap];
+        size_t small_count = 0;
+        thread_local std::vector<std::pair<int32_t, int>> tl_overflow_matches;
+        bool use_overflow = false;
+        auto record_match = [&](int32_t tok, int mlen) {
+            if (!use_overflow) {
+                for (size_t i = 0; i < small_count; ++i) {
+                    if (small_matches[i].first == tok) {
+                        if (mlen > small_matches[i].second) small_matches[i].second = mlen;
+                        return;
+                    }
+                }
+                if (small_count < kSmallMatchCap) {
+                    small_matches[small_count++] = {tok, mlen};
+                    return;
+                }
+                tl_overflow_matches.assign(small_matches, small_matches + small_count);
+                use_overflow = true;
+            }
+            for (auto& kv : tl_overflow_matches) {
+                if (kv.first == tok) {
+                    if (mlen > kv.second) kv.second = mlen;
+                    return;
+                }
+            }
+            tl_overflow_matches.emplace_back(tok, mlen);
+        };
+
         for (size_t idx = window_start; idx < end_idx; ++idx) {
             if (history[idx] != last_token) {
                 continue;
@@ -170,7 +223,7 @@ public:
             if (next_tok < 0 || static_cast<size_t>(next_tok) >= vocab_size) {
                 continue;
             }
-            if (breakers.find(next_tok) != breakers.end()) {
+            if (is_breaker(next_tok)) {
                 continue;
             }
 
@@ -183,24 +236,25 @@ public:
                 if (history[back_a] != history[back_b]) {
                     break;
                 }
-                if (breakers.find(history[back_a]) != breakers.end()) {
+                if (is_breaker(history[back_a])) {
                     break;
                 }
                 ++match_len;
             }
 
             if (match_len >= eff_allowed) {
-                auto it = max_match_len.find(next_tok);
-                if (it == max_match_len.end() || match_len > it->second) {
-                    max_match_len[next_tok] = match_len;
-                }
+                record_match(next_tok, match_len);
             }
         }
 
         constexpr double kMaxPenalty = 1e30;
-        for (const auto& kv : max_match_len) {
-            const int32_t tid = kv.first;
-            const int exponent = kv.second - eff_allowed;
+        const std::pair<int32_t, int>* match_ptr =
+            use_overflow ? tl_overflow_matches.data() : small_matches;
+        const size_t match_count =
+            use_overflow ? tl_overflow_matches.size() : small_count;
+        for (size_t i = 0; i < match_count; ++i) {
+            const int32_t tid = match_ptr[i].first;
+            const int exponent = match_ptr[i].second - eff_allowed;
             const double raw_penalty =
                 static_cast<double>(dry_multiplier) *
                 std::pow(static_cast<double>(dry_base), static_cast<double>(exponent));

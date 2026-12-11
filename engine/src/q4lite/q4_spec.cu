@@ -476,4 +476,79 @@ void logits_filter_rows(const float* lg, int N, int V, float margin, FilteredLog
     logits_filter_rows_kernel<<<N, 1024, 0, s>>>(lg, V, margin, out);
 }
 
+// Wave 8: coalesced scalar init kernels (values passed directly in kernarg packet, zero tiny H2D DMA overhead)
+__global__ void spec_prime_init_kernel(float* __restrict__ d_conf, int* __restrict__ d_pn, int* __restrict__ d_dr,
+                                       float conf0, int pn, int d1) {
+    if (threadIdx.x == 0) {
+        *d_conf = conf0;
+        *d_pn = pn;
+        *d_dr = d1;
+    }
+}
+
+__global__ void spec_commit_init_kernel(int* __restrict__ d_keep, int* __restrict__ d_next_tok_slot,
+                                        int keep, int next_tok) {
+    if (threadIdx.x == 0) {
+        *d_keep = keep;
+        *d_next_tok_slot = next_tok;
+    }
+}
+
+struct GatherRowIdx32 {
+    int idx[32];
+};
+
+__global__ void __launch_bounds__(256) gather_rows_f32_vec4_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    GatherRowIdx32 rows, int n_rows, int D4) {
+    const int r = blockIdx.y;
+    if (r >= n_rows) return;
+    const int src_row = rows.idx[r];
+    const float4* s4 = reinterpret_cast<const float4*>(src) + static_cast<size_t>(src_row) * D4;
+    float4* d4 = reinterpret_cast<float4*>(dst) + static_cast<size_t>(r) * D4;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D4; i += gridDim.x * blockDim.x) {
+        d4[i] = s4[i];
+    }
+}
+
+__global__ void __launch_bounds__(256) gather_rows_f32_scalar_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    GatherRowIdx32 rows, int n_rows, int D) {
+    const int r = blockIdx.y;
+    if (r >= n_rows) return;
+    const int src_row = rows.idx[r];
+    const float* sr = src + static_cast<size_t>(src_row) * D;
+    float* dr = dst + static_cast<size_t>(r) * D;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D; i += gridDim.x * blockDim.x) {
+        dr[i] = sr[i];
+    }
+}
+
+void spec_prime_init(float* d_conf, int* d_pn, int* d_dr, float conf0, int pn, int d1, cudaStream_t s) {
+    spec_prime_init_kernel<<<1, 1, 0, s>>>(d_conf, d_pn, d_dr, conf0, pn, d1);
+}
+
+void spec_commit_init(int* d_keep, int* d_next_tok_slot, int keep, int next_tok, cudaStream_t s) {
+    spec_commit_init_kernel<<<1, 1, 0, s>>>(d_keep, d_next_tok_slot, keep, next_tok);
+}
+
+void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_rows, int D, cudaStream_t s) {
+    if (n_rows <= 0 || D <= 0) return;
+    const bool vec4 = ((D & 3) == 0) && is_aligned16(src) && is_aligned16(dst);
+    const int D4 = D >> 2;
+    for (int base = 0; base < n_rows; base += 32) {
+        const int chunk = (n_rows - base < 32) ? (n_rows - base) : 32;
+        GatherRowIdx32 rows{};
+        for (int j = 0; j < chunk; ++j) rows.idx[j] = h_row_idx[base + j];
+        float* dst_chunk = dst + static_cast<size_t>(base) * D;
+        if (vec4) {
+            const int gx = (D4 + 255) / 256;
+            gather_rows_f32_vec4_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D4);
+        } else {
+            const int gx = (D + 255) / 256;
+            gather_rows_f32_scalar_kernel<<<dim3(gx, chunk), 256, 0, s>>>(src, dst_chunk, rows, chunk, D);
+        }
+    }
+}
+
 }  // namespace strata::q4lite::gpu
