@@ -1046,6 +1046,41 @@ if(STRATA_BUILD_TESTS)
       add_test(NAME ${_strata_core_test} COMMAND ${_strata_core_test})
     endif()
   endforeach()
+  # CPU-only C++17 strata-mix multi-LoRA unit tests (repo-root tests/)
+  foreach(_strata_mix_lora_test IN ITEMS
+    test_mix_multi_lora
+    test_mix_lora_edge_cases
+    test_mix_lora_q8_inspect
+  )
+    if(EXISTS "${CMAKE_SOURCE_DIR}/../tests/${_strata_mix_lora_test}.cpp" AND NOT TARGET ${_strata_mix_lora_test})
+      add_executable(${_strata_mix_lora_test} "${CMAKE_SOURCE_DIR}/../tests/${_strata_mix_lora_test}.cpp")
+      target_include_directories(${_strata_mix_lora_test} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/mix"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      )
+      target_compile_features(${_strata_mix_lora_test} PRIVATE cxx_std_17)
+      set_target_properties(${_strata_mix_lora_test} PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+      )
+      target_compile_definitions(${_strata_mix_lora_test} PRIVATE
+        $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
+      )
+      target_compile_options(${_strata_mix_lora_test} PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+      )
+      if(STRATA_WERROR)
+        target_compile_options(${_strata_mix_lora_test} PRIVATE
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
+          $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
+        )
+      endif()
+      add_test(NAME ${_strata_mix_lora_test} COMMAND ${_strata_mix_lora_test} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    endif()
+  endforeach()
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
