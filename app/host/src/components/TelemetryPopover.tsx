@@ -64,14 +64,15 @@ export function ChatTelemetry({ session }: {
     const dur = (n: number) => elapsed(n);
     const hw = monitor?.hardware;
     const nhw = running?.metrics?.hardware;
+    const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const toGb = (b: unknown) => (typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b / 1024 ** 3 : null);
-    const cpuLoad = (typeof nhw?.cpu_pct === 'number' ? nhw.cpu_pct : typeof nhw?.cpu === 'number' ? nhw.cpu : null) ?? hw?.cpuLoad ?? null;
-    const gpuLoad = (typeof nhw?.gpu_util === 'number' ? nhw.gpu_util : null) ?? hw?.gpuLoad ?? null;
-    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? hw?.vramUsedGb ?? null;
-    const vramTotalGb = toGb(nhw?.gpu_mem_total) || hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
-    const ramUsedGb = toGb(nhw?.ram_used) ?? hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
-    const ramTotalGb = toGb(nhw?.ram_total) || hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
-    const gpuTempC = (typeof nhw?.gpu_temp === 'number' ? nhw.gpu_temp : null) ?? hw?.gpuTempC ?? null;
+    const cpuLoad = fin(nhw?.cpu_pct) ?? fin(nhw?.cpu) ?? fin(hw?.cpuLoad);
+    const gpuLoad = fin(nhw?.gpu_util) ?? fin(hw?.gpuLoad);
+    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? fin(hw?.vramUsedGb);
+    const vramTotalGb = toGb(nhw?.gpu_mem_total) || fin(hw?.vramTotalGb) || fin(hardware?.accelerator?.usableVramGb) || 0;
+    const ramUsedGb = toGb(nhw?.ram_used) ?? fin(hw?.ramUsedGb) ?? fin(hardware?.memory?.usedGb);
+    const ramTotalGb = toGb(nhw?.ram_total) || fin(hw?.ramTotalGb) || fin(hardware?.memory?.totalGb) || 0;
+    const gpuTempC = fin(nhw?.gpu_temp) ?? fin(hw?.gpuTempC);
     const hasSystemMetrics = cpuLoad !== null || gpuLoad !== null || vramUsedGb !== null || vramTotalGb > 0 || ramUsedGb !== null || ramTotalGb > 0;
     const fmtGb = (used: number | null, total: number) => used !== null && total > 0 ? `${used.toFixed(1)}/${Math.round(total)} GB` : total > 0 ? `${Math.round(total)} GB` : tr('—');
     const cpuChip = cpuLoad !== null ? `${Math.round(cpuLoad)}%` : tr('—');
@@ -118,7 +119,7 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     if (m.max === null && !m.hasReplies)
         return null;
     const int = (n: number) => String(Math.round(n));
-    const fmtTps = (n: number) => (n >= 100 ? String(Math.round(n)) : n.toFixed(1));
+    const fmtTps = (n: number) => (!Number.isFinite(n) ? '—' : n >= 100 ? String(Math.round(n)) : n.toFixed(1));
     const dur = (n: number) => elapsed(n);
     const fmtCompact = (n: number | null) => n === null ? '0' : compactTokens(n);
     const usedVal = m.used ?? m.total ?? 0;
@@ -157,14 +158,15 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
 
     const hw = monitor?.hardware;
     const nhw = running?.metrics?.hardware;
+    const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const toGb = (b: unknown) => (typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b / 1024 ** 3 : null);
-    const cpuLoad = (typeof nhw?.cpu_pct === 'number' ? nhw.cpu_pct : typeof nhw?.cpu === 'number' ? nhw.cpu : null) ?? hw?.cpuLoad ?? null;
-    const gpuLoad = (typeof nhw?.gpu_util === 'number' ? nhw.gpu_util : null) ?? hw?.gpuLoad ?? null;
-    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? hw?.vramUsedGb ?? null;
-    const vramTotalGb = toGb(nhw?.gpu_mem_total) || hw?.vramTotalGb || hardware?.accelerator?.usableVramGb || 0;
-    const ramUsedGb = toGb(nhw?.ram_used) ?? hw?.ramUsedGb ?? hardware?.memory?.usedGb ?? null;
-    const ramTotalGb = toGb(nhw?.ram_total) || hw?.ramTotalGb || hardware?.memory?.totalGb || 0;
-    const gpuTempC = (typeof nhw?.gpu_temp === 'number' ? nhw.gpu_temp : null) ?? hw?.gpuTempC ?? null;
+    const cpuLoad = fin(nhw?.cpu_pct) ?? fin(nhw?.cpu) ?? fin(hw?.cpuLoad);
+    const gpuLoad = fin(nhw?.gpu_util) ?? fin(hw?.gpuLoad);
+    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? fin(hw?.vramUsedGb);
+    const vramTotalGb = toGb(nhw?.gpu_mem_total) || fin(hw?.vramTotalGb) || fin(hardware?.accelerator?.usableVramGb) || 0;
+    const ramUsedGb = toGb(nhw?.ram_used) ?? fin(hw?.ramUsedGb) ?? fin(hardware?.memory?.usedGb);
+    const ramTotalGb = toGb(nhw?.ram_total) || fin(hw?.ramTotalGb) || fin(hardware?.memory?.totalGb) || 0;
+    const gpuTempC = fin(nhw?.gpu_temp) ?? fin(hw?.gpuTempC);
     const vramPct = vramUsedGb !== null && vramTotalGb > 0 ? Math.min(100, Math.max(0, (100 * vramUsedGb) / vramTotalGb)) : null;
     const ramPct = ramUsedGb !== null && ramTotalGb > 0 ? Math.min(100, Math.max(0, (100 * ramUsedGb) / ramTotalGb)) : null;
     return <>

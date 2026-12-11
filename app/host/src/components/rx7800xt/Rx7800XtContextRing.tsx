@@ -104,6 +104,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   useEffect(() => {
     if (!popoverOpen && !mixBarOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         setPopoverOpen(false);
         if (!alwaysShowMixBar) {

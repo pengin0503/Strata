@@ -16,10 +16,11 @@ export function ReferenceSpark({ data, maximum, tone = 'var(--st-accent)', secon
     timestamps: number[];
 }) {
     const [hover, setHover] = useState<number | null>(null);
+    const activeHover = hover !== null && hover >= 0 && hover < data.length ? hover : null;
     const primary = referencePaths(data, maximum), other = secondary ? referencePaths(secondary.data) : null;
     const empty = !data.some(value => typeof value === 'number' && Number.isFinite(value)) && !secondary?.data.some(value => typeof value === 'number' && Number.isFinite(value));
-    const value = (values: (number | null | undefined)[]) => hover !== null && typeof values[hover] === 'number' && Number.isFinite(values[hover]) ? `${Math.round(values[hover]! * 10) / 10} ${unit}` : 'Unavailable';
-    const ago = hover !== null && timestamps[hover] != null ? Math.max(0, Math.round(((timestamps.at(-1) ?? 0) - timestamps[hover]) / 1000)) : 0;
+    const value = (values: (number | null | undefined)[]) => activeHover !== null && typeof values[activeHover] === 'number' && Number.isFinite(values[activeHover]) ? `${Math.round(values[activeHover]! * 10) / 10} ${unit}` : 'Unavailable';
+    const ago = activeHover !== null && timestamps[activeHover] != null ? Math.max(0, Math.round(((timestamps.at(-1) ?? 0) - timestamps[activeHover]) / 1000)) : 0;
     const line = (paths: ReturnType<typeof referencePaths>['paths'], color: string) => paths.map((path, i) => <g key={i} style={{ color }}><path d={path.area} fill="currentColor" opacity=".12"/><path d={path.line} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke"/></g>);
     return <div className="spark monitor-spark" tabIndex={data.length > 1 ? 0 : undefined} role="group" aria-label={tr("{0}, last 60 seconds. Use arrow keys to inspect samples.", [label])} onMouseMove={event => {
             const rect = event.currentTarget.getBoundingClientRect();
@@ -34,9 +35,9 @@ export function ReferenceSpark({ data, maximum, tone = 'var(--st-accent)', secon
     <svg viewBox="0 0 100 32" preserveAspectRatio="none" role="img" aria-label={tr("{0}, last 60 seconds", [label])}>
  {tr(empty ? <path d="M0,28 L100,28" fill="none" stroke="var(--st-line)" strokeDasharray="3 3" strokeWidth="1" vectorEffect="non-scaling-stroke"/> : null)}
       {tr(line(primary.paths, tone))}{tr(other && secondary ? line(other.paths, secondary.tone) : null)}
-      {tr(hover !== null && data.length > 1 ? <line x1={hover / (data.length - 1) * 100} x2={hover / (data.length - 1) * 100} y1="2" y2="32" stroke={tone} strokeWidth="1" opacity=".45" vectorEffect="non-scaling-stroke"/> : null)}
+      {tr(activeHover !== null && data.length > 1 ? <line x1={activeHover / (data.length - 1) * 100} x2={activeHover / (data.length - 1) * 100} y1="2" y2="32" stroke={tone} strokeWidth="1" opacity=".45" vectorEffect="non-scaling-stroke"/> : null)}
     </svg>
-    {tr(hover !== null ? <span className="spark__readout num" role="status">{tr(secondary ? 'Decode: ' : '')}{tr(value(data))}{tr(secondary ? ` · ${secondary.label}: ${value(secondary.data)}` : '')}<span className="spark__ago"> · {tr(ago ? `${ago}s ago` : 'now')}</span></span> : null)}
+    {tr(activeHover !== null ? <span className="spark__readout num" role="status">{tr(secondary ? 'Decode: ' : '')}{tr(value(data))}{tr(secondary ? ` · ${secondary.label}: ${value(secondary.data)}` : '')}<span className="spark__ago"> · {tr(ago ? `${ago}s ago` : 'now')}</span></span> : null)}
   </div>;
 }
 /**
@@ -76,7 +77,7 @@ export function Spark({ data, height = 28, tone = 'var(--st-accent)', domain, ax
     reference?: boolean;
 }) {
     const [hover, setHover] = useState<number | null>(null);
-    const series = data.length > 1 ? data : [0, 0];
+    const series = data.length > 1 ? data.map(v => typeof v === 'number' && Number.isFinite(v) ? v : 0) : [0, 0];
     const max = domain ? domain[1] : Math.max(...series);
     const min = domain ? domain[0] : Math.min(...series);
     const span = max - min || 1;
@@ -104,8 +105,9 @@ export function Spark({ data, height = 28, tone = 'var(--st-accent)', domain, ax
         const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
         setHover(points.reduce((best, point, i) => Math.abs(point[0] / 100 - frac) < Math.abs(points[best][0] / 100 - frac) ? i : best, 0));
     };
-    const shown = hover !== null ? series[hover] : null;
-    const secondsAgo = hover !== null ? timestamps?.[hover] !== undefined ? Math.max(0, Math.round(((timestamps.at(-1) ?? 0) - timestamps[hover]) / 1000)) : series.length - 1 - hover : 0;
+    const activeHover = hover !== null && hover >= 0 && hover < points.length ? hover : null;
+    const shown = activeHover !== null ? series[activeHover] : null;
+    const secondsAgo = activeHover !== null ? timestamps?.[activeHover] !== undefined ? Math.max(0, Math.round(((timestamps.at(-1) ?? 0) - timestamps[activeHover]) / 1000)) : series.length - 1 - activeHover : 0;
     return (<div className="spark" style={{ height }} onMouseMove={onMove} onMouseLeave={() => setHover(null)} tabIndex={0} role="group" aria-label={tr("{0}. Use arrow keys to inspect samples.", [axisLabel ?? 'Chart'])} onFocus={() => setHover(series.length - 1)} onBlur={() => setHover(null)} onKeyDown={e => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
                 return;
@@ -115,10 +117,10 @@ export function Spark({ data, height = 28, tone = 'var(--st-accent)', domain, ax
       <svg viewBox={`0 0 100 ${bottom}`} preserveAspectRatio="none" style={{ width: '100%', height, color: tone }} role="img" aria-label={tr(axisLabel ?? `${series.length} samples`)}>
         {tr(flat && !reference ? null : <path d={area} fill="currentColor" opacity="0.12"/>)}
         <path d={line} fill="none" stroke="currentColor" strokeWidth={reference ? 1.6 : 1.5} strokeLinecap="round" strokeLinejoin="round" opacity={flat && !reference ? 0.35 : 1} vectorEffect="non-scaling-stroke"/>
-        {tr(hover !== null && !flat ? (
+        {tr(activeHover !== null && !flat ? (
         /* The marker uses the same 100×28 space as the line, so it lands on
            the sample rather than near it. */
-        <line x1={points[hover][0]} x2={points[hover][0]} y1={2} y2={bottom} stroke="currentColor" strokeWidth={1} opacity={0.45} vectorEffect="non-scaling-stroke"/>) : null)}
+        <line x1={points[activeHover][0]} x2={points[activeHover][0]} y1={2} y2={bottom} stroke="currentColor" strokeWidth={1} opacity={0.45} vectorEffect="non-scaling-stroke"/>) : null)}
       </svg>
       {tr(shown !== null ? (<span className="spark__readout num" role="status">
           {tr(Math.round(shown * 10) / 10)}
@@ -136,7 +138,7 @@ export function Gauge({ value, size = 150, label, sub, tone = 'var(--st-accent)'
     sub?: string;
     tone?: string;
 }) {
-    const clamped = Math.max(0, Math.min(100, value));
+    const clamped = typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
     const dash = (ARC * clamped) / 100;
     return (<div className="st-gauge" style={{ width: size, height: size }}>
       <svg viewBox="0 0 120 120" width={size} height={size} role="img" aria-label={tr(label ?? `${Math.round(clamped)}%`)}>
