@@ -110,8 +110,7 @@ __device__ __forceinline__ void nib_row_dot_s(const uint4* __restrict__ crow, co
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        s[c] = iq_dpp_sum_f32<8>(s[c]);
     }
 }
 
@@ -222,8 +221,7 @@ __device__ __forceinline__ void nib_row_dot_p(const uint4 (&q)[5], const uint32_
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        s[c] = iq_dpp_sum_f32<8>(s[c]);
     }
 }
 
@@ -477,14 +475,14 @@ __device__ __forceinline__ int nib_mag22(uint32_t b) { return b == 8 ? 0 : b == 
 __device__ __forceinline__ int nib_mag18(uint32_t b) { return b == 62 ? 7 : ((b & 7) == 4 && b <= 52) ? (int) (b - 4) >> 3 : -1; }
 __device__ __forceinline__ int nib_mag21(uint32_t b) { return (b & 1) && b <= 15 ? (int) (b - 1) >> 1 : -1; }
 
-__global__ void nib_rev_clear_kernel() {
+__global__ void __launch_bounds__(256) nib_rev_clear_kernel() {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < kNibRev22) g_nib_rev22[i] = 0xFFFFFFFFu;
     if (i < kNibRev18) g_nib_rev18[i] = 0xFFFFFFFFu;
     if (i < kNibRev21) g_nib_rev21[i] = 0xFFFFFFFFu;
     if (i == 0) g_nib_rev_bad = 0;
 }
-__global__ void nib_rev_fill_kernel() {
+__global__ void __launch_bounds__(256) nib_rev_fill_kernel() {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t* tab = nullptr;
     int key = 0;
@@ -675,8 +673,7 @@ __global__ void __launch_bounds__(256) nib_hash_kernel(const unsigned long long*
             for (uint64_t b = 4 * i; b < 4 * i + 4 && b < bytes; ++b) w |= (uint32_t) p[b] << (8 * (b - 4 * i));
             h += (uint64_t) (w ^ (uint32_t) i) * nibk::kHashMul;
         }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
+    h = iq_dpp_sum_u64(h);
     __shared__ uint64_t s_h[8];
     if ((threadIdx.x & 31) == 0) s_h[threadIdx.x >> 5] = h;
     __syncthreads();
