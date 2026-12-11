@@ -298,7 +298,7 @@ template<> __device__ __forceinline__ float ld_f<__half>(const __half* p) { retu
 template<typename T> __device__ __forceinline__ void st_f(T* p, float v) { *p = v; }
 template<> __device__ __forceinline__ void st_f<__half>(__half* p, float v) { *p = __float2half(v); }
 template<typename T>
-__global__ void hadamard_rows_kernel(const T* __restrict__ x, T* __restrict__ y, int64_t width,
+__global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restrict__ x, T* __restrict__ y, int64_t width,
                                      const float* __restrict__ signs, float scale) {
     extern __shared__ float hbuf[];
     const int n = blockDim.x, i = threadIdx.x;
@@ -318,7 +318,7 @@ __global__ void hadamard_rows_kernel(const T* __restrict__ x, T* __restrict__ y,
     st_f<T>(y + at, hbuf[i] * scale);
 }
 
-__global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+__global__ void __launch_bounds__(256) swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
