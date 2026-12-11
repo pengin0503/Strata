@@ -111,9 +111,11 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(S * RG, 2) gdn_step_norm_kernel(float* 
         oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
         sq_part = oc * oc;
     }
-    // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
-    sq_part = gdn_wave32_sum(sq_part);
-    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127 (4 uniform Wave32s).
+    if (tid < S) {
+        sq_part = gdn_wave32_sum(sq_part);
+        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    }
     STRATA_HIP_LDS_BARRIER();
     if (rg == 0) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
@@ -390,9 +392,11 @@ __global__ void STRATA_GDN_LAUNCH_BOUNDS(kVec2Cols * RG, 2) gdn_step_norm_vec2_k
              rsqrtf((float) S);
         sq_part = oc * oc;
     }
-    // RMS over the head's 128 outputs: threads 0..127 (4 Wave32s) match gdn_step_norm_kernel bit-for-bit.
-    sq_part = gdn_wave32_sum(sq_part);
-    if ((tid & 31) == 0 && tid < S) wsum[tid >> 5] = sq_part;
+    // RMS over the head's 128 outputs: threads 0..127 (4 uniform Wave32s) match gdn_step_norm_kernel bit-for-bit.
+    if (tid < S) {
+        sq_part = gdn_wave32_sum(sq_part);
+        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    }
     STRATA_HIP_LDS_BARRIER();
     if (tid < S) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
