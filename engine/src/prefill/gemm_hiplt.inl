@@ -21,7 +21,7 @@ __device__ __forceinline__ void f16_range_note_g(int k, float f) {
 // registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
 // STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
 __device__ unsigned long long g_f16_nonfinite = 0;
-__global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
+__global__ void __launch_bounds__(256) widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
     const __half* h = reinterpret_cast<const __half*>(y);
     const int64_t nb = (n + blockDim.x - 1) / blockDim.x;
@@ -36,7 +36,7 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
     }
 }
 // BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
-__global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
+__global__ void __launch_bounds__(256) bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float f = __uint_as_float((uint32_t) s[i] << 16);
         if (g_f16_range_on_g) f16_range_note_g(0, f);
@@ -104,6 +104,70 @@ void absorb_hipblas_sticky(const char* what) {
 void note(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what, (int) s);
 }
+
+#if defined(__HIPCC__)
+struct HipDevArchCache {
+    std::atomic<int> state{0};   // 0 empty, 1 populating, 2 ready
+    char arch_raw[256]{};
+    char arch_base[256]{};
+    int integrated = 0;
+};
+bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_out = nullptr,
+                         size_t arch_raw_cap = 0, int* integrated_out = nullptr) {
+    constexpr int kMaxDev = 64;
+    auto fill_from_prop = [&](const hipDeviceProp_t& prop) {
+        arch_base_out.assign(prop.gcnArchName);
+        if (const auto s = arch_base_out.find(':'); s != std::string::npos) arch_base_out.resize(s);
+        if (arch_raw_out && arch_raw_cap > 0) {
+            std::strncpy(arch_raw_out, prop.gcnArchName, arch_raw_cap - 1);
+            arch_raw_out[arch_raw_cap - 1] = '\0';
+        }
+        if (integrated_out) *integrated_out = prop.integrated;
+    };
+    if (device < 0 || device >= kMaxDev) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, device) != hipSuccess) { (void) hipGetLastError(); return false; }
+        fill_from_prop(prop);
+        return true;
+    }
+    static HipDevArchCache slots[kMaxDev];
+    HipDevArchCache& slot = slots[device];
+    int st = slot.state.load(std::memory_order_acquire);
+    if (st != 2) {
+        int expected = 0;
+        if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+                (void) hipGetLastError();
+                slot.state.store(0, std::memory_order_release);
+                return false;
+            }
+            std::strncpy(slot.arch_raw, prop.gcnArchName, sizeof(slot.arch_raw) - 1);
+            slot.arch_raw[sizeof(slot.arch_raw) - 1] = '\0';
+            std::strncpy(slot.arch_base, slot.arch_raw, sizeof(slot.arch_base) - 1);
+            slot.arch_base[sizeof(slot.arch_base) - 1] = '\0';
+            if (char* colon = std::strchr(slot.arch_base, ':')) *colon = '\0';
+            slot.integrated = prop.integrated;
+            slot.state.store(2, std::memory_order_release);
+        } else {
+            while ((st = slot.state.load(std::memory_order_acquire)) == 1) {}
+            if (st != 2) {
+                hipDeviceProp_t prop{};
+                if (hipGetDeviceProperties(&prop, device) != hipSuccess) { (void) hipGetLastError(); return false; }
+                fill_from_prop(prop);
+                return true;
+            }
+        }
+    }
+    arch_base_out.assign(slot.arch_base);
+    if (arch_raw_out && arch_raw_cap > 0) {
+        std::strncpy(arch_raw_out, slot.arch_raw, arch_raw_cap - 1);
+        arch_raw_out[arch_raw_cap - 1] = '\0';
+    }
+    if (integrated_out) *integrated_out = slot.integrated;
+    return true;
+}
+#endif
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 inline bool hipblaslt_verbose() {
@@ -240,21 +304,30 @@ std::string own_tuning_dir() {
 
 std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t workspace_bytes) {
     std::string path_own;
-    const char* path = std::getenv("STRATA_HIPBLASLT_TUNING");
+    static const std::string env_lt_tuning = [] {
+        const char* v = std::getenv("STRATA_HIPBLASLT_TUNING");
+        return v ? std::string(v) : std::string();
+    }();
+    const char* path = env_lt_tuning.empty() ? nullptr : env_lt_tuning.c_str();
     bool from_package = false, table_forced = false;
     if (!path || !*path) {
-        const char* sw = std::getenv("STRATA_HIPBLASLT_TABLE");     // the launcher's switch (strata_control/hipblaslt_tuning.py): off / on / auto
-        std::string low = sw != nullptr ? sw : "";                   // trimmed and lower case, as the launcher reads it
-        while (!low.empty() && std::isspace((unsigned char) low.back())) low.pop_back();
-        while (!low.empty() && std::isspace((unsigned char) low.front())) low.erase(low.begin());
-        for (char& ch : low) ch = (char) std::tolower((unsigned char) ch);
-        const auto word = [&](std::initializer_list<const char*> ws) {
-            for (const char* w : ws) if (low == w) return true;
-            return false;
-        };
-        if (word({"off", "0", "no", "false", "none", "disable", "disabled"})) return nullptr;   // never the packaged table
-        table_forced = word({"on", "1", "yes", "true", "force", "enable", "enabled"});          // any card that has a table beside the engine
-        from_package = true;                                          // the file is found below, once the card and the version are known
+        static const int table_mode = [] {                           // 0 auto, 1 off, 2 on/forced (strata_control/hipblaslt_tuning.py)
+            const char* sw = std::getenv("STRATA_HIPBLASLT_TABLE");
+            std::string low = sw != nullptr ? sw : "";               // trimmed and lower case, as the launcher reads it
+            while (!low.empty() && std::isspace((unsigned char) low.back())) low.pop_back();
+            while (!low.empty() && std::isspace((unsigned char) low.front())) low.erase(low.begin());
+            for (char& ch : low) ch = (char) std::tolower((unsigned char) ch);
+            const auto word = [&](std::initializer_list<const char*> ws) {
+                for (const char* w : ws) if (low == w) return true;
+                return false;
+            };
+            if (word({"off", "0", "no", "false", "none", "disable", "disabled"})) return 1;
+            if (word({"on", "1", "yes", "true", "force", "enable", "enabled"})) return 2;
+            return 0;
+        }();
+        if (table_mode == 1) return nullptr;                         // never the packaged table
+        table_forced = (table_mode == 2);                            // any card that has a table beside the engine
+        from_package = true;                                         // the file is found below, once the card and the version are known
     }
 
     auto state = std::make_unique<HipLtState>();
@@ -272,14 +345,11 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         return nullptr;
     }
     int device = 0;
-    hipDeviceProp_t properties{};
-    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) {
+    std::string arch;
+    if (hipGetDevice(&device) != hipSuccess || !cached_hip_dev_arch(device, arch)) {
         std::fprintf(stderr, "prefill gemm: HIP device query failed; using hipBLASEx\n");
         return nullptr;
     }
-    std::string arch(properties.gcnArchName);
-    const auto suffix = arch.find(':');
-    if (suffix != std::string::npos) arch.resize(suffix);
 
     bool cwsr_safe = true;
 #if defined(__linux__)
@@ -302,8 +372,11 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         // Unset or "auto": gfx11 matrix-core parts (RX 7000 discrete RDNA3 + Strix Halo / 780M / 890M gfx1150) take a matching
         // packaged tuning table automatically unless STRATA_GFX11_DEFAULTS=0 (on RX 7900 XTX, 128K prompt +82%: 926 -> 1,687 tok/s);
         // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
-        const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-        const bool g11_auto = !(off11 != nullptr && off11[0] == '0') && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
+        static const bool off11_disabled = [] {
+            const char* v = std::getenv("STRATA_GFX11_DEFAULTS");
+            return v != nullptr && v[0] == '0';
+        }();
+        const bool g11_auto = !off11_disabled && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
         if (!table_forced && arch != "gfx1151" && !g11_auto) return nullptr;
         if (!table_forced && !cwsr_safe) {
             std::fprintf(stderr, "prefill gemm: gfx1103 hipBLASLt tuning table skipped because amdgpu.cwsr_enable is not 0 "
@@ -520,8 +593,12 @@ struct RocBlasState {
 };
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
-    const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
-    if (!path || !*path) return nullptr;
+    static const std::string env_rb_tuning = [] {
+        const char* v = std::getenv("STRATA_ROCBLAS_TUNING");
+        return v ? std::string(v) : std::string();
+    }();
+    if (env_rb_tuning.empty()) return nullptr;
+    const char* path = env_rb_tuning.c_str();
     auto state = std::make_unique<RocBlasState>();
     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
@@ -534,13 +611,11 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
         return nullptr;
     }
     int device = 0;
-    hipDeviceProp_t properties{};
-    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) {
+    std::string arch;
+    if (hipGetDevice(&device) != hipSuccess || !cached_hip_dev_arch(device, arch)) {
         std::fprintf(stderr, "prefill gemm: HIP device query failed; rocBLAS's default kernels run\n");
         return nullptr;
     }
-    std::string arch(properties.gcnArchName);
-    if (const auto suffix = arch.find(':'); suffix != std::string::npos) arch.resize(suffix);
     std::filesystem::path file(path);
     std::error_code ec;
     if (std::filesystem::is_directory(file, ec)) {
@@ -647,21 +722,28 @@ bool prompt_f16() {
     // (#835) STRATA_HIP_PROMPT_F16=1 turns it on.  It changes the prompt path's numbers (an FP16 rounding of each 16-bit GEMM's output), so a card
     // gets it unasked only where it was measured: the Radeon 780M (gfx1103, integrated, Linux) and the discrete RX 6000 cards (gfx1030 / 1031 / 1032, #5151;
     // strata::core::prompt_f16_resolve), where =0 is the way back.
-    const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
-    hipDeviceProp_t p{};
-    if (hipGetDeviceProperties(&p, dev) != hipSuccess) { (void) hipGetLastError(); p.gcnArchName[0] = 0; p.integrated = 0; }
+    struct CachedEnv { bool set; std::string val; };
+    static const CachedEnv env_pf16 = [] {
+        const char* v = std::getenv("STRATA_HIP_PROMPT_F16");
+        return v != nullptr ? CachedEnv{true, std::string(v)} : CachedEnv{false, {}};
+    }();
+    const char* e = env_pf16.set ? env_pf16.val.c_str() : nullptr;
+    std::string arch_base;
+    char arch_raw[256] = {};
+    int integrated = 0;
+    if (!cached_hip_dev_arch(dev, arch_base, arch_raw, sizeof(arch_raw), &integrated)) { arch_raw[0] = 0; integrated = 0; }
 #if defined(_WIN32)
     constexpr bool kWin = true;
 #else
     constexpr bool kWin = false;
 #endif
-    const bool on = strata::core::prompt_f16_resolve(e, p.gcnArchName, p.integrated != 0, kWin);
+    const bool on = strata::core::prompt_f16_resolve(e, arch_raw, integrated != 0, kWin);
     if (on && e != nullptr) std::fprintf(stderr, "strata prefill: HIP device %d%s%s - STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit GEMMs run FP16 in and out "
                                  "(rocBLAS is tuned only for that on gfx103x; not bit-identical to the default)%s",
-                         dev, p.gcnArchName[0] ? " " : "", p.gcnArchName, "\n");
-    else if (on && std::strncmp(p.gcnArchName, "gfx103", 6) == 0)
+                         dev, arch_raw[0] ? " " : "", arch_raw, "\n");
+    else if (on && std::strncmp(arch_raw, "gfx103", 6) == 0)
         std::fprintf(stderr, "strata prefill: HIP device %d %s - the prompt's 16-bit GEMMs run FP16 in and out by default here (rocBLAS is tuned for that on "
-                             "gfx103x; STRATA_HIP_PROMPT_F16=0 keeps the old route)%s", dev, p.gcnArchName, "\n");
+                             "gfx103x; STRATA_HIP_PROMPT_F16=0 keeps the old route)%s", dev, arch_raw, "\n");
     // (#5151: the start-up tip that asked gfx103x owners to set STRATA_HIP_PROMPT_F16=1 is gone: users never set variables.  On a discrete RX 6000 card the
     // FP16 route is the default now (prompt_f16_resolve): against the exact FP32 products it is no further from exact than the old route and 11-14 % faster.)
     cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
