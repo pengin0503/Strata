@@ -1,6 +1,7 @@
 // src/q4lite/q4_mtp.cu - see q4_mtp.hpp.  The MTP layer on plain fp32 weights (BF16 on file, widened at load), the routed experts through KEXP's kernels (the sidecar's own
 // Section 3 / 4, layer_base 0), the attention through q4_attn (own KV cache and indexer state), and the greedy speculative loop.
 #include "q4_mtp.hpp"
+#include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/phase_sampling.hpp"
 #include "strata/spec/mtp_cum_window.hpp"
 
@@ -233,6 +234,7 @@ struct Q4Mtp::Impl {
           *y = nullptr, *xr = nullptr, *pq = nullptr, *pk = nullptr, *pv = nullptr, *pix = nullptr, *po = nullptr, *rlog = nullptr, *rw = nullptr, *shg = nullptr, *shu = nullptr,
           *sha = nullptr, *shy = nullptr, *sg = nullptr, *gu = nullptr, *act = nullptr, *ye = nullptr, *lg = nullptr, *xlast = nullptr;
     int* ridx = nullptr;
+    int* moe_ctr = nullptr;
     gpu::GroupWork gw;
     bool have_gw = false;
     double load_seconds = 0;
@@ -293,8 +295,11 @@ struct Q4Mtp::Impl {
         if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
     void moe_routed(int n) {
+        static const bool use_fused = strata::core::resolve_fusion_flag("STRATA_Q4_FUSED", /*fallback_mega_fuse=*/true);
         const int P = n * c.top_k;
-        if (n >= 16 && have_gw) {
+        if (use_fused && n == 1 && moe_ctr && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+            gpu::moe_experts_fused(sec4, d_experts, 0, ridx, c.top_k, c.D, c.I_moe, xr, 0.0f, false, gu, ye, moe_ctr, slab_tab, s);
+        } else if (n >= 16 && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
             gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
             gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
@@ -456,7 +461,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     float** fp[] = {&I.E, &I.Ex, &I.en, &I.e2, &I.HN, &I.H2, &I.Rm, &I.hn, &I.u, &I.t, &I.raw, &I.x, &I.y, &I.xr, &I.pq, &I.pk, &I.pv, &I.pix, &I.po, &I.rlog, &I.rw, &I.shg, &I.shu, &I.sha,
                     &I.shy, &I.sg, &I.gu, &I.act, &I.ye, &I.lg, &I.xlast};
     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
-    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
+    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4) + al(32 * sizeof(int));   // d_ids, d_arg, ridx, moe_ctr
     for (size_t n : fl) total += al(n * 4);
     const int kv_fmt_was = attn_kv_format();
     const char* q4_draft_kv_fp16_env = std::getenv("STRATA_DRAFT_KV_FP16");
@@ -516,6 +521,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.d_ids = static_cast<int*>(take(M * 4));
     I.d_arg = static_cast<int*>(take(M * 4));
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
+    I.moe_ctr = static_cast<int*>(take(32 * sizeof(int)));
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return fail_init(); }
     bool ast_ok = false;
@@ -544,6 +550,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
             return fail_init();
         I.emb_rows = rows;
     }
+    if (!cu_ok(cudaMemsetAsync(I.moe_ctr, 0, 32 * sizeof(int), I.s), "MTP moe_ctr zero", err)) return fail_init();
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return fail_init(); }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return fail_init(); }
     I.have_gw = true;
