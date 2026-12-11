@@ -583,7 +583,8 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
 #if defined(STRATA_HIP_GFX906)
-    if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
+    static const bool router_block = (std::getenv("STRATA_ROUTER_BLOCK") != nullptr);
+    if (n_expert <= 64 * RW_PER && !router_block) {
         router_top10_wave_kernel<<<(unsigned) n_tokens, 64, 0, (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k,
                                                                                        ids, weights);
         check_and_sync("router_top10", stream);

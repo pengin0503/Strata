@@ -707,7 +707,8 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
     const auto* x = static_cast<const Q81*>(xq);
     cudaStream_t s = (cudaStream_t) stream;
     const int xs = n_in / 32;
-    if ((type == 12 || type == 13) && ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+    static const bool kq_all = (std::getenv("STRATA_RDNA_KQ_ALL") != nullptr);
+    if ((type == 12 || type == 13) && ncols < 4 && !kq_all) return false;
     const bool use_nt = rdna3_nt_moe_load_enabled();
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
