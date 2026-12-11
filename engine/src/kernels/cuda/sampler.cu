@@ -34,7 +34,7 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 constexpr int kSelMax = 64;
 constexpr int kNegInfBits = (int) 0xff800000u;
 
-#if defined(__gfx1101__)
+#if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32)
 #define STRATA_SAMPLER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
 #define STRATA_SAMPLER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
@@ -53,12 +53,17 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
 #define STRATA_SAMPLER_DPP_WAVE32 1
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+#define STRATA_SAMPLER_DPP_ROW_XMASK 1
+#else
+#define STRATA_SAMPLER_DPP_ROW_XMASK 0
+#endif
 #else
 #define STRATA_SAMPLER_DPP_WAVE32 0
+#define STRATA_SAMPLER_DPP_ROW_XMASK 0
 #endif
 
 template <int M>
@@ -67,10 +72,38 @@ __device__ __forceinline__ int shfl_xor_i32(int x) {
     if constexpr (M == 16) {
         return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
     } else {
+#if STRATA_SAMPLER_DPP_ROW_XMASK
         return __builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false);
+#else
+        if constexpr (M == 1) return __builtin_amdgcn_mov_dpp(x, 0xB1, 0xF, 0xF, false);
+        else if constexpr (M == 2) return __builtin_amdgcn_mov_dpp(x, 0x4E, 0xF, 0xF, false);
+        else return __hip_ds_swizzle(x, (M << 10) | 0x1F);
+#endif
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, x, M);
+#endif
+}
+
+__device__ __forceinline__ int shfl_bcast0_i32(int x) {
+#if STRATA_SAMPLER_DPP_WAVE32
+    return __builtin_amdgcn_readfirstlane(x);
+#else
+    return __shfl_sync(kWarpFullMask, x, 0);
+#endif
+}
+
+__device__ __forceinline__ double shfl_bcast0_f64(double x) {
+#if STRATA_SAMPLER_DPP_WAVE32
+    int w[2];
+    memcpy(w, &x, sizeof(double));
+    w[0] = __builtin_amdgcn_readfirstlane(w[0]);
+    w[1] = __builtin_amdgcn_readfirstlane(w[1]);
+    double out;
+    memcpy(&out, w, sizeof(double));
+    return out;
+#else
+    return __shfl_sync(kWarpFullMask, x, 0);
 #endif
 }
 
@@ -321,7 +354,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
         __syncwarp();
         double sum = 0.0;
         if (lane == 0) for (int i = 0; i < k; ++i) sum += ex[i];
-        sum = __shfl_sync(kWarpFullMask, sum, 0);
+        sum = shfl_bcast0_f64(sum);
         if (sum > 0.0 && isfinite(sum)) {
             for (int i = lane; i < k; i += kWarpSize) ex[i] = ex[i] / sum;
         } else {
@@ -336,7 +369,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
                 if (cum >= (double) p.top_p) { cut = i + 1; break; }
             }
         }
-        cut = __shfl_sync(kWarpFullMask, cut, 0);
+        cut = shfl_bcast0_i32(cut);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
         __syncwarp();
@@ -363,7 +396,7 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     __syncwarp();
     double sum = 0.0;
     if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += ex[i];
-    sum = __shfl_sync(kWarpFullMask, sum, 0);
+    sum = shfl_bcast0_f64(sum);
     if (sum > 0.0 && isfinite(sum)) {
         for (int i = lane; i < n_keep; i += kWarpSize) ex[i] = ex[i] / sum;
     } else {
@@ -618,7 +651,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 }
 
 // SPLIT STAGE 2: one Wave32 warp per row merges block lists and runs the tail.
-__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 4)
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 1)
 sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
                            int* __restrict__ out) {
     const int t = blockIdx.x;
@@ -667,7 +700,7 @@ coupled_penalize_kernel(float* __restrict__ logits, int nv, const int* __restric
     }
 }
 
-__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 4)
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 1)
 coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kpart,
                      const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
                      const int* __restrict__ sub_to_id, int* __restrict__ ring, int cap, int j,
@@ -699,7 +732,7 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
 }
 
 // ---- PROBABILISTIC DRAFT ACCEPTANCE ----
-__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 4)
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 1)
 spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kpart,
                         const SamplerParams* __restrict__ dp, const int* __restrict__ step_rec,
                         const int* __restrict__ sub_to_id, int* __restrict__ ring, int cap, int j,
@@ -757,7 +790,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
 }
 
 template <bool Augmented>
-__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 4)
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(kWarpSize, 1)
 spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k, int T,
                          const int32_t* __restrict__ dtok, const int32_t* __restrict__ qbuf, int n_q,
                          int* __restrict__ out) {
@@ -798,8 +831,8 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         if (lane == 0 && kind == strata::core::proposal::RowKind::MuOffer && (d < 0 || d >= n_vocab)) dec = 3;
         if (lane == 0 && kind == strata::core::proposal::RowKind::NullTail) { dec = 2; point = 0; }
     }
-    dec = __shfl_sync(kWarpFullMask, dec, 0);
-    point = __shfl_sync(kWarpFullMask, point, 0);
+    dec = shfl_bcast0_i32(dec);
+    point = shfl_bcast0_i32(point);
     if (dec == 2) {
         for (int i = lane; i < n_keep; i += kWarpSize) {
             double wi;
