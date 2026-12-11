@@ -32,7 +32,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -66,28 +65,33 @@ __device__ __forceinline__ void store_activation(uint16_t* dst, int i, float x) 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-__device__ __forceinline__ double warp_sum(double v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    return __shfl_sync(0xFFFFFFFFu, v, 0);
-}
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_GR_DPP_WAVE32 1
+#else
+#define STRATA_GR_DPP_WAVE32 0
+#endif
 
 __device__ __forceinline__ float warp_sumf(float v) {
+#if STRATA_GR_DPP_WAVE32
+    // Bit-exact with the 16/8/4/2/1 __shfl_down_sync + lane-0 broadcast tree (IEEE-754 + is commutative),
+    // replacing all 6 ds_bpermute LDS shuffles with in-register permlanex16 + row_xmask DPP.
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     return __shfl_sync(0xFFFFFFFFu, v, 0);
+#endif
 }
 
-/// The FP32 block-wide sum, for the reason the review's G5 states: this is a GeForce part and FP64 runs at a
-/// small fraction of FP32, so a `double` reduction turns a bandwidth kernel into a latency kernel.
-///
-/// The scratch is taken as `double*` and reinterpreted as `float*` rather than changing the callers' shared
-/// arrays, because `double scratch[8]` is 64 bytes and so is at least as large as the `float[8]` this needs -
-/// the cast cannot overrun, and it keeps the change to one function instead of one per caller.
-__device__ float block_sumf(float v, double* scratch_raw) {
-    float* scratch = (float*) scratch_raw;
-    // The leading barrier is not decoration - see the note on `block_sum` above: the result is read straight out
-    // of `scratch[0]` by every thread and a later call reuses the array, so without it a fast thread can
-    // overwrite `scratch[0]` before a slow one has read the previous result.
-    __syncthreads();
+/// FP32 block-wide sum (single-use per kernel invocation; caller owns `float scratch[WARPS]`).
+__device__ __forceinline__ float block_sumf(float v, float* scratch) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     v = warp_sumf(v);
     if (lane == 0) scratch[warp] = v;
@@ -95,29 +99,6 @@ __device__ float block_sumf(float v, double* scratch_raw) {
     const int nw = ((int) blockDim.x + 31) >> 5;
     v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0f;
     if (warp == 0) v = warp_sumf(v);
-    if (threadIdx.x == 0) scratch[0] = v;
-    __syncthreads();
-    return scratch[0];
-}
-
-/// Block-wide sum in DOUBLE, broadcast to every thread.
-///
-/// Double because `ref/gr.py` reduces in float64 for the norm and the bottleneck, and because a block-wide
-/// f32 sum of 2560 squares is a different number from the reference's; the shuffle tree here also reorders
-/// the additions, so the only defence is enough precision that the order stops mattering.
-///
-/// The leading `__syncthreads()` is not decoration: the result is read straight out of `scratch[0]` by every
-/// thread, and a later call reuses the same array.  Without a barrier on entry a fast thread can overwrite
-/// `scratch[0]` before a slow one has read the previous result - a race that is invisible in most runs.
-__device__ double block_sum(double v, double* scratch) {
-    __syncthreads();
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    if (lane == 0) scratch[warp] = v;
-    __syncthreads();
-    const int nw = ((int) blockDim.x + 31) >> 5;
-    v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0;
-    if (warp == 0) v = warp_sum(v);
     if (threadIdx.x == 0) scratch[0] = v;
     __syncthreads();
     return scratch[0];
@@ -133,9 +114,9 @@ __device__ double block_sum(double v, double* scratch) {
 /// normalise by its own square.  That mistake is silent - it produces a plausible vector of the right shape -
 /// and it is what `gr_parity`'s `mixed vs reference` caught at 2.0e+01 in round 196.
 template <bool FP32_ACT>
-__global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w_norm, float eps,
+__global__ void __launch_bounds__(THREADS) gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w_norm, float eps,
                                int n_embd, float* __restrict__ xn, uint16_t* __restrict__ xq) {
-    __shared__ double scratch[8];
+    __shared__ float scratch[WARPS];
     const int c = blockIdx.x;
     const float* Rc = R + (size_t) c * n_embd;
     float* xnc = xn + (size_t) c * n_embd;
@@ -162,7 +143,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
 
 /// `lo = silu((bf16(xn) @ w_down.T) / hc)`, ONE BLOCK PER OUTPUT ROW with its warps splitting the reduction.
 template <typename Activation>
-__global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t* __restrict__ w_down, int hc_dim,
+__global__ void __launch_bounds__(THREADS) gr_down_kernel(const Activation* __restrict__ xq, const uint16_t* __restrict__ w_down, int hc_dim,
                                int hc_lr, int hc, Activation* __restrict__ lq,
                                const uint16_t* __restrict__ w_inject, float* __restrict__ inject, bool do_inject) {
     const int k = blockIdx.x;
@@ -246,7 +227,7 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t
 
 /// `gated[i] = xn[i] * sigmoid(bf16(lo) @ w_up.T)`, one warp per output row, lanes striding hc_lr.
 template <typename Activation>
-__global__ void gr_gate_kernel(const Activation* __restrict__ lq, const uint16_t* __restrict__ w_up,
+__global__ void __launch_bounds__(THREADS) gr_gate_kernel(const Activation* __restrict__ lq, const uint16_t* __restrict__ w_up,
                                const float* __restrict__ xn, int hc_dim, int hc_lr, float* __restrict__ gated) {
     const int i = blockIdx.x * WARPS + (threadIdx.x >> 5);
     if (i >= hc_dim) return;
@@ -263,7 +244,7 @@ __global__ void gr_gate_kernel(const Activation* __restrict__ lq, const uint16_t
 
 /// `mixed[d] = mean over c of gated[c][d]`.  Flat elementwise: the mean is over the streams, which are
 /// strided by n_embd, so no cross-thread reduction is needed at all.
-__global__ void gr_mean_kernel(const float* __restrict__ gated, int n_embd, int hc, float* __restrict__ mixed) {
+__global__ void __launch_bounds__(THREADS) gr_mean_kernel(const float* __restrict__ gated, int n_embd, int hc, float* __restrict__ mixed) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= n_embd) return;
     float m = 0.0f;
@@ -275,60 +256,27 @@ __global__ void gr_mean_kernel(const float* __restrict__ gated, int n_embd, int 
 /// stream; a warp computes one column's dot per stream (the same lane stride and warp_sumf as the old gate),
 /// the per-stream values meet in shared, and the mean adds them in the same c order as the old kernel.
 template <typename Activation>
-__global__ void gr_gate_mean_kernel(const Activation* __restrict__ lq, const uint16_t* __restrict__ w_up,
+__global__ void __launch_bounds__(THREADS) gr_gate_mean_kernel(const Activation* __restrict__ lq, const uint16_t* __restrict__ w_up,
                                     const float* __restrict__ xn, int hc_lr, int n_embd, int hc,
                                     float* __restrict__ mixed) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int d = blockIdx.x * WARPS + warp;
-    __shared__ float g[4][WARPS];
-    if (d < n_embd) {
-        for (int c = 0; c < hc; ++c) {
-            const int i = c * n_embd + d;
-            const uint16_t* row = w_up + (size_t) i * hc_lr;
-            float acc = 0.0f;
-            for (int k = lane; k < hc_lr; k += 32)
-                acc += activation_f32(lq[k]) * bf16_bits_to_f32(row[k]);
-            acc = warp_sumf(acc);
-            if (lane == 0) g[c][warp] = xn[i] * sigmoid_f(acc);
-        }
+    if (d >= n_embd) return;
+    float m = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const int i = c * n_embd + d;
+        const uint16_t* row = w_up + (size_t) i * hc_lr;
+        float acc = 0.0f;
+        for (int k = lane; k < hc_lr; k += 32)
+            acc += activation_f32(lq[k]) * bf16_bits_to_f32(row[k]);
+        acc = warp_sumf(acc);
+        if (lane == 0) m = __fadd_rn(m, __fmul_rn(xn[i], sigmoid_f(acc)));
     }
-    __syncthreads();
-    if (threadIdx.x < WARPS) {
-        const int dd = blockIdx.x * WARPS + threadIdx.x;
-        if (dd < n_embd) {
-            float m = 0.0f;
-            for (int c = 0; c < hc; ++c) m += g[c][threadIdx.x];
-            mixed[dd] = m / (float) hc;
-        }
-    }
+    if (lane == 0) mixed[d] = m / (float) hc;
 }
 
-/// `inject[c] = bf16(xn) @ w_inject[c]`, one value per stream: ONE WARP PER STREAM, lanes striding hc_dim.
-///
-/// This mirrors `gr_down_kernel` rather than using a block-wide reduction.  `hc` is 4 at the real geometry,
-/// so a block per stream would put 256 threads on a 10240-element dot and leave the reduction to do all the
-/// work; a warp per stream is the same shape as the down projection and reuses its pattern exactly.  The
-/// whole kernel is one block of `32*hc` threads, which is small - and it is a 4-value output, so it is.
-template <typename Activation>
-__global__ void gr_inject_kernel(const Activation* __restrict__ xq, const uint16_t* __restrict__ w_inject,
-                                 int hc_dim, int hc, float* __restrict__ inject) {
-    const int c = threadIdx.x >> 5;
-    if (c >= hc) return;
-    const int lane = threadIdx.x & 31;
-    const uint16_t* row = w_inject + (size_t) c * hc_dim;
-    // FP32, for the same reason as `gr_down_kernel` - and this one is worse.  A ONE-BLOCK kernel doing four
-    // 10,240-element FP64 reductions measured **3.70 ms/token, 11.1% of all GPU time, from a single SM out of
-    // 48.**  It is the fourth largest consumer of GPU time in the engine and it cannot use more than 1/48th of
-    // the machine.  In FP32 the same reduction is a few microseconds and the block size stops mattering.
-    float acc = 0.0f;
-    for (int i = lane; i < hc_dim; i += 32)
-        acc += activation_f32(xq[i]) * bf16_bits_to_f32(row[i]);
-    acc = warp_sumf(acc);
-    if (lane == 0) inject[c] = acc;
-}
-
-__global__ void gr_write_kernel(const float* __restrict__ R, const float* __restrict__ block_out,
+__global__ void __launch_bounds__(THREADS) gr_write_kernel(const float* __restrict__ R, const float* __restrict__ block_out,
                                 const float* __restrict__ inject, int n_embd, int hc, float* __restrict__ out) {
     // w = 2*sigmoid(inject/hc), computed once per stream in shared rather than per element.
     extern __shared__ unsigned char smem_raw[];
