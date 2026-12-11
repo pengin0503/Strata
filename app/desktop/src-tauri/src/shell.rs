@@ -353,13 +353,18 @@ pub fn apply_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))
             .ok_or_else(|| "HOME is not set".to_string())?;
+        let launch_exe = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str).to_string());
         let path = base.join("autostart/strata.desktop");
         if enabled {
             if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-            std::fs::write(&path, linux_desktop_entry(&exe_str)).map_err(|e| e.to_string())
+            std::fs::write(&path, linux_desktop_entry(&launch_exe)).map_err(|e| e.to_string())
         } else {
             let _ = std::fs::remove_file(&path);
             Ok(())
