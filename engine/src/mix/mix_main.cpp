@@ -6,6 +6,7 @@
 // + Qwen4-35B-A3B-PLE-IQ4_NL.gguf, reusing q4lite's compiled GDN/QSA/HC/Router/PLE kernels.
 
 #include "strata/core/mix1_gpu_model.hpp"
+#include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/lm_head_lora.hpp"
 #include "mix_gguf_lora.hpp"
 #include "strata/kernels/mix_mad1_gfx1101.hpp"
@@ -187,9 +188,11 @@ struct MixRuntime {
     strata::q4lite::AttnVerifyBuf attn_vb[kLayers];
     strata::q4lite::AttnWinDev attn_win_dev{};
     int32_t* d_win_ids = nullptr;
-    int32_t* d_keep = nullptr;
+    int32_t* d_spec_out = nullptr;         // [kMaxN + 1] coalesced {d_argmax[0..kMaxN-1], d_keep}
+    int32_t* d_keep = nullptr;             // alias to d_spec_out + kMaxN when enable_spec
     int32_t* h_win_ids_pinned = nullptr;
-    int32_t* h_keep_pinned = nullptr;
+    int32_t* h_spec_out_pinned = nullptr;  // [kMaxN + 1] coalesced pinned D2H buffer
+    int32_t* h_keep_pinned = nullptr;      // alias to h_spec_out_pinned + kMaxN when enable_spec
     bool spec_enabled = false;
     hipGraphExec_t verify_graph_exec[kMaxN + 1] = {};
     bool verify_warmed[kMaxN + 1] = {};
@@ -507,9 +510,16 @@ struct MixRuntime {
             check_hip(hipMalloc(&d_attn_win_buf, strata::q4lite::attn_win_dev_bytes(attn_shape)), "attn_win_dev");
             strata::q4lite::attn_win_dev_assign(attn_shape, d_attn_win_buf, attn_win_dev);
             check_hip(hipMalloc(&d_win_ids, kMaxN * sizeof(int32_t)), "d_win_ids");
-            check_hip(hipMalloc(&d_keep, sizeof(int32_t)), "d_keep");
+            // Wave 13a: coalesce d_argmax[0..kMaxN-1] + d_keep into one contiguous [kMaxN + 1] buffer
+            // so verify_step() reads both in a single 24-byte pinned D2H DMA instead of two transfers.
+            static_assert(sizeof(int) == sizeof(int32_t), "int must be 32-bit");
+            check_hip(hipMalloc(&d_spec_out, static_cast<size_t>(kMaxN + 1) * sizeof(int32_t)), "d_spec_out");
+            d_argmax = d_spec_out;
+            d_keep = d_spec_out + kMaxN;
             check_hip(hipHostMalloc(&h_win_ids_pinned, kMaxN * sizeof(int32_t)), "h_win_ids_pinned");
-            check_hip(hipHostMalloc(&h_keep_pinned, sizeof(int32_t)), "h_keep_pinned");
+            check_hip(hipHostMalloc(&h_spec_out_pinned, static_cast<size_t>(kMaxN + 1) * sizeof(int32_t)), "h_spec_out_pinned");
+            h_argmax_pinned = h_spec_out_pinned;
+            h_keep_pinned = h_spec_out_pinned + kMaxN;
         }
 
         // Allocate activation buffers (sized for alloc_n = 1 or kMaxN)
@@ -548,6 +558,11 @@ struct MixRuntime {
             check_hip(hipMalloc(&d_dedup_plan, sizeof(strata::kernels::Mix1DedupPlan)), "d_dedup_plan");
             const char* env_dedup = std::getenv("STRATA_MIX_DEDUP_MOE");
             use_dedup_moe = (env_dedup && std::atoi(env_dedup) != 0);
+        }
+        // Wave 13a: parse fusion flags unconditionally so prefill_chunks() and N=1 decode
+        // honor STRATA_MIX_PF_FUSE / STRATA_MIX_FUSE_DENSE_PROJ / STRATA_MIX_MICRO_FUSE
+        // even when speculative decoding is disabled.
+        {
             const char* env_fuse_dense = std::getenv("STRATA_MIX_FUSE_DENSE_PROJ");
             use_fuse_dense_proj = (env_fuse_dense && std::atoi(env_fuse_dense) != 0);
             const char* env_micro = std::getenv("STRATA_MIX_MICRO_FUSE");
@@ -561,7 +576,7 @@ struct MixRuntime {
         alloc_f(&d_sh_ar, N * kIShared, "d_sh_ar");
         alloc_f(&d_sh_y, N * kD, "d_sh_y");
         alloc_f(&d_logits, N * kV, "d_logits");
-        check_hip(hipMalloc(&d_argmax, N * sizeof(int)), "d_argmax");
+        if (!d_argmax) check_hip(hipMalloc(&d_argmax, N * sizeof(int)), "d_argmax");
 
         alloc_f(&d_ple_emb, N * kPleDim, "d_ple_emb");
         alloc_f(&d_ple_key, N * kHD, "d_ple_key");
@@ -576,7 +591,7 @@ struct MixRuntime {
 
         check_hip(hipHostMalloc(&h_embed_pinned, N * kD * sizeof(float)), "h_embed_pinned");
         check_hip(hipHostMalloc(&h_ple_pinned, N * kPleDim * sizeof(float)), "h_ple_pinned");
-        check_hip(hipHostMalloc(&h_argmax_pinned, N * sizeof(int)), "h_argmax_pinned");
+        if (!h_argmax_pinned) check_hip(hipHostMalloc(&h_argmax_pinned, N * sizeof(int)), "h_argmax_pinned");
         check_hip(hipStreamSynchronize(stream), "init sync");
     }
 
@@ -932,8 +947,11 @@ struct MixRuntime {
             enqueue_40l_verify_commit(N);
         }
 
-        check_hip(hipMemcpyAsync(h_keep_pinned, d_keep, sizeof(int32_t), hipMemcpyDeviceToHost, stream), "keep D2H");
-        check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, static_cast<size_t>(N) * sizeof(int), hipMemcpyDeviceToHost, stream), "am D2H");
+        // Wave 13a: single coalesced D2H DMA for d_argmax[0..kMaxN-1] + d_keep (24 bytes).
+        check_hip(hipMemcpyAsync(h_spec_out_pinned, d_spec_out,
+                                 static_cast<size_t>(kMaxN + 1) * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream),
+                  "spec_out D2H");
         check_hip(hipStreamSynchronize(stream), "verify sync");
 
         out_keep = *h_keep_pinned;
@@ -971,34 +989,64 @@ struct MixRuntime {
             strata::kernels::mix_fwht128_f32(d_x, d_xr, kD, stream);
 
             if (!L.is_qsa) {
-                strata::kernels::mix_mad1_gemv_f32(L.gdn.qkv.d_codes, L.gdn.qkv.d_scale, d_xr, d_qkv,
-                                                   L.gdn.qkv.N, L.gdn.qkv.K, L.gdn.qkv.bits, L.gdn.qkv.group_bf16,
-                                                   kMadA, kMadB, stream);
-                strata::kernels::mix_mad1_gemv_f32(L.gdn.z.d_codes, L.gdn.z.d_scale, d_xr, d_z,
-                                                   L.gdn.z.N, L.gdn.z.K, L.gdn.z.bits, L.gdn.z.group_bf16,
-                                                   kMadA, kMadB, stream);
-                strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, 1, d_a, d_b, stream);
+                if (use_fuse_dense_proj) {
+                    strata::kernels::mix_mad1_gemv_pair_batch_f32(
+                        L.gdn.qkv.d_codes, L.gdn.qkv.d_scale, d_qkv, L.gdn.qkv.N,
+                        L.gdn.z.d_codes, L.gdn.z.d_scale, d_z, L.gdn.z.N,
+                        d_xr, 1, L.gdn.qkv.K, L.gdn.qkv.bits, L.gdn.qkv.group_bf16, kMadA, kMadB, stream);
+                } else {
+                    strata::kernels::mix_mad1_gemv_f32(L.gdn.qkv.d_codes, L.gdn.qkv.d_scale, d_xr, d_qkv,
+                                                       L.gdn.qkv.N, L.gdn.qkv.K, L.gdn.qkv.bits, L.gdn.qkv.group_bf16,
+                                                       kMadA, kMadB, stream);
+                    strata::kernels::mix_mad1_gemv_f32(L.gdn.z.d_codes, L.gdn.z.d_scale, d_xr, d_z,
+                                                       L.gdn.z.N, L.gdn.z.K, L.gdn.z.bits, L.gdn.z.group_bf16,
+                                                       kMadA, kMadB, stream);
+                }
+                if (use_micro_fuse) {
+                    strata::kernels::mix_gdn_ab_gates_batch_f32(
+                        L.gdn.a, L.gdn.b, d_x, L.gdn.dt_bias, L.gdn.ssm_a,
+                        gdn_scratch.gate, gdn_scratch.beta, 1, gdn_shape.hv, kD, stream);
+                    strata::kernels::fused_gdn_conv_l2(
+                        gdn_states[il].hist, d_qkv, L.gdn.conv, gdn_scratch.h,
+                        gdn_shape.conv_dim(), 2 * gdn_shape.hk, kEps, stream);
+                    strata::kernels::fused_gdn_step_norm(
+                        gdn_states[il].S, gdn_scratch.h,
+                        gdn_scratch.h + static_cast<size_t>(gdn_shape.hk) * gdn_shape.S,
+                        gdn_scratch.h + static_cast<size_t>(2 * gdn_shape.hk) * gdn_shape.S,
+                        gdn_scratch.gate, gdn_scratch.beta, d_z, L.gdn.norm, kEps,
+                        d_mix_out, gdn_shape.hk, gdn_shape.hv, stream);
+                } else {
+                    strata::q4lite::gpu::gemv_f32_pair(L.gdn.a, L.gdn.b, 32, kD, d_x, 1, d_a, d_b, stream);
 
-                strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
-                if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], gdn_scratch,
-                                             d_qkv, d_z, d_a, d_b, 1, d_mix_out, stream, err)) {
-                    std::fprintf(stderr, "ERROR: gdn_run L%d: %s\n", il, err.c_str());
-                    std::exit(1);
+                    strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
+                    if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], gdn_scratch,
+                                                 d_qkv, d_z, d_a, d_b, 1, d_mix_out, stream, err)) {
+                        std::fprintf(stderr, "ERROR: gdn_run L%d: %s\n", il, err.c_str());
+                        std::exit(1);
+                    }
                 }
                 strata::kernels::mix_fwht128_f32(d_mix_out, d_mix_rot, 4096, stream);
                 strata::kernels::mix_mad1_gemv_f32(L.gdn.out.d_codes, L.gdn.out.d_scale, d_mix_rot, d_y,
                                                    L.gdn.out.N, L.gdn.out.K, L.gdn.out.bits, L.gdn.out.group_bf16,
                                                    kMadA, kMadB, stream);
             } else {
-                strata::kernels::mix_mad1_gemv_f32(L.attn.q.d_codes, L.attn.q.d_scale, d_xr, d_qkv,
-                                                   L.attn.q.N, L.attn.q.K, L.attn.q.bits, L.attn.q.group_bf16,
-                                                   kMadA, kMadB, stream);
-                strata::kernels::mix_mad1_gemv_f32(L.attn.k.d_codes, L.attn.k.d_scale, d_xr, d_k,
-                                                   L.attn.k.N, L.attn.k.K, L.attn.k.bits, L.attn.k.group_bf16,
-                                                   kMadA, kMadB, stream);
-                strata::kernels::mix_mad1_gemv_f32(L.attn.v.d_codes, L.attn.v.d_scale, d_xr, d_v,
-                                                   L.attn.v.N, L.attn.v.K, L.attn.v.bits, L.attn.v.group_bf16,
-                                                   kMadA, kMadB, stream);
+                if (use_fuse_dense_proj) {
+                    strata::kernels::mix_mad1_gemv_triple_batch_f32(
+                        L.attn.q.d_codes, L.attn.q.d_scale, d_qkv, L.attn.q.N,
+                        L.attn.k.d_codes, L.attn.k.d_scale, d_k, L.attn.k.N,
+                        L.attn.v.d_codes, L.attn.v.d_scale, d_v, L.attn.v.N,
+                        d_xr, 1, L.attn.q.K, L.attn.q.bits, L.attn.q.group_bf16, kMadA, kMadB, stream);
+                } else {
+                    strata::kernels::mix_mad1_gemv_f32(L.attn.q.d_codes, L.attn.q.d_scale, d_xr, d_qkv,
+                                                       L.attn.q.N, L.attn.q.K, L.attn.q.bits, L.attn.q.group_bf16,
+                                                       kMadA, kMadB, stream);
+                    strata::kernels::mix_mad1_gemv_f32(L.attn.k.d_codes, L.attn.k.d_scale, d_xr, d_k,
+                                                       L.attn.k.N, L.attn.k.K, L.attn.k.bits, L.attn.k.group_bf16,
+                                                       kMadA, kMadB, stream);
+                    strata::kernels::mix_mad1_gemv_f32(L.attn.v.d_codes, L.attn.v.d_scale, d_xr, d_v,
+                                                       L.attn.v.N, L.attn.v.K, L.attn.v.bits, L.attn.v.group_bf16,
+                                                       kMadA, kMadB, stream);
+                }
                 strata::kernels::mix_bf16_gemv_f32(L.attn.ix_qk.d_w, d_x, d_ixqk, L.attn.ix_qk.N, L.attn.ix_qk.K, stream);
 
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
@@ -1025,14 +1073,25 @@ struct MixRuntime {
             (void)hipEventRecord(ev_fork, stream);
             (void)hipStreamWaitEvent(stream2, ev_fork, 0);
 
-            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_gate.d_codes, L.moe.sh_gate.d_scale, d_xr, d_sh_g,
-                                               L.moe.sh_gate.N, L.moe.sh_gate.K, L.moe.sh_gate.bits,
-                                               L.moe.sh_gate.group_bf16, kMadA, kMadB, stream2);
-            strata::kernels::mix_mad1_gemv_f32(L.moe.sh_up.d_codes, L.moe.sh_up.d_scale, d_xr, d_sh_u,
-                                               L.moe.sh_up.N, L.moe.sh_up.K, L.moe.sh_up.bits,
-                                               L.moe.sh_up.group_bf16, kMadA, kMadB, stream2);
-            strata::kernels::mix_swiglu_mul_f32(d_sh_g, d_sh_u, d_sh_a, kIShared, stream2);
-            strata::kernels::mix_fwht128_f32(d_sh_a, d_sh_ar, kIShared, stream2);
+            if (use_fuse_dense_proj) {
+                strata::kernels::mix_mad1_gemv_pair_batch_f32(
+                    L.moe.sh_gate.d_codes, L.moe.sh_gate.d_scale, d_sh_g, L.moe.sh_gate.N,
+                    L.moe.sh_up.d_codes, L.moe.sh_up.d_scale, d_sh_u, L.moe.sh_up.N,
+                    d_xr, 1, L.moe.sh_gate.K, L.moe.sh_gate.bits, L.moe.sh_gate.group_bf16, kMadA, kMadB, stream2);
+            } else {
+                strata::kernels::mix_mad1_gemv_f32(L.moe.sh_gate.d_codes, L.moe.sh_gate.d_scale, d_xr, d_sh_g,
+                                                   L.moe.sh_gate.N, L.moe.sh_gate.K, L.moe.sh_gate.bits,
+                                                   L.moe.sh_gate.group_bf16, kMadA, kMadB, stream2);
+                strata::kernels::mix_mad1_gemv_f32(L.moe.sh_up.d_codes, L.moe.sh_up.d_scale, d_xr, d_sh_u,
+                                                   L.moe.sh_up.N, L.moe.sh_up.K, L.moe.sh_up.bits,
+                                                   L.moe.sh_up.group_bf16, kMadA, kMadB, stream2);
+            }
+            if (use_micro_fuse) {
+                strata::kernels::mix_swiglu_fwht128_batch_f32(d_sh_g, d_sh_u, d_sh_ar, 1, kIShared, stream2);
+            } else {
+                strata::kernels::mix_swiglu_mul_f32(d_sh_g, d_sh_u, d_sh_a, kIShared, stream2);
+                strata::kernels::mix_fwht128_f32(d_sh_a, d_sh_ar, kIShared, stream2);
+            }
             strata::kernels::mix_mad1_gemv_f32(L.moe.sh_down.d_codes, L.moe.sh_down.d_scale, d_sh_ar, d_sh_y,
                                                L.moe.sh_down.N, L.moe.sh_down.K, L.moe.sh_down.bits,
                                                L.moe.sh_down.group_bf16, kMadA, kMadB, stream2);
@@ -1677,9 +1736,23 @@ struct MixRuntime {
         for (auto* p : d_kv_vram_bufs) { if (p) (void)hipFree(p); }
         for (auto* p : h_kv_pinned_bufs) { if (p) (void)hipHostFree(p); }
         freep(d_gdn_vb_buf); freep(d_attn_vb_buf); freep(d_attn_win_buf);
-        freep(d_win_ids); freep(d_keep);
+        freep(d_win_ids);
+        if (d_spec_out) {
+            freep(d_spec_out);
+            d_argmax = nullptr;
+            d_keep = nullptr;
+        } else {
+            freep(d_keep);
+        }
         if (h_win_ids_pinned) (void)hipHostFree(h_win_ids_pinned);
-        if (h_keep_pinned) (void)hipHostFree(h_keep_pinned);
+        if (h_spec_out_pinned) {
+            (void)hipHostFree(h_spec_out_pinned);
+            h_spec_out_pinned = nullptr;
+            h_argmax_pinned = nullptr;
+            h_keep_pinned = nullptr;
+        } else if (h_keep_pinned) {
+            (void)hipHostFree(h_keep_pinned);
+        }
         freep(d_embed); freep(d_h); freep(d_hn); freep(d_t); freep(d_u); freep(d_raw);
         freep(d_x); freep(d_xr); freep(d_xr_moe); freep(d_y);
         freep(d_qkv); freep(d_z); freep(d_a); freep(d_b); freep(d_mix_out); freep(d_mix_rot);
@@ -2039,13 +2112,41 @@ int main(int argc, char** argv) {
         const bool use_track14_sampler =
             (track14_facade && track14_cfg.enable_lossless_sampler &&
              track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy);
+        struct ScopedHostPin {
+            void* ptr = nullptr;
+            bool pinned = false;
+            ScopedHostPin(void* p, size_t bytes) : ptr(p) {
+                if (ptr && bytes > 0) {
+                    pinned = (hipHostRegister(ptr, bytes, hipHostRegisterDefault) == hipSuccess);
+                }
+            }
+            ~ScopedHostPin() {
+                if (pinned && ptr) (void)hipHostUnregister(ptr);
+            }
+            ScopedHostPin(const ScopedHostPin&) = delete;
+            ScopedHostPin& operator=(const ScopedHostPin&) = delete;
+        };
         std::vector<float> track14_h_logits;
         std::vector<int32_t> track14_history;
         if (max_tokens > 0 && use_track14_sampler) {
             track14_h_logits.resize(static_cast<size_t>(rt.kV));
             track14_history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
             track14_history.assign(prompt_ids.begin(), prompt_ids.end());
-            check_hip(hipMemcpy(track14_h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
+        }
+        // Wave 13a: pin logits host buffer once and use stream-async D2H DMA + stream sync
+        // instead of default-stream synchronous hipMemcpy on every sampled token.
+        ScopedHostPin track14_logits_pin(
+            (max_tokens > 0 && use_track14_sampler) ? track14_h_logits.data() : nullptr,
+            track14_h_logits.size() * sizeof(float));
+        auto copy_track14_logits = [&]() {
+            check_hip(hipMemcpyAsync(track14_h_logits.data(), rt.d_logits,
+                                     static_cast<size_t>(rt.kV) * sizeof(float),
+                                     hipMemcpyDeviceToHost, rt.stream),
+                      "track14 logits D2H");
+            check_hip(hipStreamSynchronize(rt.stream), "track14 logits sync");
+        };
+        if (max_tokens > 0 && use_track14_sampler) {
+            copy_track14_logits();
             next_tok = strata::mix::LosslessSampler::sample(
                 track14_h_logits, track14_history, track14_facade->active_sampler_config(), track14_rng);
         }
@@ -2061,7 +2162,7 @@ int main(int argc, char** argv) {
             if (g + 1 < max_tokens) {
                 next_tok = rt.step(next_tok, true);
                 if (use_track14_sampler) {
-                    check_hip(hipMemcpy(track14_h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
+                    copy_track14_logits();
                     next_tok = strata::mix::LosslessSampler::sample(
                         track14_h_logits, track14_history, track14_facade->active_sampler_config(), track14_rng);
                 }
