@@ -711,7 +711,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!I.mix->window_graph_ok(N)) { err = "window graphs are not available for N = " + std::to_string(N); return false; }
         if (N < 2 || N > 16 || n_logits != N) { err = "window: N must be 2..16 with logits for every row"; return false; }
         I.h_p0 = pos_;
-        if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
+        static const bool legacy_p0_h2d = []() {
+            const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (!legacy_p0_h2d) {
+            // Wave 11: write pos_ via kernarg launch instead of tiny 4B H2D DMA copy (bit-identical)
+            gpu::write_scalar_i32(I.d_p0, pos_, s);
+        } else if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
         I.win_mode = true; g_win_gemv = true;
         auto body_verify = [&](cudaStream_t st) -> bool {
