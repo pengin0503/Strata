@@ -1090,6 +1090,363 @@ void test_openuncensored_blk8_33_moe_and_stacking(const std::string& dir) {
                 ou_rep.active_layers, ou_rep.matched_pairs, ou_rep.estimated_vram_mib());
 }
 
+
+void test_active_layer_mask_and_q8_vram(const std::string& dir) {
+    using namespace strata::mix;
+
+    // 1. Default-constructed report must have zero mask, zero Q8 VRAM, and 0.0 ratio.
+    {
+        GgufLoraInspectReport empty_rep;
+        assert(empty_rep.active_layer_mask == 0ULL);
+        assert(empty_rep.estimated_q8_vram_bytes == 0ULL);
+        assert(empty_rep.q8_compression_ratio() == 0.0);
+    }
+
+    // 2. Sparse layers (0, 3 fused split, 8 3D MoE, 39) + lm_head, all dims divisible by 32.
+    const std::string path = dir + "/mask_and_q8_vram.gguf";
+    const int kLayers = 40;
+    const uint64_t kIn = 64;
+    const uint64_t kOut = 64;
+    const uint64_t kRank = 4;
+    const uint64_t kExp = 4;
+    const uint64_t kFusedOut = static_cast<uint64_t>(GgufLoraHost::kQwen4GdnQkvGateRows);  // 12288
+
+    std::vector<SynthTensor> tensors = {
+        {"output.weight.lora_a", {kIn, kRank}, 1, pack_f16(std::vector<float>(kIn * kRank, 0.1f))},
+        {"output.weight.lora_b", {kRank, kOut}, 1, pack_f16(std::vector<float>(kRank * kOut, 0.1f))},
+        {"blk.0.attn_q.weight.lora_a", {kIn, kRank}, 1, pack_f16(std::vector<float>(kIn * kRank, 0.1f))},
+        {"blk.0.attn_q.weight.lora_b", {kRank, kOut}, 1, pack_f16(std::vector<float>(kRank * kOut, 0.1f))},
+        {"blk.3.attn_qkv_gate.weight.lora_a", {kIn, kRank}, 1, pack_f16(std::vector<float>(kIn * kRank, 0.1f))},
+        {"blk.3.attn_qkv_gate.weight.lora_b", {kRank, kFusedOut}, 1, pack_f16(std::vector<float>(kRank * kFusedOut, 0.1f))},
+        {"blk.8.ffn_down_exps.weight.lora_a", {kIn, kRank, kExp}, 1, pack_f16(std::vector<float>(kIn * kRank * kExp, 0.1f))},
+        {"blk.8.ffn_down_exps.weight.lora_b", {kRank, kOut, kExp}, 1, pack_f16(std::vector<float>(kRank * kOut * kExp, 0.1f))},
+        {"blk.39.attn_output.weight.lora_a", {kIn, kRank}, 1, pack_f16(std::vector<float>(kIn * kRank, 0.1f))},
+        {"blk.39.attn_output.weight.lora_b", {kRank, kOut}, 1, pack_f16(std::vector<float>(kRank * kOut, 0.1f))},
+    };
+    write_synth_gguf(path, {{"adapter.lora.alpha", 6, 8.0}}, tensors);
+
+    GgufLoraInspectReport rep;
+    std::string err;
+    assert(GgufLoraHost::inspect_file(path, kLayers, rep, err));
+    assert(err.empty());
+    assert(rep.active_layers == 4);
+    const uint64_t expected_mask =
+        (uint64_t{1} << 0) | (uint64_t{1} << 3) | (uint64_t{1} << 8) | (uint64_t{1} << 39);
+    assert(rep.active_layer_mask == expected_mask);
+
+    auto q8_bytes = [](uint64_t elems) -> uint64_t {
+        return ((elems + 31ULL) / 32ULL) * 34ULL;
+    };
+    const uint64_t dense_a = kIn * kRank;
+    const uint64_t dense_b = kOut * kRank;
+    const uint64_t fused_a = kIn * kRank;
+    const uint64_t fused_b = kFusedOut * kRank;
+    const uint64_t moe_a = kIn * kRank * kExp;
+    const uint64_t moe_b = kOut * kRank * kExp;
+
+    const uint64_t expected_fp16 =
+        (3ULL * (dense_a + dense_b) + (fused_a + fused_b) + (moe_a + moe_b)) * 2ULL;
+    const uint64_t expected_q8 =
+        3ULL * (q8_bytes(dense_a) + q8_bytes(dense_b)) +
+        (q8_bytes(fused_a) + q8_bytes(fused_b)) +
+        (q8_bytes(moe_a) + q8_bytes(moe_b));
+
+    assert(rep.estimated_vram_bytes == expected_fp16);
+    assert(rep.estimated_q8_vram_bytes == expected_q8);
+    // Every tensor element count is a multiple of 32, so ratio is exactly 64/34 (~1.88235294).
+    const double expected_ratio = 64.0 / 34.0;
+    assert(std::fabs(rep.q8_compression_ratio() - expected_ratio) < 1e-9);
+
+    // 3. Non-multiple-of-32 small tensor verifies ceiling Q8_0 block rounding (16 elems -> 1 block = 34 B).
+    const std::string small_path = dir + "/small_q8_round.gguf";
+    write_synth_gguf(
+        small_path,
+        {{"adapter.lora.alpha", 6, 4.0}},
+        {
+            {"blk.5.attn_q.weight.lora_a", {8, 2}, 1, pack_f16(std::vector<float>(16, 0.25f))},
+            {"blk.5.attn_q.weight.lora_b", {2, 8}, 1, pack_f16(std::vector<float>(16, 0.25f))},
+        });
+    GgufLoraInspectReport small_rep;
+    assert(GgufLoraHost::inspect_file(small_path, kLayers, small_rep, err));
+    assert(small_rep.active_layers == 1);
+    assert(small_rep.active_layer_mask == (uint64_t{1} << 5));
+    assert(small_rep.estimated_vram_bytes == 64ULL);      // 32 elems * 2 B
+    assert(small_rep.estimated_q8_vram_bytes == 68ULL);   // 2 tensors * 1 block * 34 B
+    assert(std::fabs(small_rep.q8_compression_ratio() - (64.0 / 68.0)) < 1e-9);
+
+    std::printf("[PASS] test_active_layer_mask_and_q8_vram (mask=0x%llx, q8=%llu B, ratio=%.4fx)\n",
+                static_cast<unsigned long long>(rep.active_layer_mask),
+                static_cast<unsigned long long>(rep.estimated_q8_vram_bytes),
+                rep.q8_compression_ratio());
+}
+
+void test_per_layer_scale_mask_and_is_active(const std::string& dir) {
+    using namespace strata::mix;
+
+    // 1. Direct GgufLoraPairHost::is_active() checks.
+    {
+        GgufLoraPairHost p;
+        assert(!p.valid());
+        assert(!p.is_active());
+
+        p.rank = 2;
+        p.k_in = 4;
+        p.n_out = 4;
+        p.a_f16.assign(8, 0);
+        p.b_f16.assign(8, 0);
+        p.eff_scale = 0.0f;
+        assert(p.valid());
+        assert(!p.is_active());
+
+        p.eff_scale = 1.25f;
+        assert(p.is_active());
+
+        p.eff_scale = -0.5f;
+        assert(p.is_active());
+    }
+
+    // 2. Load a multi-layer LoRA and verify default layer_scales, set_layer_scale, set_layer_range_scale, effective_pair_scale.
+    const std::string path = dir + "/layer_scale_mask.gguf";
+    const int kLayers = 8;
+    const uint64_t kIn = 8;
+    const uint64_t kOut = 8;
+    const uint64_t kRank = 2;
+
+    std::vector<SynthTensor> tensors = {
+        {"output.weight.lora_a", {kIn, kRank}, 1, pack_f16(std::vector<float>(kIn * kRank, 0.5f))},
+        {"output.weight.lora_b", {kRank, kOut}, 1, pack_f16(std::vector<float>(kRank * kOut, 0.5f))},
+    };
+    for (int il = 0; il < 6; ++il) {
+        tensors.push_back({"blk." + std::to_string(il) + ".attn_q.weight.lora_a",
+                           {kIn, kRank}, 1, pack_f16(std::vector<float>(kIn * kRank, 0.5f))});
+        tensors.push_back({"blk." + std::to_string(il) + ".attn_q.weight.lora_b",
+                           {kRank, kOut}, 1, pack_f16(std::vector<float>(kRank * kOut, 0.5f))});
+    }
+    write_synth_gguf(path, {{"adapter.lora.alpha", 6, 4.0}}, tensors);
+
+    GgufLoraHost host;
+    std::string err;
+    // alpha=4, rank=2, scale=0.5 => eff_scale = 1.0
+    assert(host.load_from_file(path, kLayers, err, 0.5f));
+    assert(host.layer_scales.size() == static_cast<size_t>(kLayers));
+    for (int il = 0; il < kLayers; ++il) {
+        assert(std::fabs(host.layer_scales[static_cast<size_t>(il)] - 1.0f) < 1e-6f);
+    }
+    assert(host.lm_head.is_active());
+    assert(std::fabs(host.effective_pair_scale(-1, host.lm_head) - 1.0f) < 1e-6f);
+    assert(std::fabs(host.effective_pair_scale(0, host.layers[0].attn_q) - 1.0f) < 1e-6f);
+
+    // Single layer override & zero-masking
+    host.set_layer_scale(2, 0.25f);
+    host.set_layer_scale(3, 0.0f);
+    assert(std::fabs(host.effective_pair_scale(2, host.layers[2].attn_q) - 0.25f) < 1e-6f);
+    assert(std::fabs(host.effective_pair_scale(3, host.layers[3].attn_q) - 0.0f) < 1e-6f);
+    assert(std::fabs(host.effective_pair_scale(1, host.layers[1].attn_q) - 1.0f) < 1e-6f);
+
+    // Range override [1..4] inclusive
+    host.set_layer_range_scale(1, 4, 2.5f);
+    assert(std::fabs(host.effective_pair_scale(0, host.layers[0].attn_q) - 1.0f) < 1e-6f);
+    for (int il = 1; il <= 4; ++il) {
+        assert(std::fabs(host.layer_scales[static_cast<size_t>(il)] - 2.5f) < 1e-6f);
+        assert(std::fabs(host.effective_pair_scale(il, host.layers[static_cast<size_t>(il)].attn_q) - 2.5f) < 1e-6f);
+    }
+    assert(std::fabs(host.effective_pair_scale(5, host.layers[5].attn_q) - 1.0f) < 1e-6f);
+
+    // Invalid / edge inputs are safe no-ops or clamped cleanly
+    host.set_layer_scale(-1, 9.0f);
+    host.set_layer_scale(0, std::numeric_limits<float>::quiet_NaN());
+    host.set_layer_scale(0, std::numeric_limits<float>::infinity());
+    assert(std::fabs(host.layer_scales[0] - 1.0f) < 1e-6f);
+
+    host.set_layer_range_scale(4, 2, 7.0f);  // inverted range -> no-op
+    assert(std::fabs(host.layer_scales[3] - 2.5f) < 1e-6f);
+
+    host.set_layer_range_scale(6, 99, 0.5f);  // clamped to layers.size()-1 = 7
+    assert(host.layer_scales.size() == static_cast<size_t>(kLayers));
+    assert(std::fabs(host.layer_scales[6] - 0.5f) < 1e-6f);
+    assert(std::fabs(host.layer_scales[7] - 0.5f) < 1e-6f);
+
+    // Inactive pair (unpopulated slot) returns 0.0f
+    assert(!host.layers[0].attn_k.is_active());
+    assert(host.effective_pair_scale(0, host.layers[0].attn_k) == 0.0f);
+
+    // Loading with scale = 0.0f marks pairs valid() but !is_active()
+    GgufLoraHost zero_host;
+    assert(zero_host.load_from_file(path, kLayers, err, 0.0f));
+    assert(zero_host.layers[0].attn_q.valid());
+    assert(!zero_host.layers[0].attn_q.is_active());
+    assert(zero_host.effective_pair_scale(0, zero_host.layers[0].attn_q) == 0.0f);
+
+    std::printf("[PASS] test_per_layer_scale_mask_and_is_active\n");
+}
+
+void test_compute_cosine_overlap(const std::string& dir) {
+    using namespace strata::mix;
+
+    const int kLayers = 4;
+    const uint64_t kIn = 8;
+    const uint64_t kOut = 8;
+    const uint64_t kRank = 2;
+
+    // Adapter A: active on blk.0 attn_q (input dims 0..1, output dims 0..1) and blk.1 attn_out
+    std::vector<float> a0_a(kRank * kIn, 0.0f);
+    a0_a[0 * kIn + 0] = 1.0f;
+    a0_a[1 * kIn + 1] = 1.0f;
+    std::vector<float> a0_b(kOut * kRank, 0.0f);
+    a0_b[0 * kRank + 0] = 2.0f;
+    a0_b[1 * kRank + 1] = 3.0f;
+
+    // Adapter B (orthogonal in A): active on input dims 4..5, same output dims 0..1
+    std::vector<float> b0_a_orth(kRank * kIn, 0.0f);
+    b0_a_orth[0 * kIn + 4] = 1.0f;
+    b0_a_orth[1 * kIn + 5] = 1.0f;
+
+    // Adapter C (orthogonal in B): same A as A, output dims 4..5
+    std::vector<float> c0_b_orth(kOut * kRank, 0.0f);
+    c0_b_orth[4 * kRank + 0] = 2.0f;
+    c0_b_orth[5 * kRank + 1] = 3.0f;
+
+    const std::string path_a = dir + "/cos_a.gguf";
+    const std::string path_b_orth_a = dir + "/cos_b_orth_a.gguf";
+    const std::string path_c_orth_b = dir + "/cos_c_orth_b.gguf";
+    const std::string path_disjoint = dir + "/cos_disjoint.gguf";
+
+    write_synth_gguf(
+        path_a, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.0.attn_q.weight.lora_a", {kIn, kRank}, 1, pack_f16(a0_a)},
+            {"blk.0.attn_q.weight.lora_b", {kRank, kOut}, 1, pack_f16(a0_b)},
+            {"blk.1.attn_output.weight.lora_a", {kIn, kRank}, 1, pack_f16(a0_a)},
+            {"blk.1.attn_output.weight.lora_b", {kRank, kOut}, 1, pack_f16(a0_b)},
+        });
+    write_synth_gguf(
+        path_b_orth_a, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.0.attn_q.weight.lora_a", {kIn, kRank}, 1, pack_f16(b0_a_orth)},
+            {"blk.0.attn_q.weight.lora_b", {kRank, kOut}, 1, pack_f16(a0_b)},
+            {"blk.1.attn_output.weight.lora_a", {kIn, kRank}, 1, pack_f16(b0_a_orth)},
+            {"blk.1.attn_output.weight.lora_b", {kRank, kOut}, 1, pack_f16(a0_b)},
+        });
+    write_synth_gguf(
+        path_c_orth_b, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.0.attn_q.weight.lora_a", {kIn, kRank}, 1, pack_f16(a0_a)},
+            {"blk.0.attn_q.weight.lora_b", {kRank, kOut}, 1, pack_f16(c0_b_orth)},
+        });
+    write_synth_gguf(
+        path_disjoint, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.3.attn_q.weight.lora_a", {kIn, kRank}, 1, pack_f16(a0_a)},
+            {"blk.3.attn_q.weight.lora_b", {kRank, kOut}, 1, pack_f16(a0_b)},
+        });
+
+    GgufLoraHost ha, ha_scaled, ha_neg, hb_orth_a, hc_orth_b, h_disjoint;
+    std::string err;
+    assert(ha.load_from_file(path_a, kLayers, err, 1.0f));
+    assert(ha_scaled.load_from_file(path_a, kLayers, err, 2.5f));
+    assert(ha_neg.load_from_file(path_a, kLayers, err, -1.0f));
+    assert(hb_orth_a.load_from_file(path_b_orth_a, kLayers, err, 1.0f));
+    assert(hc_orth_b.load_from_file(path_c_orth_b, kLayers, err, 1.0f));
+    assert(h_disjoint.load_from_file(path_disjoint, kLayers, err, 1.0f));
+
+    // Identical => 1.0
+    const double cos_id = GgufLoraHost::compute_cosine_overlap(ha, ha);
+    assert(std::fabs(cos_id - 1.0) < 1e-6);
+
+    // Positive-scaled identical => 1.0
+    const double cos_scaled = GgufLoraHost::compute_cosine_overlap(ha, ha_scaled);
+    assert(std::fabs(cos_scaled - 1.0) < 1e-6);
+
+    // Negated => -1.0
+    const double cos_neg = GgufLoraHost::compute_cosine_overlap(ha, ha_neg);
+    assert(std::fabs(cos_neg - (-1.0)) < 1e-6);
+
+    // Orthogonal in A => 0.0
+    const double cos_orth_a = GgufLoraHost::compute_cosine_overlap(ha, hb_orth_a);
+    assert(std::fabs(cos_orth_a) < 1e-6);
+
+    // Orthogonal in B => 0.0
+    const double cos_orth_b = GgufLoraHost::compute_cosine_overlap(ha, hc_orth_b);
+    assert(std::fabs(cos_orth_b) < 1e-6);
+
+    // Disjoint layers => 0.0
+    const double cos_disjoint = GgufLoraHost::compute_cosine_overlap(ha, h_disjoint);
+    assert(std::fabs(cos_disjoint) < 1e-6);
+
+    // Known 45-degree angle (cos = 1/sqrt(2)) + different ranks (rank=1 vs rank=2)
+    {
+        const std::string p1 = dir + "/cos_angle_r1.gguf";
+        const std::string p2 = dir + "/cos_angle_r2.gguf";
+        std::vector<float> a1(1 * kIn, 0.0f);
+        a1[0] = 1.0f;
+        std::vector<float> b1(kOut * 1, 0.0f);
+        b1[0] = 1.0f;  // dW1 has 1.0 at (0,0)
+
+        std::vector<float> a2(2 * kIn, 0.0f);
+        a2[0 * kIn + 0] = 1.0f;
+        a2[1 * kIn + 1] = 1.0f;
+        std::vector<float> b2(kOut * 2, 0.0f);
+        b2[0 * 2 + 0] = 1.0f;
+        b2[0 * 2 + 1] = 1.0f;  // dW2 has 1.0 at (0,0) and (0,1)
+
+        write_synth_gguf(p1, {{"adapter.lora.alpha", 6, 1.0}},
+                         {{"blk.0.attn_q.weight.lora_a", {kIn, 1}, 1, pack_f16(a1)},
+                          {"blk.0.attn_q.weight.lora_b", {1, kOut}, 1, pack_f16(b1)}});
+        write_synth_gguf(p2, {{"adapter.lora.alpha", 6, 2.0}},
+                         {{"blk.0.attn_q.weight.lora_a", {kIn, 2}, 1, pack_f16(a2)},
+                          {"blk.0.attn_q.weight.lora_b", {2, kOut}, 1, pack_f16(b2)}});
+        GgufLoraHost h1, h2;
+        assert(h1.load_from_file(p1, kLayers, err, 1.0f));
+        assert(h2.load_from_file(p2, kLayers, err, 1.0f));
+        const double cos_45 = GgufLoraHost::compute_cosine_overlap(h1, h2);
+        assert(std::fabs(cos_45 - std::sqrt(0.5)) < 1e-4);
+    }
+
+    // 3D MoE experts: identical = 1.0, disjoint experts = 0.0
+    {
+        const uint64_t kExp = 2;
+        std::vector<float> moe_a_e0(kExp * 1 * kIn, 0.0f);
+        std::vector<float> moe_b_e0(kExp * kOut * 1, 0.0f);
+        moe_a_e0[0 * kIn + 0] = 1.0f;
+        moe_b_e0[0 * kOut + 0] = 2.0f;
+
+        std::vector<float> moe_a_e1(kExp * 1 * kIn, 0.0f);
+        std::vector<float> moe_b_e1(kExp * kOut * 1, 0.0f);
+        moe_a_e1[1 * kIn + 0] = 1.0f;
+        moe_b_e1[1 * kOut + 0] = 2.0f;
+
+        const std::string pe0 = dir + "/cos_moe_e0.gguf";
+        const std::string pe1 = dir + "/cos_moe_e1.gguf";
+        write_synth_gguf(pe0, {{"adapter.lora.alpha", 6, 1.0}},
+                         {{"blk.2.ffn_down_exps.weight.lora_a", {kIn, 1, kExp}, 1, pack_f16(moe_a_e0)},
+                          {"blk.2.ffn_down_exps.weight.lora_b", {1, kOut, kExp}, 1, pack_f16(moe_b_e0)}});
+        write_synth_gguf(pe1, {{"adapter.lora.alpha", 6, 1.0}},
+                         {{"blk.2.ffn_down_exps.weight.lora_a", {kIn, 1, kExp}, 1, pack_f16(moe_a_e1)},
+                          {"blk.2.ffn_down_exps.weight.lora_b", {1, kOut, kExp}, 1, pack_f16(moe_b_e1)}});
+        GgufLoraHost he0, he1;
+        assert(he0.load_from_file(pe0, kLayers, err, 1.0f));
+        assert(he1.load_from_file(pe1, kLayers, err, 1.0f));
+        assert(std::fabs(GgufLoraHost::compute_cosine_overlap(he0, he0) - 1.0) < 1e-6);
+        assert(std::fabs(GgufLoraHost::compute_cosine_overlap(he0, he1)) < 1e-6);
+    }
+
+    // Dynamic per-layer scale masking affects cosine overlap cleanly
+    {
+        GgufLoraHost m1 = ha;
+        GgufLoraHost m2 = ha;
+        m1.set_layer_scale(0, 0.0f);
+        m2.set_layer_scale(1, 0.0f);
+        assert(std::fabs(GgufLoraHost::compute_cosine_overlap(m1, m2)) < 1e-6);
+
+        m1.set_layer_scale(0, 1.0f);
+        m2.set_layer_scale(0, -1.0f);
+        assert(std::fabs(GgufLoraHost::compute_cosine_overlap(m1, m2) - (-1.0)) < 1e-6);
+    }
+
+    std::printf("[PASS] test_compute_cosine_overlap (id=%.4f, orth_a=%.4f, orth_b=%.4f, neg=%.4f)\n",
+                cos_id, cos_orth_a, cos_orth_b, cos_neg);
+}
+
 }  // namespace
 
 int main() {
@@ -1104,6 +1461,9 @@ int main() {
     test_inspect_file_error_handling(dir);
     test_sparse_layer_rft_and_omp_v3_stacking(dir);
     test_openuncensored_blk8_33_moe_and_stacking(dir);
+    test_active_layer_mask_and_q8_vram(dir);
+    test_per_layer_scale_mask_and_is_active(dir);
+    test_compute_cosine_overlap(dir);
 
     fs::remove_all(dir);
     std::printf("ALL C++ LORA Q8_0 & INSPECT TESTS PASSED\n");
