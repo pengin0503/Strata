@@ -141,26 +141,79 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
     }
 }
 
-__device__ float block_sum(float v, float* sh) {
-    sh[threadIdx.x] = v;
+constexpr int kThreads = 128;
+constexpr int kWarps = kThreads / 32;
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#elif defined(__HIP_PLATFORM_AMD__)
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float warp_reduce_max(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    return v;
+#elif defined(__HIP_PLATFORM_AMD__)
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+#endif
+}
+
+template <bool SyncAfter = false>
+__device__ __forceinline__ float block_sum(float v, float* sh) {
+    v = warp_reduce_sum(v);
+    const int nwarps = (blockDim.x + 31) >> 5;
+    if (nwarps == 1) return v;
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
     __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if ((int) threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-        __syncthreads();
-    }
-    const float r = sh[0];
-    __syncthreads();
+    float r = 0.f;
+    for (int w = 0; w < nwarps; ++w) r += sh[w];
+    if constexpr (SyncAfter) __syncthreads();
     return r;
 }
 
-constexpr int kThreads = 128;
+template <bool SyncAfter = false>
+__device__ __forceinline__ float block_max(float v, float* sh) {
+    v = warp_reduce_max(v);
+    const int nwarps = (blockDim.x + 31) >> 5;
+    if (nwarps == 1) return v;
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float r = sh[0];
+    for (int w = 1; w < nwarps; ++w) r = fmaxf(r, sh[w]);
+    if constexpr (SyncAfter) __syncthreads();
+    return r;
+}
 
 /// y[sel][o] = W_e[o] . x[sel] for row o (grid.x), selection `sel` (grid.y): expert ids[sel] (or 0 without ids),
 /// x of selection sel at x + sel * x_stride.  `beta` != 0 adds into y.
 template <int T>
-__global__ void k_gemv(const uint8_t* W, size_t row_bytes, size_t expert_bytes, const int* ids, int n_in, const float* x,
+__global__ void __launch_bounds__(kThreads) k_gemv(const uint8_t* W, size_t row_bytes, size_t expert_bytes, const int* ids, int n_in, const float* x,
                        size_t x_stride, float* y, int n_out) {
-    __shared__ float sh[kThreads];
+    __shared__ float sh[kWarps];
     const int o = blockIdx.x, sel = blockIdx.y;
     const int e = ids ? ids[sel] : 0;
     const uint8_t* row = W + (size_t) e * expert_bytes + (size_t) o * row_bytes;
@@ -175,14 +228,14 @@ __global__ void k_gemv(const uint8_t* W, size_t row_bytes, size_t expert_bytes, 
     if (threadIdx.x == 0) y[(size_t) sel * n_out + o] = acc;
 }
 
-template <int T> __global__ void k_row(const uint8_t* W, size_t row_bytes, int row, int n, float* out) {
+template <int T> __global__ void __launch_bounds__(kThreads) k_row(const uint8_t* W, size_t row_bytes, int row, int n, float* out) {
     const uint8_t* r = W + (size_t) row * row_bytes;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n / 32; c += gridDim.x * blockDim.x) deq32<T>(r, c, out + 32 * c);
 }
 
 /// y = x / sqrt(mean(x^2) + eps) * w, per group of n (grid = groups); w (length n) may be null.
-__global__ void k_rms(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sh[kThreads];
+__global__ void __launch_bounds__(kThreads) k_rms(const float* x, const float* w, float* y, int n, float eps) {
+    __shared__ float sh[kWarps];
     const float* xg = x + (size_t) blockIdx.x * n;
     float* yg = y + (size_t) blockIdx.x * n;
     float s = 0.f;
@@ -197,7 +250,7 @@ __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v))
 __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
 
 /// The causal 4-tap conv over the 8192 qkv channels with its 3-input state, then SiLU; the state moves by one.
-__global__ void k_conv(const float* qkv, float* state, const float* w, float* out, int C, int K) {
+__global__ void __launch_bounds__(256) k_conv(const float* qkv, float* state, const float* w, float* out, int C, int K) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float acc = 0.f;
@@ -209,7 +262,7 @@ __global__ void k_conv(const float* qkv, float* state, const float* w, float* ou
 }
 
 /// One gated delta-rule step per V head (grid = HV, block = D = 128): S[i][j] row i owned by thread i.
-__global__ void k_gdn(const float* conv, const float* alpha, const float* dt_bias, const float* ssm_a,
+__global__ void __launch_bounds__(kThreads) k_gdn(const float* conv, const float* alpha, const float* dt_bias, const float* ssm_a,
                       const float* beta_raw, float* S, float* out, int HK, int /*HV: the grid*/, int D, float eps) {
     extern __shared__ float sm[];
     float* q = sm;
@@ -217,7 +270,7 @@ __global__ void k_gdn(const float* conv, const float* alpha, const float* dt_bia
     float* red = sm + 2 * D;
     const int h = blockIdx.x, kh = h % HK, i = threadIdx.x;
     const float qi = conv[kh * D + i], ki = conv[HK * D + kh * D + i], vi = conv[2 * HK * D + h * D + i];
-    const float qn = block_sum(qi * qi, red), kn = block_sum(ki * ki, red);
+    const float qn = block_sum(qi * qi, red), kn = block_sum(ki * ki, red + kWarps);
     q[i] = qi / sqrtf(qn + eps) / sqrtf((float) D);
     k[i] = ki / sqrtf(kn + eps);
     __syncthreads();
@@ -239,7 +292,7 @@ __global__ void k_gdn(const float* conv, const float* alpha, const float* dt_bia
 }
 
 /// The fused path's gate and beta, in place: alpha -> softplus(alpha + dt) * ssm_a (exp'd by the step), beta -> sigmoid.
-__global__ void k_gdn_gb(float* alpha, const float* dt_bias, const float* ssm_a, float* beta, int HV) {
+__global__ void __launch_bounds__(64) k_gdn_gb(float* alpha, const float* dt_bias, const float* ssm_a, float* beta, int HV) {
     const int h = threadIdx.x;
     if (h >= HV) return;
     alpha[h] = softplus(alpha[h] + dt_bias[h]) * ssm_a[h];
@@ -247,8 +300,8 @@ __global__ void k_gdn_gb(float* alpha, const float* dt_bias, const float* ssm_a,
 }
 
 /// o = rms(o) * w * silu(z), per V head (grid = HV, block = D).
-__global__ void k_gated_norm(float* o, const float* w, const float* z, int D, float eps) {
-    __shared__ float sh[kThreads];
+__global__ void __launch_bounds__(kThreads) k_gated_norm(float* o, const float* w, const float* z, int D, float eps) {
+    __shared__ float sh[kWarps];
     float* oh = o + (size_t) blockIdx.x * D;
     const float v = oh[threadIdx.x];
     const float s = block_sum(v * v, sh);
@@ -257,10 +310,10 @@ __global__ void k_gated_norm(float* o, const float* w, const float* z, int D, fl
 
 /// The attention layer's per-token preparation: q (from the [q | gate] pairs) and k RMS-normed per head with their
 /// weights, NEOX RoPE over the first n_rot dims, k and v appended to the cache at `pos`, the gate kept.
-__global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+__global__ void __launch_bounds__(kThreads) k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                             float* q, float* gate, float* kc, float* vc, int H, int /*HKV: the grid*/, int D, int n_rot, int pos,
                             int ctx, float base, float eps) {
-    __shared__ float sh[kThreads];
+    __shared__ float sh[kWarps];
     __shared__ float buf[512];
     const int head = blockIdx.x;   // 0..H-1: query heads, H..H+HKV-1: key heads
     const bool isq = head < H;
@@ -291,35 +344,28 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
 }
 
 /// softmax(q k^T * scale) v for one query head per block (GQA: KV head = head / (H / HKV)), times sigmoid(gate).
-__global__ void k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
+__global__ void __launch_bounds__(kThreads) k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
                        int D, int n_pos, int ctx, float scale) {
     extern __shared__ float sc[];
-    __shared__ float sh[kThreads];
+    __shared__ float sh[2 * kWarps];
     const int h = blockIdx.x, kvh = h / (H / HKV);
     const float* qh = q + (size_t) h * D;
+    float mx = -INFINITY;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
         const float* kp = kc + ((size_t) kvh * ctx + p) * D;
         float s = 0.f;
         for (int i = 0; i < D; ++i) s += qh[i] * kp[i];
-        sc[p] = s * scale;
+        const float val = s * scale;
+        sc[p] = val;
+        mx = fmaxf(mx, val);
     }
-    __syncthreads();
-    float mx = -INFINITY;
-    for (int p = threadIdx.x; p < n_pos; p += blockDim.x) mx = fmaxf(mx, sc[p]);
-    sh[threadIdx.x] = mx;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if ((int) threadIdx.x < s) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + s]);
-        __syncthreads();
-    }
-    mx = sh[0];
-    __syncthreads();
+    mx = block_max(mx, sh);
     float sum = 0.f;
     for (int p = threadIdx.x; p < n_pos; p += blockDim.x) {
         sc[p] = expf(sc[p] - mx);
         sum += sc[p];
     }
-    sum = block_sum(sum, sh);
+    sum = block_sum(sum, sh + kWarps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float acc = 0.f;
         for (int p = 0; p < n_pos; ++p) acc += sc[p] * vc[((size_t) kvh * ctx + p) * D + i];
@@ -327,16 +373,16 @@ __global__ void k_attn(const float* q, const float* kc, const float* vc, const f
     }
 }
 
-__global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
+__global__ void __launch_bounds__(256) k_swiglu(const float* g, const float* u, float* h, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) h[i] = silu(g[i]) * u[i];
 }
-__global__ void k_add(float* x, const float* y, int n) {
+__global__ void __launch_bounds__(256) k_add(float* x, const float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
 }
 /// x += sum_s w[s] * y[s] (the routed experts), + sigmoid(gs) * ys (the shared expert)
-__global__ void k_moe_sum(float* x, const float* y, const float* w, int k, const float* ys, const float* gs, int n) {
+__global__ void __launch_bounds__(256) k_moe_sum(float* x, const float* y, const float* w, int k, const float* ys, const float* gs, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float acc = 0.f;
@@ -368,16 +414,11 @@ void gemv_t(const Tensor& w, size_t expert_bytes, const int* ids, int n_sel, con
 /// per 32 values d = amax / 127, q = round(x / d).  --act q8 (the default) gives this path the same rounding, so
 /// its numbers follow llama.cpp's instead of drifting from them by the activation rounding; --act f32 reads them as
 /// they are.  `x` (n_sel vectors of n, `stride` apart) -> `out` (packed, n apart).
-__global__ void k_act_q8(const float* x, size_t stride, int n, float* out) {
+__global__ void __launch_bounds__(kThreads) k_act_q8(const float* x, size_t stride, int n, float* out) {
     const int sel = blockIdx.y, blk = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, l = threadIdx.x % 32;
     if (blk * 32 >= n) return;
     const float v = x[(size_t) sel * stride + blk * 32 + l];
-    __shared__ float am[kThreads];
-    am[threadIdx.x] = fabsf(v);
-    __syncthreads();
-    const int base = threadIdx.x - l;
-    float amax = 0.f;
-    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, am[base + i]);
+    const float amax = warp_reduce_max(fabsf(v));
     const float d = amax / 127.0f;
     const float q = amax == 0.0f ? 0.0f : roundf(v / d);
     out[(size_t) sel * n + blk * 32 + l] = q * d;
