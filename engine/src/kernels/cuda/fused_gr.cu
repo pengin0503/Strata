@@ -75,15 +75,17 @@ static bool gr_v3_default_on(int dev) {
     (void) dev;
     return false;
 #else
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int8_t> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
+    int8_t v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         cudaDeviceProp p;
         const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::gr_v3_default(false, p.major, p.minor, p.integrated != 0, (double) p.totalGlobalMem, strata::qwen_defaults_026()) ? 2 : 1;
+        v = ok && strata::gr_v3_default(false, p.major, p.minor, p.integrated != 0, (double) p.totalGlobalMem, strata::qwen_defaults_026()) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] == 2;
+    return v == 2;
 #endif
 }
 
@@ -100,17 +102,19 @@ static int v3_pf_mask() {
 #if defined(__HIPCC__)
     return 0;
 #else
-    static int per_dev[64];   // 0 unknown, else mask + 1
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, else mask + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
+    int v = per_dev[dev].load(std::memory_order_relaxed);
+    if (!v) {
         int ma = 0, mi = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok ? strata::gr_v3_pf_default(ma, mi) : 0);
+        v = 1 + (ok ? strata::gr_v3_pf_default(ma, mi) : 0);
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] - 1;
+    return v - 1;
 #endif
 }
 static int g_v3_pf_force = -1;   // fused_gr_v3_pf (tests, benchmarks): the mask for every read; -1 = STRATA_GR_V3_PF
@@ -464,9 +468,7 @@ __global__ void __launch_bounds__(256) gr_quantize_q8_0_kernel(const uint16_t* _
     const int lane = threadIdx.x & 31;
     if (b >= nb) return;
     const float v = __uint_as_float((uint32_t) w[b * 32 + lane] << 16);
-    float amax = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float amax = warp_max(fabsf(v));
     const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
     uint8_t* o = out + b * 34;
     if (lane == 0) {
@@ -789,7 +791,7 @@ void fused_gr_check() {
 
 
 namespace {
-__global__ void hc_q8_bf16_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, uint16_t* __restrict__ out,
+__global__ void __launch_bounds__(256) hc_q8_bf16_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, uint16_t* __restrict__ out,
                                   long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -806,6 +808,7 @@ void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long l
 
 #include "fused_gr_persist.cuh"
 }  // namespace strata::kernels
+
 
 
 
