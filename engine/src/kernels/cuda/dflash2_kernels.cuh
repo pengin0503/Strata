@@ -14,39 +14,114 @@ void check(const char* what) {
 
 __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
-// Bit-exact Wave32 register-only butterfly reductions via s26ts::xmov (v_permlanex16_b32 + DPP row_xmask on gfx10+,
-// __shfl_xor_sync on CUDA / gfx906), eliminating ds_bpermute LDS round-trips across all DFlash2 drafter kernels.
-__device__ __forceinline__ float df2_wave_sum(float v) { return s26ts::tplain<16>(v); }
+// Unified lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).
+struct Df2DevicePropsEntry {
+    std::atomic<int> state{0};  // 0 = uninit, 1 = populating, 2 = valid, 3 = failed
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    bool is_gfx11_wmma = false;
+    bool is_rdna34 = false;
+#endif
+#if !defined(__HIPCC__)
+    int cc_major = 0;
+#endif
+};
 
-__device__ __forceinline__ float df2_wave_max(float v) {
-    v = fmaxf(v, s26ts::xmov<16>(v));
-    v = fmaxf(v, s26ts::xmov<8>(v));
-    v = fmaxf(v, s26ts::xmov<4>(v));
-    v = fmaxf(v, s26ts::xmov<2>(v));
-    v = fmaxf(v, s26ts::xmov<1>(v));
-    return v;
+static const Df2DevicePropsEntry* df2_device_props_for(int dev) {
+    if (dev < 0 || dev >= 64) return nullptr;
+    static Df2DevicePropsEntry entries[64];
+    Df2DevicePropsEntry& e = entries[dev];
+    int s = e.state.load(std::memory_order_acquire);
+    if (s == 2) return &e;
+    if (s == 3) return nullptr;
+    int expected = 0;
+    if (e.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        bool ok = true;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        cudaDeviceProp p{};
+        ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
+        if (ok) {
+            e.is_gfx11_wmma = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+            e.is_rdna34 = e.is_gfx11_wmma || strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        }
+#endif
+#if !defined(__HIPCC__)
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            e.cc_major = major;
+        } else {
+            ok = false;
+        }
+#endif
+        if (!ok) {
+            (void) cudaGetLastError();
+            e.state.store(3, std::memory_order_release);
+            return nullptr;
+        }
+        e.state.store(2, std::memory_order_release);
+        return &e;
+    }
+    while ((s = e.state.load(std::memory_order_acquire)) == 1) {}
+    return s == 2 ? &e : nullptr;
 }
 
+static const Df2DevicePropsEntry* df2_current_device_props() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return df2_device_props_for(dev);
+}
+
+// Bit-exact Wave32 register-only butterfly shuffles/reductions via permlanex16 + DPP row_xmask on AMD Wave32,
+// with exact __shfl_xor_sync fallback on CUDA and Wave64/gfx906.
 template <int O>
 __device__ __forceinline__ int df2_xmov_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && !defined(STRATA_HIP_GFX906)
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_update_dpp(0, v, 0x160 + O, 0xf, 0xf, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xf, 0xf, false);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
 }
 
 template <int O>
+__device__ __forceinline__ float df2_xmov_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && !defined(STRATA_HIP_GFX906)
+    return __int_as_float(df2_xmov_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+__device__ __forceinline__ float df2_wave_sum(float v) {
+    v += df2_xmov_f32<16>(v);
+    v += df2_xmov_f32<8>(v);
+    v += df2_xmov_f32<4>(v);
+    v += df2_xmov_f32<2>(v);
+    v += df2_xmov_f32<1>(v);
+    return v;
+}
+
+__device__ __forceinline__ float df2_wave_max(float v) {
+    v = fmaxf(v, df2_xmov_f32<16>(v));
+    v = fmaxf(v, df2_xmov_f32<8>(v));
+    v = fmaxf(v, df2_xmov_f32<4>(v));
+    v = fmaxf(v, df2_xmov_f32<2>(v));
+    v = fmaxf(v, df2_xmov_f32<1>(v));
+    return v;
+}
+
+template <int O>
 __device__ __forceinline__ void df2_topk_step(float& bv, int& bi) {
-    const float ov = s26ts::xmov<O>(bv);
+    const float ov = df2_xmov_f32<O>(bv);
     const int oi = df2_xmov_i32<O>(bi);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
 template <int O>
 __device__ __forceinline__ void df2_topk_step3(float& bv, int& bi, int& bp) {
-    const float ov = s26ts::xmov<O>(bv);
+    const float ov = df2_xmov_f32<O>(bv);
     const int oi = df2_xmov_i32<O>(bi);
     const int op = df2_xmov_i32<O>(bp);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
@@ -74,7 +149,7 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][8], int la
 #endif
 
 // ---- the grouped dynamic 2-tap convolution over the block's rows
-__global__ void conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
+__global__ void __launch_bounds__(256) conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                             const float* __restrict__ resid, float* __restrict__ out, int rows, int H, int group) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * H) return;
@@ -90,7 +165,7 @@ __global__ void conv_kernel(const float* __restrict__ x, const float* __restrict
     out[i] = resid ? resid[i] + acc : acc;
 }
 
-__global__ void rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
+__global__ void __launch_bounds__(64) rope_table_kernel(const int32_t* __restrict__ pos, int rows, float theta, float* __restrict__ table) {
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
     const double inv = pow((double) theta, -(double) (2 * i) / (double) HD);
@@ -103,17 +178,17 @@ __global__ void rope_table_kernel(const int32_t* __restrict__ pos, int rows, flo
     table[(r * 2 + 1) * 64 + i] = s;
 }
 
-__global__ void rope_inv_kernel(float theta, double* __restrict__ inv) {
+__global__ void __launch_bounds__(64) rope_inv_kernel(float theta, double* __restrict__ inv) {
     const int i = threadIdx.x;   // 64 threads
     inv[i] = pow((double) theta, -(double) (2 * i) / (double) HD);
 }
 
-__global__ void iota_pos_kernel(int32_t* __restrict__ pos, int32_t pos0, int rows) {
+__global__ void __launch_bounds__(256) iota_pos_kernel(int32_t* __restrict__ pos, int32_t pos0, int rows) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows) pos[i] = pos0 + i;
 }
 
-__global__ void rope_table_inv_kernel(const int32_t* __restrict__ pos, int rows, const double* __restrict__ inv_tab, float* __restrict__ table) {
+__global__ void __launch_bounds__(64) rope_table_inv_kernel(const int32_t* __restrict__ pos, int rows, const double* __restrict__ inv_tab, float* __restrict__ table) {
     const int r = blockIdx.x, i = threadIdx.x;   // 64 threads
     if (r >= rows) return;
     const double inv = inv_tab[i];
@@ -234,8 +309,8 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             float v[8], tmax = -INFINITY;
 #pragma unroll
             for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
-            tmax = fmaxf(tmax, s26ts::xmov<1>(tmax));
-            tmax = fmaxf(tmax, s26ts::xmov<2>(tmax));
+            tmax = fmaxf(tmax, df2_xmov_f32<1>(tmax));
+            tmax = fmaxf(tmax, df2_xmov_f32<2>(tmax));
             const float m_old = m_s[qi];
             const float mn = fmaxf(m_old, tmax);
             const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
@@ -246,8 +321,8 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                 Ps[(sub * 8 + u) * PS + qi] = p;
                 psum += p;
             }
-            psum += s26ts::xmov<1>(psum);
-            psum += s26ts::xmov<2>(psum);
+            psum += df2_xmov_f32<1>(psum);
+            psum += df2_xmov_f32<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
         __syncthreads();   // Ps, corr_s complete; every read of Ks (the S tile) done
@@ -417,8 +492,8 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             float v[8], tmax = -INFINITY;
 #pragma unroll
             for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
-            tmax = fmaxf(tmax, s26ts::xmov<1>(tmax));
-            tmax = fmaxf(tmax, s26ts::xmov<2>(tmax));
+            tmax = fmaxf(tmax, df2_xmov_f32<1>(tmax));
+            tmax = fmaxf(tmax, df2_xmov_f32<2>(tmax));
             const float m_old = m_s[qi];
             const float mn = fmaxf(m_old, tmax);
             const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
@@ -431,8 +506,8 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
                 psum += p;
             }
             *reinterpret_cast<uint4*>(&Ps[qi * PS_H + sub * 8]) = *reinterpret_cast<const uint4*>(ph);
-            psum += s26ts::xmov<1>(psum);
-            psum += s26ts::xmov<2>(psum);
+            psum += df2_xmov_f32<1>(psum);
+            psum += df2_xmov_f32<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
         __syncthreads();
@@ -492,14 +567,8 @@ static bool df2_attn_wmma_enabled() {
         return v[0] != '0' ? 1 : 0;
     }();
     if (env == 0) return false;
-    static strata::core::PerDeviceFlag<> g11_dev;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    const bool g11 = g11_dev.get(dev, [](int d) {
-        cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
-    });
-    if (!g11) return false;
+    const Df2DevicePropsEntry* props = df2_current_device_props();
+    if (props == nullptr || !props->is_gfx11_wmma) return false;
     if (env > 0) return true;
     static const bool defaults_on = [] {
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
@@ -682,8 +751,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             float v[8], tmax = -INFINITY;
 #pragma unroll
             for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
-            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
-            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            tmax = fmaxf(tmax, df2_xmov_f32<1>(tmax));
+            tmax = fmaxf(tmax, df2_xmov_f32<2>(tmax));
             const float m_old = m_s[qi];
             const float mn = fmaxf(m_old, tmax);
             const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
@@ -700,8 +769,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             pdst[1] = f2bf16x2(pf[2], pf[3]);
             pdst[2] = f2bf16x2(pf[4], pf[5]);
             pdst[3] = f2bf16x2(pf[6], pf[7]);
-            psum += __shfl_xor_sync(0xffffffffu, psum, 1);
-            psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+            psum += df2_xmov_f32<1>(psum);
+            psum += df2_xmov_f32<2>(psum);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
         __syncthreads();
@@ -754,7 +823,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 }
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
+__global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
     const int a = blockIdx.x;                      // qgrp * 32 + qi
     const int qgrp = a >> 5, qi = a & 31, d = threadIdx.x, n_qgrp = nh >> 2;
     float M = -INFINITY;
