@@ -2036,15 +2036,22 @@ int main(int argc, char** argv) {
     }
     const auto td0 = std::chrono::steady_clock::now();
     if (!enable_spec) {
-        if (max_tokens > 0 && track14_facade && track14_cfg.enable_lossless_sampler &&
-            track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy) {
-            std::vector<float> h_logits(static_cast<size_t>(rt.kV));
-            check_hip(hipMemcpy(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
+        const bool use_track14_sampler =
+            (track14_facade && track14_cfg.enable_lossless_sampler &&
+             track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy);
+        std::vector<float> track14_h_logits;
+        std::vector<int32_t> track14_history;
+        if (max_tokens > 0 && use_track14_sampler) {
+            track14_h_logits.resize(static_cast<size_t>(rt.kV));
+            track14_history.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
+            track14_history.assign(prompt_ids.begin(), prompt_ids.end());
+            check_hip(hipMemcpy(track14_h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
             next_tok = strata::mix::LosslessSampler::sample(
-                h_logits, prompt_ids, track14_facade->active_sampler_config(), track14_rng);
+                track14_h_logits, track14_history, track14_facade->active_sampler_config(), track14_rng);
         }
         for (int g = 0; g < max_tokens; ++g) {
             gen_ids.push_back(next_tok);
+            if (use_track14_sampler) track14_history.push_back(next_tok);
             if (track14_facade) track14_facade->append_emitted_token(next_tok);
             if (next_tok >= 0 && static_cast<size_t>(next_tok) < vocab.size()) {
                 std::printf("%s", bpe.decode_token(vocab[next_tok]).c_str());
@@ -2053,14 +2060,10 @@ int main(int argc, char** argv) {
             if (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id) break;
             if (g + 1 < max_tokens) {
                 next_tok = rt.step(next_tok, true);
-                if (track14_facade && track14_cfg.enable_lossless_sampler &&
-                    track14_cfg.sampler_preset != strata::mix::SamplerPreset::ExactGreedy) {
-                    std::vector<float> h_logits(static_cast<size_t>(rt.kV));
-                    check_hip(hipMemcpy(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
-                    std::vector<int32_t> history = prompt_ids;
-                    history.insert(history.end(), gen_ids.begin(), gen_ids.end());
+                if (use_track14_sampler) {
+                    check_hip(hipMemcpy(track14_h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "track14 logits");
                     next_tok = strata::mix::LosslessSampler::sample(
-                        h_logits, history, track14_facade->active_sampler_config(), track14_rng);
+                        track14_h_logits, track14_history, track14_facade->active_sampler_config(), track14_rng);
                 }
             }
         }
