@@ -3,12 +3,12 @@
 
 namespace {
 
-__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+__global__ void __launch_bounds__(64) map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
     const int i = threadIdx.x;
     if (i < n) ids[i] = table[ids[i]];
 }
 
-__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(1024) row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
     __shared__ float part[32];
     const int t = blockIdx.x;
@@ -19,7 +19,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
 #pragma unroll 8
 #endif
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    s = vk_warp_sum_f32(s);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -29,7 +29,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     }
 }
 
-__global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(256) mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
     const int row = *row_dev;
@@ -46,7 +46,7 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
 }
 
 // --pipeline-windows: the drafter's chain, teacher forced (see force_token)
-__global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
+__global__ void __launch_bounds__(1) force_token_kernel(int32_t* tok, const int32_t* force, int j) {
     const int32_t f = ((const volatile int32_t*) force)[j];
     if (f >= 0) *tok = f;
 }
@@ -55,7 +55,7 @@ __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
 }  // namespace
 
 namespace {
-__global__ void copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
+__global__ void __launch_bounds__(256) copy_row_to_first_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
                                          int64_t b_n, float* c, int64_t c_n) {
     const int64_t row = *row_dev;
     if (row == 0) return;
@@ -109,15 +109,19 @@ __device__ __forceinline__ void arg_take(float ov, int oi, float& bv, int& bi) {
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
+__device__ __forceinline__ void arg_warp_reduce(float& bv, int& bi) {
+    arg_take(vk_shfl_xor_f32<16>(bv), vk_shfl_xor_i32<16>(bi), bv, bi);
+    arg_take(vk_shfl_xor_f32<8>(bv), vk_shfl_xor_i32<8>(bi), bv, bi);
+    arg_take(vk_shfl_xor_f32<4>(bv), vk_shfl_xor_i32<4>(bi), bv, bi);
+    arg_take(vk_shfl_xor_f32<2>(bv), vk_shfl_xor_i32<2>(bi), bv, bi);
+    arg_take(vk_shfl_xor_f32<1>(bv), vk_shfl_xor_i32<1>(bi), bv, bi);
+}
+
 // a block's (value, index) pick, in thread 0; `none` is the index of no candidate
 __device__ __forceinline__ void arg_block(float& bv, int& bi, int none) {
     __shared__ float sv[32];
     __shared__ int si[32];
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-        arg_take(ov, oi, bv, bi);
-    }
+    arg_warp_reduce(bv, bi);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
     __syncthreads();
@@ -125,11 +129,7 @@ __device__ __forceinline__ void arg_block(float& bv, int& bi, int none) {
         const int nw = (int) (blockDim.x >> 5);
         bv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
         bi = lane < nw ? si[lane] : none;
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-            arg_take(ov, oi, bv, bi);
-        }
+        arg_warp_reduce(bv, bi);
     }
 }
 
@@ -143,7 +143,7 @@ struct ArgRow {
 };
 
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
-__global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
+__global__ void __launch_bounds__(kArgThreads) argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
                                    ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
     unsigned* counter = &rows[row].counter;
@@ -182,7 +182,7 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     }
 }
 
-__global__ void argmax_merge_halves_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
+__global__ void __launch_bounds__(256) argmax_merge_halves_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
                                            const float* __restrict__ v1, const int32_t* __restrict__ i1,
                                            int n_rows, int32_t* __restrict__ out) {
     const int r = (int) (blockIdx.x * blockDim.x + threadIdx.x);
@@ -201,7 +201,7 @@ struct TopRow {
 };
 
 // grid (kTopBlocks, rows), 1024 / kTopBlocks threads: thread j of block b is row_top_prob's thread b * blockDim + j
-__global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(1024 / kTopBlocks) row_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                           float* __restrict__ probs, TopRow* __restrict__ rows) {
     const int row = (int) blockIdx.y;
     float* parts = rows[row].parts;
@@ -213,7 +213,7 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 #pragma unroll 8
 #endif
     for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    s = vk_warp_sum_f32(s);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
     __threadfence();
     if (blockDim.x > 32) __syncthreads();
@@ -228,7 +228,7 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 
 // Wave S2 (STRATA_QWEN4_DRAFT_HEAD2=1, opt-in, default OFF, Delta-KLD=0.0):
 // Zero-atomic 2-pass Wave32 fused argmax + top-1 softmax probability + optional dvocab id mapping.
-// Uses __shfl_xor_sync(0xffffffffu, ...) with lowest-index tie-break, zero atomicAdd, zero __threadfence().
+// Uses Wave32 DPP / __shfl_xor_sync with lowest-index tie-break, zero atomicAdd, zero __threadfence().
 constexpr int kDraftHead2MaxBlocks = 64;
 constexpr int kDraftHead2Threads = 256;   // 8 Wave32 warps
 
@@ -264,13 +264,16 @@ __device__ __forceinline__ void draft_head2_combine(float& bv, int32_t& bi, floa
 
 template <int kMaxOff = 16>
 __device__ __forceinline__ void draft_head2_warp_reduce(float& bv, int32_t& bi, float& bs, int32_t none) {
-#pragma unroll
-    for (int off = kMaxOff; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-        const float os = __shfl_xor_sync(0xffffffffu, bs, off);
-        draft_head2_combine(bv, bi, bs, ov, oi, os, none);
-    }
+    if constexpr (kMaxOff >= 16)
+        draft_head2_combine(bv, bi, bs, vk_shfl_xor_f32<16>(bv), vk_shfl_xor_i32<16>(bi), vk_shfl_xor_f32<16>(bs), none);
+    if constexpr (kMaxOff >= 8)
+        draft_head2_combine(bv, bi, bs, vk_shfl_xor_f32<8>(bv), vk_shfl_xor_i32<8>(bi), vk_shfl_xor_f32<8>(bs), none);
+    if constexpr (kMaxOff >= 4)
+        draft_head2_combine(bv, bi, bs, vk_shfl_xor_f32<4>(bv), vk_shfl_xor_i32<4>(bi), vk_shfl_xor_f32<4>(bs), none);
+    if constexpr (kMaxOff >= 2)
+        draft_head2_combine(bv, bi, bs, vk_shfl_xor_f32<2>(bv), vk_shfl_xor_i32<2>(bi), vk_shfl_xor_f32<2>(bs), none);
+    if constexpr (kMaxOff >= 1)
+        draft_head2_combine(bv, bi, bs, vk_shfl_xor_f32<1>(bv), vk_shfl_xor_i32<1>(bi), vk_shfl_xor_f32<1>(bs), none);
 }
 
 __global__ void __launch_bounds__(kDraftHead2Threads)
@@ -447,7 +450,7 @@ void draft_head2_argmax_prob(const float*, int, int, const int32_t*, void*, int3
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
 // test is on the bits (exponent all ones), so --use_fast_math cannot fold it away.
-__global__ void logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
+__global__ void __launch_bounds__(256) logits_nonfinite_kernel(const float* __restrict__ logits, int n, int per_block, uint32_t* flags) {
     const int row = (int) blockIdx.y, b = (int) blockIdx.x;
     const float* l = logits + (size_t) row * n;
     const int lo = b * per_block, hi = min(n, lo + per_block);
@@ -468,7 +471,7 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
 }
 
 namespace {
-__global__ void or_u32_rows_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int n) {
+__global__ void __launch_bounds__(256) or_u32_rows_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) dst[i] |= src[i];
 }
