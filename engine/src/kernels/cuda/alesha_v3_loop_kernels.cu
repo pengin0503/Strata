@@ -12,24 +12,54 @@ namespace {
 using namespace strata::loop::alesha_v3;
 
 constexpr int kBlockThreads = 256;
+constexpr int kNumWarps = kBlockThreads / 32;
+static_assert(kBlockThreads == 256 && kNumWarps == 8, "alesha_v3_loop_kernels assumes 256 threads (8 Wave32 warps)");
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+__device__ __forceinline__ float alesha_warp_sum_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(kWarpFullMask, v, o);
+    return v;
+#endif
+}
+
+// smem needs kNumWarps + 1 floats: [0..kNumWarps-1] hold warp partials and [kNumWarps] holds the broadcast
+// result so back-to-back calls never race on the broadcast slot across barrier 1.
 __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
-    const int tid = threadIdx.x;
-    smem[tid] = val;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    val = alesha_warp_sum_f32(val);
+    if (lane == 0) smem[warp] = val;
     __syncthreads();
-    for (int stride = kBlockThreads >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) smem[tid] += smem[tid + stride];
-        __syncthreads();
+    if (warp == 0) {
+        float w = lane < kNumWarps ? smem[lane] : 0.0f;
+        w = alesha_warp_sum_f32(w);
+        if (lane == 0) smem[kNumWarps] = w;
     }
-    return smem[0];
+    __syncthreads();
+    return smem[kNumWarps];
 }
 
 // 1. Per-stream GroupedRMSNorm: grid=(4), block=(256)
-__global__ void k_alesha_gnorm(const float* __restrict__ x,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_gnorm(const float* __restrict__ x,
                                const float* __restrict__ weight,
                                float* __restrict__ out,
                                float eps) {
-    __shared__ float smem[kBlockThreads];
+    __shared__ float smem[kNumWarps + 1];
     const int h    = blockIdx.x;  // 0..3
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
@@ -49,11 +79,11 @@ __global__ void k_alesha_gnorm(const float* __restrict__ x,
 
 // 2. Low-rank down-projection: h_mid[r] = dot(in[0..in_dim-1], W_a[r, :])
 //    grid=(128), block=(256)
-__global__ void k_alesha_proj_a(const float* __restrict__ in,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_a(const float* __restrict__ in,
                                 const float* __restrict__ w_a,
                                 float* __restrict__ h_mid,
                                 int in_dim) {
-    __shared__ float smem[kBlockThreads];
+    __shared__ float smem[kNumWarps + 1];
     const int r   = blockIdx.x;  // 0..127
     const int tid = threadIdx.x;
     const float* row = w_a + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
@@ -68,7 +98,7 @@ __global__ void k_alesha_proj_a(const float* __restrict__ in,
 
 // 3. Low-rank up-projection: delta[i] = dot(h_mid[0..127], W_b[i, :])
 //    grid=(8192 / 256 = 32), block=(256), h_mid cached in 512 B LDS
-__global__ void k_alesha_proj_b(const float* __restrict__ h_mid,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_b(const float* __restrict__ h_mid,
                                 const float* __restrict__ w_b,
                                 float* __restrict__ delta) {
     __shared__ float s_mid[kRank];
@@ -88,7 +118,7 @@ __global__ void k_alesha_proj_b(const float* __restrict__ h_mid,
 }
 
 // 4a. Fused per-stream HCWorkspaceEntry combine: grid=(4), block=(256)
-__global__ void k_alesha_entry_combine(const float* __restrict__ a,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const float* __restrict__ a,
                                        const float* __restrict__ n_s,
                                        const float* __restrict__ delta,
                                        const float* __restrict__ g_state_base,
@@ -101,7 +131,7 @@ __global__ void k_alesha_entry_combine(const float* __restrict__ a,
                                        int s_hat_rms_match,
                                        int delta_rms_match,
                                        float eps) {
-    __shared__ float smem[kBlockThreads];
+    __shared__ float smem[kNumWarps + 1];
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
@@ -139,7 +169,7 @@ __global__ void k_alesha_entry_combine(const float* __restrict__ a,
 }
 
 // 4b. Fused per-stream HCCrossPassMixer combine: grid=(4), block=(256)
-__global__ void k_alesha_mixer_combine(const float* __restrict__ x,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const float* __restrict__ x,
                                        const float* __restrict__ delta,
                                        const float* __restrict__ dk_base,
                                        const float* __restrict__ dk_pass_row,
@@ -150,7 +180,7 @@ __global__ void k_alesha_mixer_combine(const float* __restrict__ x,
                                        float* __restrict__ out,
                                        int delta_rms_match,
                                        float eps) {
-    __shared__ float smem[kBlockThreads];
+    __shared__ float smem[kNumWarps + 1];
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;

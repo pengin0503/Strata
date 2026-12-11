@@ -36,17 +36,20 @@ static_assert(sizeof(float) * (D + 32) <= kGfx1101MaxLdsBytes, "native_qsa_index
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa_indexer RDNA3/RDNA4 path requires Wave32");
 #endif
-#if defined(__gfx1101__)
-#define STRATA_IDX_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
-#else
-#define STRATA_IDX_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
-#endif
-
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
+    return x;
+#else
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
+    for (int offset = 16; offset > 0; offset >>= 1)
         x += __shfl_xor_sync(kWarpFullMask, x, offset, 32);
     return x;
+#endif
 }
 
 __device__ __forceinline__ void norm_scale_store(float mean, const float* __restrict__ gamma, float epsilon,
@@ -130,8 +133,7 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
+__global__ void __launch_bounds__(THREADS, 2) append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps, int pos_base, const float* __restrict__ gamma, float epsilon,
                         float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ pooled,
                         int32_t* __restrict__ block_pos, int max_cells, float theta_scale, float freq_scale,
@@ -142,8 +144,7 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
+__global__ void __launch_bounds__(THREADS, 2) append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
                               float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
@@ -159,8 +160,7 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
+__global__ void __launch_bounds__(THREADS, 2) append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
                              const int32_t* __restrict__ mtab, RopeTab rt) {
@@ -184,8 +184,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
 }
 
 template <bool TAB>
-STRATA_IDX_LAUNCH_BOUNDS(THREADS, 2)
-__global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
+__global__ void __launch_bounds__(THREADS, 2) append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
@@ -219,8 +218,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     }
 }
 
-STRATA_IDX_LAUNCH_BOUNDS(D, 2)
-__global__ void append_tail(const float* __restrict__ raw, int64_t n, int64_t p0, float* __restrict__ tail) {
+__global__ void __launch_bounds__(D, 2) append_tail(const float* __restrict__ raw, int64_t n, int64_t p0, float* __restrict__ tail) {
     const int s = blockIdx.x, d = threadIdx.x;
     if (d >= D) return;
     const int64_t last = p0 + n - 1;
