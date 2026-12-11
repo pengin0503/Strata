@@ -1,6 +1,126 @@
 // Split from engine/src/kernels/cuda/iq_kernels.cu (Wave 20 modular split: row_dot sub-warp & MMVQ kernels).
 namespace {
 
+// Wave32 DPP in-register XOR shuffle/reduction helpers (RDNA3/4 Wave32, exact fallback on CUDA/Wave64).
+template<int O>
+__device__ __forceinline__ float iq_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 + O, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+template<int START_OFF>
+__device__ __forceinline__ float iq_dpp_sum_f32(float v) {
+    if constexpr (START_OFF >= 16) v += iq_shfl_xor_f32<16>(v);
+    if constexpr (START_OFF >= 8)  v += iq_shfl_xor_f32<8>(v);
+    if constexpr (START_OFF >= 4)  v += iq_shfl_xor_f32<4>(v);
+    if constexpr (START_OFF >= 2)  v += iq_shfl_xor_f32<2>(v);
+    if constexpr (START_OFF >= 1)  v += iq_shfl_xor_f32<1>(v);
+    return v;
+}
+template<int START_OFF>
+__device__ __forceinline__ float iq_dpp_max_f32(float v) {
+    if constexpr (START_OFF >= 16) v = fmaxf(v, iq_shfl_xor_f32<16>(v));
+    if constexpr (START_OFF >= 8)  v = fmaxf(v, iq_shfl_xor_f32<8>(v));
+    if constexpr (START_OFF >= 4)  v = fmaxf(v, iq_shfl_xor_f32<4>(v));
+    if constexpr (START_OFF >= 2)  v = fmaxf(v, iq_shfl_xor_f32<2>(v));
+    if constexpr (START_OFF >= 1)  v = fmaxf(v, iq_shfl_xor_f32<1>(v));
+    return v;
+}
+template<int O>
+__device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16)
+        return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xfedcba98u, false, false);
+    else
+        return (uint32_t) __builtin_amdgcn_mov_dpp((int) v, 0x160 + O, 0xF, 0xF, false);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+template<int O>
+__device__ __forceinline__ uint64_t iq_dpp_sum_u64_step(uint64_t h) {
+    const uint32_t lo = iq_shfl_xor_u32<O>((uint32_t) h);
+    const uint32_t hi = iq_shfl_xor_u32<O>((uint32_t) (h >> 32));
+    return h + (((uint64_t) hi << 32) | (uint64_t) lo);
+}
+__device__ __forceinline__ uint64_t iq_dpp_sum_u64(uint64_t h) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    h = iq_dpp_sum_u64_step<16>(h);
+    h = iq_dpp_sum_u64_step<8>(h);
+    h = iq_dpp_sum_u64_step<4>(h);
+    h = iq_dpp_sum_u64_step<2>(h);
+    h = iq_dpp_sum_u64_step<1>(h);
+    return h;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
+    return h;
+#endif
+}
+
+// Lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).
+struct IqDevProps {
+    std::atomic<int> state{0};  // 0 = uninit, 1 = populating, 2 = valid, 3 = failed
+    int major = 0;
+    int minor = 0;
+#if defined(__HIPCC__)
+    char gcn_arch[64] = {};
+#else
+    size_t smem_sm = 0;
+    size_t smem_reserved = 0;
+#endif
+};
+const IqDevProps* iq_dev_props(int dev) noexcept {
+    if (dev < 0 || dev >= 64) return nullptr;
+    static IqDevProps cache[64];
+    IqDevProps& e = cache[dev];
+    int st = e.state.load(std::memory_order_acquire);
+    if (st == 2) return &e;
+    if (st == 3) return nullptr;
+    int expected = 0;
+    if (e.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        bool ok = true;
+#if defined(__HIPCC__)
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            e.major = p.major;
+            e.minor = p.minor;
+            std::snprintf(e.gcn_arch, sizeof(e.gcn_arch), "%s", p.gcnArchName);
+        } else {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+#else
+        int maj = 0, mnr = 0, sm = 0, res = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            e.major = maj;
+            e.minor = mnr;
+            if (cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess && sm > 0)
+                e.smem_sm = (size_t) sm;
+            else
+                (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess && res > 0)
+                e.smem_reserved = (size_t) res;
+            else
+                (void) cudaGetLastError();
+        } else {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+#endif
+        e.state.store(ok ? 2 : 3, std::memory_order_release);
+        return ok ? &e : nullptr;
+    }
+    while ((st = e.state.load(std::memory_order_acquire)) == 1) {}
+    return st == 2 ? &e : nullptr;
+}
+
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
 // summed in the same order, then the same warp_sum.  Only the weight side moves out of the per-activation loop.
@@ -76,8 +196,7 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<4>(s[c]);
         }
     }
 }
@@ -123,8 +242,7 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(__fadd_rn(s[c], s16[c]), __fadd_rn(s8[c], 0.0f));
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<4>(s[c]);
         }
     }
 }
@@ -159,8 +277,7 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(s[c], s16[c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<8>(s[c]);
         }
     }
 }
@@ -195,8 +312,7 @@ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(s[c], s16[c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<8>(s[c]);
         }
     }
 }
@@ -232,8 +348,7 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(__fadd_rn(p[0][c], p[2][c]), __fadd_rn(p[1][c], p[3][c]));
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<4>(s[c]);
         }
     }
 }
@@ -278,11 +393,8 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
         if (EXACT_N || c < n) {
             sa[c] = __fadd_rn(sa[c], a16[c]);
             sb[c] = __fadd_rn(sb[c], b16[c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) {
-                sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
-                sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
-            }
+            sa[c] = iq_dpp_sum_f32<8>(sa[c]);
+            sb[c] = iq_dpp_sum_f32<8>(sb[c]);
         }
     }
 }
@@ -319,8 +431,7 @@ __device__ __forceinline__ void row_dot_64_sub16(const uint8_t* row, const block
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(s[c], s16[c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<8>(s[c]);
         }
     }
 }
@@ -366,11 +477,8 @@ __device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8
         if (EXACT_N || c < n) {
             sa[c] = __fadd_rn(sa[c], a16[c]);
             sb[c] = __fadd_rn(sb[c], b16[c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) {
-                sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
-                sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
-            }
+            sa[c] = iq_dpp_sum_f32<8>(sa[c]);
+            sb[c] = iq_dpp_sum_f32<8>(sb[c]);
         }
     }
 }
@@ -403,8 +511,7 @@ __device__ __forceinline__ void row_dot_16_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
             s[c] = __fadd_rn(s0[c], s8[c]);
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+            s[c] = iq_dpp_sum_f32<4>(s[c]);
         }
     }
 }
