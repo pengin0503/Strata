@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Consolidated regression & structural test suite for strata-mix Waves 1-18.
 
-Replaces 33 fragmented per-wave test files with one fast, thorough suite covering:
+Replaces 33+ fragmented per-wave test files with one fast, thorough suite covering:
   - Wave 18 Muse Windows->Linux parity: #5 GDN conv-fold (H16), #8 SPEC_PROB, #12 L2_PF
   - Wave 17 Linux futex fast_wake, gfx1101_v7_env, fused_gr.cu 6-part split
-  - Waves 1-16 mix runtime splits, launcher hard locks (STRATA_HC_Q8=0, STRATA_KV_FP8=0)
+  - Waves 1-16 mix runtime splits, Track 1-4 mix_main.cpp wiring & hard locks (STRATA_HC_Q8=0, STRATA_KV_FP8=0)
   - C++20 ASan/UBSan behavioral tests (tests/test_mix_waves_suite.cpp)
 """
 
@@ -70,6 +70,53 @@ class TestMixWavesSuite(unittest.TestCase):
         self.assertIn("build_mix_l2_prefetch_set(", mix_init)
         self.assertIn("l2_prefetch_ranges(l2pf_sets[il + 1], stream2)", mix_dec)
         self.assertIn("gdn_run(", mix_pf)
+
+    def test_track14_mix_main_wiring(self) -> None:
+        mix_main_path = REPO / "engine/src/mix/mix_main.cpp"
+        facade_path = REPO / "engine/src/mix/mix_track1_4_runtime_facade.hpp"
+        self.assertTrue(mix_main_path.is_file(), f"Missing {mix_main_path}")
+        self.assertTrue(facade_path.is_file(), f"Missing {facade_path}")
+        mix_main = mix_main_path.read_text(encoding="utf-8")
+
+        # Facade include & opt-in default-off wiring
+        self.assertIn('#include "mix_track1_4_runtime_facade.hpp"', mix_main)
+        self.assertIn("#include <random>", mix_main)
+        self.assertIn(
+            "const auto track14_env = strata::mix::parse_config_from_process_env();",
+            mix_main,
+        )
+        self.assertIn(
+            "const bool track14_active = !track14_cfg.is_exact_baseline_mode();",
+            mix_main,
+        )
+        self.assertIn(
+            "std::unique_ptr<strata::mix::Track14RuntimeFacade> track14_facade;",
+            mix_main,
+        )
+        self.assertIn("if (track14_active) {", mix_main)
+        self.assertGreaterEqual(mix_main.count("if (track14_facade"), 4)
+
+        # Track 1-4 CLI flags
+        for flag in (
+            "--track14-lossless-sampler",
+            "--track14-sampler-preset",
+            "--track14-composite-drafter",
+            "--track14-quality-guards",
+            "--track14-json-mask",
+            "--track14-serve-session",
+            "--track14-yarn-leansparse",
+            "--track14-yarn-target-ctx",
+            "--track14-seed",
+            "--track14-status",
+        ):
+            self.assertIn(flag, mix_main, f"Missing CLI flag {flag}")
+
+        # Hard-lock & baseline invariants
+        self.assertIn("STRATA_KV_FP8=0 invariant", mix_main)
+        self.assertIn("strata::mix::validate_config(track14_cfg)", mix_main)
+        self.assertIn("track14_cfg.lora_adapters.size() > 1", mix_main)
+        self.assertIn("single LoRA only invariant violated", mix_main)
+        self.assertIn("0-SSD   : pswpin_delta=%llu, pswpout_delta=%llu (%s)", mix_main)
 
     def test_wave17_linux_futex_and_fused_gr_split(self) -> None:
         pool = (REPO / "engine/src/kernels/cpu/pool.cpp").read_text()

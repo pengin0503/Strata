@@ -1,9 +1,10 @@
-"""Unit tests for tools/ubuntu_rocm102_ab_judge.py."""
+"""Unit tests for tools/ubuntu_rocm102_ab_judge.py and UBUNTU-ROCM102-AB-MATRIX-RUNNER.sh."""
 
 from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,40 @@ class TestUbuntuRocm102AbJudge(unittest.TestCase):
             )
             self.assertEqual(r_md.returncode, 0, r_md.stderr)
             self.assertIn("| `zen5_pcores_ple_ram` | **ADOPT** |", r_md.stdout)
+
+    def test_ubuntu_rocm102_ab_matrix_runner_dry_run(self) -> None:
+        ab_runner = REPO_ROOT / "tools" / "UBUNTU-ROCM102-AB-MATRIX-RUNNER.sh"
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+
+        syn = subprocess.run(
+            [bash, "-n", str(ab_runner)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        run = subprocess.run(
+            [bash, str(ab_runner), "--dry-run"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for expected in (
+            "HIP_FORCE_DEV_KERNARG=1",
+            "HSA_NO_SCRATCH_RECLAIM=1",
+            "HSA_ENABLE_SDMA=0",
+            "HSA_ENABLE_INTERRUPT=0",
+            "taskset -c 0-7",
+            "--ple-io ram",
+            "LD_LIBRARY_PATH=",
+        ):
+            self.assertIn(expected, run.stdout)
 
 
 if __name__ == "__main__":
