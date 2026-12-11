@@ -14,7 +14,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <cstdio>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -52,8 +53,8 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_gr requires Wave32 on RDNA3/R
 #define STRATA_GR_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
-unsigned* g_gr_bar[64] = {};
-int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
+std::atomic<unsigned*> g_gr_bar[64] = {};
+std::atomic<int8_t> g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
 
 struct RdnaGr {
     FusedGrArgs a[kFusedGrMaxT];
@@ -93,6 +94,56 @@ __device__ __forceinline__ float max8(float v) {
     return v;
 }
 
+#if defined(__HIPCC__) && defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_RDNA_GR_DPP_WAVE32 1
+#else
+#define STRATA_RDNA_GR_DPP_WAVE32 0
+#endif
+
+__device__ __forceinline__ float wmax32(float v) {
+#if STRATA_RDNA_GR_DPP_WAVE32
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x168));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x164));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x162));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x161));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float wsum32_xor(float v) {
+#if STRATA_RDNA_GR_DPP_WAVE32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += STRATA_GR_DPP(v, 0x168);
+    v += STRATA_GR_DPP(v, 0x164);
+    v += STRATA_GR_DPP(v, 0x162);
+    v += STRATA_GR_DPP(v, 0x161);
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float wsum4_xor(float v) {
+#if STRATA_RDNA_GR_DPP_WAVE32
+    v += STRATA_GR_DPP(v, 0x161);
+    v += STRATA_GR_DPP(v, 0x162);
+    return v;
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    return v;
+#endif
+}
+
 __device__ __forceinline__ void quant4(float4 x, uint32_t* q, float* d, bool first) {
     const float amax = max8(fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
     // Guard NaN/Inf/subnormal amax to prevent 127.0f/amax overflow -> Inf*0=NaN (bit-exact for normal finite inputs)
@@ -123,14 +174,6 @@ __device__ __forceinline__ float dot8(const uint4 w, const float4 x0, const floa
     return acc;
 }
 
-__device__ __forceinline__ float dot8q(const uint2 w, float d, const float4 x0, const float4 x1, float acc) {
-    float s = 0.0f;
-    s = fmaf((float) (int8_t) (w.x), x0.x, s);       s = fmaf((float) (int8_t) (w.x >> 8), x0.y, s);
-    s = fmaf((float) (int8_t) (w.x >> 16), x0.z, s); s = fmaf((float) (int8_t) (w.x >> 24), x0.w, s);
-    s = fmaf((float) (int8_t) (w.y), x1.x, s);       s = fmaf((float) (int8_t) (w.y >> 8), x1.y, s);
-    s = fmaf((float) (int8_t) (w.y >> 16), x1.z, s); s = fmaf((float) (int8_t) (w.y >> 24), x1.w, s);
-    return fmaf(d, s, acc);
-}
 
 template <int T, int RW>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, (T <= 4 ? 2 : 1)) rdna_gr_down(RdnaGr m) {
@@ -378,11 +421,8 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     if (wave >= T) return;
     const int c0 = (d0 / 32) * 32;
     const float xi = *reinterpret_cast<const volatile float*>(m.a[wave].mixed + c0 + lane);
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float amax = wmax32(fabsf(xi));
+    const float sum = wsum32_xor(xi);
     const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[wave].q8_mixed) + c0 / 32;
@@ -390,7 +430,7 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     if (lane == 0) y->ds = q8_1_ds(d, sum);
 }
 
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool A8 = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
     __shared__ float lod[A8 ? T : 1][LR / 32];
@@ -407,7 +447,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     uint4 w[UP_K];
     uint2 w8[UP_K];
     float d8[UP_K];
-    if constexpr (Q8) {
+    if constexpr (A8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
@@ -463,12 +503,9 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         for (int u = 0; u < UP_K; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
-            else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
-        a += __shfl_xor_sync(0xffffffffu, a, 1);
-        a += __shfl_xor_sync(0xffffffffu, a, 2);
-        acc[k] = a;
+        acc[k] = wsum4_xor(a);
     }
     if (q == 0) {
 #pragma unroll
@@ -493,9 +530,9 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);
 }
 
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool A8 = false>
 __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 2) rdna_gr_up(RdnaGr m) {
-    up_body<T, Q8, A8>(m, blockIdx.x);
+    up_body<T, A8>(m, blockIdx.x);
 }
 
 __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nblocks, uint64_t t0) {
@@ -534,7 +571,7 @@ __global__ void STRATA_GR_LAUNCH_BOUNDS(TH, 1) rdna_gr_fused(RdnaGr m) {
     const int b = (int) blockIdx.x;
     down_a8_body<T, 2>(m, b % NBX, b / NBX);
     if (!grid_barrier_bounded(m.bar, gridDim.x, t0)) return;
-    if (b < UB) up_body<T, true, true>(m, b);
+    if (b < UB) up_body<T, true>(m, b);
 }
 
 // The fused read is asked for with STRATA_GR_FUSED=1 only (any other value, 0 included, leaves it off and allocates nothing).
@@ -553,7 +590,8 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         const bool fused_req = gr_fused_requested();
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
         if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
-            if (g_gr_can_fuse[dev] == 0) {
+            int8_t can_fuse = g_gr_can_fuse[dev].load(std::memory_order_relaxed);
+            if (can_fuse == 0) {
                 int cus = 0, per = 0;
                 cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
                 (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0);
@@ -563,16 +601,17 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                 constexpr bool kWin = false;
 #endif
                 const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
-                g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
+                can_fuse = plan.can_fuse_fixed ? 2 : 1;
+                g_gr_can_fuse[dev].store(can_fuse, std::memory_order_relaxed);
             }
-            if (g_gr_can_fuse[dev] == 2) {
+            if (can_fuse == 2) {
                 rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
                 return;
             }
         }
         rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
         if (sb) gpu_stamp(sb, si + 1, st);
-        rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
+        rdna_gr_up<T, true><<<UB, TH, 0, st>>>(m);
         return;
     }
     rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
@@ -590,26 +629,35 @@ bool rdna_gr_enabled() {
     }();
     if (env == 0) return false;
     if (env == 1) return true;
-    static int arch_ok[64] = {};
+    static std::atomic<int8_t> arch_ok[64] = {};  // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch_ok[dev] == 0) {
+    int8_t ok = arch_ok[dev].load(std::memory_order_relaxed);
+    if (ok == 0) {
         cudaDeviceProp p{};
-        arch_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                        (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+              (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        arch_ok[dev].store(ok, std::memory_order_relaxed);
     }
-    return arch_ok[dev] == 2;
+    return ok == 2;
 }
 
 // Once per card, from the verifier's init (fused_gr_check), outside any stream capture: the fused read's grid barrier word.
 void rdna_gr_init() {
     if (!gr_fused_requested()) return;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] != nullptr) return;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
+        g_gr_bar[dev].load(std::memory_order_acquire) != nullptr) return;
     unsigned* bar = nullptr;
     if (cudaMalloc((void**) &bar, 64) == cudaSuccess) {
-        if (cudaMemset(bar, 0, 64) == cudaSuccess) g_gr_bar[dev] = bar;
-        else cudaFree(bar);
+        if (cudaMemset(bar, 0, 64) == cudaSuccess) {
+            unsigned* expected = nullptr;
+            if (!g_gr_bar[dev].compare_exchange_strong(expected, bar, std::memory_order_release, std::memory_order_relaxed)) {
+                cudaFree(bar);
+            }
+        } else {
+            cudaFree(bar);
+        }
     }
 }
 
@@ -623,7 +671,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
         // #6730 / #6760: the barrier word is made by rdna_gr_init() before any graph capture; a cudaMalloc here (the first call
         // is the verifier's capture of its 1-token window) invalidated the capture and the engine exited. No word: the two-kernel read runs.
-        m.bar = g_gr_bar[dev];
+        m.bar = g_gr_bar[dev].load(std::memory_order_acquire);
     }
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
