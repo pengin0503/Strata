@@ -444,6 +444,7 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
         "ja_fix_omp_swiftfly_stem",
         "ja_fix_omp_coding_max",
         "ja_fix_omp_all_alpha",
+        "alpha-compounding-1000x",
     )
 
     def test_stack_bench_profiles_catalog_and_expansion(self) -> None:
@@ -457,6 +458,7 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
         self.assertEqual(len(cases[2].loras), 5)
         self.assertEqual(len(cases[3].loras), 4)
         self.assertEqual(len(cases[4].loras), 7)
+        self.assertEqual(len(cases[5].loras), 7)
 
         for case in cases[1:]:
             for spec in case.loras:
@@ -610,11 +612,319 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_swiftfly_stem"], 334.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_coding_max"], 338.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_all_alpha"], 520.0, places=2)
+            self.assertAlmostEqual(vram_by_name["alpha-compounding-1000x"], 280.0, places=2)
 
             md_text = md_out.read_text(encoding="utf-8")
             self.assertIn("Multi-LoRA Stack Interference & Overhead", md_text)
             for name in self.EXPECTED_PROFILES:
                 self.assertIn(f"`{name}`", md_text)
+
+
+
+
+class TestKldParetoFrontierAndSweep(unittest.TestCase):
+    def test_compute_kld_pareto_frontier_filters_dominated_and_infeasible(self) -> None:
+        candidates = [
+            ((0.0, 0.0), 0.00, 0.50),   # Pareto optimal (lowest KLD)
+            ((0.5, 0.5), 0.04, 0.78),   # Pareto optimal
+            ((0.6, 0.5), 0.06, 0.72),   # Dominated by (0.5, 0.5)
+            ((1.0, 0.8), 0.11, 0.91),   # Pareto optimal & best under max_kld=0.15
+            ((1.2, 1.0), 0.22, 0.96),   # Infeasible (> 0.15 nats)
+        ]
+        res = bml.compute_kld_pareto_frontier(
+            candidates,
+            max_kld=0.15,
+            adapter_names=("ja_fix", "omp_v3"),
+        )
+        self.assertEqual(res.evaluated_count, 5)
+        self.assertEqual(res.feasible_count, 4)
+        self.assertEqual(res.adapter_names, ("ja_fix", "omp_v3"))
+        self.assertEqual([p.scales for p in res.frontier], [(0.0, 0.0), (0.5, 0.5), (1.0, 0.8)])
+        self.assertIsNotNone(res.optimal)
+        assert res.optimal is not None
+        self.assertEqual(res.optimal.scales, (1.0, 0.8))
+        self.assertAlmostEqual(res.optimal.kld, 0.11, places=6)
+        self.assertAlmostEqual(res.optimal.capability_score, 0.91, places=6)
+
+        # Tighter max_kld=0.05 must exclude (1.0, 0.8) and select (0.5, 0.5)
+        tight = bml.compute_kld_pareto_frontier(candidates, max_kld=0.05)
+        self.assertEqual(tight.feasible_count, 2)
+        assert tight.optimal is not None
+        self.assertEqual(tight.optimal.scales, (0.5, 0.5))
+
+    def test_compute_kld_pareto_frontier_with_grid_and_evaluator(self) -> None:
+        grid = bml.generate_scale_grid(2, (0.0, 0.5, 1.0))
+        self.assertEqual(len(grid), 9)
+
+        def evaluator(scales: tuple[float, ...]) -> tuple[float, float]:
+            s0, s1 = scales
+            kld = 0.08 * (s0 ** 2) + 0.10 * (s1 ** 2)
+            cap = 0.50 + 0.30 * s0 + 0.25 * s1
+            return (round(kld, 6), round(cap, 6))
+
+        res = bml.compute_kld_pareto_frontier(
+            scale_grid=grid,
+            evaluator=evaluator,
+            max_kld=0.15,
+        )
+        self.assertEqual(res.evaluated_count, 9)
+        # (1.0, 1.0) has kld=0.18 > 0.15, so feasible_count=8
+        self.assertEqual(res.feasible_count, 8)
+        assert res.optimal is not None
+        # Among feasible points, (1.0, 0.5) has kld=0.105, cap=0.925 (best)
+        self.assertEqual(res.optimal.scales, (1.0, 0.5))
+        self.assertLessEqual(res.optimal.kld, 0.15)
+        # Frontier must be strictly increasing in capability as KLD increases
+        for a, b in zip(res.frontier, res.frontier[1:]):
+            self.assertLessEqual(a.kld, b.kld)
+            self.assertLess(a.capability_score, b.capability_score)
+
+    def test_compute_kld_pareto_frontier_infeasible_and_validation(self) -> None:
+        res = bml.compute_kld_pareto_frontier(
+            [((1.0,), 0.25, 0.9), ((1.2,), 0.40, 0.95)],
+            max_kld=0.15,
+        )
+        self.assertEqual(res.feasible_count, 0)
+        self.assertEqual(res.frontier, ())
+        self.assertIsNone(res.optimal)
+
+        with self.assertRaises(ValueError):
+            bml.compute_kld_pareto_frontier([], max_kld=-0.01)
+        with self.assertRaises(ValueError):
+            bml.compute_kld_pareto_frontier([((1.0,), -0.05, 0.5)], max_kld=0.15)
+        with self.assertRaises(ValueError):
+            bml.compute_kld_pareto_frontier()
+
+    def test_parse_sweep_scales_spec_modes(self) -> None:
+        # Per-adapter semicolon grid
+        per_adapter = bml.parse_sweep_scales_spec("0.8,1.0;0.4,0.8", [1.0, 0.8])
+        self.assertEqual(per_adapter, [(0.8, 0.4), (0.8, 0.8), (1.0, 0.4), (1.0, 0.8)])
+
+        # Uniform multiplier mode for 7-LoRA stack
+        base_7 = [1.0, 0.8, 0.7, 0.5, 0.8, 0.5, 0.5]
+        uni = bml.parse_sweep_scales_spec("uniform:0.5,1.0", base_7)
+        self.assertEqual(
+            uni,
+            [
+                (0.5, 0.4, 0.35, 0.25, 0.4, 0.25, 0.25),
+                (1.0, 0.8, 0.7, 0.5, 0.8, 0.5, 0.5),
+            ],
+        )
+
+        # Default on 7-LoRA stack avoids 3^7 combinatorial blowup via uniform factors
+        default_7 = bml.parse_sweep_scales_spec("default", base_7)
+        self.assertEqual(len(default_7), 5)
+        self.assertEqual(default_7[0], (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.assertEqual(default_7[-1], tuple(base_7))
+
+    def test_sweep_scales_cli_dry_run_preserves_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "sweep.json"
+            md_out = Path(tmp) / "sweep.md"
+
+            env = dict(os.environ)
+            env["STRATA_DRIVE_TEMP"] = "/tmp/bad_ssd_swap"
+            env["STRATA_HC_Q8"] = "1"
+            env["STRATA_KV_FP8"] = "1"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bench_mix_lora.py"),
+                    "--dry-run",
+                    "--stack-profile",
+                    "ja_fix_omp",
+                    "--sweep-scales",
+                    "0.5,1.0;0.4,0.8",
+                    "--max-kld",
+                    "0.15",
+                    "--os-profile",
+                    "win11-wddm",
+                    "--json-out",
+                    str(json_out),
+                    "--md-out",
+                    str(md_out),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            # base + 4 sweep combinations
+            self.assertEqual(len(data["cases"]), 5)
+            self.assertEqual(data["cases"][0]["name"], "base")
+            self.assertIn("pareto_sweep", data)
+            self.assertAlmostEqual(data["pareto_sweep"]["max_kld"], 0.15, places=4)
+
+            for c in data["cases"]:
+                self.assertNotIn("STRATA_DRIVE_TEMP", c["env_overrides"])
+                self.assertIn("STRATA_DRIVE_TEMP", c["unset_env"])
+                self.assertEqual(c["env_overrides"]["STRATA_HC_Q8"], "0")
+                self.assertEqual(c["env_overrides"]["STRATA_KV_FP8"], "0")
+                self.assertEqual(c["env_overrides"]["STRATA_HIP_SAFE_CAP_MIB"], "14848")
+
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("KLD-Pareto Scale Sweep Frontier", md_text)
+
+
+class TestAlphaCompounding1000xAndReport(unittest.TestCase):
+    def test_alpha_compounding_1000x_profile_and_hard_invariants(self) -> None:
+        self.assertIn("alpha-compounding-1000x", bml.STACK_BENCH_PROFILES)
+        profile = bml.STACK_BENCH_PROFILES["alpha-compounding-1000x"]
+        settings = profile["settings"]
+        assert isinstance(settings, dict)
+        self.assertTrue(settings["orthogonalized"])
+        self.assertEqual(settings["quantization"], "Q8_0")
+        self.assertTrue(settings["fused_kernel"])
+        self.assertAlmostEqual(float(settings["max_kld_nats"]), 0.15, places=4)
+
+        cases = bml.build_cases_from_stack_profiles(["alpha-compounding-1000x"], lora_dir="/loras")
+        self.assertEqual([c.name for c in cases], ["base", "alpha-compounding-1000x"])
+        comp_case = cases[1]
+        self.assertEqual(len(comp_case.loras), 7)
+
+        poisoned_env = {
+            "STRATA_DRIVE_TEMP": "/mnt/ssd/forbidden",
+            "STRATA_HC_Q8": "1",
+            "STRATA_KV_FP8": "1",
+        }
+        for os_profile, expected_cap in OS_VRAM_CAPS_MIB.items():
+            plan = bml.build_bench_command(
+                comp_case,
+                binary_path="./build/strata-mix",
+                model_path="/models/Qwen4-35B-A3B-mix-s.strata",
+                os_profile=os_profile,
+                n_ctx=32768,
+                kv_format="int8",
+                base_env=poisoned_env,
+            )
+            # Hard invariants preserved
+            self.assertNotIn("STRATA_DRIVE_TEMP", plan.env)
+            self.assertIn("STRATA_DRIVE_TEMP", plan.unset_env)
+            self.assertEqual(plan.env["STRATA_HC_Q8"], "0")
+            self.assertEqual(plan.env["STRATA_KV_FP8"], "0")
+            self.assertEqual(plan.env["STRATA_HIP_SAFE_CAP_MIB"], str(expected_cap))
+            # Compounding LoRA optimization flags applied
+            self.assertEqual(plan.env["STRATA_LORA_ORTHO"], "1")
+            self.assertEqual(plan.env["STRATA_LORA_Q8_0"], "1")
+            self.assertEqual(plan.env["STRATA_LORA_FUSED"], "1")
+            self.assertAlmostEqual(plan.budget.lora_vram_mib, 280.0, places=2)
+
+        # Even if a case tries to override hard invariants via extra_env, they are blocked
+        rogue_case = bml.BenchCase(
+            name="rogue",
+            loras=comp_case.loras,
+            extra_env=(
+                ("STRATA_DRIVE_TEMP", "/tmp/evil"),
+                ("STRATA_HC_Q8", "1"),
+                ("STRATA_KV_FP8", "1"),
+                ("STRATA_HIP_SAFE_CAP_MIB", "99999"),
+                ("STRATA_LORA_FUSED", "1"),
+            ),
+        )
+        rogue_plan = bml.build_bench_command(
+            rogue_case,
+            binary_path="./build/strata-mix",
+            model_path="/models/mix.strata",
+            os_profile="linux-display",
+        )
+        self.assertNotIn("STRATA_DRIVE_TEMP", rogue_plan.env)
+        self.assertEqual(rogue_plan.env["STRATA_HC_Q8"], "0")
+        self.assertEqual(rogue_plan.env["STRATA_KV_FP8"], "0")
+        self.assertEqual(rogue_plan.env["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+        self.assertEqual(rogue_plan.env["STRATA_LORA_FUSED"], "1")
+
+    def test_render_compounding_report_throughput_headroom_and_kld(self) -> None:
+        report = {
+            "meta": {
+                "os_profile": "linux-headless",
+                "safe_cap_mib": 15872,
+                "safety_margin_mib": 512.0,
+                "ctx": 32768,
+                "kv": "int8",
+                "n_gen": 64,
+                "dry_run": False,
+                "kld_warn_threshold": 0.15,
+            },
+            "cases": [
+                {
+                    "name": "base",
+                    "loras": [],
+                    "budget": {"estimated_peak_mib": 13600.0, "fits_with_margin": True},
+                    "metrics": {"pp_tok_s": 2200.0, "tg_tok_s": 120.0, "peak_vram_mib": 13500.0},
+                    "deltas_vs_base": {"pp_tok_s_pct": 0.0, "tg_tok_s_pct": 0.0},
+                    "logits_comparison": {"kld": 0.0, "top1_match": True},
+                    "profile_settings": {},
+                },
+                {
+                    "name": "alpha-compounding-1000x",
+                    "loras": [{"path": f"/loras/a{i}.gguf", "scale": 0.8} for i in range(7)],
+                    "budget": {"estimated_peak_mib": 13880.0, "fits_with_margin": True},
+                    "metrics": {"pp_tok_s": 2156.0, "tg_tok_s": 117.6, "peak_vram_mib": 13780.0},
+                    "deltas_vs_base": {"pp_tok_s_pct": -2.0, "tg_tok_s_pct": -2.0},
+                    "logits_comparison": {"kld": 0.0625, "top1_match": True},
+                    "profile_settings": {
+                        "orthogonalized": True,
+                        "quantization": "Q8_0",
+                        "fused_kernel": True,
+                        "max_kld_nats": 0.15,
+                    },
+                },
+            ],
+        }
+        pareto = bml.compute_kld_pareto_frontier(
+            [
+                ((0.5, 0.5), 0.03, 0.80),
+                ((1.0, 0.8), 0.0625, 0.94),
+                ((1.2, 1.0), 0.19, 0.97),
+            ],
+            max_kld=0.15,
+        )
+        md = bml.render_compounding_report(report, pareto=pareto)
+        self.assertIn("1000x Compounding LoRA Benchmark Report", md)
+        self.assertIn("`0-SSD (unset STRATA_DRIVE_TEMP)`", md)
+        self.assertIn("`STRATA_HC_Q8=0`", md)
+        self.assertIn("`STRATA_KV_FP8=0`", md)
+        self.assertIn("`orthogonalized=True`", md)
+        self.assertIn("`quantization=Q8_0`", md)
+        self.assertIn("`fused_kernel=True`", md)
+        self.assertIn("`alpha-compounding-1000x`", md)
+        # Headroom = 15872 - 13780 = +2092.0 MiB (>= 512 -> PASS)
+        self.assertIn("+2092.0", md)
+        self.assertIn("0.062500", md)
+        self.assertIn("(-2.00%)", md)
+        self.assertIn("KLD-Pareto Scale Sweep Frontier", md)
+        self.assertIn("OPTIMAL", md)
+
+    def test_compounding_report_cli_flag_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            md_out = Path(tmp) / "compounding.md"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bench_mix_lora.py"),
+                    "--dry-run",
+                    "--stack-profile",
+                    "alpha-compounding-1000x",
+                    "--compounding-report",
+                    "--os-profile",
+                    "linux-headless",
+                    "--md-out",
+                    str(md_out),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("1000x Compounding LoRA Benchmark Report", md_text)
+            self.assertIn("`alpha-compounding-1000x`", md_text)
+            self.assertIn("`quantization=Q8_0`", md_text)
 
 
 if __name__ == "__main__":
