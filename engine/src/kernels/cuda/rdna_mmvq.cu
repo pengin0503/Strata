@@ -14,6 +14,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -153,11 +154,22 @@ __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
 }
 
 __device__ __forceinline__ float wsum32_shfl(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_DPP_DN(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += STRATA_DPP_DN(v, 0x168);
+    v += STRATA_DPP_DN(v, 0x164);
+    v += STRATA_DPP_DN(v, 0x162);
+    v += STRATA_DPP_DN(v, 0x161);
+#undef STRATA_DPP_DN
+#else
     v += __shfl_down_sync(0xffffffffu, v, 16, 32);
     v += __shfl_down_sync(0xffffffffu, v, 8, 32);
     v += __shfl_down_sync(0xffffffffu, v, 4, 32);
     v += __shfl_down_sync(0xffffffffu, v, 2, 32);
     v += __shfl_down_sync(0xffffffffu, v, 1, 32);
+#endif
     return v;
 }
 
@@ -606,26 +618,30 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
 }
 
 bool arch_is_rdna3_or_4() {
-    static int ok[64] = {};
+    static std::atomic<int> ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (ok[dev] == 0) {
+    int v = ok[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
         cudaDeviceProp p{};
-        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                   (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        v = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+             (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        ok[dev].store(v, std::memory_order_relaxed);
     }
-    return ok[dev] == 2;
+    return v == 2;
 }
 
 bool arch_is_gfx11_wmma() {
-    static int ok[64] = {};
+    static std::atomic<int> ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (ok[dev] == 0) {
+    int v = ok[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
         cudaDeviceProp p{};
-        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
+        v = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
+        ok[dev].store(v, std::memory_order_relaxed);
     }
-    return ok[dev] == 2;
+    return v == 2;
 }
 
 bool rdna3_q6k_head_w32_enabled() {
