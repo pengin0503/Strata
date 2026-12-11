@@ -291,13 +291,13 @@ public:
                 for (int n = 2; n <= 4 && win_ok_; ++n) {
                     std::string e2;
                     attn_win_set_pos(as_, win_, 8, n, own_);
-                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
+                    bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2, /*preserve_tail=*/true);
                     if (ok && gfirst >= 0) {
                         G& g = gdn_[gfirst];
                         ok = gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, own_, e2) &&
                              gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
                     }
-                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
+                    if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2, /*tail_preserved=*/true);
                     cudaDeviceSynchronize();
                     if (!ok || cudaGetLastError() != cudaSuccess) {
                         std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
@@ -590,7 +590,7 @@ public:
         gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
-        if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, /*preserve_tail=*/true)) return false;
         mixer_fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);
         return true;
@@ -599,7 +599,7 @@ public:
     bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {   // slot 0 (and its Loop passes) only: the other slots have no verify buffers
         for (int il = 0; il < nl_ * T_; ++il) {
             if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
-            else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
+            else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err, /*tail_preserved=*/true)) return false; }
         }
         return true;
     }

@@ -178,11 +178,19 @@ void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, con
     }
 }
 
+inline bool attn_tail_legacy_copy_enabled() {
+    static const bool legacy = [] {
+        const char* e = std::getenv("STRATA_Q4_ATTN_TAIL_LEGACY_COPY");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return legacy;
+}
+
 // the indexer append of N raw keys at p0 (steps already uploaded for these positions when !native)
 void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const float* raw, int N, int p0, const AttnOptions& opt,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, float* tail_override = nullptr) {
     const K::QsaShapes q = qshapes(s);
-    const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
+    const K::QsaIndexerBuffers ib{tail_override ? tail_override : st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
     if (opt.ix_native) {
         K::native_qsa_indexer_append_batch(raw, N, p0, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
     } else {
@@ -432,7 +440,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             steps_uploaded = true;
             kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);
         }
-        // 3. indexer append (a window keeps what it needs to be undone; Wave 9 writes split_idx directly to vb->raw)
+        // 3. indexer append (a window keeps what it needs to be undone; Wave 9 writes split_idx directly to vb->raw;
+        //    Wave 11 runs verify append on vb->tail_save as scratch tail so st.ix_tail stays intact and rollback skips restore D2D)
+        const bool tail_legacy_copy = attn_tail_legacy_copy_enabled();
         if (vb) {
             cudaMemcpyAsync(vb->tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
             if (!direct_raw) {
@@ -441,7 +451,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             vb->n = N;
             vb->pos0 = pos0;
         }
-        indexer_append(s, w, st, sc, raw_dst, N, pos0, opt, stream);
+        indexer_append(s, w, st, sc, raw_dst, N, pos0, opt, stream, (vb && !tail_legacy_copy) ? vb->tail_save : nullptr);
         if (!opt.ix_native) steps_uploaded = true;
         // 4. selection: scores + top-k per query (HF widths in the step records; O(1) active count, no heap vector)
         if (!steps_uploaded) {
@@ -610,7 +620,7 @@ void attn_win_set_pos_dev(const AttnShape& s, const AttnWinDev& d, const int32_t
 }
 
 bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const float* q_proj,
-                     const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err) {
+                     const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err, bool preserve_tail) {
     if (!shape_ok(s, err)) return false;
     if (n < 1 || n > kAttnVerifyMax || n > sc.max_n || s.nh > 16 || s.nkv > 16 || s.ixh > 16) { err = "attn_window_dev: n out of range"; return false; }
     const K::QsaShapes q = qshapes(s);
@@ -629,11 +639,14 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         if (st.kv_fmt == kKvFp16) kv_append_win_kernel<<<(unsigned) (((size_t) n * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, n, s.nkv, s.hd, d.steps);
         else kv_append_fmt(s, st, sc, sc.k, v_proj, n, d.steps, stream);   // --kv int8 | fp8 | k8v4 | q4_0: the window's cells go through the format's own append (device step records)
         if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) n * s.nh, stream);   // <Hq, Hk> = <q, k>
+        // Wave 11: when preserve_tail is true (verify+commit pair), run speculative indexer append on vb.tail_save
+        // so st.ix_tail stays untouched and attn_window_commit_dev skips 10x per-round restore D2D copies.
+        const bool use_scratch_tail = preserve_tail && !attn_tail_legacy_copy_enabled();
         cudaMemcpyAsync(vb.tail_save, st.ix_tail, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
         if (!direct_raw) {
             cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
         }
-        const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
+        const K::QsaIndexerBuffers ib{use_scratch_tail ? vb.tail_save : st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(raw_dst, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
         K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
@@ -648,11 +661,13 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
 }
 
 bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const int32_t* keep_dev,
-                            cudaStream_t stream, std::string& err) {
+                            cudaStream_t stream, std::string& err, bool tail_preserved) {
     if (n < 1 || n > kAttnVerifyMax) { err = "attn_window_commit_dev: n out of range"; return false; }
     const K::QsaShapes q = qshapes(s);
     try {
-        cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        if (!tail_preserved || attn_tail_legacy_copy_enabled()) {
+            cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        }
         commit_pos_kernel<<<1, 32, 0, stream>>>(d.posc, d.steps, keep_dev, n);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(vb.raw, d.posc, 1, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
@@ -667,7 +682,9 @@ bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st
                    const AttnOptions& opt) {
     if (n_keep < 0 || n_keep > vb.n) { err = "attn_rollback: n_keep out of range"; return false; }
     try {
-        cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        if (attn_tail_legacy_copy_enabled()) {
+            cudaMemcpyAsync(st.ix_tail, vb.tail_save, (size_t) kTail * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
+        }
         if (n_keep > 0) indexer_append(s, w, st, sc, vb.raw, n_keep, vb.pos0, opt, stream);
     } catch (const std::exception& e) {
         err = std::string("attn_rollback: ") + e.what();
