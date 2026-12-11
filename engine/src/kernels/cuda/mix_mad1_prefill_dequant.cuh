@@ -10,84 +10,6 @@ namespace strata::kernels {
 // ============================================================================
 namespace {
 
-template <int B, bool GROUP_BF16_SCALE>
-__global__ void __launch_bounds__(32)
-mix_mad1_dequant_to_bf16_kernel(
-    const uint8_t* __restrict__ codes,
-    const void* __restrict__ scale_ptr,
-    uint16_t* __restrict__ w_bf16,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b) {
-    constexpr int kDqRows = 16;
-    const int chunk_base = static_cast<int>(blockIdx.x) * kDqRows;
-    const int blk_k = static_cast<int>(blockIdx.y);
-    const int lane = threadIdx.x;
-
-    const int run_base = (chunk_base / kRunRows) * kRunRows;
-    const int chunk_in_run = chunk_base - run_base;
-    const int nkb = K / kBlockK;
-    const size_t row_bytes = (static_cast<size_t>(K) * B + 7u) / 8u;
-    constexpr size_t kBlkBytes = (kBlockK * B) / 8;
-    constexpr uint32_t kCodeMask = (1u << B) - 1u;
-    constexpr int kSpan = (12 + B - 1) / B;
-    const size_t blk_byte_off = static_cast<size_t>(blk_k) * kBlkBytes;
-
-    const float* f32_scale = GROUP_BF16_SCALE ? nullptr : static_cast<const float*>(scale_ptr);
-    const uint16_t* bf16_scale = GROUP_BF16_SCALE ? static_cast<const uint16_t*>(scale_ptr) : nullptr;
-
-    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-#pragma unroll
-    for (int m = kSpan - 1; m >= 1; --m) {
-        const int r_in_run = (chunk_in_run - m + kRunRows) & (kRunRows - 1);
-        const uint8_t* rp = codes + static_cast<size_t>(run_base + r_in_run) * row_bytes + blk_byte_off;
-        const uint32_t c4 = load_4codes<B>(rp, lane);
-        s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
-        s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
-        s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
-        s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
-    }
-
-    for (int r = 0; r < kDqRows; ++r) {
-        const int row = chunk_base + r;
-        const uint8_t* rp = codes + static_cast<size_t>(row) * row_bytes + blk_byte_off;
-        const uint32_t c4 = load_4codes<B>(rp, lane);
-
-        s0 = ((s0 << B) | ((c4 >> (0 * B)) & kCodeMask)) & kStateMask;
-        s1 = ((s1 << B) | ((c4 >> (1 * B)) & kCodeMask)) & kStateMask;
-        s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
-        s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
-
-        const float sc = GROUP_BF16_SCALE
-            ? bf16_to_f32(bf16_scale[static_cast<size_t>(row) * nkb + blk_k])
-            : f32_scale[row];
-
-        const uint16_t b0 = f32_to_bf16_rn(mad1_decode_q(s0, mad_a, mad_b) * sc);
-        const uint16_t b1 = f32_to_bf16_rn(mad1_decode_q(s1, mad_a, mad_b) * sc);
-        const uint16_t b2 = f32_to_bf16_rn(mad1_decode_q(s2, mad_a, mad_b) * sc);
-        const uint16_t b3 = f32_to_bf16_rn(mad1_decode_q(s3, mad_a, mad_b) * sc);
-
-        uint2* out_ptr = reinterpret_cast<uint2*>(w_bf16 + static_cast<size_t>(row) * K + blk_k * kBlockK);
-        out_ptr[lane] = make_uint2(
-            static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
-            static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16));
-    }
-}
-
-__global__ void __launch_bounds__(256)
-mix_f32_to_bf16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n4) {
-    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n4) return;
-    const float4 v = reinterpret_cast<const float4*>(in)[i];
-    const uint16_t b0 = f32_to_bf16_rn(v.x);
-    const uint16_t b1 = f32_to_bf16_rn(v.y);
-    const uint16_t b2 = f32_to_bf16_rn(v.z);
-    const uint16_t b3 = f32_to_bf16_rn(v.w);
-    reinterpret_cast<uint2*>(out)[i] = make_uint2(
-        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
-        static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16));
-}
-
 __global__ void __launch_bounds__(256)
 mix_gather_rows_kernel(
     const float* __restrict__ src,
@@ -119,49 +41,6 @@ mix_scatter_add_weighted_kernel(
 
 }  // namespace
 
-void mix_mad1_dequant_to_bf16_f32(
-    const uint8_t* d_codes,
-    const void* d_scale,
-    uint16_t* d_w_bf16,
-    int N,
-    int K,
-    int bits,
-    bool group_bf16_scale,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>(N / 16), static_cast<unsigned>(K / kBlockK));
-    if (group_bf16_scale) {
-        switch (bits) {
-            case 2: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<2, true>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            case 3: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<3, true>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            case 4: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<4, true>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            case 5: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<5, true>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            default: break;
-        }
-    } else {
-        switch (bits) {
-            case 2: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<2, false>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            case 3: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<3, false>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            case 4: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<4, false>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            case 5: hipLaunchKernelGGL((mix_mad1_dequant_to_bf16_kernel<5, false>), grid, dim3(32), 0, s, d_codes, d_scale, d_w_bf16, K, mad_a, mad_b); break;
-            default: break;
-        }
-    }
-}
-
-void mix_f32_to_bf16_f32(const float* d_in, uint16_t* d_out, int n, void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    const int n4 = n >> 2;
-    hipLaunchKernelGGL(
-        mix_f32_to_bf16_kernel,
-        dim3(static_cast<unsigned>((n4 + 255) / 256)),
-        dim3(256),
-        0, s,
-        d_in, d_out, n4);
-}
-
 void mix_gather_rows_f32(const float* d_src, const int32_t* d_idx, float* d_dst, int count, int dim, void* stream) {
     if (count <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
@@ -190,92 +69,6 @@ void mix_scatter_add_weighted_f32(
         dim3(256),
         0, s,
         d_src, d_tok_idx, d_weights, d_dst, dim);
-}
-
-namespace {
-__global__ void __launch_bounds__(128)
-moe_prefill_grouped_kernel(
-    const Mix1ExpertDesc* __restrict__ table,
-    const int32_t* __restrict__ exp_off,
-    const float* __restrict__ d_in,
-    float* __restrict__ d_out,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b) {
-    constexpr int kChunk = 8;
-    const int e = static_cast<int>(blockIdx.y);
-    const int eo = exp_off[e];
-    const int cnt = exp_off[e + 1] - eo;
-    if (cnt <= 0) return;
-
-    __shared__ float smem[4][kChunk][4];
-    const int chunk_base = static_cast<int>(blockIdx.x) * kChunk;
-    const int tid = threadIdx.x;
-    const Mix1ExpertDesc desc = table[e];
-
-    for (int t0 = 0; t0 < cnt; t0 += 4) {
-        const int rem = cnt - t0;
-        const size_t b0 = static_cast<size_t>(eo + t0);
-        if (rem >= 4) {
-            const float* x_ptrs[4] = {
-                d_in + (b0 + 0) * K, d_in + (b0 + 1) * K, d_in + (b0 + 2) * K, d_in + (b0 + 3) * K};
-            float out_vals[4];
-            dispatch_dedup_bits<4, kChunk, 4>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-            if (tid < kChunk) {
-                d_out[(b0 + 0) * N_out + chunk_base + tid] = out_vals[0];
-                d_out[(b0 + 1) * N_out + chunk_base + tid] = out_vals[1];
-                d_out[(b0 + 2) * N_out + chunk_base + tid] = out_vals[2];
-                d_out[(b0 + 3) * N_out + chunk_base + tid] = out_vals[3];
-            }
-        } else if (rem == 3) {
-            const float* x_ptrs[3] = {d_in + (b0 + 0) * K, d_in + (b0 + 1) * K, d_in + (b0 + 2) * K};
-            float out_vals[3];
-            dispatch_dedup_bits<4, kChunk, 3>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-            if (tid < kChunk) {
-                d_out[(b0 + 0) * N_out + chunk_base + tid] = out_vals[0];
-                d_out[(b0 + 1) * N_out + chunk_base + tid] = out_vals[1];
-                d_out[(b0 + 2) * N_out + chunk_base + tid] = out_vals[2];
-            }
-        } else if (rem == 2) {
-            const float* x_ptrs[2] = {d_in + (b0 + 0) * K, d_in + (b0 + 1) * K};
-            float out_vals[2];
-            dispatch_dedup_bits<4, kChunk, 2>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-            if (tid < kChunk) {
-                d_out[(b0 + 0) * N_out + chunk_base + tid] = out_vals[0];
-                d_out[(b0 + 1) * N_out + chunk_base + tid] = out_vals[1];
-            }
-        } else {
-            const float* x_ptrs[1] = {d_in + b0 * K};
-            float out_vals[1];
-            dispatch_dedup_bits<4, kChunk, 1>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-            if (tid < kChunk) {
-                d_out[b0 * N_out + chunk_base + tid] = out_vals[0];
-            }
-        }
-        __syncthreads();
-    }
-}
-}  // namespace
-
-void mix_mad1_moe_prefill_grouped_f32(
-    const Mix1ExpertDesc* d_table,
-    const int32_t* d_exp_off,
-    const float* d_in,
-    float* d_out,
-    int n_exp,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(
-        moe_prefill_grouped_kernel,
-        dim3(static_cast<unsigned>(N_out / 8), static_cast<unsigned>(n_exp)),
-        dim3(128),
-        0, s,
-        d_table, d_exp_off, d_in, d_out, N_out, K, mad_a, mad_b);
 }
 
 namespace {
@@ -451,7 +244,7 @@ mix_f16_wmma_gemm_kernel(
             acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
         }
 #endif
-        __syncthreads();
+        if (k0 + BK < K) __syncthreads();
     }
 
 #pragma unroll
@@ -548,7 +341,7 @@ mix_f16_wmma_gemm_128x128_kernel(
             acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
         }
 #endif
-        __syncthreads();
+        if (k0 + BK < K) __syncthreads();
     }
 
 #pragma unroll
@@ -940,63 +733,6 @@ mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ o
     const float f2 = bf16_to_f32(static_cast<uint16_t>(b.y & 0xFFFFu));
     const float f3 = bf16_to_f32(static_cast<uint16_t>(b.y >> 16));
     reinterpret_cast<uint2*>(out)[i] = make_uint2(f32x2_to_f16x2(f0, f1), f32x2_to_f16x2(f2, f3));
-}
-
-__global__ void __launch_bounds__(128)
-moe_prefill_tasks_kernel(
-    const Mix1ExpertDesc* __restrict__ table,
-    const Mix1PrefillTask* __restrict__ tasks,
-    const float* __restrict__ d_in,
-    float* __restrict__ d_out,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b) {
-    constexpr int kChunk = 8;
-    const Mix1PrefillTask tk = tasks[blockIdx.y];
-    __shared__ float smem[4][kChunk][4];
-    const int chunk_base = static_cast<int>(blockIdx.x) * kChunk;
-    const int tid = threadIdx.x;
-    const Mix1ExpertDesc desc = table[tk.expert];
-    const size_t b0 = static_cast<size_t>(tk.offset);
-    const int cnt = static_cast<int>(tk.count);
-
-    if (cnt == 4) {
-        const float* x_ptrs[4] = {
-            d_in + (b0 + 0) * K, d_in + (b0 + 1) * K, d_in + (b0 + 2) * K, d_in + (b0 + 3) * K};
-        float out_vals[4];
-        dispatch_dedup_bits<4, kChunk, 4>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-        if (tid < kChunk) {
-            d_out[(b0 + 0) * N_out + chunk_base + tid] = out_vals[0];
-            d_out[(b0 + 1) * N_out + chunk_base + tid] = out_vals[1];
-            d_out[(b0 + 2) * N_out + chunk_base + tid] = out_vals[2];
-            d_out[(b0 + 3) * N_out + chunk_base + tid] = out_vals[3];
-        }
-    } else if (cnt == 3) {
-        const float* x_ptrs[3] = {d_in + (b0 + 0) * K, d_in + (b0 + 1) * K, d_in + (b0 + 2) * K};
-        float out_vals[3];
-        dispatch_dedup_bits<4, kChunk, 3>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-        if (tid < kChunk) {
-            d_out[(b0 + 0) * N_out + chunk_base + tid] = out_vals[0];
-            d_out[(b0 + 1) * N_out + chunk_base + tid] = out_vals[1];
-            d_out[(b0 + 2) * N_out + chunk_base + tid] = out_vals[2];
-        }
-    } else if (cnt == 2) {
-        const float* x_ptrs[2] = {d_in + (b0 + 0) * K, d_in + (b0 + 1) * K};
-        float out_vals[2];
-        dispatch_dedup_bits<4, kChunk, 2>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-        if (tid < kChunk) {
-            d_out[(b0 + 0) * N_out + chunk_base + tid] = out_vals[0];
-            d_out[(b0 + 1) * N_out + chunk_base + tid] = out_vals[1];
-        }
-    } else {
-        const float* x_ptrs[1] = {d_in + b0 * K};
-        float out_vals[1];
-        dispatch_dedup_bits<4, kChunk, 1>(desc, x_ptrs, chunk_base, K, mad_a, mad_b, smem, out_vals, tid);
-        if (tid < kChunk) {
-            d_out[b0 * N_out + chunk_base + tid] = out_vals[0];
-        }
-    }
 }
 
 }  // namespace
