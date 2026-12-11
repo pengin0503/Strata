@@ -1,7 +1,7 @@
 // Comprehensive C++17 edge-case & numerical stress tests for multi-LoRA GGUF
-// loading, 3-way & 4-way additive stacking, fused attn_qkv_gate vs unfused
-// attn_qkv + attn_gate equivalence, parse_lora_env_specs edge cases, and
-// graceful error handling.
+// loading, 3-way & 4-way additive stacking, 7-LoRA full +alpha stack with
+// dynamic scale zeroing, fused attn_qkv_gate vs unfused attn_qkv + attn_gate
+// equivalence, parse_lora_env_specs edge cases, and graceful error handling.
 
 #include <algorithm>
 #include <cassert>
@@ -733,6 +733,507 @@ void test_graceful_error_handling(const std::string& dir) {
     std::printf("[PASS] test_graceful_error_handling\n");
 }
 
+
+// Apply 3D MoE expert pair: y += eff_scale * B[e](A[e] x)
+void apply_moe_pair_cpu(const strata::mix::GgufLoraPairHost& p,
+                        int expert_idx,
+                        const std::vector<float>& x,
+                        std::vector<float>& y) {
+    assert(p.valid());
+    assert(p.n_exp > 0 && expert_idx >= 0 && expert_idx < p.n_exp);
+    assert(static_cast<int>(x.size()) == p.k_in);
+    assert(static_cast<int>(y.size()) == p.n_out);
+    const size_t a_off = static_cast<size_t>(expert_idx) * static_cast<size_t>(p.rank) * static_cast<size_t>(p.k_in);
+    const size_t b_off = static_cast<size_t>(expert_idx) * static_cast<size_t>(p.n_out) * static_cast<size_t>(p.rank);
+    std::vector<double> z(static_cast<size_t>(p.rank), 0.0);
+    for (int r = 0; r < p.rank; ++r) {
+        double acc = 0.0;
+        for (int k = 0; k < p.k_in; ++k) {
+            acc += static_cast<double>(f32_from_f16_bits(p.a_f16[a_off + static_cast<size_t>(r) * p.k_in + k])) *
+                   static_cast<double>(x[static_cast<size_t>(k)]);
+        }
+        z[static_cast<size_t>(r)] = acc;
+    }
+    for (int o = 0; o < p.n_out; ++o) {
+        double acc = 0.0;
+        for (int r = 0; r < p.rank; ++r) {
+            acc += static_cast<double>(f32_from_f16_bits(p.b_f16[b_off + static_cast<size_t>(o) * p.rank + r])) *
+                   z[static_cast<size_t>(r)];
+        }
+        y[static_cast<size_t>(o)] += static_cast<float>(static_cast<double>(p.eff_scale) * acc);
+    }
+}
+
+// Recompute eff_scale across all loaded pairs of a GgufLoraHost (mirrors runtime set_lora_scale)
+void set_host_user_scale(strata::mix::GgufLoraHost& host, float new_user_scale) {
+    host.user_scale = new_user_scale;
+    auto update_pair = [&](strata::mix::GgufLoraPairHost& p) {
+        if (!p.valid()) return;
+        p.eff_scale = strata::mix::GgufLoraHost::compute_effective_scale(p.alpha, p.rank, new_user_scale);
+    };
+    update_pair(host.lm_head);
+    for (auto& L : host.layers) {
+        update_pair(L.attn_q);
+        update_pair(L.attn_k);
+        update_pair(L.attn_v);
+        update_pair(L.gdn_qkv);
+        update_pair(L.gdn_z);
+        update_pair(L.attn_out);
+        update_pair(L.sh_gate);
+        update_pair(L.sh_up);
+        update_pair(L.sh_down);
+        update_pair(L.moe_down);
+    }
+}
+
+// ============================================================================
+// Test 5: 7-LoRA full +alpha stack & dynamic scale zeroing
+//   0: Japanese-Fix   (pre-baked alpha=0, lm_head + blk.8 ssm_out/moe_down + blk.11 attn_q)
+//   1: omp-v3         (fused blk.8 attn_qkv_gate -> gdn_qkv+gdn_z, blk.8 ssm_out, blk.11 attn_q)
+//   2: Swiftfly 2.0   (BF16, blk.8 ssm_out/sh_down/moe_down, blk.11 attn_q)
+//   3: STEM RFT v4    (sparse blk.11/15/19 attn_q; zeroed during Vision turns)
+//   4: CoT compress   (sparse blk.3/7/11 attn_q)
+//   5: Pi Coding      (BF16, lm_head + blk.8 ssm_out/moe_down + blk.11 attn_q)
+//   6: Uncensored r2  (blk.8..33 ssm_out + ffn_down_exps, r=2)
+// ============================================================================
+void test_seven_lora_full_alpha_stack(const std::string& dir) {
+    using strata::mix::GgufLoraHost;
+
+    std::mt19937 rng(202612117u);
+    constexpr int kLayers = 40;
+    constexpr int K_DENSE = 32;
+    constexpr int N_ATTN_Q = 48;
+    constexpr int N_SSM_OUT = 32;
+    constexpr int N_LM_HEAD = 40;
+    constexpr int K_MOE = 24;
+    constexpr int N_MOE = 32;
+    constexpr int N_EXP = 4;
+    constexpr int QKV_OUT = GgufLoraHost::kQwen4GdnQkvRows;       // 8192
+    constexpr int Z_OUT = GgufLoraHost::kQwen4GdnZRows;           // 4096
+    constexpr int FUSED_OUT = GgufLoraHost::kQwen4GdnQkvGateRows; // 12288
+
+    struct AdapterMeta {
+        std::string name;
+        int rank;
+        uint32_t dtype;
+        double alpha;
+        bool include_alpha;
+        float init_scale;
+    };
+
+    const std::vector<AdapterMeta> metas = {
+        {"japanese_fix",   16, 1,  0.0,  false, 1.00f},  // 0: pre-baked (eff = 1.00)
+        {"omp_v3",         16, 1,  32.0, true,  0.85f},  // 1: fused attn_qkv_gate (eff = 1.70)
+        {"swiftfly_2_0",   16, 30, 16.0, true,  0.60f},  // 2: BF16 (eff = 0.60)
+        {"stem_rft_v4",    8,  0,  32.0, true,  0.70f},  // 3: sparse blk.11/15/19 (eff = 2.80)
+        {"cot_compress",   8,  1,  16.0, true,  0.50f},  // 4: sparse blk.3/7/11 (eff = 1.00)
+        {"pi_coding",      16, 30, 32.0, true,  0.80f},  // 5: BF16 (eff = 1.60)
+        {"uncensored_r2",  2,  1,  4.0,  true,  0.40f},  // 6: blk.8..33 ssm_out + ffn_down_exps (eff = 0.80)
+    };
+    constexpr size_t kNumAdapters = 7;
+    assert(metas.size() == kNumAdapters);
+
+    // Store unquantized FP32 source weights for overlapping verification targets
+    struct DenseRef {
+        bool present = false;
+        std::vector<float> a;
+        std::vector<float> b;
+    };
+    struct MoeRef {
+        bool present = false;
+        std::vector<float> a;  // [N_EXP * rank * K_MOE]
+        std::vector<float> b;  // [N_EXP * N_MOE * rank]
+    };
+
+    std::vector<DenseRef> ref_b11_q(kNumAdapters);
+    std::vector<DenseRef> ref_b8_ssm(kNumAdapters);
+    std::vector<MoeRef>   ref_b8_moe(kNumAdapters);
+    DenseRef ref_omp_fused;
+
+    auto add_dense_pair = [&](std::vector<SynthTensor>& tensors,
+                              const std::string& base,
+                              int k_in, int r, int n_out, uint32_t dtype,
+                              DenseRef* save_ref = nullptr) {
+        const float bound = 0.12f / std::sqrt(static_cast<float>(r));
+        std::vector<float> a = make_random_vec(static_cast<size_t>(r) * k_in, rng, bound);
+        std::vector<float> b = make_random_vec(static_cast<size_t>(n_out) * r, rng, bound);
+        tensors.push_back({base + ".lora_a", {static_cast<uint64_t>(k_in), static_cast<uint64_t>(r)}, dtype, pack_by_dtype(a, dtype)});
+        tensors.push_back({base + ".lora_b", {static_cast<uint64_t>(r), static_cast<uint64_t>(n_out)}, dtype, pack_by_dtype(b, dtype)});
+        if (save_ref) {
+            save_ref->present = true;
+            save_ref->a = std::move(a);
+            save_ref->b = std::move(b);
+        }
+    };
+
+    auto add_moe_pair = [&](std::vector<SynthTensor>& tensors,
+                            const std::string& base,
+                            int k_in, int r, int n_out, int n_exp, uint32_t dtype,
+                            MoeRef* save_ref = nullptr) {
+        const float bound = 0.12f / std::sqrt(static_cast<float>(r));
+        std::vector<float> a = make_random_vec(static_cast<size_t>(n_exp) * r * k_in, rng, bound);
+        std::vector<float> b = make_random_vec(static_cast<size_t>(n_exp) * n_out * r, rng, bound);
+        tensors.push_back({base + ".lora_a",
+                           {static_cast<uint64_t>(k_in), static_cast<uint64_t>(r), static_cast<uint64_t>(n_exp)},
+                           dtype, pack_by_dtype(a, dtype)});
+        tensors.push_back({base + ".lora_b",
+                           {static_cast<uint64_t>(r), static_cast<uint64_t>(n_out), static_cast<uint64_t>(n_exp)},
+                           dtype, pack_by_dtype(b, dtype)});
+        if (save_ref) {
+            save_ref->present = true;
+            save_ref->a = std::move(a);
+            save_ref->b = std::move(b);
+        }
+    };
+
+    std::vector<std::string> paths(kNumAdapters);
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        const auto& m = metas[i];
+        std::vector<SynthTensor> tensors;
+
+        if (i == 0) {  // Japanese-Fix
+            add_dense_pair(tensors, "output.weight", K_DENSE, m.rank, N_LM_HEAD, m.dtype);
+            add_dense_pair(tensors, "blk.8.ssm_out.weight", K_DENSE, m.rank, N_SSM_OUT, m.dtype, &ref_b8_ssm[i]);
+            add_dense_pair(tensors, "blk.11.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype, &ref_b11_q[i]);
+            add_moe_pair(tensors, "blk.8.ffn_down_exps.weight", K_MOE, m.rank, N_MOE, N_EXP, m.dtype, &ref_b8_moe[i]);
+        } else if (i == 1) {  // omp-v3 (fused attn_qkv_gate)
+            add_dense_pair(tensors, "blk.8.attn_qkv_gate.weight", K_DENSE, m.rank, FUSED_OUT, m.dtype, &ref_omp_fused);
+            add_dense_pair(tensors, "blk.8.ssm_out.weight", K_DENSE, m.rank, N_SSM_OUT, m.dtype, &ref_b8_ssm[i]);
+            add_dense_pair(tensors, "blk.11.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype, &ref_b11_q[i]);
+        } else if (i == 2) {  // Swiftfly 2.0
+            add_dense_pair(tensors, "blk.8.ssm_out.weight", K_DENSE, m.rank, N_SSM_OUT, m.dtype, &ref_b8_ssm[i]);
+            add_dense_pair(tensors, "blk.8.ffn_down_shexp.weight", K_MOE, m.rank, N_MOE, m.dtype);
+            add_dense_pair(tensors, "blk.11.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype, &ref_b11_q[i]);
+            add_moe_pair(tensors, "blk.8.ffn_down_exps.weight", K_MOE, m.rank, N_MOE, N_EXP, m.dtype, &ref_b8_moe[i]);
+        } else if (i == 3) {  // STEM RFT v4 (sparse blk.11/15/19)
+            add_dense_pair(tensors, "blk.11.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype, &ref_b11_q[i]);
+            add_dense_pair(tensors, "blk.15.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype);
+            add_dense_pair(tensors, "blk.19.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype);
+        } else if (i == 4) {  // CoT compress (sparse blk.3/7/11)
+            add_dense_pair(tensors, "blk.3.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype);
+            add_dense_pair(tensors, "blk.7.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype);
+            add_dense_pair(tensors, "blk.11.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype, &ref_b11_q[i]);
+        } else if (i == 5) {  // Pi Coding
+            add_dense_pair(tensors, "output.weight", K_DENSE, m.rank, N_LM_HEAD, m.dtype);
+            add_dense_pair(tensors, "blk.8.ssm_out.weight", K_DENSE, m.rank, N_SSM_OUT, m.dtype, &ref_b8_ssm[i]);
+            add_dense_pair(tensors, "blk.11.attn_q.weight", K_DENSE, m.rank, N_ATTN_Q, m.dtype, &ref_b11_q[i]);
+            add_moe_pair(tensors, "blk.8.ffn_down_exps.weight", K_MOE, m.rank, N_MOE, N_EXP, m.dtype, &ref_b8_moe[i]);
+        } else if (i == 6) {  // Uncensored r2 (blk.8..33 ssm_out + ffn_down_exps)
+            for (int il = 8; il <= 33; ++il) {
+                const std::string pfx = "blk." + std::to_string(il) + ".";
+                add_dense_pair(tensors, pfx + "ssm_out.weight", K_DENSE, m.rank, N_SSM_OUT, m.dtype,
+                               (il == 8) ? &ref_b8_ssm[i] : nullptr);
+                add_moe_pair(tensors, pfx + "ffn_down_exps.weight", K_MOE, m.rank, N_MOE, N_EXP, m.dtype,
+                             (il == 8) ? &ref_b8_moe[i] : nullptr);
+            }
+        }
+
+        paths[i] = dir + "/stack7_" + m.name + ".gguf";
+        write_synth_gguf(paths[i], m.alpha, m.include_alpha, tensors);
+    }
+
+    // Load all 7 synthetic GGUF LoRAs simultaneously into std::vector<GgufLoraHost>
+    std::vector<GgufLoraHost> stack(kNumAdapters);
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        std::string err;
+        bool ok = stack[i].load_from_file(paths[i], kLayers, err, metas[i].init_scale);
+        assert(ok && err.empty());
+    }
+
+    // Verify structural coverage & sparse boundaries
+    assert(stack[0].lm_head.valid() && stack[0].loaded_pair_count == 4);
+    assert(stack[1].split_fused_count == 1 && stack[1].layers[8].gdn_qkv.valid() && stack[1].layers[8].gdn_z.valid());
+    assert(stack[1].layers[8].gdn_qkv.n_out == QKV_OUT && stack[1].layers[8].gdn_z.n_out == Z_OUT);
+    assert(stack[2].layers[8].sh_down.valid() && stack[2].layers[8].moe_down.valid());
+
+    // STEM RFT v4: sparse blk.11, 15, 19 only
+    assert(stack[3].loaded_pair_count == 3);
+    for (int il = 0; il < kLayers; ++il) {
+        const bool expected = (il == 11 || il == 15 || il == 19);
+        assert(stack[3].layers[static_cast<size_t>(il)].attn_q.valid() == expected);
+    }
+    // CoT compress: sparse blk.3, 7, 11 only
+    assert(stack[4].loaded_pair_count == 3);
+    for (int il = 0; il < kLayers; ++il) {
+        const bool expected = (il == 3 || il == 7 || il == 11);
+        assert(stack[4].layers[static_cast<size_t>(il)].attn_q.valid() == expected);
+    }
+    // Uncensored r2: blk.8..33 ssm_out + ffn_down_exps (26 * 2 = 52 pairs)
+    assert(stack[6].loaded_pair_count == 52);
+    for (int il = 0; il < kLayers; ++il) {
+        const bool expected = (il >= 8 && il <= 33);
+        const auto& L = stack[6].layers[static_cast<size_t>(il)];
+        assert(L.attn_out.valid() == expected);
+        assert(L.moe_down.valid() == expected);
+        if (expected) {
+            assert(L.moe_down.rank == 2 && L.moe_down.n_exp == N_EXP);
+        }
+    }
+
+    const std::vector<float> x_dense = make_random_vec(K_DENSE, rng, 0.5f);
+    const std::vector<float> x_moe = make_random_vec(K_MOE, rng, 0.5f);
+    const std::vector<float> y_base_q = make_random_vec(N_ATTN_Q, rng, 1.0f);
+    const std::vector<float> y_base_ssm = make_random_vec(N_SSM_OUT, rng, 1.0f);
+    const std::vector<float> y_base_moe = make_random_vec(N_MOE, rng, 1.0f);
+    const std::vector<float> y_base_lm = make_random_vec(N_LM_HEAD, rng, 1.0f);
+
+    // ------------------------------------------------------------------------
+    // 5a. Exact additive stacking on blk.11 attn_q (6 active adapters: 0..5)
+    // ------------------------------------------------------------------------
+    std::vector<std::vector<float>> dy_q_loaded(kNumAdapters, std::vector<float>(N_ATTN_Q, 0.0f));
+    std::vector<std::vector<double>> dy_q_ref(kNumAdapters, std::vector<double>(N_ATTN_Q, 0.0));
+    std::vector<float> y_q_all7 = y_base_q;
+    int active_b11_q = 0;
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        const auto& p = stack[i].layers[11].attn_q;
+        if (!p.valid()) continue;
+        ++active_b11_q;
+        apply_pair_cpu(p, x_dense, dy_q_loaded[i]);
+        apply_pair_cpu(p, x_dense, y_q_all7);
+        assert(ref_b11_q[i].present);
+        dy_q_ref[i] = compute_ref_delta_f64(ref_b11_q[i].a, ref_b11_q[i].b, K_DENSE,
+                                            metas[i].rank, N_ATTN_Q,
+                                            static_cast<double>(p.eff_scale), x_dense);
+    }
+    assert(active_b11_q == 6);
+
+    double max_err_q_superpos = 0.0;
+    double max_err_q_f64 = 0.0;
+    for (int o = 0; o < N_ATTN_Q; ++o) {
+        const size_t idx = static_cast<size_t>(o);
+        const double dy_tot = static_cast<double>(y_q_all7[idx]) - static_cast<double>(y_base_q[idx]);
+        double sum_loaded = 0.0;
+        double sum_ref = 0.0;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            sum_loaded += static_cast<double>(dy_q_loaded[i][idx]);
+            sum_ref += dy_q_ref[i][idx];
+        }
+        max_err_q_superpos = std::max(max_err_q_superpos, std::fabs(dy_tot - sum_loaded));
+        max_err_q_f64 = std::max(max_err_q_f64, std::fabs(dy_tot - sum_ref));
+    }
+    assert(max_err_q_superpos < 1e-5);
+    assert(max_err_q_f64 < 5e-3);
+
+    // ------------------------------------------------------------------------
+    // 5b. Exact additive stacking on blk.8 ssm_out (5 active adapters: 0,1,2,5,6)
+    // ------------------------------------------------------------------------
+    std::vector<std::vector<float>> dy_ssm_loaded(kNumAdapters, std::vector<float>(N_SSM_OUT, 0.0f));
+    std::vector<std::vector<double>> dy_ssm_ref(kNumAdapters, std::vector<double>(N_SSM_OUT, 0.0));
+    std::vector<float> y_ssm_all7 = y_base_ssm;
+    int active_b8_ssm = 0;
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        const auto& p = stack[i].layers[8].attn_out;
+        if (!p.valid()) continue;
+        ++active_b8_ssm;
+        apply_pair_cpu(p, x_dense, dy_ssm_loaded[i]);
+        apply_pair_cpu(p, x_dense, y_ssm_all7);
+        assert(ref_b8_ssm[i].present);
+        dy_ssm_ref[i] = compute_ref_delta_f64(ref_b8_ssm[i].a, ref_b8_ssm[i].b, K_DENSE,
+                                              metas[i].rank, N_SSM_OUT,
+                                              static_cast<double>(p.eff_scale), x_dense);
+    }
+    assert(active_b8_ssm == 5);
+
+    double max_err_ssm_superpos = 0.0;
+    double max_err_ssm_f64 = 0.0;
+    for (int o = 0; o < N_SSM_OUT; ++o) {
+        const size_t idx = static_cast<size_t>(o);
+        const double dy_tot = static_cast<double>(y_ssm_all7[idx]) - static_cast<double>(y_base_ssm[idx]);
+        double sum_loaded = 0.0;
+        double sum_ref = 0.0;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            sum_loaded += static_cast<double>(dy_ssm_loaded[i][idx]);
+            sum_ref += dy_ssm_ref[i][idx];
+        }
+        max_err_ssm_superpos = std::max(max_err_ssm_superpos, std::fabs(dy_tot - sum_loaded));
+        max_err_ssm_f64 = std::max(max_err_ssm_f64, std::fabs(dy_tot - sum_ref));
+    }
+    assert(max_err_ssm_superpos < 1e-5);
+    assert(max_err_ssm_f64 < 5e-3);
+
+    // ------------------------------------------------------------------------
+    // 5c. Exact additive stacking on blk.8 ffn_down_exps (4 active 3D MoE adapters: 0,2,5,6)
+    // ------------------------------------------------------------------------
+    double max_err_moe_superpos = 0.0;
+    double max_err_moe_f64 = 0.0;
+    std::vector<std::vector<float>> y_moe_all7(N_EXP, y_base_moe);
+    for (int e = 0; e < N_EXP; ++e) {
+        std::vector<std::vector<float>> dy_e_loaded(kNumAdapters, std::vector<float>(N_MOE, 0.0f));
+        std::vector<std::vector<double>> dy_e_ref(kNumAdapters, std::vector<double>(N_MOE, 0.0));
+        int active_b8_moe = 0;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            const auto& p = stack[i].layers[8].moe_down;
+            if (!p.valid()) continue;
+            ++active_b8_moe;
+            apply_moe_pair_cpu(p, e, x_moe, dy_e_loaded[i]);
+            apply_moe_pair_cpu(p, e, x_moe, y_moe_all7[static_cast<size_t>(e)]);
+            assert(ref_b8_moe[i].present);
+            const size_t r = static_cast<size_t>(metas[i].rank);
+            const size_t a_off = static_cast<size_t>(e) * r * K_MOE;
+            const size_t b_off = static_cast<size_t>(e) * N_MOE * r;
+            std::vector<float> a_e(ref_b8_moe[i].a.begin() + static_cast<std::ptrdiff_t>(a_off),
+                                   ref_b8_moe[i].a.begin() + static_cast<std::ptrdiff_t>(a_off + r * K_MOE));
+            std::vector<float> b_e(ref_b8_moe[i].b.begin() + static_cast<std::ptrdiff_t>(b_off),
+                                   ref_b8_moe[i].b.begin() + static_cast<std::ptrdiff_t>(b_off + N_MOE * r));
+            dy_e_ref[i] = compute_ref_delta_f64(a_e, b_e, K_MOE, metas[i].rank, N_MOE,
+                                                static_cast<double>(p.eff_scale), x_moe);
+        }
+        assert(active_b8_moe == 4);
+        for (int o = 0; o < N_MOE; ++o) {
+            const size_t idx = static_cast<size_t>(o);
+            const double dy_tot = static_cast<double>(y_moe_all7[static_cast<size_t>(e)][idx]) -
+                                  static_cast<double>(y_base_moe[idx]);
+            double sum_loaded = 0.0;
+            double sum_ref = 0.0;
+            for (size_t i = 0; i < kNumAdapters; ++i) {
+                sum_loaded += static_cast<double>(dy_e_loaded[i][idx]);
+                sum_ref += dy_e_ref[i][idx];
+            }
+            max_err_moe_superpos = std::max(max_err_moe_superpos, std::fabs(dy_tot - sum_loaded));
+            max_err_moe_f64 = std::max(max_err_moe_f64, std::fabs(dy_tot - sum_ref));
+        }
+    }
+    assert(max_err_moe_superpos < 1e-5);
+    assert(max_err_moe_f64 < 5e-3);
+
+    // ------------------------------------------------------------------------
+    // 5d. Verify omp-v3 fused blk.8 attn_qkv_gate split against FP64 reference
+    // ------------------------------------------------------------------------
+    {
+        const auto& qkv_p = stack[1].layers[8].gdn_qkv;
+        const auto& z_p = stack[1].layers[8].gdn_z;
+        std::vector<float> y_qkv(QKV_OUT, 0.0f);
+        std::vector<float> y_z(Z_OUT, 0.0f);
+        apply_pair_cpu(qkv_p, x_dense, y_qkv);
+        apply_pair_cpu(z_p, x_dense, y_z);
+        const std::vector<double> dy_fused_ref = compute_ref_delta_f64(
+            ref_omp_fused.a, ref_omp_fused.b, K_DENSE, metas[1].rank, FUSED_OUT,
+            static_cast<double>(qkv_p.eff_scale), x_dense);
+        double max_fused_err = 0.0;
+        for (int o = 0; o < QKV_OUT; ++o) {
+            max_fused_err = std::max(max_fused_err, std::fabs(static_cast<double>(y_qkv[o]) - dy_fused_ref[o]));
+        }
+        for (int o = 0; o < Z_OUT; ++o) {
+            max_fused_err = std::max(max_fused_err, std::fabs(static_cast<double>(y_z[o]) - dy_fused_ref[QKV_OUT + o]));
+        }
+        assert(max_fused_err < 5e-3);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5e. Dynamic scale zeroing: STEM RFT v4 (adapter 3) -> scale=0.0 (Vision turn)
+    //     Leaves the other 6 adapters intact; restoring scale=0.70 restores exact output.
+    // ------------------------------------------------------------------------
+    set_host_user_scale(stack[3], 0.0f);
+    assert(stack[3].layers[11].attn_q.eff_scale == 0.0f);
+    assert(stack[3].layers[15].attn_q.eff_scale == 0.0f);
+    assert(stack[3].layers[19].attn_q.eff_scale == 0.0f);
+
+    // Check STEM RFT v4 contributes exact 0.0 on blk.11/15/19
+    for (int il : {11, 15, 19}) {
+        std::vector<float> y_stem_zero = y_base_q;
+        apply_pair_cpu(stack[3].layers[static_cast<size_t>(il)].attn_q, x_dense, y_stem_zero);
+        assert(y_stem_zero == y_base_q);
+    }
+
+    // Check blk.11 attn_q with STEM RFT v4 zeroed matches sum of the other 6 adapters
+    std::vector<float> y_q_vision = y_base_q;
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        if (stack[i].layers[11].attn_q.valid()) {
+            apply_pair_cpu(stack[i].layers[11].attn_q, x_dense, y_q_vision);
+        }
+    }
+    double max_err_vision = 0.0;
+    double max_stem_delta_removed = 0.0;
+    for (int o = 0; o < N_ATTN_Q; ++o) {
+        const size_t idx = static_cast<size_t>(o);
+        double sum_other6 = 0.0;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            if (i == 3) continue;
+            sum_other6 += static_cast<double>(dy_q_loaded[i][idx]);
+        }
+        const double dy_vis = static_cast<double>(y_q_vision[idx]) - static_cast<double>(y_base_q[idx]);
+        max_err_vision = std::max(max_err_vision, std::fabs(dy_vis - sum_other6));
+        max_stem_delta_removed = std::max(max_stem_delta_removed,
+                                          std::fabs(static_cast<double>(y_q_all7[idx]) - static_cast<double>(y_q_vision[idx])));
+    }
+    assert(max_err_vision < 1e-5);
+    assert(max_stem_delta_removed > 1e-4);  // confirm STEM RFT v4 had non-trivial contribution
+
+    // Check blk.8 ssm_out & blk.8 ffn_down_exps are bit-for-bit intact during Vision turn
+    {
+        std::vector<float> y_ssm_vis = y_base_ssm;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            if (stack[i].layers[8].attn_out.valid()) {
+                apply_pair_cpu(stack[i].layers[8].attn_out, x_dense, y_ssm_vis);
+            }
+        }
+        assert(y_ssm_vis == y_ssm_all7);
+
+        for (int e = 0; e < N_EXP; ++e) {
+            std::vector<float> y_moe_vis = y_base_moe;
+            for (size_t i = 0; i < kNumAdapters; ++i) {
+                if (stack[i].layers[8].moe_down.valid()) {
+                    apply_moe_pair_cpu(stack[i].layers[8].moe_down, e, x_moe, y_moe_vis);
+                }
+            }
+            assert(y_moe_vis == y_moe_all7[static_cast<size_t>(e)]);
+        }
+    }
+
+    // Restore STEM RFT v4 scale and verify bit-for-bit restoration of full 7-LoRA output
+    set_host_user_scale(stack[3], metas[3].init_scale);
+    {
+        std::vector<float> y_q_restored = y_base_q;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            if (stack[i].layers[11].attn_q.valid()) {
+                apply_pair_cpu(stack[i].layers[11].attn_q, x_dense, y_q_restored);
+            }
+        }
+        assert(y_q_restored == y_q_all7);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5f. Zero all 7 adapter scales -> exact base output (delta == 0.0 bit-for-bit)
+    // ------------------------------------------------------------------------
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        set_host_user_scale(stack[i], 0.0f);
+    }
+
+    std::vector<float> y_q_zero = y_base_q;
+    std::vector<float> y_ssm_zero = y_base_ssm;
+    std::vector<float> y_lm_zero = y_base_lm;
+    std::vector<float> y_qkv_zero(QKV_OUT, 0.25f);
+    const std::vector<float> y_qkv_base = y_qkv_zero;
+    std::vector<float> y_z_zero(Z_OUT, -0.5f);
+    const std::vector<float> y_z_base = y_z_zero;
+
+    for (size_t i = 0; i < kNumAdapters; ++i) {
+        if (stack[i].layers[11].attn_q.valid()) apply_pair_cpu(stack[i].layers[11].attn_q, x_dense, y_q_zero);
+        if (stack[i].layers[8].attn_out.valid()) apply_pair_cpu(stack[i].layers[8].attn_out, x_dense, y_ssm_zero);
+        if (stack[i].layers[8].gdn_qkv.valid()) apply_pair_cpu(stack[i].layers[8].gdn_qkv, x_dense, y_qkv_zero);
+        if (stack[i].layers[8].gdn_z.valid()) apply_pair_cpu(stack[i].layers[8].gdn_z, x_dense, y_z_zero);
+        if (stack[i].lm_head.valid()) apply_pair_cpu(stack[i].lm_head, x_dense, y_lm_zero);
+    }
+    assert(y_q_zero == y_base_q);
+    assert(y_ssm_zero == y_base_ssm);
+    assert(y_lm_zero == y_base_lm);
+    assert(y_qkv_zero == y_qkv_base);
+    assert(y_z_zero == y_z_base);
+
+    for (int e = 0; e < N_EXP; ++e) {
+        std::vector<float> y_moe_zero = y_base_moe;
+        for (size_t i = 0; i < kNumAdapters; ++i) {
+            if (stack[i].layers[8].moe_down.valid()) {
+                apply_moe_pair_cpu(stack[i].layers[8].moe_down, e, x_moe, y_moe_zero);
+            }
+        }
+        assert(y_moe_zero == y_base_moe);
+    }
+
+    std::printf("[PASS] test_seven_lora_full_alpha_stack (b11_q=%.2e, b8_ssm=%.2e, b8_moe=%.2e, vision_err=%.2e, all_zero_delta=0.0)\n",
+                max_err_q_f64, max_err_ssm_f64, max_err_moe_f64, max_err_vision);
+}
+
 }  // namespace
 
 int main() {
@@ -745,6 +1246,7 @@ int main() {
     test_fused_vs_unfused_qkv_gate_equivalence(dir);
     test_parse_lora_env_specs_edge_cases();
     test_graceful_error_handling(dir);
+    test_seven_lora_full_alpha_stack(dir);
 
     fs::remove_all(dir);
     std::printf("ALL C++ LORA EDGE-CASE TESTS PASSED\n");
