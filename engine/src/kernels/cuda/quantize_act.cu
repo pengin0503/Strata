@@ -37,6 +37,38 @@ namespace strata::kernels {
 namespace {
 
 constexpr int QK8_0 = 32;
+constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
+
+#if defined(__gfx1101__)
+#define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_QA_DPP_WAVE32 1
+#else
+#define STRATA_QA_DPP_WAVE32 0
+#endif
+
+__device__ __forceinline__ float wave32_max(float v) {
+#if STRATA_QA_DPP_WAVE32
+    // Bit-exact with the 16/8/4/2/1 __shfl_xor_sync fmaxf butterfly;
+    // replaces all 5 ds_bpermute LDS shuffles with in-register permlanex16 + row_xmask DPP.
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, o));
+    return v;
+#endif
+}
 
 // THE fp16 CONVERSION LIVES IN `strata/kernels/f16_bits.hpp`, and this file used to carry its own copy.
 //
@@ -47,7 +79,7 @@ constexpr int QK8_0 = 32;
 // first run.  Three copies of a converter whose failure mode is silent wrong bits was two copies too many.
 
 
-__global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                      long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
@@ -75,7 +107,7 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
 /// `moe_hit_parity`.  This function's job is different: it must match **this engine's own CPU reference**,
 /// because a hit and a miss for the same expert on the same layer have to produce the same number.  The CPU
 /// path is the reference - C1 passes on it - so the hit path is brought to it, not the reverse.
-__global__ void quantize_q8_0_scaled_thread_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_q8_0_scaled_thread_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                                    float* __restrict__ scales, long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
@@ -84,7 +116,7 @@ __global__ void quantize_q8_0_scaled_thread_kernel(const float* __restrict__ x, 
 
 // A warp a block, lane i on value i: the block's |max| is a max over the same values (0 for none above it, as the
 // serial scan from 0 through fmaxf), so every byte is the per-thread loop's.
-__global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                             float* __restrict__ scales, long long n_blocks) {
     const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int i = (int) (threadIdx.x & 31);
@@ -93,7 +125,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
     uint8_t* out = blocks + b * 34;
 
     float amax = fmaxf(0.0f, fabsf(xi));
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    amax = wave32_max(amax);
     // VERBATIM from `cpu/expert.cpp:144-145`, including the `amax > 0` guard, so the fp32 value written here
     // is bit-identical to the `s` the CPU path used.
     const float s = amax > 0.f ? amax / 127.f : 0.f;
@@ -113,7 +145,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
     out[2 + i] = (uint8_t) (int8_t) v;
 }
 
-__global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
                                     long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
@@ -135,14 +167,14 @@ constexpr int Q8K_BYTES = 292;
 // `nearest_int_dev` and the per-block quantizers live in `quantize_act_dev.cuh` (shared with the fused
 // kernels); the comment that used to justify this copy is there.
 
-__global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                      long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     quantize_q8_K_block(x + b * QK_K, blocks + b * Q8K_BYTES);
 }
 
-__global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
                                     long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
@@ -175,7 +207,7 @@ __device__ __forceinline__ float swilu_apply(float g, float u) {
 // One WARP per 32-element block of pairs: lane j computes pair j (parallel exp), the products stage through
 // shared memory, then the quantizer body runs on them exactly as `quantize_q8_0_kernel` did.
 template <int KIND, bool SCALED>
-__global__ void swilu_quantize_q8_0_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) swilu_quantize_q8_0_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            float* __restrict__ gate_out, uint8_t* __restrict__ blocks,
                                            float* __restrict__ scales, long long n_blocks) {
     __shared__ float p[4][Q8_0_BLOCK];                     // one row per warp (4 warps per block)
@@ -198,7 +230,7 @@ __global__ void swilu_quantize_q8_0_kernel(const float* __restrict__ gate, const
 // The same for the Q8_K contract (the shared expert's down projection): one warp per 256-element block,
 // lane j taking pairs j, j+32, ... so the 256 exp calls spread over the warp.
 template <int KIND>
-__global__ void swilu_quantize_q8_K_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            float* __restrict__ gate_out, uint8_t* __restrict__ blocks,
                                            long long n_blocks) {
     __shared__ float p[2][QK_K];                           // one row per warp (2 warps per block)
@@ -243,7 +275,7 @@ void swilu_quantize_q8_0_launch(const float* gate, const float* up, float* gate_
 // buffer and three launches, per layer.  One kernel here produces whichever images the caller asks for;
 // every image's bytes are what its standalone kernel produced (the per-block math is shared, and each block
 // reads the same `x` values).  Null pointers skip that image.
-__global__ void quantize_images_kernel(const float* __restrict__ x, uint8_t* __restrict__ b80,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_images_kernel(const float* __restrict__ x, uint8_t* __restrict__ b80,
                                        uint8_t* __restrict__ bK, uint16_t* __restrict__ b16, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     const long long nb80 = n / Q8_0_BLOCK;                       // 32-element blocks

@@ -25,10 +25,29 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 #define STRATA_EW_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_EW_DPP_WAVE32 1
+#else
+#define STRATA_EW_DPP_WAVE32 0
+#endif
+
 __device__ __forceinline__ float wave32_sum(float v) {
+#if STRATA_EW_DPP_WAVE32
+    // Bit-exact with the 16/8/4/2/1 reduction tree (IEEE-754 + is commutative);
+    // replaces ds_bpermute LDS shuffles with in-register permlanex16 + row_xmask DPP.
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
     return v;
+#endif
 }
 
 __device__ __forceinline__ void doorbell_signal_seq(uint32_t* seq) {
@@ -170,12 +189,17 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     float acc = 0.0f;
     for (int64_t c = lane; c < cols; c += kWarpSize) acc += r[c] * r[c];
     acc = wave32_sum(acc);
+#if STRATA_EW_DPP_WAVE32
+    const float mean_sq = acc / (float) cols + (eps > 0.0f ? eps : 0.0f);
+    const float inv = (mean_sq > 0.0f && isfinite(mean_sq)) ? rsqrtf(mean_sq) : 0.0f;
+#else
     float inv = 0.0f;
     if (lane == 0) {
         const float mean_sq = acc / (float) cols + (eps > 0.0f ? eps : 0.0f);
         inv = (mean_sq > 0.0f && isfinite(mean_sq)) ? rsqrtf(mean_sq) : 0.0f;
     }
     inv = __shfl_sync(kWarpFullMask, inv, 0);
+#endif
     for (int64_t c = lane; c < cols; c += kWarpSize) r[c] = (w ? r[c] * w[c] : r[c]) * inv;
 }
 
