@@ -494,6 +494,12 @@ __global__ void spec_commit_init_kernel(int* __restrict__ d_keep, int* __restric
     }
 }
 
+__global__ void write_scalar_i32_kernel(int* __restrict__ dst, int val) {
+    if (threadIdx.x == 0) {
+        *dst = val;
+    }
+}
+
 struct GatherRowIdx32 {
     int idx[32];
 };
@@ -530,6 +536,10 @@ void spec_prime_init(float* d_conf, int* d_pn, int* d_dr, float conf0, int pn, i
 
 void spec_commit_init(int* d_keep, int* d_next_tok_slot, int keep, int next_tok, cudaStream_t s) {
     spec_commit_init_kernel<<<1, 1, 0, s>>>(d_keep, d_next_tok_slot, keep, next_tok);
+}
+
+void write_scalar_i32(int* dst, int val, cudaStream_t s) {
+    write_scalar_i32_kernel<<<1, 1, 0, s>>>(dst, val);
 }
 
 void gather_rows_f32(const float* src, float* dst, const int* h_row_idx, int n_rows, int D, cudaStream_t s) {

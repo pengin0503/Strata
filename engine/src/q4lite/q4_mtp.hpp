@@ -144,6 +144,7 @@ private:
     int mtp_pos_ = 0;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
+    std::vector<int> nt_buf_;          // Wave 11: reusable next-token shift buffer for chunk()/start()
 };
 
 }  // namespace strata::q4lite
