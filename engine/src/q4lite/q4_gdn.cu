@@ -20,14 +20,44 @@ constexpr int S = 128;       // head dim == the kernels' compile-time state size
 constexpr int kWarp = 32;    // reduction width (the kernels below only need a power of two <= 32)
 constexpr float kEps = 1e-6f;
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_GDN_DPP_W32 1
+#else
+#define STRATA_Q4_GDN_DPP_W32 0
+#endif
+
+template <int M>
+__device__ __forceinline__ float gdn_shfl_xor_f32(float v) {
+#if STRATA_Q4_GDN_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+#endif
+}
+
+__device__ __forceinline__ float gdn_w32_reduce_sum(float v) {
+    v += gdn_shfl_xor_f32<16>(v);
+    v += gdn_shfl_xor_f32<8>(v);
+    v += gdn_shfl_xor_f32<4>(v);
+    v += gdn_shfl_xor_f32<2>(v);
+    v += gdn_shfl_xor_f32<1>(v);
+    return v;
+}
+
 // ssm_a = -exp(A_log)
-__global__ void ssm_a_kernel(const float* __restrict__ A_log, float* __restrict__ out, int n) {
+__global__ void __launch_bounds__(128) ssm_a_kernel(const float* __restrict__ A_log, float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = -expf(A_log[i]);
 }
 
 // gate = ssm_a * softplus(a + dt_bias)  (ssm_a = -exp(A_log)),  beta = sigmoid(b);  F.softplus: x > 20 ? x : log1p(exp(x))
-__global__ void gates_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
+__global__ void __launch_bounds__(128) gates_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ dt,
                              const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int hv, int total) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
@@ -56,7 +86,7 @@ __global__ void __launch_bounds__(S) conv_l2_kernel(const float* __restrict__ hi
     float y = sum / (1.0f + expf(-sum));
     if ((int) blockIdx.y < qk_heads) {
         float sq = y * y;
-        for (int o = kWarp / 2; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        sq = gdn_w32_reduce_sum(sq);
         if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
         __syncthreads();
         float ss = 0.0f;
@@ -103,7 +133,7 @@ __global__ void __launch_bounds__(S) conv_l2_temporal_tiled_kernel(
         float y = sum / (1.0f + expf(-sum));
         if (do_l2) {
             float sq = y * y;
-            for (int o = kWarp / 2; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            sq = gdn_w32_reduce_sum(sq);
             if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
             __syncthreads();
             float ss = 0.0f;
@@ -117,7 +147,7 @@ __global__ void __launch_bounds__(S) conv_l2_temporal_tiled_kernel(
 }
 
 // hist <- the last 3 entries of [hist | qkv_0 .. qkv_{N-1}] (each thread owns one channel, in place)
-__global__ void conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int N, int C) {
+__global__ void __launch_bounds__(128) conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int N, int C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float nh[3];
@@ -137,7 +167,7 @@ __global__ void __launch_bounds__(S) out_norm_kernel(const float* __restrict__ o
     const size_t row = blockIdx.x;
     const float o = oc[row * S + threadIdx.x];
     float sq = o * o;
-    for (int k = kWarp / 2; k > 0; k >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, k);
+    sq = gdn_w32_reduce_sum(sq);
     if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
     __syncthreads();
     float ss = 0.0f;
@@ -172,7 +202,7 @@ void gates(const GdnShape& s, const GdnWeights& w, const float* a, const float* 
     gates_kernel<<<(total + 127) / 128, 128, 0, st>>>(a, b, w.dt_bias, w.ssm_a, gate, beta, s.hv, total);
 }
 
-__global__ void set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
+__global__ void __launch_bounds__(1) set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
 void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 0, st>>>(sc.keep, n); }   // no host copy: nothing synchronises the stream
 
 }  // namespace
