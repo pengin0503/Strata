@@ -16,10 +16,66 @@ static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return 
 static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __ldcg(p); }
 #endif
 
+#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_ROUTER_DPP_W32 1
+#else
+#define STRATA_Q4_ROUTER_DPP_W32 0
+#endif
+
+template <int M>
+__device__ __forceinline__ float router_shfl_xor_f32(float v) {
+#if STRATA_Q4_ROUTER_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+#endif
+}
+
+template <int M>
+__device__ __forceinline__ int router_shfl_xor_i32(int v) {
+#if STRATA_Q4_ROUTER_DPP_W32
+    if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | M, 0xF, 0xF, false);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    v += router_shfl_xor_f32<16>(v);
+    v += router_shfl_xor_f32<8>(v);
+    v += router_shfl_xor_f32<4>(v);
+    v += router_shfl_xor_f32<2>(v);
+    v += router_shfl_xor_f32<1>(v);
     return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    v = fmaxf(v, router_shfl_xor_f32<16>(v));
+    v = fmaxf(v, router_shfl_xor_f32<8>(v));
+    v = fmaxf(v, router_shfl_xor_f32<4>(v));
+    v = fmaxf(v, router_shfl_xor_f32<2>(v));
+    v = fmaxf(v, router_shfl_xor_f32<1>(v));
+    return v;
+}
+
+template <int M>
+__device__ __forceinline__ void warp_argmax_step(float& mv, int& mi) {
+    const float ov = router_shfl_xor_f32<M>(mv);
+    const int oi = router_shfl_xor_i32<M>(mi);
+    if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+}
+
+__device__ __forceinline__ void warp_argmax(float& mv, int& mi) {
+    warp_argmax_step<16>(mv, mi);
+    warp_argmax_step<8>(mv, mi);
+    warp_argmax_step<4>(mv, mi);
+    warp_argmax_step<2>(mv, mi);
+    warp_argmax_step<1>(mv, mi);
 }
 
 // dot of an fp32 row (D % 128 == 0) with x: lane l reads float4 chunks l, l + 32, ...
@@ -95,8 +151,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         p[i] = (i * 32 + lane < E) ? q4_router_ldcg(logits + i * 32 + lane) : -INFINITY;
         m = fmaxf(m, p[i]);
     }
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
@@ -115,12 +170,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         if (lane == 0) {
             out_idx[k] = mi;
             s_chosen[k] = mv;
@@ -154,12 +204,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -290,8 +335,7 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
         p[i] = (i * 32 + lane < E) ? q4_router_ldcg(logits + i * 32 + lane) : -INFINITY;
         m = fmaxf(m, p[i]);
     }
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
@@ -310,12 +354,7 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         if (lane == 0) {
             out_idx[k] = mi;
             s_chosen[k] = mv;
@@ -349,12 +388,7 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -522,8 +556,7 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
         p[i] = (i * 32 + lane < E) ? q4_router_ldcg(ltok + i * 32 + lane) : -INFINITY;
         m = fmaxf(m, p[i]);
     }
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
@@ -542,12 +575,7 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         if (lane == 0) {
             oidx[k] = mi;
             s_chosen[tok][k] = mv;
@@ -581,12 +609,7 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
@@ -676,8 +699,7 @@ __global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restric
         p[i] = (i * 32 + lane < E) ? q4_router_ldcg(ltok + i * 32 + lane) : -INFINITY;
         m = fmaxf(m, p[i]);
     }
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    m = warp_max(m);
     float ssum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
@@ -696,12 +718,7 @@ __global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restric
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         if (lane == 0) {
             oidx[k] = mi;
             s_chosen[tok][k] = mv;
@@ -735,12 +752,7 @@ __global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restric
         }
         float mv = bv;
         int mi = bi;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        warp_argmax(mv, mi);
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;
