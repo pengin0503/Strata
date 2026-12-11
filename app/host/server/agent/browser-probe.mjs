@@ -51,9 +51,10 @@ export function findBrowser({ platform = process.platform, env = process.env, ex
   let result = hit ? { found: true, name: hit.name, path: hit.path } : null;
   if (!result && platform === 'linux') {
     for (const [name, bin] of [['Google Chrome', 'google-chrome'], ['Microsoft Edge', 'microsoft-edge'], ['Chromium', 'chromium']]) {
-      const r = whichImpl('which', [bin], { encoding: 'utf8' });
-      if (r.status === 0 && r.stdout.trim()) {
-        result = { found: true, name, path: r.stdout.trim() };
+      const r = whichImpl('which', [bin], { encoding: 'utf8', timeout: 5000 });
+      const out = typeof r?.stdout === 'string' ? r.stdout.trim() : '';
+      if (r?.status === 0 && out) {
+        result = { found: true, name, path: out };
         break;
       }
     }

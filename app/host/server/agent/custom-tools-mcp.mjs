@@ -29,12 +29,13 @@ const schema = mode === 'commands'
   : { type: 'object', properties: {}, additionalProperties: false };
 
 function listTools() {
-  return Object.entries(load()).map(([name, t]) => ({ name, description: String(t.description ?? ''), inputSchema: schema, annotations: mode === 'instructions' ? { readOnlyHint: true } : {} }));
+  return Object.entries(load()).filter(([, t]) => t && typeof t === 'object').map(([name, t]) => ({ name, description: String(t.description ?? ''), inputSchema: schema, annotations: mode === 'instructions' ? { readOnlyHint: true } : {} }));
 }
 
 async function call(name, args) {
-  const t = load()[name];
-  if (!t) return { isError: true, content: [{ type: 'text', text: 'That tool is no longer available.' }] };
+  const tools = load();
+  const t = Object.hasOwn(tools, name) ? tools[name] : null;
+  if (!t || typeof t !== 'object') return { isError: true, content: [{ type: 'text', text: 'That tool is no longer available.' }] };
   if (mode === 'instructions') return { content: [{ type: 'text', text: String(t.text ?? '') }] };
   const r = await runCommand({ command: String(t.command ?? ''), input: args?.input, callCwd: args?.cwd, cwd: t.cwd, shell: t.shell, timeoutSec: t.timeoutSec });
   return { isError: !r.ok, content: [{ type: 'text', text: r.text }] };
@@ -45,6 +46,7 @@ const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ..
 async function handle(line) {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
   if (id === undefined) return;                                  // notifications need no answer
   try {
