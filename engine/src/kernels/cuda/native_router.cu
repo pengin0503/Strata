@@ -51,39 +51,111 @@ static_assert(0u <= kGfx1101MaxLdsBytes, "native_router LDS exceeds gfx1101 64 K
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_router RDNA3/RDNA4 path requires Wave32");
 #endif
 
-#if defined(__gfx1101__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_NATIVE_ROUTER_DPP_W32 1
 #define STRATA_ROUTER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
+#define STRATA_NATIVE_ROUTER_DPP_W32 0
 #define STRATA_ROUTER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), 1)
 #endif
 
 constexpr float kNormMinSum = 6.103515625e-5f; // 2^-14
 
+template <int O>
+__device__ __forceinline__ int nr_shfl_xor_i32(int v) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    }
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float nr_shfl_xor_f32(float v) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    return __int_as_float(nr_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O, 32);
+#endif
+}
+
+__device__ __forceinline__ int nr_shfl_bcast0_i32(int v) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    return __builtin_amdgcn_readfirstlane(v);
+#else
+    return __shfl_sync(kWarpFullMask, v, 0);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float value) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    value += nr_shfl_xor_f32<16>(value);
+    value += nr_shfl_xor_f32<8>(value);
+    value += nr_shfl_xor_f32<4>(value);
+    value += nr_shfl_xor_f32<2>(value);
+    value += nr_shfl_xor_f32<1>(value);
+#else
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(kWarpFullMask, value, mask, 32);
+#endif
     return value;
 }
 __device__ __forceinline__ float warp_max(float value) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    value = fmaxf(value, nr_shfl_xor_f32<16>(value));
+    value = fmaxf(value, nr_shfl_xor_f32<8>(value));
+    value = fmaxf(value, nr_shfl_xor_f32<4>(value));
+    value = fmaxf(value, nr_shfl_xor_f32<2>(value));
+    value = fmaxf(value, nr_shfl_xor_f32<1>(value));
+#else
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(kWarpFullMask, value, mask, 32));
+#endif
     return value;
 }
 __device__ __forceinline__ void warp_argmax_xor(float& best, int& expert) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    auto step = [&](float other, int other_id) {
+        if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+    };
+    step(nr_shfl_xor_f32<16>(best), nr_shfl_xor_i32<16>(expert));
+    step(nr_shfl_xor_f32<8>(best), nr_shfl_xor_i32<8>(expert));
+    step(nr_shfl_xor_f32<4>(best), nr_shfl_xor_i32<4>(expert));
+    step(nr_shfl_xor_f32<2>(best), nr_shfl_xor_i32<2>(expert));
+    step(nr_shfl_xor_f32<1>(best), nr_shfl_xor_i32<1>(expert));
+#else
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) {
         const float other = __shfl_xor_sync(kWarpFullMask, best, mask, 32);
         const int other_id = __shfl_xor_sync(kWarpFullMask, expert, mask, 32);
         if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
     }
+#endif
 }
 __device__ __forceinline__ void warp_argmax_down(float& bv, int& bi) {
+#if STRATA_NATIVE_ROUTER_DPP_W32
+    auto step = [&](float ov, int oi) {
+        if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
+    };
+    step(nr_shfl_xor_f32<16>(bv), nr_shfl_xor_i32<16>(bi));
+    step(nr_shfl_xor_f32<8>(bv), nr_shfl_xor_i32<8>(bi));
+    step(nr_shfl_xor_f32<4>(bv), nr_shfl_xor_i32<4>(bi));
+    step(nr_shfl_xor_f32<2>(bv), nr_shfl_xor_i32<2>(bi));
+    step(nr_shfl_xor_f32<1>(bv), nr_shfl_xor_i32<1>(bi));
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(kWarpFullMask, bv, off);
         const int oi = __shfl_down_sync(kWarpFullMask, bi, off);
         if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
     }
+#endif
 }
 
 // Unified zero-LDS 1-warp-per-token top-k softmax router (Delta-KLD = 0 for all finite inputs,
@@ -245,7 +317,7 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
         }
         warp_argmax_down(bv, bi);
         if (lane == 0 && bi >= 0 && isfinite(l[e]) && l[e] - bv <= margin) { my[r] = bi; ++swaps; }
-        my[r] = __shfl_sync(kWarpFullMask, my[r], 0);     // all lanes keep the same picked set
+        my[r] = nr_shfl_bcast0_i32(my[r]);                 // all lanes keep the same picked set
     }
     int after = 0;
     if (lane == 0) {
