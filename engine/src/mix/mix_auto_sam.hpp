@@ -68,6 +68,10 @@ struct AutoSamMatcher {
     }
 
     void push_batch(const int32_t* toks, size_t n) {
+        if (n == 0) return;
+        if (hist_.size() < kMaxHistory) {
+            hist_.reserve(std::min(kMaxHistory, hist_.size() + n));
+        }
         for (size_t i = 0; i < n; ++i) push(toks[i]);
     }
 
@@ -81,7 +85,8 @@ struct AutoSamMatcher {
         ++queries;
         const int n = static_cast<int>(hist_.size());
         if (n < min_match + 1) return false;
-        const uint64_t h = hash3(hist_[n - 3], hist_[n - 2], hist_[n - 1]);
+        const int32_t* const hp = hist_.data();
+        const uint64_t h = hash3(hp[n - 3], hp[n - 2], hp[n - 1]);
         const uint32_t base = static_cast<uint32_t>(h) & (kTableMask & ~1u);
         int best_pos = -1;
         int best_len = 0;
@@ -89,14 +94,14 @@ struct AutoSamMatcher {
             const Slot& sl = table_[base + s];
             if (sl.key != h || sl.pos < 2 || sl.pos >= n - 1) continue;
             // Verify exact 3-gram match and extend backwards
-            if (hist_[sl.pos] != hist_[n - 1] ||
-                hist_[sl.pos - 1] != hist_[n - 2] ||
-                hist_[sl.pos - 2] != hist_[n - 3]) {
+            if (hp[sl.pos] != hp[n - 1] ||
+                hp[sl.pos - 1] != hp[n - 2] ||
+                hp[sl.pos - 2] != hp[n - 3]) {
                 continue;
             }
             int mlen = 3;
             while (mlen < 32 && sl.pos - mlen >= 0 && n - 1 - mlen >= 0 &&
-                   hist_[sl.pos - mlen] == hist_[n - 1 - mlen]) {
+                   hp[sl.pos - mlen] == hp[n - 1 - mlen]) {
                 ++mlen;
             }
             if (mlen > best_len || (mlen == best_len && sl.pos > best_pos)) {
@@ -108,7 +113,7 @@ struct AutoSamMatcher {
         const int avail = std::min(k, (n - 1) - best_pos);
         if (avail < k) return false;  // need full k tokens for clean override
         for (int j = 0; j < k; ++j) {
-            out_draft[j] = hist_[best_pos + 1 + j];
+            out_draft[j] = hp[best_pos + 1 + j];
         }
         out_k = k;
         out_match_len = best_len;
@@ -141,6 +146,10 @@ struct AutoSamMatcher {
     }
 
     void push_batch_2way(const int32_t* toks, size_t n) {
+        if (n == 0) return;
+        if (hist_.size() < kMaxHistory) {
+            hist_.reserve(std::min(kMaxHistory, hist_.size() + n));
+        }
         for (size_t i = 0; i < n; ++i) push_2way(toks[i]);
     }
 };
