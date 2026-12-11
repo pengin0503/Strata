@@ -6,7 +6,19 @@ export type DesktopOsProfileId =
 export type DesktopKvFormat = "fp16" | "int8" | "k8v4";
 export type DesktopKvRequest = "auto" | DesktopKvFormat;
 export type DesktopMixPresetId = "chat" | "code" | "deep" | "longctx";
-export type DesktopLoraPresetId = "japanese_fix" | "omp_v3";
+export type DesktopLoraPresetId =
+  | "japanese_fix"
+  | "omp_v3"
+  | "swiftfly_2_0"
+  | "stem_rft_v4"
+  | "cot_compress_rft"
+  | "pi_coding_070"
+  | "uncensored_r2";
+export type DesktopLoraStackPresetId =
+  | "ja_fix_plus_omp_v3"
+  | "ja_fix_omp_swiftfly_stem"
+  | "ja_fix_omp_coding_max"
+  | "ja_fix_omp_all_alpha";
 export type ExtendThinkingMode = "step" | "double";
 
 export interface StorageLike {
@@ -44,6 +56,23 @@ export interface DesktopMixLoraEntry {
   enabled: boolean;
   label?: string;
   estimatedVramMib?: number;
+}
+
+export interface DesktopLoraStackPreset {
+  readonly id: DesktopLoraStackPresetId;
+  readonly labelJa: string;
+  readonly descriptionJa: string;
+  readonly estimatedVramMib: number;
+  readonly entries: readonly Readonly<DesktopMixLoraEntry>[];
+}
+
+export interface LoraScaleApiRequest {
+  method: "POST";
+  path: "/v1/loras/scale";
+  body: {
+    index: number;
+    scale: number;
+  };
 }
 
 export interface DesktopMixLoraValidationResult {
@@ -113,6 +142,9 @@ export const DESKTOP_THINK_BUDGET_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_TEMPERATURE_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_LORA_SCALE_SLIDER: Readonly<SliderSpec>;
 export const DESKTOP_LORA_PRESETS: Readonly<Record<DesktopLoraPresetId, DesktopLoraPreset>>;
+export const DESKTOP_LORA_STACK_PRESETS: Readonly<
+  Record<DesktopLoraStackPresetId, DesktopLoraStackPreset>
+>;
 export const LAST_LOADED_MODEL_STORAGE_KEY: string;
 export const DESKTOP_MIX_UI_PREFS_STORAGE_KEY: string;
 export const DESKTOP_MIX_PRESETS: Readonly<Record<DesktopMixPresetId, DesktopMixPreset>>;
@@ -125,6 +157,8 @@ export function normalizeDesktopMixLoras(loras?: readonly Partial<DesktopMixLora
 export function estimateDesktopLorasVramMib(loras?: readonly Partial<DesktopMixLoraEntry>[]): number;
 export function validateDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraEntry>[]): DesktopMixLoraValidationResult;
 export function formatDesktopMixLorasEnv(loras?: readonly Partial<DesktopMixLoraEntry>[]): string;
+export function formatDesktopMixCliFlags(loras?: readonly Partial<DesktopMixLoraEntry>[]): string[];
+export function buildLoraScaleApiRequest(index: number, scale: number): LoraScaleApiRequest;
 
 export function saveLastLoadedModel(
   model: { path: string; name?: string; plePath?: string | null; format?: string; loadedAt?: string },

@@ -5,15 +5,20 @@ import {
   clampTemperature,
   clampThinkBudget,
   clearLastLoadedModel,
+  DESKTOP_LORA_PRESETS,
   DESKTOP_LORA_SCALE_SLIDER,
+  DESKTOP_LORA_STACK_PRESETS,
   DESKTOP_MIX_PRESETS,
   DESKTOP_TEMPERATURE_SLIDER,
   DESKTOP_THINK_BUDGET_SLIDER,
+  estimateDesktopLorasVramMib,
   extendThinkingBudget,
   loadDesktopMixUiPrefs,
   loadLastLoadedModel,
   saveDesktopMixUiPrefs,
   type DesktopKvRequest,
+  type DesktopLoraPreset,
+  type DesktopLoraStackPreset,
   type DesktopMixLoraEntry,
   type DesktopMixPresetId,
   type DesktopMixRuntimeConfig,
@@ -80,10 +85,145 @@ export interface Rx7800XtMixDesktopBarProps {
   onReloadRememberedModel?: (model: RememberedModelRecord) => void;
   onClearRememberedModel?: () => void;
   onApplyConfig?: (config: DesktopMixRuntimeConfig) => void;
+  onLoraScaleChange?: (index: number, scale: number) => void;
 }
 
 const PRESET_ORDER: DesktopMixPresetId[] = ["chat", "code", "deep", "longctx"];
 const KV_OPTIONS: DesktopKvRequest[] = ["auto", "fp16", "int8", "k8v4"];
+
+const PREFERRED_LORA_STACK_ORDER: readonly string[] = [
+  "ja_fix_plus_omp_v3",
+  "ja_fix_omp_swiftfly_stem",
+  "ja_fix_omp_coding_max",
+  "ja_fix_omp_all_alpha",
+];
+
+const PREFERRED_LORA_PRESET_ORDER: readonly string[] = [
+  "japanese_fix",
+  "omp_v3",
+  "swiftfly_2_0",
+  "stem_rft_v4",
+  "cot_compress_rft",
+  "pi_coding_070",
+  "uncensored_r2",
+];
+
+function normalizeLoraKey(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  return (trimmed.split("/").filter(Boolean).pop() || trimmed).toLowerCase();
+}
+
+function formatLoraChipLabel(labelJa: string): string {
+  return labelJa.replace(/\s*LoRA$/i, "").trim() || labelJa;
+}
+
+function getOrderedLoraStackPresets(): DesktopLoraStackPreset[] {
+  const record = DESKTOP_LORA_STACK_PRESETS as Readonly<
+    Record<string, DesktopLoraStackPreset>
+  >;
+  const ordered: DesktopLoraStackPreset[] = [];
+  const seen = new Set<string>();
+
+  for (const id of PREFERRED_LORA_STACK_ORDER) {
+    const preset = record[id];
+    if (preset) {
+      ordered.push(preset);
+      seen.add(id);
+    }
+  }
+  for (const [id, preset] of Object.entries(record)) {
+    if (!seen.has(id) && preset) {
+      ordered.push(preset);
+    }
+  }
+  return ordered;
+}
+
+function getOrderedLoraPresets(): DesktopLoraPreset[] {
+  const record = DESKTOP_LORA_PRESETS as Readonly<
+    Record<string, DesktopLoraPreset>
+  >;
+  const ordered: DesktopLoraPreset[] = [];
+  const seen = new Set<string>();
+
+  for (const id of PREFERRED_LORA_PRESET_ORDER) {
+    const preset = record[id];
+    if (preset) {
+      ordered.push(preset);
+      seen.add(id);
+    }
+  }
+  for (const [id, preset] of Object.entries(record)) {
+    if (!seen.has(id) && preset) {
+      ordered.push(preset);
+    }
+  }
+  return ordered;
+}
+
+interface LoraFormatBadge {
+  label: ".GGUF" | ".LHL" | "要確認";
+  isSupported: boolean;
+}
+
+function getLoraFormatBadge(rawPath: string): LoraFormatBadge {
+  const lower = rawPath.trim().toLowerCase();
+  if (lower.endsWith(".gguf")) {
+    return { label: ".GGUF", isSupported: true };
+  }
+  if (lower.endsWith(".lhl")) {
+    return { label: ".LHL", isSupported: true };
+  }
+  return { label: "要確認", isSupported: false };
+}
+
+function summarizeLoraStack(loras: readonly DesktopMixLoraEntry[]) {
+  let activeCount = 0;
+  let emptyEnabledCount = 0;
+  let unsupportedFormatCount = 0;
+  const seenPaths = new Set<string>();
+  const duplicateNames = new Set<string>();
+
+  for (const entry of loras) {
+    const trimmed = entry.path.trim();
+    const normalized = trimmed.toLowerCase();
+    if (normalized) {
+      if (seenPaths.has(normalized)) {
+        duplicateNames.add(trimmed.split(/[\\/]/).filter(Boolean).pop() || trimmed);
+      } else {
+        seenPaths.add(normalized);
+      }
+      if (!getLoraFormatBadge(trimmed).isSupported) {
+        unsupportedFormatCount += 1;
+      }
+    } else if (entry.enabled) {
+      emptyEnabledCount += 1;
+    }
+
+    if (entry.enabled && trimmed.length > 0) {
+      activeCount += 1;
+    }
+  }
+
+  const estimatedVramMib = Math.round(estimateDesktopLorasVramMib(loras));
+
+  const warnings: string[] = [];
+  if (duplicateNames.size > 0) {
+    warnings.push(`重複パス: ${Array.from(duplicateNames).join(", ")}`);
+  }
+  if (unsupportedFormatCount > 0) {
+    warnings.push(`拡張子要確認: ${unsupportedFormatCount}件（.gguf / .lhl 推奨）`);
+  }
+  if (emptyEnabledCount > 0) {
+    warnings.push(`パス未入力の有効LoRA: ${emptyEnabledCount}件`);
+  }
+
+  return {
+    activeCount,
+    estimatedVramMib,
+    warnings,
+  };
+}
 
 /**
  * Ubuntu-first daily-driver Desktop App control bar rendered directly above the input box.
@@ -103,6 +243,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   onReloadRememberedModel,
   onClearRememberedModel,
   onApplyConfig,
+  onLoraScaleChange,
 }) => {
   const savedPrefs = useMemo(() => loadDesktopMixUiPrefs(), []);
   const [presetId, setPresetId] = useState<DesktopMixPresetId>(
@@ -113,6 +254,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const [kvFormat, setKvFormat] = useState<DesktopKvRequest>(savedPrefs.kvFormat);
   const [loras, setLoras] = useState<DesktopMixLoraEntry[]>(() => savedPrefs.loras ?? []);
   const [loraPanelOpen, setLoraPanelOpen] = useState<boolean>(false);
+  const [loraCliCopied, setLoraCliCopied] = useState<boolean>(false);
+  const loraCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(
     savedPrefs.alwaysShowMixBar
   );
@@ -135,6 +278,19 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     [presetId, osProfile, thinkBudget, temperature, kvFormat, loras]
   );
 
+  const loraSummary = useMemo(() => summarizeLoraStack(loras), [loras]);
+  const loraStackPresets = useMemo(() => getOrderedLoraStackPresets(), []);
+  const loraPresets = useMemo(() => getOrderedLoraPresets(), []);
+  const presentLoraKeys = useMemo(
+    () =>
+      new Set(
+        loras
+          .map((item) => normalizeLoraKey(item.path))
+          .filter((key) => key.length > 0)
+      ),
+    [loras]
+  );
+
   useEffect(() => {
     saveDesktopMixUiPrefs({
       alwaysShowMixBar: alwaysShow,
@@ -152,6 +308,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   useEffect(() => {
     onApplyConfigRef.current?.(config);
   }, [config]);
+
+  useEffect(() => {
+    return () => {
+      if (loraCopyTimerRef.current !== null) {
+        clearTimeout(loraCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!isOpen && !alwaysShow) {
     return null;
@@ -180,12 +344,125 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     setLoraPanelOpen(true);
   };
 
+  const handleQuickAddLoraPreset = (preset: DesktopLoraPreset) => {
+    const targetKey = normalizeLoraKey(preset.defaultFilename);
+    setLoras((prev) => {
+      const exists = prev.some((item) => normalizeLoraKey(item.path) === targetKey);
+      if (exists) return prev;
+      return [
+        ...prev,
+        {
+          path: preset.defaultFilename,
+          scale: clampLoraScale(preset.scale),
+          enabled: true,
+          label: preset.labelJa,
+          estimatedVramMib: preset.estimatedVramMib,
+        },
+      ];
+    });
+    setLoraPanelOpen(true);
+  };
+
+  const handleApplyStackPreset = (preset: DesktopLoraStackPreset) => {
+    setLoras(
+      preset.entries.map((entry) => ({
+        path: entry.path,
+        scale: clampLoraScale(entry.scale),
+        enabled: entry.enabled !== false,
+        ...(entry.label ? { label: entry.label } : {}),
+        ...(typeof entry.estimatedVramMib === "number"
+          ? { estimatedVramMib: entry.estimatedVramMib }
+          : {}),
+      }))
+    );
+    setLoraPanelOpen(true);
+  };
+
+  const isStackPresetActive = (preset: DesktopLoraStackPreset): boolean => {
+    if (loras.length !== preset.entries.length) return false;
+    return preset.entries.every((entry, idx) => {
+      const current = loras[idx];
+      return (
+        Boolean(current) &&
+        current.enabled &&
+        normalizeLoraKey(current.path) === normalizeLoraKey(entry.path) &&
+        Math.abs(clampLoraScale(current.scale) - clampLoraScale(entry.scale)) < 0.001
+      );
+    });
+  };
+
+  const handleClearAllLoras = () => {
+    setLoras([]);
+  };
+
   const handleUpdateLora = (idx: number, patch: Partial<DesktopMixLoraEntry>) => {
     setLoras((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
   };
 
+  const handleMoveLora = (idx: number, delta: -1 | 1) => {
+    setLoras((prev) => {
+      const target = idx + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+  };
+
   const handleRemoveLora = (idx: number) => {
     setLoras((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const projectedPeakWithLoraMib = Math.round(
+    config.budget?.estimatedPeakMib ?? 0
+  );
+  const safeCapMib = config.budget?.safeCapMib ?? 0;
+  const exceedsSafeCapWithLora = safeCapMib > 0 && projectedPeakWithLoraMib > safeCapMib;
+  const tightMarginWithLora =
+    !exceedsSafeCapWithLora &&
+    loraSummary.activeCount > 0 &&
+    config.budget?.fitsWithMargin === false;
+  const loraWarnings = [
+    ...loraSummary.warnings,
+    ...(exceedsSafeCapWithLora
+      ? [
+          `LoRA込みピーク予測 (${projectedPeakWithLoraMib} MiB) が安全上限 (${safeCapMib} MiB) を超過`,
+        ]
+      : tightMarginWithLora
+      ? [
+          `LoRA込みピーク予測 (${projectedPeakWithLoraMib} MiB) が安全マージン圏外（上限 ${safeCapMib} MiB）`,
+        ]
+      : []),
+  ];
+
+  const strataMixLorasValue =
+    config.env?.STRATA_MIX_LORAS ||
+    loras
+      .filter((item) => item.enabled && item.path.trim().length > 0)
+      .map((item) => `${item.path.trim()}@${clampLoraScale(item.scale)}`)
+      .join(";");
+  const loraCliPreview = strataMixLorasValue
+    ? `STRATA_MIX_LORAS="${strataMixLorasValue}"`
+    : "";
+
+  const handleCopyLoraCli = () => {
+    if (!loraCliPreview || !navigator.clipboard?.writeText) return;
+    const markCopied = () => {
+      setLoraCliCopied(true);
+      if (loraCopyTimerRef.current !== null) {
+        clearTimeout(loraCopyTimerRef.current);
+      }
+      loraCopyTimerRef.current = setTimeout(() => {
+        setLoraCliCopied(false);
+        loraCopyTimerRef.current = null;
+      }, 1800);
+    };
+    void Promise.resolve(navigator.clipboard.writeText(loraCliPreview))
+      .then(markCopied)
+      .catch(() => {
+        // ignore clipboard permission errors
+      });
   };
 
   const isRememberedCurrentlyLoaded =
@@ -399,85 +676,381 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             background: "var(--bg-subtle, #f8fafc)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span style={{ fontWeight: 600 }}>マルチLoRAスタック（GGUF / .lhl 複数同時適用）</span>
-            <button
-              type="button"
-              data-testid="rx7800xt-lora-add"
-              onClick={handleAddLora}
-              style={{
-                padding: "2px 8px",
-                borderRadius: 6,
-                border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
-                background: "var(--surface, #ffffff)",
-                color: "inherit",
-                fontSize: 11,
-                cursor: "pointer",
-              }}
-            >
-              + LoRAを追加
-            </button>
-          </div>
-          {loras.length === 0 ? (
-            <div style={{ opacity: 0.72, fontSize: 11 }}>
-              未設定（日本語Fix LoRA と omp-v3-lora 等を複数行で重ね掛け可能）
-            </div>
-          ) : (
-            loras.map((entry, idx) => (
-              <div
-                key={idx}
-                data-testid={`rx7800xt-lora-row-${idx}`}
-                style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}
+            <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+              <button
+                type="button"
+                data-testid="rx7800xt-lora-add"
+                onClick={handleAddLora}
+                style={{
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                  background: "var(--surface, #ffffff)",
+                  color: "inherit",
+                  fontSize: 11,
+                  cursor: "pointer",
+                }}
               >
-                <input
-                  type="checkbox"
-                  aria-label={`LoRA ${idx + 1} 有効`}
-                  checked={entry.enabled}
-                  onChange={(e) => handleUpdateLora(idx, { enabled: e.target.checked })}
-                />
-                <input
-                  type="text"
-                  aria-label={`LoRA ${idx + 1} パス`}
-                  placeholder="/path/to/Qwen4-35B-A3B-omp-v3-lora-f16.gguf"
-                  value={entry.path}
-                  onChange={(e) => handleUpdateLora(idx, { path: e.target.value })}
+                + 空行を追加
+              </button>
+              {loras.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="rx7800xt-lora-clear-all"
+                  onClick={handleClearAllLoras}
                   style={{
-                    flex: "1 1 220px",
-                    minWidth: 160,
-                    padding: "3px 6px",
+                    padding: "2px 8px",
                     borderRadius: 6,
                     border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
                     background: "var(--surface, #ffffff)",
                     color: "inherit",
                     fontSize: 11,
+                    cursor: "pointer",
+                    opacity: 0.85,
                   }}
-                />
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <span style={{ fontSize: 11 }}>倍率</span>
-                  <input
-                    type="range"
-                    aria-label={`LoRA ${idx + 1} 倍率`}
-                    min={DESKTOP_LORA_SCALE_SLIDER.min}
-                    max={DESKTOP_LORA_SCALE_SLIDER.max}
-                    step={DESKTOP_LORA_SCALE_SLIDER.step}
-                    value={entry.scale}
-                    onChange={(e) => handleUpdateLora(idx, { scale: clampLoraScale(Number(e.target.value)) })}
-                    style={{ width: 68 }}
-                  />
-                  <span style={{ minWidth: 28, fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
-                    {entry.scale.toFixed(2)}
-                  </span>
-                </label>
-                <button
-                  type="button"
-                  aria-label={`LoRA ${idx + 1} を削除`}
-                  onClick={() => handleRemoveLora(idx)}
-                  style={{ padding: "1px 6px", borderRadius: 4, fontSize: 11, cursor: "pointer" }}
                 >
-                  ×
+                  全クリア
                 </button>
+              )}
+            </div>
+          </div>
+
+          {loraStackPresets.length > 0 && (
+            <div
+              role="group"
+              aria-label="おすすめLoRAスタック"
+              data-testid="rx7800xt-lora-stack-presets"
+              style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}
+            >
+              <span style={{ fontSize: 11, opacity: 0.72, marginRight: 2 }}>構成プリセット:</span>
+              {loraStackPresets.map((stack) => {
+                const active = isStackPresetActive(stack);
+                const isRecommended = stack.id === "ja_fix_plus_omp_v3";
+                return (
+                  <button
+                    key={stack.id}
+                    type="button"
+                    data-testid={
+                      isRecommended
+                        ? "rx7800xt-lora-preset-ja-omp"
+                        : `rx7800xt-lora-stack-${stack.id}`
+                    }
+                    data-stack-preset={stack.id}
+                    aria-pressed={active}
+                    title={`${stack.descriptionJa}（目安 ~${stack.estimatedVramMib} MiB）`}
+                    onClick={() => handleApplyStackPreset(stack)}
+                    style={{
+                      padding: "2px 8px",
+                      borderRadius: 6,
+                      border:
+                        active || isRecommended
+                          ? "1px solid var(--accent, #2563eb)"
+                          : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
+                      background: active
+                        ? "var(--accent, #2563eb)"
+                        : isRecommended
+                        ? "var(--accent-soft, rgba(37, 99, 235, 0.12))"
+                        : "var(--surface, #ffffff)",
+                      color: active
+                        ? "#ffffff"
+                        : isRecommended
+                        ? "var(--accent, #1d4ed8)"
+                        : "inherit",
+                      fontSize: 11,
+                      fontWeight: active || isRecommended ? 600 : 500,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {isRecommended ? "★ " : ""}
+                    {stack.labelJa}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {loraPresets.length > 0 && (
+            <div
+              role="group"
+              aria-label="個別LoRAクイック追加"
+              data-testid="rx7800xt-lora-quick-add"
+              style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}
+            >
+              <span style={{ fontSize: 11, opacity: 0.72, marginRight: 2 }}>個別追加 (+α):</span>
+              {loraPresets.map((preset) => {
+                const alreadyAdded = presentLoraKeys.has(
+                  normalizeLoraKey(preset.defaultFilename)
+                );
+                const chipLabel = formatLoraChipLabel(preset.labelJa);
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`rx7800xt-lora-add-${preset.id}`}
+                    aria-pressed={alreadyAdded}
+                    title={`${preset.labelJa} — ${preset.defaultFilename} (推奨倍率 ${clampLoraScale(
+                      preset.scale
+                    ).toFixed(2)} / 約${preset.estimatedVramMib} MiB)${
+                      alreadyAdded ? "［追加済み］" : ""
+                    }`}
+                    onClick={() => handleQuickAddLoraPreset(preset)}
+                    style={{
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      border: alreadyAdded
+                        ? "1px solid var(--accent, #2563eb)"
+                        : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
+                      background: alreadyAdded
+                        ? "var(--accent-soft, rgba(37, 99, 235, 0.12))"
+                        : "var(--surface, #ffffff)",
+                      color: alreadyAdded ? "var(--accent, #1d4ed8)" : "inherit",
+                      fontSize: 11,
+                      fontWeight: alreadyAdded ? 600 : 400,
+                      cursor: alreadyAdded ? "default" : "pointer",
+                    }}
+                  >
+                    {alreadyAdded ? `✓ ${chipLabel}` : `+ ${chipLabel}`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {loras.length > 0 && (
+            <div
+              data-testid="rx7800xt-lora-vram-banner"
+              role={loraWarnings.length > 0 ? "alert" : "status"}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+                padding: "5px 8px",
+                borderRadius: 6,
+                border: loraWarnings.length > 0
+                  ? "1px solid rgba(217, 119, 6, 0.45)"
+                  : "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+                background: loraWarnings.length > 0
+                  ? "rgba(245, 158, 11, 0.10)"
+                  : "var(--surface, #ffffff)",
+                fontSize: 11,
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+                  LoRA追加VRAM目安: ~{loraSummary.estimatedVramMib} MiB（有効 {loraSummary.activeCount}/{loras.length}件）
+                </span>
+                {safeCapMib > 0 && (
+                  <span style={{ opacity: 0.82, fontVariantNumeric: "tabular-nums" }}>
+                    合計ピーク目安: {projectedPeakWithLoraMib} / {safeCapMib} MiB
+                  </span>
+                )}
               </div>
-            ))
+              {loraWarnings.length > 0 && (
+                <div style={{ color: "#b45309", fontWeight: 500 }}>
+                  ⚠ {loraWarnings.join(" / ")}
+                </div>
+              )}
+            </div>
+          )}
+
+          {loras.length === 0 ? (
+            <div style={{ opacity: 0.72, fontSize: 11 }}>
+              未設定（上の構成プリセットまたは個別LoRAチップから1クリックで重ね掛け可能）
+            </div>
+          ) : (
+            loras.map((entry, idx) => {
+              const badge = getLoraFormatBadge(entry.path);
+              const isFirst = idx === 0;
+              const isLast = idx === loras.length - 1;
+              return (
+                <div
+                  key={idx}
+                  data-testid={`rx7800xt-lora-row-${idx}`}
+                  style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`LoRA ${idx + 1} 有効`}
+                    checked={entry.enabled}
+                    onChange={(e) => handleUpdateLora(idx, { enabled: e.target.checked })}
+                  />
+                  <span
+                    data-testid={`rx7800xt-lora-format-${idx}`}
+                    title={badge.isSupported ? `対応形式 (${badge.label})` : "拡張子を .gguf または .lhl で確認してください"}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      minWidth: 42,
+                      padding: "1px 5px",
+                      borderRadius: 4,
+                      border: badge.isSupported
+                        ? "1px solid var(--accent, #2563eb)"
+                        : "1px solid rgba(217, 119, 6, 0.55)",
+                      background: badge.isSupported
+                        ? "var(--surface, #ffffff)"
+                        : "rgba(245, 158, 11, 0.14)",
+                      color: badge.isSupported ? "var(--accent, #1d4ed8)" : "#b45309",
+                      fontSize: 10,
+                      fontWeight: 600,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {badge.label}
+                  </span>
+                  <input
+                    type="text"
+                    aria-label={`LoRA ${idx + 1} パス`}
+                    placeholder="/path/to/Qwen4-35B-A3B-omp-v3-lora-f16.gguf"
+                    value={entry.path}
+                    onChange={(e) => handleUpdateLora(idx, { path: e.target.value })}
+                    style={{
+                      flex: "1 1 220px",
+                      minWidth: 160,
+                      padding: "3px 6px",
+                      borderRadius: 6,
+                      border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                      background: "var(--surface, #ffffff)",
+                      color: "inherit",
+                      fontSize: 11,
+                    }}
+                  />
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span style={{ fontSize: 11 }}>倍率</span>
+                    <input
+                      type="range"
+                      aria-label={`LoRA ${idx + 1} 倍率`}
+                      min={DESKTOP_LORA_SCALE_SLIDER.min}
+                      max={DESKTOP_LORA_SCALE_SLIDER.max}
+                      step={DESKTOP_LORA_SCALE_SLIDER.step}
+                      value={entry.scale}
+                      onChange={(e) => {
+                        const nextScale = clampLoraScale(Number(e.target.value));
+                        handleUpdateLora(idx, { scale: nextScale });
+                        onLoraScaleChange?.(idx, nextScale);
+                      }}
+                      style={{ width: 68 }}
+                    />
+                    <span style={{ minWidth: 28, fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
+                      {entry.scale.toFixed(2)}
+                    </span>
+                  </label>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                    <button
+                      type="button"
+                      data-testid={`rx7800xt-lora-up-${idx}`}
+                      aria-label={`LoRA ${idx + 1} を上へ移動`}
+                      disabled={isFirst}
+                      onClick={() => handleMoveLora(idx, -1)}
+                      style={{
+                        padding: "1px 5px",
+                        borderRadius: 4,
+                        border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                        background: "var(--surface, #ffffff)",
+                        color: "inherit",
+                        fontSize: 11,
+                        cursor: isFirst ? "not-allowed" : "pointer",
+                        opacity: isFirst ? 0.4 : 1,
+                      }}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`rx7800xt-lora-down-${idx}`}
+                      aria-label={`LoRA ${idx + 1} を下へ移動`}
+                      disabled={isLast}
+                      onClick={() => handleMoveLora(idx, 1)}
+                      style={{
+                        padding: "1px 5px",
+                        borderRadius: 4,
+                        border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                        background: "var(--surface, #ffffff)",
+                        color: "inherit",
+                        fontSize: 11,
+                        cursor: isLast ? "not-allowed" : "pointer",
+                        opacity: isLast ? 0.4 : 1,
+                      }}
+                    >
+                      ↓
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`LoRA ${idx + 1} を削除`}
+                    onClick={() => handleRemoveLora(idx)}
+                    style={{
+                      padding: "1px 6px",
+                      borderRadius: 4,
+                      border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                      background: "var(--surface, #ffffff)",
+                      color: "inherit",
+                      fontSize: 11,
+                      cursor: "pointer",
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })
+          )}
+
+          {loraSummary.activeCount > 0 && loraCliPreview && (
+            <div
+              data-testid="rx7800xt-lora-cli-preview"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "4px 8px",
+                borderRadius: 6,
+                border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
+                background: "var(--surface, #ffffff)",
+                fontSize: 11,
+              }}
+            >
+              <code
+                title={loraCliPreview}
+                style={{
+                  flex: "1 1 auto",
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                  fontSize: 10.5,
+                  opacity: 0.9,
+                }}
+              >
+                {loraCliPreview}
+              </code>
+              <button
+                type="button"
+                data-testid="rx7800xt-lora-cli-copy"
+                aria-label="STRATA_MIX_LORAS をコピー"
+                onClick={handleCopyLoraCli}
+                style={{
+                  flexShrink: 0,
+                  padding: "2px 8px",
+                  borderRadius: 5,
+                  border: loraCliCopied
+                    ? "1px solid var(--accent, #2563eb)"
+                    : "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+                  background: loraCliCopied
+                    ? "var(--accent-soft, rgba(37, 99, 235, 0.12))"
+                    : "var(--bg-subtle, #f8fafc)",
+                  color: loraCliCopied ? "var(--accent, #1d4ed8)" : "inherit",
+                  fontSize: 11,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {loraCliCopied ? "コピー済" : "コピー"}
+              </button>
+            </div>
           )}
         </div>
       )}

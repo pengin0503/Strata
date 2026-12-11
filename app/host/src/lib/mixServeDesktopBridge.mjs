@@ -59,6 +59,108 @@ export const DESKTOP_LORA_PRESETS = Object.freeze({
     scale: 1.0,
     estimatedVramMib: 48,
   }),
+  swiftfly_2_0: Object.freeze({
+    id: "swiftfly_2_0",
+    labelJa: "Swiftfly 2.0 LoRA",
+    defaultFilename: "Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf",
+    scale: 0.7,
+    estimatedVramMib: 43,
+  }),
+  stem_rft_v4: Object.freeze({
+    id: "stem_rft_v4",
+    labelJa: "STEM RFT v4 LoRA",
+    defaultFilename: "qwen4_stem_rft_v4.gguf",
+    scale: 0.5,
+    estimatedVramMib: 2,
+  }),
+  cot_compress_rft: Object.freeze({
+    id: "cot_compress_rft",
+    labelJa: "CoT圧縮 RFT LoRA",
+    defaultFilename: "qwen4_cot_compress_rft.gguf",
+    scale: 0.8,
+    estimatedVramMib: 2,
+  }),
+  pi_coding_070: Object.freeze({
+    id: "pi_coding_070",
+    labelJa: "Pi Coding LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
+    scale: 0.5,
+    estimatedVramMib: 48,
+  }),
+  uncensored_r2: Object.freeze({
+    id: "uncensored_r2",
+    labelJa: "Uncensored r2 LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+    scale: 0.35,
+    estimatedVramMib: 138,
+  }),
+});
+
+function makeLoraStackEntry(preset) {
+  return Object.freeze({
+    path: preset.defaultFilename,
+    scale: preset.scale,
+    enabled: true,
+    label: preset.labelJa,
+    estimatedVramMib: preset.estimatedVramMib,
+  });
+}
+
+export const DESKTOP_LORA_STACK_PRESETS = Object.freeze({
+  ja_fix_plus_omp_v3: Object.freeze({
+    id: "ja_fix_plus_omp_v3",
+    labelJa: "日本語Fix + omp-v3 おすすめセット",
+    descriptionJa:
+      "日本語出力の改善（Japanese-Fix LoRA）と推論品質・指示追従（omp-v3 LoRA）を併用する推奨2段構成（約288 MiB）",
+    estimatedVramMib: 288,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3),
+    ]),
+  }),
+  ja_fix_omp_swiftfly_stem: Object.freeze({
+    id: "ja_fix_omp_swiftfly_stem",
+    labelJa: "日本語Fix + omp-v3 + Swiftfly + STEM RFT（推奨4段）",
+    descriptionJa:
+      "日本語改善・推論品質にSwiftfly 2.0とSTEM RFT v4を加えた推奨4段構成（約333 MiB）",
+    estimatedVramMib: 333,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.swiftfly_2_0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4),
+    ]),
+  }),
+  ja_fix_omp_coding_max: Object.freeze({
+    id: "ja_fix_omp_coding_max",
+    labelJa: "日本語Fix + omp-v3 + コーディング特化（5段）",
+    descriptionJa:
+      "推奨4段構成にPi Coding LoRAを追加したコーディング特化5段構成（約381 MiB）",
+    estimatedVramMib: 381,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.swiftfly_2_0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.pi_coding_070),
+    ]),
+  }),
+  ja_fix_omp_all_alpha: Object.freeze({
+    id: "ja_fix_omp_all_alpha",
+    labelJa: "日本語Fix + omp-v3 + 全載せ+α（7段フルスタック）",
+    descriptionJa:
+      "全7種のLoRAを統合適用するフルスタック構成（約521 MiB）",
+    estimatedVramMib: 521,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.swiftfly_2_0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.cot_compress_rft),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.pi_coding_070),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.uncensored_r2),
+    ]),
+  }),
 });
 
 export const LAST_LOADED_MODEL_STORAGE_KEY = "strata.rx7800xt.lastLoadedModel.v1";
@@ -204,10 +306,23 @@ export function estimateDesktopLorasVramMib(loras) {
     }
 
     const filename = (path.split(/[\\/]/).filter(Boolean).pop() || path).toLowerCase();
-    if (filename.includes("omp-v3")) {
-      total += 48;
-    } else if (filename.includes("japanese-fix") || filename.includes("heretic")) {
+    if (filename.includes("japanese-fix") || filename.includes("heretic")) {
       total += 240;
+    } else if (filename.includes("omp-v3")) {
+      total += 48;
+    } else if (filename.includes("swiftfly")) {
+      total += 43;
+    } else if (
+      filename.includes("stem_rft") ||
+      filename.includes("stem-rft") ||
+      filename.includes("cot_compress") ||
+      filename.includes("cot-compress")
+    ) {
+      total += 2;
+    } else if (filename.includes("uncensored-lora") || filename.includes("uncensored_lora")) {
+      total += 138;
+    } else if (filename.includes("pi-lora") || filename.includes("pi_lora")) {
+      total += 48;
     } else {
       total += 64;
     }
@@ -258,6 +373,35 @@ export function formatDesktopMixLorasEnv(loras) {
   const active = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
   if (active.length === 0) return "";
   return active.map((item) => `${item.path}@${item.scale}`).join(";");
+}
+
+export function formatDesktopMixCliFlags(loras) {
+  const active = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
+  if (active.length === 0) return [];
+  const flags = [];
+  for (const item of active) {
+    if (item.scale === 1) {
+      flags.push("--lora", item.path);
+    } else {
+      flags.push("--lora-scaled", item.path, String(item.scale));
+    }
+  }
+  return flags;
+}
+
+export function buildLoraScaleApiRequest(index, scale) {
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+    throw new RangeError(`LoRA index must be a non-negative integer, got: ${index}`);
+  }
+  const normalizedIndex = index === 0 ? 0 : index;
+  return {
+    method: "POST",
+    path: "/v1/loras/scale",
+    body: {
+      index: normalizedIndex,
+      scale: clampLoraScale(scale),
+    },
+  };
 }
 
 export function saveLastLoadedModel(model, storage) {

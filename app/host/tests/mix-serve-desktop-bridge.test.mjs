@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 
 import {
   DESKTOP_LORA_PRESETS,
+  DESKTOP_LORA_STACK_PRESETS,
   buildDesktopMixRuntimeConfig,
+  buildLoraScaleApiRequest,
   clampTemperature,
   clampThinkBudget,
   clearLastLoadedModel,
@@ -11,6 +13,7 @@ import {
   estimateDesktopLorasVramMib,
   extendThinkingBudget,
   clampLoraScale,
+  formatDesktopMixCliFlags,
   formatDesktopMixLorasEnv,
   formatThinkingSpeedSummary,
   normalizeDesktopMixLoras,
@@ -341,5 +344,308 @@ test("computeDesktopMixVramBudget and buildDesktopMixRuntimeConfig incorporate l
   assert.equal(
     Number((cfgWithPresets.budget.residentMib - cfgNoLora.budget.residentMib).toFixed(2)),
     288
+  );
+});
+
+test("DESKTOP_LORA_STACK_PRESETS exposes frozen recommended multi-LoRA stack presets", () => {
+  assert.equal(Object.isFrozen(DESKTOP_LORA_STACK_PRESETS), true);
+  const preset = DESKTOP_LORA_STACK_PRESETS.ja_fix_plus_omp_v3;
+  assert.ok(preset);
+  assert.equal(Object.isFrozen(preset), true);
+  assert.equal(Object.isFrozen(preset.entries), true);
+  assert.equal(Object.isFrozen(preset.entries[0]), true);
+  assert.equal(Object.isFrozen(preset.entries[1]), true);
+
+  assert.equal(preset.id, "ja_fix_plus_omp_v3");
+  assert.equal(preset.labelJa, "日本語Fix + omp-v3 おすすめセット");
+  assert.equal(typeof preset.descriptionJa, "string");
+  assert.ok(preset.descriptionJa.length > 0);
+  assert.equal(preset.estimatedVramMib, 288);
+  assert.deepEqual(preset.entries, [
+    {
+      path: DESKTOP_LORA_PRESETS.japanese_fix.defaultFilename,
+      scale: 1.0,
+      enabled: true,
+      label: DESKTOP_LORA_PRESETS.japanese_fix.labelJa,
+      estimatedVramMib: 240,
+    },
+    {
+      path: DESKTOP_LORA_PRESETS.omp_v3.defaultFilename,
+      scale: 1.0,
+      enabled: true,
+      label: DESKTOP_LORA_PRESETS.omp_v3.labelJa,
+      estimatedVramMib: 48,
+    },
+  ]);
+  assert.equal(estimateDesktopLorasVramMib(preset.entries), preset.estimatedVramMib);
+  assert.equal(validateDesktopMixLoras(preset.entries).valid, true);
+});
+
+test("formatDesktopMixCliFlags emits --lora and --lora-scaled flags for active normalized LoRAs", () => {
+  assert.deepEqual(formatDesktopMixCliFlags(), []);
+  assert.deepEqual(formatDesktopMixCliFlags([]), []);
+  assert.deepEqual(formatDesktopMixCliFlags(null), []);
+  assert.deepEqual(
+    formatDesktopMixCliFlags([
+      { path: "/models/disabled.gguf", scale: 1.0, enabled: false },
+      { path: "   ", scale: 1.0, enabled: true },
+    ]),
+    []
+  );
+
+  assert.deepEqual(
+    formatDesktopMixCliFlags([
+      { path: " /models/ja-fix.gguf ", scale: 1.0, enabled: true },
+      { path: "/models/omp-v3.gguf", scale: 0.85, enabled: true },
+      { path: "/models/off.gguf", scale: 0.5, enabled: false },
+      { path: "/models/clamped.gguf", scale: 3.0, enabled: true },
+      { path: "/models/zero.gguf", scale: 0, enabled: true },
+    ]),
+    [
+      "--lora",
+      "/models/ja-fix.gguf",
+      "--lora-scaled",
+      "/models/omp-v3.gguf",
+      "0.85",
+      "--lora-scaled",
+      "/models/clamped.gguf",
+      "2",
+      "--lora-scaled",
+      "/models/zero.gguf",
+      "0",
+    ]
+  );
+
+  // Stack preset integrates directly with CLI flag formatting
+  assert.deepEqual(
+    formatDesktopMixCliFlags(DESKTOP_LORA_STACK_PRESETS.ja_fix_plus_omp_v3.entries),
+    [
+      "--lora",
+      DESKTOP_LORA_PRESETS.japanese_fix.defaultFilename,
+      "--lora",
+      DESKTOP_LORA_PRESETS.omp_v3.defaultFilename,
+    ]
+  );
+});
+
+test("buildLoraScaleApiRequest validates index and clamps scale", () => {
+  assert.deepEqual(buildLoraScaleApiRequest(0, 1.0), {
+    method: "POST",
+    path: "/v1/loras/scale",
+    body: { index: 0, scale: 1 },
+  });
+  assert.deepEqual(buildLoraScaleApiRequest(2, 0.82), {
+    method: "POST",
+    path: "/v1/loras/scale",
+    body: { index: 2, scale: 0.8 },
+  });
+  assert.deepEqual(buildLoraScaleApiRequest(1, -0.5), {
+    method: "POST",
+    path: "/v1/loras/scale",
+    body: { index: 1, scale: 0 },
+  });
+  assert.deepEqual(buildLoraScaleApiRequest(3, 4.2), {
+    method: "POST",
+    path: "/v1/loras/scale",
+    body: { index: 3, scale: 2 },
+  });
+  assert.deepEqual(buildLoraScaleApiRequest(0, NaN), {
+    method: "POST",
+    path: "/v1/loras/scale",
+    body: { index: 0, scale: 1 },
+  });
+
+  for (const invalidIndex of [-1, -100, 0.5, 1.25, NaN, Infinity, -Infinity, "0", null, undefined]) {
+    assert.throws(() => buildLoraScaleApiRequest(invalidIndex, 1.0), RangeError);
+  }
+});
+
+test("DESKTOP_LORA_PRESETS includes all 7 frozen LoRA presets with expected metadata", () => {
+  const expected = {
+    japanese_fix: {
+      id: "japanese_fix",
+      labelJa: "日本語Fix LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf",
+      scale: 1.0,
+      estimatedVramMib: 240,
+    },
+    omp_v3: {
+      id: "omp_v3",
+      labelJa: "omp-v3 LoRA",
+      defaultFilename: "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
+      scale: 1.0,
+      estimatedVramMib: 48,
+    },
+    swiftfly_2_0: {
+      id: "swiftfly_2_0",
+      labelJa: "Swiftfly 2.0 LoRA",
+      defaultFilename: "Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf",
+      scale: 0.7,
+      estimatedVramMib: 43,
+    },
+    stem_rft_v4: {
+      id: "stem_rft_v4",
+      labelJa: "STEM RFT v4 LoRA",
+      defaultFilename: "qwen4_stem_rft_v4.gguf",
+      scale: 0.5,
+      estimatedVramMib: 2,
+    },
+    cot_compress_rft: {
+      id: "cot_compress_rft",
+      labelJa: "CoT圧縮 RFT LoRA",
+      defaultFilename: "qwen4_cot_compress_rft.gguf",
+      scale: 0.8,
+      estimatedVramMib: 2,
+    },
+    pi_coding_070: {
+      id: "pi_coding_070",
+      labelJa: "Pi Coding LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
+      scale: 0.5,
+      estimatedVramMib: 48,
+    },
+    uncensored_r2: {
+      id: "uncensored_r2",
+      labelJa: "Uncensored r2 LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+      scale: 0.35,
+      estimatedVramMib: 138,
+    },
+  };
+
+  assert.deepEqual(Object.keys(DESKTOP_LORA_PRESETS), Object.keys(expected));
+  for (const [key, spec] of Object.entries(expected)) {
+    assert.equal(Object.isFrozen(DESKTOP_LORA_PRESETS[key]), true);
+    assert.deepEqual(DESKTOP_LORA_PRESETS[key], spec);
+    // Filename heuristic alone matches preset estimatedVramMib
+    assert.equal(
+      estimateDesktopLorasVramMib([{ path: `/models/${spec.defaultFilename}`, scale: spec.scale, enabled: true }]),
+      spec.estimatedVramMib
+    );
+  }
+});
+
+test("DESKTOP_LORA_STACK_PRESETS exposes 4 frozen stacks with consistent VRAM sums", () => {
+  const expectedStacks = [
+    {
+      id: "ja_fix_plus_omp_v3",
+      labelJa: "日本語Fix + omp-v3 おすすめセット",
+      estimatedVramMib: 288,
+      presetKeys: ["japanese_fix", "omp_v3"],
+    },
+    {
+      id: "ja_fix_omp_swiftfly_stem",
+      labelJa: "日本語Fix + omp-v3 + Swiftfly + STEM RFT（推奨4段）",
+      estimatedVramMib: 333,
+      presetKeys: ["japanese_fix", "omp_v3", "swiftfly_2_0", "stem_rft_v4"],
+    },
+    {
+      id: "ja_fix_omp_coding_max",
+      labelJa: "日本語Fix + omp-v3 + コーディング特化（5段）",
+      estimatedVramMib: 381,
+      presetKeys: ["japanese_fix", "omp_v3", "swiftfly_2_0", "stem_rft_v4", "pi_coding_070"],
+    },
+    {
+      id: "ja_fix_omp_all_alpha",
+      labelJa: "日本語Fix + omp-v3 + 全載せ+α（7段フルスタック）",
+      estimatedVramMib: 521,
+      presetKeys: [
+        "japanese_fix",
+        "omp_v3",
+        "swiftfly_2_0",
+        "stem_rft_v4",
+        "cot_compress_rft",
+        "pi_coding_070",
+        "uncensored_r2",
+      ],
+    },
+  ];
+
+  assert.deepEqual(
+    Object.keys(DESKTOP_LORA_STACK_PRESETS),
+    expectedStacks.map((s) => s.id)
+  );
+
+  for (const spec of expectedStacks) {
+    const stack = DESKTOP_LORA_STACK_PRESETS[spec.id];
+    assert.ok(stack);
+    assert.equal(Object.isFrozen(stack), true);
+    assert.equal(Object.isFrozen(stack.entries), true);
+    assert.equal(stack.id, spec.id);
+    assert.equal(stack.labelJa, spec.labelJa);
+    assert.equal(typeof stack.descriptionJa, "string");
+    assert.ok(stack.descriptionJa.length > 0);
+    assert.equal(stack.estimatedVramMib, spec.estimatedVramMib);
+    assert.equal(stack.entries.length, spec.presetKeys.length);
+
+    stack.entries.forEach((entry, idx) => {
+      assert.equal(Object.isFrozen(entry), true);
+      const preset = DESKTOP_LORA_PRESETS[spec.presetKeys[idx]];
+      assert.deepEqual(entry, {
+        path: preset.defaultFilename,
+        scale: preset.scale,
+        enabled: true,
+        label: preset.labelJa,
+        estimatedVramMib: preset.estimatedVramMib,
+      });
+    });
+
+    assert.equal(estimateDesktopLorasVramMib(stack.entries), spec.estimatedVramMib);
+    // Also verify filename-only estimation (without explicit estimatedVramMib) matches exactly
+    const pathOnlyEntries = stack.entries.map(({ path, scale, enabled }) => ({ path, scale, enabled }));
+    assert.equal(estimateDesktopLorasVramMib(pathOnlyEntries), spec.estimatedVramMib);
+    assert.equal(validateDesktopMixLoras(stack.entries).valid, true);
+  }
+});
+
+test("estimateDesktopLorasVramMib filename heuristics match mix_serve_adapter.py rules and precedence", () => {
+  const cases = [
+    // japanese-fix / heretic checked BEFORE uncensored-lora
+    ["/models/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 240],
+    ["/models/Qwen4-Heretic-Uncensored-LoRA.gguf", 240],
+    ["/models/custom-japanese-fix-uncensored_lora.gguf", 240],
+    // omp-v3
+    ["/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 48],
+    // swiftfly
+    ["/models/Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 43],
+    // stem_rft / stem-rft / cot_compress / cot-compress
+    ["/models/qwen4_stem_rft_v4.gguf", 2],
+    ["/models/qwen4-stem-rft-v4.gguf", 2],
+    ["/models/qwen4_cot_compress_rft.gguf", 2],
+    ["/models/qwen4-cot-compress-rft.gguf", 2],
+    // uncensored-lora / uncensored_lora
+    ["/models/Qwen4-35B-A3B-Uncensored-LoRA.gguf", 138],
+    ["/models/qwen4_uncensored_lora_r2.gguf", 138],
+    // pi-lora / pi_lora
+    ["/models/Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 48],
+    ["/models/qwen4_pi_lora_070.gguf", 48],
+    // default fallback
+    ["/models/unknown-adapter.gguf", 64],
+  ];
+
+  for (const [path, expectedMib] of cases) {
+    assert.equal(
+      estimateDesktopLorasVramMib([{ path, scale: 1.0, enabled: true }]),
+      expectedMib,
+      `Expected ${expectedMib} MiB for ${path}`
+    );
+  }
+});
+
+test("formatDesktopMixCliFlags formats scaled entries from new stack presets", () => {
+  assert.deepEqual(
+    formatDesktopMixCliFlags(DESKTOP_LORA_STACK_PRESETS.ja_fix_omp_swiftfly_stem.entries),
+    [
+      "--lora",
+      DESKTOP_LORA_PRESETS.japanese_fix.defaultFilename,
+      "--lora",
+      DESKTOP_LORA_PRESETS.omp_v3.defaultFilename,
+      "--lora-scaled",
+      DESKTOP_LORA_PRESETS.swiftfly_2_0.defaultFilename,
+      "0.7",
+      "--lora-scaled",
+      DESKTOP_LORA_PRESETS.stem_rft_v4.defaultFilename,
+      "0.5",
+    ]
   );
 });
