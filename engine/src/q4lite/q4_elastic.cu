@@ -148,7 +148,8 @@ struct ElasticExperts::Impl {
     // ---- the runtime usage tracking
     std::vector<float> score;                  // decayed picks (half-life 32 tokens): what the swaps decide on
     std::vector<float> longterm;               // decayed picks (half-life about 20000 tokens): the per-user profile
-    std::vector<float> h_delta;                // the picks since the last tick (read from the device)
+    std::vector<float> h_delta;                // the picks since the last tick (fallback if pinned alloc fails)
+    float* h_delta_pinned = nullptr;           // pinned host mirror for stream-async usage D2H
     float lt_tokens = 0.0f;                    // tokens behind `longterm` (decayed the same way)
     uint8_t* swap_stage = nullptr;             // pinned, one slab
     int swaps_per_round = 0;
@@ -231,6 +232,7 @@ void ElasticExperts::release() {
     p_->df.close();
     if (p_->m) { p_->m->stager = nullptr; p_->m->tracker = nullptr; }
     if (p_->swap_stage) { cudaFreeHost(p_->swap_stage); p_->swap_stage = nullptr; }
+    if (p_->h_delta_pinned) { cudaFreeHost(p_->h_delta_pinned); p_->h_delta_pinned = nullptr; }
     if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }
     if (p_->d_tab) { cudaFree(p_->d_tab); p_->d_tab = nullptr; }
     if (p_->m) { p_->m->d_slab_ptrs = nullptr; p_->m->d_sec4 = nullptr; p_->m = nullptr; }
@@ -545,7 +547,14 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         I.h_delta.assign(n, 0.0f);
         const bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess && cudaMemset(model.d_usage, 0, n * sizeof(float)) == cudaSuccess &&
                         cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage), slab_align) == cudaSuccess;
-        if (ok) { I.track_on = true; model.tracker = this; }
+        if (ok) {
+            if (cudaMallocHost(reinterpret_cast<void**>(&I.h_delta_pinned), n * sizeof(float)) != cudaSuccess) {
+                I.h_delta_pinned = nullptr;
+                (void) cudaGetLastError();
+            }
+            I.track_on = true;
+            model.tracker = this;
+        }
         else { (void) cudaGetLastError(); std::fprintf(stderr, "q4lite tier: the usage tracking could not allocate its buffers: off\n"); }
     }
     else if (!opt.quiet) std::printf("q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget %llu MiB)\n", static_cast<unsigned long long>(opt.ram_budget_bytes >> 20));
@@ -634,16 +643,17 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     ++I.calls_since;
     if (I.calls_since < 32 && I.tokens_pending < 256) return true;
     const size_t n = static_cast<size_t>(I.n_exp_total);
-    cudaError_t e = cudaStreamSynchronize(s);
-    if (e == cudaSuccess) e = cudaMemcpy(I.h_delta.data(), I.m->d_usage, n * sizeof(float), cudaMemcpyDeviceToHost);
-    if (e == cudaSuccess) e = cudaMemset(I.m->d_usage, 0, n * sizeof(float));
+    float* const delta_dst = I.h_delta_pinned ? I.h_delta_pinned : I.h_delta.data();
+    cudaError_t e = cudaMemcpyAsync(delta_dst, I.m->d_usage, n * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (e == cudaSuccess) e = cudaMemsetAsync(I.m->d_usage, 0, n * sizeof(float), s);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) { err = cu_msg(e, "usage tracking"); return false; }
     const float tk = static_cast<float>(I.tokens_pending);
     const float ds = std::pow(kDecayShort, tk), dl = std::pow(kDecayLong, tk);
     const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
     double picks = 0, on_card = 0;
     for (size_t k = 0; k < n; ++k) {
-        const float d = I.h_delta[k];
+        const float d = delta_dst[k];
         I.score[k] = I.score[k] * ds + d;
         I.longterm[k] = I.longterm[k] * dl + d;
         picks += d;
