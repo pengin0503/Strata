@@ -16,6 +16,7 @@
 #include <mma.h>
 #endif
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -551,27 +552,28 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     const bool wmma_ok = false;
 #endif
     static std::mutex attr_mu;
-    static bool attr_done[64] = {};
-    static bool wmma_attr[64] = {};
-    {
+    static std::atomic<bool> attr_done[64] = {};
+    static std::atomic<bool> wmma_attr[64] = {};
+    if (dev >= 0 && dev < 64 && !attr_done[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(attr_mu);
-        if (dev >= 0 && dev < 64 && !attr_done[dev]) {
+        if (!attr_done[dev].load(std::memory_order_relaxed)) {
             const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         kKktSmemBytes);
 #if !defined(__HIPCC__)
             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
-            wmma_attr[dev] = ew == cudaSuccess;
+            wmma_attr[dev].store(ew == cudaSuccess, std::memory_order_relaxed);
 #else
-            wmma_attr[dev] = false;
+            wmma_attr[dev].store(false, std::memory_order_relaxed);
 #endif
             cudaGetLastError();
             (void) ek;
-            attr_done[dev] = true;
+            attr_done[dev].store(true, std::memory_order_release);
         }
     }
-    const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 && wmma_attr[dev];
+    const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 &&
+                          wmma_attr[dev].load(std::memory_order_relaxed);
     Ws& w = ws();
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG);
