@@ -32,18 +32,30 @@ namespace {
 __constant__ signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                        1,   13,   25,  38,  53,  69,  89,  113};
 
-template <int CODE_BITS>
-__device__ __forceinline__ float decode(int code, int bias, int codebook) {
-    if (codebook == (int) Codebook::Iq4Nl) return (float) kIq4Nl[code & 0x0F];
-    return (float) (code + bias);       // the bias is applied to the CODE, in the integer domain
-}
-
-/// The same decode with the codebook in SHARED memory, which is what the hot kernels use - see the measurement
+/// Decode with the codebook in SHARED memory, which is what the hot kernels use - see the measurement
 /// above.  A divergent read of a 16-entry table is the one access pattern constant memory is worst at.
 template <int CODE_BITS>
 __device__ __forceinline__ float decode_tbl(int code, int bias, int codebook, const signed char* tbl) {
     if (codebook == (int) Codebook::Iq4Nl) return (float) tbl[code & 0x0F];
-    return (float) (code + bias);
+    return (float) (code + bias);       // the bias is applied to the CODE, in the integer domain
+}
+
+// Bit-exact Wave32 down-reduction (16 -> 8 -> 4 -> 2 -> 1) for lane 0:
+// uses zero-LDS DPP row_xmask + v_permlanex16 on RDNA3/RDNA4 (gfx11/gfx12).
+__device__ __forceinline__ float s_gemv_wsum32_down(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_SGEMV_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += STRATA_SGEMV_DPP(v, 0x168);
+    v += STRATA_SGEMV_DPP(v, 0x164);
+    v += STRATA_SGEMV_DPP(v, 0x162);
+    v += STRATA_SGEMV_DPP(v, 0x161);
+#undef STRATA_SGEMV_DPP
+#else
+    for (int step = 16; step > 0; step >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, step, 32);
+#endif
+    return v;
 }
 
 // ---- Q8_K ACTIVATIONS ----------------------------------------------------------------------------------
@@ -88,7 +100,7 @@ __device__ __forceinline__ float q8_0_at(const uint8_t* __restrict__ x, long lon
 /// differs (`uint16_t*` vs `uint8_t*`) and a templated pointer would need a cast at every call site - which is
 /// where a wrong stride would hide.
 template <int CODE_BITS>
-__global__ void s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void __launch_bounds__(128) s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                   const float* __restrict__ scales, const float* __restrict__ offset,
                                   float* __restrict__ y, long long n_in, long long n_out, int bias,
                                   int codebook, int group_elems, int has_offset) {
@@ -96,8 +108,10 @@ __global__ void s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* 
     // THE LOAD AND THE BARRIER COME BEFORE THE EARLY RETURN: `o` is per-THREAD in this kernel, so a thread
     // that returned first would leave the others waiting at a barrier it never reaches.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        __syncthreads();
+    }
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
 
@@ -140,7 +154,7 @@ __global__ void s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* 
 /// different loader would be a second thing to get wrong, and the only difference IS the loader - the weight
 /// decode, the quad loop, the shared codebook and the reduction are identical.
 template <int CODE_BITS, bool Q8K>
-__global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void __launch_bounds__(256) s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                         const float* __restrict__ scales, const float* __restrict__ offset,
                                         float* __restrict__ y, long long n_in, long long n_out, int bias,
                                         int codebook, int group_shift, int has_offset) {
@@ -158,8 +172,10 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
     // avoid.  `o` is per-WARP, so the return below keeps whole warps together and the shuffle reduction's
     // full mask stays valid.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        __syncthreads();
+    }
     if (o >= n_out) return;
 
     const long long n_groups = n_in >> group_shift;
@@ -294,12 +310,12 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
     }
     float acc = (((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7))) +
                 (((acc8 + acc9) + (acc10 + acc11)) + ((acc12 + acc13) + (acc14 + acc15)));
-    for (int step = 16; step > 0; step >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, step);
+    acc = s_gemv_wsum32_down(acc);
     if (lane == 0) y[o] = acc;
 }
 
 template <int CODE_BITS>
-__global__ void s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void __launch_bounds__(128) s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                               const float* __restrict__ scales, const float* __restrict__ offset,
                               float* __restrict__ y, long long n_in, long long n_out, int bias, int codebook,
                               int group_elems, int has_offset) {
@@ -307,8 +323,10 @@ __global__ void s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __r
     // THE LOAD AND THE BARRIER COME BEFORE THE EARLY RETURN: `o` is per-THREAD in this kernel, so a thread
     // that returned first would leave the others waiting at a barrier it never reaches.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        __syncthreads();
+    }
     const long long o = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
 
@@ -408,8 +426,10 @@ __global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_
     // THE LOAD AND THE BARRIER COME BEFORE THE EARLY RETURN: `o` is per-THREAD in this kernel, so a thread
     // that returned first would leave the others waiting at a barrier it never reaches.
     __shared__ signed char s_iq4nl[16];
-    if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-    __syncthreads();
+    if (codebook == (int) Codebook::Iq4Nl) {
+        if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
+        __syncthreads();
+    }
     const long long o = blockIdx.x;
     if (o >= n_out) return;
     const int tid = threadIdx.x;
@@ -466,11 +486,22 @@ __global__ void s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_
     }
     partial[tid] = (acc0 + acc1) + (acc2 + acc3);
     __syncthreads();
-    for (int step = threads_per_row / 2; step > 0; step >>= 1) {
-        if (tid < step) partial[tid] += partial[tid + step];
-        __syncthreads();
+    if (threads_per_row >= 32) {
+        for (int step = threads_per_row / 2; step >= 32; step >>= 1) {
+            if (tid < step) partial[tid] += partial[tid + step];
+            __syncthreads();
+        }
+        if (tid < 32) {
+            const float v = s_gemv_wsum32_down(partial[tid]);
+            if (tid == 0) y[o] = v;
+        }
+    } else {
+        for (int step = threads_per_row / 2; step > 0; step >>= 1) {
+            if (tid < step) partial[tid] += partial[tid + step];
+            __syncthreads();
+        }
+        if (tid == 0) y[o] = partial[0];
     }
-    if (tid == 0) y[o] = partial[0];
 }
 
 }  // namespace
