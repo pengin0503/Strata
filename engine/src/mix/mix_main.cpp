@@ -25,19 +25,27 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -284,6 +292,21 @@ struct MixRuntime {
     hipEvent_t ev_fork = nullptr;
     hipEvent_t ev_join = nullptr;
     int pos = 0;
+
+    void reset() {
+        for (int l = 0; l < 40; ++l) {
+            if (!model.layers()[l].is_qsa) {
+                strata::q4lite::gdn_state_reset(gdn_shape, gdn_states[l], stream);
+            } else {
+                strata::q4lite::attn_state_reset(attn_shape, attn_states[l], stream);
+            }
+        }
+        if (d_ple_hist) {
+            check_hip(hipMemsetAsync(d_ple_hist, 0, sizeof(float) * 8192 * 9, stream), "reset ple_hist");
+        }
+        pos = 0;
+        check_hip(hipStreamSynchronize(stream), "reset sync");
+    }
 
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib, bool enable_spec = false) {
         spec_enabled = enable_spec;
@@ -1717,10 +1740,12 @@ int main(int argc, char** argv) {
     bool kv_cold_q4 = false;
     int kv_hybrid_vram_layers = -1;
     std::string dump_logits_path;
+    bool serve_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--mix" && i + 1 < argc) mix_path = argv[++i];
+        if ((a == "--mix" || a == "--model") && i + 1 < argc) mix_path = argv[++i];
+        else if (a == "--serve") serve_mode = true;
         else if (a == "--ple" && i + 1 < argc) ple_path = argv[++i];
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
         else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
@@ -1737,7 +1762,7 @@ int main(int argc, char** argv) {
         else if (a == "--ids" && i + 1 < argc) ids_csv = argv[++i];
         else if (a == "--ids-file" && i + 1 < argc) ids_file = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
-        else if (a == "--max-ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
+        else if ((a == "--max-ctx" || a == "--ctx") && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
         else if (a == "--prefill-chunk" && i + 1 < argc) {
             std::string cv = argv[++i];
             if (cv == "auto") { prefill_chunk = -1; prefill_chunk_explicit = true; }
@@ -1778,8 +1803,8 @@ int main(int argc, char** argv) {
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         ids_csv = std::move(content);
     }
-    if (mix_path.empty() || ids_csv.empty()) {
-        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] --ids <id1,id2,...> [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
+    if (mix_path.empty() || (!serve_mode && ids_csv.empty())) {
+        std::fprintf(stderr, "Usage: strata-mix --mix <file.mix> [--ple <ple.gguf>] [--mtp <mtp.strata> --spec 1..3|auto] (--serve | --ids <id1,id2,...>) [--max-tokens 64] [--max-ctx 4096] [--graph 1]\n");
         return 2;
     }
     if (!spec_auto && (spec_k < 0 || spec_k > 4)) {
@@ -1788,20 +1813,34 @@ int main(int argc, char** argv) {
     }
     const bool enable_spec = ((spec_k > 0 || spec_auto) && !mtp_path.empty());
 
-    auto prompt_ids = parse_csv_ids(ids_csv);
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "ERROR: empty --ids\n");
-        return 2;
-    }
-    if (prefill_repeat > static_cast<int>(prompt_ids.size())) {
-        const auto base = prompt_ids;
-        prompt_ids.reserve(static_cast<size_t>(prefill_repeat));
-        while (static_cast<int>(prompt_ids.size()) < prefill_repeat) {
-            prompt_ids.push_back(base[prompt_ids.size() % base.size()]);
+    FILE* proto_out = stdout;
+    if (serve_mode) {
+#ifndef _WIN32
+        int dup_fd = dup(STDOUT_FILENO);
+        if (dup_fd >= 0) {
+            proto_out = fdopen(dup_fd, "w");
+            dup2(STDERR_FILENO, STDOUT_FILENO);
         }
+#endif
     }
-    if (max_ctx < static_cast<int>(prompt_ids.size()) + max_tokens + 16) {
-        max_ctx = static_cast<int>(prompt_ids.size()) + max_tokens + 64;
+
+    std::vector<int32_t> prompt_ids;
+    if (!serve_mode) {
+        prompt_ids = parse_csv_ids(ids_csv);
+        if (prompt_ids.empty()) {
+            std::fprintf(stderr, "ERROR: empty --ids\n");
+            return 2;
+        }
+        if (prefill_repeat > static_cast<int>(prompt_ids.size())) {
+            const auto base = prompt_ids;
+            prompt_ids.reserve(static_cast<size_t>(prefill_repeat));
+            while (static_cast<int>(prompt_ids.size()) < prefill_repeat) {
+                prompt_ids.push_back(base[prompt_ids.size() % base.size()]);
+            }
+        }
+        if (max_ctx < static_cast<int>(prompt_ids.size()) + max_tokens + 16) {
+            max_ctx = static_cast<int>(prompt_ids.size()) + max_tokens + 64;
+        }
     }
 
     uint64_t sw_in0 = 0, sw_out0 = 0, sw_in1 = 0, sw_out1 = 0;
@@ -1871,6 +1910,248 @@ int main(int argc, char** argv) {
     const int32_t eos_id = rt.model.reader().vocab_eos();
     const int32_t eot_id = rt.model.reader().vocab_eot();
     const int32_t pad_id = rt.model.reader().vocab_pad();
+
+    if (serve_mode) {
+        auto proto = [&](const char* fmt, ...) {
+            char buf[2048];
+            va_list ap;
+            va_start(ap, fmt);
+            vsnprintf(buf, sizeof buf, fmt, ap);
+            va_end(ap);
+            std::fputs(buf, proto_out);
+            std::fputc('\n', proto_out);
+            std::fflush(proto_out);
+        };
+        auto now_s = []() {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        std::atomic<bool> stop_flag{false};
+        std::mutex in_mu;
+        std::condition_variable in_cv;
+        std::deque<std::string> in_lines;
+        bool in_eof = false;
+        std::thread reader_thread([&]() {
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line == "STOP") {
+                    stop_flag.store(true);
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    in_lines.push_back(std::move(line));
+                }
+                in_cv.notify_one();
+            }
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                in_eof = true;
+            }
+            in_cv.notify_one();
+        });
+        reader_thread.detach();
+
+        std::string model_base = mix_path;
+        auto slash = model_base.find_last_of("/\\");
+        if (slash != std::string::npos) model_base = model_base.substr(slash + 1);
+        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0",
+              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off");
+        proto("READY %d stop", rt.max_ctx);
+
+        std::vector<int32_t> resident;
+        while (true) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(in_mu);
+                in_cv.wait(lk, [&]() { return !in_lines.empty() || in_eof; });
+                if (in_lines.empty() && in_eof) break;
+                line = std::move(in_lines.front());
+                in_lines.pop_front();
+            }
+            if (line.empty()) continue;
+            if (line == "QUIT") break;
+            if (line.rfind("GEN ", 0) != 0) {
+                proto("ERR unknown command");
+                continue;
+            }
+
+            stop_flag.store(false);
+            std::istringstream iss(line);
+            std::string cmd;
+            int req_max_new = 256;
+            iss >> cmd >> req_max_new;
+            std::string tok_str, last_field;
+            while (iss >> tok_str) {
+                if (tok_str.find('=') != std::string::npos) {
+                    if (tok_str.rfind("image=", 0) == 0) {
+                        proto("ERR image: picture reader not enabled on strata-mix");
+                        last_field.clear();
+                        break;
+                    }
+                    continue;
+                }
+                last_field = tok_str;
+            }
+            if (last_field.empty()) {
+                if (line.find("image=") == std::string::npos) proto("ERR missing prompt token ids");
+                continue;
+            }
+            auto req_ids = parse_csv_ids(last_field);
+            if (req_ids.empty()) {
+                proto("ERR empty prompt token ids");
+                continue;
+            }
+            if (static_cast<int>(req_ids.size()) >= rt.max_ctx) {
+                proto("ERR prompt length %zu exceeds max_ctx %d", req_ids.size(), rt.max_ctx);
+                continue;
+            }
+
+            size_t reused = 0;
+            if (!resident.empty() && req_ids.size() > resident.size()) {
+                bool match = true;
+                for (size_t i = 0; i < resident.size(); ++i) {
+                    if (req_ids[i] != resident[i]) { match = false; break; }
+                }
+                if (match) reused = resident.size();
+            }
+            if (reused == 0) {
+                rt.reset();
+                resident.clear();
+            } else {
+                proto("RESUME %zu", reused);
+            }
+
+            const double tp0 = now_s();
+            const size_t new_n = req_ids.size() - reused;
+            int next_tok = -1;
+            int32_t srv_draft[5] = {};
+            int srv_k = spec_k;
+            if (new_n > 1 && prefill_chunk != 0) {
+                const int batch_n = static_cast<int>(new_n) - 1;
+                rt.prefill_chunks(req_ids.data() + reused, batch_n, prefill_chunk);
+                next_tok = rt.step(req_ids.back(), /*want_next=*/true, false);
+                if (enable_spec) {
+                    const int32_t mtp_tok = next_tok;
+                    const int last_pos = static_cast<int>(req_ids.size()) - 1;
+                    srv_draft[0] = mtp.step(rt.d_h, &mtp_tok, 1, last_pos, /*commit_kv=*/true, /*want_next=*/true);
+                    for (int j = 1; j < srv_k; ++j) {
+                        srv_draft[j] = mtp.step(mtp.last_stream(), &srv_draft[j - 1], 1,
+                                                last_pos + j, /*commit_kv=*/false, /*want_next=*/true);
+                    }
+                }
+            } else {
+                for (size_t i = reused; i < req_ids.size(); ++i) {
+                    if (stop_flag.load()) break;
+                    const bool is_last = (i + 1 == req_ids.size());
+                    next_tok = rt.step(req_ids[i], is_last, false);
+                    if (enable_spec) {
+                        const int32_t mtp_tok = is_last ? next_tok : req_ids[i + 1];
+                        const int d0 = mtp.step(rt.d_h, &mtp_tok, 1, static_cast<int>(i), /*commit_kv=*/true, /*want_next=*/is_last);
+                        if (is_last) {
+                            srv_draft[0] = d0;
+                            for (int j = 1; j < srv_k; ++j) {
+                                srv_draft[j] = mtp.step(mtp.last_stream(), &srv_draft[j - 1], 1,
+                                                        static_cast<int>(i) + j, /*commit_kv=*/false, /*want_next=*/true);
+                            }
+                        }
+                    }
+                }
+            }
+            const double tp1 = now_s();
+            const double prompt_ms = (tp1 - tp0) * 1000.0;
+            const double prefill_tps = (prompt_ms > 0.0) ? (new_n / (prompt_ms / 1000.0)) : 0.0;
+            proto("PP %zu %zu %.1f %.1f", new_n, new_n, prompt_ms, prefill_tps);
+
+            resident = req_ids;
+            const double td0 = now_s();
+            int made = 0;
+            const char* reason = "length";
+            auto is_stop_tok = [&](int tok) {
+                return tok == eos_id || tok == eot_id || tok == pad_id || tok == 248046 || tok == 248044;
+            };
+            if (stop_flag.load()) {
+                reason = "cancel";
+            } else if (!enable_spec) {
+                for (int step_i = 0; step_i < req_max_new; ++step_i) {
+                    if (stop_flag.load()) { reason = "cancel"; break; }
+                    if (rt.pos + 1 >= rt.max_ctx) { reason = "length"; break; }
+                    const int tok = next_tok;
+                    if (is_stop_tok(tok)) { reason = "stop"; break; }
+                    proto("T %d", tok);
+                    ++made;
+                    if (step_i + 1 < req_max_new && !stop_flag.load()) {
+                        resident.push_back(tok);
+                        next_tok = rt.step(tok, /*want_next=*/true, false);
+                    }
+                }
+            } else {
+                // Speculative MTP decode loop (2x+ speedup on gfx1101)
+                if (is_stop_tok(next_tok)) {
+                    reason = "stop";
+                } else {
+                    proto("T %d", next_tok);
+                    ++made;
+                    float ema_acc = 0.70f;
+                    bool done_gen = (made >= req_max_new);
+                    while (!done_gen && !stop_flag.load()) {
+                        if (rt.pos + srv_k + 2 >= rt.max_ctx) { reason = "length"; break; }
+                        const int N = srv_k + 1;
+                        int32_t win[5] = {next_tok, srv_draft[0], srv_draft[1], srv_draft[2], srv_draft[3]};
+                        int32_t am[5] = {};
+                        int keep = 1;
+                        const int pos_before = rt.pos;
+                        rt.verify_step(win, N, am, keep);
+                        resident.push_back(next_tok);
+                        for (int j = 0; j < keep; ++j) {
+                            const int32_t tok = am[j];
+                            if (is_stop_tok(tok)) {
+                                reason = "stop";
+                                done_gen = true;
+                                break;
+                            }
+                            proto("T %d", tok);
+                            ++made;
+                            if (j + 1 < keep) resident.push_back(tok);
+                            if (made >= req_max_new) {
+                                reason = "length";
+                                done_gen = true;
+                                break;
+                            }
+                        }
+                        if (done_gen || stop_flag.load()) {
+                            if (stop_flag.load()) reason = "cancel";
+                            break;
+                        }
+                        if (spec_auto) {
+                            const float r = static_cast<float>(keep - 1) / static_cast<float>(srv_k);
+                            ema_acc = 0.78f * ema_acc + 0.22f * r;
+                            if (srv_k == 1 && ema_acc > 0.74f) srv_k = 2;
+                            else if (srv_k == 2 && ema_acc > 0.78f) srv_k = 3;
+                            else if (srv_k == 3 && ema_acc > 0.92f) srv_k = 4;
+                            else if (srv_k == 2 && ema_acc < 0.56f) srv_k = 1;
+                            else if (srv_k == 3 && ema_acc < 0.66f) srv_k = 2;
+                            else if (srv_k == 4 && ema_acc < 0.84f) srv_k = 3;
+                        }
+                        next_tok = am[keep - 1];
+                        srv_draft[0] = mtp.step(rt.d_h, am, keep, pos_before, /*commit_kv=*/true, /*want_next=*/true);
+                        for (int j = 1; j < srv_k; ++j) {
+                            srv_draft[j] = mtp.step(mtp.last_stream(), &srv_draft[j - 1], 1,
+                                                    pos_before + keep + j - 1, /*commit_kv=*/false, /*want_next=*/true);
+                        }
+                    }
+                }
+            }
+            const double td1 = now_s();
+            const double decode_ms = (td1 - td0) * 1000.0;
+            const double decode_tps = (decode_ms > 0.0 && made > 0) ? (made / (decode_ms / 1000.0)) : 0.0;
+            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.2f", decode_tps, prefill_tps);
+            proto("DONE %d %zu %.1f %.1f %s 0 0 %zu 0 0", made, req_ids.size(), prompt_ms, decode_ms, reason, reused);
+        }
+        return 0;
+    }
+
     BpeByteDecoder bpe;
 
     std::printf("PROMPT (%zu tokens): ", prompt_ids.size());

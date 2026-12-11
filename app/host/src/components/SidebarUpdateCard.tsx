@@ -57,7 +57,8 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     }
   }, [native?.jobs, installedVersions]);
 
-  if (!paused && !updateWaiting && !runningJob && !starting) return null;
+  // Local RX 7800 XT build: hide official release update button (keep Resume agents when paused).
+  if (!paused && !runningJob && !starting) return null;
 
   const busy = starting || !!runningJob;
   const pct = typeof runningJob?.result?.install?.download?.percent === 'number'
