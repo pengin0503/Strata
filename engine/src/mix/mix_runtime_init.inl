@@ -1,5 +1,7 @@
 // Extracted from mix_main.cpp (MixRuntime initialization & LoRA loaders).
-    void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib, bool enable_spec = false) {
+    void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib,
+              bool enable_spec = false,
+              const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
         max_ctx = ((ctx_len + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
@@ -33,7 +35,7 @@
         if (!ple_path.empty()) {
             std::string err;
             ple_table = std::make_unique<strata::kernels::PleTable>();
-            if (!ple_table->open(ple_path, err)) {
+            if (!ple_table->open(ple_path, err, ple_io)) {
                 std::fprintf(stderr, "ERROR: PleTable::open(%s): %s\n", ple_path.c_str(), err.c_str());
                 std::exit(1);
             }
@@ -51,8 +53,10 @@
                 ple_hash.init(3, 8, 10000000, kV, 1234, 0, 248044);
             }
             has_ple = true;
-            std::printf("PLE LOADED: %s (format=%s, total_rows=%llu)\n",
+            std::printf("PLE LOADED: %s (format=%s, io=%s, cache_rows=%llu, total_rows=%llu)\n",
                         ple_path.c_str(), ple_table->format(),
+                        (ple_io.mode == strata::kernels::PleIo::Direct) ? "direct" : (ple_io.lock ? "ram" : "mmap"),
+                        static_cast<unsigned long long>(ple_io.cache_rows),
                         static_cast<unsigned long long>(ple_hash.total_rows));
         }
 
