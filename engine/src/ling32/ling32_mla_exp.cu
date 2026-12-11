@@ -91,7 +91,31 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------- weights: BF16 -> fp16 x 256
-__global__ void mla_exp_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
+__device__ __forceinline__ float quad_max(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
+    return v;
+#else
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float quad_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    return v;
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    return v;
+#endif
+}
+
+__global__ void __launch_bounds__(256) mla_exp_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float f = __uint_as_float(static_cast<uint32_t>(in[i]) << 16) * 256.0f;
@@ -119,7 +143,7 @@ __global__ void __launch_bounds__(256, 1) mla_exp_proj_kernel(const float* __res
 #pragma unroll
             for (int i = 0; i < 4; ++i) { accA[m][n][i] = 0.f; accX[m][n][i] = 0.f; }
     for (int kc = 0; kc < kR / 64; ++kc) {
-        __syncthreads();
+        if (kc > 0) __syncthreads();
         for (int u = tid; u < kPBM * 16; u += 256) {   // 64 keys x 64 floats
             const int key = u >> 4, c4 = u & 15;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -185,7 +209,7 @@ __global__ void __launch_bounds__(256, 1) mla_exp_proj_kernel(const float* __res
 }
 
 // the rope part of the keys: k_pe (shared by all heads) split into the planes at columns 128..191.  grid (S / 32, H), 256 threads
-__global__ void mla_exp_rope_kernel(const float* __restrict__ cache, int lat_stride, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
+__global__ void __launch_bounds__(256) mla_exp_rope_kernel(const float* __restrict__ cache, int lat_stride, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
     const int h = blockIdx.y, key = blockIdx.x * 32 + (threadIdx.x >> 3), jp = threadIdx.x & 7;
     float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = a;
     if (key < nvalid) {
@@ -341,10 +365,8 @@ __global__ void __launch_bounds__(32 * WARPS, 1) mla_exp_attn_kernel(const float
                 s[n][i] = v;
                 if (i & 2) mx_b = fmaxf(mx_b, v); else mx_a = fmaxf(mx_a, v);
             }
-        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 1));
-        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 2));
-        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 1));
-        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 2));
+        mx_a = quad_max(mx_a);
+        mx_b = quad_max(mx_b);
         const float mn_a = fmaxf(m_a, mx_a), mn_b = fmaxf(m_b, mx_b);
         float corr_a, corr_b;
         if (mn_a == neg_inf) corr_a = 1.0f; else corr_a = (m_a == neg_inf) ? 0.0f : expf(m_a - mn_a);
@@ -402,10 +424,8 @@ __global__ void __launch_bounds__(32 * WARPS, 1) mla_exp_attn_kernel(const float
     }
 
     // ---- state out
-    l_a += __shfl_xor_sync(0xffffffffu, l_a, 1);
-    l_a += __shfl_xor_sync(0xffffffffu, l_a, 2);
-    l_b += __shfl_xor_sync(0xffffffffu, l_b, 1);
-    l_b += __shfl_xor_sync(0xffffffffu, l_b, 2);
+    l_a = quad_sum(l_a);
+    l_b = quad_sum(l_b);
     if (ta < N) {
         const size_t ra = static_cast<size_t>(ta) * H + h;
 #pragma unroll
@@ -422,7 +442,7 @@ __global__ void __launch_bounds__(32 * WARPS, 1) mla_exp_attn_kernel(const float
 }
 
 // out[t][h][v] = O / l * sigmoid(gate[t][h]).  grid (N, H), 128 threads
-__global__ void mla_exp_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
+__global__ void __launch_bounds__(kVD) mla_exp_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
     const size_t th = static_cast<size_t>(blockIdx.x) * H + blockIdx.y;
     const float l = ML[th * 2 + 1];
     const float mult = l > 0.0f ? 1.0f / l : 0.0f;
