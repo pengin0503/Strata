@@ -1,6 +1,7 @@
 // src/kernels/cpu/tq_cpu.cpp - see include/strata/kernels/cpu/tq_cpu.hpp: the state table, the scalar reference
-// kernel, the activation unpacking and the run-time ISA choice.  Compiled for the baseline x86-64 (no AVX), so
-// everything here runs on any CPU; the AVX2 / AVX-512 kernels are in their own translation units.
+// kernel, the activation unpacking and the run-time ISA choice.  Compiled for the baseline x86-64 (no AVX) or with
+// target SIMD flags (AVX2 / AVX-512BW + F16C for vectorized unpack_act); the AVX2 / AVX-512 row kernels are in their
+// own translation units.
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -13,13 +14,20 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <vector>
+
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
+#include <immintrin.h>
+#endif
 
 // The AVX2 / AVX-512 units (tq_avx2.cpp, tq_avx512.cpp) exist on x86-64 builds only; anything else (arm64: the Metal build)
 // runs the scalar kernel.
 #if defined(__x86_64__) || defined(_M_X64)
 #define STRATA_TQ_X86 1
+#endif
+
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
+#define STRATA_TQ_F16C 1
 #endif
 
 namespace strata::kernels::cpu {
@@ -48,9 +56,8 @@ void fill_table_computed() {
 int env_isa_cap() {
     const char* e = std::getenv("STRATA_TQ_ISA");
     if (e == nullptr || *e == 0) return 2;
-    const std::string v(e);
-    if (v == "scalar") return 0;
-    if (v == "avx2") return 1;
+    if (std::strcmp(e, "scalar") == 0) return 0;
+    if (std::strcmp(e, "avx2") == 0) return 1;
     return 2;
 }
 
@@ -190,12 +197,56 @@ const char* tq_isa_name(TqIsa isa) {
 
 namespace tq_detail {
 
+namespace {
+
+inline float unpack_f16_scale(uint16_t h) {
+#if defined(STRATA_TQ_F16C)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+#else
+    return tq_half_to_float(h);
+#endif
+}
+
+inline void unpack_q8_block32(const uint8_t* qs, int16_t* dst) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs));
+    _mm512_storeu_si512(dst, _mm512_cvtepi8_epi16(q8));
+#elif defined(__AVX2__)
+    const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_cvtepi8_epi16(lo));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), _mm256_cvtepi8_epi16(hi));
+#else
+    const int8_t* q = reinterpret_cast<const int8_t*>(qs);
+    for (int j = 0; j < 32; ++j) dst[j] = q[j];
+#endif
+}
+
+}  // namespace
+
 void unpack_act(const void* q8_0, int n, TqAct& a) {
-    const uint8_t* p = (const uint8_t*) q8_0;
-    for (int b = 0; b < n / 32; ++b, p += 34) {   // block_q8_0: fp16 d, 32 x int8
-        a.d[b] = tq_half_to_float(tq_ld16(p));
-        const int8_t* q = (const int8_t*) (p + 2);
-        for (int j = 0; j < 32; ++j) a.q[32 * b + j] = q[j];
+    const uint8_t* p = static_cast<const uint8_t*>(q8_0);
+    const int nb = n / 32;
+    int b = 0;
+#if defined(STRATA_TQ_F16C)
+    // Process 4 Q8_0 blocks per iteration: single F16C vcvtph2ps for 4 fp16 scales + 4x SIMD int8->int16 widening.
+    for (; b + 4 <= nb; b += 4, p += 136) {
+        const __m128i h4 = _mm_setr_epi16(
+            static_cast<short>(tq_ld16(p)),
+            static_cast<short>(tq_ld16(p + 34)),
+            static_cast<short>(tq_ld16(p + 68)),
+            static_cast<short>(tq_ld16(p + 102)),
+            0, 0, 0, 0);
+        _mm_storeu_ps(a.d + b, _mm_cvtph_ps(h4));
+        unpack_q8_block32(p + 2, a.q + 32 * b);
+        unpack_q8_block32(p + 36, a.q + 32 * (b + 1));
+        unpack_q8_block32(p + 70, a.q + 32 * (b + 2));
+        unpack_q8_block32(p + 104, a.q + 32 * (b + 3));
+    }
+#endif
+    for (; b < nb; ++b, p += 34) {   // block_q8_0: fp16 d, 32 x int8
+        a.d[b] = unpack_f16_scale(tq_ld16(p));
+        unpack_q8_block32(p + 2, a.q + 32 * b);
     }
 }
 
