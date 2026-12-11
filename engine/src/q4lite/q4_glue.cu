@@ -29,25 +29,76 @@ inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-template <typename T>
-__device__ __forceinline__ T w32_shfl_xor(T v, int lane_mask) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, lane_mask, 32);
+#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_GLUE_DPP_W32 1
 #else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
+#define STRATA_Q4_GLUE_DPP_W32 0
+#endif
+
+template <int M>
+__device__ __forceinline__ float w32_shfl_xor_f32(float v) {
+#if STRATA_Q4_GLUE_DPP_W32
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+#endif
+}
+
+template <int M>
+__device__ __forceinline__ int w32_shfl_xor_i32(int v) {
+#if STRATA_Q4_GLUE_DPP_W32
+    if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | M, 0xF, 0xF, false);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
 }
 
 __device__ __forceinline__ float w32_reduce_sum(float v) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v += w32_shfl_xor(v, off);
+    v += w32_shfl_xor_f32<16>(v);
+    v += w32_shfl_xor_f32<8>(v);
+    v += w32_shfl_xor_f32<4>(v);
+    v += w32_shfl_xor_f32<2>(v);
+    v += w32_shfl_xor_f32<1>(v);
     return v;
 }
 
 __device__ __forceinline__ float w32_reduce_max(float v) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v = fmaxf(v, w32_shfl_xor(v, off));
+    v = fmaxf(v, w32_shfl_xor_f32<16>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<8>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<4>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<1>(v));
     return v;
+}
+
+template <int M>
+__device__ __forceinline__ void w32_argmax_step(float& mv, int& mi) {
+    const float ov = w32_shfl_xor_f32<M>(mv);
+    const int oi = w32_shfl_xor_i32<M>(mi);
+    if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+}
+
+__device__ __forceinline__ void w32_reduce_argmax(float& mv, int& mi) {
+    w32_argmax_step<16>(mv, mi);
+    w32_argmax_step<8>(mv, mi);
+    w32_argmax_step<4>(mv, mi);
+    w32_argmax_step<2>(mv, mi);
+    w32_argmax_step<1>(mv, mi);
+}
+
+__device__ __forceinline__ void w32_reduce_argmax8(float& mv, int& mi) {
+    w32_argmax_step<4>(mv, mi);
+    w32_argmax_step<2>(mv, mi);
+    w32_argmax_step<1>(mv, mi);
 }
 
 // Two-stage Wave32 block sum (blockDim.x <= 1024): eliminates per-thread serial LDS reduction loop
@@ -71,9 +122,8 @@ __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x));
 
 // block-wide sum of v over blockDim.x threads (<= 1024); every thread gets the result
 __device__ __forceinline__ float block_sum(float v, float* sh) {
-    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    v = w32_reduce_sum(v);
     const int w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-    __syncthreads();
     if ((threadIdx.x & 31) == 0) sh[w] = v;
     __syncthreads();
     float r = 0.0f;
@@ -228,41 +278,31 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int E, int t
     const int t = blockIdx.x, e = threadIdx.x;
     const float v = e < E ? logits[static_cast<size_t>(t) * E + e] : -INFINITY;
     // softmax
-    float m = v;
-    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    float m = w32_reduce_max(v);
     if ((e & 31) == 0) redv[e >> 5] = m;
     __syncthreads();
     m = -INFINITY;
     for (int i = 0; i < ((blockDim.x + 31) >> 5); ++i) m = fmaxf(m, redv[i]);
     __syncthreads();
     const float ex = e < E ? expf(v - m) : 0.0f;
-    float ssum = ex;
-    for (int off = 16; off >= 1; off >>= 1) ssum += __shfl_xor_sync(0xFFFFFFFFu, ssum, off);
+    float ssum = w32_reduce_sum(ex);
     if ((e & 31) == 0) redv[e >> 5] = ssum;
     __syncthreads();
     ssum = 0.0f;
     for (int i = 0; i < ((blockDim.x + 31) >> 5); ++i) ssum += redv[i];
-    __syncthreads();
     if (e < E) p[e] = ex / ssum;
     __syncthreads();
     float chosen_sum = 0.0f;
     float outv[16];
     for (int k = 0; k < top_k; ++k) {
-        float bv = e < E ? p[e] : -1.0f;
-        int bi = e;
-        float mv = bv;
-        int mi = bi;
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        float mv = e < E ? p[e] : -1.0f;
+        int mi = e;
+        w32_reduce_argmax(mv, mi);
         if ((e & 31) == 0) { redv[e >> 5] = mv; redi[e >> 5] = mi; }
         __syncthreads();
         mv = -2.0f; mi = 0x7fffffff;
         for (int i = 0; i < ((blockDim.x + 31) >> 5); ++i)
             if (redv[i] > mv || (redv[i] == mv && redi[i] < mi)) { mv = redv[i]; mi = redi[i]; }
-        __syncthreads();
         if (e == 0) { idx[t * top_k + k] = mi; outv[k] = mv; }
         if (e == mi) p[e] = -1.0f;
         chosen_sum += mv;
@@ -321,24 +361,14 @@ __global__ void __launch_bounds__(MAX_THR) route_topk_w32_kernel(const float* __
     for (int k = 0; k < top_k; ++k) {
         float mv = e < E ? p[e] : -1.0f;
         int mi = e;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) {
-            const float ov = w32_shfl_xor(mv, off);
-            const int oi = w32_shfl_xor(mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
+        w32_reduce_argmax(mv, mi);
         if (nw > 1) {
             if (lane == 0) { redv[warp] = mv; redi[warp] = mi; }
             __syncthreads();
             if (e < 32) {
                 float wv = e < nw ? redv[e] : -2.0f;
                 int wi = e < nw ? redi[e] : 0x7fffffff;
-#pragma unroll
-                for (int off = 16; off >= 1; off >>= 1) {
-                    const float ov = w32_shfl_xor(wv, off);
-                    const int oi = w32_shfl_xor(wi, off);
-                    if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
-                }
+                w32_reduce_argmax(wv, wi);
                 if (e == 0) { redv[0] = wv; redi[0] = wi; }
             }
             __syncthreads();
@@ -668,12 +698,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par(const float* __restrict_
     int bi = 0;
     for (int i = lo + threadIdx.x; i < hi; i += kArgThr)
         if (r[i] > bv) { bv = r[i]; bi = i; }
-#pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
-        const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
-        arg_better(bv, bi, ov, oi);
-    }
+    w32_reduce_argmax(bv, bi);
     __shared__ float sv[kArgThr / 32];
     __shared__ int si[kArgThr / 32];
     __shared__ bool last;
@@ -695,12 +720,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par(const float* __restrict_
         float v = -3.402823466e38f;
         int i = 0;
         for (int k = threadIdx.x; k < nb; k += 32) arg_better(v, i, ((volatile const float*)g_arg_v)[sl * kArgNb + k], ((volatile const int*)g_arg_i)[sl * kArgNb + k]);
-#pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
-            const int oi = __shfl_xor_sync(0xFFFFFFFFu, i, o);
-            arg_better(v, i, ov, oi);
-        }
+        w32_reduce_argmax(v, i);
         if (threadIdx.x == 0) {
             out[row] = i;
             g_arg_ctr[sl] = 0;
@@ -724,12 +744,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par_w32(const float* __restr
         if (v.z > bv) { bv = v.z; bi = base + 2; }
         if (v.w > bv) { bv = v.w; bi = base + 3; }
     }
-#pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) {
-        const float ov = w32_shfl_xor(bv, o);
-        const int oi = w32_shfl_xor(bi, o);
-        arg_better(bv, bi, ov, oi);
-    }
+    w32_reduce_argmax(bv, bi);
     __shared__ float sv[kArgThr / 32];
     __shared__ int si[kArgThr / 32];
     __shared__ bool last;
@@ -738,12 +753,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par_w32(const float* __restr
     if (threadIdx.x < 32) {
         float v = threadIdx.x < (kArgThr / 32) ? sv[threadIdx.x] : -3.402823466e38f;
         int i = threadIdx.x < (kArgThr / 32) ? si[threadIdx.x] : 0;
-#pragma unroll
-        for (int o = 4; o >= 1; o >>= 1) {
-            const float ov = w32_shfl_xor(v, o);
-            const int oi = w32_shfl_xor(i, o);
-            arg_better(v, i, ov, oi);
-        }
+        w32_reduce_argmax8(v, i);
         if (threadIdx.x == 0) {
             g_arg_v[sl * kArgNb + b] = v;
             g_arg_i[sl * kArgNb + b] = i;
@@ -758,12 +768,7 @@ __global__ void __launch_bounds__(kArgThr) k_argmax_par_w32(const float* __restr
         float v = -3.402823466e38f;
         int i = 0;
         for (int k = threadIdx.x; k < nb; k += 32) arg_better(v, i, ((volatile const float*)g_arg_v)[sl * kArgNb + k], ((volatile const int*)g_arg_i)[sl * kArgNb + k]);
-#pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) {
-            const float ov = w32_shfl_xor(v, o);
-            const int oi = w32_shfl_xor(i, o);
-            arg_better(v, i, ov, oi);
-        }
+        w32_reduce_argmax(v, i);
         if (threadIdx.x == 0) {
             out[row] = i;
             g_arg_ctr[sl] = 0;
