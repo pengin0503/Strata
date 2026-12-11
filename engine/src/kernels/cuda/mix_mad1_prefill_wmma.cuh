@@ -2,27 +2,6 @@
 // Split part of mix_mad1_gfx1101.cu: prefill MoE WMMA, BM64 template split, GPU router plan, and LoRA kernels.
 namespace strata::kernels {
 
-void mix_mad1_moe_prefill_tasks_f32(
-    const Mix1ExpertDesc* d_table,
-    const Mix1PrefillTask* d_tasks,
-    int n_tasks,
-    const float* d_in,
-    float* d_out,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream) {
-    if (n_tasks <= 0) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
-    hipLaunchKernelGGL(
-        moe_prefill_tasks_kernel,
-        dim3(static_cast<unsigned>(N_out / 8), static_cast<unsigned>(n_tasks)),
-        dim3(128),
-        0, s,
-        d_table, d_tasks, d_in, d_out, N_out, K, mad_a, mad_b);
-}
-
 void mix_moe_swiglu_fwht128_batch_f32(const float* d_gu, float* d_h_rot, int count, int n_ff, void* stream) {
     if (count <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
@@ -195,12 +174,8 @@ mix_lm_head_lora_stage1_f16_kernel(
     for (int d = tid; d < D; d += 256) {
         sum = fmaf(__half2float(__ushort_as_half(a_row[d])), x_row[d], sum);
     }
-    // Wave32 reduction
-    sum += __shfl_xor(sum, 16, 32);
-    sum += __shfl_xor(sum, 8, 32);
-    sum += __shfl_xor(sum, 4, 32);
-    sum += __shfl_xor(sum, 2, 32);
-    sum += __shfl_xor(sum, 1, 32);
+    // Wave32 DPP reduction
+    sum = wave32_sum_dpp(sum);
     __shared__ float s_wave[8];
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -408,11 +383,7 @@ mix_bf16_gemm_small_n_kernel(
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(wb.y & 0xFFFFu)), xv.z, sum);
         sum = fmaf(bf16_to_f32(static_cast<uint16_t>(wb.y >> 16)), xv.w, sum);
     }
-    sum += __shfl_xor(sum, 16, 32);
-    sum += __shfl_xor(sum, 8, 32);
-    sum += __shfl_xor(sum, 4, 32);
-    sum += __shfl_xor(sum, 2, 32);
-    sum += __shfl_xor(sum, 1, 32);
+    sum = wave32_sum_dpp(sum);
     __shared__ float s_w[8];
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -477,7 +448,7 @@ __device__ __forceinline__ void dequant_mad1_run16_to_lds(
         s2 = ((s2 << B) | ((c4 >> (2 * B)) & kCodeMask)) & kStateMask;
         s3 = ((s3 << B) | ((c4 >> (3 * B)) & kCodeMask)) & kStateMask;
 
-        const int dst_col = SWIZZLE ? ((lane * 4) ^ ((r & 7) << 4)) : (lane * 4);
+        const int dst_col = SWIZZLE ? ((lane * 4) ^ ((r & 7) << 3)) : (lane * 4);
         reinterpret_cast<uint2*>(&sW_wave[r][dst_col])[0] = make_uint2(
             f32x2_to_f16x2(mad1_decode_q(s0, mad_a, mad_b), mad1_decode_q(s1, mad_a, mad_b)),
             f32x2_to_f16x2(mad1_decode_q(s2, mad_a, mad_b), mad1_decode_q(s3, mad_a, mad_b)));
@@ -571,7 +542,7 @@ mix_mad1_moe_prefill_wmma_kernel(
             }
         }
 #endif
-        __syncthreads();
+        if (blk_k + 1 < nkb) __syncthreads();
     }
 
     const int col = wave_row_base + sub;
@@ -703,7 +674,7 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
             }
         }
 #endif
-        __syncthreads();
+        if (blk_k + 1 < nkb) __syncthreads();
     }
 
     const int col = wave_row_base + sub;
