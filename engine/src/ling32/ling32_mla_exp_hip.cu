@@ -51,7 +51,35 @@ __device__ __forceinline__ wacc_t wzero() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------- weights: BF16 -> fp16 x 256
-__global__ void mla_exph_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
+__device__ __forceinline__ float wave_max16(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    return v;
+#else
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o, 16));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float wave_sum16(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 16);
+    return v;
+#endif
+}
+
+__global__ void __launch_bounds__(256) mla_exph_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float f = __uint_as_float(static_cast<uint32_t>(in[i]) << 16) * 256.0f;
@@ -61,7 +89,7 @@ __global__ void mla_exph_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* _
 
 // ---------------------------------------------------------------------------------------------------------------- split the queries once per chunk
 // q [N][H][192] fp32 -> Qhi / Qlo [N][H][192] fp16.  grid N * H, 192 threads.
-__global__ void mla_exph_qsplit_kernel(const float* __restrict__ q, __half* __restrict__ Qhi, __half* __restrict__ Qlo) {
+__global__ void __launch_bounds__(kQK) mla_exph_qsplit_kernel(const float* __restrict__ q, __half* __restrict__ Qhi, __half* __restrict__ Qlo) {
     const size_t o = static_cast<size_t>(blockIdx.x) * kQK + threadIdx.x;
     __half hi, lo;
     split1(q[o], hi, lo);
@@ -86,7 +114,7 @@ __global__ void __launch_bounds__(256) mla_exph_proj_kernel(const void* __restri
 #pragma unroll
         for (int n = 0; n < 4; ++n) { accA[m][n] = wzero(); accX[m][n] = wzero(); }
     for (int kc = 0; kc < kR / 64; ++kc) {
-        __syncthreads();
+        if (kc > 0) __syncthreads();
         if (cfmt == 3) {   // the f16x2 cache already holds the hi / lo planes of the rows: row = [hi[W] | lo[W]] halves, W = lat_stride / 2 = 576
             const __half* cache = static_cast<const __half*>(cache_v);
             for (int u = tid; u < kPBM * 16; u += 256) {   // 64 keys x 64 values (4 per thread, 8 bytes per plane)
@@ -162,7 +190,7 @@ __global__ void __launch_bounds__(256) mla_exph_proj_kernel(const void* __restri
 }
 
 // the rope part of the keys: k_pe (shared by all heads) split into the planes at columns 128..191; keys beyond nvalid are zero.  grid (S / 32, H), 256 threads
-__global__ void mla_exph_rope_kernel(const void* __restrict__ cache_v, int lat_stride, int cfmt, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
+__global__ void __launch_bounds__(256) mla_exph_rope_kernel(const void* __restrict__ cache_v, int lat_stride, int cfmt, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
     const int h = blockIdx.y, key = blockIdx.x * 32 + (threadIdx.x >> 3), jp = threadIdx.x & 7;
     const size_t o = (static_cast<size_t>(h) * S + key) * kQK + kNope + jp * 8;
     if (cfmt == 3) {   // planes straight from the cache: k_pe values are at columns kR .. kR + 63 of each plane
@@ -246,7 +274,7 @@ __global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half
     const __half* qlp = Qlo + (static_cast<size_t>(tq) * H + h) * kQK;
 
     for (int j = 0; j < ntiles; ++j) {
-        __syncthreads();   // the previous tile is consumed
+        if (j > 0) __syncthreads();   // the previous tile is consumed
         {   // K tile: 32 rows x 24 chunks of 8 halves, hi and lo
             const size_t kbase = (static_cast<size_t>(h) * S + kBK * j) * kQK;
             for (int u = tid; u < kBK * 24; u += 32 * kWarps) {
@@ -294,8 +322,7 @@ __global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half
                 s[nt] = vis ? (c1[nt][i] + cx[nt][i] * kInv2048) * scale : neg_inf;
                 mx = fmaxf(mx, s[nt]);
             }
-#pragma unroll
-            for (int o = 8; o >= 1; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o, 16));
+            mx = wave_max16(mx);
             const float mn = fmaxf(m_i[i], mx);
             const float cr = (mn == neg_inf) ? 1.0f : ((m_i[i] == neg_inf) ? 0.0f : expf(m_i[i] - mn));
             float ps = 0.0f;
@@ -304,8 +331,7 @@ __global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half
                 p[nt][i] = (mn == neg_inf || s[nt] == neg_inf) ? 0.0f : expf(s[nt] - mn);
                 ps += p[nt][i];
             }
-#pragma unroll
-            for (int o = 8; o >= 1; o >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o, 16);
+            ps = wave_sum16(ps);
             l_i[i] = l_i[i] * cr + ps;
             m_i[i] = mn;
             corr[i] = cr;
@@ -363,7 +389,7 @@ __global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half
 }
 
 // out[t][h][v] = O / l * sigmoid(gate[t][h]).  grid (N, H), 128 threads
-__global__ void mla_exph_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
+__global__ void __launch_bounds__(kVD) mla_exph_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
     const size_t th = static_cast<size_t>(blockIdx.x) * H + blockIdx.y;
     const float l = ML[th * 2 + 1];
     const float mult = l > 0.0f ? 1.0f / l : 0.0f;
