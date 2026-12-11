@@ -27,8 +27,8 @@ export const looksLikePowerShell = command => POWERSHELL_LOOKS.test(String(comma
 let powershellFound;
 /** pwsh when it is installed (PowerShell 7), else the Windows PowerShell every Windows has. */
 function powershellExe(platform) {
+  if (platform !== 'win32') return 'pwsh';
   if (powershellFound) return powershellFound;
-  if (platform !== 'win32') return (powershellFound = 'pwsh');
   try { if (spawnSync('where', ['pwsh'], { windowsHide: true, timeout: 5000 }).status === 0) return (powershellFound = 'pwsh'); } catch { /* none */ }
   return (powershellFound = 'powershell.exe');
 }
@@ -75,8 +75,9 @@ function endTree(child) {
  * @param {{command: string, input?: string, cwd?: string, callCwd?: string, shell?: string, timeoutSec?: number, platform?: string}} job
  * @returns {Promise<{ok: boolean, text: string}>}
  */
-export function runCommand({ command, input = '', cwd, callCwd, shell = 'auto', timeoutSec, platform = process.platform }) {
+export function runCommand({ command, input = '', cwd, callCwd, shell = 'auto', timeoutSec, platform = process.platform, signal }) {
   return new Promise(resolve => {
+    if (signal?.aborted) return resolve({ ok: false, text: 'The command was stopped.' });
     const where = resolveCwd(callCwd, cwd);
     if (where.error) return resolve({ ok: false, text: where.error });
     const plan = planShell(command, { shell, platform });
@@ -85,15 +86,19 @@ export function runCommand({ command, input = '', cwd, callCwd, shell = 'auto', 
     try {
       child = spawn(plan.file, plan.args, { shell: plan.shell, windowsHide: true, detached: ownGroup(), cwd: where.cwd, env: { ...process.env, STRATA_INPUT: String(input ?? '') }, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) { return resolve({ ok: false, text: `The command could not start in ${plan.name}: ${e.message}` }); }
-    let text = '', cut = false, timedOut = false;
+    let text = '', cut = false, timedOut = false, aborted = false, settled = false;
     const take = chunk => { if (text.length < OUT_MAX + 1) text += chunk.toString(); else cut = true; };
     child.stdout.on('data', take); child.stderr.on('data', take);
     const timer = setTimeout(() => { timedOut = true; endTree(child); }, limit * 1000);
-    child.on('error', e => { clearTimeout(timer); resolve({ ok: false, text: `The command could not start in ${plan.name}: ${e.message}` }); });
+    const onAbort = () => { aborted = true; endTree(child); };
+    const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.on('error', e => { if (settled) return; settled = true; cleanup(); resolve({ ok: false, text: `The command could not start in ${plan.name}: ${e.message}` }); });
     child.on('close', code => {
-      clearTimeout(timer);
+      if (settled) return; settled = true; cleanup();
       if (text.length > OUT_MAX) { cut = true; text = text.slice(0, OUT_MAX); }
       const out = text.trim() + (cut ? `\n\n(The output was cut after ${OUT_MAX.toLocaleString('en-US')} characters.)` : '');
+      if (aborted) return resolve({ ok: false, text: `The command was stopped.${out ? '\n' + out : ''}` });
       if (timedOut) return resolve({ ok: false, text: `The command was stopped after ${limit} seconds.${out ? '\n' + out : ''}` });
       resolve({ ok: code === 0, text: out || (code === 0 ? 'The command finished without any error. It printed nothing.' : `The command failed (exit code ${code}) and printed nothing.`) });
     });

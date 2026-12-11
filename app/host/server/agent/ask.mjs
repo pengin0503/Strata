@@ -102,21 +102,22 @@ function shellAsk(command) {
 
 /** @param {string} name tool name @param {object} args @param {string|null} [described] the model's own one-line description */
 export function askFor(name, args = {}, described = null) {
-  const path = args.file_path ?? args.path ?? args.filePath ?? '';
+  const a = args && typeof args === 'object' ? args : {};
+  const path = a.file_path ?? a.path ?? a.filePath ?? '';
   switch (name) {
     case 'write': return { id: 'create-file', params: [baseName(path) || 'a file'], why: 'replaces-if-exists', detail: clip(path, 160) };
     case 'edit': return { id: 'change-file', params: [baseName(path) || 'a file'], detail: clip(path, 160) };
     case 'pwsh': case 'bash': {
-      const ask = shellAsk(args.command);
+      const ask = shellAsk(a.command);
       // A command nothing above could read: the model's own one-line description is better than "Run a command" alone.
       if (ask.id === 'run-command' && described) return { ...ask, detail: clip(described, 140) };
       return ask;
     }
     case 'job_kill': return { id: 'stop-task', params: [] };
     case 'web_fetch': {
-      let host = String(args.url ?? '');
+      let host = String(a.url ?? '');
       try { host = new URL(host).hostname; } catch { /* keep the text */ }
-      return { id: 'open-page', params: [clip(host, 80)], detail: clip(args.url, 160) };
+      return { id: 'open-page', params: [clip(host, 80)], detail: clip(a.url, 160) };
     }
     default:
       if (String(name).startsWith('mcp__')) return { id: 'use-tool', params: [String(name).split('__').slice(1).join(' / ')], why: 'use-tool-why' };

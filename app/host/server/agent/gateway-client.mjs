@@ -121,7 +121,9 @@ export class GatewayClient {
     if (this.#wsReady) return this.#wsReady;
     this.#wsReady = new Promise((resolve, reject) => {
       const url = `${this.#base.replace(/^http/, 'ws')}/api/remote.mux`;
-      const ws = new WebSocket(url, { headers: { cookie: this.#cookie } });
+      let ws;
+      try { ws = new WebSocket(url, { headers: { cookie: this.#cookie } }); }
+      catch (e) { this.#wsReady = null; reject(new GatewayError(`the agent socket could not open: ${e?.message ?? e}`, { code: 'gateway/socket' })); return; }
       this.#ws = ws;
       ws.onopen = () => { this.#wsReady = null; this.#onState('open'); resolve(); };
       ws.onmessage = e => this.#onMessage(String(e.data));
@@ -135,11 +137,14 @@ export class GatewayClient {
         if (this.#closed) return;
         // Streams are re-opened by a new socket; a dropped socket must not strand a follower.
         clearTimeout(this.#reconnectTimer);
-        if (this.#streams.size) this.#reconnectTimer = setTimeout(() => {
-          this.#ensureSocket().then(() => { for (const s of this.#streams.values()) this.#sendOpen(s); }).catch(() => {
-            for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
-          });
-        }, 500);
+        if (this.#streams.size) {
+          this.#reconnectTimer = setTimeout(() => {
+            this.#ensureSocket().then(() => { for (const s of this.#streams.values()) this.#sendOpen(s); }).catch(() => {
+              for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
+            });
+          }, 500);
+          this.#reconnectTimer.unref?.();
+        }
       };
     });
     return this.#wsReady;
@@ -153,6 +158,7 @@ export class GatewayClient {
 
   #onMessage(text) {
     let m; try { m = JSON.parse(text); } catch { return; }
+    if (!m || typeof m !== 'object') return;
     const s = this.#streams.get(m.streamId);
     if (!s) return;
     if (m.type === 'item') s.onItem?.(m.value);

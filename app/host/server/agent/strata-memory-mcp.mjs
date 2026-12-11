@@ -119,7 +119,7 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
     if (!trimmed) return;
     let req;
     try { req = JSON.parse(trimmed); } catch { return; }
-    if (req.id === undefined || req.id === null) return;
+    if (!req || typeof req !== 'object' || req.id === undefined || req.id === null) return;
 
     try {
       if (req.method === 'initialize') {
@@ -176,4 +176,5 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
       write({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: String(err?.message ?? err) } });
     }
   });
+  rl.on('close', () => process.exit(0));
 }

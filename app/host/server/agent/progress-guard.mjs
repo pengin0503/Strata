@@ -100,7 +100,7 @@ export class ProgressGuard {
   }
 
   observeStream(frame) {
-    if (frame.type !== 'chunk' || frame.chunk?.type !== 'reasoning-delta' || !frame.chunk.text) return null;
+    if (!frame || frame.type !== 'chunk' || frame.chunk?.type !== 'reasoning-delta' || !frame.chunk.text) return null;
     if (frame.attemptId !== this.attempt) {
       this.attempt = frame.attemptId;
       this.thinking = '';
@@ -120,6 +120,7 @@ export class ProgressGuard {
   }
 
   observe(event) {
+    if (!event || typeof event !== 'object') return null;
     const data = event.data ?? {};
     switch (event.type) {
       case 'tool/call':
