@@ -108,11 +108,21 @@ struct MixMtpDrafter {
     bool ref_nohead_warmed[kMaxN + 1] = {};
     int *d_ridx = nullptr, *d_arg = nullptr;
 
-    // Optional shared GPU lm_head LoRA (non-owning d_lora_A / d_lora_B, owning d_lora_B_fr / d_lora_z)
+    // Optional shared GPU lm_head LoRAs (non-owning A / B, owning lm_head_lora_B_fr / d_lora_z)
+    struct LmHeadLoraRef {
+        const uint16_t* A = nullptr;
+        const uint16_t* B = nullptr;
+        int rank = 0;
+        float scale = 0.0f;
+    };
+    std::vector<LmHeadLoraRef> lm_head_loras;
+    std::vector<uint16_t*> lm_head_lora_B_fr;
+    size_t lora_B_fr_bytes = 0;
     const uint16_t* d_lora_A = nullptr;
     const uint16_t* d_lora_B = nullptr;
     uint16_t* d_lora_B_fr = nullptr;
     float* d_lora_z = nullptr;
+    int lora_z_cap = 0;
     int lora_rank = 0;
     float lora_eff_scale = 0.0f;
 
@@ -445,22 +455,58 @@ struct MixMtpDrafter {
         return true;
     }
 
-    void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
-        if (!d_A || !d_B || rank <= 0 || rank > 64 || eff_scale == 0.0f) return;
+    void add_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
+        if (!d_A || !d_B || rank <= 0 || eff_scale == 0.0f) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
-        d_lora_A = d_A;
-        d_lora_B = d_B;
-        lora_rank = rank;
-        lora_eff_scale = eff_scale;
-        check(hipMalloc(&d_lora_z, static_cast<size_t>(rank) * sizeof(float)), "mtp d_lora_z");
+
+        int max_rank = rank;
+        for (const auto& lp : lm_head_loras) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
+        }
+        const int need_cap = std::max(64, max_rank);
+        if (!d_lora_z || need_cap > lora_z_cap) {
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            check(hipMalloc(&d_lora_z, static_cast<size_t>(need_cap) * sizeof(float)), "mtp d_lora_z");
+            lora_z_cap = need_cap;
+        }
+
+        uint16_t* b_fr = nullptr;
         if (use_frspec_48k && d_fr_ids && frspec_rows > 0) {
             const size_t b_fr_bytes = static_cast<size_t>(frspec_rows) * static_cast<size_t>(rank) * sizeof(uint16_t);
-            check(hipMalloc(&d_lora_B_fr, b_fr_bytes), "mtp d_lora_B_fr");
-            strata::kernels::mix_gather_f16_rows_f32(d_B, d_fr_ids, d_lora_B_fr, frspec_rows, rank, stream);
+            check(hipMalloc(&b_fr, b_fr_bytes), "mtp d_lora_B_fr");
+            strata::kernels::mix_gather_f16_rows_f32(d_B, d_fr_ids, b_fr, frspec_rows, rank, stream);
             q4_lm_bytes += b_fr_bytes;
+            lora_B_fr_bytes += b_fr_bytes;
             check(hipStreamSynchronize(stream), "mtp lora gather sync");
         }
+
+        lm_head_loras.push_back(LmHeadLoraRef{d_A, d_B, rank, eff_scale});
+        lm_head_lora_B_fr.push_back(b_fr);
+
+        if (lm_head_loras.size() == 1) {
+            d_lora_A = d_A;
+            d_lora_B = d_B;
+            d_lora_B_fr = b_fr;
+            lora_rank = rank;
+            lora_eff_scale = eff_scale;
+        }
+    }
+
+    void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
+        for (uint16_t* p : lm_head_lora_B_fr) {
+            if (p) (void)hipFree(p);
+        }
+        lm_head_lora_B_fr.clear();
+        q4_lm_bytes -= lora_B_fr_bytes;
+        lora_B_fr_bytes = 0;
+        lm_head_loras.clear();
+        d_lora_A = nullptr;
+        d_lora_B = nullptr;
+        d_lora_B_fr = nullptr;
+        lora_rank = 0;
+        lora_eff_scale = 0.0f;
+        add_lora(d_A, d_B, rank, eff_scale);
     }
 
     void hc_read(const HcBf16& hw, const float* R, int n) {
@@ -544,24 +590,35 @@ struct MixMtpDrafter {
             const auto& head = target->lm_head();
             if (use_frspec_48k && d_lm_q4 && d_fr_ids) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, frspec_rows, head.K, stream);
-                if (d_lora_A && d_lora_B_fr && lora_rank > 0) {
-                    strata::kernels::mix_lm_head_lora_add_f16_f32(
-                        d_lora_A, d_lora_B_fr, d_x, d_lora_z, d_lg, 1, frspec_rows, lora_rank, head.K, lora_eff_scale, stream);
+                if (!lm_head_loras.empty() && d_lora_z) {
+                    for (size_t i = 0; i < lm_head_loras.size(); ++i) {
+                        const auto& lp = lm_head_loras[i];
+                        const uint16_t* b_fr = (i < lm_head_lora_B_fr.size()) ? lm_head_lora_B_fr[i] : nullptr;
+                        if (!lp.A || !lp.B || !b_fr || lp.rank <= 0 || lp.scale == 0.0f) continue;
+                        strata::kernels::mix_lm_head_lora_add_f16_f32(
+                            lp.A, b_fr, d_x, d_lora_z, d_lg, 1, frspec_rows, lp.rank, head.K, lp.scale, stream);
+                    }
                 }
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, frspec_rows, d_arg, 16, stream);
                 strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, stream);
             } else if (use_q4_lmhead && d_lm_q4) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
-                if (d_lora_A && d_lora_B && lora_rank > 0) {
-                    strata::kernels::mix_lm_head_lora_add_f16_f32(
-                        d_lora_A, d_lora_B, d_x, d_lora_z, d_lg, 1, head.N, lora_rank, head.K, lora_eff_scale, stream);
+                if (!lm_head_loras.empty() && d_lora_z) {
+                    for (const auto& lp : lm_head_loras) {
+                        if (!lp.A || !lp.B || lp.rank <= 0 || lp.scale == 0.0f) continue;
+                        strata::kernels::mix_lm_head_lora_add_f16_f32(
+                            lp.A, lp.B, d_x, d_lora_z, d_lg, 1, head.N, lp.rank, head.K, lp.scale, stream);
+                    }
                 }
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             } else {
                 strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
-                if (d_lora_A && d_lora_B && lora_rank > 0) {
-                    strata::kernels::mix_lm_head_lora_add_f16_f32(
-                        d_lora_A, d_lora_B, d_x, d_lora_z, d_lg, 1, head.N, lora_rank, head.K, lora_eff_scale, stream);
+                if (!lm_head_loras.empty() && d_lora_z) {
+                    for (const auto& lp : lm_head_loras) {
+                        if (!lp.A || !lp.B || lp.rank <= 0 || lp.scale == 0.0f) continue;
+                        strata::kernels::mix_lm_head_lora_add_f16_f32(
+                            lp.A, lp.B, d_x, d_lora_z, d_lg, 1, head.N, lp.rank, head.K, lp.scale, stream);
+                    }
                 }
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             }
@@ -657,7 +714,12 @@ struct MixMtpDrafter {
             if (ref_nohead_graph[i]) (void)hipGraphExecDestroy(ref_nohead_graph[i]);
         }
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
-        freep(d_lora_B_fr); freep(d_lora_z);
+        for (uint16_t* p : lm_head_lora_B_fr) {
+            if (p) (void)hipFree(p);
+        }
+        lm_head_lora_B_fr.clear();
+        d_lora_B_fr = nullptr;
+        freep(d_lora_z);
         freep(d_fr_ids); freep(d_lm_q4); freep(d_lm_s4);
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);

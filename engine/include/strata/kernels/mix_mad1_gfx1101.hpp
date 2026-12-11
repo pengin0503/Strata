@@ -619,6 +619,43 @@ void mix_moe_lora_down_r2_add_f16_f32(
     float scale,
     void* stream);
 
+/// Paired GPU FP16 dense LoRA add sharing a single A projection (handles arbitrary rank R, T <= 5 fast-path):
+///   z[t, r]    = dot(A_f16[r, :], x[t, :])          (computed ONCE)
+///   out1[t, n] += scale1 * dot(B1_f16[n, :], z[t, :])
+///   out2[t, n] += scale2 * dot(B2_f16[n, :], z[t, :])
+void mix_dense_lora_pair_shared_a_add_f16_f32(
+    const uint16_t* d_A_f16,
+    const uint16_t* d_B1_f16,
+    const uint16_t* d_B2_f16,
+    const float* d_x,
+    float* d_z,
+    float* d_out1,
+    float* d_out2,
+    int T,
+    int N1_out,
+    int N2_out,
+    int R,
+    int K_in,
+    float scale1,
+    float scale2,
+    void* stream);
+
+/// General-rank (1 <= R <= 64) fused MoE GPU FP16 LoRA down add directly into d_down_tmp[T * top_k, D]:
+/// Supports both dedup decode and prefill layouts; fast-paths R == 2 to mix_moe_lora_down_r2_add_f16_f32.
+void mix_moe_lora_down_general_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    void* stream);
+
 /// Fused HC RMSNorm writing both FP32 (for hc_mix/inject) and FP16 (for hc.down WMMA) in one pass.
 void mix_hc_norm_f32_f16(
     const float* d_h,
