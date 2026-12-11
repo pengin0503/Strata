@@ -20,11 +20,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 
 #include "strata/core/emulate.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
@@ -146,7 +148,20 @@ __device__ __forceinline__ uint8_t pack_e2m1x2(float v_lo, float v_hi) {
 }
 #endif
 
-__global__ void quant_act_fp4_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
+template <int O>
+__device__ __forceinline__ float warp_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+__global__ void __launch_bounds__(256) quant_act_fp4_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
 #if defined(STRATA_FP4_TC_DEV)
     const int lane = threadIdx.x & 31;
     const int sub = lane >> 3;
@@ -161,11 +176,12 @@ __global__ void quant_act_fp4_kernel(const float* __restrict__ x, int64_t nblk, 
         const float v1 = isfinite(r1) ? r1 : 0.0f;
 
         float am_sub = fmaxf(fabsf(v0), fabsf(v1));
-#pragma unroll
-        for (int o = 1; o < 8; o <<= 1) am_sub = fmaxf(am_sub, __shfl_xor_sync(0xffffffffu, am_sub, o));
+        am_sub = fmaxf(am_sub, warp_xor_f32<1>(am_sub));
+        am_sub = fmaxf(am_sub, warp_xor_f32<2>(am_sub));
+        am_sub = fmaxf(am_sub, warp_xor_f32<4>(am_sub));
 
-        float am_64 = fmaxf(am_sub, __shfl_xor_sync(0xffffffffu, am_sub, 8));
-        am_64 = fmaxf(am_64, __shfl_xor_sync(0xffffffffu, am_64, 16));
+        float am_64 = fmaxf(am_sub, warp_xor_f32<8>(am_sub));
+        am_64 = fmaxf(am_64, warp_xor_f32<16>(am_64));
 
         const float g_blk = (am_64 > 0.0f && isfinite(am_64)) ? (am_64 * (1.0f / (6.0f * 448.0f))) : 0.0f;
         float s_sub = 0.0f;
@@ -413,11 +429,12 @@ __global__ void __launch_bounds__(NT, 1) fp4_tc_kernel(Batch b, NativeGeom geo, 
                         }
                         float a0 = fmaxf(fabsf(h_val[n][c][0]), fabsf(h_val[n][c][1]));
                         float a1 = fmaxf(fabsf(h_val[n][c][2]), fabsf(h_val[n][c][3]));
-#pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) {
-                            a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-                            a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
-                        }
+                        a0 = fmaxf(a0, warp_xor_f32<4>(a0));
+                        a1 = fmaxf(a1, warp_xor_f32<4>(a1));
+                        a0 = fmaxf(a0, warp_xor_f32<8>(a0));
+                        a1 = fmaxf(a1, warp_xor_f32<8>(a1));
+                        a0 = fmaxf(a0, warp_xor_f32<16>(a0));
+                        a1 = fmaxf(a1, warp_xor_f32<16>(a1));
                         am_sub0[n][c] = a0;
                         am_sub1[n][c] = a1;
                         const int r = nb0 + 8 * n + 2 * tig + c;
@@ -497,14 +514,15 @@ struct DevState {
 const DevState& dev_state() {
     static std::mutex mu;
     static DevState per[32];
-    static bool done[32] = {};
+    static std::atomic<bool> done[32]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         static const DevState none{};
         return none;
     }
+    if (done[dev].load(std::memory_order_acquire)) return per[dev];
     std::lock_guard<std::mutex> lock(mu);
-    if (!done[dev]) {
+    if (!done[dev].load(std::memory_order_relaxed)) {
         DevState st;
         int major = 0, minor = 0, sms = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -532,7 +550,7 @@ const DevState& dev_state() {
             (void) cudaGetLastError();
         }
         per[dev] = st;
-        done[dev] = true;
+        done[dev].store(true, std::memory_order_release);
     }
     return per[dev];
 }
@@ -554,8 +572,13 @@ bool model_has_input_scale() { return g_model_has_input_scale; }
 bool wanted() {
     if (!available()) return false;
     bool degraded = false;
-    const Nvfp4PrefillPath p =
-        resolve_nvfp4_prefill_path(std::getenv("STRATA_PREFILL_NVFP4"), true, false, &degraded, g_model_has_input_scale);
+    struct EnvCache { bool set; std::string val; };
+    static const EnvCache env_nvfp4 = [] {
+        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
+        return EnvCache{v != nullptr, v ? std::string(v) : std::string()};
+    }();
+    const Nvfp4PrefillPath p = resolve_nvfp4_prefill_path(
+        env_nvfp4.set ? env_nvfp4.val.c_str() : nullptr, true, false, &degraded, g_model_has_input_scale);
     if (degraded && !g_model_has_input_scale) {
         static bool warned = false;
         if (!warned) {

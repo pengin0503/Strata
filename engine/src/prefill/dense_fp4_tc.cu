@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,19 @@ constexpr int A_STRIDE = 48;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (__CUDA_ARCH__ < 1300)
 #define STRATA_DENSE_FP4_DEV 1
 #endif
+
+template <int O>
+__device__ __forceinline__ float warp_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
 
 __device__ __forceinline__ uint32_t ld32_u(const uint8_t* p) {
     if (((uintptr_t) p & 1u) == 0u) {
@@ -120,11 +134,12 @@ __global__ void __launch_bounds__(256) quant_f16_to_nvfp4_kernel(const uint16_t*
         const float v1 = isfinite(r1) ? r1 : 0.0f;
 
         float am_sub = fmaxf(fabsf(v0), fabsf(v1));
-#pragma unroll
-        for (int o = 1; o < 8; o <<= 1) am_sub = fmaxf(am_sub, __shfl_xor_sync(0xffffffffu, am_sub, o));
+        am_sub = fmaxf(am_sub, warp_xor_f32<1>(am_sub));
+        am_sub = fmaxf(am_sub, warp_xor_f32<2>(am_sub));
+        am_sub = fmaxf(am_sub, warp_xor_f32<4>(am_sub));
 
-        float am_64 = fmaxf(am_sub, __shfl_xor_sync(0xffffffffu, am_sub, 8));
-        am_64 = fmaxf(am_64, __shfl_xor_sync(0xffffffffu, am_64, 16));
+        float am_64 = fmaxf(am_sub, warp_xor_f32<8>(am_sub));
+        am_64 = fmaxf(am_64, warp_xor_f32<16>(am_64));
 
         const float g_blk = (am_64 > 0.0f && isfinite(am_64)) ? (am_64 * (1.0f / (6.0f * 448.0f))) : 0.0f;
         float s_sub = 0.0f;
@@ -359,11 +374,12 @@ struct DevState {
 
 std::mutex g_mu;
 DevState g_dev[32];
-bool g_checked[32] = {};
+std::atomic<bool> g_checked[32]{};
 
 DevState& dev_state(int dev) {
+    if (g_checked[dev].load(std::memory_order_acquire)) return g_dev[dev];
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_checked[dev]) {
+    if (!g_checked[dev].load(std::memory_order_relaxed)) {
         DevState st;
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -383,7 +399,7 @@ DevState& dev_state(int dev) {
             (void) cudaGetLastError();
         }
         g_dev[dev] = st;
-        g_checked[dev] = true;
+        g_checked[dev].store(true, std::memory_order_release);
     }
     return g_dev[dev];
 }
