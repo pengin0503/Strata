@@ -67,13 +67,21 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rdna_mmvq requires Wave32 on RDNA3
 #endif
 
 __device__ __forceinline__ float wsum32(float v) {
-#define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
     v += STRATA_DPP6(v, 0x164);
     v += STRATA_DPP6(v, 0x168);
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
 #undef STRATA_DPP6
+#else
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+#endif
     return v;
 }
 
@@ -154,10 +162,9 @@ __device__ __forceinline__ uint4 ld128w(const uint8_t* p) {
 }
 
 __device__ __forceinline__ float wsum32_shfl(float v) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_DPP_DN(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#define STRATA_DPP_DN(val, c) __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), c, 0xf, 0xf, false))
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += STRATA_DPP_DN(v, 0x168);
     v += STRATA_DPP_DN(v, 0x164);
     v += STRATA_DPP_DN(v, 0x162);
@@ -617,31 +624,29 @@ __global__ void STRATA_MMVQ_LAUNCH_BOUNDS(128, 4) rdna_q80_wmma_t8_kernel(const 
 #endif
 }
 
-bool arch_is_rdna3_or_4() {
-    static std::atomic<int> ok[64]{};
+uint8_t query_arch_flags() {
+    static std::atomic<uint8_t> cache[64]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    int v = ok[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0u;
+    uint8_t flags = cache[dev].load(std::memory_order_relaxed);
+    if ((flags & 1u) == 0u) {
         cudaDeviceProp p{};
-        v = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-             (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
-        ok[dev].store(v, std::memory_order_relaxed);
+        flags = 1u;
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            if (gfx_arch_is_gfx11_wmma(p.gcnArchName)) flags |= 2u;
+            if (gfx_arch_is_gfx12(p.gcnArchName)) flags |= 4u;
+        }
+        cache[dev].store(flags, std::memory_order_relaxed);
     }
-    return v == 2;
+    return flags;
+}
+
+bool arch_is_rdna3_or_4() {
+    return (query_arch_flags() & 6u) != 0u;
 }
 
 bool arch_is_gfx11_wmma() {
-    static std::atomic<int> ok[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    int v = ok[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        cudaDeviceProp p{};
-        v = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is_gfx11_wmma(p.gcnArchName)) ? 2 : 1;
-        ok[dev].store(v, std::memory_order_relaxed);
-    }
-    return v == 2;
+    return (query_arch_flags() & 2u) != 0u;
 }
 
 bool rdna3_q6k_head_w32_enabled() {
