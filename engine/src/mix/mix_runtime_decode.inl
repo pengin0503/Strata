@@ -223,7 +223,7 @@
         enqueue_40l_commit_only(N);
     }
 
-    // Wave 18 (Muse #8 SPEC_PROB): run 40-layer forward + lm_head for N window tokens and D2H copy logits.
+    // Wave 18/19 (Muse #8 SPEC_PROB): run 40-layer forward + lm_head for N window tokens and D2H copy logits.
     void verify_logits_step(const int32_t* win_ids, int N, float* h_logits_out) {
         if (step_h2d_inflight) {
             check_hip(hipEventSynchronize(ev_step_h2d), "verify_logits wait step h2d");
@@ -232,10 +232,8 @@
         std::string err;
         for (int i = 0; i < N; ++i) {
             model.embed_row_f32(win_ids[i], h_embed_pinned + static_cast<size_t>(i) * kD);
-            h_win_ids_pinned[i] = win_ids[i];
         }
         check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, static_cast<size_t>(N) * kD * sizeof(float), hipMemcpyHostToDevice, stream), "verify_logits emb H2D");
-        check_hip(hipMemcpyAsync(d_win_ids, h_win_ids_pinned, static_cast<size_t>(N) * sizeof(int32_t), hipMemcpyHostToDevice, stream), "verify_logits ids H2D");
         if (has_ple) {
             int32_t tmp_ctx[2] = {ple_ctx[0], ple_ctx[1]};
             uint32_t rows[kMaxN * 16];
@@ -247,7 +245,24 @@
             check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, static_cast<size_t>(N) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "verify_logits ple H2D");
         }
         strata::q4lite::attn_win_set_pos(attn_shape, attn_win_dev, pos, N, stream);
-        enqueue_40l_verify_body(N);
+        if (use_graph) {
+            if (!verify_body_warmed[N]) {
+                enqueue_40l_verify_body(N);
+                verify_body_warmed[N] = true;
+            } else {
+                if (!verify_body_graph_exec[N]) {
+                    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "vbgraph begin");
+                    enqueue_40l_verify_body(N);
+                    hipGraph_t g = nullptr;
+                    check_hip(hipStreamEndCapture(stream, &g), "vbgraph end");
+                    check_hip(hipGraphInstantiate(&verify_body_graph_exec[N], g, nullptr, nullptr, 0), "vbgraph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check_hip(hipGraphLaunch(verify_body_graph_exec[N], stream), "vbgraph launch");
+            }
+        } else {
+            enqueue_40l_verify_body(N);
+        }
         check_hip(hipMemcpyAsync(h_logits_out, d_logits,
                                  static_cast<size_t>(N) * static_cast<size_t>(kV) * sizeof(float),
                                  hipMemcpyDeviceToHost, stream),
@@ -255,11 +270,28 @@
         check_hip(hipStreamSynchronize(stream), "verify_logits sync");
     }
 
-    // Wave 18 (Muse #8 SPEC_PROB): commit host-selected keep count across PLE + GDN + QSA layers.
+    // Wave 18/19 (Muse #8 SPEC_PROB): commit host-selected keep count across PLE + GDN + QSA layers.
     void commit_accepted(const int32_t* win_ids, int N, int keep) {
         *h_keep_pinned = keep;
         check_hip(hipMemcpyAsync(d_keep, h_keep_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream), "commit keep H2D");
-        enqueue_40l_commit_only(N);
+        if (use_graph) {
+            if (!commit_warmed[N]) {
+                enqueue_40l_commit_only(N);
+                commit_warmed[N] = true;
+            } else {
+                if (!commit_graph_exec[N]) {
+                    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "cgraph begin");
+                    enqueue_40l_commit_only(N);
+                    hipGraph_t g = nullptr;
+                    check_hip(hipStreamEndCapture(stream, &g), "cgraph end");
+                    check_hip(hipGraphInstantiate(&commit_graph_exec[N], g, nullptr, nullptr, 0), "cgraph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check_hip(hipGraphLaunch(commit_graph_exec[N], stream), "cgraph launch");
+            }
+        } else {
+            enqueue_40l_commit_only(N);
+        }
         for (int i = 0; i < keep; ++i) {
             ple_ctx[0] = ple_ctx[1];
             ple_ctx[1] = win_ids[i];
@@ -558,6 +590,50 @@
         check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
         check_hip(hipStreamSynchronize(stream), "step sync");
         return *h_argmax_pinned;
+    }
+
+    // Wave 19: Fused single-token decode + pinned logits D2H + single sync (non-spec sampling path).
+    void step_logits(int32_t token_id, float* h_logits_out) {
+        if (step_h2d_inflight) {
+            check_hip(hipEventSynchronize(ev_step_h2d), "step_logits wait prev h2d");
+            step_h2d_inflight = false;
+        }
+        std::string err;
+        model.embed_row_f32(token_id, h_embed_pinned);
+        check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, kD * sizeof(float), hipMemcpyHostToDevice, stream), "embed H2D");
+        if (has_ple) {
+            uint32_t rows16[16];
+            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
+            if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
+                std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
+                std::exit(1);
+            }
+            ple_ctx[0] = ple_ctx[1];
+            ple_ctx[1] = token_id;
+            check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "ple H2D");
+        }
+        if (use_graph) {
+            strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
+            if (!decode_warmed) {
+                enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
+                decode_warmed = true;
+            } else {
+                if (!decode_graph_exec) {
+                    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "graph begin");
+                    enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
+                    hipGraph_t g = nullptr;
+                    check_hip(hipStreamEndCapture(stream, &g), "graph end");
+                    check_hip(hipGraphInstantiate(&decode_graph_exec, g, nullptr, nullptr, 0), "graph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check_hip(hipGraphLaunch(decode_graph_exec, stream), "graph launch");
+            }
+        } else {
+            enqueue_40l_body(/*use_dev_pos=*/false, /*want_next=*/true);
+        }
+        ++pos;
+        check_hip(hipMemcpyAsync(h_logits_out, d_logits, static_cast<size_t>(kV) * sizeof(float), hipMemcpyDeviceToHost, stream), "step_logits D2H");
+        check_hip(hipStreamSynchronize(stream), "step_logits sync");
     }
 
     // Batched Prefill (Wave 4E): chunked C<=2048 tokens using mix.mad1 -> FP16 dequant + RDNA3 WMMA GEMM.
