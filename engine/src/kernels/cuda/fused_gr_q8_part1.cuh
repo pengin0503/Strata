@@ -230,6 +230,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rsS[T][HC];
     __shared__ float g[T][HC][Q32_COLS];
+    __shared__ float mixed_s[T][Q32_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * Q32_COLS;
     constexpr int RPW8 = HC * Q32_COLS / Q32_WARPS;     // 8 rows per warp
@@ -339,12 +340,14 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) sum += g[k][c][col];
-        m.a[k].mixed[d0 + col] = sum / (float) HC;
+        const float v = sum / (float) HC;
+        m.a[k].mixed[d0 + col] = v;
+        mixed_s[k][col] = v;
     }
     __syncthreads();
     // the block owns the whole q8_1 group (32 columns): quantize it here (gr_up_q32_kernel's tail), no counter, no fence
     if (m.a[0].q8_mixed != nullptr && warp < T) {
-        const float xi = m.a[warp].mixed[d0 + lane];
+        const float xi = mixed_s[warp][lane];
         float amax = fabsf(xi), sum = xi;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -509,23 +512,9 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
     const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
     const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
     const int sub = lane & 7, bl = lane >> 3;
+    static_assert(STREAM_LOAD, "gr_down_q8_sm70_kernel only supports STREAM_LOAD = true");
     const int tk = tsum_token<P>(lane);
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
-    uint32_t q_pre[STREAM_LOAD ? 1 : RPW][STREAM_LOAD ? 1 : Q8_SPB];
-    float dq_pre[STREAM_LOAD ? 1 : RPW][STREAM_LOAD ? 1 : Q8_SPB];
-    if constexpr (!STREAM_LOAD) {
-#pragma unroll
-        for (int r = 0; r < RPW; ++r) {
-            if (r >= nrows || inj_bf16) break;
-            const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
-#pragma unroll
-            for (int s = 0; s < Q8_SPB; ++s) {
-                const uint8_t* blk = row + (4 * s + bl) * Q8B;
-                dq_pre[r][s] = q8_half(q8_ld16(blk));
-                q_pre[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
-            }
-        }
-    }
     float ssp[P];
 #pragma unroll
     for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
@@ -560,17 +549,15 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
 #pragma unroll 1
     for (int r = 0; r < RPW; ++r) {
         if (r >= nrows) break;
-        uint32_t qs[STREAM_LOAD ? Q8_SPB : 1];
-        float dqs[STREAM_LOAD ? Q8_SPB : 1];
-        if constexpr (STREAM_LOAD) {
-            if (!inj_bf16) {
-                const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
+        uint32_t qs[Q8_SPB];
+        float dqs[Q8_SPB];
+        if (!inj_bf16) {
+            const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
 #pragma unroll
-                for (int s = 0; s < Q8_SPB; ++s) {
-                    const uint8_t* blk = row + (4 * s + bl) * Q8B;
-                    dqs[s] = q8_half(q8_ld16(blk));
-                    qs[s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
-                }
+            for (int s = 0; s < Q8_SPB; ++s) {
+                const uint8_t* blk = row + (4 * s + bl) * Q8B;
+                dqs[s] = q8_half(q8_ld16(blk));
+                qs[s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
             }
         }
         float acc[P];
@@ -584,10 +571,8 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
                 const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
                 w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
                                 __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
-            } else if constexpr (STREAM_LOAD) {
-                w = q8_four(qs[s], dqs[s]);
             } else {
-                w = q8_four(q_pre[r][s], dq_pre[r][s]);
+                w = q8_four(qs[s], dqs[s]);
             }
 #pragma unroll
             for (int k = 0; k < T; ++k) {
@@ -612,30 +597,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
     __shared__ float g[T][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
+    static_assert(!PF, "gr_up_q8_fast_kernel only supports PF = false");
     const int tk = tsum_token<P>(lane);
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
-    // PF: every row's weights in registers before the part / lo phase (its latency hides the weight read)
-    uint32_t pq[PF ? RPW8 : 1][Q8_UPS];
-    float pd[PF ? RPW8 : 1][Q8_UPS];
-    if constexpr (PF) {
-#pragma unroll
-        for (int qq = 0; qq < RPW8; ++qq) {
-            const int r = warp + qq * WARPS;
-            const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-            const uint8_t* row = m.a[0].q8_up + (size_t) i * (LR / 32) * Q8B;
-#pragma unroll
-            for (int s = 0; s < Q8_UPS; ++s) {
-                const int v = 4 * lane + 128 * s;
-                if (v < LR) {
-                    const uint8_t* blk = row + (v >> 5) * Q8B;
-                    pq[qq][s] = q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16;
-                    pd[qq][s] = q8_half(q8_ld16(blk));
-                } else {
-                    pq[qq][s] = 0u; pd[qq][s] = 0.0f;
-                }
-            }
-        }
-    }
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -665,7 +629,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
         }
     }
     __syncthreads();
-#pragma unroll(PF ? RPW8 : 2)
+#pragma unroll(2)
     for (int qq = 0; qq < RPW8; ++qq) {
         const int r = warp + qq * WARPS;
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
@@ -674,9 +638,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
 #pragma unroll
         for (int s = 0; s < Q8_UPS; ++s) {
             const int v = 4 * lane + 128 * s;
-            if (PF) {
-                w[s] = v < LR ? q8_four(pq[PF ? qq : 0][s], pd[PF ? qq : 0][s]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            } else if (v < LR) {
+            if (v < LR) {
                 const uint8_t* blk = row + (v >> 5) * Q8B;
                 w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
             } else {
@@ -963,4 +925,5 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_down_q8_sm70_v2_
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
 }
+
 
