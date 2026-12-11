@@ -70,7 +70,11 @@ struct GgufLoraInspectReport {
     int split_qkv_gate_pairs = 0;
     int skipped_tensors = 0;
     int max_rank = 0;
+    int active_layers = 0;
     uint64_t estimated_vram_bytes = 0;
+
+    uint64_t total_bytes() const { return estimated_vram_bytes; }
+    double estimated_vram_mib() const { return static_cast<double>(estimated_vram_bytes) / 1048576.0; }
 
     // Per-target matched pair counts
     int lm_head = 0;
@@ -242,8 +246,12 @@ private:
         }
         if (c.base.rfind("blk.", 0) == 0) {
             size_t dot2 = c.base.find('.', 4);
-            if (dot2 == std::string::npos) return c;
-            int il = std::atoi(c.base.substr(4, dot2 - 4).c_str());
+            if (dot2 == std::string::npos || dot2 == 4) return c;
+            const std::string idx_str = c.base.substr(4, dot2 - 4);
+            for (char ch : idx_str) {
+                if (ch < '0' || ch > '9') return c;
+            }
+            int il = std::atoi(idx_str.c_str());
             if (il < 0 || il >= max_layers) return c;
             c.layer_idx = il;
             c.suffix = c.base.substr(dot2 + 1);
@@ -471,7 +479,15 @@ public:
                 }
                 slot->rank = r_a;
                 slot->has_a = true;
-                if (c.is_3d) slot->n_exp = static_cast<int>(ti.dims[2]);
+                if (c.is_3d) {
+                    int exp_a = static_cast<int>(ti.dims[2]);
+                    if (slot->n_exp > 0 && slot->n_exp != exp_a) {
+                        err = "LoRA expert count mismatch for " + c.base + ": " +
+                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_a);
+                        return false;
+                    }
+                    slot->n_exp = exp_a;
+                }
             } else {
                 int r_b = static_cast<int>(ti.dims[0]);
                 if (slot->rank > 0 && slot->rank != r_b) {
@@ -481,7 +497,15 @@ public:
                 slot->rank = r_b;
                 slot->n_out = static_cast<int>(ti.dims[1]);
                 slot->has_b = true;
-                if (c.is_3d) slot->n_exp = static_cast<int>(ti.dims[2]);
+                if (c.is_3d) {
+                    int exp_b = static_cast<int>(ti.dims[2]);
+                    if (slot->n_exp > 0 && slot->n_exp != exp_b) {
+                        err = "LoRA expert count mismatch for " + c.base + ": " +
+                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_b);
+                        return false;
+                    }
+                    slot->n_exp = exp_b;
+                }
             }
         }
 
@@ -524,6 +548,7 @@ public:
         tally_pair(lm_head_meta, out.lm_head);
         for (int il = 0; il < clamped_layers; ++il) {
             const auto& L = layer_meta[static_cast<size_t>(il)];
+            const int pairs_before = out.matched_pairs;
             tally_pair(L.attn_q, out.attn_q);
             tally_pair(L.attn_k, out.attn_k);
             tally_pair(L.attn_v, out.attn_v);
@@ -536,6 +561,9 @@ public:
             tally_pair(L.sh_up, out.sh_up);
             tally_pair(L.sh_down, out.sh_down);
             tally_pair(L.moe_down, out.moe_down);
+            if (layer_has_split[static_cast<size_t>(il)] || out.matched_pairs > pairs_before) {
+                ++out.active_layers;
+            }
         }
 
         return true;
@@ -667,7 +695,15 @@ public:
                     return false;
                 }
                 slot->rank = r_a;
-                if (c.is_3d) slot->n_exp = static_cast<int>(ti.dims[2]);
+                if (c.is_3d) {
+                    int exp_a = static_cast<int>(ti.dims[2]);
+                    if (slot->n_exp > 0 && slot->n_exp != exp_a) {
+                        err = "LoRA expert count mismatch for " + c.base + ": " +
+                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_a);
+                        return false;
+                    }
+                    slot->n_exp = exp_a;
+                }
             } else {
                 if (!load_tensor_f16(ti, slot->b_f16)) return false;
                 int r_b = static_cast<int>(ti.dims[0]);
@@ -677,7 +713,15 @@ public:
                 }
                 slot->rank = r_b;
                 slot->n_out = static_cast<int>(ti.dims[1]);
-                if (c.is_3d) slot->n_exp = static_cast<int>(ti.dims[2]);
+                if (c.is_3d) {
+                    int exp_b = static_cast<int>(ti.dims[2]);
+                    if (slot->n_exp > 0 && slot->n_exp != exp_b) {
+                        err = "LoRA expert count mismatch for " + c.base + ": " +
+                              std::to_string(slot->n_exp) + " vs " + std::to_string(exp_b);
+                        return false;
+                    }
+                    slot->n_exp = exp_b;
+                }
             }
         }
 
