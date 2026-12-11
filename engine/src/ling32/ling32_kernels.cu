@@ -33,8 +33,37 @@ namespace {
 
 using namespace dev;
 
+__device__ __forceinline__ float warp_sum32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+#endif
+}
+
+__device__ __forceinline__ float warp_max16(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
+    return v;
+#else
+#pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m, 16));
+    return v;
+#endif
+}
+
 template <bool FWHT>
-__global__ void quant_q8_kernel(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
+__global__ void __launch_bounds__(128) quant_q8_kernel(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (blk >= n128) return;
@@ -44,7 +73,7 @@ __global__ void quant_q8_kernel(const float* __restrict__ x, Q8Blk* __restrict__
     q8_store_warp(v, lane, out + static_cast<size_t>(blk) * 2);
 }
 
-__global__ void fwht128_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
+__global__ void __launch_bounds__(128) fwht128_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (blk >= n128) return;
@@ -68,10 +97,7 @@ __global__ void __launch_bounds__(128) gemv_sk_kernel(const uint8_t* __restrict_
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     row_dot<CODE, NT, Q8>(W + static_cast<size_t>(row) * nsb * Sk<CODE>::kBytes, nsb, act, K, N, t0, lane, acc);
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
-    }
+    for (int t = 0; t < NT; ++t) acc[t] = warp_sum32(acc[t]);
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < NT; ++t)
@@ -128,10 +154,7 @@ __global__ void __launch_bounds__(128) gemv_f32_rows_kernel(const float* __restr
 #pragma unroll
     for (int r = 0; r < NR; ++r)
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
-        }
+        for (int t = 0; t < NT; ++t) acc[r][t] = warp_sum32(acc[r][t]);
     if (lane == 0)
 #pragma unroll
         for (int r = 0; r < NR; ++r)
@@ -159,30 +182,25 @@ __global__ void __launch_bounds__(128) gemv_f32_kernel(const float* __restrict__
         }
     }
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
-    }
+    for (int t = 0; t < NT; ++t) acc[t] = warp_sum32(acc[t]);
     if (lane == 0)
 #pragma unroll
         for (int t = 0; t < NT; ++t)
             if (t0 + t < N) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t];
 }
 
-__global__ void rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ gamma, float eps, float* __restrict__ y, int D) {
+__global__ void __launch_bounds__(256) rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ gamma, float eps, float* __restrict__ y, int D) {
     const float* xr = x + static_cast<size_t>(blockIdx.x) * D;
     float* yr = y + static_cast<size_t>(blockIdx.x) * D;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) ss += xr[i] * xr[i];
     __shared__ float part[32];
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    ss = warp_sum32(ss);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     __syncthreads();
     if (threadIdx.x < 32) {
         float v = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        v = warp_sum32(v);
         if (threadIdx.x == 0) part[0] = v;
     }
     __syncthreads();
@@ -190,7 +208,7 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, const float* __restr
     for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = xr[i] * r * (gamma ? gamma[i] : 1.0f);
 }
 
-__global__ void embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int* __restrict__ ids, float* __restrict__ x) {
+__global__ void __launch_bounds__(256) embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int* __restrict__ ids, float* __restrict__ x) {
     const int nsb = D >> 8;
     const uint8_t* row = W + static_cast<size_t>(ids[blockIdx.x]) * nsb * 262;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
@@ -279,8 +297,7 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float am = fmaxf(fmaxf(fabsf(xc[i].x), fabsf(xc[i].y)), fmaxf(fabsf(xc[i].z), fabsf(xc[i].w)));
-#pragma unroll
-                for (int m = 8; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 16));
+                am = warp_max16(am);
                 float sc, isc;
                 group_pow2(am, sc, isc);
                 if (xk4 == 0) Sx[xtl + 8 * i] = isc;
@@ -369,7 +386,7 @@ __global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restri
 // ------------------------------------------------------------------------------------------------ packed S8_K (decode GEMV)
 // A S8_K matrix repacked at load: q int8 [rows][K] (16-byte aligned rows) and the group scales eff = D * (u / 255) as fp32 [rows][K / 64] (the exact value the superblock path computes).
 // One warp per row, 16 weights per lane and step in one 16-byte load, the group scale shared by 4 lanes.
-__global__ void repack_s8_kernel(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
+__global__ void __launch_bounds__(256) repack_s8_kernel(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
     const int nsb = K >> 8;
     const size_t total = static_cast<size_t>(rows) * nsb * 4;
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -415,10 +432,7 @@ __global__ void __launch_bounds__(128) gemv_s8p_kernel(const int8_t* __restrict_
         }
     }
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
-    }
+    for (int t = 0; t < NT; ++t) acc[t] = warp_sum32(acc[t]);
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < NT; ++t)
@@ -462,8 +476,7 @@ __global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict
         }
         acc += eff * s;
     }
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    acc = warp_sum32(acc);
     if (lane == 0) {
         float* o = out + row;
         *o = accumulate ? *o + acc : acc;
