@@ -359,30 +359,55 @@ struct PleReader::Impl {
     }
 
     bool pump() {
+        constexpr int kMaxBatch = 32;
         while (queue_head < queue.size() && !free_slots.empty()) {
-            const uint32_t s = free_slots.back();
-            free_slots.pop_back();
-            inflight[s] = std::move(queue[queue_head++]);
-            Job& j = inflight[s];
-            j.issued_us = now_us();
-            std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
-            if (!file.submit(j.offset, slot_buf(s), j.length, s, j.keepalive ? kerr : error)) {
-                if (j.keepalive) {                 // no more of them: the SSD may sleep as before
-                    keep_us = 0;
+            if (queue[queue_head].keepalive) {
+                const uint32_t s = free_slots.back();
+                free_slots.pop_back();
+                inflight[s] = std::move(queue[queue_head++]);
+                Job& j = inflight[s];
+                j.issued_us = now_us();
+                const strata::platform::ReadReq req{j.offset, slot_buf(s), j.length, s};
+                std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
+                if (file.submit_batch(&req, 1, kerr) < 1) {
+                    keep_us = 0;              // no more of them: the SSD may sleep as before
                     j.keepalive = false;
                     free_slots.push_back(s);
                     continue;
                 }
-                j.clear_uses();
-                dec_ticket_pending(j.ticket);
-                free_slots.push_back(s);
+                last_read_us = j.issued_us;
+                continue;
+            }
+            strata::platform::ReadReq batch[kMaxBatch];
+            uint32_t slots[kMaxBatch];
+            const size_t avail = std::min<size_t>(
+                std::min<size_t>((size_t) kMaxBatch, queue.size() - queue_head), free_slots.size());
+            int n = 0;
+            while (n < (int) avail && !queue[queue_head + (size_t) n].keepalive) {
+                const uint32_t s = free_slots.back();
+                free_slots.pop_back();
+                slots[n] = s;
+                const Job& qj = queue[queue_head + (size_t) n];
+                batch[n] = strata::platform::ReadReq{qj.offset, slot_buf(s), qj.length, s};
+                ++n;
+            }
+            const double t0 = now_us();
+            const int submitted = file.submit_batch(batch, n, error);
+            const double t1 = now_us();
+            if (submitted > 0) {
+                last_read_us = t0;
+                stats.submit_us += t1 - t0;
+                stats.reads += (uint64_t) submitted;
+                for (int i = 0; i < submitted; ++i) {
+                    const uint32_t s = slots[i];
+                    inflight[s] = std::move(queue[queue_head++]);
+                    inflight[s].issued_us = t0;
+                }
+            }
+            if (submitted < n) {
+                for (int i = n; i-- > submitted;) free_slots.push_back(slots[i]);
                 cancel_queued();
                 return false;
-            }
-            last_read_us = j.issued_us;
-            if (!j.keepalive) {                    // a keep-alive read counts when it completes (`finish`)
-                stats.submit_us += now_us() - j.issued_us;
-                ++stats.reads;
             }
         }
         if (queue_head == queue.size()) {
