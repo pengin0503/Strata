@@ -19,9 +19,13 @@ constexpr int UP_COLS = 32;                      // columns d per `up` block (x 
 constexpr int UP_BLOCKS = N / UP_COLS;           // 80
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return strata::kernels::s26ts::tplain<16>(v);
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 // warp_sum of 8 independent values at once, token t's total ending in every lane whose bits 4..2 spell t ((lane >> 2) & 7).  The same
 // additions as warp_sum(a[t]) in the same order (offset 16, 8, 4, 2, 1; a + b = b + a, so a lane adding its partner's value to its own gets the
