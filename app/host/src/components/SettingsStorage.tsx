@@ -8,9 +8,11 @@ import { useNative } from '../lib/native';
 import { NativeDeleteDialog } from './NativeDelete';
 import { ModelsFolderCard } from './ModelsFolderDialog';
 import { nativeShortName } from '../lib/native-names';
+import { useImeKeys } from '../lib/ime-keys';
 export function SettingsStorage() {
     const state = useStore(s => s);
     const native = useNative();
+    const ime = useImeKeys();
     const [selected, setSelected] = useState<string | null>(null);
     const [nativeDeleting, setNativeDeleting] = useState<string | null>(null);
     const [pending, setPending] = useState(false), [error, setError] = useState('');
@@ -95,7 +97,7 @@ export function SettingsStorage() {
                     void saveDirectory(directory);
             }}>
         <label htmlFor="model-directory-path" className="small">{tr("Directory path")}</label>
-        <input id="model-directory-path" className="st-input" value={directory} onChange={e => { setDirectory(e.target.value); setDirectoryError(''); }} autoFocus disabled={directoryPending} placeholder={tr("Full path to an existing folder")} spellCheck={false}/>
+        <input id="model-directory-path" className="st-input" value={directory} onChange={e => { setDirectory(e.target.value); setDirectoryError(''); }} {...ime.events} onKeyDown={e => { if (ime.owns(e)) { if (e.key === 'Enter') e.preventDefault(); return; } }} autoFocus disabled={directoryPending} placeholder={tr("Full path to an existing folder")} spellCheck={false}/>
         <p className="small muted">{tr("Existing files stay where they are. Strata checks this folder for supported GGUF files.")}</p>
         {tr(changing && loadedCount > 0 ? <p className="small">{tr(loadedCount === 1 ? 'The loaded model will be unloaded.' : `All ${loadedCount} loaded models will be unloaded.`)}{tr(" Load a model again after switching.")}</p> : null)}
         <div className="row"><Btn variant="primary" type="submit" disabled={directoryPending || directoryBlocked || !directory.trim()}>{tr(directoryPending ? 'Checking files…' : changing && loadedCount > 0 ? 'Unload and change directory' : changing ? 'Use this directory' : 'Check folder')}</Btn></div>

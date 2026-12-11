@@ -5,6 +5,7 @@ import { Btn, Dialog, ErrorNotice, Icon } from './ui';
 import { api } from '../lib/client';
 import { addLocalModel } from '../lib/store';
 import { sizeGb } from '../lib/format';
+import { useImeKeys } from '../lib/ime-keys';
 import type { LocalModelFolder, LocalModelPreview } from '../lib/types';
 const fileSize = (bytes: number) => bytes < 1024 ** 2 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : bytes < 1024 ** 3 ? `${Math.round(bytes / 1024 ** 2)} MB` : sizeGb(bytes / 1024 ** 3);
 export function LocalModelImport({ open, directory, onClose, onChoose }: {
@@ -15,6 +16,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
 }) {
     const [folder, setFolder] = useState<LocalModelFolder | null>(null), [path, setPath] = useState(''), [preview, setPreview] = useState<LocalModelPreview | null>(null);
     const [name, setName] = useState(''), [pending, setPending] = useState(false), [error, setError] = useState('');
+    const ime = useImeKeys();
     useEffect(() => {
         if (open) {
             setPreview(null);
@@ -90,7 +92,7 @@ export function LocalModelImport({ open, directory, onClose, onChoose }: {
                 e.preventDefault();
                 if (!pending)
                     void (/\.(gguf|strata)$/i.test(path.trim()) ? inspect(path) : browse(path));
-            }}><input className="st-input" aria-label={tr("Model file or folder path")} placeholder={tr("Model file or folder path")} value={path} disabled={pending} onChange={e => setPath(e.target.value)}/><Btn type="submit" disabled={pending || !path.trim()}>{tr("Go")}</Btn></form>
+            }}><input className="st-input" aria-label={tr("Model file or folder path")} placeholder={tr("Model file or folder path")} value={path} disabled={pending} onChange={e => setPath(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e)) { if (e.key === 'Enter') e.preventDefault(); return; } }}/><Btn type="submit" disabled={pending || !path.trim()}>{tr("Go")}</Btn></form>
    <div className="local-model-browser__navigation"><div>{folder?.shortcuts.map(shortcut => <Btn key={shortcut.path} size="sm" icon="folder" disabled={pending} onClick={() => void browse(shortcut.path)}>{tr(shortcut.name)}</Btn>)}</div><Btn size="sm" disabled={pending || !folder?.parent} onClick={() => folder?.parent && void browse(folder.parent)}>{tr("Up a folder")}</Btn></div>
    <div className="local-model-browser__list" aria-label={tr("Local model files")} aria-busy={pending}>{pending ? <p className="small muted" role="status">{tr("Reading files\u2026")}</p> : folder?.entries.length ? folder.entries.map(entry => <button key={entry.path} className="local-model-file" aria-label={tr("{0} {1}", [entry.kind === 'folder' ? tr('Open folder') : tr('Choose file'), entry.name])} onClick={() => void (entry.kind === 'folder' ? browse(entry.path) : inspect(entry.path))}><Icon name={entry.kind === 'folder' ? 'folder' : 'model-file'} size={19}/><span title={entry.name}>{entry.name}</span>{tr(entry.kind === 'folder' ? <Icon name="chevron" size={15}/> : <small>{tr(fileSize(entry.bytes ?? 0))}</small>)}</button>) : <div className="local-model-browser__empty"><Icon name="folder" size={26}/><strong>{tr("No model files here")}</strong><p className="small muted">{tr("Open another folder or enter a model\u2019s full path above.")}</p></div>}</div>
    {tr(folder?.truncated ? <p className="small muted">{tr("Showing the first 1,000 items. Enter a path to open a specific file.")}</p> : null)}
