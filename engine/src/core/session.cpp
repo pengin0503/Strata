@@ -725,7 +725,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: alesha-v3 GPU final sync"; return false; }
             return true;
         }
-        std::vector<float> h_R(strata::loop::alesha_v3::kStateDim, 0.0f);
+        thread_local std::vector<float> h_R;
+        h_R.resize(strata::loop::alesha_v3::kStateDim);
         if (cudaMemcpyAsync(h_R.data(), s.R, r_bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
             cudaStreamSynchronize(cs) != cudaSuccess) {
             err = "session_loop: alesha-v3 initial R D2H failed";
