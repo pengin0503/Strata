@@ -55,7 +55,9 @@ DRY_RUN=0
 ENABLE_WAVE_X=0
 BASELINE_FLAG=0
 PIN_ZEN5_CORES=0
+PLE_Q8_TIERED=0
 
+PLE_IO_MODE="ram"
 PLE_ROW_CACHE=4194304
 VRAM_RESERVE_MIB=512
 HIP_SAFE_CAP_MIB=15616
@@ -102,6 +104,10 @@ Speed / A/B Testing Toggles:
   --baseline            Force clean baseline mode (all opt-in flags OFF, Delta-KLD = 0.0)
   --pin-zen5-cores      Pin server/AVX-512 workers to Ryzen 7 9700X physical cores 0-6
                         via `taskset -c 0-6` (eliminates SMT contention)
+  --ple-q8-tiered       Opt-in Wave 21 PLE Q8_0 Hot-RAM (16M rows, ~2.19 GiB) +
+                        Read-Only Cold-NVMe (--ple-io direct, PLE_ROW_CACHE=16777216,
+                        STRATA_PLE_RAM_NOPIN=0, STRATA_STRICT_ZERO_SSD=0,
+                        STRATA_LINUX_PLE_MLOCK=0, STRATA_MIX_PF_ASYNC_PLE=1)
 
 Model & Artifact Paths:
   --model PATH          Model GGUF shard 1 path (default: $STRATA_MODEL_SHARD1 or
@@ -191,6 +197,8 @@ while [[ $# -gt 0 ]]; do
       BASELINE_FLAG=1; PROFILE="baseline"; shift ;;
     --pin-zen5-cores)
       PIN_ZEN5_CORES=1; shift ;;
+    --ple-q8-tiered)
+      PLE_Q8_TIERED=1; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -220,8 +228,12 @@ if [[ ${BASELINE_FLAG} -eq 1 || "${PROFILE}" == "baseline" ]]; then
   if [[ ${ENABLE_WAVE_X} -eq 1 ]]; then
     echo -e "${C_YELLOW}Warning: --tuned/--fast/--wave-x ignored in baseline mode to preserve strict default-OFF (Delta-KLD = 0.0).${C_RESET}" >&2
   fi
+  if [[ ${PLE_Q8_TIERED} -eq 1 ]]; then
+    echo -e "${C_YELLOW}Warning: --ple-q8-tiered ignored in baseline mode to preserve strict default-OFF (Delta-KLD = 0.0).${C_RESET}" >&2
+  fi
   PROFILE="baseline"
   ENABLE_WAVE_X=0
+  PLE_Q8_TIERED=0
 fi
 
 if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
@@ -277,7 +289,7 @@ ALL_OPT_IN_VARS=(
   STRATA_DECODE_MEGA_FUSE
   STRATA_Q4_CONV_TILE STRATA_Q4_ROUTER_N STRATA_Q4_EAGER_VERIFY_OPT
   STRATA_MIX_MOE_DEDUP_VGPR128 STRATA_MIX_BM64_TEMPLATE_SPLIT STRATA_MIX_PF_GPU_ROUTE_PLAN
-  STRATA_Q4_GDN_CONV_FOLD STRATA_SPEC_PROB STRATA_MIX_L2_PF
+  STRATA_Q4_GDN_CONV_FOLD STRATA_SPEC_PROB STRATA_MIX_L2_PF STRATA_MIX_PF_ASYNC_PLE
 )
 for v in "${ALL_OPT_IN_VARS[@]}"; do
   unset "${v}" || true
@@ -372,9 +384,19 @@ apply_wave_stu_flags() {
   add_env "STRATA_LINUX_PLE_MLOCK" "1"
   add_env "STRATA_PF_VRAM_CAP_MIB" "${PF_VRAM_CAP_MIB}"
 
-  # Strict 0-SSD RAM-resident Q5_1 PLE
-  add_env "STRATA_PLE_RAM_NOPIN" "1"
-  add_env "STRATA_STRICT_ZERO_SSD" "1"
+  if [[ ${PLE_Q8_TIERED} -eq 1 ]]; then
+    # Wave 21: Hot-RAM (16M rows, ~2.19 GiB) + Read-Only Cold-NVMe Direct-IO PLE
+    PLE_IO_MODE="direct"
+    PLE_ROW_CACHE=16777216
+    add_env "STRATA_LINUX_PLE_MLOCK" "0"
+    add_env "STRATA_PLE_RAM_NOPIN" "0"
+    add_env "STRATA_STRICT_ZERO_SSD" "0"
+    add_env "STRATA_MIX_PF_ASYNC_PLE" "1"
+  else
+    # Strict 0-SSD RAM-resident Q5_1 PLE
+    add_env "STRATA_PLE_RAM_NOPIN" "1"
+    add_env "STRATA_STRICT_ZERO_SSD" "1"
+  fi
 }
 
 apply_wave_x_flags() {
@@ -427,7 +449,7 @@ case "${PROFILE}" in
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
-      --ple-io ram
+      --ple-io "${PLE_IO_MODE}"
       --ple-row-cache "${PLE_ROW_CACHE}"
       --ple-inflight 256
       --kv k8v4
@@ -459,7 +481,7 @@ case "${PROFILE}" in
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
-      --ple-io ram
+      --ple-io "${PLE_IO_MODE}"
       --ple-row-cache "${PLE_ROW_CACHE}"
       --ple-inflight 256
       --kv k8v4
@@ -488,7 +510,7 @@ case "${PROFILE}" in
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"
-      --ple-io ram
+      --ple-io "${PLE_IO_MODE}"
       --ple-row-cache "${PLE_ROW_CACHE}"
       --ple-inflight 256
       --kv k8v4
@@ -593,7 +615,7 @@ preflight_check() {
   [[ -r /dev/kfd ]] || echo -e "${C_YELLOW}[Preflight] Warning: /dev/kfd not readable (add user to render & video groups).${C_RESET}" >&2
   local memlock_kib
   memlock_kib="$(ulimit -l 2>/dev/null || echo unknown)"
-  if [[ "${memlock_kib}" != "unlimited" ]] && [[ "${PROFILE}" != "baseline" ]]; then
+  if [[ "${memlock_kib}" != "unlimited" ]] && [[ "${PROFILE}" != "baseline" ]] && [[ ${PLE_Q8_TIERED} -eq 0 ]]; then
     echo -e "${C_YELLOW}[Preflight] Warning: ulimit -l is '${memlock_kib}' (recommend 'unlimited' for STRATA_LINUX_PLE_MLOCK=1).${C_RESET}" >&2
   fi
 }
@@ -652,6 +674,9 @@ if [[ ${PIN_ZEN5_CORES} -eq 1 ]]; then
   echo -e "  CPU Pinning : ${C_GREEN}ON (--pin-zen5-cores: taskset -c 0-6 physical Zen 5 cores)${C_RESET}"
 else
   echo -e "  CPU Pinning : ${C_GRAY}OFF (opt-in via --pin-zen5-cores for taskset -c 0-6)${C_RESET}"
+fi
+if [[ ${PLE_Q8_TIERED} -eq 1 ]]; then
+  echo -e "  PLE Tiering : ${C_GREEN}ON (--ple-q8-tiered: Hot-RAM 16M rows ~2.19 GiB + RO Cold-NVMe direct)${C_RESET}"
 fi
 echo -e "  Endpoint    : http://${HOST}:${PORT}/v1"
 echo -e "  Engine Bin  : ${STRATA_BIN}"
