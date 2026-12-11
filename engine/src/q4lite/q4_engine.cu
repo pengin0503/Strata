@@ -823,19 +823,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const bool carry = carry_sub1;
             const bool first_here = first;
             int stop_attn = -1;   // the attention layer that ends this segment
-            std::vector<int> layers_here;
-            for (int l = il; l < c.n_layers; ++l) {
-                layers_here.push_back(l);
-                if (!attn_in_graph && m_->layers[l].is_full && !(l == il && carry)) { stop_attn = l; break; }
+            int il_end = il0;     // Wave 9: contiguous segment range [il0, il_end] (eliminates per-token heap std::vector<int>)
+            for (int l = il0; l < c.n_layers; ++l) {
+                il_end = l;
+                if (!attn_in_graph && m_->layers[l].is_full && !(l == il0 && carry)) { stop_attn = l; break; }
                 if (l + 1 < c.n_layers && m_->layers[l + 1].ple.present && I.ple) break;   // the next layer needs a PLE gather first
             }
             ok = run_seg([&](cudaStream_t st) -> bool {
                 if (first_here) f_embed(st);
                 if (is_ple) f_ple(il0, st);
-                for (size_t k = 0; k < layers_here.size(); ++k) {
-                    const int l = layers_here[k];
+                for (int l = il0; l <= il_end; ++l) {
                     const Layer& Ly = m_->layers[l];
-                    if (!(k == 0 && carry)) {
+                    if (!(l == il0 && carry)) {
                         f_hc_read(Ly.hc_attn, true, st);
                         if (Ly.is_full) {
                             if (!attn_in_graph) break;   // the segment ends before the attention mixer
@@ -854,7 +853,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         f_inject(st);
                     }
                 }
-                if (stop_attn < 0 && layers_here.back() + 1 == c.n_layers) f_final(st);
+                if (stop_attn < 0 && il_end + 1 == c.n_layers) f_final(st);
                 return true;
             });
             first = false;
@@ -866,7 +865,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 il = stop_attn;
             } else {
                 carry_sub1 = false;
-                il = layers_here.back() + 1;
+                il = il_end + 1;
             }
         }
         if (!ok) return false;
