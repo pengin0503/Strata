@@ -715,5 +715,545 @@ class MixLoraMergeTests(unittest.TestCase):
             self.assertLess(_max_abs_diff(act, exp), 1e-2)
 
 
+    def _make_simple_gguf(
+        self,
+        filename: str,
+        tensors: Sequence[Tuple[str, Sequence[int], Sequence[float]]],
+        *,
+        alpha: float = 4.0,
+        ttype: int = merger.GGML_TYPE_F32,
+    ) -> Path:
+        path = self.tmp_dir / filename
+        packed = []
+        for name, dims, vals in tensors:
+            if ttype == merger.GGML_TYPE_F32:
+                raw = _pack_f32(vals)
+            elif ttype == merger.GGML_TYPE_F16:
+                raw = _pack_f16(vals)
+            else:
+                raise ValueError(ttype)
+            packed.append((name, list(dims), ttype, raw))
+        merger.write_gguf_v3(
+            str(path),
+            kv_entries=[
+                ("general.type", merger.GGUF_TYPE_STRING, "adapter"),
+                ("general.architecture", merger.GGUF_TYPE_STRING, "qwen4moe"),
+                ("general.alignment", merger.GGUF_TYPE_UINT32, 32),
+                ("adapter.type", merger.GGUF_TYPE_STRING, "lora"),
+                ("adapter.lora.alpha", merger.GGUF_TYPE_FLOAT32, alpha),
+            ],
+            tensors=packed,
+        )
+        return path
+
+    def test_ties_merge_trim_elect_disjoint_numpy_and_pure_python(self) -> None:
+        """Verify TIES (Trim, Elect dominant sign, Disjoint Merge) in both NumPy and pure-Python paths."""
+        k_in, n_out, rank = 8, 8, 2
+        # Build 3 rank-2 adapters with opposing signs on some coordinates and agreement on others
+        a1 = [1.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.5, 0.1, 0.0, 0.0, 0.0, 0.0]
+        b1 = [1.0, 0.0,  0.8, 0.0,  0.1, 0.0,  0.0, 0.4,
+              0.0, 0.9,  0.0, 0.7,  0.0, 0.05, 0.0, 0.0]
+        a2 = [1.0, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.6, 0.05, 0.0, 0.0, 0.0, 0.0]
+        b2 = [1.2, 0.0,  0.6, 0.0,  0.05, 0.0, 0.0, 0.5,
+              0.0, 0.7,  0.0, 0.9,  0.0, 0.02, 0.0, 0.0]
+        a3 = [1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.5, 0.05, 0.0, 0.0, 0.0, 0.0]
+        # Adapter 3 opposes adapters 1 & 2 with smaller magnitude -> sign election keeps + and excludes adapter 3
+        b3 = [-0.5, 0.0, -0.4, 0.0, -0.02, 0.0, 0.0, -0.2,
+              0.0, -0.3, 0.0, -0.4, 0.0, -0.01, 0.0, 0.0]
+
+        p1 = self._make_simple_gguf(
+            "ties1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a1), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b1)],
+            alpha=float(rank),
+        )
+        p2 = self._make_simple_gguf(
+            "ties2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a2), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b2)],
+            alpha=float(rank),
+        )
+        p3 = self._make_simple_gguf(
+            "ties3.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a3), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b3)],
+            alpha=float(rank),
+        )
+
+        # Reference TIES computation on dense deltas
+        d1 = _matmul(b1, a1, n_out, rank, k_in)
+        d2 = _matmul(b2, a2, n_out, rank, k_in)
+        d3 = _matmul(b3, a3, n_out, rank, k_in)
+        expected = merger._ties_merge_deltas([d1, d2, d3], n_out, k_in, density=0.5, force_pure_python=True)
+
+        # Element (0, 0): d1=1.0, d2=1.2, d3=-0.5 -> elected sign +, disjoint mean = (1.0 + 1.2) / 2 = 1.1
+        self.assertAlmostEqual(expected[0][0], 1.1, places=5)
+
+        out_np = self.tmp_dir / "ties_np.gguf"
+        out_py = self.tmp_dir / "ties_py.gguf"
+        res_np = merger.merge_gguf_loras(
+            [str(p1), str(p2), str(p3)],
+            str(out_np),
+            method="ties",
+            ties_density=0.5,
+            svd_rank=8,
+            force_pure_python=False,
+        )
+        res_py = merger.merge_gguf_loras(
+            [str(p1), str(p2), str(p3)],
+            str(out_py),
+            method="ties",
+            ties_density=0.5,
+            svd_rank=8,
+            force_pure_python=True,
+        )
+        self.assertEqual(res_np["method"], "ties")
+        self.assertEqual(res_np["ties_density"], 0.5)
+
+        for out_path in (out_np, out_py):
+            loaded = merger.read_gguf_lora(str(out_path))
+            pair = loaded["pairs"]["blk.0.attn_q.weight"]
+            actual = _matmul(pair["b"], pair["a"], n_out, pair["rank"], k_in)
+            self.assertLess(_max_abs_diff(actual, expected), 1e-2)
+
+    def test_dare_merge_reproducibility_zero_drop_and_unbiased_expectation(self) -> None:
+        """Verify DARE drop+rescale determinism, p=0 equivalence, and unbiased mean across seeds."""
+        k_in, n_out, rank = 16, 12, 2
+        a1 = [((i * 5 + 3) % 13 - 6) * 0.05 for i in range(rank * k_in)]
+        b1 = [((i * 7 + 1) % 11 - 5) * 0.05 for i in range(n_out * rank)]
+        a2 = [((i * 3 + 2) % 17 - 8) * 0.04 for i in range(rank * k_in)]
+        b2 = [((i * 11 + 4) % 15 - 7) * 0.04 for i in range(n_out * rank)]
+
+        p1 = self._make_simple_gguf(
+            "dare1.gguf",
+            [("blk.1.attn_k.weight.lora_a", [k_in, rank], a1), ("blk.1.attn_k.weight.lora_b", [rank, n_out], b1)],
+            alpha=float(rank),
+        )
+        p2 = self._make_simple_gguf(
+            "dare2.gguf",
+            [("blk.1.attn_k.weight.lora_a", [k_in, rank], a2), ("blk.1.attn_k.weight.lora_b", [rank, n_out], b2)],
+            alpha=float(rank),
+        )
+
+        # 1. Determinism for same seed vs difference for different seed
+        out_s1 = self.tmp_dir / "dare_s1.gguf"
+        out_s1_dup = self.tmp_dir / "dare_s1_dup.gguf"
+        out_s2 = self.tmp_dir / "dare_s2.gguf"
+        merger.merge_gguf_loras([str(p1), str(p2)], str(out_s1), method="dare", dare_drop_rate=0.3, seed=99)
+        merger.merge_gguf_loras([str(p1), str(p2)], str(out_s1_dup), method="dare", dare_drop_rate=0.3, seed=99)
+        merger.merge_gguf_loras([str(p1), str(p2)], str(out_s2), method="dare", dare_drop_rate=0.3, seed=100)
+        self.assertEqual(out_s1.read_bytes(), out_s1_dup.read_bytes())
+        self.assertNotEqual(out_s1.read_bytes(), out_s2.read_bytes())
+
+        # 2. p=0.0 matches additive sum exactly (both NumPy and pure-Python)
+        m1 = _matmul(b1, a1, n_out, rank, k_in)
+        m2 = _matmul(b2, a2, n_out, rank, k_in)
+        expected_add = [[m1[o][k] + m2[o][k] for k in range(k_in)] for o in range(n_out)]
+        for pure_py in (False, True):
+            out_p0 = self.tmp_dir / f"dare_p0_{pure_py}.gguf"
+            merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_p0),
+                method="dare",
+                dare_drop_rate=0.0,
+                seed=42,
+                force_pure_python=pure_py,
+            )
+            pair = merger.read_gguf_lora(str(out_p0))["pairs"]["blk.1.attn_k.weight"]
+            actual = _matmul(pair["b"], pair["a"], n_out, pair["rank"], k_in)
+            self.assertLess(_max_abs_diff(actual, expected_add), 1e-2)
+
+        # 3. Unbiased expectation: averaging across 40 seeds converges to expected_add
+        n_trials = 40
+        acc = [[0.0] * k_in for _ in range(n_out)]
+        for s in range(n_trials):
+            dw = merger._dare_merge_deltas(
+                [m1, m2], n_out, k_in, drop_rate=0.25, seed=1000 + s, base="blk.1.attn_k.weight", expert_idx=0,
+                force_pure_python=True,
+            )
+            for o in range(n_out):
+                for k in range(k_in):
+                    acc[o][k] += dw[o][k] / n_trials
+        self.assertLess(_max_abs_diff(acc, expected_add), 0.08)
+
+    def test_orthogonal_gram_schmidt_prevents_cancellation_and_preserves_orthogonal_subspace(self) -> None:
+        """Verify Gram-Schmidt orthogonal projection prevents destructive cancellation and preserves orthogonal directions."""
+        k_in, n_out, rank = 8, 8, 1
+        # Adapter 1: e0 * e0^T (entry [0, 0] = 2.0)
+        a1 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        b1 = [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        # Adapter 2 (exact opposite of Adapter 1): entry [0, 0] = -2.0
+        a2_opp = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        b2_opp = [-2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        # Adapter 3 (mixed: -1.0 * e0*e0^T + 1.5 * e1*e1^T, partially opposing Adapter 1 + new orthogonal component)
+        a3_mix = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                  0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        b3_mix = [-1.0, 0.0,  0.0, 1.5,  0.0, 0.0,  0.0, 0.0,
+                  0.0, 0.0,   0.0, 0.0,  0.0, 0.0,  0.0, 0.0]
+
+        p1 = self._make_simple_gguf(
+            "orth1.gguf",
+            [("blk.0.attn_v.weight.lora_a", [k_in, 1], a1), ("blk.0.attn_v.weight.lora_b", [1, n_out], b1)],
+            alpha=1.0,
+        )
+        p2_opp = self._make_simple_gguf(
+            "orth2_opp.gguf",
+            [("blk.0.attn_v.weight.lora_a", [k_in, 1], a2_opp), ("blk.0.attn_v.weight.lora_b", [1, n_out], b2_opp)],
+            alpha=1.0,
+        )
+        p3_mix = self._make_simple_gguf(
+            "orth3_mix.gguf",
+            [("blk.0.attn_v.weight.lora_a", [k_in, 2], a3_mix), ("blk.0.attn_v.weight.lora_b", [2, n_out], b3_mix)],
+            alpha=2.0,
+        )
+
+        # Case A: Opposing adapters cancel to 0 in additive, but orthogonal preserves Adapter 1!
+        out_add = self.tmp_dir / "opp_add.gguf"
+        merger.merge_gguf_loras([str(p1), str(p2_opp)], str(out_add), method="additive")
+        p_add = merger.read_gguf_lora(str(out_add))["pairs"]["blk.0.attn_v.weight"]
+        m_add = _matmul(p_add["b"], p_add["a"], n_out, p_add["rank"], k_in)
+        self.assertAlmostEqual(m_add[0][0], 0.0, places=3)
+
+        for pure_py in (False, True):
+            out_orth = self.tmp_dir / f"opp_orth_{pure_py}.gguf"
+            merger.merge_gguf_loras(
+                [str(p1), str(p2_opp)],
+                str(out_orth),
+                method="orthogonal",
+                force_pure_python=pure_py,
+            )
+            p_orth = merger.read_gguf_lora(str(out_orth))["pairs"]["blk.0.attn_v.weight"]
+            m_orth = _matmul(p_orth["b"], p_orth["a"], n_out, p_orth["rank"], k_in)
+            self.assertAlmostEqual(m_orth[0][0], 2.0, delta=1e-2)
+
+        # Case B: Adapter 1 + Adapter 3 (partially opposing + orthogonal component)
+        # Projection removes -1.0*e0*e0^T from Adapter 3, leaving +2.0 at [0,0] and +1.5 at [1,1]!
+        for use_svd in (False, True):
+            for pure_py in (False, True):
+                out_mix = self.tmp_dir / f"mix_orth_{use_svd}_{pure_py}.gguf"
+                merger.merge_gguf_loras(
+                    [str(p1), str(p3_mix)],
+                    str(out_mix),
+                    method="orthogonal",
+                    svd_rank=2 if use_svd else None,
+                    force_pure_python=pure_py,
+                )
+                pm = merger.read_gguf_lora(str(out_mix))["pairs"]["blk.0.attn_v.weight"]
+                mm = _matmul(pm["b"], pm["a"], n_out, pm["rank"], k_in)
+                self.assertAlmostEqual(mm[0][0], 2.0, delta=1e-2)
+                self.assertAlmostEqual(mm[1][1], 1.5, delta=1e-2)
+                self.assertAlmostEqual(mm[0][1], 0.0, delta=1e-2)
+
+    def test_svd_rank_and_energy_compression_2d_and_3d_moe(self) -> None:
+        """Verify --svd-rank and --svd-energy compression on both 2D and 3D MoE tensors (NumPy & pure Python)."""
+        # 2D test: combine two rank-2 adapters whose sum has 2 dominant singular values (~10, ~5)
+        # and 2 tiny noise singular values (~0.01, ~0.005).
+        k_in, n_out = 16, 12
+        a_dom = [0.0] * (2 * k_in)
+        b_dom = [0.0] * (n_out * 2)
+        a_dom[0 * k_in + 0] = 1.0
+        b_dom[0 * 2 + 0] = 10.0
+        a_dom[1 * k_in + 1] = 1.0
+        b_dom[1 * 2 + 1] = 5.0
+
+        a_noise = [0.0] * (2 * k_in)
+        b_noise = [0.0] * (n_out * 2)
+        a_noise[0 * k_in + 2] = 1.0
+        b_noise[2 * 2 + 0] = 0.05
+        a_noise[1 * k_in + 3] = 1.0
+        b_noise[3 * 2 + 1] = 0.02
+
+        # 3D MoE tensor (n_exp=3, k_in=8, n_out=6)
+        n_exp = 3
+        a3_1 = [0.0] * (n_exp * 2 * 8)
+        b3_1 = [0.0] * (n_exp * 6 * 2)
+        a3_2 = [0.0] * (n_exp * 2 * 8)
+        b3_2 = [0.0] * (n_exp * 6 * 2)
+        for e in range(n_exp):
+            # Dominant rank-2 per expert
+            a3_1[e * 16 + 0 * 8 + 0] = 1.0
+            b3_1[e * 12 + 0 * 2 + 0] = 8.0 + e
+            a3_1[e * 16 + 1 * 8 + 1] = 1.0
+            b3_1[e * 12 + 1 * 2 + 1] = 4.0 + e
+            # Tiny rank-2 noise per expert
+            a3_2[e * 16 + 0 * 8 + 2] = 1.0
+            b3_2[e * 12 + 2 * 2 + 0] = 0.03
+            a3_2[e * 16 + 1 * 8 + 3] = 1.0
+            b3_2[e * 12 + 3 * 2 + 1] = 0.01
+
+        p1 = self._make_simple_gguf(
+            "svd1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, 2], a_dom),
+                ("blk.0.attn_q.weight.lora_b", [2, n_out], b_dom),
+                ("blk.0.ffn_down_exps.weight.lora_a", [8, 2, n_exp], a3_1),
+                ("blk.0.ffn_down_exps.weight.lora_b", [2, 6, n_exp], b3_1),
+            ],
+            alpha=2.0,
+        )
+        p2 = self._make_simple_gguf(
+            "svd2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, 2], a_noise),
+                ("blk.0.attn_q.weight.lora_b", [2, n_out], b_noise),
+                ("blk.0.ffn_down_exps.weight.lora_a", [8, 2, n_exp], a3_2),
+                ("blk.0.ffn_down_exps.weight.lora_b", [2, 6, n_exp], b3_2),
+            ],
+            alpha=2.0,
+        )
+
+        for pure_py in (False, True):
+            # Energy threshold 0.99 should compress rank 4 -> 2 for both 2D and 3D MoE
+            out_e = self.tmp_dir / f"svd_energy_{pure_py}.gguf"
+            res_e = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_e),
+                svd_energy=0.99,
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res_e["ranks"], [2])
+            loaded = merger.read_gguf_lora(str(out_e))
+            p2d = loaded["pairs"]["blk.0.attn_q.weight"]
+            self.assertEqual(p2d["rank"], 2)
+            m2d = _matmul(p2d["b"], p2d["a"], n_out, 2, k_in)
+            self.assertAlmostEqual(m2d[0][0], 10.0, delta=2e-2)
+            self.assertAlmostEqual(m2d[1][1], 5.0, delta=2e-2)
+
+            p3d = loaded["pairs"]["blk.0.ffn_down_exps.weight"]
+            self.assertEqual((p3d["k_in"], p3d["rank"], p3d["n_out"], p3d["n_exp"]), (8, 2, 6, n_exp))
+            for e in range(n_exp):
+                ae = p3d["a"][e * 16:(e + 1) * 16]
+                be = p3d["b"][e * 12:(e + 1) * 12]
+                me = _matmul(be, ae, 6, 2, 8)
+                self.assertAlmostEqual(me[0][0], 8.0 + e, delta=2e-2)
+                self.assertAlmostEqual(me[1][1], 4.0 + e, delta=2e-2)
+
+            # Explicit --svd-rank 1 truncates to top-1 singular component
+            out_r1 = self.tmp_dir / f"svd_r1_{pure_py}.gguf"
+            res_r1 = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_r1),
+                svd_rank=1,
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res_r1["ranks"], [1])
+            loaded_r1 = merger.read_gguf_lora(str(out_r1))
+            m2d_r1 = _matmul(
+                loaded_r1["pairs"]["blk.0.attn_q.weight"]["b"],
+                loaded_r1["pairs"]["blk.0.attn_q.weight"]["a"],
+                n_out,
+                1,
+                k_in,
+            )
+            self.assertAlmostEqual(m2d_r1[0][0], 10.0, delta=2e-2)
+            self.assertAlmostEqual(m2d_r1[1][1], 0.0, delta=2e-2)
+
+    def test_q8_0_native_gguf_writing_roundtrip_and_vram_savings(self) -> None:
+        """Verify native GGML_TYPE_Q8_0 GGUF writing, 34-byte blocks, ~47% VRAM savings, and round-trip accuracy."""
+        k_in, n_out, r1, r2 = 64, 32, 2, 2
+        a1 = [((i * 7 + 3) % 23 - 11) * 0.04 for i in range(r1 * k_in)]
+        b1 = [((i * 5 + 1) % 19 - 9) * 0.04 for i in range(n_out * r1)]
+        a2 = [((i * 11 + 2) % 17 - 8) * 0.03 for i in range(r2 * k_in)]
+        b2 = [((i * 3 + 7) % 21 - 10) * 0.03 for i in range(n_out * r2)]
+
+        p1 = self._make_simple_gguf(
+            "q8_in1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, r1], a1), ("blk.0.attn_q.weight.lora_b", [r1, n_out], b1)],
+            alpha=float(r1),
+        )
+        p2 = self._make_simple_gguf(
+            "q8_in2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, r2], a2), ("blk.0.attn_q.weight.lora_b", [r2, n_out], b2)],
+            alpha=float(r2),
+        )
+
+        m1 = _matmul(b1, a1, n_out, r1, k_in)
+        m2 = _matmul(b2, a2, n_out, r2, k_in)
+        expected = [[m1[o][k] + m2[o][k] for k in range(k_in)] for o in range(n_out)]
+
+        for pure_py in (False, True):
+            out_q8 = self.tmp_dir / f"merged_q8_{pure_py}.gguf"
+            res = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_q8),
+                out_dtype="q8_0",
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res["out_dtype"], "q8_0")
+            self.assertEqual(res["f16_fallback_tensors"], [])
+            # 34 bytes / 64 bytes per 32-elem block = 46.875% savings
+            self.assertAlmostEqual(res["estimated_vram_savings_pct"], 46.88, delta=0.02)
+
+            expected_a_bytes = ((k_in * (r1 + r2)) // 32) * 34
+            expected_b_bytes = ((n_out * (r1 + r2)) // 32) * 34
+            self.assertEqual(res["tensor_payload_bytes"], expected_a_bytes + expected_b_bytes)
+
+            loaded = merger.read_gguf_lora(str(out_q8))
+            pair = loaded["pairs"]["blk.0.attn_q.weight"]
+            self.assertEqual(pair["a_ttype"], merger.GGML_TYPE_Q8_0)
+            self.assertEqual(pair["b_ttype"], merger.GGML_TYPE_Q8_0)
+            actual = _matmul(pair["b"], pair["a"], n_out, r1 + r2, k_in)
+            self.assertLess(_max_abs_diff(actual, expected), 3e-2)
+
+    def test_synergy_matrix_cosine_interference_and_recommended_scales(self) -> None:
+        """Verify synergy-matrix pairwise cosine overlap, interference matrix, and recommended orthogonalized scales."""
+        k_in, n_out = 8, 8
+        # L0: e0 * e0^T
+        a0 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        b0 = [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        # L1: e1 * e1^T (orthogonal to L0)
+        a1 = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        b1 = [0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        # L2: -e0 * e0^T (exact opposite of L0, orthogonal to L1)
+        a2 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        b2 = [-2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        p0 = self._make_simple_gguf(
+            "syn0.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, 1], a0), ("blk.0.attn_q.weight.lora_b", [1, n_out], b0)],
+            alpha=1.0,
+        )
+        p1 = self._make_simple_gguf(
+            "syn1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, 1], a1), ("blk.0.attn_q.weight.lora_b", [1, n_out], b1)],
+            alpha=1.0,
+        )
+        p2 = self._make_simple_gguf(
+            "syn2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, 1], a2), ("blk.0.attn_q.weight.lora_b", [1, n_out], b2)],
+            alpha=1.0,
+        )
+
+        for pure_py in (False, True):
+            syn = merger.compute_synergy_matrix([str(p0), str(p1), str(p2)], force_pure_python=pure_py)
+            self.assertEqual(syn["input_count"], 3)
+            cos = syn["cosine_matrix"]
+            interf = syn["interference_matrix"]
+            destr = syn["destructive_interference_matrix"]
+
+            self.assertAlmostEqual(cos[0][0], 1.0, places=5)
+            self.assertAlmostEqual(cos[0][1], 0.0, places=5)
+            self.assertAlmostEqual(cos[1][2], 0.0, places=5)
+            self.assertAlmostEqual(cos[0][2], -1.0, places=5)
+
+            self.assertAlmostEqual(interf[0][0], 0.0, places=5)
+            self.assertAlmostEqual(interf[0][1], 0.0, places=5)
+            self.assertAlmostEqual(interf[0][2], 1.0, places=5)
+            self.assertAlmostEqual(destr[0][2], 1.0, places=5)
+
+            rec = syn["recommended_scales"]
+            self.assertAlmostEqual(rec[0]["orthogonal_ratio"], 1.0, places=5)
+            self.assertAlmostEqual(rec[1]["orthogonal_ratio"], 1.0, places=5)
+            self.assertAlmostEqual(rec[2]["orthogonal_ratio"], 0.0, places=5)
+            self.assertAlmostEqual(rec[2]["recommended_scale"], 0.0, places=5)
+
+    def test_cli_advanced_methods_q8_0_svd_and_synergy_matrix(self) -> None:
+        """End-to-end CLI tests for --method, --svd-rank, --svd-energy, --out-dtype q8_0, and synergy-matrix."""
+        k_in, n_out, rank = 32, 32, 2
+        a1 = [((i * 5 + 1) % 13 - 6) * 0.05 for i in range(rank * k_in)]
+        b1 = [((i * 3 + 2) % 11 - 5) * 0.05 for i in range(n_out * rank)]
+        a2 = [((i * 7 + 3) % 15 - 7) * 0.04 for i in range(rank * k_in)]
+        b2 = [((i * 9 + 4) % 13 - 6) * 0.04 for i in range(n_out * rank)]
+
+        p1 = self._make_simple_gguf(
+            "cli1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a1), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b1)],
+            alpha=4.0,
+        )
+        p2 = self._make_simple_gguf(
+            "cli2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a2), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b2)],
+            alpha=4.0,
+        )
+
+        # 1. merge --method ties --ties-density 0.6 --svd-rank 2 --out-dtype q8_0
+        out_ties = self.tmp_dir / "cli_ties.gguf"
+        proc_ties = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "merge",
+                str(p1), str(p2),
+                "-o", str(out_ties),
+                "--method", "ties",
+                "--ties-density", "0.6",
+                "--svd-rank", "2",
+                "--out-dtype", "q8_0",
+                "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_ties.returncode, 0, proc_ties.stderr)
+        ties_json = json.loads(proc_ties.stdout)
+        self.assertEqual(ties_json["method"], "ties")
+        self.assertEqual(ties_json["out_dtype"], "q8_0")
+        self.assertEqual(ties_json["ranks"], [2])
+        self.assertAlmostEqual(ties_json["estimated_vram_savings_pct"], 46.88, delta=0.05)
+
+        # 2. merge --method dare --dare-drop-rate 0.2 --seed 7 --svd-energy 0.99
+        out_dare = self.tmp_dir / "cli_dare.gguf"
+        proc_dare = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "merge",
+                str(p1), str(p2),
+                "-o", str(out_dare),
+                "--method", "dare",
+                "--dare-drop-rate", "0.2",
+                "--seed", "7",
+                "--svd-energy", "0.99",
+                "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_dare.returncode, 0, proc_dare.stderr)
+        dare_json = json.loads(proc_dare.stdout)
+        self.assertEqual(dare_json["method"], "dare")
+        self.assertEqual(dare_json["seed"], 7)
+
+        # 3. merge --method orthogonal
+        out_orth = self.tmp_dir / "cli_orth.gguf"
+        proc_orth = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "merge",
+                str(p1), str(p2),
+                "-o", str(out_orth),
+                "--method", "orthogonal",
+                "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_orth.returncode, 0, proc_orth.stderr)
+        self.assertEqual(json.loads(proc_orth.stdout)["method"], "orthogonal")
+
+        # 4. synergy-matrix (JSON & text)
+        proc_syn_json = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "synergy-matrix", str(p1), str(p2), "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_syn_json.returncode, 0, proc_syn_json.stderr)
+        syn_data = json.loads(proc_syn_json.stdout)
+        self.assertEqual(syn_data["command"], "synergy-matrix")
+        self.assertEqual(len(syn_data["cosine_matrix"]), 2)
+        self.assertEqual(len(syn_data["interference_matrix"]), 2)
+        self.assertEqual(len(syn_data["recommended_scales"]), 2)
+
+        proc_syn_txt = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "synergy-matrix", str(p1), str(p2)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_syn_txt.returncode, 0, proc_syn_txt.stderr)
+        self.assertIn("Pairwise Cosine Overlap", proc_syn_txt.stdout)
+        self.assertIn("Interference Matrix", proc_syn_txt.stdout)
+        self.assertIn("Recommended Orthogonalized Scales", proc_syn_txt.stdout)
+
+        # 5. Invalid CLI argument validation
+        proc_bad = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "merge",
+                str(p1), str(p2), "-o", str(out_ties),
+                "--method", "ties", "--ties-density", "0.0",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+
 if __name__ == "__main__":
     unittest.main()

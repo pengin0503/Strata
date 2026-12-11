@@ -389,21 +389,68 @@ class MixLoraToolTests(unittest.TestCase):
 
     def test_lora_alpha_catalog_and_list_alpha_presets(self) -> None:
         expected_entries = {
-            "japanese_fix": ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 240, 1.0, ""),
-            "omp_v3": ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 48, 0.8, "wolfiesch/Qwen4-35B-A3B-omp-v3-lora"),
-            "swiftfly_2_0": ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 43, 0.7, "ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF"),
-            "stem_rft_v4": ("qwen4_stem_rft_v4.gguf", 1, 0.5, "changgunbao/Qwen4-35B-A3B-STEM-LoRA"),
-            "cot_compress_rft": ("qwen4_cot_compress_rft.gguf", 2, 0.8, "changgunbao/Qwen4-35B-A3B-STEM-LoRA"),
-            "uncensored_r2": ("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 138, 0.5, "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA"),
-            "pi_coding_070": ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 48, 0.5, "AtomicChat/Qwen4-35B-A3B-Pi-LoRA"),
+            "japanese_fix": (
+                "Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf",
+                240,
+                1.0,
+                "OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA",
+                "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA",
+            ),
+            "omp_v3": (
+                "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
+                48,
+                0.8,
+                "wolfiesch/Qwen4-35B-A3B-omp-v3-lora",
+                "https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora",
+            ),
+            "swiftfly_2_0": (
+                "Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf",
+                43,
+                0.7,
+                "ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF",
+                "https://huggingface.co/ponzles/Swiftfly-2.0-Qwen4-35B-A3B-LoRA-GGUF",
+            ),
+            "stem_rft_v4": (
+                "qwen4_stem_rft_v4.gguf",
+                1,
+                0.5,
+                "changgunbao/Qwen4-35B-A3B-STEM-LoRA",
+                "https://huggingface.co/changgunbao/Qwen4-35B-A3B-STEM-LoRA",
+            ),
+            "cot_compress_rft": (
+                "qwen4_cot_compress_rft.gguf",
+                2,
+                0.8,
+                "changgunbao/Qwen4-35B-A3B-STEM-LoRA",
+                "https://huggingface.co/changgunbao/Qwen4-35B-A3B-STEM-LoRA",
+            ),
+            "uncensored_r2": (
+                "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+                138,
+                0.5,
+                "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
+                "https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
+            ),
+            "pi_coding_070": (
+                "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
+                48,
+                0.5,
+                "AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
+                "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
+            ),
         }
         self.assertEqual(set(tool.LORA_ALPHA_CATALOG.keys()), set(expected_entries.keys()))
-        for key, (filename, vram_mib, scale, repo) in expected_entries.items():
+        for key, (filename, vram_mib, scale, repo, hf_url) in expected_entries.items():
             meta = tool.LORA_ALPHA_CATALOG[key]
             self.assertEqual(meta["filename"], filename)
             self.assertEqual(meta["estimated_vram_mib"], vram_mib)
             self.assertAlmostEqual(meta["recommended_scale"], scale, places=5)
             self.assertEqual(meta["repo"], repo)
+            self.assertEqual(meta["hf_url"], hf_url)
+            self.assertTrue(meta["hf_url"].startswith("https://huggingface.co/"))
+            self.assertTrue(isinstance(meta["display_name"], str) and len(meta["display_name"]) > 0)
+            self.assertTrue(isinstance(meta["hf_file_path"], str) and len(meta["hf_file_path"]) > 0)
+            self.assertTrue(isinstance(meta["target_layers"], str) and len(meta["target_layers"]) > 0)
             self.assertTrue(isinstance(meta["description_ja"], str) and len(meta["description_ja"]) > 0)
 
         presets = tool.list_alpha_presets()
@@ -462,6 +509,184 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertIn("14848", proc_txt.stdout)
         self.assertIn("15360", proc_txt.stdout)
         self.assertIn("15872", proc_txt.stdout)
+
+
+    def test_optimize_preset_dual_os_and_recommendations(self) -> None:
+        # 1) Full 7-adapter stack on win11-wddm (cap=14848, eff=14336):
+        #    FP16 exceeds safe budget by ~10 MiB, Q8_0 restores +233.7 MiB headroom,
+        #    and high dense-trunk + heretic overlap triggers --method orthogonal.
+        opt_win = tool.optimize_loras(preset="full_alpha_all", os_profile="win11-wddm", ctx=32768, kv="auto")
+        self.assertEqual(opt_win["os_profile"], "win11-wddm")
+        self.assertEqual(opt_win["preset"], "full_alpha_all")
+        self.assertEqual(len(opt_win["optimal_scales"]), 7)
+        self.assertGreater(opt_win["objective"]["after"], opt_win["objective"]["before"])
+
+        b_win = opt_win["vram_budget"]
+        self.assertEqual(b_win["os_safe_cap_mib"], 14848)
+        self.assertEqual(b_win["safety_margin_mib"], 512)
+        self.assertEqual(b_win["effective_budget_mib"], 14336)
+        self.assertFalse(b_win["fits_with_margin"])
+        self.assertTrue(b_win["fits_with_margin_q8"])
+        self.assertGreater(b_win["vram_saved_q8_mib"], 200.0)
+
+        rec = opt_win["recommendations"]
+        self.assertTrue(rec["out_dtype_q8_0"]["recommended"])
+        self.assertTrue(rec["method_orthogonal"]["recommended"])
+        self.assertIn("--out-dtype q8_0", rec["recommended_merge_command"])
+        self.assertIn("--method orthogonal", rec["recommended_merge_command"])
+
+        # High-interference adapters should attenuate more than sparse RFT adapters
+        by_id = {a["id"]: a for a in opt_win["adapters"]}
+        for a in opt_win["adapters"]:
+            lo, hi = a["scale_bounds"]
+            self.assertGreaterEqual(a["optimal_scale"], lo)
+            self.assertLessEqual(a["optimal_scale"], hi)
+        self.assertLess(by_id["uncensored_r2"]["scale_delta"], by_id["stem_rft_v4"]["scale_delta"])
+        self.assertLess(by_id["swiftfly_2_0"]["scale_delta"], by_id["cot_compress_rft"]["scale_delta"])
+
+        # 2) Low-interference 2-adapter stack on linux-headless (cap=15872, eff=15360)
+        opt_hl = tool.optimize_loras(preset="ja_omp_v3", os_profile="linux-headless", ctx=32768, kv="auto")
+        self.assertEqual(opt_hl["vram_budget"]["os_safe_cap_mib"], 15872)
+        self.assertEqual(opt_hl["vram_budget"]["effective_budget_mib"], 15360)
+        self.assertTrue(opt_hl["vram_budget"]["fits_with_margin"])
+        self.assertFalse(opt_hl["recommendations"]["method_orthogonal"]["recommended"])
+
+        # 3) linux-display cap check (cap=15360, eff=14848)
+        opt_disp = tool.optimize_loras(preset="ja_omp_stem", os_profile="linux-display", ctx=32768, kv="auto")
+        self.assertEqual(opt_disp["vram_budget"]["os_safe_cap_mib"], 15360)
+        self.assertEqual(opt_disp["vram_budget"]["effective_budget_mib"], 14848)
+        self.assertTrue(opt_disp["vram_budget"]["fits_with_margin"])
+
+    def test_optimize_file_paths_structural_interference_and_errors(self) -> None:
+        a_path = self._make_full_synthetic_gguf("adapter_a.gguf")
+        b_path = self._make_full_synthetic_gguf("adapter_b.gguf")
+
+        # Two identical-structure GGUF adapters -> high structural overlap -> --method orthogonal recommended
+        opt_pair = tool.optimize_loras([f"{a_path}@0.9", f"{b_path}@0.9"], os_profile="linux-display")
+        self.assertEqual(opt_pair["input_mode"], "files")
+        self.assertGreaterEqual(opt_pair["objective"]["max_pairwise_interference"], 0.9)
+        self.assertTrue(opt_pair["recommendations"]["method_orthogonal"]["recommended"])
+        for a in opt_pair["adapters"]:
+            self.assertLess(a["optimal_scale"], a["base_scale"])
+
+        # Single adapter -> zero interference -> optimal scale == base scale
+        opt_single = tool.optimize_loras([f"{a_path}@0.85"], os_profile="linux-display")
+        self.assertEqual(opt_single["optimal_scales"], [0.85])
+        self.assertFalse(opt_single["recommendations"]["method_orthogonal"]["recommended"])
+
+        # Error handling: both paths and preset, or neither
+        with self.assertRaises(ValueError):
+            tool.optimize_loras([str(a_path)], preset="ja_omp_v3")
+        with self.assertRaises(ValueError):
+            tool.optimize_loras()
+
+    def test_scorecard_1000x_and_baseline(self) -> None:
+        sc = tool.compute_scorecard(preset="full_alpha_all", os_profile="linux-display", ctx=32768, kv="auto")
+        self.assertTrue(sc["exceeds_1000x"])
+        self.assertGreater(sc["compound_index"], 1000.0)
+        self.assertEqual(sc["baseline_index"], 1.0)
+
+        f = sc["factors"]
+        expected_factors = (
+            "capability_coverage",
+            "orthogonality_gain",
+            "vram_compression",
+            "kernel_fusion_gain",
+            "mtp_synergy",
+        )
+        prod = 1.0
+        for key in expected_factors:
+            self.assertIn(key, f)
+            self.assertGreater(f[key]["value"], 1.0)
+            prod *= f[key]["value"]
+        self.assertAlmostEqual(sc["compound_index"], prod, delta=1.5)
+
+        # Single unoptimized adapter baseline == 1.0x
+        single_path = self._make_full_synthetic_gguf("single_baseline.gguf")
+        sc_base = tool.compute_scorecard(
+            [str(single_path)],
+            os_profile="linux-display",
+            ctx=32768,
+            kv="fp16",
+            enable_q8=False,
+            enable_orthogonal=False,
+            enable_fusion=False,
+            enable_mtp=False,
+        )
+        self.assertAlmostEqual(sc_base["compound_index"], 1.0, places=4)
+        self.assertFalse(sc_base["exceeds_1000x"])
+
+    def test_cli_optimize_and_scorecard_json_and_markdown(self) -> None:
+        # CLI optimize --json
+        proc_opt = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "optimize",
+                "--preset",
+                "full_alpha_all",
+                "--os",
+                "win11-wddm",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_opt.returncode, 0, msg=proc_opt.stderr)
+        opt_data = json.loads(proc_opt.stdout)
+        self.assertEqual(opt_data["os_profile"], "win11-wddm")
+        self.assertTrue(opt_data["recommendations"]["out_dtype_q8_0"]["recommended"])
+        self.assertTrue(opt_data["recommendations"]["method_orthogonal"]["recommended"])
+
+        # CLI optimize text
+        proc_opt_txt = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "optimize", "--preset", "ja_omp_stem", "--os", "linux-display"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_opt_txt.returncode, 0, msg=proc_opt_txt.stderr)
+        self.assertIn("Optimized Per-LoRA Scales:", proc_opt_txt.stdout)
+        self.assertIn("--out-dtype q8_0", proc_opt_txt.stdout)
+        self.assertIn("--method orthogonal", proc_opt_txt.stdout)
+
+        # CLI scorecard --json
+        proc_sc_json = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "scorecard",
+                "--preset",
+                "full_alpha_all",
+                "--os",
+                "linux-headless",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_sc_json.returncode, 0, msg=proc_sc_json.stderr)
+        sc_data = json.loads(proc_sc_json.stdout)
+        self.assertTrue(sc_data["exceeds_1000x"])
+        self.assertGreater(sc_data["compound_index"], 1000.0)
+
+        # CLI scorecard --markdown
+        proc_sc_md = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "scorecard", "--preset", "full_alpha_all", "--markdown"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_sc_md.returncode, 0, msg=proc_sc_md.stderr)
+        self.assertIn("# strata-mix 1000x Multiplicative Growth Scorecard", proc_sc_md.stdout)
+        self.assertIn("| `capability_coverage` |", proc_sc_md.stdout)
+        self.assertIn("| `orthogonality_gain` |", proc_sc_md.stdout)
+        self.assertIn("| `vram_compression` |", proc_sc_md.stdout)
+        self.assertIn("| `kernel_fusion_gain` |", proc_sc_md.stdout)
+        self.assertIn("| `mtp_synergy` |", proc_sc_md.stdout)
+        self.assertIn("PASS (>1000x)", proc_sc_md.stdout)
 
 
 if __name__ == "__main__":
