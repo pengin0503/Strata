@@ -288,6 +288,8 @@ struct MixRuntime {
     hipStream_t stream2 = nullptr;
     hipEvent_t ev_fork = nullptr;
     hipEvent_t ev_join = nullptr;
+    hipEvent_t ev_step_h2d = nullptr;
+    bool step_h2d_inflight = false;
     int pos = 0;
 
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib, bool enable_spec = false) {
@@ -298,6 +300,7 @@ struct MixRuntime {
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
         check_hip(hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming), "ev_fork");
         check_hip(hipEventCreateWithFlags(&ev_join, hipEventDisableTiming), "ev_join");
+        check_hip(hipEventCreateWithFlags(&ev_step_h2d, hipEventDisableTiming), "ev_step_h2d");
 
         // Reserve enough VRAM for GDN/QSA states + KV cache + prefill scratch (+ MTP if enabled).
         // Scales dynamically with both max_ctx and KV format (fp16=20, int8=11, k8v4=8 MiB/1K)
@@ -908,6 +911,10 @@ struct MixRuntime {
     }
 
     void verify_step(const int32_t* win_ids, int N, int32_t* out_am, int& out_keep) {
+        if (step_h2d_inflight) {
+            check_hip(hipEventSynchronize(ev_step_h2d), "verify wait step h2d");
+            step_h2d_inflight = false;
+        }
         std::string err;
         for (int i = 0; i < N; ++i) {
             model.embed_row_f32(win_ids[i], h_embed_pinned + static_cast<size_t>(i) * kD);
@@ -1122,6 +1129,10 @@ struct MixRuntime {
     }
 
     int step(int32_t token_id, bool want_next, bool debug = false) {
+        if (step_h2d_inflight) {
+            check_hip(hipEventSynchronize(ev_step_h2d), "step wait prev h2d");
+            step_h2d_inflight = false;
+        }
         std::string err;
         // 1. Host embed dequant + H2D
         model.embed_row_f32(token_id, h_embed_pinned);
@@ -1138,6 +1149,17 @@ struct MixRuntime {
             ple_ctx[0] = ple_ctx[1];
             ple_ctx[1] = token_id;
             check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "ple H2D");
+        }
+
+        // Wave 15a: For want_next==false (eager prefill), guard pinned H2D buffers with a
+        // lightweight event instead of stalling the entire GPU stream on every token.
+        static const bool eager_step_sync = []() {
+            const char* v = std::getenv("STRATA_MIX_EAGER_STEP_SYNC");
+            return v && std::atoi(v) != 0;
+        }();
+        if (!want_next && !eager_step_sync && ev_step_h2d) {
+            check_hip(hipEventRecord(ev_step_h2d, stream), "step record h2d");
+            step_h2d_inflight = true;
         }
 
         // Fast HIP Graph decode path (opt-in --graph 1, want_next == true, !debug)
@@ -1168,7 +1190,9 @@ struct MixRuntime {
         enqueue_40l_body(/*use_dev_pos=*/false, want_next);
         ++pos;
         if (!want_next) {
-            check_hip(hipStreamSynchronize(stream), "prefill step sync");
+            if (eager_step_sync || !ev_step_h2d) {
+                check_hip(hipStreamSynchronize(stream), "prefill step sync");
+            }
             return -1;
         }
         check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
@@ -1762,10 +1786,15 @@ struct MixRuntime {
     }
 
     ~MixRuntime() {
+        if (step_h2d_inflight && stream) {
+            (void)hipStreamSynchronize(stream);
+            step_h2d_inflight = false;
+        }
         for (int i = 0; i <= kMaxN; ++i) {
             if (verify_graph_exec[i]) (void)hipGraphExecDestroy(verify_graph_exec[i]);
         }
         if (decode_graph_exec) (void)hipGraphExecDestroy(decode_graph_exec);
+        if (ev_step_h2d) (void)hipEventDestroy(ev_step_h2d);
         if (ev_fork) (void)hipEventDestroy(ev_fork);
         if (ev_join) (void)hipEventDestroy(ev_join);
         if (stream2) (void)hipStreamDestroy(stream2);
