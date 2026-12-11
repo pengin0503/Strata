@@ -780,7 +780,7 @@ struct MixRuntime {
 
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                 if (!strata::q4lite::attn_window_dev(attn_shape, aw, attn_states[il], attn_scratch, attn_win_dev, attn_vb[il],
-                                                     N, d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, err)) {
+                                                     N, d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, err, /*preserve_tail=*/true)) {
                     std::fprintf(stderr, "ERROR: attn_window_dev L%d: %s\n", il, err.c_str());
                     std::exit(1);
                 }
@@ -884,7 +884,7 @@ struct MixRuntime {
                 }
             } else {
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
-                if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream, err)) {
+                if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream, err, /*tail_preserved=*/true)) {
                     std::fprintf(stderr, "ERROR: attn_window_commit_dev L%d: %s\n", il, err.c_str());
                     std::exit(1);
                 }
@@ -1122,20 +1122,24 @@ struct MixRuntime {
     // Supports Avalon dynamic ubatch (STRATA_MIX_DYNAMIC_UBATCH=1 or max_chunk == -1) clamped to OS safe cap.
     void prefill_chunks(const int32_t* ids, int total_n, int max_chunk) {
         if (total_n <= 0) return;
-        const bool use_dyn_ubatch = (max_chunk < 0) || []() {
+        static const bool env_dyn_ubatch = []() {
             const char* v = std::getenv("STRATA_MIX_DYNAMIC_UBATCH");
             return v && std::atoi(v) != 0;
         }();
+        const bool use_dyn_ubatch = (max_chunk < 0) || env_dyn_ubatch;
         int eff_chunk = (max_chunk > 0) ? max_chunk : 2048;
         if (use_dyn_ubatch) {
             size_t free_b = 0, total_b = 0;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
                 const size_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
-                size_t cap_mib = 15360;
-                if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
-                    const long long v = std::atoll(cap_env);
-                    if (v >= 4096) cap_mib = static_cast<size_t>(v);
-                }
+                static const size_t cap_mib = []() -> size_t {
+                    size_t cap = 15360;
+                    if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
+                        const long long v = std::atoll(cap_env);
+                        if (v >= 4096) cap = static_cast<size_t>(v);
+                    }
+                    return cap;
+                }();
                 // Keep 512 MiB safety margin below OS safe cap (zero GTT spill / 0-SSD invariant)
                 const size_t safe_ceiling_b = (cap_mib > 512 ? (cap_mib - 512) : cap_mib) * 1024ULL * 1024ULL;
                 const size_t headroom_b = (safe_ceiling_b > used_b) ? (safe_ceiling_b - used_b) : 0;
@@ -1242,11 +1246,11 @@ struct MixRuntime {
         check_hip(hipMalloc(&p_attn_sc_buf, strata::q4lite::attn_scratch_bytes(attn_shape, Cmax, max_ctx)), "pf attn_sc");
         strata::q4lite::attn_scratch_assign(attn_shape, Cmax, max_ctx, p_attn_sc_buf, pf_attn_sc);
 
-        const bool use_pf_combine = []() {
+        static const bool use_pf_combine = []() {
             const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
             return v && std::atoi(v) != 0;
         }();
-        const bool use_pf_async_ple = []() {
+        static const bool use_pf_async_ple = []() {
             const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
             return v && std::atoi(v) != 0;
         }();
@@ -1275,11 +1279,11 @@ struct MixRuntime {
         int exp_off[kNExp + 1];
         int exp_cur[kNExp];
 
-        const bool use_wmma_64x32 = []() {
+        static const bool use_wmma_64x32 = []() {
             const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
             return v && std::atoi(v) != 0;
         }();
-        const bool use_pf_hc_fuse = []() {
+        static const bool use_pf_hc_fuse = []() {
             const char* v = std::getenv("STRATA_MIX_PF_HC_FUSE");
             return v && std::atoi(v) != 0;
         }();
@@ -1367,11 +1371,11 @@ struct MixRuntime {
             strata::q4lite::gpu::hc_mix(p_u, p_hn, M_rows, kHc, kD, p_x, stream);
         };
 
-        const bool use_pf_wmma_v2 = []() {
+        static const bool use_pf_wmma_v2 = []() {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_V2");
             return v && std::atoi(v) != 0;
         }();
-        const bool use_pf_wmma_router = []() {
+        static const bool use_pf_wmma_router = []() {
             const char* v = std::getenv("STRATA_MIX_PF_WMMA_ROUTER");
             return v && std::atoi(v) != 0;
         }();
