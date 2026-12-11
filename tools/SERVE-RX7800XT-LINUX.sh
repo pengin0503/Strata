@@ -277,6 +277,7 @@ ALL_OPT_IN_VARS=(
   STRATA_DECODE_MEGA_FUSE
   STRATA_Q4_CONV_TILE STRATA_Q4_ROUTER_N STRATA_Q4_EAGER_VERIFY_OPT
   STRATA_MIX_MOE_DEDUP_VGPR128 STRATA_MIX_BM64_TEMPLATE_SPLIT STRATA_MIX_PF_GPU_ROUTE_PLAN
+  STRATA_Q4_GDN_CONV_FOLD STRATA_SPEC_PROB STRATA_MIX_L2_PF
 )
 for v in "${ALL_OPT_IN_VARS[@]}"; do
   unset "${v}" || true
@@ -410,6 +411,9 @@ apply_wave_x_flags() {
   add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "1"
   add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "1"
   add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "1"
+  # Wave 18 Muse Windows->Linux parity: GDN conv-fold (H16, ~+1.7% prefill) + lossless SPEC_PROB sampling
+  add_env "STRATA_Q4_GDN_CONV_FOLD" "1"
+  add_env "STRATA_SPEC_PROB" "1"
 }
 
 case "${PROFILE}" in
@@ -558,6 +562,9 @@ case "${PROFILE}" in
     add_env "STRATA_MIX_MOE_DEDUP_VGPR128" "0"
     add_env "STRATA_MIX_BM64_TEMPLATE_SPLIT" "0"
     add_env "STRATA_MIX_PF_GPU_ROUTE_PLAN" "0"
+    add_env "STRATA_Q4_GDN_CONV_FOLD" "0"
+    add_env "STRATA_SPEC_PROB" "0"
+    add_env "STRATA_MIX_L2_PF" "0"
     ENGINE_ARGS=(
       --native "${MODEL_PATH}"
       --ple-gguf "${NGRAM_PATH}"

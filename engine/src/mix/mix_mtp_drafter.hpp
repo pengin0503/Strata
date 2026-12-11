@@ -98,6 +98,7 @@ struct MixMtpDrafter {
     bool use_frspec_48k = false;
     int frspec_rows = 0;
     int32_t* d_fr_ids = nullptr;
+    std::vector<int32_t> h_fr_ids;
     uint8_t* d_lm_q4 = nullptr;
     uint16_t* d_lm_s4 = nullptr;
     size_t q4_lm_bytes = 0;
@@ -436,6 +437,7 @@ struct MixMtpDrafter {
             const size_t s4_b = static_cast<size_t>(frspec_rows) * (head.K / 128) * sizeof(uint16_t);
             check(hipMalloc(&d_fr_ids, ids_b), "mtp d_fr_ids");
             check(hipMemcpy(d_fr_ids, fr_ids.data(), ids_b, hipMemcpyHostToDevice), "mtp fr_ids h2d");
+            h_fr_ids = fr_ids;
             check(hipMalloc(&d_lm_q4, q4_b), "mtp d_fr_q4");
             check(hipMalloc(&d_lm_s4, s4_b), "mtp d_fr_s4");
             q4_lm_bytes = ids_b + q4_b + s4_b;
@@ -717,6 +719,19 @@ struct MixMtpDrafter {
     }
 
     const float* last_stream() const { return d_Rsel; }
+
+    // Wave 18 (Muse #8 SPEC_PROB): expose draft logits and FR-Spec ID map for probabilistic sampling.
+    const float* logits_dev() const noexcept { return d_lg; }
+    int logits_vocab_size() const noexcept { return (use_frspec_48k && d_lm_q4 && d_fr_ids) ? frspec_rows : kV; }
+    const int32_t* frspec_ids_host() const noexcept {
+        return (use_frspec_48k && !h_fr_ids.empty()) ? h_fr_ids.data() : nullptr;
+    }
+    void copy_logits_sync(float* h_out) const {
+        const int rows = logits_vocab_size();
+        check(hipMemcpyAsync(h_out, d_lg, static_cast<size_t>(rows) * sizeof(float), hipMemcpyDeviceToHost, stream),
+              "mtp logits d2h");
+        check(hipStreamSynchronize(stream), "mtp logits sync");
+    }
 
     double total_mib() const { return (w_bytes + expert_bytes + arena_bytes + q4_lm_bytes) / 1048576.0; }
 
