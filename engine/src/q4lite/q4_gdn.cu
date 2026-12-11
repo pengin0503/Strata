@@ -230,6 +230,23 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         K::fused_gdn_step_norm(st.S, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
         return launch_ok(err, "gdn_run(decode)");
     }
+#if defined(STRATA_USE_HIP)
+    // Wave 18 (Muse #5 GDN conv-fold, opt-in default OFF): STRATA_Q4_GDN_CONV_FOLD=1 (or STRATA_GDN_FUSE_GFX11=1)
+    // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full 64-token chunks.
+    static const bool conv_fold = [] {
+        const int v = env_int("STRATA_Q4_GDN_CONV_FOLD", -1);
+        if (v >= 0) return v != 0;
+        return env_int("STRATA_GDN_FUSE_GFX11", 0) != 0;
+    }();
+    static const bool hip_no_chunk_cf = env_set("STRATA_Q4_HIP_NO_CHUNK");
+    static const bool hip_tc_scan_cf = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
+    if (conv_fold && hip_tc_scan_cf && !hip_no_chunk_cf && N >= 64 && (N % 64) == 0) {
+        if (gdn_wmma_conv_scan(st.hist, qkv, w.conv, sc.h, st.S, sc.gate, sc.beta, z, w.norm, kEps, kEps, sc.oc, N, y, stream)) {
+            conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
+            return launch_ok(err, "gdn_run(wmma conv-fold)");
+        }
+    }
+#endif
     static const int conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);  // opt-in (default 0=OFF); valid: 8, 16, 32, 64
     if (conv_tile == 64) {
         conv_l2_temporal_tiled_kernel<64><<<dim3((N + 63) / 64, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
