@@ -1235,6 +1235,14 @@ def prepare_mix_serve_launch(
     temperature = float(sampling.get("temperature", cfg.get("temperature", 0.6)))
     requested_chunk = int(cfg.get("prefill_chunk") or 2048)
     use_hip_graph = bool(cfg.get("use_hip_graph", sys.platform != "win32"))
+    raw_loras = cfg.get("loras")
+    if raw_loras is None:
+        raw_loras = cfg.get("lora")
+    if raw_loras is None and cfg.get("lora_path"):
+        raw_loras = {
+            "path": str(cfg.get("lora_path")),
+            "scale": float(cfg.get("lora_scale", 1.0)),
+        }
 
     plan = mix_serve_adapter.build_mix_serve_plan(
         binary_path=exe,
@@ -1248,6 +1256,7 @@ def prepare_mix_serve_launch(
         enable_mtp_rejection_sampling=bool(cfg.get("mtp_rejection_sampling", True)),
         requested_prefill_chunk=requested_chunk,
         use_hip_graph=use_hip_graph,
+        loras=raw_loras,
         base_env=base_env,
     )
     # StrataEngine prepends `[exe, "--serve", *args]`, so strip the leading binary and "--serve".
