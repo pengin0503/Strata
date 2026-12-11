@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -408,6 +409,19 @@ __device__ __forceinline__ void decode_half16_mxfp8(const uint8_t* row, int ib_g
 }
 #endif
 
+template <int O>
+__device__ __forceinline__ float warp_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int x = __float_as_int(v);
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
 __global__ void __launch_bounds__(256) quant_act_mxfp8_kernel(const float* __restrict__ x, int64_t nblk,
                                                               uint8_t* __restrict__ xa) {
 #if defined(STRATA_FP8_MXF_DEV)
@@ -421,11 +435,16 @@ __global__ void __launch_bounds__(256) quant_act_mxfp8_kernel(const float* __res
         const float v1 = isfinite(r1) ? r1 : 0.0f;
         float a0 = fabsf(v0);
         float a1 = fabsf(v1);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-            a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
-        }
+        a0 = fmaxf(a0, warp_xor_f32<16>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<16>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<8>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<8>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<4>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<4>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<2>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<2>(a1));
+        a0 = fmaxf(a0, warp_xor_f32<1>(a0));
+        a1 = fmaxf(a1, warp_xor_f32<1>(a1));
         uint8_t sc0 = 1u, sc1 = 1u;
         float inv0 = 0.0f, inv1 = 0.0f;
         amax_to_ue8m0(a0, sc0, inv0);
@@ -625,8 +644,9 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_kernel(Batch b, NativeGeom g
                             hv[i] = isfinite(hv_raw) ? hv_raw : 0.0f;
                             am = fmaxf(am, fabsf(hv[i]));
                         }
-#pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                        am = fmaxf(am, warp_xor_f32<4>(am));
+                        am = fmaxf(am, warp_xor_f32<8>(am));
+                        am = fmaxf(am, warp_xor_f32<16>(am));
                         if (r < nrows) {
                             uint8_t sc = 1u;
                             float inv = 0.0f;
@@ -675,14 +695,15 @@ struct DevState {
 const DevState& dev_state() {
     static std::mutex mu;
     static DevState per[32];
-    static bool done[32] = {};
+    static std::atomic<bool> done[32]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
         static const DevState none{};
         return none;
     }
+    if (done[dev].load(std::memory_order_acquire)) return per[dev];
     std::lock_guard<std::mutex> lock(mu);
-    if (!done[dev]) {
+    if (!done[dev].load(std::memory_order_relaxed)) {
         DevState st;
         int major = 0, minor = 0, sms = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -706,7 +727,7 @@ const DevState& dev_state() {
             (void) cudaGetLastError();
         }
         per[dev] = st;
-        done[dev] = true;
+        done[dev].store(true, std::memory_order_release);
     }
     return per[dev];
 }
