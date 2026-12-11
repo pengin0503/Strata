@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,48 @@ static_assert(sizeof(Q81Block) == 36);
 #else
 #define STRATA_VHEAD_SM80 0
 #endif
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_VHEAD_DPP_W32 1
+#else
+#define STRATA_VHEAD_DPP_W32 0
+#endif
+
+template <int O>
+__device__ __forceinline__ int vhead_shfl_xor_i32(int v) {
+#if STRATA_VHEAD_DPP_W32
+    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ float vhead_shfl_xor_f32(float v) {
+#if STRATA_VHEAD_DPP_W32
+    return __int_as_float(vhead_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+template <int O>
+__device__ __forceinline__ double vhead_shfl_xor_f64(double v) {
+#if STRATA_VHEAD_DPP_W32
+    int h[2];
+    memcpy(h, &v, sizeof(double));
+    h[0] = vhead_shfl_xor_i32<O>(h[0]);
+    h[1] = vhead_shfl_xor_i32<O>(h[1]);
+    double out;
+    memcpy(&out, h, sizeof(double));
+    return out;
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);
@@ -128,7 +171,7 @@ __device__ __forceinline__ uint16_t pack_q8_hi4(const int8_t* qs, int k0) {
     return (uint16_t) (h0 | (h1 << 4) | (h2 << 8) | (h3 << 12));
 }
 
-__global__ void repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
+__global__ void __launch_bounds__(256) repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
                                          uint16_t* __restrict__ d_tiled, float* __restrict__ rho,
                                          int n_in, int n_out) {
     const int tile = (int) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -191,10 +234,10 @@ __global__ void repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2*
             make_uint2((uint32_t) p00 | ((uint32_t) p10 << 16), (uint32_t) p01 | ((uint32_t) p11 << 16));
     }
 
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 1);
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 2);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 1);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 2);
+    err_sq0 += vhead_shfl_xor_f64<1>(err_sq0);
+    err_sq0 += vhead_shfl_xor_f64<2>(err_sq0);
+    err_sq1 += vhead_shfl_xor_f64<1>(err_sq1);
+    err_sq1 += vhead_shfl_xor_f64<2>(err_sq1);
     if (tig == 0) {
         if (v0) rho[r0] = (float) sqrt(err_sq0) * kBoundSafety;
         if (v1) rho[r1] = (float) sqrt(err_sq1) * kBoundSafety;
@@ -217,7 +260,7 @@ __device__ __forceinline__ int decode_q6k_elem(const uint8_t* blk, int sub, int 
     return (int) (low4 | (hi2 << 4)) - 32;
 }
 
-__global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32_t* __restrict__ hi_tiled,
+__global__ void __launch_bounds__(256) repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32_t* __restrict__ hi_tiled,
                                          uint16_t* __restrict__ d_tiled, float* __restrict__ rho,
                                          int n_in, int n_out) {
     const int tile = (int) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -287,10 +330,10 @@ __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32
         hi_tiled[((size_t) tile * n_scales + gsub) * 32 + lane] = (uint32_t) p0 | ((uint32_t) p1 << 16);
     }
 
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 1);
-    err_sq0 += __shfl_xor_sync(0xffffffffu, err_sq0, 2);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 1);
-    err_sq1 += __shfl_xor_sync(0xffffffffu, err_sq1, 2);
+    err_sq0 += vhead_shfl_xor_f64<1>(err_sq0);
+    err_sq0 += vhead_shfl_xor_f64<2>(err_sq0);
+    err_sq1 += vhead_shfl_xor_f64<1>(err_sq1);
+    err_sq1 += vhead_shfl_xor_f64<2>(err_sq1);
     if (tig == 0) {
         if (v0) rho[r0] = (float) sqrt(err_sq0) * kBoundSafety;
         if (v1) rho[r1] = (float) sqrt(err_sq1) * kBoundSafety;
@@ -299,7 +342,7 @@ __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint32
 
 // ---- Per-step prep kernel ----
 template <bool IS_Q6K>
-__global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int T,
+__global__ void __launch_bounds__(128) vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int T,
                                   float* __restrict__ x_norm, float* __restrict__ x_sum,
                                   int32_t* __restrict__ d_max_lo, unsigned long long* __restrict__ d_best) {
     const int t = (int) blockIdx.x;
@@ -341,14 +384,14 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
     }
     __shared__ double s_red[8];
     const int lane = tid & 31, warp = tid >> 5;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    sq += vhead_shfl_xor_f64<16>(sq); sq += vhead_shfl_xor_f64<8>(sq);
+    sq += vhead_shfl_xor_f64<4>(sq); sq += vhead_shfl_xor_f64<2>(sq); sq += vhead_shfl_xor_f64<1>(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (warp == 0) {
         double v = lane < (blockDim.x >> 5) ? s_red[lane] : 0.0;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        v += vhead_shfl_xor_f64<16>(v); v += vhead_shfl_xor_f64<8>(v);
+        v += vhead_shfl_xor_f64<4>(v); v += vhead_shfl_xor_f64<2>(v); v += vhead_shfl_xor_f64<1>(v);
         if (lane == 0) x_norm[t] = (float) sqrt(v);
     }
 }
@@ -556,8 +599,8 @@ __device__ __forceinline__ float exact_dot_q8_0_warp(const uint8_t* __restrict__
         }
         sum = fmaf(dw * dx, (float) dot, sum);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum += vhead_shfl_xor_f32<16>(sum); sum += vhead_shfl_xor_f32<8>(sum);
+    sum += vhead_shfl_xor_f32<4>(sum); sum += vhead_shfl_xor_f32<2>(sum); sum += vhead_shfl_xor_f32<1>(sum);
     return sum;
 }
 
@@ -585,8 +628,8 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
         for (int j = 0; j < 16; ++j) dot += decode_q6k_elem(blk, sub, j) * (int) xq16[j];
         sum = fmaf(d_sub * dx, (float) dot, sum);
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum += vhead_shfl_xor_f32<16>(sum); sum += vhead_shfl_xor_f32<8>(sum);
+    sum += vhead_shfl_xor_f32<4>(sum); sum += vhead_shfl_xor_f32<2>(sum); sum += vhead_shfl_xor_f32<1>(sum);
     return sum;
 }
 
@@ -627,7 +670,7 @@ __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
     }
 }
 
-__global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict__ d_best,
+__global__ void __launch_bounds__(32) vhead_extract_tokens_kernel(const unsigned long long* __restrict__ d_best,
                                             const float* __restrict__ d_x_norm, int T,
                                             int32_t* __restrict__ out_tokens,
                                             uint32_t* __restrict__ out_nonfinite, int nf_stride) {
@@ -649,15 +692,21 @@ int current_cc() {
 #if defined(__HIPCC__)
     return 0;
 #else
+    static std::atomic<int> cc_cache[32] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
-    int mj = 0, mn = 0;
-    if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void) cudaGetLastError(); return 0; }
+    int cc = cc_cache[dev].load(std::memory_order_relaxed);
+    if (cc == 0) {
+        int mj = 0, mn = 0;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        cc = mj * 10 + mn;
+        cc_cache[dev].store(cc, std::memory_order_relaxed);
     }
-    return mj * 10 + mn;
+    return cc;
 #endif
 }
 
