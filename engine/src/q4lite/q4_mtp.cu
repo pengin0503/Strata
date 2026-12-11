@@ -803,11 +803,20 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     cudaStream_t s = I.s;
     const int run_k = std::max(1, std::min(I.K, I.max_ctx - pn + 1));
     if (run_k > 1 && !I.ensure_kv(pn + run_k - 1, err)) return false;
-    const int hp[2] = {pn, d1};
-    const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
-    if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
-    if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
-        return false;
+    static const bool legacy_scalar_h2d = []() {
+        const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
+        return e && e[0] == '1';
+    }();
+    if (!legacy_scalar_h2d) {
+        // Wave 8: coalesce 3 tiny stack-sourced 4B H2D DMA copies into 1 kernarg launch (bit-identical)
+        gpu::spec_prime_init(I.d_conf, I.d_pn, I.d_dr, 1.0f, pn, d1, s);
+    } else {
+        const int hp[2] = {pn, d1};
+        const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
+        if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
+        if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
+            return false;
+    }
     for (int j = 1; j < run_k; ++j)
         if (!I.draft_step(j, err)) return false;
     gpu::pack_report(I.d_pn, I.d_pn, I.d_dr, I.d_conf, I.d_report, s);   // (keep / am slots unused here)
