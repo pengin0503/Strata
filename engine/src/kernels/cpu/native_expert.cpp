@@ -123,9 +123,18 @@ bool iq4nl_reference_ok() {
 }
 
 bool iq512_reference_ok(int type) {
+    static std::atomic<int> fast[32]{};
+    if (type >= 0 && type < 32) {
+        const int cached = fast[type].load(std::memory_order_acquire);
+        if (cached != 0) return cached == 2;
+    }
     static std::mutex mu;
     static std::map<int, bool> memo;
     std::lock_guard<std::mutex> lk(mu);
+    if (type >= 0 && type < 32) {
+        const int again = fast[type].load(std::memory_order_relaxed);
+        if (again != 0) return again == 2;
+    }
     if (const auto it = memo.find(type); it != memo.end()) return it->second;
     bool ok = false;
     const Tr tr = traits(type), t8 = traits(kTQ8_K);
@@ -149,6 +158,7 @@ bool iq512_reference_ok(int type) {
         ok = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
         if (!ok) std::fprintf(stderr, "strata: the window-invariant 512-bit rows of type %d differ from this ggml-cpu's dot: its dot runs per token instead\n", type);
     }
+    if (type >= 0 && type < 32) fast[type].store(ok ? 2 : 1, std::memory_order_release);
     return memo[type] = ok;
 }
 
