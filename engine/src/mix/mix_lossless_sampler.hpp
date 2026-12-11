@@ -110,14 +110,16 @@ public:
         const size_t start = (repeat_last_n > 0 && history.size() > static_cast<size_t>(repeat_last_n))
                                  ? (history.size() - static_cast<size_t>(repeat_last_n))
                                  : 0;
-        std::unordered_set<int32_t> seen;
+        std::vector<int32_t> seen;
         seen.reserve(history.size() - start);
         for (size_t i = start; i < history.size(); ++i) {
             const int32_t tid = history[i];
             if (tid >= 0 && static_cast<size_t>(tid) < vocab_size) {
-                seen.insert(tid);
+                seen.push_back(tid);
             }
         }
+        std::sort(seen.begin(), seen.end());
+        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
         for (int32_t tid : seen) {
             float& score = logits[static_cast<size_t>(tid)];
             if (!std::isfinite(score)) {
@@ -220,61 +222,93 @@ public:
             throw std::invalid_argument("raw_logits must not be empty");
         }
 
-        std::vector<float> logits = raw_logits;
-        apply_repeat_penalty(logits, history, config.repeat_penalty, config.repeat_last_n);
-        apply_dry_penalty(
-            logits,
-            history,
-            config.dry_multiplier,
-            config.dry_base,
-            config.dry_allowed_length,
-            config.dry_penalty_last_n,
-            config.dry_sequence_breakers);
+        const bool need_repeat =
+            !history.empty() && std::isfinite(config.repeat_penalty) &&
+            config.repeat_penalty > 0.0f && config.repeat_penalty != 1.0f;
+        const bool need_dry =
+            history.size() >= 2 && std::isfinite(config.dry_multiplier) &&
+            config.dry_multiplier > 0.0f && std::isfinite(config.dry_base) &&
+            config.dry_base > 0.0f;
 
-        const size_t vocab_size = logits.size();
-        const float kNegInf = -std::numeric_limits<float>::infinity();
-        for (size_t i = 0; i < vocab_size; ++i) {
-            if (std::isnan(logits[i])) {
-                logits[i] = kNegInf;
+        std::vector<float> logits_copy;
+        const float* logits_ptr = raw_logits.data();
+        const size_t vocab_size = raw_logits.size();
+        if (need_repeat || need_dry) {
+            logits_copy = raw_logits;
+            if (need_repeat) {
+                apply_repeat_penalty(logits_copy, history, config.repeat_penalty, config.repeat_last_n);
             }
+            if (need_dry) {
+                apply_dry_penalty(
+                    logits_copy,
+                    history,
+                    config.dry_multiplier,
+                    config.dry_base,
+                    config.dry_allowed_length,
+                    config.dry_penalty_last_n,
+                    config.dry_sequence_breakers);
+            }
+            logits_ptr = logits_copy.data();
         }
+
+        const float kNegInf = -std::numeric_limits<float>::infinity();
+        auto clean_logit = [kNegInf](float v) noexcept -> float {
+            return std::isnan(v) ? kNegInf : v;
+        };
 
         if (std::isnan(config.temperature) || config.temperature <= 0.0f) {
             int32_t best_id = 0;
-            float best_logit = logits[0];
+            float best_logit = clean_logit(logits_ptr[0]);
             for (size_t i = 1; i < vocab_size; ++i) {
-                if (logits[i] > best_logit) {
-                    best_logit = logits[i];
+                const float v = clean_logit(logits_ptr[i]);
+                if (v > best_logit) {
+                    best_logit = v;
                     best_id = static_cast<int32_t>(i);
                 }
             }
             return {TokenCandidate{best_id, best_logit, 1.0f}};
         }
 
-        std::vector<TokenCandidate> candidates;
-        candidates.reserve(vocab_size);
-        for (size_t i = 0; i < vocab_size; ++i) {
-            candidates.push_back(TokenCandidate{static_cast<int32_t>(i), logits[i], 0.0f});
-        }
-
-        auto cmp_desc = [](const TokenCandidate& a, const TokenCandidate& b) {
-            const bool a_nan = std::isnan(a.logit);
-            const bool b_nan = std::isnan(b.logit);
-            if (a_nan != b_nan) {
-                return !a_nan;
-            }
-            if (!a_nan && a.logit != b.logit) {
+        auto cmp_desc = [](const TokenCandidate& a, const TokenCandidate& b) noexcept {
+            if (a.logit != b.logit) {
                 return a.logit > b.logit;
             }
             return a.id < b.id;
         };
 
-        if (config.top_k > 0 && static_cast<size_t>(config.top_k) < candidates.size()) {
+        std::vector<TokenCandidate> candidates;
+        if (config.top_k > 0 && static_cast<size_t>(config.top_k) < vocab_size &&
+            static_cast<size_t>(config.top_k) <= 512u && vocab_size > static_cast<size_t>(config.top_k) * 2u) {
+            // L1-cache-resident fixed-size min-heap (worst of top-K at front):
+            // eliminates 3 MB TokenCandidate[vocab_size] allocation & full nth_element pass.
             const size_t k = static_cast<size_t>(config.top_k);
-            std::nth_element(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(k), candidates.end(), cmp_desc);
-            candidates.resize(k);
+            candidates.reserve(k);
+            for (size_t i = 0; i < k; ++i) {
+                candidates.push_back(TokenCandidate{static_cast<int32_t>(i), clean_logit(logits_ptr[i]), 0.0f});
+            }
+            std::make_heap(candidates.begin(), candidates.end(), cmp_desc);
+            for (size_t i = k; i < vocab_size; ++i) {
+                const float v = clean_logit(logits_ptr[i]);
+                const TokenCandidate& worst = candidates.front();
+                if (v > worst.logit) {
+                    std::pop_heap(candidates.begin(), candidates.end(), cmp_desc);
+                    candidates.back() = TokenCandidate{static_cast<int32_t>(i), v, 0.0f};
+                    std::push_heap(candidates.begin(), candidates.end(), cmp_desc);
+                }
+            }
+            std::sort_heap(candidates.begin(), candidates.end(), cmp_desc);
+        } else {
+            candidates.reserve(vocab_size);
+            for (size_t i = 0; i < vocab_size; ++i) {
+                candidates.push_back(TokenCandidate{static_cast<int32_t>(i), clean_logit(logits_ptr[i]), 0.0f});
+            }
+            if (config.top_k > 0 && static_cast<size_t>(config.top_k) < candidates.size()) {
+                const size_t k = static_cast<size_t>(config.top_k);
+                std::nth_element(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(k), candidates.end(), cmp_desc);
+                candidates.resize(k);
+            }
+            std::sort(candidates.begin(), candidates.end(), cmp_desc);
         }
-        std::sort(candidates.begin(), candidates.end(), cmp_desc);
 
         // Temperature-scaled numerically stable softmax.
         const double max_logit = static_cast<double>(candidates[0].logit);
