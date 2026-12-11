@@ -6,6 +6,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -40,10 +41,7 @@ namespace {
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
-    return value;
+    return s26ts::tplain<16>(value);
 }
 
 // STRATA_MMVF_CHECK=1 (diagnostic): the constant-trip fast path also runs the plain loop with volatile loads (so the loads happen again, later) and
@@ -59,15 +57,14 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
 }
 
 template <int BLOCK_SIZE>
-__global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast) {
+    constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
-    __shared__ float partials[32];
-    if (t < 32) partials[t] = 0.0f;
-    __syncthreads();
+    __shared__ float partials[NW];
     float acc = 0.0f;
     if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
         // STRATA_SMALL_UNR bit 0: the router-shaped single-column read, five passes of one weight pair each (all in range), constant
@@ -114,9 +111,9 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     acc = mmvf_warp_sum(acc);
     if constexpr (BLOCK_SIZE > 32) {
         // All lanes have the same reduced value; one store avoids a same-value shared-memory race.
-        if ((t & 31) == 0) partials[t / 32] = acc;
+        if ((t & 31) == 0) partials[t >> 5] = acc;
         __syncthreads();
-        if (t < 32) acc = mmvf_warp_sum(partials[t]);
+        if (t < 32) acc = mmvf_warp_sum(t < NW ? partials[t] : 0.0f);
     }
     if (t == 0) y[blockIdx.x] = acc;
 }
@@ -166,19 +163,15 @@ __global__ void __launch_bounds__(128) bf16_mmvf_wave_kernel(const float* __rest
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
-__global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
+    constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
-    __shared__ float partials[NT][32];
-    if (t < 32) {
-#pragma unroll
-        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
-    }
-    __syncthreads();
+    __shared__ float partials[NT][NW];
     float acc[NT];
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
@@ -275,12 +268,12 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         if ((t & 31) == 0)
 #pragma unroll
             for (int k = 0; k < NT; ++k)
-                if (EXACT_T || k < n_tok) partials[k][t / 32] = acc[k];
+                if (EXACT_T || k < n_tok) partials[k][t >> 5] = acc[k];
         __syncthreads();
         if (t < 32)
 #pragma unroll
             for (int k = 0; k < NT; ++k)
-                if (EXACT_T || k < n_tok) acc[k] = mmvf_warp_sum(partials[k][t]);
+                if (EXACT_T || k < n_tok) acc[k] = mmvf_warp_sum(t < NW ? partials[k][t] : 0.0f);
     }
     if (t == 0)
 #pragma unroll
@@ -295,24 +288,17 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
 // S26 STRATA_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
 // code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (the shared expert's gate)
 template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false>
-__global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
                                           const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
                                           int64_t ldy_aux = 0) {
+    constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
     const int t = threadIdx.x;
     int o0 = blockIdx.x * RPB;
     if constexpr (AUX) {
         if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
     }
-    __shared__ float partials[RPB][NT][32];
-    if constexpr (BLOCK_SIZE > 32) {
-        if (t < 32)
-#pragma unroll
-            for (int r = 0; r < RPB; ++r)
-#pragma unroll
-                for (int k = 0; k < NT; ++k) partials[r][k][t] = 0.0f;
-        __syncthreads();
-    }
+    __shared__ float partials[RPB][NT][NW];
     float acc[RPB][NT];
 #pragma unroll
     for (int r = 0; r < RPB; ++r)
@@ -346,11 +332,11 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
         for (int q = 0; q < P; ++q) v[q] = q < V ? acc[q / NT][q % NT] : 0.0f;
         float sum = s26ts::tsum<P>(v, lane);
         if constexpr (BLOCK_SIZE > 32) {
-            if (own) partials[j / NT][j % NT][t / 32] = sum;
+            if (own) partials[j / NT][j % NT][t >> 5] = sum;
             __syncthreads();
             if (t >= 32) return;
 #pragma unroll
-            for (int q = 0; q < P; ++q) v[q] = q < V ? partials[q / NT][q % NT][t] : 0.0f;
+            for (int q = 0; q < P; ++q) v[q] = (q < V && t < NW) ? partials[q / NT][q % NT][t] : 0.0f;
             sum = s26ts::tsum<P>(v, lane);
         }
         const int r = j / NT, k = j % NT;
@@ -366,13 +352,13 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
 #pragma unroll
             for (int r = 0; r < RPB; ++r)
 #pragma unroll
-                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+                for (int k = 0; k < NT; ++k) partials[r][k][t >> 5] = acc[r][k];
         __syncthreads();
         if (t < 32)
 #pragma unroll
             for (int r = 0; r < RPB; ++r)
 #pragma unroll
-                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(t < NW ? partials[r][k][t] : 0.0f);
     }
     if (t == 0)
 #pragma unroll
@@ -413,22 +399,27 @@ void mmvf_chk_report() {
 }
 // BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
 int mmvf_fast_bit() {
-    static int per_dev[64];   // 0 unknown, else bit + 1
-    const char* e = std::getenv("STRATA_SMALL_UNR");
-    if (e != nullptr) return std::atoi(e) & 1;
+    static const int env_override = [] {
+        const char* e = std::getenv("STRATA_SMALL_UNR");
+        return e != nullptr ? (std::atoi(e) & 1) : -1;
+    }();
+    if (env_override >= 0) return env_override;
 #if defined(__HIPCC__)
     return 0;
 #else
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, else bit + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
+    int v = per_dev[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
         int ma = 0, mi = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok ? (strata::small_unr_default(ma, mi) & 1) : 0);
+        v = 1 + (ok ? (strata::small_unr_default(ma, mi) & 1) : 0);
+        per_dev[dev].store(v, std::memory_order_relaxed);
     }
-    return per_dev[dev] - 1;
+    return v - 1;
 #endif
 }
 // AMD-Q STRATA_MMVF_CHECK=1 (with the switch on): the kernel also computes the plain read and counts the accumulators that differ (2 = check mode)
