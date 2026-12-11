@@ -617,11 +617,14 @@ public:
 
     bool rollback(int pos0, int n_keep, std::string& err) override {
         cudaDeviceSynchronize();   // the engine's stream is not ours: order the commit after its work (rollback has no stream argument)
+        bool gdn_keep_written = false;
         for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, own_, err)) return false;
+                // Wave 13b: write shared gsc_.keep once for the first pending GDN layer (-29 launches/rollback).
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, own_, err, /*write_keep=*/!gdn_keep_written)) return false;
+                if (n_keep > 0) gdn_keep_written = true;
                 g.pending = false;
                 pos_[il] = pos0 + n_keep;
             }
@@ -639,11 +642,14 @@ public:
     }
 
     bool rollback_async(int pos0, int n_keep, cudaStream_t s, std::string& err) override {
+        bool gdn_keep_written = false;
         for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
             G& g = gdn_[il];
             if (g.pending) {
                 if (n_keep > g.vb.n) { err = "rollback_async: n_keep exceeds the window"; return false; }
-                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, s, err)) return false;
+                // Wave 13b: write shared gsc_.keep once for the first pending GDN layer (-29 launches/rollback).
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, s, err, /*write_keep=*/!gdn_keep_written)) return false;
+                if (n_keep > 0) gdn_keep_written = true;
                 g.pending = false;
                 pos_[il] = pos0 + n_keep;
             }

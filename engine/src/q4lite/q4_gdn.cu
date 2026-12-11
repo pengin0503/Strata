@@ -334,13 +334,13 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     return launch_ok(err, "gdn_commit_dev");
 }
 
-bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err) {
+bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, int n_keep, cudaStream_t stream, std::string& err, bool write_keep) {
     if (!shape_ok(s, err)) return false;
     if (n_keep < 0 || n_keep > vb.n) return fail(err, "gdn_commit: n_keep out of range");
     if (n_keep == 0) { vb.n = 0; return true; }
     namespace K = strata::kernels;
     const int C = s.conv_dim();
-    set_keep(sc, n_keep, stream);
+    if (write_keep) set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
     static const bool commit_state_only = env_int("STRATA_Q4_GDN_COMMIT_STATE_ONLY", 1) != 0;
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream,
