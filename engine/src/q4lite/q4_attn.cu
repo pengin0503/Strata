@@ -61,13 +61,13 @@ K::QsaShapes qshapes(const AttnShape& s) {
 }
 
 // positions of the rows of a [N][per] row-major block: pos0 + row / per
-__global__ void fill_pos_kernel(int32_t* pos, int rows, int per, int pos0) {
+__global__ void __launch_bounds__(256) fill_pos_kernel(int32_t* pos, int rows, int per, int pos0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows) pos[i] = pos0 + i / per;
 }
 
 // index_qk_proj [N][(ixh+1)*ixd] -> qi [N][ixh*ixd] and raw [N][ixd]
-__global__ void split_idx_kernel(const float* __restrict__ idx, float* __restrict__ qi, float* __restrict__ raw, int N, int qw, int kw) {
+__global__ void __launch_bounds__(256) split_idx_kernel(const float* __restrict__ idx, float* __restrict__ qi, float* __restrict__ raw, int N, int qw, int kw) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t) N * (qw + kw);
     if (i >= total) return;
@@ -78,7 +78,7 @@ __global__ void split_idx_kernel(const float* __restrict__ idx, float* __restric
 }
 
 // fp16 KV append of N cells at pos0..: pool layout [page][kv_head][4][hd], identity page table
-__global__ void kv_append_batch_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const float* __restrict__ k, const float* __restrict__ v, int N,
+__global__ void __launch_bounds__(256) kv_append_batch_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const float* __restrict__ k, const float* __restrict__ v, int N,
                                        int pos0, int nkv, int hd) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t) N * nkv * hd;
@@ -92,7 +92,7 @@ __global__ void kv_append_batch_kernel(uint16_t* __restrict__ kp, uint16_t* __re
     vp[row * hd + d] = K::f16_from_f32(v[i]);
 }
 
-__global__ void gamma_kernel(const float* __restrict__ w, float* __restrict__ out, int n) {
+__global__ void __launch_bounds__(128) gamma_kernel(const float* __restrict__ w, float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = 1.0f + w[i];
 }
@@ -100,7 +100,7 @@ __global__ void gamma_kernel(const float* __restrict__ w, float* __restrict__ ou
 
 // step records {pos, n_kv, n_bid, width} of N queries, written on the device (no host copy: nothing synchronises the stream).
 // HF width: 512 complete groups + the unfinished group's tokens (NOT the GGUF engine's min(n_kv, budget + r - 1) cells).
-__global__ void steps_kernel(int32_t* steps, int N, int pos0, int budget, int ixb) {
+__global__ void __launch_bounds__(128) steps_kernel(int32_t* steps, int N, int pos0, int budget, int ixb) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= N) return;
     const int n_kv = pos0 + t + 1;
@@ -367,13 +367,17 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
 #endif
     // the decode attention variant with the lower latency at this geometry (attn_chunk_kernel_pre75 + merge v2, qsa_decode_attn.cu): 83 -> 55 us per layer at 4K on an A6000,
     // same results (tests); a user setting of STRATA_ATTN_DAILY (0 / 1) wins.  Read once at the first attention call.
-    if (std::getenv("STRATA_ATTN_DAILY") == nullptr) {
+    static const bool attn_daily_init = [] {
+        if (std::getenv("STRATA_ATTN_DAILY") == nullptr) {
 #if defined(_WIN32)
-        _putenv_s("STRATA_ATTN_DAILY", "1");
+            _putenv_s("STRATA_ATTN_DAILY", "1");
 #else
-        setenv("STRATA_ATTN_DAILY", "1", 1);
+            setenv("STRATA_ATTN_DAILY", "1", 1);
 #endif
-    }
+        }
+        return true;
+    }();
+    (void) attn_daily_init;
     if (g_cos) attn_global_release();
     const int pairs = s.n_rot / 2;
     std::vector<float> hc((size_t) max_pos * pairs), hs((size_t) max_pos * pairs);
@@ -491,7 +495,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
 
 // ---- graph-capturable decode
 namespace {
-__global__ void decode_pos_kernel(int32_t* pos, int32_t* steps, int p, int budget, int ixb) {
+__global__ void __launch_bounds__(32) decode_pos_kernel(int32_t* pos, int32_t* steps, int p, int budget, int ixb) {
     const int i = threadIdx.x;
     if (i < 16) pos[i] = p;
     if (i == 0) {
@@ -548,7 +552,7 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
 
 // ---- graph-capturable windows
 namespace {
-__global__ void win_pos_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
+__global__ void __launch_bounds__(256) win_pos_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, int pos0, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < 16 * 16) pos_q[i] = pos0 + min(i / s.nh, n - 1);
     if (i < 16 * 16) pos_k[i] = pos0 + min(i / s.nkv, n - 1);
@@ -563,7 +567,7 @@ __global__ void win_pos_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k
     }
 }
 // fp16 KV append of n cells at the positions of the step records
-__global__ void kv_append_win_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const float* __restrict__ k, const float* __restrict__ v, int n, int nkv, int hd,
+__global__ void __launch_bounds__(256) kv_append_win_kernel(uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, const float* __restrict__ k, const float* __restrict__ v, int n, int nkv, int hd,
                                      const int32_t* __restrict__ steps) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t) n * nkv * hd;
@@ -577,7 +581,7 @@ __global__ void kv_append_win_kernel(uint16_t* __restrict__ kp, uint16_t* __rest
     vp[row * hd + dd] = K::f16_from_f32(v[i]);
 }
 // positions of the commit's re-append: the first *keep tokens keep their position, the others become -1 (the append skips out-of-range positions)
-__global__ void commit_pos_kernel(int32_t* posc, const int32_t* steps, const int32_t* keep, int n) {
+__global__ void __launch_bounds__(32) commit_pos_kernel(int32_t* posc, const int32_t* steps, const int32_t* keep, int n) {
     const int t = threadIdx.x;
     if (t < n) posc[t] = t < *keep ? steps[t * K::kStepCount + K::kStepPos] : -1;
 }
@@ -599,7 +603,7 @@ void attn_win_set_pos(const AttnShape& s, const AttnWinDev& d, int pos0, int n, 
 }
 // the same with the first position in DEVICE memory: *pos0_dev + add (MTP drafter: the position depends on the accepted count of the window before)
 namespace {
-__global__ void win_pos_dev_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, const int32_t* pos0p, int add, int n) {
+__global__ void __launch_bounds__(256) win_pos_dev_kernel(const AttnShape s, int32_t* pos_q, int32_t* pos_k, int32_t* pos_i, int32_t* steps, const int32_t* pos0p, int add, int n) {
     const int pos0 = *pos0p + add;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < 16 * 16) pos_q[i] = pos0 + min(i / s.nh, n - 1);
