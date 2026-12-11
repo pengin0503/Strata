@@ -27,8 +27,13 @@ namespace {
 #include "q4_moe_i8_direct.inc"   // HIP: the register-direct int8 WMMA kernels (trunk projections and routed experts)
 #endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
+inline int env_int_or(const char* name, int dflt) {
+    const char* v = std::getenv(name);
+    return v ? std::atoi(v) : dflt;
+}
+
 template <bool FWHT>
-__global__ void k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
+__global__ void __launch_bounds__(128) k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (blk >= n128) return;
@@ -37,7 +42,7 @@ __global__ void k_quant_q8(const float* __restrict__ x, Q8Blk* __restrict__ out,
     if (FWHT) dk::fwht128_warp(v, lane);
     dk::q8_store_warp(v, lane, out + static_cast<size_t>(blk) * 2);
 }
-__global__ void k_fwht128(const float* __restrict__ x, float* __restrict__ y, int n128) {
+__global__ void __launch_bounds__(128) k_fwht128(const float* __restrict__ x, float* __restrict__ y, int n128) {
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (blk >= n128) return;
@@ -63,7 +68,7 @@ __global__ void __launch_bounds__(32) k_debug_decode(int code, const uint8_t* __
     });
 }
 
-__global__ void k_div255(float* out) { out[threadIdx.x] = div255(threadIdx.x); }
+__global__ void __launch_bounds__(256) k_div255(float* out) { out[threadIdx.x] = div255(threadIdx.x); }
 
 template <bool Q8>
 __global__ void __launch_bounds__(128) k_debug_dot(int code, const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
@@ -175,14 +180,14 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     static std::atomic<int> sms[64];
     int dev = 0;
     cudaGetDevice(&dev);
-    int n = sms[dev & 63].load();
+    int n = sms[dev & 63].load(std::memory_order_relaxed);
     if (n == 0) {
         cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev & 63].store(n);
+        sms[dev & 63].store(n, std::memory_order_relaxed);
     }
     const int nw = I / 128, per_unit = nw * kFRB;
     const int units = top_k * ((2 * I + per_unit - 1) / per_unit) + top_k * ((D + per_unit - 1) / per_unit);
-    static const int mult = std::getenv("Q4_FUSED_BLK") ? std::atoi(std::getenv("Q4_FUSED_BLK")) : 4;
+    static const int mult = env_int_or("Q4_FUSED_BLK", 4);
     const int blocks = std::min(units, mult * n);
     k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
 }
@@ -373,7 +378,7 @@ bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 8)
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- dense GEMM on the tensor cores (q4_prefill.hpp)
 namespace {
-__global__ void k_swiglu_mul(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, size_t n) {
+__global__ void __launch_bounds__(256) k_swiglu_mul(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = q4_swiglu(g[i], u[i], 0.0f, 0);
 }
@@ -423,7 +428,7 @@ void dense_mode(int mode, int tn, const uint8_t* W, int rows, int K, int N, cons
 }
 
 // out[t][r] = sum_z part[z][t][r], fixed order
-__global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
+__global__ void __launch_bounds__(256) k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(N) * rows) return;
     const size_t t = i / rows, r = i - t * rows;
@@ -502,7 +507,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     for (int cand : {64, 32}) {
         if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
     }
-    static const int force_tn = std::getenv("STRATA_Q4_DENSE_TN") ? std::atoi(std::getenv("STRATA_Q4_DENSE_TN")) : 0;
+    static const int force_tn = env_int_or("STRATA_Q4_DENSE_TN", 0);
     if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
     int tt = (N + tn - 1) / tn;
     int nz = 1;
@@ -591,7 +596,7 @@ std::map<cudaStream_t, DenseWsH>& dense_map() {
     static std::map<cudaStream_t, DenseWsH> m;
     return m;
 }
-__global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
+__global__ void __launch_bounds__(256) k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(N) * rows) return;
     const size_t t = i / rows, r = i - t * rows;
@@ -615,7 +620,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         ws = &dense_map()[s];
     }
     if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) return false;
-    static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
+    static const int use_dir = env_int_or("STRATA_Q4_PF_I8_DIR", 1);   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if (use_dir && N >= 16) {
         const int nsb_d = K >> 8;
         const int8_t* q = qp;
@@ -727,7 +732,7 @@ void dense_release() {
 #endif
 
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
-    static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
+    static const int force = env_int_or("STRATA_Q4_TC_TN", 0);
     const int avg = P / std::max(1, w.n_exp);
     w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn);
