@@ -693,4 +693,55 @@ void mix_pf_moe_combine_hc_inject_f32(
     int D,
     void* stream);
 
+
+/// Maximum number of LoRA adapter slots fused into a single batch GEMV kernel launch.
+constexpr int kMixLoraBatchMaxSlots = 8;
+
+/// Per-slot descriptor for fused multi-LoRA batch GEMV (2D dense or 3D MoE).
+/// - 2D dense: A_f16 [rank, K_in], B_f16 [N_out, rank], n_exp = 0 (unused).
+/// - 3D MoE:   A_f16 [n_exp, rank, K_in], B_f16 [n_exp, N_out, rank], n_exp > 0.
+struct StrataMixLoraSlotArg {
+    const uint16_t* A_f16;
+    const uint16_t* B_f16;
+    int rank;
+    float eff_scale;
+    int n_exp;
+};
+
+/// Fused Multi-LoRA Batch 2D Dense GEMV (up to 8 slots in one kernel launch):
+/// Loads each K-tile of x[t, :] into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f, computes z_i = A_i @ x in FP32, and accumulates
+///   y[t, n] += sum_i (eff_scale_i * dot(B_i[n, :], z_i))
+/// in FP32 before a single write-back to d_y.
+void launch_mix_lora_batch_2d_f16(
+    const StrataMixLoraSlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N_out,
+    int K_in,
+    void* stream);
+
+/// Fused Multi-LoRA Batch 3D MoE GEMV (up to 8 slots in one kernel launch):
+/// For each active expert slot s in [0, T * top_k) with expert id e = d_top_ids[s]:
+/// Loads each K-tile of x into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f (or e >= n_exp), computes z_i = A_i[e] @ x in FP32, and accumulates
+///   y[s, n] += sum_i (eff_scale_i * dot(B_i[e, n, :], z_i))
+/// in FP32 before a single write-back to d_y.
+/// When broadcast_x is false (default), d_x has shape [T * top_k, K_in];
+/// when broadcast_x is true, d_x has shape [T, K_in] and is broadcast across top_k.
+void launch_mix_lora_batch_3d_moe_f16(
+    const StrataMixLoraSlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_y,
+    int T,
+    int top_k,
+    int N_out,
+    int K_in,
+    void* stream,
+    bool broadcast_x = false);
+
 }  // namespace strata::kernels

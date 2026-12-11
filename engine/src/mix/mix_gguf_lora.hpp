@@ -71,10 +71,17 @@ struct GgufLoraInspectReport {
     int skipped_tensors = 0;
     int max_rank = 0;
     int active_layers = 0;
+    uint64_t active_layer_mask = 0;
     uint64_t estimated_vram_bytes = 0;
+    uint64_t estimated_q8_vram_bytes = 0;
 
     uint64_t total_bytes() const { return estimated_vram_bytes; }
     double estimated_vram_mib() const { return static_cast<double>(estimated_vram_bytes) / 1048576.0; }
+    double q8_compression_ratio() const {
+        return (estimated_q8_vram_bytes > 0)
+                   ? (static_cast<double>(estimated_vram_bytes) / static_cast<double>(estimated_q8_vram_bytes))
+                   : 0.0;
+    }
 
     // Per-target matched pair counts
     int lm_head = 0;
@@ -103,6 +110,10 @@ struct GgufLoraPairHost {
     bool valid() const {
         return rank > 0 && k_in > 0 && n_out > 0 && !a_f16.empty() && !b_f16.empty();
     }
+
+    bool is_active() const {
+        return valid() && eff_scale != 0.0f;
+    }
 };
 
 struct GgufLoraLayerHost {
@@ -127,6 +138,7 @@ struct GgufLoraHost {
     float user_scale = 1.0f;
     GgufLoraPairHost lm_head;    // output.weight
     std::vector<GgufLoraLayerHost> layers;  // sized to max_layers (40)
+    std::vector<float> layer_scales;        // per-layer dynamic scale multipliers (default 1.0f)
     int loaded_pair_count = 0;
     int split_fused_count = 0;
     std::vector<std::string> skipped_tensors;
@@ -142,6 +154,37 @@ struct GgufLoraHost {
     static float compute_effective_scale(float alpha, int rank, float u_scale) {
         if (rank <= 0) return 0.0f;
         return (alpha > 0.0f) ? (u_scale * alpha / static_cast<float>(rank)) : u_scale;
+    }
+
+    void set_layer_scale(int il, float s) {
+        if (il < 0 || !std::isfinite(s)) return;
+        const size_t idx = static_cast<size_t>(il);
+        if (idx >= layer_scales.size()) {
+            const size_t new_size = std::max(idx + 1, layers.size());
+            layer_scales.resize(new_size, 1.0f);
+        }
+        layer_scales[idx] = s;
+    }
+
+    void set_layer_range_scale(int start_layer, int end_layer, float s) {
+        if (!std::isfinite(s) || start_layer > end_layer || end_layer < 0) return;
+        const int lo = std::max(0, start_layer);
+        const int hi = layers.empty()
+                           ? end_layer
+                           : std::min(end_layer, static_cast<int>(layers.size()) - 1);
+        for (int il = lo; il <= hi; ++il) {
+            set_layer_scale(il, s);
+        }
+    }
+
+    float get_layer_scale(int il) const {
+        if (il < 0 || static_cast<size_t>(il) >= layer_scales.size()) return 1.0f;
+        return layer_scales[static_cast<size_t>(il)];
+    }
+
+    float effective_pair_scale(int il, const GgufLoraPairHost& p) const {
+        if (!p.is_active()) return 0.0f;
+        return p.eff_scale * get_layer_scale(il);
     }
 
 private:
@@ -509,6 +552,10 @@ public:
             }
         }
 
+        auto q8_bytes_for_elems = [](uint64_t elems) -> uint64_t {
+            return ((elems + 31ULL) / 32ULL) * 34ULL;
+        };
+
         std::vector<bool> layer_has_split(static_cast<size_t>(clamped_layers), false);
         for (const auto& kv : pending_qkv_gate) {
             const int il = kv.first;
@@ -532,6 +579,7 @@ public:
             const uint64_t shared_a_elems = static_cast<uint64_t>(fused.k_in) * static_cast<uint64_t>(fused.rank);
             const uint64_t b_elems = static_cast<uint64_t>(kQwen4GdnQkvGateRows) * static_cast<uint64_t>(fused.rank);
             out.estimated_vram_bytes += (shared_a_elems + b_elems) * 2ULL;
+            out.estimated_q8_vram_bytes += q8_bytes_for_elems(shared_a_elems) + q8_bytes_for_elems(b_elems);
         }
 
         auto tally_pair = [&](const PairMeta& p, int& target_counter) {
@@ -543,6 +591,7 @@ public:
             const uint64_t a_elems = static_cast<uint64_t>(p.k_in) * static_cast<uint64_t>(p.rank) * exp_mult;
             const uint64_t b_elems = static_cast<uint64_t>(p.n_out) * static_cast<uint64_t>(p.rank) * exp_mult;
             out.estimated_vram_bytes += (a_elems + b_elems) * 2ULL;
+            out.estimated_q8_vram_bytes += q8_bytes_for_elems(a_elems) + q8_bytes_for_elems(b_elems);
         };
 
         tally_pair(lm_head_meta, out.lm_head);
@@ -563,6 +612,9 @@ public:
             tally_pair(L.moe_down, out.moe_down);
             if (layer_has_split[static_cast<size_t>(il)] || out.matched_pairs > pairs_before) {
                 ++out.active_layers;
+                if (il >= 0 && il < 64) {
+                    out.active_layer_mask |= (uint64_t{1} << static_cast<unsigned>(il));
+                }
             }
         }
 
@@ -574,6 +626,7 @@ public:
         user_scale = scale;
         lm_head = GgufLoraPairHost{};
         layers.clear();
+        layer_scales.clear();
         loaded_pair_count = 0;
         split_fused_count = 0;
         skipped_tensors.clear();
@@ -592,6 +645,7 @@ public:
         alpha_default = hdr.alpha_default;
         const int clamped_layers = std::max(0, max_layers);
         layers.assign(static_cast<size_t>(clamped_layers), GgufLoraLayerHost{});
+        layer_scales.assign(static_cast<size_t>(clamped_layers), 1.0f);
 
         std::vector<float> tmp_f32;
         std::vector<uint16_t> tmp_bf16;
@@ -803,6 +857,121 @@ public:
             return false;
         }
         return true;
+    }
+
+    static double compute_cosine_overlap(const GgufLoraHost& a, const GgufLoraHost& b) {
+        double dot = 0.0;
+        double norm_a_sq = 0.0;
+        double norm_b_sq = 0.0;
+
+        auto accum_pair = [&](int il, const GgufLoraPairHost& pa, const GgufLoraPairHost& pb) {
+            const double sa = static_cast<double>(a.effective_pair_scale(il, pa));
+            const double sb = static_cast<double>(b.effective_pair_scale(il, pb));
+            if (sa == 0.0 || sb == 0.0) return;
+            if (pa.k_in != pb.k_in || pa.n_out != pb.n_out || pa.n_exp != pb.n_exp) return;
+
+            const double na = pair_frobenius_dot(pa, pa, sa, sa);
+            const double nb = pair_frobenius_dot(pb, pb, sb, sb);
+            if (na <= 0.0 || nb <= 0.0) return;
+
+            dot += pair_frobenius_dot(pa, pb, sa, sb);
+            norm_a_sq += na;
+            norm_b_sq += nb;
+        };
+
+        accum_pair(-1, a.lm_head, b.lm_head);
+        const size_t n_common = std::min(a.layers.size(), b.layers.size());
+        for (size_t il = 0; il < n_common; ++il) {
+            const int layer_idx = static_cast<int>(il);
+            const auto& la = a.layers[il];
+            const auto& lb = b.layers[il];
+            accum_pair(layer_idx, la.attn_q, lb.attn_q);
+            accum_pair(layer_idx, la.attn_k, lb.attn_k);
+            accum_pair(layer_idx, la.attn_v, lb.attn_v);
+            accum_pair(layer_idx, la.gdn_qkv, lb.gdn_qkv);
+            accum_pair(layer_idx, la.gdn_z, lb.gdn_z);
+            accum_pair(layer_idx, la.attn_out, lb.attn_out);
+            accum_pair(layer_idx, la.sh_gate, lb.sh_gate);
+            accum_pair(layer_idx, la.sh_up, lb.sh_up);
+            accum_pair(layer_idx, la.sh_down, lb.sh_down);
+            accum_pair(layer_idx, la.moe_down, lb.moe_down);
+        }
+
+        if (norm_a_sq <= 0.0 || norm_b_sq <= 0.0) return 0.0;
+        const double denom = std::sqrt(norm_a_sq) * std::sqrt(norm_b_sq);
+        if (denom <= 0.0 || !std::isfinite(denom)) return 0.0;
+        const double cos_sim = dot / denom;
+        if (cos_sim > 1.0) return 1.0;
+        if (cos_sim < -1.0) return -1.0;
+        return cos_sim;
+    }
+
+private:
+    static double pair_frobenius_dot(const GgufLoraPairHost& pa,
+                                     const GgufLoraPairHost& pb,
+                                     double sa,
+                                     double sb) {
+        using strata::kernels::lm_head_lora::f32_from_f16_bits;
+        if (sa == 0.0 || sb == 0.0) return 0.0;
+        if (!pa.valid() || !pb.valid()) return 0.0;
+        if (pa.k_in != pb.k_in || pa.n_out != pb.n_out || pa.n_exp != pb.n_exp) return 0.0;
+
+        const int n_exp_eff = (pa.n_exp > 0) ? pa.n_exp : 1;
+        const size_t k_in = static_cast<size_t>(pa.k_in);
+        const size_t n_out = static_cast<size_t>(pa.n_out);
+        const size_t ra = static_cast<size_t>(pa.rank);
+        const size_t rb = static_cast<size_t>(pb.rank);
+
+        const size_t need_a_a = static_cast<size_t>(n_exp_eff) * ra * k_in;
+        const size_t need_b_a = static_cast<size_t>(n_exp_eff) * n_out * ra;
+        const size_t need_a_b = static_cast<size_t>(n_exp_eff) * rb * k_in;
+        const size_t need_b_b = static_cast<size_t>(n_exp_eff) * n_out * rb;
+        if (pa.a_f16.size() < need_a_a || pa.b_f16.size() < need_b_a ||
+            pb.a_f16.size() < need_a_b || pb.b_f16.size() < need_b_b) {
+            return 0.0;
+        }
+
+        std::vector<double> gram_a(ra * rb, 0.0);
+        std::vector<double> gram_b(ra * rb, 0.0);
+        double total_tr = 0.0;
+
+        for (int e = 0; e < n_exp_eff; ++e) {
+            const size_t a_base_a = static_cast<size_t>(e) * ra * k_in;
+            const size_t b_base_a = static_cast<size_t>(e) * n_out * ra;
+            const size_t a_base_b = static_cast<size_t>(e) * rb * k_in;
+            const size_t b_base_b = static_cast<size_t>(e) * n_out * rb;
+
+            for (size_t i = 0; i < ra; ++i) {
+                const uint16_t* row_a = pa.a_f16.data() + a_base_a + i * k_in;
+                for (size_t j = 0; j < rb; ++j) {
+                    const uint16_t* row_b = pb.a_f16.data() + a_base_b + j * k_in;
+                    double acc = 0.0;
+                    for (size_t k = 0; k < k_in; ++k) {
+                        acc += static_cast<double>(f32_from_f16_bits(row_a[k])) *
+                               static_cast<double>(f32_from_f16_bits(row_b[k]));
+                    }
+                    gram_a[i * rb + j] = acc;
+                }
+            }
+
+            std::fill(gram_b.begin(), gram_b.end(), 0.0);
+            for (size_t o = 0; o < n_out; ++o) {
+                const uint16_t* row_ba = pa.b_f16.data() + b_base_a + o * ra;
+                const uint16_t* row_bb = pb.b_f16.data() + b_base_b + o * rb;
+                for (size_t i = 0; i < ra; ++i) {
+                    const double va = static_cast<double>(f32_from_f16_bits(row_ba[i]));
+                    for (size_t j = 0; j < rb; ++j) {
+                        gram_b[i * rb + j] += va * static_cast<double>(f32_from_f16_bits(row_bb[j]));
+                    }
+                }
+            }
+
+            for (size_t idx = 0; idx < ra * rb; ++idx) {
+                total_tr += gram_a[idx] * gram_b[idx];
+            }
+        }
+
+        return sa * sb * total_tr;
     }
 };
 

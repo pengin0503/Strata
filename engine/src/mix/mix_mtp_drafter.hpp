@@ -456,7 +456,8 @@ struct MixMtpDrafter {
     }
 
     void add_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
-        if (!d_A || !d_B || rank <= 0 || eff_scale == 0.0f) return;
+        if (eff_scale == 0.0f) return;
+        if (!d_A || !d_B || rank <= 0) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
 
@@ -507,6 +508,38 @@ struct MixMtpDrafter {
         lora_rank = 0;
         lora_eff_scale = 0.0f;
         add_lora(d_A, d_B, rank, eff_scale);
+    }
+
+    void apply_loras(int rows, int K, bool use_frspec) {
+        if (lm_head_loras.empty() || !d_lora_z) return;
+        for (size_t i = 0; i < lm_head_loras.size(); ++i) {
+            const auto& lp = lm_head_loras[i];
+            if (lp.scale == 0.0f) continue;
+            const uint16_t* b_ptr = use_frspec
+                ? ((i < lm_head_lora_B_fr.size()) ? lm_head_lora_B_fr[i] : nullptr)
+                : lp.B;
+            if (!lp.A || !b_ptr || lp.rank <= 0) continue;
+            strata::kernels::mix_lm_head_lora_add_f16_f32(
+                lp.A, b_ptr, d_x, d_lora_z, d_lg, 1, rows, lp.rank, K, lp.scale, stream);
+        }
+    }
+
+    void invalidate_graphs() {
+        if (stream) (void)hipStreamSynchronize(stream);
+        if (chain_graph) {
+            (void)hipGraphExecDestroy(chain_graph);
+            chain_graph = nullptr;
+        }
+        for (int i = 0; i <= kMaxN; ++i) {
+            if (ref_graph[i]) {
+                (void)hipGraphExecDestroy(ref_graph[i]);
+                ref_graph[i] = nullptr;
+            }
+            if (ref_nohead_graph[i]) {
+                (void)hipGraphExecDestroy(ref_nohead_graph[i]);
+                ref_nohead_graph[i] = nullptr;
+            }
+        }
     }
 
     void hc_read(const HcBf16& hw, const float* R, int n) {
@@ -590,36 +623,16 @@ struct MixMtpDrafter {
             const auto& head = target->lm_head();
             if (use_frspec_48k && d_lm_q4 && d_fr_ids) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, frspec_rows, head.K, stream);
-                if (!lm_head_loras.empty() && d_lora_z) {
-                    for (size_t i = 0; i < lm_head_loras.size(); ++i) {
-                        const auto& lp = lm_head_loras[i];
-                        const uint16_t* b_fr = (i < lm_head_lora_B_fr.size()) ? lm_head_lora_B_fr[i] : nullptr;
-                        if (!lp.A || !lp.B || !b_fr || lp.rank <= 0 || lp.scale == 0.0f) continue;
-                        strata::kernels::mix_lm_head_lora_add_f16_f32(
-                            lp.A, b_fr, d_x, d_lora_z, d_lg, 1, frspec_rows, lp.rank, head.K, lp.scale, stream);
-                    }
-                }
+                apply_loras(frspec_rows, head.K, true);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, frspec_rows, d_arg, 16, stream);
                 strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, stream);
             } else if (use_q4_lmhead && d_lm_q4) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
-                if (!lm_head_loras.empty() && d_lora_z) {
-                    for (const auto& lp : lm_head_loras) {
-                        if (!lp.A || !lp.B || lp.rank <= 0 || lp.scale == 0.0f) continue;
-                        strata::kernels::mix_lm_head_lora_add_f16_f32(
-                            lp.A, lp.B, d_x, d_lora_z, d_lg, 1, head.N, lp.rank, head.K, lp.scale, stream);
-                    }
-                }
+                apply_loras(head.N, head.K, false);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             } else {
                 strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
-                if (!lm_head_loras.empty() && d_lora_z) {
-                    for (const auto& lp : lm_head_loras) {
-                        if (!lp.A || !lp.B || lp.rank <= 0 || lp.scale == 0.0f) continue;
-                        strata::kernels::mix_lm_head_lora_add_f16_f32(
-                            lp.A, lp.B, d_x, d_lora_z, d_lg, 1, head.N, lp.rank, head.K, lp.scale, stream);
-                    }
-                }
+                apply_loras(head.N, head.K, false);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             }
         }
