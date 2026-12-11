@@ -42,6 +42,11 @@ export function evaluateTjunctionStatus(tJunctionC) {
 export const TELEMETRY_SOURCES = Object.freeze([
   'adlx+dxgi',
   'hwinfo64',
+  'linux-sysfs',
+  'linux-sysfs+amd-smi',
+  'linux-amd-smi',
+  'linux-sysfs+rocm-smi',
+  'linux-rocm-smi',
   'unavailable',
 ]);
 
@@ -159,6 +164,7 @@ export function normalizeTelemetrySnapshot(raw = null, { source = 'unavailable',
         : 14848;
   const tJunctionC =
     validTemp(raw?.t_junction_c) ??
+    validTemp(raw?.t_junc_c) ??
     validTemp(raw?.tJunctionC) ??
     validTemp(raw?.hotspot_c) ??
     validTemp(raw?.hotspotC);
