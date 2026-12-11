@@ -927,13 +927,29 @@ struct Dist {
     }
 };
 
-void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
+inline bool spec_sample_legacy_enabled() {
+    static const bool legacy = [] {
+        const char* e = std::getenv("STRATA_Q4_SPEC_SAMPLE_LEGACY");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return legacy;
+}
+
+void apply_pen_window(float* lg, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch) {
     if (q.pen_last_n == 0 || (q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f)) return;
-    const int n = static_cast<int>(seq.size());
-    int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
-    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
+    const int total_n = seq_n + extra_n;
+    int lo = q.pen_last_n < 0 ? 0 : std::max(0, total_n - q.pen_last_n);
+    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, total_n));
     scratch.clear();
-    for (int i = lo; i < n; ++i) if (seq[i] >= 0 && seq[i] < V) scratch.push_back(seq[i]);
+    for (int i = lo; i < seq_n; ++i) {
+        const int tok = seq_data[i];
+        if (tok >= 0 && tok < V) scratch.push_back(tok);
+    }
+    const int extra_lo = std::max(lo, seq_n) - seq_n;
+    for (int i = extra_lo; i < extra_n; ++i) {
+        const int tok = extra_data[i];
+        if (tok >= 0 && tok < V) scratch.push_back(tok);
+    }
     std::sort(scratch.begin(), scratch.end());
     for (size_t a = 0; a < scratch.size();) {
         size_t b = a;
@@ -945,15 +961,11 @@ void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& 
     }
 }
 
-// the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
-void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d, float eff_temp_override = -1.0f) {
-    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
-    const float* lg = lg_in;
-    if (q.has_penalty() && q.pen_last_n != 0) {
-        copy.assign(lg_in, lg_in + V);
-        apply_pen(copy.data(), V, q, seq, scratch);
-        lg = copy.data();
-    }
+void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
+    apply_pen_window(lg, V, q, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch);
+}
+
+void make_dist_from_logits(const float* lg, int V, const SpecSampling& q, Dist& d, float eff_temp) {
     if (eff_temp <= 0.0f) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
@@ -961,15 +973,27 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
         return;
     }
     const int K = std::min(std::max(1, q.top_k), 64);
-    float val[64];
+    float val[64]{};
     int n = 0;
-    for (int i = 0; i < V; ++i) {
+    const int init_n = std::min(K, V);
+    for (int i = 0; i < init_n; ++i) {
         const float x = lg[i];
-        if (n == K && !(x > val[n - 1])) continue;
-        int p = n < K ? n++ : n - 1;
+        int p = n++;
         while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
         val[p] = x;
         d.idx[p] = i;
+    }
+    if (V > K) {
+        float thresh = val[K - 1];
+        for (int i = K; i < V; ++i) {
+            const float x = lg[i];
+            if (!(x > thresh)) continue;
+            int p = K - 1;
+            while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
+            val[p] = x;
+            d.idx[p] = i;
+            thresh = val[K - 1];
+        }
     }
     double z = 0;
     for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
@@ -987,6 +1011,27 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
     d.n = cut;
 }
 
+// the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
+void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d, float eff_temp_override = -1.0f) {
+    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
+    const float* lg = lg_in;
+    if (q.has_penalty() && q.pen_last_n != 0) {
+        copy.assign(lg_in, lg_in + V);
+        apply_pen(copy.data(), V, q, seq, scratch);
+        lg = copy.data();
+    }
+    make_dist_from_logits(lg, V, q, d, eff_temp);
+}
+
+// Wave 9 zero-copy variant: applies penalties in-place on caller-owned logits buffer using (seq, extra_drafts) directly without copying seq or V-length logits.
+void make_dist_inplace(float* lg_mut, int V, const SpecSampling& q, const int* seq_data, int seq_n, const int* extra_data, int extra_n, std::vector<int>& scratch, Dist& d, float eff_temp_override = -1.0f) {
+    const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
+    if (q.has_penalty() && q.pen_last_n != 0) {
+        apply_pen_window(lg_mut, V, q, seq_data, seq_n, extra_data, extra_n, scratch);
+    }
+    make_dist_from_logits(lg_mut, V, q, d, eff_temp);
+}
+
 void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q, Dist& d, float eff_temp_override = -1.0f) {
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     const int cnt = row.count;
@@ -1002,7 +1047,7 @@ void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q
         return;
     }
     const int K = std::min(std::max(1, q.top_k), 64);
-    float val[64];
+    float val[64]{};
     int n = 0;
     for (int i = 0; i < cnt; ++i) {
         const float x = row.vals[i];
@@ -1116,8 +1161,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
-    const char* lf_env = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
-    const bool use_gpu_filter = sampled && (lf_env != nullptr && lf_env[0] == '1' && lf_env[1] == '\0') && !(sp.has_penalty() && sp.pen_last_n != 0);
+    static const bool lf_env_on = [] {
+        const char* e = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    const bool use_gpu_filter = sampled && lf_env_on && !(sp.has_penalty() && sp.pen_last_n != 0);
+    const bool legacy_spec_sample = spec_sample_legacy_enabled();
     float filter_max_temp = std::max(0.0f, sp.temperature);
     if (phase.enabled) filter_max_temp = std::max(filter_max_temp, std::max(phase.think_temp, phase.answer_temp));
     const float filter_margin = 20.0f * filter_max_temp;
@@ -1128,6 +1177,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (host_src) hd_->rebuild(seq);
     auto adapt_w = strata::spec::AdaptiveDraftWidth::from_env(1, K);
     auto vocab_guard = strata::spec::AdaptiveDraftVocabGuard::from_env();
+    if (phase.enabled && !legacy_spec_sample) {
+        phase.init_from_prompt(seq);
+    }
     if (vocab_guard.enabled) {
         for (int tok : seq) vocab_guard.observe_token(tok);
         mtp_.set_subset_active(vocab_guard.use_subset_vocab());
@@ -1195,13 +1247,21 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             } else {
                 if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
             }
+            const int seq_n = static_cast<int>(seq.size());
             auto build_row_dist = [&](int row_idx, float eff_t) {
-                if (row_filtered) make_dist_filtered(win_filt[row_idx], sp, dist, eff_t);
-                else make_dist(win_lg.data() + static_cast<size_t>(row_idx) * V, V, sp, hist, copy, scratch, dist, eff_t);
+                if (row_filtered) {
+                    make_dist_filtered(win_filt[row_idx], sp, dist, eff_t);
+                } else if (legacy_spec_sample) {
+                    make_dist(win_lg.data() + static_cast<size_t>(row_idx) * V, V, sp, hist, copy, scratch, dist, eff_t);
+                } else {
+                    make_dist_inplace(win_lg.data() + static_cast<size_t>(row_idx) * V, V, sp, seq.data(), seq_n, win + 1, row_idx, scratch, dist, eff_t);
+                }
             };
             // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
-            hist = seq;   // penalties see the tokens up to the row's input
-            if (phase.enabled) phase.init_from_prompt(hist);
+            if (legacy_spec_sample) {
+                hist = seq;   // penalties see the tokens up to the row's input
+                if (phase.enabled) phase.init_from_prompt(hist);
+            }
             for (int j = 0; j < nd; ++j) {
                 build_row_dist(j, phase.effective_temp(sp.temperature));
                 const int d = win[1 + j];
@@ -1210,7 +1270,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (u < dist.prob_of(d)) {
                     if (st && src == kSrcMtp) st->accepted[j]++;
                     ++keep;
-                    hist.push_back(d);
+                    if (legacy_spec_sample) hist.push_back(d);
                     if (phase.enabled) phase.observe_token(d);
                     continue;
                 }
@@ -1221,6 +1281,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 build_row_dist(nd, phase.effective_temp(sp.temperature));
                 next_tok = dist.draw(rng);
             }
+            if (phase.enabled && !legacy_spec_sample) phase.observe_token(next_tok);
             if (mtp_.elastic_kv_enabled() && !mtp_.ensure_kv(eng_.pos() + N + std::max(0, K - 1), err)) return false;
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
@@ -1380,7 +1441,8 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
         const bool last = done + n == P;
         if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
         if (last) {
-            make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            if (spec_sample_legacy_enabled()) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist);
             cur = dist.draw(rng);
             if (!dec.start(prompt + done, n, done, cur, err)) return false;
         } else if (!dec.chunk(prompt + done, n, done, prompt[done + n], err)) {
@@ -1397,7 +1459,8 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
         if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
         if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
-        make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+        if (spec_sample_legacy_enabled()) make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+        else make_dist_inplace(lg.data(), V, sp, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch, dist);
         const int nxt = dist.draw(rng);
         seq.push_back(nxt);
         out.push_back(nxt);
