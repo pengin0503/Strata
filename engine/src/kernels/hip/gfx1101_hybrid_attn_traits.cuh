@@ -302,8 +302,35 @@ STRATA_HYB_D int32_t load_i8x4_safe(const int8_t* ptr) noexcept {
 
 // ---- Wave32 Collective Reductions & Prefix Scans ----
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+template <int Off>
+STRATA_HYB_D int32_t wave32_dpp_xor_i32(int32_t v) noexcept {
+    if constexpr (Off == 16) {
+        return static_cast<int32_t>(
+            __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8,
+                      "wave32_dpp_xor_i32 requires power-of-two offset in {1,2,4,8,16}");
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | Off, 0xF, 0xF, false);
+    }
+}
+
+template <int Off>
+STRATA_HYB_D float wave32_dpp_xor_f32(float v) noexcept {
+    return __builtin_bit_cast(float, wave32_dpp_xor_i32<Off>(__builtin_bit_cast(int32_t, v)));
+}
+#endif
+
 template <int Width = kWaveSize>
 STRATA_HYB_D int32_t wave_sum_i32(int32_t v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (Width >= 32) v += wave32_dpp_xor_i32<16>(v);
+    if constexpr (Width >= 16) v += wave32_dpp_xor_i32<8>(v);
+    if constexpr (Width >= 8)  v += wave32_dpp_xor_i32<4>(v);
+    if constexpr (Width >= 4)  v += wave32_dpp_xor_i32<2>(v);
+    if constexpr (Width >= 2)  v += wave32_dpp_xor_i32<1>(v);
+    return v;
+#else
 #pragma unroll
     for (int off = Width >> 1; off > 0; off >>= 1) {
 #if defined(__CUDACC__) || defined(__shfl_xor_sync)
@@ -313,10 +340,19 @@ STRATA_HYB_D int32_t wave_sum_i32(int32_t v) noexcept {
 #endif
     }
     return v;
+#endif
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_sum_f32(float v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (Width >= 32) v += wave32_dpp_xor_f32<16>(v);
+    if constexpr (Width >= 16) v += wave32_dpp_xor_f32<8>(v);
+    if constexpr (Width >= 8)  v += wave32_dpp_xor_f32<4>(v);
+    if constexpr (Width >= 4)  v += wave32_dpp_xor_f32<2>(v);
+    if constexpr (Width >= 2)  v += wave32_dpp_xor_f32<1>(v);
+    return v;
+#else
 #pragma unroll
     for (int off = Width >> 1; off > 0; off >>= 1) {
 #if defined(__CUDACC__) || defined(__shfl_xor_sync)
@@ -326,10 +362,19 @@ STRATA_HYB_D float wave_sum_f32(float v) noexcept {
 #endif
     }
     return v;
+#endif
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_max_f32(float v) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (Width >= 32) { const float o = wave32_dpp_xor_f32<16>(v); v = (o > v) ? o : v; }
+    if constexpr (Width >= 16) { const float o = wave32_dpp_xor_f32<8>(v);  v = (o > v) ? o : v; }
+    if constexpr (Width >= 8)  { const float o = wave32_dpp_xor_f32<4>(v);  v = (o > v) ? o : v; }
+    if constexpr (Width >= 4)  { const float o = wave32_dpp_xor_f32<2>(v);  v = (o > v) ? o : v; }
+    if constexpr (Width >= 2)  { const float o = wave32_dpp_xor_f32<1>(v);  v = (o > v) ? o : v; }
+    return v;
+#else
 #pragma unroll
     for (int off = Width >> 1; off > 0; off >>= 1) {
 #if defined(__CUDACC__) || defined(__shfl_xor_sync)
@@ -340,10 +385,34 @@ STRATA_HYB_D float wave_max_f32(float v) noexcept {
         v = (o > v) ? o : v;
     }
     return v;
+#endif
 }
 
 template <int Width = kWaveSize>
 STRATA_HYB_D float wave_inclusive_prefix_sum_f32(float v, int lane) noexcept {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (Width >= 2) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x111, 0xF, 0xF, true));
+    }
+    if constexpr (Width >= 4) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x112, 0xF, 0xF, true));
+    }
+    if constexpr (Width >= 8) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x114, 0xF, 0xF, true));
+    }
+    if constexpr (Width >= 16) {
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int32_t, v), 0x118, 0xF, 0xF, true));
+    }
+    if constexpr (Width > 16) {
+        const int32_t vb = __builtin_bit_cast(int32_t, v);
+        const float carry = __builtin_bit_cast(
+            float, __builtin_amdgcn_permlanex16(vb, vb, 0xffffffffu, 0xffffffffu, false, false));
+        if (lane >= 16) v += carry;
+    } else {
+        (void) lane;
+    }
+    return v;
+#else
 #pragma unroll
     for (int off = 1; off < Width; off <<= 1) {
 #if defined(__CUDACC__) || defined(__shfl_up_sync)
@@ -354,6 +423,7 @@ STRATA_HYB_D float wave_inclusive_prefix_sum_f32(float v, int lane) noexcept {
         if (lane >= off) v += u;
     }
     return v;
+#endif
 }
 
 STRATA_HYB_D bool is_finite_f32(float x) noexcept {
