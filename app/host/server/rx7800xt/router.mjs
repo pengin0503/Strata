@@ -154,16 +154,19 @@ function createLazyModule(name, loaderFn) {
 
 export function createRx7800xtRouter({
   env = process.env,
+  platform = process.platform,
   ramGuard = createRamGuard(),
   docsEngine = createDocsPackEngine({ env }),
   healthProvider = null,
   profilesStore = null,
   telemetryProvider = null,
   adlxDxgiProvider = null,
+  linuxTelemetryProvider = null,
   ultraTelemetryProvider = null,
   tunerController = null,
   workspaceRoot = process.cwd(),
   telemetryLoader = () => import('./hwinfo-vsb.mjs'),
+  linuxTelemetryLoader = () => import('./linux-rocm-telemetry.mjs'),
   securityLoader = () => import('./security/sandbox.mjs'),
   visionLoader = () => import('./vision-router.mjs'),
   voiceLoader = () => import('./voice-engine.mjs'),
@@ -185,6 +188,7 @@ export function createRx7800xtRouter({
   };
 
   const loadTelemetry = createLazyModule('hwinfo-vsb', telemetryLoader);
+  const loadLinuxTelemetry = createLazyModule('linux-rocm-telemetry', linuxTelemetryLoader);
   const loadSecurity = createLazyModule('security/sandbox', securityLoader);
   const loadVision = createLazyModule('vision-router', visionLoader);
   const loadVoice = createLazyModule('voice-engine', voiceLoader);
@@ -244,6 +248,44 @@ export function createRx7800xtRouter({
       });
     }
     return { mod, governor: governorInstance };
+  }
+
+  async function readHardwareTelemetry() {
+    if (typeof adlxDxgiProvider === 'function') {
+      try {
+        const adlx = await adlxDxgiProvider();
+        if (adlx && typeof adlx === 'object') return { source: 'adlx+dxgi', sample: adlx };
+      } catch {}
+    }
+    if (typeof telemetryProvider === 'function') {
+      try {
+        const hw = await telemetryProvider();
+        if (hw && typeof hw === 'object') return { source: 'hwinfo64', sample: hw };
+      } catch {}
+    }
+    if (typeof linuxTelemetryProvider === 'function' || platform === 'linux') {
+      try {
+        const snap = typeof linuxTelemetryProvider === 'function'
+          ? await linuxTelemetryProvider()
+          : await (await loadLinuxTelemetry()).readLinuxRocmTelemetry();
+        if (snap && typeof snap === 'object' && snap.source && snap.source !== 'unavailable') {
+          const g = snap.gpu || {};
+          return {
+            source: snap.source.startsWith('linux-') ? snap.source : `linux-${snap.source}`,
+            sample: {
+              tbp_watts: g.powerW ?? snap.tbp_watts ?? null,
+              t_mem_c: g.tMemC ?? snap.t_mem_c ?? null,
+              t_junction_c: g.junctionTempC ?? snap.t_junction_c ?? null,
+              t_edge_c: g.edgeTempC ?? snap.t_edge_c ?? null,
+              vram_global_used_mib: g.vramUsedMiB ?? snap.vram_global_used_mib ?? null,
+              dxgi_budget_mib: snap.vramCapMiB ?? g.vramCapMiB ?? snap.dxgi_budget_mib ?? 15360,
+              session_jpy: snap.session_jpy ?? 0,
+            },
+          };
+        }
+      } catch {}
+    }
+    return { source: 'unavailable', sample: {} };
   }
 
   async function readBodyOr400(req, res) {
@@ -313,7 +355,7 @@ export function createRx7800xtRouter({
         { id: 'strata_rdna23_spec', label: 'STRATA_RDNA23_SPEC unset', ok: !env.STRATA_RDNA23_SPEC, detail: env.STRATA_RDNA23_SPEC || 'UNSET' },
         ...envValidation.checks,
         { id: 'strata_hc_q8', label: 'STRATA_HC_Q8=0 (#8345)', ok: env.STRATA_HC_Q8 === '0', detail: env.STRATA_HC_Q8 ?? '<unset>' },
-        { id: 'strata_hip_graph', label: 'STRATA_HIP_GRAPH=0', ok: env.STRATA_HIP_GRAPH === '0', detail: env.STRATA_HIP_GRAPH ?? '<unset>' },
+        { id: 'strata_hip_graph', label: platform === 'linux' ? 'STRATA_HIP_GRAPH=0|1' : 'STRATA_HIP_GRAPH=0', ok: platform === 'linux' ? (env.STRATA_HIP_GRAPH === '0' || env.STRATA_HIP_GRAPH === '1') : env.STRATA_HIP_GRAPH === '0', detail: env.STRATA_HIP_GRAPH ?? '<unset>' },
         { id: 'strata_hip_vmm', label: 'STRATA_HIP_VMM!=1 (#8720)', ok: env.STRATA_HIP_VMM !== '1', detail: env.STRATA_HIP_VMM ?? '<default-off>' },
         { id: 'strata_no_qwen4_memory_guard', label: 'STRATA_NO_QWEN4_MEMORY_GUARD!=0 (#8676)', ok: env.STRATA_NO_QWEN4_MEMORY_GUARD !== '0', detail: env.STRATA_NO_QWEN4_MEMORY_GUARD ?? '<unset>' },
         { id: 'strata_gateway_headers_timeout_ms', label: 'STRATA_GATEWAY_HEADERS_TIMEOUT_MS >= 60s or 0 (#8711)', ok: gwTimeoutOk, detail: gwTimeoutRaw ?? '900000 (default)' },
@@ -372,38 +414,16 @@ export function createRx7800xtRouter({
       } catch (err) {
         return sendJson(res, 503, { error: 'module_unavailable', module: err.moduleName ?? 'hwinfo-vsb', detail: err.message });
       }
-      let source = 'unavailable';
-      let sample = {};
-      if (typeof adlxDxgiProvider === 'function') {
-        try {
-          const adlx = await adlxDxgiProvider();
-          if (adlx && typeof adlx === 'object') {
-            sample = adlx;
-            source = 'adlx+dxgi';
-          }
-        } catch {
-          // Fall back to telemetryProvider (HWiNFO64)
-        }
-      }
-      if (source === 'unavailable' && typeof telemetryProvider === 'function') {
-        try {
-          const hw = await telemetryProvider();
-          if (hw && typeof hw === 'object') {
-            sample = hw;
-            source = 'hwinfo64';
-          }
-        } catch {
-          source = 'unavailable';
-        }
-      }
+      const { source, sample } = await readHardwareTelemetry();
 
       const q = url.searchParams;
       const tMemC = parseOptionalNumber(q.get('tMemC') ?? q.get('t_mem_c'), sample.tMemC ?? sample.t_mem_c ?? null);
-      const consecutiveAmberSessions = parseOptionalNumber(q.get('consecutiveAmberSessions'), sample.consecutiveAmberSessions ?? 0);
-      const gpuW = parseOptionalNumber(q.get('gpuW') ?? q.get('tbp_watts'), sample.gpuW ?? sample.tbp_watts ?? 0);
-      const cpuW = parseOptionalNumber(q.get('cpuW'), sample.cpuW ?? 0);
-      const decodeTokS = parseOptionalNumber(q.get('decodeTokS') ?? q.get('tps'), sample.decodeTokS ?? sample.tps ?? 0);
-      const jpyPerKwh = parseOptionalNumber(q.get('jpyPerKwh') ?? q.get('yenPerKwh'), sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH);
+      const consecutiveAmberSessions = Math.max(0, parseOptionalNumber(q.get('consecutiveAmberSessions'), sample.consecutiveAmberSessions ?? 0) ?? 0);
+      const gpuW = Math.max(0, parseOptionalNumber(q.get('gpuW') ?? q.get('tbp_watts'), sample.gpuW ?? sample.tbp_watts ?? 0) ?? 0);
+      const cpuW = Math.max(0, parseOptionalNumber(q.get('cpuW'), sample.cpuW ?? 0) ?? 0);
+      const decodeTokS = Math.max(0, parseOptionalNumber(q.get('decodeTokS') ?? q.get('tps'), sample.decodeTokS ?? sample.tps ?? 0) ?? 0);
+      const rawJpy = parseOptionalNumber(q.get('jpyPerKwh') ?? q.get('yenPerKwh'), sample.jpyPerKwh ?? DEFAULT_JPY_PER_KWH);
+      const jpyPerKwh = rawJpy !== null && rawJpy >= 0 ? rawJpy : DEFAULT_JPY_PER_KWH;
 
       const tmemLadder = await mod.evaluateTmemLadder(tMemC, consecutiveAmberSessions);
       const power = await mod.computeJpyPer1MOut({ gpuW, cpuW, decodeTokS, jpyPerKwh });
@@ -413,7 +433,7 @@ export function createRx7800xtRouter({
               ...sample,
               tbp_watts: sample.tbp_watts ?? (gpuW > 0 ? gpuW : sample.gpuW ?? null),
               t_mem_c: tMemC,
-              ladder_state: tmemLadder?.level ?? 'UNKNOWN',
+              consecutiveAmberSessions,
             },
             { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 },
           )
@@ -427,10 +447,11 @@ export function createRx7800xtRouter({
             session_jpy: sample.session_jpy ?? 0,
           };
 
-      const clampedBudgetMib = Math.min(VRAM_CAP_MIB, parseOptionalNumber(unified.dxgi_budget_mib, VRAM_CAP_MIB));
+      const maxBudgetMib = String(unified.source).startsWith('linux-') ? 15872 : VRAM_CAP_MIB;
+      const clampedBudgetMib = Math.min(maxBudgetMib, parseOptionalNumber(unified.dxgi_budget_mib, maxBudgetMib));
       const vramCapExceeded = unified.vram_global_used_mib !== null &&
         unified.vram_global_used_mib !== undefined &&
-        Number(unified.vram_global_used_mib) > VRAM_CAP_MIB;
+        Number(unified.vram_global_used_mib) > clampedBudgetMib;
 
       return sendJson(res, 200, {
         ok: true,
@@ -467,24 +488,11 @@ export function createRx7800xtRouter({
         return;
       }
       const sampleTelemetry = async () => {
-        let source = 'unavailable';
-        let sample = {};
-        if (typeof adlxDxgiProvider === 'function') {
-          try {
-            const adlx = await adlxDxgiProvider();
-            if (adlx && typeof adlx === 'object') { sample = adlx; source = 'adlx+dxgi'; }
-          } catch {}
-        }
-        if (source === 'unavailable' && typeof telemetryProvider === 'function') {
-          try {
-            const hw = await telemetryProvider();
-            if (hw && typeof hw === 'object') { sample = hw; source = 'hwinfo64'; }
-          } catch {}
-        }
+        const { source, sample } = await readHardwareTelemetry();
         const tMemC = sample.tMemC ?? sample.t_mem_c ?? null;
         const tmemLadder = await mod.evaluateTmemLadder(tMemC, sample.consecutiveAmberSessions ?? 0);
         return typeof mod.normalizeTelemetrySnapshot === 'function'
-          ? mod.normalizeTelemetrySnapshot({ ...sample, t_mem_c: tMemC, ladder_state: tmemLadder?.level ?? 'UNKNOWN' }, { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 })
+          ? mod.normalizeTelemetrySnapshot({ ...sample, t_mem_c: tMemC, consecutiveAmberSessions: sample.consecutiveAmberSessions ?? 0 }, { source, sessionJpy: sample.session_jpy ?? sample.sessionJpy ?? 0 })
           : { source, tbp_watts: sample.tbp_watts ?? null, t_mem_c: tMemC, vram_global_used_mib: sample.vram_global_used_mib ?? null, dxgi_budget_mib: Math.min(VRAM_CAP_MIB, parseOptionalNumber(sample.dxgi_budget_mib, VRAM_CAP_MIB)), ladder_state: tmemLadder?.level ?? 'UNKNOWN', session_jpy: sample.session_jpy ?? 0 };
       };
       const stream = createSseStream(req, res);
@@ -541,26 +549,7 @@ export function createRx7800xtRouter({
         }
       }
 
-      let hwSource = 'unavailable';
-      let hwSample = {};
-      if (typeof adlxDxgiProvider === 'function') {
-        try {
-          const adlx = await adlxDxgiProvider();
-          if (adlx && typeof adlx === 'object') {
-            hwSample = adlx;
-            hwSource = 'adlx+dxgi';
-          }
-        } catch {}
-      }
-      if (hwSource === 'unavailable' && typeof telemetryProvider === 'function') {
-        try {
-          const hw = await telemetryProvider();
-          if (hw && typeof hw === 'object') {
-            hwSample = hw;
-            hwSource = 'hwinfo64';
-          }
-        } catch {}
-      }
+      const { source: hwSource, sample: hwSample } = await readHardwareTelemetry();
 
       let healthSample = {};
       if (typeof healthProvider === 'function') {
