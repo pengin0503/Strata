@@ -120,12 +120,20 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             return 0;
         }
         int made = 0;
+        const bool dev_greedy = dev_argmax_enabled() && !q.has_penalty() && q.temperature <= 0.0f;
+        int dev_next = -1;
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
-            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
-            apply_penalties(lg.data(), V, q, s.tok, cnt);
-            const int next = pick(lg.data(), V, q, rng);
+            int next = -1;
+            if (dev_greedy && dev_next >= 0) {
+                next = dev_next;
+                dev_next = -1;
+            } else {
+                if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                apply_penalties(lg.data(), V, q, s.tok, cnt);
+                next = pick(lg.data(), V, q, rng);
+            }
             s.tok.push_back(next);
             ++made;
             proto("T %d", next);
@@ -140,23 +148,26 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
                     !spec->decode(s.tok, made, limit, sp, rng,
                                   [&](int t) {
-                                      proto("T %d", t);
+                                      proto_buf("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
                                       // PR #8500: a STOP ends the request after this window so kept tokens already in engine state are sent and the next request reuses the KV prefix
                                       if (in.stop.load()) finish = "cancel";
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
+                                  [&]() { proto_flush(); if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
+                proto_flush();
                 s.fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 if (!E.forward(&s.tok.back(), 1, 1, &lg, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
                 s.fed = E.pos();
                 continue;
             }
-            if (!E.forward(&next, 1, 1, &lg, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            int nxt_am = -1;
+            if (!E.forward(&next, 1, 1, dev_greedy ? nullptr : &lg, err, dev_greedy ? &nxt_am : nullptr)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            dev_next = nxt_am;
             s.fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
@@ -413,7 +424,6 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const int B = static_cast<int>(rows.size());
         am.resize(B);
         if (!E.forward_batch(rows.data(), ids.data(), B, need_lg ? &lgall : nullptr, err, am.data())) { proto("ERR forward: %s", err.c_str()); return 1; }
-        if (rows.front() == 0 && spec) spec->reset();
         for (int r = 0; r < B; ++r) {
             const int k = rows[r];
             Sl& s = sl[k];
@@ -427,11 +437,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             }
             s.tok.push_back(next);
             ++s.made;
-            proto("BT %d %d", k, next);
+            proto_buf("BT %d %d", k, next);
             if (is_eos(next)) end_slot(k, "stop");
             else if (s.made >= s.limit) end_slot(k, "length");
             else s.pending = next;
         }
+        proto_flush();
     }
     return 0;
 }
