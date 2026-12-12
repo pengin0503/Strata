@@ -31,17 +31,7 @@
 //   - Strict STRATA_HC_Q8 == 0 (compile-time & runtime fail-closed guard).
 //   - Strict 0-SSD PASS (zero SSD spill/swap on hot path).
 
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "STRATA_KV_FP8 must be 0: FP8 KV cache is strictly forbidden.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "STRATA_HC_Q8 must be 0: HC Q8 quantization is strictly forbidden.");
+#include "strata/core/sota_common_primitives.hpp"
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 
@@ -53,8 +43,6 @@ static_assert(STRATA_HC_Q8 == 0,
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <numeric>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -116,96 +104,35 @@ inline constexpr std::uint64_t kMallCascadeSnapCacheLineBytes = 128ULL;
 // ---------------------------------------------------------------------------
 namespace mall_cascade_snap_detail {
 
-inline bool ascii_iequals_trimmed(const char* raw, const char* target) noexcept {
-    if (raw == nullptr || target == nullptr) {
-        return false;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    while (*raw != '\0' && *target != '\0') {
-        if (std::tolower(static_cast<unsigned char>(*raw)) !=
-            std::tolower(static_cast<unsigned char>(*target))) {
-            return false;
-        }
-        ++raw;
-        ++target;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    return *raw == '\0' && *target == '\0';
-}
-
 // Fail-closed check: returns true if an env var is set to anything other than
 // unset, empty/whitespace, "0", "false", "off", or "no".
 inline bool is_forbidden_env_active(const char* env_name) noexcept {
     const char* raw = opt::detail::read_env_cstr(env_name);
-    if (raw == nullptr) {
-        return false;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    if (*raw == '\0') {
-        return false;
-    }
-    if (ascii_iequals_trimmed(raw, "0") ||
-        ascii_iequals_trimmed(raw, "false") ||
-        ascii_iequals_trimmed(raw, "off") ||
-        ascii_iequals_trimmed(raw, "no")) {
-        return false;
-    }
-    return true;
-}
-
-inline bool checked_add_u64(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
-    if (a > std::numeric_limits<std::uint64_t>::max() - b) {
-        return false;
-    }
-    out = a + b;
-    return true;
-}
-
-inline bool checked_mul_u64(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
-    if (a == 0ULL || b == 0ULL) {
-        out = 0ULL;
-        return true;
-    }
-    if (a > std::numeric_limits<std::uint64_t>::max() / b) {
-        return false;
-    }
-    out = a * b;
-    return true;
+    if (raw == nullptr) return false;
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    return *raw != '\0' && !sota_common::env_flag_explicitly_disabled(env_name);
 }
 
 inline bool is_required_one_env_violated(const char* env_name) noexcept {
     const char* raw = opt::detail::read_env_cstr(env_name);
-    if (raw == nullptr) {
-        return false;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    if (*raw == '\0') {
-        return false;
-    }
-    return !ascii_iequals_trimmed(raw, "1");
+    if (raw == nullptr) return false;
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    if (*raw == '\0') return false;
+    if (*raw != '1') return true;
+    ++raw;
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    return *raw != '\0';
 }
 
 inline bool checked_add_size(std::size_t a, std::size_t b, std::size_t& out) noexcept {
-    if (a > std::numeric_limits<std::size_t>::max() - b) {
-        return false;
-    }
+    if (a > std::numeric_limits<std::size_t>::max() - b) return false;
     out = a + b;
     return true;
 }
 
 inline float sanitize_score(float v) noexcept {
-    if (!std::isfinite(v) || v <= 0.0f || std::fpclassify(v) == FP_SUBNORMAL) {
-        return 0.0f;
-    }
-    return v;
+    const float s = sota_common::sanitize_finite_f32(v, 0.0f);
+    return s > 0.0f ? s : 0.0f;
 }
 
 }  // namespace mall_cascade_snap_detail
@@ -541,11 +468,11 @@ inline bool mall_cascade_snap_compute_bytes_per_token(
 
     // Elements per token per layer for K + V = 2 * num_kv_heads * head_dim.
     std::uint64_t kv_elems_per_layer = 0ULL;
-    if (!mall_cascade_snap_detail::checked_mul_u64(
+    if (!sota_common::checked_mul_u64(
             2ULL, static_cast<std::uint64_t>(model.num_kv_heads), kv_elems_per_layer)) {
         return false;
     }
-    if (!mall_cascade_snap_detail::checked_mul_u64(
+    if (!sota_common::checked_mul_u64(
             kv_elems_per_layer, static_cast<std::uint64_t>(model.head_dim), kv_elems_per_layer)) {
         return false;
     }
@@ -554,12 +481,12 @@ inline bool mall_cascade_snap_compute_bytes_per_token(
     switch (model.kv_dtype) {
         case MallCascadeSnapKvDtype::Fp16:
         case MallCascadeSnapKvDtype::Bf16:
-            if (!mall_cascade_snap_detail::checked_mul_u64(kv_elems_per_layer, 2ULL, bytes_per_layer)) {
+            if (!sota_common::checked_mul_u64(kv_elems_per_layer, 2ULL, bytes_per_layer)) {
                 return false;
             }
             break;
         case MallCascadeSnapKvDtype::Fp32:
-            if (!mall_cascade_snap_detail::checked_mul_u64(kv_elems_per_layer, 4ULL, bytes_per_layer)) {
+            if (!sota_common::checked_mul_u64(kv_elems_per_layer, 4ULL, bytes_per_layer)) {
                 return false;
             }
             break;
@@ -567,7 +494,7 @@ inline bool mall_cascade_snap_compute_bytes_per_token(
             // 34 bytes per 32-element block (overflow-safe ceil division).
             const std::uint64_t blocks =
                 (kv_elems_per_layer / 32ULL) + ((kv_elems_per_layer % 32ULL) != 0ULL ? 1ULL : 0ULL);
-            if (!mall_cascade_snap_detail::checked_mul_u64(blocks, 34ULL, bytes_per_layer)) {
+            if (!sota_common::checked_mul_u64(blocks, 34ULL, bytes_per_layer)) {
                 return false;
             }
             break;
@@ -576,7 +503,7 @@ inline bool mall_cascade_snap_compute_bytes_per_token(
             // 18 bytes per 32-element block (overflow-safe ceil division).
             const std::uint64_t blocks =
                 (kv_elems_per_layer / 32ULL) + ((kv_elems_per_layer % 32ULL) != 0ULL ? 1ULL : 0ULL);
-            if (!mall_cascade_snap_detail::checked_mul_u64(blocks, 18ULL, bytes_per_layer)) {
+            if (!sota_common::checked_mul_u64(blocks, 18ULL, bytes_per_layer)) {
                 return false;
             }
             break;
@@ -587,7 +514,7 @@ inline bool mall_cascade_snap_compute_bytes_per_token(
             return false;
     }
 
-    return mall_cascade_snap_detail::checked_mul_u64(
+    return sota_common::checked_mul_u64(
         bytes_per_layer, static_cast<std::uint64_t>(model.num_softmax_layers), out_bytes_per_token);
 }
 
@@ -849,7 +776,7 @@ public:
         result.pinned_slices.reserve(ordered_slices.size());
         for (const auto& s : ordered_slices) {
             std::uint64_t slice_bytes = 0ULL;
-            if (!mall_cascade_snap_detail::checked_mul_u64(
+            if (!sota_common::checked_mul_u64(
                     static_cast<std::uint64_t>(s.token_count), bytes_per_token, slice_bytes)) {
                 result.status = MallCascadeSnapStatus::ArithmeticOverflow;
                 return result;
@@ -880,18 +807,18 @@ public:
             result.pinned_slices.push_back(plan);
 
             if (s.level == MallCascadeSnapPrefixLevel::L0SystemPrompt) {
-                if (!mall_cascade_snap_detail::checked_add_u64(l0_bytes_total, slice_bytes, l0_bytes_total)) {
+                if (!sota_common::checked_add_u64(l0_bytes_total, slice_bytes, l0_bytes_total)) {
                     result.status = MallCascadeSnapStatus::ArithmeticOverflow;
                     return result;
                 }
             } else {
-                if (!mall_cascade_snap_detail::checked_add_u64(l1_bytes_total, slice_bytes, l1_bytes_total)) {
+                if (!sota_common::checked_add_u64(l1_bytes_total, slice_bytes, l1_bytes_total)) {
                     result.status = MallCascadeSnapStatus::ArithmeticOverflow;
                     return result;
                 }
             }
-            if (!mall_cascade_snap_detail::checked_add_u64(cache_pinned_total, pinned_in_cache, cache_pinned_total) ||
-                !mall_cascade_snap_detail::checked_add_u64(vram_overflow_total, vram_overflow, vram_overflow_total)) {
+            if (!sota_common::checked_add_u64(cache_pinned_total, pinned_in_cache, cache_pinned_total) ||
+                !sota_common::checked_add_u64(vram_overflow_total, vram_overflow, vram_overflow_total)) {
                 result.status = MallCascadeSnapStatus::ArithmeticOverflow;
                 return result;
             }
@@ -902,7 +829,7 @@ public:
         }
 
         std::uint64_t immutable_prefix_bytes = 0ULL;
-        if (!mall_cascade_snap_detail::checked_add_u64(
+        if (!sota_common::checked_add_u64(
                 l0_bytes_total, l1_bytes_total, immutable_prefix_bytes)) {
             result.status = MallCascadeSnapStatus::ArithmeticOverflow;
             return result;
@@ -932,7 +859,7 @@ public:
         // Gather total requested L2 tokens across batch.
         std::uint64_t total_l2_requested_tokens = 0ULL;
         for (const auto& req : requests) {
-            if (!mall_cascade_snap_detail::checked_add_u64(
+            if (!sota_common::checked_add_u64(
                     total_l2_requested_tokens,
                     static_cast<std::uint64_t>(req.l2_tokens),
                     total_l2_requested_tokens)) {
@@ -998,9 +925,9 @@ public:
                 return result;
             }
 
-            if (!mall_cascade_snap_detail::checked_add_u64(
+            if (!sota_common::checked_add_u64(
                     l2_pre_bytes_sum, sp.l2_pre_eviction_bytes, l2_pre_bytes_sum) ||
-                !mall_cascade_snap_detail::checked_add_u64(
+                !sota_common::checked_add_u64(
                     l2_post_bytes_sum, sp.l2_post_eviction_bytes, l2_post_bytes_sum)) {
                 result.status = MallCascadeSnapStatus::ArithmeticOverflow;
                 return result;
@@ -1011,9 +938,9 @@ public:
         // 7. Final exact byte accounting across 16 GiB RX 7800 XT and 28 GiB Dual-GPU.
         std::uint64_t total_pre_kv = 0ULL;
         std::uint64_t total_post_kv = 0ULL;
-        if (!mall_cascade_snap_detail::checked_add_u64(
+        if (!sota_common::checked_add_u64(
                 immutable_prefix_bytes, l2_pre_bytes_sum, total_pre_kv) ||
-            !mall_cascade_snap_detail::checked_add_u64(
+            !sota_common::checked_add_u64(
                 immutable_prefix_bytes, l2_post_bytes_sum, total_post_kv)) {
             result.status = MallCascadeSnapStatus::ArithmeticOverflow;
             return result;
@@ -1102,7 +1029,7 @@ private:
             !mall_cascade_snap_detail::checked_add_size(prefix_offset, req.l2_tokens, sp.total_input_tokens)) {
             return false;
         }
-        if (!mall_cascade_snap_detail::checked_mul_u64(
+        if (!sota_common::checked_mul_u64(
                 static_cast<std::uint64_t>(req.l2_tokens), bytes_per_token, sp.l2_pre_eviction_bytes)) {
             return false;
         }
@@ -1214,7 +1141,7 @@ private:
             sp.retained_l2_global_indices.push_back(prefix_offset + idx);
         }
 
-        if (!mall_cascade_snap_detail::checked_mul_u64(
+        if (!sota_common::checked_mul_u64(
                 static_cast<std::uint64_t>(sp.l2_retained_tokens), bytes_per_token, sp.l2_post_eviction_bytes)) {
             return false;
         }

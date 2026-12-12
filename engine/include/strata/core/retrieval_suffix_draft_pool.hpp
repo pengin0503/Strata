@@ -28,6 +28,7 @@
 //        - STRATA_HC_Q8=0: compile-time & runtime guard.
 //        - STRATA_KV_FP8=0: compile-time & runtime guard.
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -39,18 +40,6 @@
 #include <span>
 #include <utility>
 #include <vector>
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "RetrievalSuffixDraftPool invariant violated: STRATA_HC_Q8 must be 0.");
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "RetrievalSuffixDraftPool invariant violated: STRATA_KV_FP8 must be 0.");
 
 namespace strata::core {
 

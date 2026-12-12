@@ -31,28 +31,17 @@
 //   3. STRATA_KV_FP8=0: compile-time & runtime guard forbidding FP8 KV cache.
 //   4. STRATA_HC_Q8=0: compile-time & runtime guard forbidding Q8 hyper-connections.
 
-#include "strata/core/strata_opt_common.hpp"
+#include "strata/core/sota_common_primitives.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "MultiTurnRamKvVault invariant violated: STRATA_KV_FP8 must be 0.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "MultiTurnRamKvVault invariant violated: STRATA_HC_Q8 must be 0.");
 
 namespace strata::core {
 
@@ -63,6 +52,8 @@ inline constexpr const char* kMultiTurnRamVaultEnvToggle = "STRATA_MULTITURN_RAM
 inline constexpr const char* kMultiTurnRamVaultEnvKvFp8 = "STRATA_KV_FP8";
 inline constexpr const char* kMultiTurnRamVaultEnvHcQ8 = "STRATA_HC_Q8";
 inline constexpr const char* kMultiTurnRamVaultEnvAllowSsdSpill = "STRATA_ALLOW_SSD_KV_SPILL";
+inline constexpr const char* kMultiTurnRamVaultEnvZeroSsdPass = "STRATA_ZERO_SSD_PASS";
+inline constexpr const char* kMultiTurnRamVaultEnvGdnLinearOnly = "STRATA_GDN_LINEAR_ONLY";
 
 inline constexpr std::uint64_t kMultiTurnRamVaultRecommendedMinCapBytes = 8ULL << 30;   // 8 GiB
 inline constexpr std::uint64_t kMultiTurnRamVaultDefaultCapBytes = 12ULL << 30;        // 12 GiB
@@ -131,16 +122,42 @@ inline constexpr std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t a
 }
 
 inline constexpr bool is_finite_positive_double(double v) noexcept {
-    return (v == v) && v > 0.0 && v < std::numeric_limits<double>::infinity();
+    return (v == v) && v >= (std::numeric_limits<double>::min)() &&
+           v < std::numeric_limits<double>::infinity();
 }
 
 inline constexpr bool is_finite_nonneg_double(double v) noexcept {
     return (v == v) && v >= 0.0 && v < std::numeric_limits<double>::infinity();
 }
 
+inline const char* read_env_raw(const char* name) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)name;
+    return nullptr;
+#else
+    if (name == nullptr || name[0] == '\0') {
+        return nullptr;
+    }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* raw = std::getenv(name);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    return raw;
+#endif
+}
+
+inline bool env_exact_one(const char* name) noexcept {
+    const char* v = read_env_raw(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 // Strict zero-or-unset env guard: returns true ONLY if unset, empty, or exact "0".
 inline bool env_zero_or_unset(const char* name) noexcept {
-    const char* v = opt::detail::read_env_cstr(name);
+    const char* v = read_env_raw(name);
     if (v == nullptr || v[0] == '\0') {
         return true;
     }
@@ -153,7 +170,7 @@ inline bool env_zero_or_unset(const char* name) noexcept {
 // Dynamic runtime env toggle & safety policy guards (NEVER static-cached)
 // ---------------------------------------------------------------------------
 inline bool multiturn_ram_kv_vault_enabled() noexcept {
-    return env_flag_enabled(kMultiTurnRamVaultEnvToggle);
+    return multiturn_ram_vault_detail::env_exact_one(kMultiTurnRamVaultEnvToggle);
 }
 
 inline bool multiturn_ram_vault_kv_fp8_policy_ok() noexcept {
@@ -165,13 +182,19 @@ inline bool multiturn_ram_vault_hc_q8_policy_ok() noexcept {
 }
 
 inline bool multiturn_ram_vault_zero_ssd_policy_ok() noexcept {
-    return multiturn_ram_vault_detail::env_zero_or_unset(kMultiTurnRamVaultEnvAllowSsdSpill);
+    return !sota_common::env_flag_explicitly_disabled(kMultiTurnRamVaultEnvZeroSsdPass) &&
+           multiturn_ram_vault_detail::env_zero_or_unset(kMultiTurnRamVaultEnvAllowSsdSpill);
+}
+
+inline bool multiturn_ram_vault_gdn_linear_only_policy_ok() noexcept {
+    return !sota_common::env_flag_explicitly_disabled(kMultiTurnRamVaultEnvGdnLinearOnly);
 }
 
 inline bool multiturn_ram_vault_runtime_policies_ok() noexcept {
     return multiturn_ram_vault_kv_fp8_policy_ok() &&
            multiturn_ram_vault_hc_q8_policy_ok() &&
-           multiturn_ram_vault_zero_ssd_policy_ok();
+           multiturn_ram_vault_zero_ssd_policy_ok() &&
+           multiturn_ram_vault_gdn_linear_only_policy_ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -246,11 +269,30 @@ enum class MultiTurnRamVaultBlockRole : std::uint8_t {
     Generic = 4,
 };
 
+inline constexpr bool multiturn_ram_vault_block_role_valid(MultiTurnRamVaultBlockRole r) noexcept {
+    switch (r) {
+        case MultiTurnRamVaultBlockRole::SystemPrompt:
+        case MultiTurnRamVaultBlockRole::ToolSchema:
+        case MultiTurnRamVaultBlockRole::ToolCallHistory:
+        case MultiTurnRamVaultBlockRole::ConversationTurn:
+        case MultiTurnRamVaultBlockRole::Generic:
+            return true;
+        default:
+            return false;
+    }
+}
+
 enum class MultiTurnRamVaultGpuTarget : std::uint8_t {
     Rx7800XtGfx1101 = 0,
     Rtx3060Sm86 = 1,
     DualGpuRx7800XtPlusRtx3060 = 2,
 };
+
+inline constexpr bool multiturn_ram_vault_gpu_target_valid(MultiTurnRamVaultGpuTarget t) noexcept {
+    return t == MultiTurnRamVaultGpuTarget::Rx7800XtGfx1101 ||
+           t == MultiTurnRamVaultGpuTarget::Rtx3060Sm86 ||
+           t == MultiTurnRamVaultGpuTarget::DualGpuRx7800XtPlusRtx3060;
+}
 
 inline constexpr const char* multiturn_ram_vault_gpu_target_name(MultiTurnRamVaultGpuTarget t) noexcept {
     switch (t) {
@@ -303,7 +345,10 @@ struct MultiTurnRamVaultModelGeometry {
         elems = multiturn_ram_vault_detail::saturating_mul_u64(elems, head_dim);
         elems = multiturn_ram_vault_detail::saturating_mul_u64(elems, block_tokens);
         const std::uint64_t bits = multiturn_ram_vault_detail::saturating_mul_u64(elems, bits_per_elem);
-        const std::uint64_t raw_bytes = (bits + 7ULL) / 8ULL;
+        if (bits == (std::numeric_limits<std::uint64_t>::max)()) {
+            return (std::numeric_limits<std::uint64_t>::max)();
+        }
+        const std::uint64_t raw_bytes = (bits / 8ULL) + ((bits % 8ULL) != 0ULL ? 1ULL : 0ULL);
         return multiturn_ram_vault_detail::align_up_u64(raw_bytes, kMultiTurnRamVaultPageAlignBytes);
     }
 };
@@ -448,11 +493,13 @@ struct MultiTurnRamVaultGpuProfile {
     }
 
     constexpr bool is_valid() const noexcept {
-        return vram_total_bytes > 0ULL &&
+        return multiturn_ram_vault_gpu_target_valid(target) &&
+               vram_total_bytes > 0ULL &&
                vram_safe_cap_bytes > 0ULL &&
                vram_safe_cap_bytes <= vram_total_bytes &&
                multiturn_ram_vault_detail::is_finite_positive_double(pcie_h2d_effective_gbps) &&
                multiturn_ram_vault_detail::is_finite_nonneg_double(dma_setup_overhead_us) &&
+               dma_setup_overhead_us <= 1e15 &&
                multiturn_ram_vault_detail::is_finite_positive_double(default_prefill_tokens_per_sec) &&
                multiturn_ram_vault_detail::is_finite_nonneg_double(async_overlap_efficiency) &&
                async_overlap_efficiency <= 0.5;
@@ -590,7 +637,7 @@ struct MultiTurnRamVaultStats {
 // ---------------------------------------------------------------------------
 class MultiTurnRamKvVault {
 public:
-    explicit MultiTurnRamKvVault(MultiTurnRamVaultConfig config = MultiTurnRamVaultConfig{}) noexcept
+    explicit MultiTurnRamKvVault(MultiTurnRamVaultConfig config = MultiTurnRamVaultConfig{})
         : config_(config) {
         if (!config_.is_valid()) {
             // Fall back to safe defaults while preserving strict 0-SSD invariant.
@@ -649,7 +696,7 @@ public:
         const MultiTurnRamVaultBlockDesc& desc,
         const std::uint8_t* payload_data = nullptr,
         std::size_t payload_size = 0U) {
-        if (desc.requested_tier == MultiTurnRamVaultStorageTier::SsdDiskForbidden) {
+        if (desc.requested_tier != MultiTurnRamVaultStorageTier::PinnedDdr5Ram) {
             ++ssd_spill_rejections_;
             return MultiTurnRamVaultStatus::SsdSpillForbidden;
         }
@@ -660,13 +707,15 @@ public:
         if (desc.kv_dtype == MultiTurnRamVaultKvDtype::Fp8Forbidden ||
             desc.hc_q8_requested ||
             !multiturn_ram_vault_kv_fp8_policy_ok() ||
-            !multiturn_ram_vault_hc_q8_policy_ok()) {
+            !multiturn_ram_vault_hc_q8_policy_ok() ||
+            !multiturn_ram_vault_gdn_linear_only_policy_ok()) {
             ++policy_rejections_;
             return MultiTurnRamVaultStatus::PolicyViolation;
         }
         if (desc.block_hash == 0ULL || desc.model_fingerprint == 0ULL ||
             desc.size_bytes == 0ULL || desc.token_count == 0U ||
-            multiturn_ram_vault_kv_dtype_bits(desc.kv_dtype) == 0U) {
+            multiturn_ram_vault_kv_dtype_bits(desc.kv_dtype) == 0U ||
+            !multiturn_ram_vault_block_role_valid(desc.role)) {
             return MultiTurnRamVaultStatus::InvalidBlock;
         }
 
@@ -720,8 +769,8 @@ public:
         entry.distinct_turn_hits = 1ULL;
 
         if (config_.store_payload_bytes && payload_data != nullptr && payload_size > 0U) {
-            const std::size_t copy_len =
-                std::min<std::size_t>(payload_size, static_cast<std::size_t>(desc.size_bytes));
+            const std::size_t copy_len = static_cast<std::size_t>(
+                std::min<std::uint64_t>(static_cast<std::uint64_t>(payload_size), desc.size_bytes));
             entry.payload.assign(payload_data, payload_data + copy_len);
         }
 
@@ -757,11 +806,12 @@ public:
         }
         if (!geometry.is_policy_compliant() ||
             !multiturn_ram_vault_kv_fp8_policy_ok() ||
-            !multiturn_ram_vault_hc_q8_policy_ok()) {
+            !multiturn_ram_vault_hc_q8_policy_ok() ||
+            !multiturn_ram_vault_gdn_linear_only_policy_ok()) {
             ++policy_rejections_;
             return MultiTurnRamVaultStatus::PolicyViolation;
         }
-        if (!geometry.is_valid()) {
+        if (!geometry.is_valid() || !multiturn_ram_vault_block_role_valid(role)) {
             return MultiTurnRamVaultStatus::InvalidBlock;
         }
 
@@ -831,7 +881,8 @@ public:
         }
         if (!geometry.is_policy_compliant() ||
             !multiturn_ram_vault_kv_fp8_policy_ok() ||
-            !multiturn_ram_vault_hc_q8_policy_ok()) {
+            !multiturn_ram_vault_hc_q8_policy_ok() ||
+            !multiturn_ram_vault_gdn_linear_only_policy_ok()) {
             ++policy_rejections_;
             res.status = MultiTurnRamVaultStatus::PolicyViolation;
             return res;
@@ -940,8 +991,9 @@ public:
             multiturn_ram_vault_detail::align_up_u64(match.matched_bytes, kMultiTurnRamVaultPageAlignBytes);
         plan.fits_vram_budget = (plan.h2d_transfer_bytes <= effective_vram_budget);
 
-        plan.baseline_prefill_ttft_ms =
+        const double raw_baseline_ms =
             (static_cast<double>(match.total_tokens) / prefill_tps) * 1000.0;
+        plan.baseline_prefill_ttft_ms = sota_common::sanitize_finite_f64(raw_baseline_ms, 0.0);
 
         if (match.matched_blocks == 0U || plan.h2d_transfer_bytes == 0ULL) {
             plan.h2d_restore_latency_ms = 0.0;
@@ -957,25 +1009,42 @@ public:
         const double bytes_per_sec = gpu.pcie_h2d_effective_gbps * 1e9;
         const double transfer_ms = (static_cast<double>(plan.h2d_transfer_bytes) / bytes_per_sec) * 1000.0;
         const double setup_ms = gpu.dma_setup_overhead_us / 1000.0;
-        plan.h2d_restore_latency_ms = setup_ms + transfer_ms;
+        const double raw_h2d_ms = setup_ms + transfer_ms;
 
         // Remaining suffix prefill time, allowing bounded async DMA/compute overlap.
         const double suffix_prefill_ms =
             (static_cast<double>(match.remaining_prefill_tokens) / prefill_tps) * 1000.0;
+
+        if (!std::isfinite(raw_baseline_ms) || !std::isfinite(bytes_per_sec) ||
+            bytes_per_sec <= 0.0 || !std::isfinite(raw_h2d_ms) ||
+            !std::isfinite(suffix_prefill_ms)) {
+            plan.h2d_restore_latency_ms = 0.0;
+            plan.restored_ttft_ms = plan.baseline_prefill_ttft_ms;
+            plan.ttft_savings_ms = 0.0;
+            plan.ttft_speedup_ratio = 1.0;
+            plan.recommend_restore = false;
+            plan.status = MultiTurnRamVaultStatus::Ok;
+            return plan;
+        }
+
+        plan.h2d_restore_latency_ms = sota_common::sanitize_finite_f64(raw_h2d_ms, 0.0);
         const double overlapped_ms =
             std::min(plan.h2d_restore_latency_ms, suffix_prefill_ms) * gpu.async_overlap_efficiency;
-        plan.restored_ttft_ms =
-            std::max(0.0, plan.h2d_restore_latency_ms + suffix_prefill_ms - overlapped_ms);
-        plan.ttft_savings_ms = plan.baseline_prefill_ttft_ms - plan.restored_ttft_ms;
-        plan.ttft_speedup_ratio =
+        plan.restored_ttft_ms = sota_common::sanitize_finite_f64(
+            std::max(0.0, plan.h2d_restore_latency_ms + suffix_prefill_ms - overlapped_ms), 0.0);
+        plan.ttft_savings_ms = sota_common::sanitize_finite_f64(
+            plan.baseline_prefill_ttft_ms - plan.restored_ttft_ms, 0.0);
+        const double raw_speedup =
             (plan.restored_ttft_ms > 1e-9)
                 ? (plan.baseline_prefill_ttft_ms / plan.restored_ttft_ms)
                 : 1.0;
+        plan.ttft_speedup_ratio = sota_common::sanitize_finite_f64(raw_speedup, 1.0);
 
         plan.recommend_restore =
             plan.fits_vram_budget &&
             plan.policy_ok &&
             plan.zero_ssd_pass &&
+            std::isfinite(plan.ttft_savings_ms) &&
             (plan.ttft_savings_ms >= config_.min_ttft_savings_ms);
         plan.status = MultiTurnRamVaultStatus::Ok;
         return plan;
@@ -1002,7 +1071,9 @@ public:
         if (it == entries_.end()) {
             return MultiTurnRamVaultStatus::NotFound;
         }
-        pinned_ram_used_bytes_ -= it->second.aligned_bytes;
+        pinned_ram_used_bytes_ = (pinned_ram_used_bytes_ >= it->second.aligned_bytes)
+            ? (pinned_ram_used_bytes_ - it->second.aligned_bytes)
+            : 0ULL;
         entries_.erase(it);
         return MultiTurnRamVaultStatus::Ok;
     }
@@ -1114,7 +1185,9 @@ private:
             ++evictions_one_off_;
         }
         ++total_evictions_;
-        pinned_ram_used_bytes_ -= victim_it->second.aligned_bytes;
+        pinned_ram_used_bytes_ = (pinned_ram_used_bytes_ >= victim_it->second.aligned_bytes)
+            ? (pinned_ram_used_bytes_ - victim_it->second.aligned_bytes)
+            : 0ULL;
         entries_.erase(victim_it);
         return true;
     }

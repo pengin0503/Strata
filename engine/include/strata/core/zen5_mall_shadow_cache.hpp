@@ -32,6 +32,7 @@
 //        - STRATA_KV_FP8=0: compile-time & runtime guard forbidding FP8 KV cache.
 //        - STRATA_HC_Q8=0: compile-time & runtime guard forbidding Q8 hyper-connections.
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -42,18 +43,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "Zen5-MALL-ShadowCache invariant violated: STRATA_KV_FP8 must be 0.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "Zen5-MALL-ShadowCache invariant violated: STRATA_HC_Q8 must be 0.");
 
 namespace strata::core {
 
@@ -83,37 +72,17 @@ inline constexpr bool kZen5MallZeroSsdPassRequired = true;
 
 namespace zen5_mall_detail {
 
-inline constexpr std::uint64_t saturating_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
-    const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
-    if (a > max_v - b) {
-        return max_v;
-    }
-    return a + b;
-}
-
-inline constexpr std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t alignment) noexcept {
+inline std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t alignment) noexcept {
     if (value == 0ULL || alignment <= 1ULL) {
         return value;
     }
     const std::uint64_t rem = value % alignment;
-    if (rem == 0ULL) {
-        return value;
-    }
-    const std::uint64_t pad = alignment - rem;
-    return saturating_add_u64(value, pad);
+    return (rem == 0ULL) ? value : sota_common::saturating_add_u64(value, alignment - rem);
 }
 
 inline double clamp_unit(double v) noexcept {
-    if (!std::isfinite(v) || v <= 0.0) {
-        return 0.0;
-    }
-    if (v < std::numeric_limits<double>::min()) {
-        return 0.0;  // Flush positive subnormals to zero
-    }
-    if (v > 1.0) {
-        return 1.0;
-    }
-    return v;
+    const double s = sota_common::sanitize_finite_f64(v, 0.0);
+    return s <= 0.0 ? 0.0 : (s > 1.0 ? 1.0 : s);
 }
 
 inline constexpr bool is_finite_positive_double(double v) noexcept {
@@ -353,14 +322,14 @@ struct DualGpuZen5Topology {
 
     constexpr std::uint64_t total_vram_bytes() const noexcept {
         return rtx3060.enabled
-                   ? zen5_mall_detail::saturating_add_u64(rx7800xt.vram_total_bytes,
+                   ? sota_common::saturating_add_u64(rx7800xt.vram_total_bytes,
                                                           rtx3060.vram_total_bytes)
                    : rx7800xt.vram_total_bytes;
     }
 
     constexpr std::uint64_t usable_vram_bytes() const noexcept {
         return rtx3060.enabled
-                   ? zen5_mall_detail::saturating_add_u64(rx7800xt.vram_usable_bytes,
+                   ? sota_common::saturating_add_u64(rx7800xt.vram_usable_bytes,
                                                           rtx3060.vram_usable_bytes)
                    : rx7800xt.vram_usable_bytes;
     }
@@ -1085,14 +1054,14 @@ private:
         }
         step_pcie_bytes_used_ += e.aligned_bytes;
         total_pcie_bytes_transferred_ =
-            zen5_mall_detail::saturating_add_u64(total_pcie_bytes_transferred_, e.aligned_bytes);
+            sota_common::saturating_add_u64(total_pcie_bytes_transferred_, e.aligned_bytes);
         e.last_pcie_transition_step = step_;
         e.has_pcie_transitioned = true;
         e.shadow_mirror_dirty = false;
         ++promotions_t2_to_t1_;
         if (summary != nullptr) {
             ++summary->promotions_t2_to_t1;
-            summary->pcie_bytes_transferred = zen5_mall_detail::saturating_add_u64(
+            summary->pcie_bytes_transferred = sota_common::saturating_add_u64(
                 summary->pcie_bytes_transferred, e.aligned_bytes);
         }
         return ShadowCacheStatus::Ok;
@@ -1121,10 +1090,10 @@ private:
                 return ShadowCacheStatus::BlockedByPcieBandwidth;
             }
             step_pcie_bytes_used_ += e.aligned_bytes;
-            total_pcie_bytes_transferred_ = zen5_mall_detail::saturating_add_u64(
+            total_pcie_bytes_transferred_ = sota_common::saturating_add_u64(
                 total_pcie_bytes_transferred_, e.aligned_bytes);
             if (summary != nullptr) {
-                summary->pcie_bytes_transferred = zen5_mall_detail::saturating_add_u64(
+                summary->pcie_bytes_transferred = sota_common::saturating_add_u64(
                     summary->pcie_bytes_transferred, e.aligned_bytes);
             }
         } else {
@@ -1184,9 +1153,9 @@ private:
                 if (e.heat_score < cand.heat_score + policy_.mall_eviction_hysteresis_margin) {
                     continue;
                 }
-                reclaimable = zen5_mall_detail::saturating_add_u64(reclaimable, cand.aligned_bytes);
+                reclaimable = sota_common::saturating_add_u64(reclaimable, cand.aligned_bytes);
             }
-            if (zen5_mall_detail::saturating_add_u64(free_mall, reclaimable) < e.aligned_bytes) {
+            if (sota_common::saturating_add_u64(free_mall, reclaimable) < e.aligned_bytes) {
                 return ShadowCacheStatus::HysteresisHeld;
             }
             while (!can_fit_mall(e.aligned_bytes)) {

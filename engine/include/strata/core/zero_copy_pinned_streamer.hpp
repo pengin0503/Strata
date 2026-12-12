@@ -30,29 +30,18 @@
 //       * Strict 0-SSD PASS: rejects NVMe/disk/swap/mmap backing unconditionally.
 //       * Strict STRATA_KV_FP8=0 and STRATA_HC_Q8=0 (compile-time & runtime).
 
-#include "strata/core/strata_opt_common.hpp"
+#include "strata/core/sota_common_primitives.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "ZeroCopyPinnedStreamer invariant violated: STRATA_KV_FP8 must be 0.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "ZeroCopyPinnedStreamer invariant violated: STRATA_HC_Q8 must be 0.");
 
 namespace strata::core {
 
@@ -61,6 +50,8 @@ inline constexpr const char* kZeroCopyPinnedEnvToggle = "STRATA_ZERO_COPY_PINNED
 inline constexpr const char* kZeroCopyPinnedEnvKvFp8 = "STRATA_KV_FP8";
 inline constexpr const char* kZeroCopyPinnedEnvHcQ8 = "STRATA_HC_Q8";
 inline constexpr const char* kZeroCopyPinnedEnvAllowSsdSpill = "STRATA_ALLOW_SSD_KV_SPILL";
+inline constexpr const char* kZeroCopyPinnedEnvZeroSsdPass = "STRATA_ZERO_SSD_PASS";
+inline constexpr const char* kZeroCopyPinnedEnvGdnLinearOnly = "STRATA_GDN_LINEAR_ONLY";
 
 // Zen 5 & DDR5-5600 architectural constants.
 inline constexpr std::uint64_t kZeroCopyPinnedCacheLineBytes = 64ULL;
@@ -91,31 +82,61 @@ inline constexpr std::uint64_t kZeroCopyPinnedMinChunkBytes = 64ULL << 10;      
 inline constexpr std::uint64_t kZeroCopyPinnedDefaultChunkBytes = 4ULL << 20;   // 4 MiB
 inline constexpr std::uint64_t kZeroCopyPinnedMaxChunkBytes = 64ULL << 20;      // 64 MiB
 inline constexpr std::uint32_t kZeroCopyPinnedDoubleBufferBanks = 2U;
+inline constexpr std::uint32_t kZeroCopyPinnedMaxPlanChunks = 65536U;
 inline constexpr bool kZeroCopyPinnedZeroSsdPassRequired = true;
 
 namespace zero_copy_pinned_detail {
 
-inline constexpr std::uint64_t saturating_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
-    const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
-    if (a > max_v - b) {
-        return max_v;
+inline const char* read_env_raw(const char* name) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)name;
+    return nullptr;
+#else
+    if (name == nullptr || name[0] == '\0') {
+        return nullptr;
     }
-    return a + b;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* raw = std::getenv(name);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    return raw;
+#endif
+}
+
+inline bool env_exact_one(const char* name) noexcept {
+    const char* v = read_env_raw(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Strict zero-or-unset env guard: true ONLY if unset, empty, or exact "0".
+inline bool env_zero_or_unset(const char* name) noexcept {
+    const char* v = read_env_raw(name);
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return v[0] == '0' && v[1] == '\0';
 }
 
 inline constexpr bool is_power_of_two_u64(std::uint64_t v) noexcept {
     return v != 0ULL && (v & (v - 1ULL)) == 0ULL;
 }
 
-inline constexpr std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t alignment) noexcept {
+inline bool checked_align_up_u64(
+    std::uint64_t value, std::uint64_t alignment, std::uint64_t& out) noexcept {
     if (value == 0ULL || alignment <= 1ULL) {
-        return value;
+        out = value;
+        return true;
     }
     const std::uint64_t rem = value % alignment;
     if (rem == 0ULL) {
-        return value;
+        out = value;
+        return true;
     }
-    return saturating_add_u64(value, alignment - rem);
+    return sota_common::checked_add_u64(value, alignment - rem, out);
 }
 
 inline constexpr bool is_aligned_u64(std::uint64_t value, std::uint64_t alignment) noexcept {
@@ -126,30 +147,22 @@ inline constexpr bool is_aligned_u64(std::uint64_t value, std::uint64_t alignmen
 }
 
 inline double clamp_unit_double(double v) noexcept {
-    if (!std::isfinite(v) || v <= 0.0) {
+    const double s = sota_common::sanitize_finite_f64(v, 0.0);
+    if (s <= 0.0) {
         return 0.0;
     }
-    if (v >= 1.0) {
+    if (s >= 1.0) {
         return 1.0;
     }
-    return v;
+    return s;
 }
 
 inline bool is_finite_positive_double(double v) noexcept {
-    return std::isfinite(v) && v > 0.0;
+    return std::isfinite(v) && v >= (std::numeric_limits<double>::min)();
 }
 
 inline bool is_finite_nonnegative_double(double v) noexcept {
     return std::isfinite(v) && v >= 0.0;
-}
-
-// Strict zero-or-unset env guard: true ONLY if unset, empty, or exact "0".
-inline bool env_zero_or_unset(const char* name) noexcept {
-    const char* v = opt::detail::read_env_cstr(name);
-    if (v == nullptr || v[0] == '\0') {
-        return true;
-    }
-    return v[0] == '0' && v[1] == '\0';
 }
 
 // Bytes per microsecond from GB/s (decimal 1e9 bytes/s -> 1000.0 bytes/us).
@@ -162,10 +175,10 @@ inline constexpr double gbps_to_bytes_per_us(double gbps) noexcept {
 // Dynamic runtime env toggle: reads STRATA_ZERO_COPY_PINNED_STREAM on EVERY call.
 // Default OFF; ONLY exact "1" enables. NEVER static const-cached.
 inline bool zero_copy_pinned_stream_enabled() noexcept {
-    return env_flag_enabled(kZeroCopyPinnedEnvToggle);
+    return zero_copy_pinned_detail::env_exact_one(kZeroCopyPinnedEnvToggle);
 }
 
-// Dynamic runtime policy guards: STRATA_KV_FP8=0, STRATA_HC_Q8=0, 0-SSD PASS.
+// Dynamic runtime policy guards: STRATA_KV_FP8=0, STRATA_HC_Q8=0, 0-SSD PASS, GDN linear-only.
 inline bool zero_copy_pinned_kv_fp8_policy_ok() noexcept {
     return zero_copy_pinned_detail::env_zero_or_unset(kZeroCopyPinnedEnvKvFp8);
 }
@@ -175,13 +188,19 @@ inline bool zero_copy_pinned_hc_q8_policy_ok() noexcept {
 }
 
 inline bool zero_copy_pinned_zero_ssd_env_ok() noexcept {
-    return zero_copy_pinned_detail::env_zero_or_unset(kZeroCopyPinnedEnvAllowSsdSpill);
+    return !sota_common::env_flag_explicitly_disabled(kZeroCopyPinnedEnvZeroSsdPass) &&
+           zero_copy_pinned_detail::env_zero_or_unset(kZeroCopyPinnedEnvAllowSsdSpill);
+}
+
+inline bool zero_copy_pinned_gdn_linear_only_policy_ok() noexcept {
+    return !sota_common::env_flag_explicitly_disabled(kZeroCopyPinnedEnvGdnLinearOnly);
 }
 
 inline bool zero_copy_pinned_policy_ok() noexcept {
     return zero_copy_pinned_kv_fp8_policy_ok() &&
            zero_copy_pinned_hc_q8_policy_ok() &&
-           zero_copy_pinned_zero_ssd_env_ok();
+           zero_copy_pinned_zero_ssd_env_ok() &&
+           zero_copy_pinned_gdn_linear_only_policy_ok();
 }
 
 enum class ZeroCopyPinnedStatus : std::uint8_t {
@@ -199,6 +218,7 @@ enum class ZeroCopyPinnedStatus : std::uint8_t {
     ChannelAlreadyExists = 11,
     InvalidFence = 12,
     TargetDeviceUnavailable = 13,
+    PolicyViolationGdnLinearOnly = 14,
 };
 
 inline constexpr const char* zero_copy_pinned_status_name(ZeroCopyPinnedStatus s) noexcept {
@@ -231,6 +251,8 @@ inline constexpr const char* zero_copy_pinned_status_name(ZeroCopyPinnedStatus s
             return "InvalidFence";
         case ZeroCopyPinnedStatus::TargetDeviceUnavailable:
             return "TargetDeviceUnavailable";
+        case ZeroCopyPinnedStatus::PolicyViolationGdnLinearOnly:
+            return "PolicyViolationGdnLinearOnly";
     }
     return "Unknown";
 }
@@ -326,6 +348,43 @@ inline constexpr const char* zero_copy_pinned_backing_kind_name(ZeroCopyPinnedBa
 
 inline constexpr bool zero_copy_pinned_backing_allowed(ZeroCopyPinnedBackingKind b) noexcept {
     return b == ZeroCopyPinnedBackingKind::PinnedDdr5;
+}
+
+inline constexpr bool zero_copy_pinned_direction_valid(ZeroCopyPinnedDirection d) noexcept {
+    return d == ZeroCopyPinnedDirection::HostToDevice ||
+           d == ZeroCopyPinnedDirection::DeviceToHost;
+}
+
+inline constexpr bool zero_copy_pinned_payload_kind_valid(ZeroCopyPinnedPayloadKind k) noexcept {
+    switch (k) {
+        case ZeroCopyPinnedPayloadKind::Tensor:
+        case ZeroCopyPinnedPayloadKind::WeightBlock:
+        case ZeroCopyPinnedPayloadKind::KvPage:
+        case ZeroCopyPinnedPayloadKind::Adapter:
+        case ZeroCopyPinnedPayloadKind::Activation:
+        case ZeroCopyPinnedPayloadKind::GenericBuffer:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr bool zero_copy_pinned_priority_valid(ZeroCopyPinnedPriority p) noexcept {
+    switch (p) {
+        case ZeroCopyPinnedPriority::Critical:
+        case ZeroCopyPinnedPriority::High:
+        case ZeroCopyPinnedPriority::Normal:
+        case ZeroCopyPinnedPriority::Background:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr bool zero_copy_pinned_gpu_target_valid(ZeroCopyPinnedGpuTarget t) noexcept {
+    return t == ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101 ||
+           t == ZeroCopyPinnedGpuTarget::Rtx3060Sm86 ||
+           t == ZeroCopyPinnedGpuTarget::DualGpu28GiB;
 }
 
 enum class ZeroCopyPinnedBankState : std::uint8_t {
@@ -427,10 +486,10 @@ struct ZeroCopyPinnedHardwareProfile {
     [[nodiscard]] std::uint64_t total_vram_bytes() const noexcept {
         std::uint64_t sum = 0ULL;
         if (rx7800xt.present) {
-            sum = zero_copy_pinned_detail::saturating_add_u64(sum, rx7800xt.vram_total_bytes);
+            sum = sota_common::saturating_add_u64(sum, rx7800xt.vram_total_bytes);
         }
         if (rtx3060.present) {
-            sum = zero_copy_pinned_detail::saturating_add_u64(sum, rtx3060.vram_total_bytes);
+            sum = sota_common::saturating_add_u64(sum, rtx3060.vram_total_bytes);
         }
         return sum;
     }
@@ -438,10 +497,10 @@ struct ZeroCopyPinnedHardwareProfile {
     [[nodiscard]] std::uint64_t usable_vram_bytes() const noexcept {
         std::uint64_t sum = 0ULL;
         if (rx7800xt.present) {
-            sum = zero_copy_pinned_detail::saturating_add_u64(sum, rx7800xt.vram_usable_bytes);
+            sum = sota_common::saturating_add_u64(sum, rx7800xt.vram_usable_bytes);
         }
         if (rtx3060.present) {
-            sum = zero_copy_pinned_detail::saturating_add_u64(sum, rtx3060.vram_usable_bytes);
+            sum = sota_common::saturating_add_u64(sum, rtx3060.vram_usable_bytes);
         }
         return sum;
     }
@@ -517,6 +576,9 @@ struct ZeroCopyPinnedRingConfig {
         if (!zero_copy_pinned_detail::is_aligned_u64(base_pinned_address, page_align_bytes)) {
             return false;
         }
+        if (base_pinned_address > (std::numeric_limits<std::uint64_t>::max)() - ddr5_budget_cap_bytes) {
+            return false;
+        }
         return true;
     }
 };
@@ -577,7 +639,7 @@ struct ZeroCopyPinnedRingStats {
 class ZeroCopyPinnedRingAllocator {
 public:
     explicit ZeroCopyPinnedRingAllocator(
-        ZeroCopyPinnedRingConfig config = ZeroCopyPinnedRingConfig{}) noexcept
+        ZeroCopyPinnedRingConfig config = ZeroCopyPinnedRingConfig{})
         : config_(config), valid_(config.is_valid()) {}
 
     [[nodiscard]] bool is_valid() const noexcept { return valid_; }
@@ -593,6 +655,9 @@ public:
         }
         if (!zero_copy_pinned_hc_q8_policy_ok()) {
             return ZeroCopyPinnedStatus::PolicyViolationHcQ8;
+        }
+        if (!zero_copy_pinned_gdn_linear_only_policy_ok()) {
+            return ZeroCopyPinnedStatus::PolicyViolationGdnLinearOnly;
         }
         return ZeroCopyPinnedStatus::Ok;
     }
@@ -614,35 +679,48 @@ public:
             }
             return pol;
         }
-        if (channel_id == 0ULL || requested_bank_bytes == 0ULL) {
+        if (channel_id == 0ULL || requested_bank_bytes == 0ULL ||
+            !zero_copy_pinned_direction_valid(direction) ||
+            !zero_copy_pinned_gpu_target_valid(target_gpu)) {
             return ZeroCopyPinnedStatus::InvalidRequest;
         }
         if (channels_.find(channel_id) != channels_.end()) {
             return ZeroCopyPinnedStatus::ChannelAlreadyExists;
         }
 
-        const std::uint64_t aligned_bank =
-            zero_copy_pinned_detail::align_up_u64(requested_bank_bytes, config_.page_align_bytes);
-        if (aligned_bank == 0ULL ||
-            aligned_bank > (std::numeric_limits<std::uint64_t>::max() / kZeroCopyPinnedDoubleBufferBanks)) {
+        std::uint64_t aligned_bank = 0ULL;
+        if (!zero_copy_pinned_detail::checked_align_up_u64(
+                requested_bank_bytes, config_.page_align_bytes, aligned_bank) ||
+            aligned_bank == 0ULL ||
+            aligned_bank > ((std::numeric_limits<std::uint64_t>::max)() / kZeroCopyPinnedDoubleBufferBanks)) {
+            ++rejected_budget_count_;
             return ZeroCopyPinnedStatus::Ddr5BudgetExceeded;
         }
         const std::uint64_t total_needed = aligned_bank * kZeroCopyPinnedDoubleBufferBanks;
-        const std::uint64_t next_reserved =
-            zero_copy_pinned_detail::saturating_add_u64(reserved_bytes_, total_needed);
-        if (next_reserved > config_.ddr5_budget_cap_bytes) {
+        std::uint64_t next_reserved = 0ULL;
+        if (!sota_common::checked_add_u64(reserved_bytes_, total_needed, next_reserved) ||
+            next_reserved > config_.ddr5_budget_cap_bytes) {
             ++rejected_budget_count_;
             return ZeroCopyPinnedStatus::Ddr5BudgetExceeded;
         }
 
         // Allocate two contiguous 4 KiB page-aligned (and therefore 64B cacheline-aligned) banks.
-        const std::uint64_t base_offset =
-            zero_copy_pinned_detail::align_up_u64(bump_offset_bytes_, config_.page_align_bytes);
+        std::uint64_t base_offset = 0ULL;
+        std::uint64_t bank1_offset = 0ULL;
+        std::uint64_t next_bump = 0ULL;
+        std::uint64_t addr0 = 0ULL;
+        std::uint64_t addr1 = 0ULL;
+        if (!zero_copy_pinned_detail::checked_align_up_u64(
+                bump_offset_bytes_, config_.page_align_bytes, base_offset) ||
+            !sota_common::checked_add_u64(base_offset, aligned_bank, bank1_offset) ||
+            !sota_common::checked_add_u64(bank1_offset, aligned_bank, next_bump) ||
+            !sota_common::checked_add_u64(config_.base_pinned_address, base_offset, addr0) ||
+            !sota_common::checked_add_u64(config_.base_pinned_address, bank1_offset, addr1) ||
+            !sota_common::checked_add_u64(config_.base_pinned_address, next_bump, addr1)) {
+            return ZeroCopyPinnedStatus::AlignmentViolation;
+        }
         const std::uint64_t bank0_offset = base_offset;
-        const std::uint64_t bank1_offset =
-            zero_copy_pinned_detail::saturating_add_u64(bank0_offset, aligned_bank);
-        const std::uint64_t next_bump =
-            zero_copy_pinned_detail::saturating_add_u64(bank1_offset, aligned_bank);
+        addr1 = config_.base_pinned_address + bank1_offset;
 
         if (!zero_copy_pinned_detail::is_aligned_u64(bank0_offset, config_.page_align_bytes) ||
             !zero_copy_pinned_detail::is_aligned_u64(bank1_offset, config_.page_align_bytes) ||
@@ -663,8 +741,7 @@ public:
             const std::uint64_t off = (i == 0U) ? bank0_offset : bank1_offset;
             ch.banks[i].bank_index = i;
             ch.banks[i].ring_offset_bytes = off;
-            ch.banks[i].pinned_address =
-                zero_copy_pinned_detail::saturating_add_u64(config_.base_pinned_address, off);
+            ch.banks[i].pinned_address = (i == 0U) ? addr0 : addr1;
             ch.banks[i].capacity_bytes = aligned_bank;
             ch.banks[i].active_bytes = 0ULL;
             ch.banks[i].fence_id = 0ULL;
@@ -679,10 +756,10 @@ public:
         }
         if (direction == ZeroCopyPinnedDirection::HostToDevice) {
             h2d_reserved_bytes_ =
-                zero_copy_pinned_detail::saturating_add_u64(h2d_reserved_bytes_, total_needed);
+                sota_common::saturating_add_u64(h2d_reserved_bytes_, total_needed);
         } else {
             d2h_reserved_bytes_ =
-                zero_copy_pinned_detail::saturating_add_u64(d2h_reserved_bytes_, total_needed);
+                sota_common::saturating_add_u64(d2h_reserved_bytes_, total_needed);
         }
         bump_offset_bytes_ = next_bump;
         return ZeroCopyPinnedStatus::Ok;
@@ -725,7 +802,7 @@ public:
             lease.status = pol;
             return lease;
         }
-        if (payload_bytes == 0ULL) {
+        if (payload_bytes == 0ULL || !zero_copy_pinned_payload_kind_valid(payload_kind)) {
             lease.status = ZeroCopyPinnedStatus::InvalidRequest;
             return lease;
         }
@@ -737,9 +814,10 @@ public:
         }
 
         ZeroCopyPinnedPingPongChannel& ch = it->second;
-        const std::uint64_t aligned_payload =
-            zero_copy_pinned_detail::align_up_u64(payload_bytes, config_.cacheline_align_bytes);
-        if (aligned_payload == 0ULL || aligned_payload > ch.bank_capacity_bytes) {
+        std::uint64_t aligned_payload = 0ULL;
+        if (!zero_copy_pinned_detail::checked_align_up_u64(
+                payload_bytes, config_.cacheline_align_bytes, aligned_payload) ||
+            aligned_payload == 0ULL || aligned_payload > ch.bank_capacity_bytes) {
             lease.status = ZeroCopyPinnedStatus::Ddr5BudgetExceeded;
             ++rejected_budget_count_;
             return lease;
@@ -764,7 +842,10 @@ public:
         slot.state = ZeroCopyPinnedBankState::Staging;
         slot.active_bytes = aligned_payload;
         slot.payload_kind = payload_kind;
-        slot.fence_id = ++next_fence_id_;
+        if (++next_fence_id_ == 0ULL) {
+            next_fence_id_ = 1ULL;
+        }
+        slot.fence_id = next_fence_id_;
         ch.next_bank_cursor = (chosen + 1U) % kZeroCopyPinnedDoubleBufferBanks;
         ++total_leases_granted_;
 
@@ -810,7 +891,7 @@ public:
             if (slot.fence_id == fence_id && slot.state == ZeroCopyPinnedBankState::Staging) {
                 slot.state = ZeroCopyPinnedBankState::InFlightDma;
                 active_inflight_bytes_ =
-                    zero_copy_pinned_detail::saturating_add_u64(active_inflight_bytes_, slot.active_bytes);
+                    sota_common::saturating_add_u64(active_inflight_bytes_, slot.active_bytes);
                 return ZeroCopyPinnedStatus::Ok;
             }
         }
@@ -896,6 +977,9 @@ public:
                                       : 0ULL;
         }
         channels_.erase(it);
+        if (channels_.empty()) {
+            bump_offset_bytes_ = 0ULL;
+        }
         return ZeroCopyPinnedStatus::Ok;
     }
 
@@ -1040,9 +1124,15 @@ public:
         ZeroCopyPinnedGpuTarget gpu,
         bool concurrent_full_duplex,
         bool dual_gpu_active) const noexcept {
+        if (!valid_) {
+            return 0.0;
+        }
         const ZeroCopyPinnedGpuSpec& spec =
             (gpu == ZeroCopyPinnedGpuTarget::Rtx3060Sm86) ? config_.hardware.rtx3060
                                                           : config_.hardware.rx7800xt;
+        if (!spec.present) {
+            return 0.0;
+        }
         double link_gbps = spec.pcie_uni_gbps;
         if (concurrent_full_duplex && config_.enable_full_duplex_overlap) {
             // Each direction gets half of bidirectional aggregate, capped by unidirectional speed.
@@ -1108,19 +1198,37 @@ public:
         std::uint64_t max_single_req_bytes = 0ULL;
         ZeroCopyPinnedGpuTarget max_req_gpu = ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101;
 
+        std::uint64_t estimated_total_chunks = 0ULL;
         for (const auto& req : requests) {
             if (!zero_copy_pinned_backing_allowed(req.backing)) {
                 plan.status = ZeroCopyPinnedStatus::PolicyViolationSsdForbidden;
                 plan.zero_ssd_pass = false;
                 return plan;
             }
+            std::uint64_t aligned_total_check = 0ULL;
             if (req.transfer_id == 0ULL || req.total_bytes == 0ULL ||
-                !zero_copy_pinned_detail::is_finite_nonnegative_double(req.compute_window_us)) {
+                !zero_copy_pinned_direction_valid(req.direction) ||
+                !zero_copy_pinned_payload_kind_valid(req.payload_kind) ||
+                !zero_copy_pinned_priority_valid(req.priority) ||
+                !zero_copy_pinned_detail::is_finite_nonnegative_double(req.compute_window_us) ||
+                req.compute_window_us > 1e15 ||
+                !zero_copy_pinned_detail::checked_align_up_u64(
+                    req.total_bytes, kZeroCopyPinnedPageBytes, aligned_total_check)) {
                 plan.status = ZeroCopyPinnedStatus::InvalidRequest;
                 return plan;
             }
             if (!config_.hardware.supports_target(req.target_gpu)) {
                 plan.status = ZeroCopyPinnedStatus::TargetDeviceUnavailable;
+                return plan;
+            }
+            const std::uint64_t req_chunks = req.allow_chunking
+                ? ((req.total_bytes / config_.max_chunk_bytes) +
+                   ((req.total_bytes % config_.max_chunk_bytes) != 0ULL ? 1ULL : 0ULL) +
+                   ((req.target_gpu == ZeroCopyPinnedGpuTarget::DualGpu28GiB) ? 1ULL : 0ULL))
+                : ((req.target_gpu == ZeroCopyPinnedGpuTarget::DualGpu28GiB) ? 2ULL : 1ULL);
+            if (!sota_common::checked_add_u64(estimated_total_chunks, req_chunks, estimated_total_chunks) ||
+                estimated_total_chunks > static_cast<std::uint64_t>(kZeroCopyPinnedMaxPlanChunks)) {
+                plan.status = ZeroCopyPinnedStatus::Ddr5BudgetExceeded;
                 return plan;
             }
             if (req.direction == ZeroCopyPinnedDirection::HostToDevice) {
@@ -1171,18 +1279,20 @@ public:
                 if (part_bytes == 0ULL) {
                     return;
                 }
-                const std::uint64_t count_u64 = (part_bytes + chunk_cap - 1ULL) / chunk_cap;
+                const std::uint64_t count_u64 =
+                    (part_bytes / chunk_cap) + ((part_bytes % chunk_cap) != 0ULL ? 1ULL : 0ULL);
                 const std::uint32_t num_chunks =
-                    (count_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()))
-                        ? std::numeric_limits<std::uint32_t>::max()
+                    (count_u64 > static_cast<std::uint64_t>(kZeroCopyPinnedMaxPlanChunks))
+                        ? kZeroCopyPinnedMaxPlanChunks
                         : static_cast<std::uint32_t>(count_u64);
 
                 std::uint64_t remaining = part_bytes;
                 std::uint64_t cur_offset = base_offset;
                 for (std::uint32_t c = 0U; c < num_chunks && remaining > 0ULL; ++c) {
                     const std::uint64_t sz = std::min(remaining, chunk_cap);
-                    const std::uint64_t aligned_sz =
-                        zero_copy_pinned_detail::align_up_u64(sz, kZeroCopyPinnedCacheLineBytes);
+                    std::uint64_t aligned_sz = sz;
+                    (void)zero_copy_pinned_detail::checked_align_up_u64(
+                        sz, kZeroCopyPinnedCacheLineBytes, aligned_sz);
                     const double weight =
                         static_cast<double>(sz) / static_cast<double>(part_bytes);
 
@@ -1203,16 +1313,26 @@ public:
                     raw_chunks.push_back(ch);
 
                     remaining -= sz;
-                    cur_offset = zero_copy_pinned_detail::saturating_add_u64(cur_offset, sz);
+                    cur_offset = sota_common::saturating_add_u64(cur_offset, sz);
                 }
             };
 
+            const double sanitized_compute_us = sota_common::sanitize_finite_f64(req.compute_window_us, 0.0);
             if (req.target_gpu == ZeroCopyPinnedGpuTarget::DualGpu28GiB) {
                 // Split proportionally across RX 7800 XT (16 GiB) and RTX 3060 (12 GiB), page-aligned.
-                std::uint64_t rx_bytes = static_cast<std::uint64_t>(
-                    std::floor(static_cast<double>(req.total_bytes) * config_.dual_gpu_rx7800xt_split_ratio));
-                rx_bytes = zero_copy_pinned_detail::align_up_u64(rx_bytes, kZeroCopyPinnedPageBytes);
-                if (rx_bytes >= req.total_bytes) {
+                const double raw_rx =
+                    std::floor(static_cast<double>(req.total_bytes) * config_.dual_gpu_rx7800xt_split_ratio);
+                std::uint64_t rx_bytes = req.total_bytes;
+                if (std::isfinite(raw_rx) && raw_rx >= 0.0 &&
+                    raw_rx < static_cast<double>(req.total_bytes)) {
+                    rx_bytes = static_cast<std::uint64_t>(raw_rx);
+                }
+                std::uint64_t aligned_rx = req.total_bytes;
+                if (zero_copy_pinned_detail::checked_align_up_u64(
+                        rx_bytes, kZeroCopyPinnedPageBytes, aligned_rx) &&
+                    aligned_rx < req.total_bytes) {
+                    rx_bytes = aligned_rx;
+                } else {
                     rx_bytes = req.total_bytes;
                 }
                 const std::uint64_t rtx_bytes = req.total_bytes - rx_bytes;
@@ -1223,13 +1343,13 @@ public:
                 emit_for_gpu(ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101,
                              rx_bytes,
                              0ULL,
-                             req.compute_window_us * rx_share);
+                             sanitized_compute_us * rx_share);
                 emit_for_gpu(ZeroCopyPinnedGpuTarget::Rtx3060Sm86,
                              rtx_bytes,
                              rx_bytes,
-                             req.compute_window_us * rtx_share);
+                             sanitized_compute_us * rtx_share);
             } else {
-                emit_for_gpu(req.target_gpu, req.total_bytes, 0ULL, req.compute_window_us);
+                emit_for_gpu(req.target_gpu, req.total_bytes, 0ULL, sanitized_compute_us);
             }
         }
 
@@ -1288,10 +1408,12 @@ public:
                 tl.bank_free_us[bank] = ch.dma_end_us;
             }
 
-            if (ch.dma_duration_us > 0.0) {
+            if (ch.dma_duration_us > 0.0 &&
+                std::isfinite(ch.dma_start_us) && std::isfinite(ch.dma_end_us)) {
                 tl.dma_intervals.emplace_back(ch.dma_start_us, ch.dma_end_us);
             }
-            if (ch.compute_duration_us > 0.0) {
+            if (ch.compute_duration_us > 0.0 &&
+                std::isfinite(ch.compute_start_us) && std::isfinite(ch.compute_end_us)) {
                 tl.compute_intervals.emplace_back(ch.compute_start_us, ch.compute_end_us);
             }
 
@@ -1300,20 +1422,20 @@ public:
             }
 
             plan.total_transfer_bytes =
-                zero_copy_pinned_detail::saturating_add_u64(plan.total_transfer_bytes, ch.size_bytes);
+                sota_common::saturating_add_u64(plan.total_transfer_bytes, ch.size_bytes);
             if (ch.direction == ZeroCopyPinnedDirection::HostToDevice) {
                 plan.total_h2d_bytes =
-                    zero_copy_pinned_detail::saturating_add_u64(plan.total_h2d_bytes, ch.size_bytes);
+                    sota_common::saturating_add_u64(plan.total_h2d_bytes, ch.size_bytes);
             } else {
                 plan.total_d2h_bytes =
-                    zero_copy_pinned_detail::saturating_add_u64(plan.total_d2h_bytes, ch.size_bytes);
+                    sota_common::saturating_add_u64(plan.total_d2h_bytes, ch.size_bytes);
             }
             if (dev_idx == 0U) {
                 plan.rx7800xt_bytes =
-                    zero_copy_pinned_detail::saturating_add_u64(plan.rx7800xt_bytes, ch.size_bytes);
+                    sota_common::saturating_add_u64(plan.rx7800xt_bytes, ch.size_bytes);
             } else {
                 plan.rtx3060_bytes =
-                    zero_copy_pinned_detail::saturating_add_u64(plan.rtx3060_bytes, ch.size_bytes);
+                    sota_common::saturating_add_u64(plan.rtx3060_bytes, ch.size_bytes);
             }
         }
 
@@ -1390,12 +1512,22 @@ public:
             }
         }
 
-        // Annotate per-chunk overlap against its device's merged compute intervals.
+        // Annotate per-chunk overlap against its device's merged compute intervals (zero alloc).
         for (auto& ch : raw_chunks) {
             const std::size_t dev_idx =
                 (ch.assigned_gpu == ZeroCopyPinnedGpuTarget::Rtx3060Sm86) ? 1U : 0U;
-            std::vector<std::pair<double, double>> single_dma{{ch.dma_start_us, ch.dma_end_us}};
-            ch.overlapped_us = interval_intersection(single_dma, timelines[dev_idx].compute_intervals);
+            double ovl = 0.0;
+            for (const auto& civ : timelines[dev_idx].compute_intervals) {
+                if (civ.first >= ch.dma_end_us) {
+                    break;
+                }
+                const double lo = std::max(ch.dma_start_us, civ.first);
+                const double hi = std::min(ch.dma_end_us, civ.second);
+                if (hi > lo) {
+                    ovl += (hi - lo);
+                }
+            }
+            ch.overlapped_us = ovl;
         }
 
         plan.chunks = std::move(raw_chunks);
@@ -1477,7 +1609,7 @@ class ZeroCopyPinnedStreamer {
 public:
     explicit ZeroCopyPinnedStreamer(
         ZeroCopyPinnedSchedulerConfig sched_cfg = ZeroCopyPinnedSchedulerConfig{},
-        ZeroCopyPinnedRingConfig ring_cfg = ZeroCopyPinnedRingConfig{}) noexcept
+        ZeroCopyPinnedRingConfig ring_cfg = ZeroCopyPinnedRingConfig{})
         : scheduler_(sched_cfg), allocator_(ring_cfg) {}
 
     [[nodiscard]] bool is_valid() const noexcept {
@@ -1539,12 +1671,16 @@ public:
         }
 
         ++total_plans_built_;
-        total_chunks_scheduled_ = zero_copy_pinned_detail::saturating_add_u64(
+        total_chunks_scheduled_ = sota_common::saturating_add_u64(
             total_chunks_scheduled_, result.plan.total_chunk_count);
-        total_bytes_streamed_ = zero_copy_pinned_detail::saturating_add_u64(
+        total_bytes_streamed_ = sota_common::saturating_add_u64(
             total_bytes_streamed_, result.plan.total_transfer_bytes);
-        cumulative_dma_us_ += result.plan.total_dma_us;
-        cumulative_overlapped_us_ += result.plan.overlapped_us;
+        if (std::isfinite(result.plan.total_dma_us)) {
+            cumulative_dma_us_ += result.plan.total_dma_us;
+        }
+        if (std::isfinite(result.plan.overlapped_us)) {
+            cumulative_overlapped_us_ += result.plan.overlapped_us;
+        }
 
         result.status = ZeroCopyPinnedStatus::Ok;
         return result;

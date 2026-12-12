@@ -48,6 +48,8 @@ void reset_policy_envs() {
     set_env_var(kZeroCopyPinnedEnvKvFp8, nullptr);
     set_env_var(kZeroCopyPinnedEnvHcQ8, nullptr);
     set_env_var(kZeroCopyPinnedEnvAllowSsdSpill, nullptr);
+    set_env_var(kZeroCopyPinnedEnvZeroSsdPass, nullptr);
+    set_env_var(kZeroCopyPinnedEnvGdnLinearOnly, nullptr);
 }
 
 void test_dynamic_env_toggle() {
@@ -612,6 +614,147 @@ void test_integrated_streamer_and_telemetry() {
     ++g_tests_passed;
 }
 
+
+void test_adversarial_regressions() {
+    using namespace strata::core;
+    reset_policy_envs();
+
+    // 1. Fail-closed STRATA_ZERO_SSD_PASS=0 and STRATA_GDN_LINEAR_ONLY=0
+    {
+        ZeroCopyPinnedRingAllocator alloc;
+        ZeroCopyPinnedOverlapScheduler sched;
+
+        set_env_var(kZeroCopyPinnedEnvZeroSsdPass, "0");
+        CHECK(!zero_copy_pinned_zero_ssd_env_ok());
+        CHECK(!zero_copy_pinned_policy_ok());
+        CHECK(alloc.create_channel(1ULL,
+                                   ZeroCopyPinnedDirection::HostToDevice,
+                                   ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101,
+                                   4096ULL) == ZeroCopyPinnedStatus::PolicyViolationSsdForbidden);
+        CHECK(sched.schedule({}).status == ZeroCopyPinnedStatus::PolicyViolationSsdForbidden);
+        set_env_var(kZeroCopyPinnedEnvZeroSsdPass, nullptr);
+
+        set_env_var(kZeroCopyPinnedEnvGdnLinearOnly, "0");
+        CHECK(!zero_copy_pinned_gdn_linear_only_policy_ok());
+        CHECK(!zero_copy_pinned_policy_ok());
+        CHECK(alloc.create_channel(2ULL,
+                                   ZeroCopyPinnedDirection::HostToDevice,
+                                   ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101,
+                                   4096ULL) == ZeroCopyPinnedStatus::PolicyViolationGdnLinearOnly);
+        CHECK(sched.schedule({}).status == ZeroCopyPinnedStatus::PolicyViolationGdnLinearOnly);
+        set_env_var(kZeroCopyPinnedEnvGdnLinearOnly, nullptr);
+    }
+
+    // 2. base_pinned_address near UINT64_MAX rejected (prevents silent bank aliasing)
+    {
+        ZeroCopyPinnedRingConfig cfg{};
+        cfg.base_pinned_address = 0xFFFFFFFFFFFFF000ULL;
+        CHECK(!cfg.is_valid());
+    }
+
+    // 3. bump_offset_bytes_ resets when all channels destroyed
+    {
+        ZeroCopyPinnedRingAllocator alloc;
+        CHECK(alloc.create_channel(10ULL,
+                                   ZeroCopyPinnedDirection::HostToDevice,
+                                   ZeroCopyPinnedGpuTarget::Rtx3060Sm86,
+                                   1ULL << 20) == ZeroCopyPinnedStatus::Ok);
+        const std::uint64_t addr_first = alloc.find_channel(10ULL)->banks[0].pinned_address;
+        CHECK(alloc.destroy_channel(10ULL) == ZeroCopyPinnedStatus::Ok);
+        CHECK(alloc.create_channel(11ULL,
+                                   ZeroCopyPinnedDirection::HostToDevice,
+                                   ZeroCopyPinnedGpuTarget::Rtx3060Sm86,
+                                   1ULL << 20) == ZeroCopyPinnedStatus::Ok);
+        CHECK(alloc.find_channel(11ULL)->banks[0].pinned_address == addr_first);
+        CHECK(alloc.destroy_channel(11ULL) == ZeroCopyPinnedStatus::Ok);
+    }
+
+    // 4. Overflow & OOM DoS protection in schedule()
+    {
+        ZeroCopyPinnedOverlapScheduler sched;
+        std::vector<ZeroCopyPinnedTransferRequest> overflow_reqs{
+            ZeroCopyPinnedTransferRequest{
+                1ULL,
+                (std::numeric_limits<std::uint64_t>::max)() - 10ULL,
+                100.0,
+                ZeroCopyPinnedDirection::HostToDevice,
+                ZeroCopyPinnedPayloadKind::Tensor,
+                ZeroCopyPinnedPriority::Normal,
+                ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101,
+                ZeroCopyPinnedBackingKind::PinnedDdr5,
+                true,
+            },
+        };
+        CHECK(sched.schedule(overflow_reqs).status == ZeroCopyPinnedStatus::InvalidRequest);
+
+        overflow_reqs[0].total_bytes = 1ULL << 40;  // 1 TiB -> > 65536 chunks at 4 MiB
+        CHECK(sched.schedule(overflow_reqs).status == ZeroCopyPinnedStatus::Ddr5BudgetExceeded);
+    }
+
+    // 5. NaN / Inf / huge / subnormal floats
+    {
+        ZeroCopyPinnedGpuSpec bad_spec{};
+        bad_spec.present = true;
+        bad_spec.vram_total_bytes = 16ULL << 30;
+        bad_spec.vram_usable_bytes = 14ULL << 30;
+        bad_spec.pcie_uni_gbps = std::numeric_limits<double>::denorm_min();
+        bad_spec.pcie_bidir_gbps = 44.0;
+        CHECK(!bad_spec.is_valid());
+
+        ZeroCopyPinnedOverlapScheduler sched;
+        ZeroCopyPinnedTransferRequest req{};
+        req.transfer_id = 55ULL;
+        req.total_bytes = 4ULL << 20;
+        req.compute_window_us = 1e308;
+        CHECK(sched.schedule({req}).status == ZeroCopyPinnedStatus::InvalidRequest);
+
+        req.compute_window_us = std::numeric_limits<double>::quiet_NaN();
+        CHECK(sched.schedule({req}).status == ZeroCopyPinnedStatus::InvalidRequest);
+
+        req.compute_window_us = std::numeric_limits<double>::denorm_min();
+        const auto sub_plan = sched.schedule({req});
+        CHECK(sub_plan.status == ZeroCopyPinnedStatus::Ok);
+        CHECK(std::isfinite(sub_plan.total_compute_us));
+        CHECK(std::isfinite(sub_plan.overlap_ratio));
+    }
+
+    // 6. Unvalidated enum casts rejected fail-closed
+    {
+        ZeroCopyPinnedRingAllocator alloc;
+        CHECK(alloc.create_channel(30ULL,
+                                   static_cast<ZeroCopyPinnedDirection>(99),
+                                   ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101,
+                                   4096ULL) == ZeroCopyPinnedStatus::InvalidRequest);
+        CHECK(alloc.create_channel(31ULL,
+                                   ZeroCopyPinnedDirection::HostToDevice,
+                                   static_cast<ZeroCopyPinnedGpuTarget>(99),
+                                   4096ULL) == ZeroCopyPinnedStatus::InvalidRequest);
+        CHECK(alloc.create_channel(32ULL,
+                                   ZeroCopyPinnedDirection::HostToDevice,
+                                   ZeroCopyPinnedGpuTarget::Rx7800XtGfx1101,
+                                   4096ULL) == ZeroCopyPinnedStatus::Ok);
+        CHECK(alloc.acquire_next_bank(32ULL,
+                                      64ULL,
+                                      static_cast<ZeroCopyPinnedPayloadKind>(99)).status ==
+              ZeroCopyPinnedStatus::InvalidRequest);
+
+        ZeroCopyPinnedOverlapScheduler sched;
+        ZeroCopyPinnedTransferRequest bad_req{};
+        bad_req.transfer_id = 70ULL;
+        bad_req.total_bytes = 4096ULL;
+        bad_req.compute_window_us = 10.0;
+        bad_req.direction = static_cast<ZeroCopyPinnedDirection>(99);
+        CHECK(sched.schedule({bad_req}).status == ZeroCopyPinnedStatus::InvalidRequest);
+
+        bad_req.direction = ZeroCopyPinnedDirection::HostToDevice;
+        bad_req.priority = static_cast<ZeroCopyPinnedPriority>(99);
+        CHECK(sched.schedule({bad_req}).status == ZeroCopyPinnedStatus::InvalidRequest);
+    }
+
+    reset_policy_envs();
+    ++g_tests_passed;
+}
+
 }  // namespace
 
 int main() {
@@ -623,6 +766,7 @@ int main() {
     test_anti_hol_chunking_and_priority();
     test_rtx3060_and_dual_gpu_28gib_full_duplex();
     test_integrated_streamer_and_telemetry();
+    test_adversarial_regressions();
 
     std::cout << "ALL " << g_tests_passed
               << " ZeroCopyPinnedStreamer tests PASSED (0-SSD PASS, KV_FP8=0, HC_Q8=0).\n";

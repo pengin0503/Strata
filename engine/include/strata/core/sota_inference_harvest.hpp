@@ -2,6 +2,9 @@
 
 #include <cstdint>
 
+// Shared SOTA Foundation Primitives (Pack 27)
+#include "sota_common_primitives.hpp"
+
 // Wave 1 (Pack 19 — 7 SOTA Modules)
 #include "advanced_sampler_pipeline.hpp"
 #include "chunked_prefill_scheduler.hpp"
@@ -75,23 +78,22 @@
 #include "sota_universal_profile_bridge.hpp"
 #include "zero_copy_pinned_streamer.hpp"
 
+// Wave 9 (Pack 27 — 4 100% Model-Agnostic Modules [2 SOTA + Novel #19-#20])
+#include "dynamic_rope_ntk_yarn_planner.hpp"
+#include "paged_kv_defrag_compactor.hpp"
+#include "pcie_dual_gpu_kv_pipeline_planner.hpp"
+#include "wave32_warp_fused_norm_quant.hpp"
+
 namespace strata::core {
 
 // ============================================================================
-// SOTA Inference Harvest Unified Opt-In Snapshot (Packs 19-26: 49 Modules +
-// 8 Runtime Wiring Bridges = 57 Header-Only Subsystems)
+// SOTA Inference Harvest Unified Opt-In Snapshot (Packs 19-27: 53 Modules +
+// 9 Shared/Runtime Wiring Bridges = 62 Header-Only Subsystems)
 //
-// Aggregates the dynamic runtime opt-in flags (all default OFF; never
-// static-const cached) across all 49 SOTA/Novel optimization modules (40/49
-// 100% model-agnostic) plus SotaRuntimeOrchestrator (`STRATA_SOTA_AUTOPILOT`),
-// SotaProfilePresets (`STRATA_SOTA_PROFILE`), SotaUniversalProfileBridge
-// (`STRATA_SOTA_UNIVERSAL_PROFILE`), and the 5 host-guarded engine hooks
-// (`sota_session_hook`, `sota_verify_hook`, `sota_mtp_hook`,
-// `sota_expert_cache_hook`, `sota_prefill_hook`).
-//
-// Preserves all RX 7800 XT (gfx1101) + RTX 3060 (sm_86) + Zen 5 invariants:
-//   - STRATA_HC_Q8=0, STRATA_KV_FP8=0, 0-SSD PASS, GDN Linear-Only,
-//     bit-exact default baseline.
+// Aggregates dynamic runtime opt-in flags (all default OFF; never static-const
+// cached) across all 53 SOTA/Novel optimization modules (44/53 = 83% 100%
+// model-agnostic). Preserves RX 7800 XT (gfx1101) + RTX 3060 (sm_86) + Zen 5
+// invariants: STRATA_HC_Q8=0, STRATA_KV_FP8=0, 0-SSD PASS, GDN Linear-Only.
 // ============================================================================
 
 struct SotaInferenceHarvestFlags {
@@ -114,7 +116,7 @@ struct SotaInferenceHarvestFlags {
   bool rope_aware_kv_quant = false;       // STRATA_ROPE_AWARE_KV_QUANT
   bool lookahead_decoding = false;        // STRATA_LOOKAHEAD_DECODING
 
-  // Wave 3 (Pack 21: RDNA 3 Specialized + Novel Hybrids #1-#4)
+  // Wave 3 (Pack 21)
   bool rdna3_wmma_planner = false;        // STRATA_RDNA3_WMMA_PLANNER
   bool infinity_cache_tiler = false;      // STRATA_INFINITY_CACHE_TILER
   bool wave32_dpp_reduce = false;         // STRATA_WAVE32_DPP_REDUCE
@@ -124,7 +126,7 @@ struct SotaInferenceHarvestFlags {
   bool grammar_spec_tree = false;         // STRATA_GRAMMAR_SPEC_TREE
   bool hetero_zerobubble = false;         // STRATA_HETERO_ZEROBUBBLE
 
-  // Wave 4 (Pack 22: Novel Hybrids #5-#10 + Runtime Wiring Bridges)
+  // Wave 4 (Pack 22)
   bool entropy_spec_depth = false;        // STRATA_ENTROPY_SPEC_DEPTH
   bool zen5_dualstream_iq = false;        // STRATA_ZEN5_DUALSTREAM_IQ
   bool mall_kv_lora_fuser = false;        // STRATA_MALL_KV_LORA_FUSER
@@ -132,35 +134,41 @@ struct SotaInferenceHarvestFlags {
   bool causal_radix_cacheblend = false;   // STRATA_CAUSAL_RADIX_CACHEBLEND
   bool thermal_sustain_gov = false;       // STRATA_THERMAL_SUSTAIN_GOV
 
-  // Wave 5 (Pack 23: 3 SOTA Imports + Novel Hybrids #11-#12 + Session Hook)
+  // Wave 5 (Pack 23)
   bool sink_softcap_attn = false;         // STRATA_SINK_SOFTCAP_ATTN
   bool spec_cascade_router = false;       // STRATA_SPEC_CASCADE_ROUTER
   bool incoherence_dequant = false;       // STRATA_INCOHERENCE_DEQUANT
   bool ple_mall_prefetch = false;         // STRATA_PLE_MALL_PREFETCH
   bool spec_kv_cow_rollback = false;      // STRATA_SPEC_KV_COW_ROLLBACK
 
-  // Wave 6 (Pack 24: 3 SOTA Imports + Novel Hybrids #13-#14 + 3 Loop Hooks)
+  // Wave 6 (Pack 24)
   bool cascade_prefix_attn = false;       // STRATA_CASCADE_PREFIX_ATTN
   bool snapkv_heavy_hitter = false;       // STRATA_SNAPKV_HEAVY_HITTER
   bool parallel_tree_verify = false;      // STRATA_PARALLEL_TREE_VERIFY
   bool zen5_mall_shadow_cache = false;    // STRATA_ZEN5_MALL_SHADOW_CACHE
   bool adaptive_softcap_kv = false;       // STRATA_ADAPTIVE_SOFTCAP_KV
 
-  // Wave 7 (Pack 25: 3 SOTA Imports + Novel Hybrids #15-#16 + Prefill Hook)
+  // Wave 7 (Pack 25)
   bool retrieval_suffix_draft = false;    // STRATA_RETRIEVAL_SUFFIX_DRAFT
   bool iter_batch_sched = false;          // STRATA_ITER_BATCH_SCHED
   bool unified_max_flatgemm = false;      // STRATA_UNIFIED_MAX_FLATGEMM
   bool mall_cascade_snapkv = false;       // STRATA_MALL_CASCADE_SNAPKV
   bool zerocopy_tree_shadow = false;      // STRATA_ZEROCOPY_TREE_SHADOW
 
-  // Wave 8 (Pack 26: 5 100% Model-Agnostic Modules + Universal Profile Bridge)
+  // Wave 8 (Pack 26)
   bool hip_graph_bucket = false;          // STRATA_HIP_GRAPH_BUCKET
   bool zero_copy_pinned_stream = false;   // STRATA_ZERO_COPY_PINNED_STREAM
   bool multiturn_ram_kv_vault = false;    // STRATA_MULTITURN_RAM_KV_VAULT
   bool adaptive_attn_autotune = false;    // STRATA_ADAPTIVE_ATTN_AUTOTUNE
   bool draftless_universal_spec = false;  // STRATA_DRAFTLESS_UNIVERSAL_SPEC
 
-  static constexpr std::uint32_t kTotalModules = 49u;
+  // Wave 9 (Pack 27 — 100% Model-Agnostic)
+  bool paged_kv_defrag = false;           // STRATA_PAGED_KV_DEFRAG
+  bool dynamic_rope_planner = false;      // STRATA_DYNAMIC_ROPE_PLANNER
+  bool wave32_fused_norm_quant = false;   // STRATA_WAVE32_FUSED_NORM_QUANT
+  bool dual_gpu_kv_pipeline = false;      // STRATA_DUAL_GPU_KV_PIPELINE
+
+  static constexpr std::uint32_t kTotalModules = 53u;
 
   static SotaInferenceHarvestFlags from_env() noexcept {
     SotaInferenceHarvestFlags flags;
@@ -221,6 +229,11 @@ struct SotaInferenceHarvestFlags {
     flags.multiturn_ram_kv_vault = multiturn_ram_kv_vault_enabled();
     flags.adaptive_attn_autotune = adaptive_attn_autotune_enabled();
     flags.draftless_universal_spec = draftless_universal_spec_enabled();
+    // Wave 9
+    flags.paged_kv_defrag = paged_kv_defrag_enabled();
+    flags.dynamic_rope_planner = dynamic_rope_planner_enabled();
+    flags.wave32_fused_norm_quant = wave32_fused_norm_quant_enabled();
+    flags.dual_gpu_kv_pipeline = dual_gpu_kv_pipeline_enabled();
     return flags;
   }
 
@@ -273,7 +286,11 @@ struct SotaInferenceHarvestFlags {
            static_cast<std::uint32_t>(zero_copy_pinned_stream) +
            static_cast<std::uint32_t>(multiturn_ram_kv_vault) +
            static_cast<std::uint32_t>(adaptive_attn_autotune) +
-           static_cast<std::uint32_t>(draftless_universal_spec);
+           static_cast<std::uint32_t>(draftless_universal_spec) +
+           static_cast<std::uint32_t>(paged_kv_defrag) +
+           static_cast<std::uint32_t>(dynamic_rope_planner) +
+           static_cast<std::uint32_t>(wave32_fused_norm_quant) +
+           static_cast<std::uint32_t>(dual_gpu_kv_pipeline);
   }
 };
 

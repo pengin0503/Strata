@@ -39,6 +39,7 @@
 //     deterministic tie-breaking across all solvers and packers.
 #pragma once
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -89,13 +90,6 @@ inline bool env_is_unset_or_zero(const char* name) noexcept {
         return true;
     }
     return v[0] == '0' && v[1] == '\0';
-}
-
-inline double finite_score_or_neg_inf(float score) noexcept {
-    if (!std::isfinite(score)) {
-        return -std::numeric_limits<double>::infinity();
-    }
-    return static_cast<double>(score);
 }
 
 inline bool checked_add_u32(std::uint32_t a, std::uint32_t b, std::uint32_t& out) noexcept {

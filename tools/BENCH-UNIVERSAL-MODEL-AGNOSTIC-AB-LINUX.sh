@@ -207,7 +207,7 @@ reject_control_chars "--rocm-path" "${ROCM_PATH}"
 
 validate_uint() {
   local name="$1" val="$2" min_val="$3"
-  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( val < min_val )); then
+  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( 10#${val} < 10#${min_val} )); then
     printf '[ERROR] Invalid %s "%s" (expected integer >= %d).\n' "${name}" "${val}" "${min_val}" >&2
     exit 2
   fi
@@ -217,6 +217,10 @@ validate_uint "--gen-tokens" "${GEN_TOKENS}" 1
 validate_uint "--max-ctx" "${MAX_CTX}" 1
 validate_uint "--vram-reserve-mib" "${VRAM_RESERVE_MIB}" 0
 validate_uint "--timeout" "${TIMEOUT_SEC}" 1
+GEN_TOKENS="$((10#${GEN_TOKENS}))"
+MAX_CTX="$((10#${MAX_CTX}))"
+VRAM_RESERVE_MIB="$((10#${VRAM_RESERVE_MIB}))"
+TIMEOUT_SEC="$((10#${TIMEOUT_SEC}))"
 
 # --- Fail-Closed Check Against Forbidden Inherited Environment Variables ---
 validate_inherited_env() {
@@ -251,6 +255,15 @@ validate_inherited_env() {
 }
 
 validate_inherited_env
+
+# Scrub all ambient exported STRATA_* env vars before launching each arm so
+# BaselineOff and every profile arm are 100% isolated from caller shell state.
+declare -a SCRUB_STRATA_ARGS=(-u STRATA_DRIVE_TEMP)
+while IFS= read -r _strata_env_name; do
+  [[ "${_strata_env_name}" == STRATA_* ]] || continue
+  [[ "${_strata_env_name}" == "STRATA_DRIVE_TEMP" ]] && continue
+  SCRUB_STRATA_ARGS+=(-u "${_strata_env_name}")
+done < <(compgen -e)
 
 # --- Fail-Closed Validation for Repeatable --flag KEY=VAL ---
 validate_flag_spec() {
@@ -373,9 +386,9 @@ detect_amd_dgpus() {
     vendor_f="${f%mem_info_vram_total}vendor"
     vendor="$(tr '[:upper:]' '[:lower:]' < "${vendor_f}" 2>/dev/null || true)"
     [[ "${vendor}" == "0x1002" ]] || continue
-    total_bytes="$(cat "${f}" 2>/dev/null || echo 0)"
+    total_bytes="$(cat -- "${f}" 2>/dev/null || echo 0)"
     # >= 8 GiB distinguishes RX 7800 XT (16 GiB) from Ryzen 7 9700X iGPU
-    if [[ "${total_bytes}" =~ ^[0-9]+$ ]] && (( total_bytes >= 8589934592 )); then
+    if [[ "${total_bytes}" =~ ^[0-9]+$ ]] && (( 10#${total_bytes} >= 8589934592 )); then
       count=$((count + 1))
     fi
   done
@@ -386,7 +399,8 @@ detect_nvidia_dgpus() {
   if command -v nvidia-smi >/dev/null 2>&1; then
     local n
     n="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
-    printf '%d\n' "${n:-0}"
+    [[ "${n}" =~ ^[0-9]+$ ]] || n=0
+    printf '%d\n' "$((10#${n}))"
     return 0
   fi
   local count=0 f vendor
@@ -405,8 +419,8 @@ find_amd_dgpu_vram_sysfs() {
     vendor_f="${f%mem_info_vram_total}vendor"
     vendor="$(tr '[:upper:]' '[:lower:]' < "${vendor_f}" 2>/dev/null || true)"
     [[ "${vendor}" == "0x1002" ]] || continue
-    total_bytes="$(cat "${f}" 2>/dev/null || echo 0)"
-    if [[ "${total_bytes}" =~ ^[0-9]+$ ]] && (( total_bytes >= 8589934592 )); then
+    total_bytes="$(cat -- "${f}" 2>/dev/null || echo 0)"
+    if [[ "${total_bytes}" =~ ^[0-9]+$ ]] && (( 10#${total_bytes} >= 8589934592 )); then
       used_f="${f%mem_info_vram_total}mem_info_vram_used"
       if [[ -r "${used_f}" ]]; then
         printf '%s\n' "${used_f}"
@@ -421,13 +435,13 @@ read_total_dgpu_vram_used_bytes() {
   local amd_sysfs="$1"
   local total=0 v=0 nv_mib=0
   if [[ -n "${amd_sysfs}" && -r "${amd_sysfs}" ]]; then
-    v="$(cat "${amd_sysfs}" 2>/dev/null || echo 0)"
-    [[ "${v}" =~ ^[0-9]+$ ]] && total=$((total + v))
+    v="$(cat -- "${amd_sysfs}" 2>/dev/null || echo 0)"
+    [[ "${v}" =~ ^[0-9]+$ ]] && total=$((total + 10#${v}))
   fi
   if command -v nvidia-smi >/dev/null 2>&1; then
     nv_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END{printf "%d", s+0}' || echo 0)"
-    if [[ "${nv_mib}" =~ ^[0-9]+$ ]] && (( nv_mib > 0 )); then
-      total=$((total + nv_mib * 1048576))
+    if [[ "${nv_mib}" =~ ^[0-9]+$ ]] && (( 10#${nv_mib} > 0 )); then
+      total=$((total + 10#${nv_mib} * 1048576))
     fi
   fi
   printf '%d\n' "${total}"
@@ -438,7 +452,7 @@ read_vmstat_triple() {
   if [[ -r /proc/vmstat ]]; then
     awk '/^(pswpin|pswpout|pgmajfault) /{v[$1]=$2} END{printf "%d %d %d\n", v["pswpin"]+0, v["pswpout"]+0, v["pgmajfault"]+0}' /proc/vmstat
   else
-    printf '0 0 0\n'
+    printf 'UNREADABLE\n'
   fi
 }
 
@@ -454,15 +468,25 @@ read_nvme_write_sectors() {
 check_static_zero_ssd_env() {
   local swappiness swap_total ok=1
   local -a reasons=()
-  swappiness="$(awk 'NR==1 {printf "%d\n", $1+0}' /proc/sys/vm/swappiness 2>/dev/null || echo 0)"
-  swappiness="${swappiness:-0}"
-  swap_total="$(awk '/^SwapTotal:/ {v=$2+0} END {printf "%d\n", v+0}' /proc/meminfo 2>/dev/null || echo 0)"
-  swap_total="${swap_total:-0}"
-  if [[ "${swappiness}" != "0" ]]; then
-    ok=0; reasons+=("vm.swappiness=${swappiness}")
+  if [[ -r /proc/sys/vm/swappiness ]]; then
+    swappiness="$(awk 'NR==1 {printf "%d\n", $1+0}' /proc/sys/vm/swappiness 2>/dev/null || true)"
+    if [[ ! "${swappiness}" =~ ^[0-9]+$ ]]; then
+      ok=0; reasons+=("vm.swappiness=unreadable")
+    elif (( 10#${swappiness} != 0 )); then
+      ok=0; reasons+=("vm.swappiness=$((10#${swappiness}))")
+    fi
+  else
+    ok=0; reasons+=("vm.swappiness=unreadable")
   fi
-  if [[ "${swap_total}" != "0" ]]; then
-    ok=0; reasons+=("SwapTotal=${swap_total}kB")
+  if [[ -r /proc/meminfo ]]; then
+    swap_total="$(awk '/^SwapTotal:/ {v=$2+0; found=1} END {if (found) printf "%d\n", v+0}' /proc/meminfo 2>/dev/null || true)"
+    if [[ ! "${swap_total}" =~ ^[0-9]+$ ]]; then
+      ok=0; reasons+=("SwapTotal=unreadable")
+    elif (( 10#${swap_total} != 0 )); then
+      ok=0; reasons+=("SwapTotal=$((10#${swap_total}))kB")
+    fi
+  else
+    ok=0; reasons+=("SwapTotal=unreadable")
   fi
   if [[ -n "${STRATA_DRIVE_TEMP:-}" ]]; then
     ok=0; reasons+=("STRATA_DRIVE_TEMP_set")
@@ -525,7 +549,7 @@ case "${MODE}" in
       IFS=',' read -r -a _prof_list <<< "${PROFILES_ARG}"
       if (( ${#_prof_list[@]} > 0 )); then
         for _p in "${_prof_list[@]}"; do
-          _p="${_p// /}"
+          _p="${_p//[[:space:]]/}"
           [[ -z "${_p}" ]] && continue
           if [[ "${_p}" == "all" ]]; then
             add_arm "UniversalFast" "profile" "UniversalFast"
@@ -639,7 +663,7 @@ build_arm_env() {
       ;;
   esac
 
-  printf '%s\n' "${env_vars[@]}"
+  printf '%s\0' "${env_vars[@]}"
 }
 
 format_shell_args() {
@@ -662,7 +686,7 @@ build_arm_cmd() {
   if [[ -n "${PROMPT_FILE}" ]]; then
     cmd+=(--prompt-file "${PROMPT_FILE}")
   fi
-  printf '%s\n' "${cmd[@]}"
+  printf '%s\0' "${cmd[@]}"
 }
 
 # --- Header Banner ---
@@ -694,10 +718,10 @@ if (( DRY_RUN == 1 )); then
     arm_id="${ARM_IDS[${idx}]}"
     arm_kind="${ARM_KINDS[${idx}]}"
     arm_val="${ARM_VALUES[${idx}]}"
-    mapfile -t env_arr < <(build_arm_env "${arm_kind}" "${arm_val}")
-    mapfile -t cmd_arr < <(build_arm_cmd)
+    mapfile -d '' -t env_arr < <(build_arm_env "${arm_kind}" "${arm_val}")
+    mapfile -d '' -t cmd_arr < <(build_arm_cmd)
     printf "\n  [%d/%d] Arm: %s (%s)\n" "$((idx + 1))" "${#ARM_IDS[@]}" "${arm_id}" "${arm_kind}"
-    printf "    env -u STRATA_DRIVE_TEMP %s %s\n" "$(format_shell_args "${env_arr[@]}")" "\\"
+    printf "    env %s %s %s\n" "$(format_shell_args "${SCRUB_STRATA_ARGS[@]}")" "$(format_shell_args "${env_arr[@]}")" "\\"
     printf "      %s\n" "$(format_shell_args "${cmd_arr[@]}")"
   done
 
@@ -771,7 +795,7 @@ PYEOF
   printf "\n${C_GREEN}[DRY-RUN] Sample Markdown A/B Summary Table:${C_RESET}\n\n"
   printf "%s\n" "${SAMPLE_MD}"
   if [[ -n "${OUT_REPORT}" ]]; then
-    mkdir -p "$(dirname "${OUT_REPORT}")"
+    mkdir -p -- "$(dirname -- "${OUT_REPORT}")"
     printf "%s\n" "${SAMPLE_MD}" > "${OUT_REPORT}"
     printf "\n${C_GREEN}[DRY-RUN] Wrote sample report to: %s${C_RESET}\n" "${OUT_REPORT}"
   fi
@@ -798,9 +822,9 @@ if [[ -z "${OUT_REPORT}" ]]; then
   WORK_DIR="${REPO_ROOT}/bench-results/universal_model_agnostic_ab/${RUN_STAMP}"
   OUT_REPORT="${WORK_DIR}/universal_model_agnostic_ab_report.md"
 else
-  WORK_DIR="$(dirname "${OUT_REPORT}")/universal_model_agnostic_ab_logs_${RUN_STAMP}"
+  WORK_DIR="$(dirname -- "${OUT_REPORT}")/universal_model_agnostic_ab_logs_${RUN_STAMP}"
 fi
-mkdir -p "${WORK_DIR}" "$(dirname "${OUT_REPORT}")"
+mkdir -p -- "${WORK_DIR}" "$(dirname -- "${OUT_REPORT}")"
 RESULTS_JSONL="${WORK_DIR}/results.jsonl"
 : > "${RESULTS_JSONL}"
 
@@ -826,14 +850,13 @@ for idx in "${!ARM_IDS[@]}"; do
   safe_name="$(printf '%s' "${arm_id}" | tr -c 'A-Za-z0-9._-' '_')"
   log_file="${WORK_DIR}/${idx}_${safe_name}.log"
 
-  mapfile -t env_arr < <(build_arm_env "${arm_kind}" "${arm_val}")
-  mapfile -t cmd_arr < <(build_arm_cmd)
+  mapfile -d '' -t env_arr < <(build_arm_env "${arm_kind}" "${arm_val}")
+  mapfile -d '' -t cmd_arr < <(build_arm_cmd)
 
   printf "\n${C_CYAN}[%d/%d] Running arm: %s${C_RESET}\n" "$((idx + 1))" "${#ARM_IDS[@]}" "${arm_id}"
-  printf "  env -u STRATA_DRIVE_TEMP %s %s\n" "$(format_shell_args "${env_arr[@]}")" "$(format_shell_args "${cmd_arr[@]}")"
+  printf "  env %s %s %s\n" "$(format_shell_args "${SCRUB_STRATA_ARGS[@]}")" "$(format_shell_args "${env_arr[@]}")" "$(format_shell_args "${cmd_arr[@]}")"
 
   vm_before="$(read_vmstat_triple)"
-  read -r bp_in bp_out b_maj <<< "${vm_before}"
   nvme_before="$(read_nvme_write_sectors)"
   t_start="$(date +%s.%N)"
 
@@ -841,15 +864,15 @@ for idx in "${!ARM_IDS[@]}"; do
   rc=0
 
   timeout --signal=TERM --kill-after=15 "${TIMEOUT_SEC}" \
-    env -u STRATA_DRIVE_TEMP "${env_arr[@]}" \
+    env "${SCRUB_STRATA_ARGS[@]}" "${env_arr[@]}" \
       LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
       "${cmd_arr[@]}" > "${log_file}" 2>&1 &
   ACTIVE_CHILD_PID=$!
 
   while kill -0 "${ACTIVE_CHILD_PID}" 2>/dev/null; do
     cur_vram="$(read_total_dgpu_vram_used_bytes "${AMD_VRAM_SYSFS}")"
-    if [[ "${cur_vram}" =~ ^[0-9]+$ ]] && (( cur_vram > peak_vram_bytes )); then
-      peak_vram_bytes="${cur_vram}"
+    if [[ "${cur_vram}" =~ ^[0-9]+$ ]] && (( 10#${cur_vram} > 10#${peak_vram_bytes} )); then
+      peak_vram_bytes="$((10#${cur_vram}))"
     fi
     sleep "${SAMPLE_INTERVAL_S}"
   done
@@ -861,18 +884,33 @@ for idx in "${!ARM_IDS[@]}"; do
   wall_s="$(awk -v s="${t_start}" -v e="${t_end}" 'BEGIN { printf "%.2f", (e - s) }')"
 
   vm_after="$(read_vmstat_triple)"
-  read -r ap_in ap_out a_maj <<< "${vm_after}"
   nvme_after="$(read_nvme_write_sectors)"
 
-  d_in=$((ap_in - bp_in))
-  d_out=$((ap_out - bp_out))
-  d_maj=$((a_maj - b_maj))
-  nvme_write_kib=$(( (nvme_after - nvme_before) / 2 ))
+  nvme_write_kib=0
+  if [[ "${nvme_before}" =~ ^[0-9]+$ && "${nvme_after}" =~ ^[0-9]+$ ]] && (( 10#${nvme_after} >= 10#${nvme_before} )); then
+    nvme_write_kib=$(( (10#${nvme_after} - 10#${nvme_before}) / 2 ))
+  fi
 
   zero_ssd_status="PASS"
-  if [[ "${STATIC_ZERO_SSD}" != "PASS" ]] || (( d_in > 0 || d_out > 0 || d_maj > 0 )); then
-    zero_ssd_status="FAIL(in=${d_in},out=${d_out},maj=${d_maj},env=${STATIC_ZERO_SSD})"
+  if [[ "${vm_before}" == "UNREADABLE" || "${vm_after}" == "UNREADABLE" ]]; then
+    zero_ssd_status="FAIL(vmstat=unreadable,env=${STATIC_ZERO_SSD})"
     ANY_ZERO_SSD_FAILED=1
+  else
+    read -r bp_in bp_out b_maj <<< "${vm_before}"
+    read -r ap_in ap_out a_maj <<< "${vm_after}"
+    if [[ ! "${bp_in}" =~ ^[0-9]+$ || ! "${bp_out}" =~ ^[0-9]+$ || ! "${b_maj}" =~ ^[0-9]+$ ||
+          ! "${ap_in}" =~ ^[0-9]+$ || ! "${ap_out}" =~ ^[0-9]+$ || ! "${a_maj}" =~ ^[0-9]+$ ]]; then
+      zero_ssd_status="FAIL(vmstat=malformed,env=${STATIC_ZERO_SSD})"
+      ANY_ZERO_SSD_FAILED=1
+    else
+      d_in=$((10#${ap_in} - 10#${bp_in}))
+      d_out=$((10#${ap_out} - 10#${bp_out}))
+      d_maj=$((10#${a_maj} - 10#${b_maj}))
+      if [[ "${STATIC_ZERO_SSD}" != "PASS" ]] || (( d_in > 0 || d_out > 0 || d_maj > 0 )); then
+        zero_ssd_status="FAIL(in=${d_in},out=${d_out},maj=${d_maj},env=${STATIC_ZERO_SSD})"
+        ANY_ZERO_SSD_FAILED=1
+      fi
+    fi
   fi
   if (( rc != 0 )); then
     ANY_ARM_FAILED=1

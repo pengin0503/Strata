@@ -29,28 +29,16 @@
 //
 // Header-only C++20 in namespace strata::core (zero external dependencies).
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <limits>
 #include <vector>
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "STRATA_KV_FP8 must be 0: FP8 KV cache is strictly forbidden.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "STRATA_HC_Q8 must be 0: HC Q8 quantization is strictly forbidden.");
 
 namespace strata::core {
 
@@ -86,51 +74,9 @@ inline constexpr std::size_t kSnapKvDefaultPoolKernel = 7u;
 
 namespace snapkv_detail {
 
-inline bool ascii_iequals(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        const unsigned char ca = static_cast<unsigned char>(*a);
-        const unsigned char cb = static_cast<unsigned char>(*b);
-        if (std::tolower(ca) != std::tolower(cb)) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 inline bool is_env_disabled_or_unset(const char* name) noexcept {
     const char* v = opt::detail::read_env_cstr(name);
-    if (v == nullptr || v[0] == '\0') {
-        return true;
-    }
-    return ascii_iequals(v, "0") ||
-           ascii_iequals(v, "false") ||
-           ascii_iequals(v, "off") ||
-           ascii_iequals(v, "no");
-}
-
-inline bool checked_add_u64(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
-    if (a > std::numeric_limits<std::uint64_t>::max() - b) {
-        return false;
-    }
-    out = a + b;
-    return true;
-}
-
-inline bool checked_mul_u64(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
-    if (a == 0ULL || b == 0ULL) {
-        out = 0ULL;
-        return true;
-    }
-    if (a > std::numeric_limits<std::uint64_t>::max() / b) {
-        return false;
-    }
-    out = a * b;
-    return true;
+    return v == nullptr || v[0] == '\0' || sota_common::env_flag_explicitly_disabled(name);
 }
 
 inline std::uint64_t ceil_div_u64(std::uint64_t num, std::uint64_t den) noexcept {
@@ -272,18 +218,18 @@ inline bool snapkv_bytes_per_head_token(std::uint32_t head_dim,
     switch (prec) {
         case SnapKvPrecision::BF16:
         case SnapKvPrecision::FP16:
-            return snapkv_detail::checked_mul_u64(dim, 4ULL, out_bytes);
+            return sota_common::checked_mul_u64(dim, 4ULL, out_bytes);
         case SnapKvPrecision::Q8_0: {
             const std::uint64_t groups = snapkv_detail::ceil_div_u64(dim, kGroupSize);
-            return snapkv_detail::checked_mul_u64(groups, 68ULL, out_bytes);  // 34 K + 34 V
+            return sota_common::checked_mul_u64(groups, 68ULL, out_bytes);  // 34 K + 34 V
         }
         case SnapKvPrecision::K8V4: {
             const std::uint64_t groups = snapkv_detail::ceil_div_u64(dim, kGroupSize);
-            return snapkv_detail::checked_mul_u64(groups, 52ULL, out_bytes);  // 34 K + 18 V
+            return sota_common::checked_mul_u64(groups, 52ULL, out_bytes);  // 34 K + 18 V
         }
         case SnapKvPrecision::Q4_0: {
             const std::uint64_t groups = snapkv_detail::ceil_div_u64(dim, kGroupSize);
-            return snapkv_detail::checked_mul_u64(groups, 36ULL, out_bytes);  // 18 K + 18 V
+            return sota_common::checked_mul_u64(groups, 36ULL, out_bytes);  // 18 K + 18 V
         }
         case SnapKvPrecision::FP8_Forbidden:
             return false;
@@ -493,7 +439,7 @@ inline SnapKvVramBudget compute_snapkv_vram_budget(const SnapKvPlannerConfig& cf
     }
 
     std::uint64_t per_layer_tok = 0ULL;
-    if (!snapkv_detail::checked_mul_u64(per_head_tok,
+    if (!sota_common::checked_mul_u64(per_head_tok,
                                         static_cast<std::uint64_t>(cfg.num_kv_heads),
                                         per_layer_tok)) {
         out.status = SnapKvStatus::OverflowDetected;
@@ -501,7 +447,7 @@ inline SnapKvVramBudget compute_snapkv_vram_budget(const SnapKvPlannerConfig& cf
     }
 
     std::uint64_t all_layers_tok = 0ULL;
-    if (!snapkv_detail::checked_mul_u64(per_layer_tok,
+    if (!sota_common::checked_mul_u64(per_layer_tok,
                                         static_cast<std::uint64_t>(cfg.num_softmax_layers),
                                         all_layers_tok)) {
         out.status = SnapKvStatus::OverflowDetected;
@@ -771,7 +717,7 @@ inline SnapKvEvictionPlan plan_snapkv_eviction(const SnapKvPlannerConfig& cfg,
     // Helper to populate exact VRAM byte totals and primary/secondary GPU split.
     auto assign_vram_bytes = [&](std::size_t retained_count) -> bool {
         std::uint64_t total_kv = 0ULL;
-        if (!snapkv_detail::checked_mul_u64(static_cast<std::uint64_t>(retained_count),
+        if (!sota_common::checked_mul_u64(static_cast<std::uint64_t>(retained_count),
                                             budget.bytes_per_token_all_softmax_layers,
                                             total_kv)) {
             plan.status = SnapKvStatus::OverflowDetected;
@@ -1004,7 +950,7 @@ inline SnapKvHybridModelPlan plan_hybrid_model_snapkv(
 
     const std::size_t retained = std::min(seq_len, budget.effective_token_budget);
     std::uint64_t total_kv = 0ULL;
-    if (!snapkv_detail::checked_mul_u64(static_cast<std::uint64_t>(retained),
+    if (!sota_common::checked_mul_u64(static_cast<std::uint64_t>(retained),
                                         budget.bytes_per_token_all_softmax_layers,
                                         total_kv)) {
         out.status = SnapKvStatus::OverflowDetected;

@@ -31,6 +31,8 @@
 //          kHipGraphBucket* / HipGraphBucket* naming.
 #pragma once
 
+#include "strata/core/sota_common_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,6 +40,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <unordered_map>
 #include <utility>
@@ -52,6 +55,9 @@ namespace strata::core {
 inline constexpr const char* kHipGraphBucketEnvVar = "STRATA_HIP_GRAPH_BUCKET";
 inline constexpr const char* kHipGraphBucketHcQ8EnvVar = "STRATA_HC_Q8";
 inline constexpr const char* kHipGraphBucketKvFp8EnvVar = "STRATA_KV_FP8";
+inline constexpr const char* kHipGraphBucketZeroSsdPassEnvVar = "STRATA_ZERO_SSD_PASS";
+inline constexpr const char* kHipGraphBucketAllowSsdSpillEnvVar = "STRATA_ALLOW_SSD_KV_SPILL";
+inline constexpr const char* kHipGraphBucketGdnLinearOnlyEnvVar = "STRATA_GDN_LINEAR_ONLY";
 
 inline constexpr std::array<std::uint32_t, 7> kHipGraphBucketBatchSizes = {
     1u, 2u, 4u, 8u, 16u, 32u, 64u
@@ -99,6 +105,10 @@ inline constexpr double kHipGraphBucketCudaCapturePerNodeUs = 9.0;
 namespace hip_graph_bucket_detail {
 
 inline const char* read_env_raw(const char* name) noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    (void)name;
+    return nullptr;
+#else
     if (name == nullptr || name[0] == '\0') {
         return nullptr;
     }
@@ -111,24 +121,7 @@ inline const char* read_env_raw(const char* name) noexcept {
 #pragma warning(pop)
 #endif
     return raw;
-}
-
-inline bool ascii_iequals(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        char ca = *a;
-        char cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-        if (ca != cb) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
+#endif
 }
 
 // Strict opt-in: ONLY exact "1" enables.
@@ -144,9 +137,16 @@ inline bool env_is_zero_or_unset(const char* name) noexcept {
         return true;
     }
     return std::strcmp(raw, "0") == 0 ||
-           ascii_iequals(raw, "false") ||
-           ascii_iequals(raw, "off") ||
-           ascii_iequals(raw, "no");
+           sota_common::ascii_iequals(raw, "false") ||
+           sota_common::ascii_iequals(raw, "off") ||
+           sota_common::ascii_iequals(raw, "no");
+}
+
+inline double positive_normal_or(double v, double fallback) noexcept {
+    if (!std::isfinite(v) || v < (std::numeric_limits<double>::min)()) {
+        return fallback;
+    }
+    return v;
 }
 
 inline std::uint64_t hash_combine_u64(std::uint64_t seed, std::uint64_t v) noexcept {
@@ -170,6 +170,15 @@ inline bool hip_graph_bucket_hc_q8_invariant_ok() noexcept {
 
 inline bool hip_graph_bucket_kv_fp8_invariant_ok() noexcept {
     return hip_graph_bucket_detail::env_is_zero_or_unset(kHipGraphBucketKvFp8EnvVar);
+}
+
+inline bool hip_graph_bucket_zero_ssd_invariant_ok() noexcept {
+    return !sota_common::env_flag_explicitly_disabled(kHipGraphBucketZeroSsdPassEnvVar) &&
+           hip_graph_bucket_detail::env_is_zero_or_unset(kHipGraphBucketAllowSsdSpillEnvVar);
+}
+
+inline bool hip_graph_bucket_gdn_linear_only_invariant_ok() noexcept {
+    return !sota_common::env_flag_explicitly_disabled(kHipGraphBucketGdnLinearOnlyEnvVar);
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +211,22 @@ enum class HipGraphBucketKvDtype : std::uint8_t {
     Fp8E4M3 = 5, // Forbidden by STRATA_KV_FP8=0 invariant
     Fp8E5M2 = 6  // Forbidden by STRATA_KV_FP8=0 invariant
 };
+
+inline constexpr bool hip_graph_bucket_is_valid_non_fp8_kv_dtype(
+    HipGraphBucketKvDtype dtype) noexcept {
+    switch (dtype) {
+        case HipGraphBucketKvDtype::Fp16:
+        case HipGraphBucketKvDtype::Bf16:
+        case HipGraphBucketKvDtype::Fp32:
+        case HipGraphBucketKvDtype::Int8Q8:
+        case HipGraphBucketKvDtype::Int4Q4:
+            return true;
+        case HipGraphBucketKvDtype::Fp8E4M3:
+        case HipGraphBucketKvDtype::Fp8E5M2:
+        default:
+            return false;
+    }
+}
 
 enum class HipGraphBucketUnsafeOpFlags : std::uint32_t {
     None                 = 0u,
@@ -257,7 +282,8 @@ enum class HipGraphBucketFallbackReason : std::uint8_t {
     KvExceedsMaxBucket          = 13,
     PaddingWasteExceeded        = 14,
     GraphExceedsVramBudget      = 15,
-    InsufficientLaunchSavings   = 16
+    InsufficientLaunchSavings   = 16,
+    GdnLinearOnlyInvariantViolation = 17
 };
 
 // ---------------------------------------------------------------------------
@@ -433,6 +459,10 @@ inline HipGraphBucketConfig hip_graph_bucket_make_preset_config(
         case HipGraphBucketBackend::CudaGeneric:
             cfg.vram_metadata_budget_bytes = kHipGraphBucketRtx3060DefaultBudgetBytes;
             break;
+        default:
+            cfg.backend = HipGraphBucketBackend::HipRx7800XtGfx1101;
+            cfg.vram_metadata_budget_bytes = kHipGraphBucketRx7800XtDefaultBudgetBytes;
+            break;
     }
     return cfg;
 }
@@ -460,7 +490,9 @@ inline std::uint64_t hip_graph_bucket_estimate_meta_bytes(
     const std::uint64_t per_node = (cfg.per_node_meta_bytes > 0u)
         ? cfg.per_node_meta_bytes
         : (is_hip ? kHipGraphBucketHipPerNodeMetaBytes : kHipGraphBucketCudaPerNodeMetaBytes);
-    return base_bytes + static_cast<std::uint64_t>(num_kernels) * per_node;
+    return sota_common::saturating_add_u64(
+        base_bytes,
+        sota_common::saturating_mul_u64(static_cast<std::uint64_t>(num_kernels), per_node));
 }
 
 inline HipGraphBucketOverheadEstimate hip_graph_bucket_estimate_cpu_overhead(
@@ -472,41 +504,49 @@ inline HipGraphBucketOverheadEstimate hip_graph_bucket_estimate_cpu_overhead(
         return est;
     }
     const bool is_hip = hip_graph_bucket_is_hip_backend(cfg.backend);
-    const double eager_per_k = (cfg.eager_launch_us_per_kernel > 0.0)
-        ? cfg.eager_launch_us_per_kernel
-        : (is_hip ? kHipGraphBucketHipEagerLaunchUsPerKernel
-                  : kHipGraphBucketCudaEagerLaunchUsPerKernel);
-    const double replay_base = (cfg.graph_replay_base_us > 0.0)
-        ? cfg.graph_replay_base_us
-        : (is_hip ? kHipGraphBucketHipGraphReplayBaseUs
-                  : kHipGraphBucketCudaGraphReplayBaseUs);
-    const double replay_per_n = (cfg.graph_replay_per_node_us > 0.0)
-        ? cfg.graph_replay_per_node_us
-        : (is_hip ? kHipGraphBucketHipGraphReplayPerNodeUs
-                  : kHipGraphBucketCudaGraphReplayPerNodeUs);
-    const double capture_base = (cfg.graph_capture_base_us > 0.0)
-        ? cfg.graph_capture_base_us
-        : (is_hip ? kHipGraphBucketHipCaptureBaseUs
-                  : kHipGraphBucketCudaCaptureBaseUs);
-    const double capture_per_n = (cfg.graph_capture_per_node_us > 0.0)
-        ? cfg.graph_capture_per_node_us
-        : (is_hip ? kHipGraphBucketHipCapturePerNodeUs
-                  : kHipGraphBucketCudaCapturePerNodeUs);
+    const double eager_per_k = hip_graph_bucket_detail::positive_normal_or(
+        cfg.eager_launch_us_per_kernel,
+        is_hip ? kHipGraphBucketHipEagerLaunchUsPerKernel
+               : kHipGraphBucketCudaEagerLaunchUsPerKernel);
+    const double replay_base = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_replay_base_us,
+        is_hip ? kHipGraphBucketHipGraphReplayBaseUs
+               : kHipGraphBucketCudaGraphReplayBaseUs);
+    const double replay_per_n = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_replay_per_node_us,
+        is_hip ? kHipGraphBucketHipGraphReplayPerNodeUs
+               : kHipGraphBucketCudaGraphReplayPerNodeUs);
+    const double capture_base = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_capture_base_us,
+        is_hip ? kHipGraphBucketHipCaptureBaseUs
+               : kHipGraphBucketCudaCaptureBaseUs);
+    const double capture_per_n = hip_graph_bucket_detail::positive_normal_or(
+        cfg.graph_capture_per_node_us,
+        is_hip ? kHipGraphBucketHipCapturePerNodeUs
+               : kHipGraphBucketCudaCapturePerNodeUs);
 
     const double k_f = static_cast<double>(num_kernels);
-    est.eager_cpu_launch_us = k_f * eager_per_k;
-    est.graph_replay_cpu_us = replay_base + k_f * replay_per_n;
-    est.net_cpu_savings_us = est.eager_cpu_launch_us - est.graph_replay_cpu_us;
+    est.eager_cpu_launch_us = sota_common::sanitize_finite_f64(k_f * eager_per_k, 0.0);
+    est.graph_replay_cpu_us = sota_common::sanitize_finite_f64(replay_base + k_f * replay_per_n, 0.0);
+    est.net_cpu_savings_us = sota_common::sanitize_finite_f64(
+        est.eager_cpu_launch_us - est.graph_replay_cpu_us, 0.0);
     if (est.eager_cpu_launch_us > 0.0) {
-        est.reduction_percent = (est.net_cpu_savings_us / est.eager_cpu_launch_us) * 100.0;
+        est.reduction_percent = sota_common::sanitize_finite_f64(
+            (est.net_cpu_savings_us / est.eager_cpu_launch_us) * 100.0, 0.0);
     }
-    est.estimated_capture_us = capture_base + k_f * capture_per_n;
+    est.estimated_capture_us = sota_common::sanitize_finite_f64(capture_base + k_f * capture_per_n, 0.0);
     if (est.net_cpu_savings_us > 0.0) {
-        est.profitable = (est.net_cpu_savings_us >= cfg.min_net_savings_us);
+        est.profitable = std::isfinite(cfg.min_net_savings_us) &&
+                         (est.net_cpu_savings_us >= cfg.min_net_savings_us);
         const double raw_replays = std::ceil(est.estimated_capture_us / est.net_cpu_savings_us);
-        est.breakeven_replays = (raw_replays >= 1.0)
-            ? static_cast<std::uint32_t>(raw_replays)
-            : 1u;
+        constexpr double kMaxU32 = static_cast<double>((std::numeric_limits<std::uint32_t>::max)());
+        if (!std::isfinite(raw_replays) || raw_replays >= kMaxU32) {
+            est.breakeven_replays = (std::numeric_limits<std::uint32_t>::max)();
+        } else if (raw_replays >= 1.0) {
+            est.breakeven_replays = static_cast<std::uint32_t>(raw_replays);
+        } else {
+            est.breakeven_replays = 1u;
+        }
     } else {
         est.profitable = false;
         est.breakeven_replays = 0u;
@@ -687,7 +727,9 @@ public:
         std::size_t removed = 0u;
         for (auto it = lru_list_.begin(); it != lru_list_.end();) {
             if (it->key.topology_signature == topology_signature) {
-                current_vram_bytes_ -= it->vram_metadata_bytes;
+                current_vram_bytes_ = (current_vram_bytes_ >= it->vram_metadata_bytes)
+                    ? (current_vram_bytes_ - it->vram_metadata_bytes)
+                    : 0u;
                 index_.erase(it->key);
                 it = lru_list_.erase(it);
                 ++removed;
@@ -713,16 +755,17 @@ public:
             dec.invariants_ok =
                 hip_graph_bucket_hc_q8_invariant_ok() &&
                 hip_graph_bucket_kv_fp8_invariant_ok() &&
+                hip_graph_bucket_zero_ssd_invariant_ok() &&
+                hip_graph_bucket_gdn_linear_only_invariant_ok() &&
                 !req.hc_q8_requested &&
-                req.kv_dtype != HipGraphBucketKvDtype::Fp8E4M3 &&
-                req.kv_dtype != HipGraphBucketKvDtype::Fp8E5M2 &&
+                hip_graph_bucket_is_valid_non_fp8_kv_dtype(req.kv_dtype) &&
                 req.ssd_spill_bytes == 0u &&
                 !req.allow_ssd_spill;
             return dec;
         }
 
         // 2. Hard Safety & Policy Invariants:
-        //    STRATA_HC_Q8=0, STRATA_KV_FP8=0, 0-SSD PASS.
+        //    STRATA_HC_Q8=0, STRATA_KV_FP8=0, 0-SSD PASS, STRATA_GDN_LINEAR_ONLY!=0.
         if (!hip_graph_bucket_hc_q8_invariant_ok() || req.hc_q8_requested) {
             dec.action = HipGraphBucketAction::RejectedInvariant;
             dec.reason = HipGraphBucketFallbackReason::HcQ8InvariantViolation;
@@ -739,17 +782,26 @@ public:
             ++stats_.invariant_rejections;
             return dec;
         }
-        if (req.ssd_spill_bytes > 0u || req.allow_ssd_spill) {
+        if (!hip_graph_bucket_zero_ssd_invariant_ok() ||
+            req.ssd_spill_bytes > 0u || req.allow_ssd_spill) {
             dec.action = HipGraphBucketAction::RejectedInvariant;
             dec.reason = HipGraphBucketFallbackReason::SsdSpillInvariantViolation;
             dec.invariants_ok = false;
             ++stats_.invariant_rejections;
             return dec;
         }
+        if (!hip_graph_bucket_gdn_linear_only_invariant_ok()) {
+            dec.action = HipGraphBucketAction::RejectedInvariant;
+            dec.reason = HipGraphBucketFallbackReason::GdnLinearOnlyInvariantViolation;
+            dec.invariants_ok = false;
+            ++stats_.invariant_rejections;
+            return dec;
+        }
         dec.invariants_ok = true;
 
-        // 3. Basic request sanity.
-        if (req.batch_size == 0u || req.num_kernels == 0u) {
+        // 3. Basic request sanity (including strict KV dtype enum validation).
+        if (req.batch_size == 0u || req.num_kernels == 0u ||
+            !hip_graph_bucket_is_valid_non_fp8_kv_dtype(req.kv_dtype)) {
             dec.action = HipGraphBucketAction::FallbackEager;
             dec.reason = HipGraphBucketFallbackReason::InvalidRequest;
             ++stats_.eager_fallbacks;
@@ -775,8 +827,9 @@ public:
             return dec;
         }
 
-        // 6. CPU launch-overhead profitability guard.
-        if (config_.min_net_savings_us > 0.0 && !dec.overhead.profitable) {
+        // 6. CPU launch-overhead profitability guard (fail-closed on non-finite threshold).
+        if (!std::isfinite(config_.min_net_savings_us) ||
+            (config_.min_net_savings_us > 0.0 && !dec.overhead.profitable)) {
             dec.action = HipGraphBucketAction::FallbackEager;
             dec.reason = HipGraphBucketFallbackReason::InsufficientLaunchSavings;
             ++stats_.eager_fallbacks;
@@ -805,7 +858,8 @@ public:
             ++entry.replay_count;
 
             ++stats_.hits;
-            if (dec.overhead.net_cpu_savings_us > 0.0) {
+            if (std::isfinite(dec.overhead.net_cpu_savings_us) &&
+                dec.overhead.net_cpu_savings_us > 0.0) {
                 stats_.cumulative_cpu_savings_us += dec.overhead.net_cpu_savings_us;
             }
 
@@ -835,9 +889,11 @@ public:
         std::uint64_t evicted_now = 0u;
         while (!lru_list_.empty() &&
                (lru_list_.size() >= config_.max_cached_graphs ||
-                current_vram_bytes_ + meta_bytes > config_.vram_metadata_budget_bytes)) {
+                current_vram_bytes_ > config_.vram_metadata_budget_bytes - meta_bytes)) {
             const HipGraphBucketCacheEntry& victim = lru_list_.back();
-            current_vram_bytes_ -= victim.vram_metadata_bytes;
+            current_vram_bytes_ = (current_vram_bytes_ >= victim.vram_metadata_bytes)
+                ? (current_vram_bytes_ - victim.vram_metadata_bytes)
+                : 0u;
             index_.erase(victim.key);
             lru_list_.pop_back();
             ++evicted_now;

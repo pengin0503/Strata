@@ -28,16 +28,6 @@
 // Header-only C++20 in namespace strata::core with unique AdaptiveAttnTune* /
 // kAdaptiveAttnTune* symbols (zero ODR collisions).
 
-#include "strata/core/strata_opt_common.hpp"
-
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
-#include <vector>
-
 #ifndef STRATA_KV_FP8
 #define STRATA_KV_FP8 0
 #endif
@@ -50,6 +40,18 @@ static_assert(STRATA_KV_FP8 == 0,
 static_assert(STRATA_HC_Q8 == 0,
               "Adaptive-Attention-AutoTuner invariant violated: STRATA_HC_Q8 must be 0.");
 
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+
+#include "strata/core/strata_opt_common.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
 namespace strata::core {
 
 // ---------------------------------------------------------------------------
@@ -59,6 +61,7 @@ inline constexpr const char* kAdaptiveAttnTuneEnvToggle = "STRATA_ADAPTIVE_ATTN_
 inline constexpr const char* kAdaptiveAttnTuneEnvKvFp8 = "STRATA_KV_FP8";
 inline constexpr const char* kAdaptiveAttnTuneEnvHcQ8 = "STRATA_HC_Q8";
 inline constexpr const char* kAdaptiveAttnTuneEnvAllowSsdSpill = "STRATA_ALLOW_SSD_KV_SPILL";
+inline constexpr const char* kAdaptiveAttnTuneEnvZeroSsdPass = "STRATA_ZERO_SSD_PASS";
 
 inline constexpr std::uint32_t kAdaptiveAttnTuneWaveWidth = 32u;
 
@@ -101,12 +104,43 @@ inline bool env_zero_or_unset(const char* name) noexcept {
     return v[0] == '0' && v[1] == '\0';
 }
 
+inline bool env_one_or_unset(const char* name) noexcept {
+    const char* v = opt::detail::read_env_cstr(name);
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return v[0] == '1' && v[1] == '\0';
+}
+
 inline constexpr std::uint32_t ceil_div_u32(std::uint32_t num, std::uint32_t den) noexcept {
-    return (den == 0u) ? 0u : ((num + den - 1u) / den);
+    if (den == 0u || num == 0u) {
+        return 0u;
+    }
+    return 1u + ((num - 1u) / den);
 }
 
 inline constexpr std::uint32_t align_up_u32(std::uint32_t val, std::uint32_t align) noexcept {
-    return (align == 0u) ? val : (((val + align - 1u) / align) * align);
+    if (align <= 1u) {
+        return val;
+    }
+    const std::uint32_t rem = val % align;
+    if (rem == 0u) {
+        return val;
+    }
+    const std::uint32_t add = align - rem;
+    return (val > std::numeric_limits<std::uint32_t>::max() - add)
+               ? std::numeric_limits<std::uint32_t>::max()
+               : (val + add);
+}
+
+inline constexpr std::uint64_t sat_mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
+    if (a == 0u || b == 0u) {
+        return 0u;
+    }
+    if (a > std::numeric_limits<std::uint64_t>::max() / b) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return a * b;
 }
 
 // Quantize a positive integer into power-of-2 / fine buckets for shape signature caching.
@@ -181,7 +215,8 @@ inline bool adaptive_attn_tune_hc_q8_policy_ok() noexcept {
 }
 
 inline bool adaptive_attn_tune_zero_ssd_policy_ok() noexcept {
-    return adaptive_attn_tune_detail::env_zero_or_unset(kAdaptiveAttnTuneEnvAllowSsdSpill);
+    return adaptive_attn_tune_detail::env_zero_or_unset(kAdaptiveAttnTuneEnvAllowSsdSpill) &&
+           adaptive_attn_tune_detail::env_one_or_unset(kAdaptiveAttnTuneEnvZeroSsdPass);
 }
 
 // ---------------------------------------------------------------------------
@@ -356,14 +391,19 @@ struct AdaptiveAttnTuneArchSpec {
     }
 
     bool is_valid() const noexcept {
-        return compute_units > 0u &&
+        const bool arch_ok =
+            arch == AdaptiveAttnTuneArch::Rx7800XtGfx1101 ||
+            arch == AdaptiveAttnTuneArch::Rtx3060Sm86 ||
+            arch == AdaptiveAttnTuneArch::Custom;
+        return arch_ok &&
+               compute_units > 0u &&
                wave_width == kAdaptiveAttnTuneWaveWidth &&
                lds_bytes_per_block >= 16384u &&
                lds_bytes_per_cu >= lds_bytes_per_block &&
                max_waves_per_cu > 0u &&
                max_blocks_per_cu > 0u &&
-               std::isfinite(mem_bandwidth_gbps) && mem_bandwidth_gbps > 0.0 &&
-               std::isfinite(compute_tflops_fp16) && compute_tflops_fp16 > 0.0 &&
+               std::isnormal(mem_bandwidth_gbps) && mem_bandwidth_gbps > 0.0 &&
+               std::isnormal(compute_tflops_fp16) && compute_tflops_fp16 > 0.0 &&
                std::isfinite(cache_bw_multiplier) && cache_bw_multiplier >= 1.0 &&
                std::isfinite(split_k_reduce_overhead_us) && split_k_reduce_overhead_us >= 0.0;
     }
@@ -593,8 +633,10 @@ public:
             tile.num_stages == 0u || tile.num_stages > kAdaptiveAttnTuneMaxStages) {
             return out;
         }
-        // Require non-empty splits when split_k > 1.
-        if (tile.split_k > 1u && geom.seq_len < tile.split_k * tile.tile_kv) {
+        // Require non-empty splits when split_k > 1 (64-bit product prevents uint32 wrap).
+        if (tile.split_k > 1u &&
+            static_cast<std::uint64_t>(geom.seq_len) <
+                static_cast<std::uint64_t>(tile.split_k) * static_cast<std::uint64_t>(tile.tile_kv)) {
             return out;
         }
 
@@ -618,34 +660,48 @@ public:
             (tile.num_stages == 1u && geom.head_dim > 256u) ? 1u : (2u * tile.num_stages);
 
         // In decode mode with small tile_q (<= 16), Q fits in registers; otherwise stage Q in LDS.
-        const std::uint32_t q_lds_bytes =
+        // Compute in uint64_t so huge caller-supplied tile_q/tile_kv cannot wrap uint32_t below cap.
+        const std::uint64_t q_lds_bytes64 =
             (geom.is_decode() && tile.tile_q <= 16u)
-                ? 0u
-                : (tile.tile_q * padded_hd * 2u);
-        const std::uint32_t kv_lds_bytes = kv_stage_buffers * tile.tile_kv * padded_hd * 2u;
-        const std::uint32_t softmax_scratch_bytes =
-            (tile.tile_q * 2u * static_cast<std::uint32_t>(sizeof(float))) +
-            (waves_per_block * kAdaptiveAttnTuneWaveWidth * static_cast<std::uint32_t>(sizeof(float)));
+                ? 0ULL
+                : (static_cast<std::uint64_t>(tile.tile_q) *
+                   static_cast<std::uint64_t>(padded_hd) * 2ULL);
+        const std::uint64_t kv_lds_bytes64 =
+            static_cast<std::uint64_t>(kv_stage_buffers) *
+            static_cast<std::uint64_t>(tile.tile_kv) *
+            static_cast<std::uint64_t>(padded_hd) * 2ULL;
+        const std::uint64_t softmax_scratch_bytes64 =
+            (static_cast<std::uint64_t>(tile.tile_q) * 2ULL * sizeof(float)) +
+            (static_cast<std::uint64_t>(waves_per_block) * kAdaptiveAttnTuneWaveWidth * sizeof(float));
 
-        const std::uint32_t total_lds_bytes =
-            adaptive_attn_tune_detail::align_up_u32(
-                q_lds_bytes + kv_lds_bytes + softmax_scratch_bytes, 256u);
-        out.lds_bytes = total_lds_bytes;
-
-        if (total_lds_bytes == 0u || total_lds_bytes > arch.lds_bytes_per_block) {
+        const std::uint64_t raw_lds_bytes64 =
+            q_lds_bytes64 + kv_lds_bytes64 + softmax_scratch_bytes64;
+        const std::uint64_t rem256 = raw_lds_bytes64 % 256ULL;
+        const std::uint64_t total_lds_bytes64 =
+            (rem256 == 0ULL) ? raw_lds_bytes64 : (raw_lds_bytes64 + (256ULL - rem256));
+        if (total_lds_bytes64 == 0ULL ||
+            total_lds_bytes64 > static_cast<std::uint64_t>(arch.lds_bytes_per_block)) {
+            out.lds_bytes = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(total_lds_bytes64, std::numeric_limits<std::uint32_t>::max()));
             return out;  // Exceeds per-block LDS / Shared-Memory hard cap.
         }
+        const std::uint32_t total_lds_bytes = static_cast<std::uint32_t>(total_lds_bytes64);
+        out.lds_bytes = total_lds_bytes;
 
         // Occupancy limits: LDS/SMEM per CU/SM, max waves per CU/SM, and register pressure.
         const std::uint32_t lds_limited = arch.lds_bytes_per_cu / total_lds_bytes;
         const std::uint32_t wave_limited = arch.max_waves_per_cu / waves_per_block;
 
         // Register pressure scales with output accumulators (tile_q_per_wave * head_dim) + scores.
-        const std::uint32_t regs_per_lane =
-            32u + (padded_hd / 4u) + ((tile.tile_q * tile.tile_kv) / (waves_per_block * 32u + 1u));
-        const std::uint32_t reg_file_waves = (regs_per_lane > 0u)
-                                                 ? std::max<std::uint32_t>(1u, 2048u / regs_per_lane)
-                                                 : arch.max_waves_per_cu;
+        const std::uint64_t tile_area64 =
+            static_cast<std::uint64_t>(tile.tile_q) * static_cast<std::uint64_t>(tile.tile_kv);
+        const std::uint64_t regs_per_lane64 =
+            32ULL + static_cast<std::uint64_t>(padded_hd / 4u) +
+            (tile_area64 / (static_cast<std::uint64_t>(waves_per_block) * 32ULL + 1ULL));
+        const std::uint32_t reg_file_waves =
+            (regs_per_lane64 > 0ULL && regs_per_lane64 <= 2048ULL)
+                ? std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(2048ULL / regs_per_lane64))
+                : 1u;
         const std::uint32_t reg_limited =
             std::max<std::uint32_t>(1u, reg_file_waves / waves_per_block);
 
@@ -659,21 +715,21 @@ public:
 
         const double occupancy = std::min(
             1.0,
-            static_cast<double>(blocks_per_cu * waves_per_block) /
+            (static_cast<double>(blocks_per_cu) * static_cast<double>(waves_per_block)) /
                 static_cast<double>(arch.max_waves_per_cu));
         out.occupancy = occupancy;
 
-        // Grid CTAs and CU/SM saturation.
+        // Grid CTAs and CU/SM saturation (saturating 64-bit products prevent wrap to 0).
         const std::uint32_t gqa_group = geom.gqa_group_size();
         const std::uint64_t effective_q_rows =
             static_cast<std::uint64_t>(geom.q_len) * static_cast<std::uint64_t>(gqa_group);
         const std::uint64_t q_tiles =
-            (effective_q_rows + tile.tile_q - 1u) / tile.tile_q;
-        const std::uint64_t raw_ctas =
-            static_cast<std::uint64_t>(geom.batch_size) *
-            static_cast<std::uint64_t>(geom.n_kv_heads) *
-            q_tiles *
-            static_cast<std::uint64_t>(tile.split_k);
+            1ULL + ((effective_q_rows - 1ULL) / static_cast<std::uint64_t>(tile.tile_q));
+        std::uint64_t raw_ctas = adaptive_attn_tune_detail::sat_mul_u64(
+            static_cast<std::uint64_t>(geom.batch_size),
+            static_cast<std::uint64_t>(geom.n_kv_heads));
+        raw_ctas = adaptive_attn_tune_detail::sat_mul_u64(raw_ctas, q_tiles);
+        raw_ctas = adaptive_attn_tune_detail::sat_mul_u64(raw_ctas, static_cast<std::uint64_t>(tile.split_k));
         const std::uint32_t total_ctas = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(raw_ctas, std::numeric_limits<std::uint32_t>::max()));
         out.total_grid_ctas = total_ctas;
@@ -683,13 +739,14 @@ public:
             static_cast<double>(total_ctas) / static_cast<double>(arch.compute_units));
         out.cu_saturation = cu_sat;
 
-        const std::uint32_t total_cu_slots =
-            std::max<std::uint32_t>(1u, arch.compute_units * blocks_per_cu);
-        const std::uint32_t cta_waves =
-            adaptive_attn_tune_detail::ceil_div_u32(total_ctas, total_cu_slots);
+        const std::uint64_t total_cu_slots64 = std::max<std::uint64_t>(
+            1ULL,
+            static_cast<std::uint64_t>(arch.compute_units) * static_cast<std::uint64_t>(blocks_per_cu));
+        const std::uint64_t cta_waves64 =
+            (total_ctas == 0u) ? 1ULL : (1ULL + ((static_cast<std::uint64_t>(total_ctas) - 1ULL) / total_cu_slots64));
         const double tail_eff =
             static_cast<double>(total_ctas) /
-            static_cast<double>(static_cast<std::uint64_t>(cta_waves) * total_cu_slots);
+            (static_cast<double>(cta_waves64) * static_cast<double>(total_cu_slots64));
         out.wave_tail_efficiency = std::clamp(tail_eff, 0.05, 1.0);
 
         // MALL (RX 7800 XT 52 MiB) / L2 (RTX 3060 3 MiB) residency model.
@@ -737,7 +794,7 @@ public:
         const double q_fill_ratio =
             std::min(1.0, static_cast<double>(effective_q_rows) / static_cast<double>(tile.tile_q));
         const double tile_mma_eff =
-            (0.45 + 0.55 * std::min(1.0, static_cast<double>(tile.tile_q * tile.tile_kv) / 2048.0)) *
+            (0.45 + 0.55 * std::min(1.0, static_cast<double>(tile_area64) / 2048.0)) *
             (0.65 + 0.35 * q_fill_ratio);
         const double eff_tflops =
             arch.compute_tflops_fp16 *
@@ -898,6 +955,7 @@ public:
 
         entry->last_access_tick = ++tick_;
         const AdaptiveAttnTuneFeedbackRecord* best_rec = nullptr;
+        AdaptiveAttnTuneCandidateScore best_score{};
         for (const auto& rec : entry->records) {
             if (rec.sample_count < options_.min_samples_to_override) {
                 continue;
@@ -912,6 +970,7 @@ public:
             }
             if (best_rec == nullptr || rec.ema_latency_us < best_rec->ema_latency_us) {
                 best_rec = &rec;
+                best_score = recheck;
             }
         }
 
@@ -919,7 +978,7 @@ public:
             ++stats_.cache_hits;
             plan.source = AdaptiveAttnTuneSelectionSource::EmaFeedbackCache;
             plan.chosen_tile = best_rec->tile;
-            plan.chosen_score = score_candidate(arch, geom, best_rec->tile);
+            plan.chosen_score = best_score;
             plan.effective_latency_us = best_rec->ema_latency_us;
             plan.feedback_samples = best_rec->sample_count;
         } else {
@@ -982,7 +1041,7 @@ public:
         const AdaptiveAttnTuneGeometry& geom,
         const AdaptiveAttnTuneTileConfig& tile,
         double measured_latency_us) {
-        if (!std::isfinite(measured_latency_us) || measured_latency_us <= 0.0) {
+        if (!std::isnormal(measured_latency_us) || measured_latency_us <= 0.0) {
             ++stats_.rejected_updates;
             return AdaptiveAttnTuneStatus::InvalidMeasurement;
         }
@@ -1006,8 +1065,13 @@ public:
         for (auto& rec : entry->records) {
             if (rec.tile == tile) {
                 const double alpha = options_.ema_alpha;
-                rec.ema_latency_us =
+                const double next_ema =
                     alpha * measured_latency_us + (1.0 - alpha) * rec.ema_latency_us;
+                if (!std::isnormal(next_ema) || next_ema <= 0.0) {
+                    ++stats_.rejected_updates;
+                    return AdaptiveAttnTuneStatus::InvalidMeasurement;
+                }
+                rec.ema_latency_us = next_ema;
                 rec.min_latency_us = std::min(rec.min_latency_us, measured_latency_us);
                 rec.max_latency_us = std::max(rec.max_latency_us, measured_latency_us);
                 ++rec.sample_count;
@@ -1150,3 +1214,5 @@ private:
 };
 
 }  // namespace strata::core
+
+#endif  // !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)

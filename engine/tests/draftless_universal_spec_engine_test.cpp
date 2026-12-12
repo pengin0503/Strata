@@ -57,6 +57,8 @@ void clear_test_envs() {
     set_env_var(kDraftlessSpecEnvVar, nullptr);
     set_env_var(kDraftlessSpecKvFp8EnvVar, nullptr);
     set_env_var(kDraftlessSpecHcQ8EnvVar, nullptr);
+    set_env_var(kDraftlessSpecAllowSsdSpillEnvVar, nullptr);
+    set_env_var(kDraftlessSpecZeroSsdPassEnvVar, nullptr);
 }
 
 void verify_tree_structural_invariants(const strata::core::DraftlessSpecVerificationTree& tree) {
@@ -548,6 +550,83 @@ void test_name_helpers() {
     ++g_tests_passed;
 }
 
+void test_adversarial_ub_overflow_enum_and_zero_ssd_env_regressions() {
+    using namespace strata::core;
+    clear_test_envs();
+    set_env_var(kDraftlessSpecEnvVar, "1");
+
+    // 1. Invalid min_draft_len > max_draft_len or max_draft_len == 0 must not trigger std::clamp UB.
+    DraftlessSpecConfig bad_clamp_cfg;
+    bad_clamp_cfg.min_draft_len = 8u;
+    bad_clamp_cfg.max_draft_len = 4u;
+    CHECK(!bad_clamp_cfg.is_valid());
+    DraftlessSpecEngine bad_clamp_engine(bad_clamp_cfg);
+    CHECK(bad_clamp_engine.propose_tree().status == DraftlessSpecStatus::InvalidConfig);
+
+    DraftlessSpecConfig zero_max_cfg;
+    zero_max_cfg.max_draft_len = 0u;
+    CHECK(!zero_max_cfg.is_valid());
+    DraftlessSpecEngine zero_max_engine(zero_max_cfg);
+    CHECK(zero_max_engine.propose_tree().status == DraftlessSpecStatus::InvalidConfig);
+
+    // 2. Unvalidated backend enum must be rejected by is_valid().
+    DraftlessSpecConfig bad_backend_cfg;
+    bad_backend_cfg.backend = static_cast<DraftlessSpecBackend>(99u);
+    CHECK(!bad_backend_cfg.is_valid());
+    DraftlessSpecEngine bad_backend_engine(bad_backend_cfg);
+    CHECK(bad_backend_engine.propose_tree().status == DraftlessSpecStatus::InvalidConfig);
+
+    // 3. scale_up_step = SIZE_MAX must not wrap around; scale_down_step must respect min_draft_len.
+    DraftlessSpecConfig step_cfg;
+    step_cfg.min_draft_len = 3u;
+    step_cfg.initial_draft_len = 4u;
+    step_cfg.max_draft_len = 10u;
+    step_cfg.ema_alpha = 1.0;
+    step_cfg.scale_up_step = std::numeric_limits<std::size_t>::max();
+    step_cfg.scale_down_step = 2u;
+    step_cfg.bypass_low_streak = 5u;
+    DraftlessSpecAdaptiveController ctrl(step_cfg);
+
+    DraftlessSpecVerifyFeedback hi_fb;
+    hi_fb.drafted_tokens = 4u;
+    hi_fb.accepted_tokens = 4u;
+    ctrl.update(hi_fb);
+    CHECK(ctrl.state().current_draft_len == 10u);
+
+    // Drop down from 4 with step 2 -> must floor at min_draft_len (3), not 2.
+    DraftlessSpecConfig floor_cfg = step_cfg;
+    floor_cfg.scale_up_step = 1u;
+    DraftlessSpecAdaptiveController floor_ctrl(floor_cfg);
+    DraftlessSpecVerifyFeedback lo_fb;
+    lo_fb.drafted_tokens = 4u;
+    lo_fb.accepted_tokens = 0u;
+    floor_ctrl.update(lo_fb);
+    CHECK(floor_ctrl.state().current_draft_len == 3u);
+
+    // 4. Runtime STRATA_ALLOW_SSD_KV_SPILL=1 and STRATA_ZERO_SSD_PASS=0 must fail closed.
+    DraftlessSpecEngine ok_engine;
+    ok_engine.ingest_prompt({1, 2, 3, 4, 1, 2});
+
+    set_env_var(kDraftlessSpecAllowSsdSpillEnvVar, "1");
+    CHECK(!draftless_spec_zero_ssd_policy_ok());
+    CHECK(!draftless_spec_policy_guards_ok());
+    auto t_spill = ok_engine.propose_tree();
+    CHECK(t_spill.status == DraftlessSpecStatus::ForbiddenSsdSpill);
+    CHECK(!t_spill.zero_ssd_pass_verified);
+    set_env_var(kDraftlessSpecAllowSsdSpillEnvVar, "0");
+
+    set_env_var(kDraftlessSpecZeroSsdPassEnvVar, "0");
+    CHECK(!draftless_spec_zero_ssd_policy_ok());
+    auto t_zssd = ok_engine.propose_tree();
+    CHECK(t_zssd.status == DraftlessSpecStatus::ForbiddenSsdSpill);
+    CHECK(!t_zssd.zero_ssd_pass_verified);
+    set_env_var(kDraftlessSpecZeroSsdPassEnvVar, "1");
+    CHECK(draftless_spec_zero_ssd_policy_ok());
+
+    clear_test_envs();
+    ++g_tests_passed;
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +638,7 @@ int main() {
     test_adaptive_controller_scale_up_bypass_and_recovery_probe();
     test_end_to_end_greedy_verify_and_online_learning();
     test_name_helpers();
+    test_adversarial_ub_overflow_enum_and_zero_ssd_env_regressions();
 
     std::cout << "draftless_universal_spec_engine_test: ALL " << g_tests_passed
               << " TEST SUITES PASSED (0-SSD PASS, STRATA_KV_FP8=0, STRATA_HC_Q8=0)\n";

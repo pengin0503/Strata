@@ -36,6 +36,8 @@
 //        192K-1M context KV capacity & 0-SSD verification.
 #pragma once
 
+#include "strata/core/sota_common_primitives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -43,7 +45,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -63,53 +64,9 @@ inline constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
 
 namespace adaptive_softcap_detail {
 
-inline const char* read_env_raw(const char* name) noexcept {
-  if (name == nullptr || name[0] == '\0') {
-    return nullptr;
-  }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-  const char* raw = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-  return raw;
-}
-
-inline bool ascii_iequals(const char* a, const char* b) noexcept {
-  if (a == nullptr || b == nullptr) {
-    return false;
-  }
-  while (*a != '\0' && *b != '\0') {
-    char ca = *a;
-    char cb = *b;
-    if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-    if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-    if (ca != cb) {
-      return false;
-    }
-    ++a;
-    ++b;
-  }
-  return *a == '\0' && *b == '\0';
-}
-
-inline bool parse_env_truthy(const char* raw) noexcept {
-  if (raw == nullptr || raw[0] == '\0') {
-    return false;
-  }
-  return std::strcmp(raw, "1") == 0 || ascii_iequals(raw, "true") ||
-         ascii_iequals(raw, "on") || ascii_iequals(raw, "yes");
-}
-
-inline bool parse_env_explicit_zero_or_unset(const char* raw) noexcept {
-  if (raw == nullptr || raw[0] == '\0') {
-    return true;
-  }
-  return std::strcmp(raw, "0") == 0 || ascii_iequals(raw, "false") ||
-         ascii_iequals(raw, "off") || ascii_iequals(raw, "no");
+inline bool env_zero_or_unset(const char* name) noexcept {
+  const char* raw = (name != nullptr && name[0] != '\0') ? std::getenv(name) : nullptr;
+  return raw == nullptr || raw[0] == '\0' || sota_common::env_flag_explicitly_disabled(name);
 }
 
 // Portable IEEE-754 binary16 (FP16) conversion helpers (round-to-nearest-even).
@@ -179,17 +136,6 @@ inline float f16_to_f32(std::uint16_t h) noexcept {
   return std::bit_cast<float>(sign | f_exp | (mant << 13));
 }
 
-inline constexpr std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
-  const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
-  return (a > max_v - b) ? max_v : (a + b);
-}
-
-inline constexpr std::uint64_t sat_mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
-  if (a == 0ULL || b == 0ULL) return 0ULL;
-  const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
-  return (a > max_v / b) ? max_v : (a * b);
-}
-
 inline std::uint64_t sat_double_to_u64(double v) noexcept {
   if (!std::isfinite(v) || v <= 0.0) {
     return (std::isinf(v) && v > 0.0) ? std::numeric_limits<std::uint64_t>::max() : 0ULL;
@@ -226,26 +172,22 @@ inline std::uint8_t quantize_code_clamped(float val, float zp, float scale, floa
 /// Dynamic runtime toggle reading STRATA_ADAPTIVE_SOFTCAP_KV on every call.
 /// Default OFF when unset or "0". NEVER static-const cached.
 inline bool adaptive_softcap_kv_enabled() noexcept {
-  return adaptive_softcap_detail::parse_env_truthy(
-      adaptive_softcap_detail::read_env_raw(kAdaptiveSoftcapKvEnvVar));
+  return sota_common::env_flag_enabled(kAdaptiveSoftcapKvEnvVar);
 }
 
 /// Returns true iff STRATA_KV_FP8 is unset or explicitly 0/false/off/no.
 inline bool adaptive_softcap_fp8_invariant_ok() noexcept {
-  return adaptive_softcap_detail::parse_env_explicit_zero_or_unset(
-      adaptive_softcap_detail::read_env_raw(kAdaptiveSoftcapFp8EnvVar));
+  return adaptive_softcap_detail::env_zero_or_unset(kAdaptiveSoftcapFp8EnvVar);
 }
 
 /// Returns true iff STRATA_HC_Q8 is unset or explicitly 0/false/off/no.
 inline bool adaptive_softcap_hc_q8_invariant_ok() noexcept {
-  return adaptive_softcap_detail::parse_env_explicit_zero_or_unset(
-      adaptive_softcap_detail::read_env_raw(kAdaptiveSoftcapHcQ8EnvVar));
+  return adaptive_softcap_detail::env_zero_or_unset(kAdaptiveSoftcapHcQ8EnvVar);
 }
 
 /// Returns true iff STRATA_ALLOW_SSD_KV_SPILL is unset or explicitly 0/false/off/no.
 inline bool adaptive_softcap_zero_ssd_env_ok() noexcept {
-  return adaptive_softcap_detail::parse_env_explicit_zero_or_unset(
-      adaptive_softcap_detail::read_env_raw(kAdaptiveSoftcapAllowSsdSpillEnvVar));
+  return adaptive_softcap_detail::env_zero_or_unset(kAdaptiveSoftcapAllowSsdSpillEnvVar);
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,8 +1280,8 @@ inline KvCapacityEstimate estimate_kv_capacity(
   est.kv_bytes_fp16 =
       adaptive_softcap_detail::sat_double_to_u64(std::ceil(bpt_fp16 * static_cast<double>(seq_len)));
 
-  const std::uint64_t max_pinned = adaptive_softcap_detail::sat_add_u64(
-      adaptive_softcap_detail::sat_add_u64(
+  const std::uint64_t max_pinned = sota_common::saturating_add_u64(
+      sota_common::saturating_add_u64(
           static_cast<std::uint64_t>(policy.physical_sink_tokens),
           static_cast<std::uint64_t>(policy.recent_window_tokens)),
       static_cast<std::uint64_t>(policy.max_virtual_sinks));
@@ -1347,9 +1289,9 @@ inline KvCapacityEstimate estimate_kv_capacity(
   const std::uint64_t quant_tokens = seq_len - pinned_tokens;
 
   // Per-channel K scale/zp overhead (fixed per head, independent of seq_len):
-  const std::uint64_t k_channel_meta_bytes = adaptive_softcap_detail::sat_mul_u64(
-      adaptive_softcap_detail::sat_mul_u64(
-          adaptive_softcap_detail::sat_mul_u64(
+  const std::uint64_t k_channel_meta_bytes = sota_common::saturating_mul_u64(
+      sota_common::saturating_mul_u64(
+          sota_common::saturating_mul_u64(
               static_cast<std::uint64_t>(geom.num_attention_kv_layers),
               static_cast<std::uint64_t>(geom.num_kv_heads)),
           static_cast<std::uint64_t>(geom.head_dim)),
@@ -1365,11 +1307,11 @@ inline KvCapacityEstimate estimate_kv_capacity(
           ? (static_cast<double>(est.kv_bytes_fp16) / static_cast<double>(est.kv_bytes_adaptive))
           : 1.0;
 
-  const std::uint64_t fixed_non_kv = adaptive_softcap_detail::sat_add_u64(
-      adaptive_softcap_detail::sat_add_u64(geom.resident_weights_bytes, geom.gdn_state_bytes),
+  const std::uint64_t fixed_non_kv = sota_common::saturating_add_u64(
+      sota_common::saturating_add_u64(geom.resident_weights_bytes, geom.gdn_state_bytes),
       geom.runtime_workspace_bytes);
   est.total_vram_required_bytes =
-      adaptive_softcap_detail::sat_add_u64(fixed_non_kv, est.kv_bytes_adaptive);
+      sota_common::saturating_add_u64(fixed_non_kv, est.kv_bytes_adaptive);
 
   if (hw.safe_vram_cap_bytes > fixed_non_kv) {
     est.available_kv_vram_budget_bytes = hw.safe_vram_cap_bytes - fixed_non_kv;
@@ -1388,7 +1330,7 @@ inline KvCapacityEstimate estimate_kv_capacity(
     } else {
       const double remaining =
           static_cast<double>(est.available_kv_vram_budget_bytes) - pinned_full_cost;
-      est.max_tokens_in_vram = adaptive_softcap_detail::sat_add_u64(
+      est.max_tokens_in_vram = sota_common::saturating_add_u64(
           max_pinned,
           adaptive_softcap_detail::sat_double_to_u64(std::floor(remaining / bpt_quant)));
     }

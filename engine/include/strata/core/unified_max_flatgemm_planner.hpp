@@ -28,26 +28,15 @@
 //          kUnifiedMaxFlat* / UnifiedMaxFlat* naming.
 #pragma once
 
+#include "strata/core/sota_common_primitives.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <vector>
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "UnifiedMaxFlatGemmPlanner invariant violated: STRATA_HC_Q8 must be 0.");
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "UnifiedMaxFlatGemmPlanner invariant violated: STRATA_KV_FP8 must be 0.");
 
 namespace strata::core {
 
@@ -87,55 +76,16 @@ inline constexpr std::uint64_t kUnifiedMaxFlatRtx3060VramBytes = 12ULL << 30;  /
 
 namespace unified_max_flat_detail {
 
-inline const char* read_env_raw(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* raw = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return raw;
-}
-
-inline bool ascii_iequals(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        char ca = *a;
-        char cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-        if (ca != cb) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 // Strict opt-in: ONLY exact "1" enables.
 inline bool env_exact_one(const char* name) noexcept {
-    const char* raw = read_env_raw(name);
+    const char* raw = (name != nullptr && name[0] != '\0') ? std::getenv(name) : nullptr;
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
 // Strict zero-invariant: unset, empty, "0", "false", "off", or "no" are safe (disabled).
 inline bool env_is_zero_or_unset(const char* name) noexcept {
-    const char* raw = read_env_raw(name);
-    if (raw == nullptr || raw[0] == '\0') {
-        return true;
-    }
-    return std::strcmp(raw, "0") == 0 ||
-           ascii_iequals(raw, "false") ||
-           ascii_iequals(raw, "off") ||
-           ascii_iequals(raw, "no");
+    const char* raw = (name != nullptr && name[0] != '\0') ? std::getenv(name) : nullptr;
+    return raw == nullptr || raw[0] == '\0' || sota_common::env_flag_explicitly_disabled(name);
 }
 
 inline constexpr std::uint32_t ceil_div_u32(std::uint32_t a, std::uint32_t b) noexcept {

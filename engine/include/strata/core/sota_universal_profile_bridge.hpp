@@ -28,6 +28,20 @@
 //   - Unknown, empty, or invariant-violating states fail closed to BaselineOff.
 #pragma once
 
+#ifndef STRATA_KV_FP8
+#define STRATA_KV_FP8 0
+#endif
+static_assert(STRATA_KV_FP8 == 0,
+              "UniversalProfileBridge invariant violated: STRATA_KV_FP8 must be 0.");
+
+#ifndef STRATA_HC_Q8
+#define STRATA_HC_Q8 0
+#endif
+static_assert(STRATA_HC_Q8 == 0,
+              "UniversalProfileBridge invariant violated: STRATA_HC_Q8 must be 0.");
+
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+
 #include <array>
 #include <cctype>
 #include <cstddef>
@@ -279,8 +293,32 @@ struct UniversalProfileEnvResolution {
 
 namespace detail_universal_profile_bridge {
 
-inline constexpr bool contains_sv(std::string_view haystack, std::string_view needle) noexcept {
-    return haystack.find(needle) != std::string_view::npos;
+inline constexpr char ascii_upper(char ch) noexcept {
+    return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - ('a' - 'A')) : ch;
+}
+
+inline constexpr bool contains_sv_icase(std::string_view haystack,
+                                        std::string_view needle) noexcept {
+    if (needle.empty()) {
+        return true;
+    }
+    if (needle.size() > haystack.size()) {
+        return false;
+    }
+    const std::size_t limit = haystack.size() - needle.size();
+    for (std::size_t i = 0u; i <= limit; ++i) {
+        bool match = true;
+        for (std::size_t j = 0u; j < needle.size(); ++j) {
+            if (ascii_upper(haystack[i + j]) != ascii_upper(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline constexpr bool is_valid_id(UniversalProfileId id) noexcept {
@@ -311,18 +349,38 @@ inline std::string normalize_key(std::string_view sv) {
     return out;
 }
 
+inline std::string to_lower_trimmed(std::string_view sv) {
+    sv = trim_ascii(sv);
+    std::string out;
+    out.reserve(sv.size());
+    for (const char ch : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
 // Dynamic non-cached environment variable reader.
 inline std::optional<std::string_view> read_env_dynamic(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') {
+        return std::nullopt;
+    }
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const char* raw = std::getenv(name);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     if (raw == nullptr) {
         return std::nullopt;
     }
     return std::string_view(raw);
 }
 
-// Returns true for explicit false/zero tokens ("0", "false", "off", "no").
+// Returns true for explicit false/zero tokens ("0", "false", "off", "no") without stripping punctuation.
 inline bool is_explicit_falsy(std::string_view sv) {
-    const std::string key = normalize_key(sv);
+    const std::string key = to_lower_trimmed(sv);
     return key == "0" || key == "false" || key == "off" || key == "no";
 }
 
@@ -340,10 +398,11 @@ inline bool is_truthy_or_nonzero(std::string_view sv) {
 // Returns true when an invariant that MUST be 1 (e.g. STRATA_ZERO_SSD_PASS=1,
 // STRATA_GDN_LINEAR_ONLY=1) is explicitly disabled or set to a non-1 value.
 inline bool is_required_one_violated(std::string_view sv) {
-    const std::string key = normalize_key(sv);
-    if (key.empty()) {
+    const std::string_view trimmed = trim_ascii(sv);
+    if (trimmed.empty()) {
         return false;
     }
+    const std::string key = to_lower_trimmed(trimmed);
     return !(key == "1" || key == "true" || key == "on" || key == "yes");
 }
 
@@ -491,7 +550,7 @@ inline constexpr bool universal_profile_verify_static_metadata() noexcept {
             return false;
         }
         for (const std::string_view forbidden : kUniversalProfileForbiddenSubstrings) {
-            if (detail_universal_profile_bridge::contains_sv(entry.env_var, forbidden)) {
+            if (detail_universal_profile_bridge::contains_sv_icase(entry.env_var, forbidden)) {
                 return false;
             }
         }
@@ -539,7 +598,7 @@ inline constexpr bool universal_profile_is_known_agnostic_env(std::string_view e
 inline constexpr bool universal_profile_contains_forbidden_model_tag(
     std::string_view env_var) noexcept {
     for (const std::string_view forbidden : kUniversalProfileForbiddenSubstrings) {
-        if (detail_universal_profile_bridge::contains_sv(env_var, forbidden)) {
+        if (detail_universal_profile_bridge::contains_sv_icase(env_var, forbidden)) {
             return true;
         }
     }
@@ -712,6 +771,11 @@ inline bool universal_profile_is_module_enabled_from_env(std::string_view env_va
 inline std::vector<std::pair<std::string_view, std::string_view>>
 universal_profile_to_enabled_env_pairs(const UniversalProfileSpec& spec) {
     std::vector<std::pair<std::string_view, std::string_view>> pairs;
+    if (!detail_universal_profile_bridge::is_valid_id(spec.id) ||
+        spec.id == UniversalProfileId::BaselineOff ||
+        !spec.invariants.is_safe() || !spec.strictly_model_agnostic) {
+        return pairs;
+    }
     pairs.reserve(spec.modules.enabled_count());
     for (const auto& entry : kUniversalProfileModuleCatalog) {
         if (spec.modules.is_enabled_by_env(entry.env_var)) {
@@ -728,11 +792,17 @@ universal_profile_to_enabled_env_pairs(const UniversalProfileSpec& spec) {
 inline std::vector<std::pair<std::string_view, std::string_view>> universal_profile_to_env_pairs(
     const UniversalProfileSpec& spec) {
     auto flag_val = [](bool on) noexcept -> std::string_view { return on ? "1" : "0"; };
+    const bool allow_active = detail_universal_profile_bridge::is_valid_id(spec.id) &&
+                              spec.id != UniversalProfileId::BaselineOff &&
+                              spec.invariants.is_safe() &&
+                              spec.strictly_model_agnostic;
+    const UniversalProfileId safe_id =
+        allow_active ? spec.id : UniversalProfileId::BaselineOff;
 
     std::vector<std::pair<std::string_view, std::string_view>> pairs;
     pairs.reserve(6u + kUniversalProfileTotalModules);
 
-    pairs.emplace_back(kUniversalProfileEnvVar, universal_profile_name(spec.id));
+    pairs.emplace_back(kUniversalProfileEnvVar, universal_profile_name(safe_id));
     pairs.emplace_back(kUniversalProfileEnvHcQ8, "0");
     pairs.emplace_back(kUniversalProfileEnvKvFp8, "0");
     pairs.emplace_back(kUniversalProfileEnvZeroSsdPass, "1");
@@ -740,7 +810,8 @@ inline std::vector<std::pair<std::string_view, std::string_view>> universal_prof
     pairs.emplace_back(kUniversalProfileEnvAllowSsdKvSpill, "0");
 
     for (const auto& entry : kUniversalProfileModuleCatalog) {
-        pairs.emplace_back(entry.env_var, flag_val(spec.modules.is_enabled_by_env(entry.env_var)));
+        const bool enabled = allow_active && spec.modules.is_enabled_by_env(entry.env_var);
+        pairs.emplace_back(entry.env_var, flag_val(enabled));
     }
     return pairs;
 }
@@ -774,3 +845,5 @@ inline std::string universal_profile_format_shell_exports(const UniversalProfile
 }
 
 }  // namespace strata::core
+
+#endif  // !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)

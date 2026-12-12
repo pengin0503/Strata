@@ -1,30 +1,9 @@
 #pragma once
-// engine/include/strata/core/incoherence_block_dequant_plan.hpp
-//
-// Pack 23 Lane 5 (Track B: SOTA Import):
-// ExLlamaV3 / QuIP# / QTip Hadamard Incoherence-Rotated 2/3/4-bit Weight-Block
-// Dequantization Planner & Host-Verifiable FWHT Codec for:
-//   - AMD RX 7800 XT (gfx1101, RDNA 3 Wave32): v_perm_b32 / ds_bpermute 32-lane VGPR LUT
-//   - NVIDIA RTX 3060 (sm_86, Ampere Warp32): prmt.b32 / __shfl_sync 32-lane Warp LUT
-//   - AMD Ryzen 7 9700X (Zen 5 AVX-512 VBMI2): vpermb 64-byte ZMM byte-permute LUT
-//
-// Cherry-picked SOTA techniques:
-//   - QuIP# (ICML 2024) & QTip (NeurIPS 2024): Randomized Hadamard Transform (RHT = H_n * D)
-//     incoherence processing spreads channel outliers into sub-Gaussian coordinates before
-//     low-bit (2/3/4-bit) quantization, dramatically cutting quantization MSE without
-//     per-channel outlier bitmaps.
-//   - ExLlamaV3 (EXL3): Power-of-two Hadamard block tiling (16/32/64) with compact
-//     register-resident LUT dequantization and zero-LDS intra-wave/warp transforms.
-//
-// Hard Invariants:
-//   1. FP8 is STRICTLY FORBIDDEN (STRATA_KV_FP8=0 invariant). Any FP8 format request or
-//      non-zero STRATA_KV_FP8 environment setting is explicitly rejected with Fp8Rejected.
-//   2. Dynamic runtime toggle incoherence_dequant_enabled() reads STRATA_INCOHERENCE_DEQUANT
-//      on every invocation (NEVER static-const cached; default OFF).
-//   3. Header-only C++20 in namespace strata::core with unique helper namespace
-//      incoherence_dequant_detail (zero ODR collisions).
-//   4. Full NaN / +Inf / -Inf / non-power-of-two / zero-norm / FP8-rejection safety.
+// ExLlamaV3 / QuIP# / QTip Hadamard incoherence-rotated 2/3/4-bit block dequantization
+// planner & host-verifiable FWHT codec (gfx1101 Wave32, sm_86 Warp32, Zen 5 AVX-512 VBMI2).
+// Hard invariants: STRATA_KV_FP8=0 (FP8 rejected), dynamic default-OFF STRATA_INCOHERENCE_DEQUANT.
 
+#include "sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -32,22 +11,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <vector>
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "STRATA_KV_FP8 must be 0: FP8 is strictly forbidden.");
 
 namespace strata::core {
 
 inline constexpr const char* kEnvIncoherenceDequant = "STRATA_INCOHERENCE_DEQUANT";
 inline constexpr const char* kEnvIncoherenceKvFp8 = "STRATA_KV_FP8";
-inline constexpr std::uint64_t kIncoherenceDefaultSignSeed = 0x494E434F48455231ULL;  // "INCOHER1"
+inline constexpr std::uint64_t kIncoherenceDefaultSignSeed = 0x494E434F48455231ULL;
 inline constexpr float kIncoherenceZeroNormEps = 1e-12f;
 inline constexpr std::uint32_t kIncoherenceMinPlanBlockSize = 16u;
 inline constexpr std::uint32_t kIncoherenceMaxPlanBlockSize = 64u;
@@ -55,59 +26,13 @@ inline constexpr std::uint32_t kIncoherenceMaxCodecBlockSize = 1024u;
 
 namespace incoherence_dequant_detail {
 
-inline const char* read_env_raw(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* val = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return val;
-}
-
-inline bool eq_ascii_icase(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        char ca = *a;
-        char cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-        if (ca != cb) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-inline bool is_explicit_false_or_unset(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
-        return true;
-    }
-    return std::strcmp(raw, "0") == 0 ||
-           eq_ascii_icase(raw, "false") ||
-           eq_ascii_icase(raw, "off") ||
-           eq_ascii_icase(raw, "no");
-}
-
 inline constexpr bool is_power_of_two(std::size_t n) noexcept {
     return n > 0u && (n & (n - 1u)) == 0u;
 }
 
 inline constexpr std::uint32_t log2_pow2(std::uint32_t n) noexcept {
     std::uint32_t shift = 0u;
-    while (n > 1u) {
-        n >>= 1u;
-        ++shift;
-    }
+    while (n > 1u) { n >>= 1u; ++shift; }
     return shift;
 }
 
@@ -120,20 +45,16 @@ inline constexpr std::uint64_t splitmix64_next(std::uint64_t& state) noexcept {
 
 inline float rademacher_sign(std::uint64_t seed, std::size_t index) noexcept {
     std::uint64_t st = seed ^ (static_cast<std::uint64_t>(index) * 0xD6E8FEB86659FD93ULL + 0xA0761D6478BD642FULL);
-    const std::uint64_t r = splitmix64_next(st);
-    return (r & 1ULL) ? -1.0f : 1.0f;
+    return (splitmix64_next(st) & 1ULL) ? -1.0f : 1.0f;
 }
 
-// Symmetric mid-rise uniform levels in [-1.0, +1.0] for 2/3/4-bit quantization.
 inline constexpr std::array<float, 4> kUniformLut2Bit = {
     -1.0f, -1.0f / 3.0f, 1.0f / 3.0f, 1.0f
 };
-
 inline constexpr std::array<float, 8> kUniformLut3Bit = {
     -7.0f / 7.0f, -5.0f / 7.0f, -3.0f / 7.0f, -1.0f / 7.0f,
      1.0f / 7.0f,  3.0f / 7.0f,  5.0f / 7.0f,  7.0f / 7.0f
 };
-
 inline constexpr std::array<float, 16> kUniformLut4Bit = {
     -15.0f / 15.0f, -13.0f / 15.0f, -11.0f / 15.0f, -9.0f / 15.0f,
      -7.0f / 15.0f,  -5.0f / 15.0f,  -3.0f / 15.0f, -1.0f / 15.0f,
@@ -145,12 +66,10 @@ inline constexpr std::array<float, 16> kUniformLut4Bit = {
 inline constexpr std::array<float, 4> kGaussianLut2Bit = {
     -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f
 };
-
 inline constexpr std::array<float, 8> kGaussianLut3Bit = {
     -2.1519457f, -1.3439093f, -0.7560053f, -0.2450942f,
      0.2450942f,  0.7560053f,  1.3439093f,  2.1519457f
 };
-
 inline constexpr std::array<float, 16> kGaussianLut4Bit = {
     -2.7325930f, -2.0690160f, -1.6180490f, -1.2561710f,
     -0.9423430f, -0.6567560f, -0.3880440f, -0.1283970f,
@@ -159,18 +78,9 @@ inline constexpr std::array<float, 16> kGaussianLut4Bit = {
 };
 
 inline const float* select_lut(std::uint8_t bits, bool gaussian_codebook, std::size_t& out_size) noexcept {
-    if (bits == 2u) {
-        out_size = 4u;
-        return gaussian_codebook ? kGaussianLut2Bit.data() : kUniformLut2Bit.data();
-    }
-    if (bits == 3u) {
-        out_size = 8u;
-        return gaussian_codebook ? kGaussianLut3Bit.data() : kUniformLut3Bit.data();
-    }
-    if (bits == 4u) {
-        out_size = 16u;
-        return gaussian_codebook ? kGaussianLut4Bit.data() : kUniformLut4Bit.data();
-    }
+    if (bits == 2u) { out_size = 4u;  return gaussian_codebook ? kGaussianLut2Bit.data() : kUniformLut2Bit.data(); }
+    if (bits == 3u) { out_size = 8u;  return gaussian_codebook ? kGaussianLut3Bit.data() : kUniformLut3Bit.data(); }
+    if (bits == 4u) { out_size = 16u; return gaussian_codebook ? kGaussianLut4Bit.data() : kUniformLut4Bit.data(); }
     out_size = 0u;
     return nullptr;
 }
@@ -180,10 +90,7 @@ inline std::uint8_t nearest_code_index(float normalized_val, const float* lut, s
     float best_dist = std::fabs(normalized_val - lut[0]);
     for (std::size_t i = 1u; i < lut_size; ++i) {
         const float dist = std::fabs(normalized_val - lut[i]);
-        if (dist < best_dist) {
-            best_dist = dist;
-            best_idx = i;
-        }
+        if (dist < best_dist) { best_dist = dist; best_idx = i; }
     }
     return static_cast<std::uint8_t>(best_idx);
 }
@@ -218,10 +125,7 @@ inline bool unpack_codes(const std::vector<std::uint8_t>& packed,
                          std::size_t count,
                          std::uint8_t bits,
                          std::vector<std::uint8_t>& out_codes) {
-    const std::size_t expected_bytes = packed_payload_bytes(count, bits);
-    if (packed.size() != expected_bytes) {
-        return false;
-    }
+    if (packed.size() != packed_payload_bytes(count, bits)) return false;
     out_codes.resize(count);
     const std::uint32_t mask = (1u << bits) - 1u;
     std::size_t bit_pos = 0u;
@@ -240,49 +144,40 @@ inline bool unpack_codes(const std::vector<std::uint8_t>& packed,
 
 }  // namespace incoherence_dequant_detail
 
-// ---------------------------------------------------------------------------
-// Dynamic Environment Toggles & Hard FP8 Rejection Invariant
-// ---------------------------------------------------------------------------
-
-// Dynamic runtime toggle: reads STRATA_INCOHERENCE_DEQUANT on EVERY call.
-// NEVER static-const cached. Default OFF; ONLY exact "1" enables.
 inline bool incoherence_dequant_enabled() noexcept {
     return env_flag_enabled(kEnvIncoherenceDequant);
 }
 
-// Dynamic check for STRATA_KV_FP8 violation. Returns true if STRATA_KV_FP8 was
-// erroneously requested (anything other than unset, empty, "0", "false", "off", "no").
 inline bool incoherence_fp8_env_requested() noexcept {
-    return !incoherence_dequant_detail::is_explicit_false_or_unset(
-        incoherence_dequant_detail::read_env_raw(kEnvIncoherenceKvFp8));
+    const char* raw = opt::detail::read_env_cstr(kEnvIncoherenceKvFp8);
+    if (raw == nullptr || raw[0] == '\0') return false;
+    return !(sota_common::ascii_iequals(raw, "0") ||
+             sota_common::ascii_iequals(raw, "false") ||
+             sota_common::ascii_iequals(raw, "off") ||
+             sota_common::ascii_iequals(raw, "no"));
 }
 
-// Returns true iff the hard STRATA_KV_FP8=0 invariant holds.
 inline bool incoherence_fp8_invariant_ok() noexcept {
     return !incoherence_fp8_env_requested();
 }
 
-// ---------------------------------------------------------------------------
-// Architecture, LUT Storage, Quantization Mode & Status Enums
-// ---------------------------------------------------------------------------
-
 enum class IncoherenceTargetArch : std::uint8_t {
-    Gfx1101Rdna3Wave32 = 0,  // AMD RX 7800 XT (RDNA 3 Wave32)
-    Sm86AmpereWarp32 = 1,    // NVIDIA RTX 3060 (Ampere sm_86 Warp32)
-    Zen5Avx512Vbmi2 = 2,     // AMD Ryzen 7 9700X (Zen 5 AVX-512 VBMI2)
-    GenericScalar = 3        // Portable host scalar fallback
+    Gfx1101Rdna3Wave32 = 0,
+    Sm86AmpereWarp32 = 1,
+    Zen5Avx512Vbmi2 = 2,
+    GenericScalar = 3
 };
 
 enum class IncoherenceLutStorage : std::uint8_t {
-    VgprWave32Lut = 0,       // gfx1101: v_perm_b32 / ds_bpermute 32-lane VGPR LUT (0 B LDS)
-    Warp32PrmtLut = 1,       // sm_86: prmt.b32 / __shfl_sync 32-lane Warp LUT (0 B SMEM)
-    Avx512VpermbLut = 2,     // Zen 5: AVX-512 VBMI2 vpermb 64-byte ZMM register LUT
-    ScalarTableFallback = 3  // Portable L1 scalar table
+    VgprWave32Lut = 0,
+    Warp32PrmtLut = 1,
+    Avx512VpermbLut = 2,
+    ScalarTableFallback = 3
 };
 
 enum class IncoherenceQuantMode : std::uint8_t {
-    UniformSymmetric = 0,         // ExLlamaV3-style symmetric uniform grid in [-1, +1]
-    GaussianLloydMaxCodebook = 1  // QuIP# / QTip Gaussian N(0, 1) Lloyd-Max codebook
+    UniformSymmetric = 0,
+    GaussianLloydMaxCodebook = 1
 };
 
 enum class IncoherenceNumericFormat : std::uint8_t {
@@ -290,8 +185,8 @@ enum class IncoherenceNumericFormat : std::uint8_t {
     Int2Incoherence = 1,
     Int3Incoherence = 2,
     Int4Incoherence = 3,
-    Fp8E4M3 = 4,  // STRICTLY FORBIDDEN -> Fp8Rejected
-    Fp8E5M2 = 5   // STRICTLY FORBIDDEN -> Fp8Rejected
+    Fp8E4M3 = 4,
+    Fp8E5M2 = 5
 };
 
 enum class IncoherenceStatus : std::uint8_t {
@@ -307,15 +202,11 @@ enum class IncoherenceStatus : std::uint8_t {
 };
 
 inline constexpr bool incoherence_is_fp8_format(IncoherenceNumericFormat fmt) noexcept {
-    return fmt == IncoherenceNumericFormat::Fp8E4M3 ||
-           fmt == IncoherenceNumericFormat::Fp8E5M2;
+    return fmt == IncoherenceNumericFormat::Fp8E4M3 || fmt == IncoherenceNumericFormat::Fp8E5M2;
 }
 
 inline constexpr bool incoherence_is_valid_arch(IncoherenceTargetArch arch) noexcept {
-    return arch == IncoherenceTargetArch::Gfx1101Rdna3Wave32 ||
-           arch == IncoherenceTargetArch::Sm86AmpereWarp32 ||
-           arch == IncoherenceTargetArch::Zen5Avx512Vbmi2 ||
-           arch == IncoherenceTargetArch::GenericScalar;
+    return static_cast<std::uint8_t>(arch) <= static_cast<std::uint8_t>(IncoherenceTargetArch::GenericScalar);
 }
 
 inline constexpr bool incoherence_is_valid_quant_mode(IncoherenceQuantMode mode) noexcept {
@@ -324,77 +215,51 @@ inline constexpr bool incoherence_is_valid_quant_mode(IncoherenceQuantMode mode)
 }
 
 inline constexpr bool incoherence_is_valid_numeric_format(IncoherenceNumericFormat fmt) noexcept {
-    return fmt == IncoherenceNumericFormat::AutoFromBits ||
-           fmt == IncoherenceNumericFormat::Int2Incoherence ||
-           fmt == IncoherenceNumericFormat::Int3Incoherence ||
-           fmt == IncoherenceNumericFormat::Int4Incoherence ||
-           fmt == IncoherenceNumericFormat::Fp8E4M3 ||
-           fmt == IncoherenceNumericFormat::Fp8E5M2;
+    return static_cast<std::uint8_t>(fmt) <= static_cast<std::uint8_t>(IncoherenceNumericFormat::Fp8E5M2);
 }
 
 inline const char* incoherence_arch_name(IncoherenceTargetArch arch) noexcept {
     switch (arch) {
-        case IncoherenceTargetArch::Gfx1101Rdna3Wave32:
-            return "gfx1101_rdna3_wave32";
-        case IncoherenceTargetArch::Sm86AmpereWarp32:
-            return "sm_86_ampere_warp32";
-        case IncoherenceTargetArch::Zen5Avx512Vbmi2:
-            return "zen5_avx512_vbmi2";
-        case IncoherenceTargetArch::GenericScalar:
-            return "generic_scalar";
+        case IncoherenceTargetArch::Gfx1101Rdna3Wave32: return "gfx1101_rdna3_wave32";
+        case IncoherenceTargetArch::Sm86AmpereWarp32:   return "sm_86_ampere_warp32";
+        case IncoherenceTargetArch::Zen5Avx512Vbmi2:    return "zen5_avx512_vbmi2";
+        case IncoherenceTargetArch::GenericScalar:      return "generic_scalar";
     }
     return "unknown";
 }
 
 inline const char* incoherence_lut_storage_name(IncoherenceLutStorage storage) noexcept {
     switch (storage) {
-        case IncoherenceLutStorage::VgprWave32Lut:
-            return "VgprWave32Lut";
-        case IncoherenceLutStorage::Warp32PrmtLut:
-            return "Warp32PrmtLut";
-        case IncoherenceLutStorage::Avx512VpermbLut:
-            return "Avx512VpermbLut";
-        case IncoherenceLutStorage::ScalarTableFallback:
-            return "ScalarTableFallback";
+        case IncoherenceLutStorage::VgprWave32Lut:       return "VgprWave32Lut";
+        case IncoherenceLutStorage::Warp32PrmtLut:       return "Warp32PrmtLut";
+        case IncoherenceLutStorage::Avx512VpermbLut:     return "Avx512VpermbLut";
+        case IncoherenceLutStorage::ScalarTableFallback: return "ScalarTableFallback";
     }
     return "unknown";
 }
 
 inline const char* incoherence_status_name(IncoherenceStatus status) noexcept {
     switch (status) {
-        case IncoherenceStatus::Ok:
-            return "Ok";
-        case IncoherenceStatus::Fp8Rejected:
-            return "Fp8Rejected";
-        case IncoherenceStatus::InvalidBlockSize:
-            return "InvalidBlockSize";
-        case IncoherenceStatus::NonPowerOfTwoBlockSize:
-            return "NonPowerOfTwoBlockSize";
-        case IncoherenceStatus::UnsupportedBitWidth:
-            return "UnsupportedBitWidth";
-        case IncoherenceStatus::NaNDetected:
-            return "NaNDetected";
-        case IncoherenceStatus::InfDetected:
-            return "InfDetected";
-        case IncoherenceStatus::CorruptedBlock:
-            return "CorruptedBlock";
-        case IncoherenceStatus::InvalidInput:
-            return "InvalidInput";
+        case IncoherenceStatus::Ok:                     return "Ok";
+        case IncoherenceStatus::Fp8Rejected:            return "Fp8Rejected";
+        case IncoherenceStatus::InvalidBlockSize:       return "InvalidBlockSize";
+        case IncoherenceStatus::NonPowerOfTwoBlockSize: return "NonPowerOfTwoBlockSize";
+        case IncoherenceStatus::UnsupportedBitWidth:    return "UnsupportedBitWidth";
+        case IncoherenceStatus::NaNDetected:            return "NaNDetected";
+        case IncoherenceStatus::InfDetected:            return "InfDetected";
+        case IncoherenceStatus::CorruptedBlock:         return "CorruptedBlock";
+        case IncoherenceStatus::InvalidInput:           return "InvalidInput";
     }
     return "unknown";
 }
 
-// ---------------------------------------------------------------------------
-// Feature 1: IncoherenceBlockPlan & Hardware-Tailored Planner
-// ---------------------------------------------------------------------------
-
 struct IncoherencePlanRequest {
     IncoherenceTargetArch target_arch = IncoherenceTargetArch::Gfx1101Rdna3Wave32;
-    std::uint32_t block_size = 32u;  // Supported: 16, 32, 64
-    std::uint8_t bits = 3u;          // Supported: 2, 3, 4
+    std::uint32_t block_size = 32u;
+    std::uint8_t bits = 3u;
     IncoherenceQuantMode quant_mode = IncoherenceQuantMode::GaussianLloydMaxCodebook;
     IncoherenceNumericFormat requested_format = IncoherenceNumericFormat::AutoFromBits;
-    bool fp16_scale = true;          // 2-byte FP16 block scale (false => 4-byte FP32 scale)
+    bool fp16_scale = true;
     bool use_rademacher_signs = true;
     bool reject_on_fp8_env = true;
 };
@@ -411,7 +276,6 @@ struct IncoherenceBlockPlan {
     std::uint32_t lut_entries = 0u;
     std::uint32_t fwht_stages = 0u;
 
-    // Exact block memory layout & compression vs FP16 (2 bytes/weight)
     std::uint32_t payload_bytes = 0u;
     std::uint32_t scale_bytes = 0u;
     std::uint32_t total_block_bytes = 0u;
@@ -419,7 +283,6 @@ struct IncoherenceBlockPlan {
     double effective_bits_per_weight = 0.0;
     double compression_ratio_vs_fp16 = 0.0;
 
-    // Hardware register & LDS/shared-memory footprint
     std::uint32_t lanes_per_exec_unit = 1u;
     std::uint32_t vgpr_count = 0u;
     std::uint32_t zmm_register_count = 0u;
@@ -440,22 +303,17 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
     plan.use_rademacher_signs = req.use_rademacher_signs;
     plan.arch_name = incoherence_arch_name(req.target_arch);
 
-    // Hard invariant: strictly reject FP8 (both format enum and STRATA_KV_FP8 env violation).
     if (incoherence_is_fp8_format(req.requested_format) ||
         (req.reject_on_fp8_env && incoherence_fp8_env_requested())) {
         plan.status = IncoherenceStatus::Fp8Rejected;
         return plan;
     }
-
-    // Fail closed on out-of-range enum fields.
     if (!incoherence_is_valid_arch(req.target_arch) ||
         !incoherence_is_valid_quant_mode(req.quant_mode) ||
         !incoherence_is_valid_numeric_format(req.requested_format)) {
         plan.status = IncoherenceStatus::InvalidInput;
         return plan;
     }
-
-    // Validate block_size: must be power-of-two in {16, 32, 64}.
     if (req.block_size == 0u) {
         plan.status = IncoherenceStatus::InvalidBlockSize;
         return plan;
@@ -469,39 +327,20 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
         return plan;
     }
 
-    // Resolve and validate bit-width (2, 3, or 4 bits).
-    std::uint8_t resolved_bits = req.bits;
-    if (req.requested_format == IncoherenceNumericFormat::Int2Incoherence) {
-        if (req.bits != 2u) {
-            plan.status = IncoherenceStatus::UnsupportedBitWidth;
-            return plan;
-        }
-        resolved_bits = 2u;
-    } else if (req.requested_format == IncoherenceNumericFormat::Int3Incoherence) {
-        if (req.bits != 3u) {
-            plan.status = IncoherenceStatus::UnsupportedBitWidth;
-            return plan;
-        }
-        resolved_bits = 3u;
-    } else if (req.requested_format == IncoherenceNumericFormat::Int4Incoherence) {
-        if (req.bits != 4u) {
-            plan.status = IncoherenceStatus::UnsupportedBitWidth;
-            return plan;
-        }
-        resolved_bits = 4u;
-    }
-
-    if (resolved_bits != 2u && resolved_bits != 3u && resolved_bits != 4u) {
+    if ((req.requested_format == IncoherenceNumericFormat::Int2Incoherence && req.bits != 2u) ||
+        (req.requested_format == IncoherenceNumericFormat::Int3Incoherence && req.bits != 3u) ||
+        (req.requested_format == IncoherenceNumericFormat::Int4Incoherence && req.bits != 4u) ||
+        (req.bits != 2u && req.bits != 3u && req.bits != 4u)) {
         plan.status = IncoherenceStatus::UnsupportedBitWidth;
         return plan;
     }
 
+    const std::uint8_t resolved_bits = req.bits;
     plan.block_size = req.block_size;
     plan.bits = resolved_bits;
     plan.lut_entries = 1u << resolved_bits;
     plan.fwht_stages = incoherence_dequant_detail::log2_pow2(req.block_size);
 
-    // Exact block byte geometry and compression ratio vs FP16.
     plan.payload_bytes = static_cast<std::uint32_t>(
         incoherence_dequant_detail::packed_payload_bytes(req.block_size, resolved_bits));
     plan.scale_bytes = req.fp16_scale ? 2u : 4u;
@@ -512,66 +351,41 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
     plan.compression_ratio_vs_fp16 =
         static_cast<double>(plan.fp16_block_bytes) / static_cast<double>(plan.total_block_bytes);
 
-    // Target-specific LUT storage, ISA primitives, and register/LDS footprint.
-    // For block_size=64 on 32-lane SIMT GPUs, each lane holds 2 elements (register-tiled
-    // butterfly); for block_size=16 or 32, each lane holds 1 element. All LUTs stay in
-    // registers with 0 bytes of LDS/shared memory allocated.
     const std::uint32_t elems_per_gpu_lane = (req.block_size == 64u) ? 2u : 1u;
+    const std::uint32_t packed_regs = (plan.payload_bytes > 16u) ? 2u : 1u;
 
     switch (req.target_arch) {
-        case IncoherenceTargetArch::Gfx1101Rdna3Wave32: {
+        case IncoherenceTargetArch::Gfx1101Rdna3Wave32:
             plan.lut_storage = IncoherenceLutStorage::VgprWave32Lut;
-            plan.lanes_per_exec_unit = 32u;
-            // VGPR budget:
-            //   - 1 VGPR for packed quantized words (2 for 64-elem 4-bit)
-            //   - 1 VGPR holding lane-distributed 16-entry FP16/FP32 codebook LUT
-            //     (indexed via v_perm_b32 for byte packing + ds_bpermute_b32 lane lookup)
-            //   - elems_per_gpu_lane * 2 VGPRs for FWHT ping-pong butterfly state
-            //   - 2 VGPRs for scale + Rademacher sign mask / scratch
-            const std::uint32_t packed_vgprs = (plan.payload_bytes > 16u) ? 2u : 1u;
-            const std::uint32_t lut_vgprs = 1u;
-            const std::uint32_t fwht_vgprs = elems_per_gpu_lane * 2u;
-            const std::uint32_t scratch_vgprs = 2u;
-            plan.vgpr_count = packed_vgprs + lut_vgprs + fwht_vgprs + scratch_vgprs;
+            plan.lanes_per_exec_unit = sota_common::kRx7800XtWaveSize;
+            plan.vgpr_count = packed_regs + 1u + (elems_per_gpu_lane * 2u) + 2u;
             plan.zmm_register_count = 0u;
-            plan.lds_bytes = 0u;  // ds_bpermute uses LDS crossbar with 0 bytes LDS allocated
+            plan.lds_bytes = 0u;
             plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "v_perm_b32 + ds_bpermute_b32 (Wave32 VGPR LUT)";
             plan.isa_fwht_instruction = "v_add_f32/v_sub_f32 + DPP16/ds_bpermute_b32";
             break;
-        }
-        case IncoherenceTargetArch::Sm86AmpereWarp32: {
+        case IncoherenceTargetArch::Sm86AmpereWarp32:
             plan.lut_storage = IncoherenceLutStorage::Warp32PrmtLut;
-            plan.lanes_per_exec_unit = 32u;
-            // Register budget on sm_86 Warp32:
-            //   - packed words (1-2 regs), lane-distributed LUT (1 reg via __shfl_sync / prmt.b32),
-            //     FWHT butterfly state (elems_per_gpu_lane * 2), scale + sign scratch (2 regs)
-            const std::uint32_t packed_regs = (plan.payload_bytes > 16u) ? 2u : 1u;
+            plan.lanes_per_exec_unit = sota_common::kRtx3060WarpSize;
             plan.vgpr_count = packed_regs + 1u + (elems_per_gpu_lane * 2u) + 2u;
             plan.zmm_register_count = 0u;
-            plan.lds_bytes = 0u;  // Pure warp-register LUT; 0 bytes shared memory
+            plan.lds_bytes = 0u;
             plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "prmt.b32 + __shfl_sync (Warp32 register LUT)";
             plan.isa_fwht_instruction = "fma.rn.f32 + __shfl_xor_sync butterfly";
             break;
-        }
-        case IncoherenceTargetArch::Zen5Avx512Vbmi2: {
+        case IncoherenceTargetArch::Zen5Avx512Vbmi2:
             plan.lut_storage = IncoherenceLutStorage::Avx512VpermbLut;
-            plan.lanes_per_exec_unit = 16u;  // 16 FP32 lanes per 512-bit ZMM register
-            // ZMM register budget on Ryzen 7 9700X (32 architectural ZMM registers):
-            //   - 1 ZMM for 16-entry quantized LUT table (vpermb byte-permute / vpermps)
-            //   - zmm_vecs = block_size / 16 (1, 2, or 4 ZMMs) for active FP32 weights
-            //   - 2 ZMMs for FWHT butterfly shuffle/scratch + scale/sign broadcast
-            const std::uint32_t zmm_vecs = req.block_size / 16u;
+            plan.lanes_per_exec_unit = 16u;
             plan.vgpr_count = 0u;
-            plan.zmm_register_count = 1u + zmm_vecs + 2u;
+            plan.zmm_register_count = 1u + (req.block_size / 16u) + 2u;
             plan.lds_bytes = 0u;
             plan.zero_lds_lut = true;
             plan.isa_lut_instruction = "vpermb (AVX-512 VBMI2 ZMM byte-permute LUT)";
             plan.isa_fwht_instruction = "vaddps/vsubps + vpermd/vshuff32x4 FWHT";
             break;
-        }
-        case IncoherenceTargetArch::GenericScalar: {
+        case IncoherenceTargetArch::GenericScalar:
             plan.lut_storage = IncoherenceLutStorage::ScalarTableFallback;
             plan.lanes_per_exec_unit = 1u;
             plan.vgpr_count = 0u;
@@ -581,7 +395,6 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
             plan.isa_lut_instruction = "scalar_lut_index";
             plan.isa_fwht_instruction = "scalar_fwht_butterfly";
             break;
-        }
     }
 
     plan.lut_storage_name = incoherence_lut_storage_name(plan.lut_storage);
@@ -590,38 +403,18 @@ inline IncoherenceBlockPlan plan_incoherence_block_dequant(const IncoherencePlan
     return plan;
 }
 
-// ---------------------------------------------------------------------------
-// Feature 2: Exact Host-Verifiable FWHT-Rotated 2/3/4-bit Block Codec
-// ---------------------------------------------------------------------------
-
 // In-place orthonormal Fast Walsh-Hadamard Transform: y = (1 / sqrt(n)) * H_n * x.
-// Self-inverse: applying twice recovers x up to floating-point rounding.
 inline IncoherenceStatus fwht_orthonormal_inplace_f32(float* data, std::size_t n) noexcept {
-    if (data == nullptr || n == 0u) {
-        return IncoherenceStatus::InvalidBlockSize;
-    }
-    if (!incoherence_dequant_detail::is_power_of_two(n)) {
-        return IncoherenceStatus::NonPowerOfTwoBlockSize;
-    }
-    if (n > kIncoherenceMaxCodecBlockSize) {
-        return IncoherenceStatus::InvalidBlockSize;
-    }
+    if (data == nullptr || n == 0u) return IncoherenceStatus::InvalidBlockSize;
+    if (!incoherence_dequant_detail::is_power_of_two(n)) return IncoherenceStatus::NonPowerOfTwoBlockSize;
+    if (n > kIncoherenceMaxCodecBlockSize) return IncoherenceStatus::InvalidBlockSize;
     for (std::size_t i = 0u; i < n; ++i) {
-        if (std::isnan(data[i])) {
-            return IncoherenceStatus::NaNDetected;
-        }
-        if (std::isinf(data[i])) {
-            return IncoherenceStatus::InfDetected;
-        }
+        if (std::isnan(data[i])) return IncoherenceStatus::NaNDetected;
+        if (std::isinf(data[i])) return IncoherenceStatus::InfDetected;
     }
 
-    // Execute butterfly stages in double precision to prevent intermediate float32
-    // overflow/NaN when transforming large finite vectors, and validate finiteness
-    // atomically before writing back to data.
     std::array<double, kIncoherenceMaxCodecBlockSize> tmp{};
-    for (std::size_t i = 0u; i < n; ++i) {
-        tmp[i] = static_cast<double>(data[i]);
-    }
+    for (std::size_t i = 0u; i < n; ++i) tmp[i] = static_cast<double>(data[i]);
 
     for (std::size_t stride = 1u; stride < n; stride <<= 1u) {
         const std::size_t step = stride << 1u;
@@ -639,22 +432,16 @@ inline IncoherenceStatus fwht_orthonormal_inplace_f32(float* data, std::size_t n
     std::array<float, kIncoherenceMaxCodecBlockSize> out_f32{};
     for (std::size_t i = 0u; i < n; ++i) {
         const float val = static_cast<float>(tmp[i] * inv_sqrt_n);
-        if (std::isnan(val)) {
-            return IncoherenceStatus::NaNDetected;
-        }
-        if (std::isinf(val)) {
-            return IncoherenceStatus::InfDetected;
-        }
+        if (std::isnan(val)) return IncoherenceStatus::NaNDetected;
+        if (std::isinf(val)) return IncoherenceStatus::InfDetected;
         out_f32[i] = val;
     }
-    for (std::size_t i = 0u; i < n; ++i) {
-        data[i] = out_f32[i];
-    }
+    for (std::size_t i = 0u; i < n; ++i) data[i] = out_f32[i];
     return IncoherenceStatus::Ok;
 }
 
 struct IncoherenceCodecConfig {
-    std::uint8_t bits = 3u;  // Supported: 2, 3, 4
+    std::uint8_t bits = 3u;
     IncoherenceQuantMode quant_mode = IncoherenceQuantMode::GaussianLloydMaxCodebook;
     IncoherenceNumericFormat format = IncoherenceNumericFormat::AutoFromBits;
     bool use_rademacher_signs = true;
@@ -693,19 +480,16 @@ inline IncoherenceEncodedBlock encode_incoherence_block_f32(
     out.use_rademacher_signs = cfg.use_rademacher_signs;
     out.sign_seed = cfg.sign_seed;
 
-    // Hard FP8 rejection invariant.
     if (incoherence_is_fp8_format(cfg.format) ||
         (cfg.reject_on_fp8_env && incoherence_fp8_env_requested())) {
         out.status = IncoherenceStatus::Fp8Rejected;
         return out;
     }
-
     if (!incoherence_is_valid_quant_mode(cfg.quant_mode) ||
         !incoherence_is_valid_numeric_format(cfg.format)) {
         out.status = IncoherenceStatus::InvalidInput;
         return out;
     }
-
     if (weights == nullptr || count == 0u) {
         out.status = IncoherenceStatus::InvalidBlockSize;
         return out;
@@ -726,49 +510,31 @@ inline IncoherenceEncodedBlock encode_incoherence_block_f32(
         return out;
     }
 
-    // Validate finite inputs and compute energy / max-abs.
     std::vector<float> rotated(count);
     double sum_sq = 0.0;
     float max_abs_in = 0.0f;
     for (std::size_t i = 0u; i < count; ++i) {
         const float w = weights[i];
-        if (std::isnan(w)) {
-            out.status = IncoherenceStatus::NaNDetected;
-            return out;
-        }
-        if (std::isinf(w)) {
-            out.status = IncoherenceStatus::InfDetected;
-            return out;
-        }
-        const float signed_w = cfg.use_rademacher_signs
-                                   ? (w * incoherence_dequant_detail::rademacher_sign(cfg.sign_seed, i))
-                                   : w;
-        rotated[i] = signed_w;
+        if (std::isnan(w)) { out.status = IncoherenceStatus::NaNDetected; return out; }
+        if (std::isinf(w)) { out.status = IncoherenceStatus::InfDetected; return out; }
+        rotated[i] = cfg.use_rademacher_signs
+                         ? (w * incoherence_dequant_detail::rademacher_sign(cfg.sign_seed, i))
+                         : w;
         sum_sq += static_cast<double>(w) * static_cast<double>(w);
-        const float aw = std::fabs(w);
-        if (aw > max_abs_in) {
-            max_abs_in = aw;
-        }
+        max_abs_in = std::max(max_abs_in, std::fabs(w));
     }
 
     out.block_size = static_cast<std::uint32_t>(count);
-
-    // Zero-norm block fast path (no division by zero, exact zero reconstruction).
     if (max_abs_in <= kIncoherenceZeroNormEps || sum_sq <= 0.0) {
         out.scale = 0.0f;
         out.is_zero_block = true;
-        out.packed_codes.assign(
-            incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
+        out.packed_codes.assign(incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
         out.status = IncoherenceStatus::Ok;
         return out;
     }
 
-    // Apply orthonormal Walsh-Hadamard transform: y = H_n * D * x.
     const IncoherenceStatus fwht_st = fwht_orthonormal_inplace_f32(rotated.data(), count);
-    if (fwht_st != IncoherenceStatus::Ok) {
-        out.status = fwht_st;
-        return out;
-    }
+    if (fwht_st != IncoherenceStatus::Ok) { out.status = fwht_st; return out; }
 
     const bool use_gaussian = (cfg.quant_mode == IncoherenceQuantMode::GaussianLloydMaxCodebook);
     std::size_t lut_size = 0u;
@@ -778,30 +544,20 @@ inline IncoherenceEncodedBlock encode_incoherence_block_f32(
         return out;
     }
 
-    // Compute scale in rotated domain:
-    //   - GaussianLloydMaxCodebook: RMS scale = sqrt(mean(y^2))
-    //   - UniformSymmetric:         max-abs scale = max(|y_i|)
     float scale = 0.0f;
     if (use_gaussian) {
         double rot_sum_sq = 0.0;
-        for (std::size_t i = 0u; i < count; ++i) {
+        for (std::size_t i = 0u; i < count; ++i)
             rot_sum_sq += static_cast<double>(rotated[i]) * static_cast<double>(rotated[i]);
-        }
         scale = static_cast<float>(std::sqrt(rot_sum_sq / static_cast<double>(count)));
     } else {
-        for (std::size_t i = 0u; i < count; ++i) {
-            const float ay = std::fabs(rotated[i]);
-            if (ay > scale) {
-                scale = ay;
-            }
-        }
+        for (std::size_t i = 0u; i < count; ++i) scale = std::max(scale, std::fabs(rotated[i]));
     }
 
     if (!std::isfinite(scale) || scale <= kIncoherenceZeroNormEps) {
         out.scale = 0.0f;
         out.is_zero_block = true;
-        out.packed_codes.assign(
-            incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
+        out.packed_codes.assign(incoherence_dequant_detail::packed_payload_bytes(count, cfg.bits), 0u);
         out.status = IncoherenceStatus::Ok;
         return out;
     }
@@ -836,11 +592,7 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         out.status = IncoherenceStatus::Fp8Rejected;
         return out;
     }
-
-    if (encoded.status != IncoherenceStatus::Ok) {
-        out.status = encoded.status;
-        return out;
-    }
+    if (encoded.status != IncoherenceStatus::Ok) { out.status = encoded.status; return out; }
     if (!incoherence_is_valid_quant_mode(encoded.quant_mode)) {
         out.status = IncoherenceStatus::InvalidInput;
         return out;
@@ -853,35 +605,20 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         out.status = IncoherenceStatus::NonPowerOfTwoBlockSize;
         return out;
     }
-    if (encoded.block_size < 2u) {
-        out.status = IncoherenceStatus::InvalidBlockSize;
-        return out;
-    }
+    if (encoded.block_size < 2u) { out.status = IncoherenceStatus::InvalidBlockSize; return out; }
     if (encoded.bits != 2u && encoded.bits != 3u && encoded.bits != 4u) {
         out.status = IncoherenceStatus::UnsupportedBitWidth;
         return out;
     }
-    if (std::isnan(encoded.scale)) {
-        out.status = IncoherenceStatus::NaNDetected;
-        return out;
-    }
-    if (std::isinf(encoded.scale)) {
-        out.status = IncoherenceStatus::InfDetected;
-        return out;
-    }
-    if (encoded.scale < 0.0f) {
-        out.status = IncoherenceStatus::CorruptedBlock;
-        return out;
-    }
+    if (std::isnan(encoded.scale)) { out.status = IncoherenceStatus::NaNDetected; return out; }
+    if (std::isinf(encoded.scale)) { out.status = IncoherenceStatus::InfDetected; return out; }
+    if (encoded.scale < 0.0f) { out.status = IncoherenceStatus::CorruptedBlock; return out; }
 
     const std::size_t n = encoded.block_size;
-    const std::size_t expected_bytes =
-        incoherence_dequant_detail::packed_payload_bytes(n, encoded.bits);
-    if (encoded.packed_codes.size() != expected_bytes) {
+    if (encoded.packed_codes.size() != incoherence_dequant_detail::packed_payload_bytes(n, encoded.bits)) {
         out.status = IncoherenceStatus::CorruptedBlock;
         return out;
     }
-
     if (encoded.is_zero_block || encoded.scale <= kIncoherenceZeroNormEps) {
         out.weights.assign(n, 0.0f);
         out.status = IncoherenceStatus::Ok;
@@ -894,8 +631,7 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         return out;
     }
 
-    const bool use_gaussian =
-        (encoded.quant_mode == IncoherenceQuantMode::GaussianLloydMaxCodebook);
+    const bool use_gaussian = (encoded.quant_mode == IncoherenceQuantMode::GaussianLloydMaxCodebook);
     std::size_t lut_size = 0u;
     const float* lut = incoherence_dequant_detail::select_lut(encoded.bits, use_gaussian, lut_size);
     if (lut == nullptr || lut_size == 0u) {
@@ -903,7 +639,6 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         return out;
     }
 
-    // LUT dequantization in rotated domain.
     out.weights.resize(n);
     for (std::size_t i = 0u; i < n; ++i) {
         const std::size_t idx = codes[i];
@@ -915,15 +650,12 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
         out.weights[i] = lut[idx] * encoded.scale;
     }
 
-    // Inverse orthonormal Walsh-Hadamard transform: H_n^-1 = H_n.
     const IncoherenceStatus fwht_st = fwht_orthonormal_inplace_f32(out.weights.data(), n);
     if (fwht_st != IncoherenceStatus::Ok) {
         out.weights.clear();
         out.status = fwht_st;
         return out;
     }
-
-    // Inverse Rademacher diagonal sign-flip: D^-1 = D.
     if (encoded.use_rademacher_signs) {
         for (std::size_t i = 0u; i < n; ++i) {
             out.weights[i] *= incoherence_dequant_detail::rademacher_sign(encoded.sign_seed, i);
@@ -934,12 +666,6 @@ inline IncoherenceDecodedBlock decode_incoherence_block_f32(
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Unrotated Baseline Quantizer & MSE Evaluation Helper
-// ---------------------------------------------------------------------------
-
-// Unrotated block quantizer (same bit-width and codebook/uniform LUT, without FWHT/RHT)
-// for direct apples-to-apples MSE benchmarking against incoherence-rotated quantization.
 inline IncoherenceDecodedBlock quantize_unrotated_block_f32(
     const float* weights,
     std::size_t count,
@@ -967,21 +693,11 @@ inline IncoherenceDecodedBlock quantize_unrotated_block_f32(
     double sum_sq = 0.0;
     float max_abs = 0.0f;
     for (std::size_t i = 0u; i < count; ++i) {
-        if (std::isnan(weights[i])) {
-            out.status = IncoherenceStatus::NaNDetected;
-            return out;
-        }
-        if (std::isinf(weights[i])) {
-            out.status = IncoherenceStatus::InfDetected;
-            return out;
-        }
-        const float aw = std::fabs(weights[i]);
-        if (aw > max_abs) {
-            max_abs = aw;
-        }
+        if (std::isnan(weights[i])) { out.status = IncoherenceStatus::NaNDetected; return out; }
+        if (std::isinf(weights[i])) { out.status = IncoherenceStatus::InfDetected; return out; }
+        max_abs = std::max(max_abs, std::fabs(weights[i]));
         sum_sq += static_cast<double>(weights[i]) * static_cast<double>(weights[i]);
     }
-
     if (max_abs <= kIncoherenceZeroNormEps || sum_sq <= 0.0) {
         out.weights.assign(count, 0.0f);
         out.status = IncoherenceStatus::Ok;
@@ -999,15 +715,13 @@ inline IncoherenceDecodedBlock quantize_unrotated_block_f32(
         out.status = IncoherenceStatus::Ok;
         return out;
     }
+
     const float inv_scale = 1.0f / scale;
     const bool use_inv_scale = std::isnormal(inv_scale);
-
     out.weights.resize(count);
     for (std::size_t i = 0u; i < count; ++i) {
         const float norm_w = use_inv_scale ? (weights[i] * inv_scale) : (weights[i] / scale);
-        const std::uint8_t idx =
-            incoherence_dequant_detail::nearest_code_index(norm_w, lut, lut_size);
-        const float deq = lut[idx] * scale;
+        const float deq = lut[incoherence_dequant_detail::nearest_code_index(norm_w, lut, lut_size)] * scale;
         if (!std::isfinite(deq)) {
             out.weights.clear();
             out.status = IncoherenceStatus::InfDetected;

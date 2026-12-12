@@ -34,6 +34,20 @@
 //     `kDraftlessSpec*` names (zero ODR collisions in `strata::core`).
 #pragma once
 
+#ifndef STRATA_KV_FP8
+#define STRATA_KV_FP8 0
+#endif
+static_assert(STRATA_KV_FP8 == 0,
+              "DraftlessSpec invariant violated: STRATA_KV_FP8 must be 0.");
+
+#ifndef STRATA_HC_Q8
+#define STRATA_HC_Q8 0
+#endif
+static_assert(STRATA_HC_Q8 == 0,
+              "DraftlessSpec invariant violated: STRATA_HC_Q8 must be 0.");
+
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -48,24 +62,14 @@
 #include <utility>
 #include <vector>
 
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "DraftlessSpec invariant violated: STRATA_KV_FP8 must be 0.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "DraftlessSpec invariant violated: STRATA_HC_Q8 must be 0.");
-
 namespace strata::core {
 
 // Environment variable names.
 inline constexpr const char* kDraftlessSpecEnvVar = "STRATA_DRAFTLESS_UNIVERSAL_SPEC";
 inline constexpr const char* kDraftlessSpecKvFp8EnvVar = "STRATA_KV_FP8";
 inline constexpr const char* kDraftlessSpecHcQ8EnvVar = "STRATA_HC_Q8";
+inline constexpr const char* kDraftlessSpecAllowSsdSpillEnvVar = "STRATA_ALLOW_SSD_KV_SPILL";
+inline constexpr const char* kDraftlessSpecZeroSsdPassEnvVar = "STRATA_ZERO_SSD_PASS";
 
 // Architectural & safety constants.
 inline constexpr bool kDraftlessSpecZeroSsdPass = true;
@@ -92,6 +96,14 @@ inline bool env_zero_or_unset(const char* name) noexcept {
         return true;
     }
     return v[0] == '0' && v[1] == '\0';
+}
+
+inline bool env_one_or_unset(const char* name) noexcept {
+    const char* v = opt::detail::read_env_cstr(name);
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return v[0] == '1' && v[1] == '\0';
 }
 
 inline double clamp_unit(double v) noexcept {
@@ -159,8 +171,15 @@ inline bool draftless_spec_hc_q8_forbidden_ok() noexcept {
     return draftless_spec_detail::env_zero_or_unset(kDraftlessSpecHcQ8EnvVar);
 }
 
+inline bool draftless_spec_zero_ssd_policy_ok() noexcept {
+    return draftless_spec_detail::env_zero_or_unset(kDraftlessSpecAllowSsdSpillEnvVar) &&
+           draftless_spec_detail::env_one_or_unset(kDraftlessSpecZeroSsdPassEnvVar);
+}
+
 inline bool draftless_spec_policy_guards_ok() noexcept {
-    return draftless_spec_kv_fp8_forbidden_ok() && draftless_spec_hc_q8_forbidden_ok();
+    return draftless_spec_kv_fp8_forbidden_ok() &&
+           draftless_spec_hc_q8_forbidden_ok() &&
+           draftless_spec_zero_ssd_policy_ok();
 }
 
 enum class DraftlessSpecStatus : std::uint8_t {
@@ -288,6 +307,11 @@ struct DraftlessSpecConfig {
     bool allow_ssd_spill = false;
 
     bool is_valid() const noexcept {
+        if (backend != DraftlessSpecBackend::Rx7800XtGfx1101Wave32 &&
+            backend != DraftlessSpecBackend::Rtx3060Sm86Warp32 &&
+            backend != DraftlessSpecBackend::GenericWave32) {
+            return false;
+        }
         if (max_tree_nodes == 0u || max_tree_nodes > kDraftlessSpecMaxTreeNodes) {
             return false;
         }
@@ -524,10 +548,6 @@ public:
             if (local_end + 1u >= history_.size()) {
                 continue;
             }
-            // Avoid matching the exact tail when extra_suffix is empty.
-            if (extra_suffix.empty() && local_end + 1u == history_.size()) {
-                continue;
-            }
 
             // Verify seed pair and extend backwards to compute longest suffix match length.
             std::size_t match_len = 0u;
@@ -548,9 +568,6 @@ public:
 
             const std::size_t avail = history_.size() - (local_end + 1u);
             const std::size_t take = std::min<std::size_t>(avail, max_continuation_len);
-            if (take == 0u) {
-                continue;
-            }
 
             RawMatch m;
             m.local_end_idx = local_end;
@@ -856,8 +873,9 @@ public:
         state_ = DraftlessSpecAdaptiveState{};
         state_.mode = DraftlessSpecControllerMode::Active;
         state_.ema_acceptance_rate = 0.5;
-        state_.current_draft_len =
-            std::clamp(cfg_.initial_draft_len, cfg_.min_draft_len, cfg_.max_draft_len);
+        const std::size_t hi = cfg_.max_draft_len;
+        const std::size_t lo = std::min<std::size_t>(cfg_.min_draft_len, hi);
+        state_.current_draft_len = std::clamp(cfg_.initial_draft_len, lo, hi);
         state_.consecutive_low_steps = 0u;
         state_.steps_since_last_probe = 0u;
     }
@@ -894,6 +912,9 @@ public:
     }
 
     void update(const DraftlessSpecVerifyFeedback& fb) {
+        if (!cfg_.is_valid()) {
+            return;
+        }
         ++state_.total_updates;
 
         // If this step was a grammar-only fast-forward during bypass, do not perturb
@@ -919,10 +940,10 @@ public:
                 state_.mode = DraftlessSpecControllerMode::Active;
                 state_.consecutive_low_steps = 0u;
                 state_.steps_since_last_probe = 0u;
+                const std::size_t lo = std::min<std::size_t>(
+                    std::max<std::size_t>(cfg_.min_draft_len, 1u), cfg_.max_draft_len);
                 state_.current_draft_len = std::clamp<std::size_t>(
-                    std::max<std::size_t>(cfg_.probe_draft_len, 2u),
-                    std::max<std::size_t>(cfg_.min_draft_len, 1u),
-                    cfg_.max_draft_len);
+                    std::max<std::size_t>(cfg_.probe_draft_len, 2u), lo, cfg_.max_draft_len);
                 ++state_.total_probe_recoveries;
             } else {
                 // Probe failed: return immediately to 0-overhead bypass.
@@ -936,12 +957,15 @@ public:
         // Active mode adaptation.
         if (state_.ema_acceptance_rate >= cfg_.scale_up_threshold) {
             state_.consecutive_low_steps = 0u;
-            const std::size_t next_len = state_.current_draft_len + cfg_.scale_up_step;
-            state_.current_draft_len = std::min<std::size_t>(next_len, cfg_.max_draft_len);
+            const std::size_t headroom = (cfg_.max_draft_len > state_.current_draft_len)
+                                             ? (cfg_.max_draft_len - state_.current_draft_len)
+                                             : 0u;
+            state_.current_draft_len += std::min<std::size_t>(cfg_.scale_up_step, headroom);
         } else if (state_.ema_acceptance_rate < cfg_.scale_down_threshold) {
             ++state_.consecutive_low_steps;
             if (state_.current_draft_len > cfg_.scale_down_step) {
-                state_.current_draft_len -= cfg_.scale_down_step;
+                state_.current_draft_len = std::max<std::size_t>(
+                    cfg_.min_draft_len, state_.current_draft_len - cfg_.scale_down_step);
             } else {
                 state_.current_draft_len = cfg_.min_draft_len;
             }
@@ -1014,7 +1038,8 @@ public:
         ++stats_.total_propose_calls;
 
         // Hard safety invariant checks (compile-time + runtime).
-        if (cfg_.allow_ssd_spill) {
+        if (cfg_.allow_ssd_spill || !draftless_spec_zero_ssd_policy_ok()) {
+            tree.zero_ssd_pass_verified = false;
             tree.status = DraftlessSpecStatus::ForbiddenSsdSpill;
             return tree;
         }
@@ -1122,9 +1147,11 @@ public:
             std::stable_sort(fused.begin(),
                              fused.end(),
                              [](const DraftlessSpecCandidateChain& a,
-                                const DraftlessSpecCandidateChain& b) {
-                                 if (a.priority_score != b.priority_score) {
-                                     return a.priority_score > b.priority_score;
+                                const DraftlessSpecCandidateChain& b) noexcept {
+                                 const double sa = std::isfinite(a.priority_score) ? a.priority_score : -1.0;
+                                 const double sb = std::isfinite(b.priority_score) ? b.priority_score : -1.0;
+                                 if (sa != sb) {
+                                     return sa > sb;
                                  }
                                  return static_cast<std::uint8_t>(a.source) <
                                         static_cast<std::uint8_t>(b.source);
@@ -1366,3 +1393,5 @@ private:
 };
 
 }  // namespace strata::core
+
+#endif  // !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)

@@ -1,27 +1,8 @@
 #pragma once
-// engine/include/strata/core/sink_softcap_attention_planner.hpp
-//
-// Pack 23 Lane 3 (Track B: SOTA Import):
-// Sink-Aware Attention & Fast RDNA 3 Wave32 Minimax Logit Softcap Planner.
-//
-// Cherry-picked techniques:
-//   - Gemma 2/3/4 & Grok-1 / vLLM Attention Logit Soft-Capping:
-//       l' = cap * tanh(l / cap) with strict -inf causal/padding mask preservation.
-//   - StreamingLLM / FlashAttention-3 / GPT-OSS Virtual Attention Sink:
-//       Adds a virtual sink logit s_0 directly into the softmax denominator
-//       (Z = sum_i exp(l'_i - m) + exp(s_0 - m)) without allocating a dummy KV slot,
-//       absorbing excess attention mass so sum(probs) = 1 - p_sink <= 1.0.
-//   - AMD RDNA 3 (gfx1101) Wave32 / AITER Fast Rational Minimax Tanh:
-//       [13/6] odd rational minimax Padé approximant in x^2 (9 FMAs + 1 reciprocal),
-//       avoiding slow GPU transcendental v_exp_f32 stalls in Wave32 attention inner loops,
-//       accurate to < 1e-5 (empirically < 1e-6 in float32) across all finite x and
-//       clamping smoothly to +/-1.0f for |x| >= 9.0f.
-//
-// Design invariants:
-//   - Header-only C++20 in namespace strata::core (helper namespace sink_softcap_detail).
-//   - Dynamic env toggle STRATA_SINK_SOFTCAP_ATTN (default OFF; NEVER static-cached).
-//   - Full NaN / +Inf / -Inf / empty / nullptr / all-neg-inf / zero-cap safety.
+// Sink-Aware Attention & Fast RDNA 3 Wave32 [13/6] Rational Minimax Logit Softcap Planner.
+// Dynamic env toggle STRATA_SINK_SOFTCAP_ATTN (default OFF, never cached).
 
+#include "sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -34,23 +15,18 @@ namespace strata::core {
 
 inline constexpr const char* kEnvSinkSoftcapAttn = "STRATA_SINK_SOFTCAP_ATTN";
 
-// Standard SOTA softcap & Wave32 constants.
 inline constexpr float kGemmaAttnLogitSoftcap = 50.0f;
 inline constexpr float kGemmaFinalLogitSoftcap = 30.0f;
 inline constexpr float kGrokAttnLogitSoftcap = 30.0f;
 inline constexpr float kWave32TanhClampThreshold = 9.0f;
 
-// Dynamic env toggle: reads STRATA_SINK_SOFTCAP_ATTN on every call (NEVER static-cached).
-// Default OFF; ONLY exact "1" enables.
 inline bool sink_softcap_attn_enabled() noexcept {
     return env_flag_enabled(kEnvSinkSoftcapAttn);
 }
 
 namespace sink_softcap_detail {
 
-// [13/6] odd rational minimax approximant for tanh(x) on [-9, 9]:
-//   tanh(x) ~= x * P(x^2) / Q(x^2)
-// Evaluates with 9 FMA ops and 1 division/reciprocal (no transcendental exp).
+// [13/6] odd rational minimax approximant for tanh(x) on [-9, 9] (9 FMAs + 1 div).
 inline constexpr float kAlpha13 = -2.76076847742355e-16f;
 inline constexpr float kAlpha11 =  2.00018790482477e-13f;
 inline constexpr float kAlpha9  = -8.60467152213735e-11f;
@@ -64,131 +40,57 @@ inline constexpr float kBeta4   =  1.18534705686654e-04f;
 inline constexpr float kBeta2   =  2.26843463243900e-03f;
 inline constexpr float kBeta0   =  4.89352518554385e-03f;
 
-inline bool is_neg_inf(float x) noexcept {
-    return std::isinf(x) && x < 0.0f;
-}
-
-inline bool is_pos_inf(float x) noexcept {
-    return std::isinf(x) && x > 0.0f;
-}
-
-inline bool is_valid_softcap(float cap) noexcept {
-    return std::isfinite(cap) && cap > 0.0f;
-}
+inline bool is_neg_inf(float x) noexcept { return std::isinf(x) && x < 0.0f; }
+inline bool is_pos_inf(float x) noexcept { return std::isinf(x) && x > 0.0f; }
+inline bool is_valid_softcap(float cap) noexcept { return std::isfinite(cap) && cap > 0.0f; }
 
 inline float eval_minimax_tanh_core(float x) noexcept {
     const float x2 = x * x;
-
-    // Horner evaluation of P(x^2)
-    float p = kAlpha13;
-    p = std::fma(p, x2, kAlpha11);
+    float p = std::fma(kAlpha13, x2, kAlpha11);
     p = std::fma(p, x2, kAlpha9);
     p = std::fma(p, x2, kAlpha7);
     p = std::fma(p, x2, kAlpha5);
     p = std::fma(p, x2, kAlpha3);
     p = std::fma(p, x2, kAlpha1);
 
-    // Horner evaluation of Q(x^2)
-    float q = kBeta6;
-    q = std::fma(q, x2, kBeta4);
+    float q = std::fma(kBeta6, x2, kBeta4);
     q = std::fma(q, x2, kBeta2);
     q = std::fma(q, x2, kBeta0);
 
-    const float res = (x * p) / q;
-    if (res > 1.0f) {
-        return 1.0f;
-    }
-    if (res < -1.0f) {
-        return -1.0f;
-    }
-    return res;
+    return std::clamp((x * p) / q, -1.0f, 1.0f);
 }
 
 inline void zero_fill(float* out, std::size_t n) noexcept {
-    if (out == nullptr) {
-        return;
-    }
-    for (std::size_t i = 0u; i < n; ++i) {
-        out[i] = 0.0f;
-    }
+    if (out == nullptr) return;
+    for (std::size_t i = 0u; i < n; ++i) out[i] = 0.0f;
 }
 
 }  // namespace sink_softcap_detail
 
-// Fast RDNA 3 Wave32 rational minimax Padé tanh approximation.
-// - Accurate to < 1e-5 (empirically < 1e-6 in float32) across all finite x.
-// - Smoothly clamps to +1.0f for x >= 9.0f and -1.0f for x <= -9.0f (including +/-inf).
-// - NaN-safe (propagates NaN without triggering UB or false clamping).
-// - Preserves odd symmetry and signed zero.
 inline float fast_wave32_tanh(float x) noexcept {
-    if (std::isnan(x)) {
-        return x;
-    }
-    if (x >= kWave32TanhClampThreshold) {
-        return 1.0f;
-    }
-    if (x <= -kWave32TanhClampThreshold) {
-        return -1.0f;
-    }
+    if (std::isnan(x)) return x;
+    if (x >= kWave32TanhClampThreshold) return 1.0f;
+    if (x <= -kWave32TanhClampThreshold) return -1.0f;
     return sink_softcap_detail::eval_minimax_tanh_core(x);
 }
 
-// Applies Gemma 2/3/4 / Grok / vLLM attention logit soft-capping in place:
-//   logits[i] = cap * tanh(logits[i] / cap)
-// Safety invariants:
-// - No-op when logits == nullptr, n == 0, cap <= 0.0f, or !std::isfinite(cap).
-// - Preserves -inf masked positions verbatim (never collapses causal/padding masks to -cap).
-// - Maps +inf to +cap (bounded within [-cap, +cap]).
-// - Preserves NaN entries without crashing.
 inline void apply_logit_softcap_inplace(float* logits,
                                         std::size_t n,
                                         float cap,
                                         bool use_fast_tanh = true) noexcept {
-    if (logits == nullptr || n == 0u || !sink_softcap_detail::is_valid_softcap(cap)) {
-        return;
-    }
+    if (logits == nullptr || n == 0u || !sink_softcap_detail::is_valid_softcap(cap)) return;
     const float inv_cap = 1.0f / cap;
     const bool use_inv_cap = std::isnormal(inv_cap);
     for (std::size_t i = 0u; i < n; ++i) {
         const float x = logits[i];
-        if (std::isnan(x) || sink_softcap_detail::is_neg_inf(x)) {
-            continue;
-        }
-        if (sink_softcap_detail::is_pos_inf(x)) {
-            logits[i] = cap;
-            continue;
-        }
+        if (std::isnan(x) || sink_softcap_detail::is_neg_inf(x)) continue;
+        if (sink_softcap_detail::is_pos_inf(x)) { logits[i] = cap; continue; }
         const float scaled = use_inv_cap ? (x * inv_cap) : (x / cap);
         const float t = use_fast_tanh ? fast_wave32_tanh(scaled) : std::tanh(scaled);
-        const float capped = cap * t;
-        logits[i] = std::clamp(capped, -cap, cap);
+        logits[i] = std::clamp(cap * t, -cap, cap);
     }
 }
 
-// Computes StreamingLLM / FlashAttention-3 / GPT-OSS virtual-sink-aware softmax in float32,
-// optionally fusing Gemma/Grok logit soft-capping on the key-query logits.
-//
-// Parameters:
-//   logits             - input raw attention logits of length n (may contain -inf masks).
-//   n                  - number of sequence positions.
-//   virtual_sink_logit - optional virtual sink scalar s_0 added to the softmax denominator
-//                        without occupying a KV slot. Pass -infinity to disable the sink.
-//   softcap            - optional logit softcap (> 0 enables cap * tanh(x / cap) on logits;
-//                        <= 0 or non-finite disables softcap).
-//   out_probs          - output probability buffer of length n; satisfies
-//                        sum(out_probs) = 1.0 - p_sink <= 1.0.
-//   use_fast_tanh      - true uses fast_wave32_tanh; false uses std::tanh.
-//
-// Returns:
-//   Exact virtual sink probability mass p_sink in [0.0f, 1.0f].
-//
-// Edge-case guarantees:
-//   - Any NaN in logits or virtual_sink_logit -> zero-fills out_probs and returns 0.0f.
-//   - Empty input (n == 0): returns 1.0f if virtual_sink_logit is finite or +inf, else 0.0f.
-//   - Null pointers when n > 0: zero-fills out_probs (if non-null) and returns 0.0f.
-//   - All logits -inf and sink -inf -> zero-fills out_probs and returns 0.0f (zero NaN).
-//   - All logits -inf and sink finite/+inf -> zero-fills out_probs and returns 1.0f.
-//   - +inf logits (when softcap disabled) or +inf sink -> uniform mass across all +inf items.
 inline float sink_aware_softmax_f32(const float* logits,
                                     std::size_t n,
                                     float virtual_sink_logit,
@@ -199,14 +101,7 @@ inline float sink_aware_softmax_f32(const float* logits,
         sink_softcap_detail::zero_fill(out_probs, n);
         return 0.0f;
     }
-
-    if (n == 0u) {
-        if (sink_softcap_detail::is_neg_inf(virtual_sink_logit)) {
-            return 0.0f;
-        }
-        return 1.0f;
-    }
-
+    if (n == 0u) return sink_softcap_detail::is_neg_inf(virtual_sink_logit) ? 0.0f : 1.0f;
     if (logits == nullptr || out_probs == nullptr) {
         sink_softcap_detail::zero_fill(out_probs, n);
         return 0.0f;
@@ -217,23 +112,17 @@ inline float sink_aware_softmax_f32(const float* logits,
     const bool use_inv_cap = apply_cap && std::isnormal(inv_cap);
 
     auto effective_logit = [&](float raw) noexcept -> float {
-        if (!apply_cap || sink_softcap_detail::is_neg_inf(raw)) {
-            return raw;
-        }
-        if (sink_softcap_detail::is_pos_inf(raw)) {
-            return softcap;
-        }
+        if (!apply_cap || sink_softcap_detail::is_neg_inf(raw)) return raw;
+        if (sink_softcap_detail::is_pos_inf(raw)) return softcap;
         const float scaled = use_inv_cap ? (raw * inv_cap) : (raw / softcap);
         const float t = use_fast_tanh ? fast_wave32_tanh(scaled) : std::tanh(scaled);
         return std::clamp(softcap * t, -softcap, softcap);
     };
 
-    // Pass 1: NaN guard, +inf tie detection, and max-logit reduction.
     std::size_t pos_inf_count = sink_softcap_detail::is_pos_inf(virtual_sink_logit) ? 1u : 0u;
-    float max_val = -std::numeric_limits<float>::infinity();
-    if (std::isfinite(virtual_sink_logit)) {
-        max_val = virtual_sink_logit;
-    }
+    float max_val = std::isfinite(virtual_sink_logit)
+                        ? virtual_sink_logit
+                        : -std::numeric_limits<float>::infinity();
 
     for (std::size_t i = 0u; i < n; ++i) {
         const float raw = logits[i];
@@ -242,30 +131,22 @@ inline float sink_aware_softmax_f32(const float* logits,
             return 0.0f;
         }
         const float eff = effective_logit(raw);
-        if (sink_softcap_detail::is_pos_inf(eff)) {
-            ++pos_inf_count;
-        } else if (std::isfinite(eff) && eff > max_val) {
-            max_val = eff;
-        }
+        if (sink_softcap_detail::is_pos_inf(eff)) ++pos_inf_count;
+        else if (std::isfinite(eff) && eff > max_val) max_val = eff;
     }
 
-    // Handle +inf limit semantics (exact uniform distribution across all +inf items).
     if (pos_inf_count > 0u) {
         const float share = 1.0f / static_cast<float>(pos_inf_count);
         for (std::size_t i = 0u; i < n; ++i) {
-            const float eff = effective_logit(logits[i]);
-            out_probs[i] = sink_softcap_detail::is_pos_inf(eff) ? share : 0.0f;
+            out_probs[i] = sink_softcap_detail::is_pos_inf(effective_logit(logits[i])) ? share : 0.0f;
         }
         return sink_softcap_detail::is_pos_inf(virtual_sink_logit) ? share : 0.0f;
     }
-
-    // Handle all -inf (both all logits and virtual sink are -inf).
     if (sink_softcap_detail::is_neg_inf(max_val)) {
         sink_softcap_detail::zero_fill(out_probs, n);
         return 0.0f;
     }
 
-    // Pass 2: Numerically stable exp(eff - max_val) in double precision for tight sum conservation.
     const double max_d = static_cast<double>(max_val);
     double sum_exp = 0.0;
     for (std::size_t i = 0u; i < n; ++i) {
@@ -283,7 +164,6 @@ inline float sink_aware_softmax_f32(const float* logits,
                               ? 0.0
                               : std::exp(static_cast<double>(virtual_sink_logit) - max_d);
     const double denom = sum_exp + sink_w;
-
     if (!(denom > 0.0) || !std::isfinite(denom)) {
         sink_softcap_detail::zero_fill(out_probs, n);
         return 0.0f;
@@ -291,17 +171,16 @@ inline float sink_aware_softmax_f32(const float* logits,
 
     const double inv_denom = 1.0 / denom;
     for (std::size_t i = 0u; i < n; ++i) {
-        if (out_probs[i] != 0.0f) {
+        if (out_probs[i] != 0.0f)
             out_probs[i] = static_cast<float>(static_cast<double>(out_probs[i]) * inv_denom);
-        }
     }
     return static_cast<float>(sink_w * inv_denom);
 }
 
 enum class SinkSoftcapArch : std::uint8_t {
-    Gfx1101Rdna3Wave32 = 0,  // AMD RX 7800 XT (RDNA 3, Wave32, 9-FMA rational minimax tanh)
-    Sm86AmpereWarp32 = 1,    // NVIDIA RTX 3060 (Ampere, Warp32)
-    GenericHostScalar = 2    // Portable CPU fallback
+    Gfx1101Rdna3Wave32 = 0,
+    Sm86AmpereWarp32 = 1,
+    GenericHostScalar = 2
 };
 
 inline constexpr bool is_valid_sink_softcap_arch(SinkSoftcapArch arch) noexcept {
@@ -312,8 +191,8 @@ inline constexpr bool is_valid_sink_softcap_arch(SinkSoftcapArch arch) noexcept 
 
 struct SinkSoftcapAttentionConfig {
     SinkSoftcapArch arch = SinkSoftcapArch::Gfx1101Rdna3Wave32;
-    float attn_logit_softcap = 0.0f;  // <= 0 disables softcap (e.g. 50.0f for Gemma 2/3/4)
-    float virtual_sink_logit = -std::numeric_limits<float>::infinity();  // -inf disables sink
+    float attn_logit_softcap = 0.0f;
+    float virtual_sink_logit = -std::numeric_limits<float>::infinity();
     std::uint32_t seq_len = 0u;
     bool prefer_fast_wave32_tanh = true;
 
@@ -327,11 +206,9 @@ struct SinkSoftcapAttentionConfig {
         std::uint32_t seq_len_tokens,
         float sink_logit = -std::numeric_limits<float>::infinity()) noexcept {
         SinkSoftcapAttentionConfig cfg{};
-        cfg.arch = SinkSoftcapArch::Gfx1101Rdna3Wave32;
         cfg.attn_logit_softcap = kGemmaAttnLogitSoftcap;
         cfg.virtual_sink_logit = sink_logit;
         cfg.seq_len = seq_len_tokens;
-        cfg.prefer_fast_wave32_tanh = true;
         return cfg;
     }
 
@@ -340,11 +217,9 @@ struct SinkSoftcapAttentionConfig {
         float sink_logit,
         float softcap = 0.0f) noexcept {
         SinkSoftcapAttentionConfig cfg{};
-        cfg.arch = SinkSoftcapArch::Gfx1101Rdna3Wave32;
         cfg.attn_logit_softcap = softcap;
         cfg.virtual_sink_logit = sink_logit;
         cfg.seq_len = seq_len_tokens;
-        cfg.prefer_fast_wave32_tanh = true;
         return cfg;
     }
 };
@@ -356,47 +231,35 @@ struct SinkSoftcapAttentionPlan {
     bool use_fast_wave32_tanh = false;
     float effective_softcap = 0.0f;
     float effective_sink_logit = -std::numeric_limits<float>::infinity();
-    std::uint32_t wave_width = 32u;
+    std::uint32_t wave_width = sota_common::kRx7800XtWaveSize;
     std::uint32_t estimated_transcendental_ops_avoided = 0u;
 };
 
-// Plans a fused sink-aware + softcap attention execution strategy based on config
-// and the dynamic STRATA_SINK_SOFTCAP_ATTN environment toggle.
 inline SinkSoftcapAttentionPlan plan_sink_softcap_attention(
     const SinkSoftcapAttentionConfig& cfg) noexcept {
     SinkSoftcapAttentionPlan plan{};
     plan.env_enabled = sink_softcap_attn_enabled();
 
-    // Fail closed on out-of-range architecture enum values.
     if (!is_valid_sink_softcap_arch(cfg.arch)) {
         plan.wave_width = 1u;
         return plan;
     }
 
     switch (cfg.arch) {
-        case SinkSoftcapArch::Gfx1101Rdna3Wave32:
-        case SinkSoftcapArch::Sm86AmpereWarp32:
-            plan.wave_width = 32u;
-            break;
-        case SinkSoftcapArch::GenericHostScalar:
-            plan.wave_width = 1u;
-            break;
+        case SinkSoftcapArch::Gfx1101Rdna3Wave32: plan.wave_width = sota_common::kRx7800XtWaveSize; break;
+        case SinkSoftcapArch::Sm86AmpereWarp32:   plan.wave_width = sota_common::kRtx3060WarpSize; break;
+        case SinkSoftcapArch::GenericHostScalar:  plan.wave_width = 1u; break;
     }
 
     plan.softcap_active = sink_softcap_detail::is_valid_softcap(cfg.attn_logit_softcap);
     plan.effective_softcap = plan.softcap_active ? cfg.attn_logit_softcap : 0.0f;
-
     plan.virtual_sink_active =
         !std::isnan(cfg.virtual_sink_logit) && !sink_softcap_detail::is_neg_inf(cfg.virtual_sink_logit);
     plan.effective_sink_logit =
         plan.virtual_sink_active ? cfg.virtual_sink_logit : -std::numeric_limits<float>::infinity();
-
     plan.use_fast_wave32_tanh =
         plan.env_enabled && plan.softcap_active && cfg.prefer_fast_wave32_tanh;
 
-    // Exact std::tanh(x) typically compiles to 2 transcendental exp ops (or exp + rcp) per logit.
-    // Replacing with the 9-FMA rational minimax approximant avoids 2 transcendental ops per logit.
-    // Saturate to UINT32_MAX to prevent unsigned wraparound for huge seq_len.
     if (plan.use_fast_wave32_tanh) {
         constexpr std::uint32_t kMaxHalf = std::numeric_limits<std::uint32_t>::max() / 2u;
         plan.estimated_transcendental_ops_avoided =

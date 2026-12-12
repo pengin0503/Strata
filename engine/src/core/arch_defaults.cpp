@@ -6,6 +6,9 @@
 #include "strata/core/gfx12_extra.hpp"
 #include "strata/core/sota_profile_presets.hpp"
 #include "strata/core/sota_runtime_orchestrator.hpp"
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/core/sota_universal_profile_bridge.hpp"
+#endif
 
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -192,6 +195,87 @@ void apply_sota_profile_defaults(std::vector<std::string>& set) {
                  static_cast<int>(spec.display_name.size()), spec.display_name.data(),
                  sota_set.size(), summary.c_str());
 }
+
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+/// Returns true when STRATA_SOTA_PROFILE is explicitly set to a non-empty value
+/// other than an off/baseline alias (so STRATA_SOTA_PROFILE keeps precedence
+/// over STRATA_SOTA_UNIVERSAL_PROFILE).
+bool sota_profile_takes_precedence() {
+    const char* raw = std::getenv("STRATA_SOTA_PROFILE");
+    if (raw == nullptr || raw[0] == '\0') {
+        return false;
+    }
+    const std::string_view sv = detail_universal_profile_bridge::trim_ascii(raw);
+    if (sv.empty()) {
+        return false;
+    }
+    const auto parsed = try_parse_sota_profile_name(sv);
+    if (parsed.has_value() && *parsed == SotaProfileId::BaselineOff) {
+        return false;
+    }
+    return true;
+}
+
+/// Opt-in 100% model-agnostic universal profile expansion (Pack 27 Lane 6):
+///   - 100% default-OFF no-op when STRATA_SOTA_UNIVERSAL_PROFILE is unset, empty, or baseline_off.
+///   - Defers to STRATA_SOTA_PROFILE whenever STRATA_SOTA_PROFILE is explicitly set (non-empty and not off/baseline).
+///   - Fail-closed if any of the 5 hard safety invariants are violated (STRATA_HC_Q8=1, STRATA_KV_FP8=1,
+///     STRATA_ZERO_SSD_PASS=0, STRATA_GDN_LINEAR_ONLY=0, STRATA_ALLOW_SSD_KV_SPILL=1).
+///   - Expands universal_profile_to_env_pairs(spec) via apply_env_table (never overwriting user-set STRATA_* vars).
+void apply_sota_universal_profile_defaults(std::vector<std::string>& set) {
+    if (sota_profile_takes_precedence()) {
+        return;
+    }
+
+    const char* raw_univ = std::getenv("STRATA_SOTA_UNIVERSAL_PROFILE");
+    if (raw_univ == nullptr || detail_universal_profile_bridge::trim_ascii(raw_univ).empty()) {
+        return;
+    }
+
+    const UniversalProfileEnvResolution res = universal_profile_resolve_from_env();
+    if (res.requested_id == UniversalProfileId::BaselineOff) {
+        return;
+    }
+
+    if (res.fail_closed_triggered || !res.validation.ok) {
+        const std::string_view req_name = universal_profile_name(res.requested_id);
+        std::fprintf(stderr,
+                     "strata: WARNING: SOTA universal profile '%.*s' blocked (fail-closed) due to "
+                     "runtime invariant violation (%zu violations); skipping expansion\n",
+                     static_cast<int>(req_name.size()), req_name.data(),
+                     res.validation.violations.size());
+        return;
+    }
+
+    if (res.effective_id == UniversalProfileId::BaselineOff) {
+        return;
+    }
+
+    const UniversalProfileValidationResult spec_val = universal_profile_validate_spec(res.spec);
+    if (!spec_val.ok) {
+        std::fprintf(stderr,
+                     "strata: WARNING: SOTA universal profile '%.*s' failed spec validation; skipping expansion\n",
+                     static_cast<int>(res.spec.canonical_name.size()),
+                     res.spec.canonical_name.data());
+        return;
+    }
+
+    const auto raw_pairs = universal_profile_to_env_pairs(res.spec);
+    std::vector<std::pair<std::string, std::string>> env_table;
+    env_table.reserve(raw_pairs.size());
+    for (const auto& kv : raw_pairs) {
+        env_table.emplace_back(std::string(kv.first), std::string(kv.second));
+    }
+
+    const std::vector<std::string> univ_set = apply_env_table(env_table);
+    set.insert(set.end(), univ_set.begin(), univ_set.end());
+
+    std::fprintf(stderr,
+                 "strata: SOTA universal profile=%.*s (+%zu env, %u model-agnostic modules)\n",
+                 static_cast<int>(res.spec.display_name.size()), res.spec.display_name.data(),
+                 univ_set.size(), res.spec.modules.enabled_count());
+}
+#endif
 
 }  // namespace
 
@@ -580,6 +664,9 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     }
 #endif
     apply_sota_profile_defaults(set);
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    apply_sota_universal_profile_defaults(set);
+#endif
     return set;
 }
 

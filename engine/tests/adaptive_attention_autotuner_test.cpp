@@ -455,6 +455,66 @@ void test_online_ema_feedback_cache_and_guards() {
     CHECK(tuner.cache_stats().total_tile_records == 0u);
 }
 
+void test_adversarial_overflow_enum_subnormal_and_zero_ssd_regressions() {
+    ScopedEnvGuard g_toggle(kAdaptiveAttnTuneEnvToggle, "1");
+    ScopedEnvGuard g_zssd(kAdaptiveAttnTuneEnvZeroSsdPass, "1");
+    AdaptiveAttnTuneAutoTuner tuner;
+    const auto rx = AdaptiveAttnTuneArchSpec::rx7800xt_gfx1101();
+
+    // 1. ceil_div_u32 / align_up_u32 overflow safety at UINT32_MAX.
+    constexpr std::uint32_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    CHECK(adaptive_attn_tune_detail::ceil_div_u32(kMaxU32, 16u) == (1u + (kMaxU32 - 1u) / 16u));
+    CHECK(adaptive_attn_tune_detail::align_up_u32(kMaxU32, 16u) == kMaxU32);
+    CHECK(adaptive_attn_tune_detail::align_up_u32(kMaxU32, 256u) == kMaxU32);
+
+    // 2. Huge caller-supplied tile_q / tile_kv must NEVER wrap uint32 LDS bytes below cap.
+    AdaptiveAttnTuneGeometry geom{};
+    geom.n_q_heads = 32u;
+    geom.n_kv_heads = 8u;
+    geom.head_dim = 128u;
+    geom.seq_len = 4096u;
+    geom.batch_size = 1u;
+
+    const AdaptiveAttnTuneTileConfig wrap_split_tile{16u, 0x10000000u, 16u, 1u};
+    CHECK(!tuner.score_candidate(rx, geom, wrap_split_tile).feasible);
+    const AdaptiveAttnTuneTileConfig wrap_lds_tile{0x01000000u, 0x01000000u, 1u, 1u};
+    CHECK(!tuner.score_candidate(rx, geom, wrap_lds_tile).feasible);
+
+    // 3. Extreme geometry + large Custom CU count must not overflow raw_ctas or divide by zero.
+    AdaptiveAttnTuneArchSpec huge_arch = rx;
+    huge_arch.arch = AdaptiveAttnTuneArch::Custom;
+    huge_arch.compute_units = 0x80000000u;
+    AdaptiveAttnTuneGeometry huge_geom = geom;
+    huge_geom.batch_size = 0x10000000u;
+    huge_geom.q_len = 0x10000000u;
+    const AdaptiveAttnTuneTileConfig small_tile{16u, 32u, 1u, 1u};
+    const auto extreme_score = tuner.score_candidate(huge_arch, huge_geom, small_tile);
+    CHECK(extreme_score.feasible);
+    CHECK(extreme_score.total_grid_ctas == kMaxU32);
+    CHECK(std::isfinite(extreme_score.wave_tail_efficiency));
+    CHECK(std::isfinite(extreme_score.estimated_latency_us) && extreme_score.estimated_latency_us > 0.0);
+
+    // 4. Unvalidated enum arch & subnormal float arch specs must be rejected.
+    AdaptiveAttnTuneArchSpec bad_enum_arch = rx;
+    bad_enum_arch.arch = static_cast<AdaptiveAttnTuneArch>(99u);
+    CHECK(tuner.validate_request(bad_enum_arch, geom) == AdaptiveAttnTuneStatus::InvalidArch);
+
+    AdaptiveAttnTuneArchSpec subnormal_arch = rx;
+    subnormal_arch.mem_bandwidth_gbps = std::numeric_limits<double>::denorm_min();
+    CHECK(tuner.validate_request(subnormal_arch, geom) == AdaptiveAttnTuneStatus::InvalidArch);
+
+    // 5. Subnormal latency measurement must be rejected.
+    CHECK(tuner.record_latency(rx, geom, small_tile, std::numeric_limits<double>::denorm_min()) ==
+          AdaptiveAttnTuneStatus::InvalidMeasurement);
+
+    // 6. STRATA_ZERO_SSD_PASS=0 must be rejected as RejectedSsdSpill.
+    set_env_var(kAdaptiveAttnTuneEnvZeroSsdPass, "0");
+    CHECK(!adaptive_attn_tune_zero_ssd_policy_ok());
+    CHECK(tuner.select_tile(rx, geom).status == AdaptiveAttnTuneStatus::RejectedSsdSpill);
+    set_env_var(kAdaptiveAttnTuneEnvZeroSsdPass, "1");
+    CHECK(adaptive_attn_tune_zero_ssd_policy_ok());
+}
+
 }  // namespace
 
 int main() {
@@ -463,6 +523,7 @@ int main() {
     test_model_agnostic_geometries_and_odd_head_dims();
     test_hardware_lds_caps_split_kv_and_mall_residency();
     test_online_ema_feedback_cache_and_guards();
+    test_adversarial_overflow_enum_subnormal_and_zero_ssd_regressions();
 
     if (g_failures == 0) {
         std::printf("[PASS] adaptive_attention_autotuner_test: all tests passed!\n");

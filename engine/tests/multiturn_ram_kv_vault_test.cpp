@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -51,6 +52,8 @@ void reset_policy_envs() {
     set_env_var(kMultiTurnRamVaultEnvKvFp8, nullptr);
     set_env_var(kMultiTurnRamVaultEnvHcQ8, nullptr);
     set_env_var(kMultiTurnRamVaultEnvAllowSsdSpill, nullptr);
+    set_env_var(kMultiTurnRamVaultEnvZeroSsdPass, nullptr);
+    set_env_var(kMultiTurnRamVaultEnvGdnLinearOnly, nullptr);
 }
 
 void test_dynamic_env_toggle() {
@@ -529,6 +532,93 @@ void test_payload_storage_removal_and_edge_cases() {
     ++g_tests_passed;
 }
 
+
+void test_adversarial_regressions() {
+    using namespace strata::core;
+    reset_policy_envs();
+
+    MultiTurnRamKvVault vault;
+    MultiTurnRamVaultBlockDesc ok_desc{};
+    ok_desc.block_hash = 0xCAFEBABEULL;
+    ok_desc.model_fingerprint = 0x1234ULL;
+    ok_desc.size_bytes = 4096ULL;
+    ok_desc.token_count = 16U;
+
+    // 1. Fail-closed STRATA_ZERO_SSD_PASS=0 and STRATA_GDN_LINEAR_ONLY=0
+    set_env_var(kMultiTurnRamVaultEnvZeroSsdPass, "0");
+    CHECK(!multiturn_ram_vault_zero_ssd_policy_ok());
+    CHECK(!multiturn_ram_vault_runtime_policies_ok());
+    CHECK(vault.put_block(ok_desc) == MultiTurnRamVaultStatus::SsdSpillForbidden);
+    set_env_var(kMultiTurnRamVaultEnvZeroSsdPass, nullptr);
+
+    set_env_var(kMultiTurnRamVaultEnvGdnLinearOnly, "0");
+    CHECK(!multiturn_ram_vault_gdn_linear_only_policy_ok());
+    CHECK(!multiturn_ram_vault_runtime_policies_ok());
+    CHECK(vault.put_block(ok_desc) == MultiTurnRamVaultStatus::PolicyViolation);
+    set_env_var(kMultiTurnRamVaultEnvGdnLinearOnly, nullptr);
+
+    // 2. Unvalidated enum casts: requested_tier bypass, invalid role, invalid gpu target
+    {
+        MultiTurnRamVaultBlockDesc bad_tier = ok_desc;
+        bad_tier.requested_tier = static_cast<MultiTurnRamVaultStorageTier>(99);
+        CHECK(vault.put_block(bad_tier) == MultiTurnRamVaultStatus::SsdSpillForbidden);
+
+        MultiTurnRamVaultBlockDesc bad_role = ok_desc;
+        bad_role.role = static_cast<MultiTurnRamVaultBlockRole>(99);
+        CHECK(vault.put_block(bad_role) == MultiTurnRamVaultStatus::InvalidBlock);
+
+        auto bad_gpu = MultiTurnRamVaultGpuProfile::rtx3060_sm86();
+        bad_gpu.target = static_cast<MultiTurnRamVaultGpuTarget>(99);
+        CHECK(!bad_gpu.is_valid());
+    }
+
+    // 3. Integer overflow in bytes_per_block(): must saturate to UINT64_MAX, never wrap to 0
+    {
+        MultiTurnRamVaultModelGeometry huge_geom{};
+        huge_geom.model_fingerprint = 0x9999ULL;
+        huge_geom.num_kv_layers = (std::numeric_limits<std::uint32_t>::max)();
+        huge_geom.num_kv_heads = (std::numeric_limits<std::uint32_t>::max)();
+        huge_geom.head_dim = (std::numeric_limits<std::uint32_t>::max)();
+        huge_geom.block_tokens = (std::numeric_limits<std::uint32_t>::max)();
+        huge_geom.kv_dtype = MultiTurnRamVaultKvDtype::Fp16;
+        CHECK(huge_geom.bytes_per_block() == (std::numeric_limits<std::uint64_t>::max)());
+    }
+
+    // 4. Subnormal / huge float handling in plan_h2d_restore() & GpuProfile::is_valid()
+    {
+        auto bad_gpu = MultiTurnRamVaultGpuProfile::rx7800xt_gfx1101();
+        bad_gpu.pcie_h2d_effective_gbps = std::numeric_limits<double>::denorm_min();
+        CHECK(!bad_gpu.is_valid());
+
+        bad_gpu = MultiTurnRamVaultGpuProfile::rx7800xt_gfx1101();
+        bad_gpu.dma_setup_overhead_us = 1e308;
+        CHECK(!bad_gpu.is_valid());
+
+        MultiTurnRamVaultPrefixMatch m{};
+        m.status = MultiTurnRamVaultStatus::Ok;
+        m.total_blocks = 4U;
+        m.matched_blocks = 2U;
+        m.total_tokens = 64U;
+        m.matched_tokens = 32U;
+        m.remaining_prefill_tokens = 32U;
+        m.matched_bytes = 4ULL << 20;
+
+        const auto plan = vault.plan_h2d_restore(
+            m,
+            MultiTurnRamVaultGpuProfile::rtx3060_sm86(),
+            4ULL << 30,
+            std::numeric_limits<double>::denorm_min());
+        CHECK(plan.status == MultiTurnRamVaultStatus::Ok);
+        CHECK(std::isfinite(plan.baseline_prefill_ttft_ms));
+        CHECK(std::isfinite(plan.h2d_restore_latency_ms));
+        CHECK(std::isfinite(plan.ttft_savings_ms));
+        CHECK(std::isfinite(plan.ttft_speedup_ratio));
+    }
+
+    reset_policy_envs();
+    ++g_tests_passed;
+}
+
 }  // namespace
 
 int main() {
@@ -539,6 +629,7 @@ int main() {
     test_lru_k2_correlated_window_and_second_distance_ordering();
     test_h2d_restore_and_ttft_savings_planner_rx7800xt_and_rtx3060();
     test_payload_storage_removal_and_edge_cases();
+    test_adversarial_regressions();
 
     std::cout << "PASS: multiturn_ram_kv_vault_test (" << g_tests_passed
               << " test suites passed, 0-SSD PASS, STRATA_KV_FP8=0, STRATA_HC_Q8=0)\n";

@@ -40,6 +40,8 @@
 // `namespace strata::core`.
 #pragma once
 
+#include "strata/core/sota_common_primitives.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -49,18 +51,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "IterBatchScheduler invariant violated: STRATA_HC_Q8 must be 0.");
-
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "IterBatchScheduler invariant violated: STRATA_KV_FP8 must be 0.");
 
 namespace strata::core {
 
@@ -99,63 +89,11 @@ inline constexpr std::uint64_t kIterBatchInvalidRequestId         = 0u;
 
 namespace iter_batch_detail {
 
-inline const char* read_env_raw(const char* name) noexcept {
-    if (name == nullptr || name[0] == '\0') {
-        return nullptr;
-    }
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-    const char* raw = std::getenv(name);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    return raw;
-}
-
-inline bool trimmed_iequals(const char* raw, const char* target) noexcept {
-    if (raw == nullptr || target == nullptr) {
-        return false;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    while (*raw != '\0' && *target != '\0') {
-        const auto ca = static_cast<unsigned char>(*raw);
-        const auto cb = static_cast<unsigned char>(*target);
-        if (std::tolower(ca) != std::tolower(cb)) {
-            return false;
-        }
-        ++raw;
-        ++target;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    return *raw == '\0' && *target == '\0';
-}
-
-inline bool parse_env_truthy(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
-        return false;
-    }
-    return trimmed_iequals(raw, "1") || trimmed_iequals(raw, "true") ||
-           trimmed_iequals(raw, "on") || trimmed_iequals(raw, "yes");
-}
-
-inline bool parse_env_zero_or_unset(const char* raw) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
-        return true;
-    }
-    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
-        ++raw;
-    }
-    if (*raw == '\0') {
-        return true;
-    }
-    return trimmed_iequals(raw, "0") || trimmed_iequals(raw, "false") ||
-           trimmed_iequals(raw, "off") || trimmed_iequals(raw, "no");
+inline bool env_zero_or_unset(const char* name) noexcept {
+    const char* raw = (name != nullptr && name[0] != '\0') ? std::getenv(name) : nullptr;
+    if (raw == nullptr) return true;
+    while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) ++raw;
+    return *raw == '\0' || sota_common::env_flag_explicitly_disabled(name);
 }
 
 inline std::uint32_t saturating_add_u32(std::uint32_t a, std::uint32_t b) noexcept {
@@ -190,20 +128,17 @@ inline std::uint32_t blocks_for_tokens(std::uint32_t tokens,
 
 // Reads STRATA_ITER_BATCH_SCHED on every invocation. Default OFF (false).
 inline bool iter_batch_sched_enabled() noexcept {
-    return iter_batch_detail::parse_env_truthy(
-        iter_batch_detail::read_env_raw(kIterBatchEnvVar));
+    return sota_common::env_flag_enabled(kIterBatchEnvVar);
 }
 
 // Verifies STRATA_HC_Q8 is unset or explicitly disabled (0/false/off/no).
 inline bool iter_batch_hc_q8_zero_compliant() noexcept {
-    return iter_batch_detail::parse_env_zero_or_unset(
-        iter_batch_detail::read_env_raw(kIterBatchHcQ8EnvVar));
+    return iter_batch_detail::env_zero_or_unset(kIterBatchHcQ8EnvVar);
 }
 
 // Verifies STRATA_KV_FP8 is unset or explicitly disabled (0/false/off/no).
 inline bool iter_batch_kv_fp8_zero_compliant() noexcept {
-    return iter_batch_detail::parse_env_zero_or_unset(
-        iter_batch_detail::read_env_raw(kIterBatchKvFp8EnvVar));
+    return iter_batch_detail::env_zero_or_unset(kIterBatchKvFp8EnvVar);
 }
 
 // Verifies all hard safety invariants: 0-SSD PASS, STRATA_HC_Q8=0, STRATA_KV_FP8=0.

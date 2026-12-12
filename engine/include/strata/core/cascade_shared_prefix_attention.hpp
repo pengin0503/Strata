@@ -23,10 +23,10 @@
 //   - GDN Linear-Only bypass (skip GDN linear recurrence layers; apply ONLY to
 //     Softmax attention layers).
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -65,31 +65,9 @@ inline bool cascade_prefix_attn_enabled() noexcept {
 }
 
 namespace cascade_env_detail {
-inline bool ascii_iequals(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        const unsigned char ca = static_cast<unsigned char>(*a);
-        const unsigned char cb = static_cast<unsigned char>(*b);
-        if (std::tolower(ca) != std::tolower(cb)) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 inline bool is_guard_env_disabled_or_unset(const char* name) noexcept {
     const char* v = opt::detail::read_env_cstr(name);
-    if (v == nullptr || v[0] == '\0') {
-        return true;
-    }
-    return ascii_iequals(v, "0") ||
-           ascii_iequals(v, "false") ||
-           ascii_iequals(v, "off") ||
-           ascii_iequals(v, "no");
+    return v == nullptr || v[0] == '\0' || sota_common::env_flag_explicitly_disabled(name);
 }
 }  // namespace cascade_env_detail
 
@@ -370,33 +348,6 @@ inline std::uint32_t ceil_div_u32(std::uint32_t a, std::uint32_t b) noexcept {
         return 0u;
     }
     return 1u + ((a - 1u) / b);
-}
-
-inline bool checked_mul_u64(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
-    if (a == 0ULL || b == 0ULL) {
-        out = 0ULL;
-        return true;
-    }
-    if (a > std::numeric_limits<std::uint64_t>::max() / b) {
-        return false;
-    }
-    out = a * b;
-    return true;
-}
-
-inline std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
-    if (a > std::numeric_limits<std::uint64_t>::max() - b) {
-        return std::numeric_limits<std::uint64_t>::max();
-    }
-    return a + b;
-}
-
-inline std::uint64_t sat_mul_u64(std::uint64_t a, std::uint64_t b) noexcept {
-    std::uint64_t out = 0ULL;
-    if (!checked_mul_u64(a, b, out)) {
-        return std::numeric_limits<std::uint64_t>::max();
-    }
-    return out;
 }
 
 inline std::uint32_t sat_add_u32(std::uint32_t a, std::uint32_t b) noexcept {
@@ -967,7 +918,7 @@ inline std::uint64_t cascade_bytes_per_kv_token(const CascadeModelConfig& cfg) n
         return 0u;
     }
     std::uint64_t elems = 0ULL;
-    if (!cascade_detail::checked_mul_u64(
+    if (!sota_common::checked_mul_u64(
             static_cast<std::uint64_t>(cfg.num_kv_heads),
             static_cast<std::uint64_t>(cfg.head_dim),
             elems)) {
@@ -998,7 +949,7 @@ inline std::uint64_t cascade_bytes_per_kv_token(const CascadeModelConfig& cfg) n
             return 0u;
     }
     std::uint64_t scaled = 0ULL;
-    if (!cascade_detail::checked_mul_u64(elems, num, scaled)) {
+    if (!sota_common::checked_mul_u64(elems, num, scaled)) {
         return 0u;
     }
     if (den == 1ULL) {
@@ -1037,49 +988,49 @@ inline CascadeBandwidthEstimate estimate_cascade_bandwidth(const CascadePrefixTr
         return est;
     }
 
-    est.naive_kv_bytes = cascade_detail::sat_mul_u64(tree.total_logical_tokens, bpt);
+    est.naive_kv_bytes = sota_common::saturating_mul_u64(tree.total_logical_tokens, bpt);
 
     const std::uint32_t q_tile = std::max<std::uint32_t>(1u, spec.default_q_tile_requests);
     std::uint64_t cascade_kv = 0u;
 
     for (const auto& node : tree.l0_nodes) {
         const std::uint64_t node_bytes =
-            cascade_detail::sat_mul_u64(static_cast<std::uint64_t>(node.token_count), bpt);
-        est.l0_kv_bytes = cascade_detail::sat_add_u64(est.l0_kv_bytes, node_bytes);
+            sota_common::saturating_mul_u64(static_cast<std::uint64_t>(node.token_count), bpt);
+        est.l0_kv_bytes = sota_common::saturating_add_u64(est.l0_kv_bytes, node_bytes);
         const std::uint32_t tiles =
             cascade_detail::ceil_div_u32(static_cast<std::uint32_t>(node.request_indices.size()), q_tile);
-        cascade_kv = cascade_detail::sat_add_u64(
+        cascade_kv = sota_common::saturating_add_u64(
             cascade_kv,
-            cascade_detail::sat_mul_u64(node_bytes, static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, tiles))));
+            sota_common::saturating_mul_u64(node_bytes, static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, tiles))));
     }
 
     for (const auto& node : tree.l1_nodes) {
         const std::uint64_t node_bytes =
-            cascade_detail::sat_mul_u64(static_cast<std::uint64_t>(node.token_count), bpt);
-        est.l1_kv_bytes = cascade_detail::sat_add_u64(est.l1_kv_bytes, node_bytes);
+            sota_common::saturating_mul_u64(static_cast<std::uint64_t>(node.token_count), bpt);
+        est.l1_kv_bytes = sota_common::saturating_add_u64(est.l1_kv_bytes, node_bytes);
         const std::uint32_t tiles =
             cascade_detail::ceil_div_u32(static_cast<std::uint32_t>(node.request_indices.size()), q_tile);
-        cascade_kv = cascade_detail::sat_add_u64(
+        cascade_kv = sota_common::saturating_add_u64(
             cascade_kv,
-            cascade_detail::sat_mul_u64(node_bytes, static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, tiles))));
+            sota_common::saturating_mul_u64(node_bytes, static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, tiles))));
     }
 
     for (const auto& node : tree.l2_nodes) {
         const std::uint64_t node_bytes =
-            cascade_detail::sat_mul_u64(static_cast<std::uint64_t>(node.token_count), bpt);
-        cascade_kv = cascade_detail::sat_add_u64(cascade_kv, node_bytes);
+            sota_common::saturating_mul_u64(static_cast<std::uint64_t>(node.token_count), bpt);
+        cascade_kv = sota_common::saturating_add_u64(cascade_kv, node_bytes);
     }
 
-    est.shared_prefix_kv_bytes = cascade_detail::sat_add_u64(est.l0_kv_bytes, est.l1_kv_bytes);
+    est.shared_prefix_kv_bytes = sota_common::saturating_add_u64(est.l0_kv_bytes, est.l1_kv_bytes);
     est.l0_fits_fast_cache = (est.l0_kv_bytes <= spec.safe_cache_cap_bytes);
     est.l1_fits_fast_cache = (est.shared_prefix_kv_bytes <= spec.safe_cache_cap_bytes);
 
     // LSE partial state write + read traffic for requests spanning >= 2 non-empty levels.
-    const std::uint64_t state_elems = cascade_detail::sat_mul_u64(
+    const std::uint64_t state_elems = sota_common::saturating_mul_u64(
         static_cast<std::uint64_t>(cfg.num_q_heads),
         static_cast<std::uint64_t>(cfg.head_dim) + 1ULL);
     const std::uint64_t state_bytes_per_req_level =
-        cascade_detail::sat_mul_u64(state_elems, static_cast<std::uint64_t>(sizeof(float)));
+        sota_common::saturating_mul_u64(state_elems, static_cast<std::uint64_t>(sizeof(float)));
     std::uint64_t merge_bytes = 0u;
     for (const auto& bd : tree.request_breakdowns) {
         std::uint32_t non_empty_levels = 0u;
@@ -1094,17 +1045,17 @@ inline CascadeBandwidthEstimate estimate_cascade_bandwidth(const CascadePrefixTr
         }
         if (non_empty_levels >= 2u) {
             // Write partial states + read them during LSE merge (2x traffic).
-            const std::uint64_t req_merge = cascade_detail::sat_mul_u64(
-                cascade_detail::sat_mul_u64(static_cast<std::uint64_t>(non_empty_levels),
+            const std::uint64_t req_merge = sota_common::saturating_mul_u64(
+                sota_common::saturating_mul_u64(static_cast<std::uint64_t>(non_empty_levels),
                                             state_bytes_per_req_level),
                 2ULL);
-            merge_bytes = cascade_detail::sat_add_u64(merge_bytes, req_merge);
+            merge_bytes = sota_common::saturating_add_u64(merge_bytes, req_merge);
         }
     }
 
     est.cascade_kv_bytes = cascade_kv;
     est.lse_merge_overhead_bytes = merge_bytes;
-    est.total_cascade_bytes = cascade_detail::sat_add_u64(cascade_kv, merge_bytes);
+    est.total_cascade_bytes = sota_common::saturating_add_u64(cascade_kv, merge_bytes);
 
     if (est.naive_kv_bytes > est.total_cascade_bytes) {
         est.bytes_saved = est.naive_kv_bytes - est.total_cascade_bytes;
@@ -1202,8 +1153,8 @@ inline CascadeDispatchPlan build_cascade_dispatch_plan(const CascadePrefixTree& 
         d.uses_lse_split_merge = (d.num_kv_splits > 1u);
 
         // Shared memory: K/V tile staging (2 * kv_chunk * head_dim * 2B fp16) capped at device limit.
-        const std::uint64_t smem_need = cascade_detail::sat_mul_u64(
-            cascade_detail::sat_mul_u64(static_cast<std::uint64_t>(kv_chunk),
+        const std::uint64_t smem_need = sota_common::saturating_mul_u64(
+            sota_common::saturating_mul_u64(static_cast<std::uint64_t>(kv_chunk),
                                         static_cast<std::uint64_t>(cfg.head_dim)),
             2ULL);
         d.shared_mem_bytes = static_cast<std::uint32_t>(
@@ -1213,8 +1164,8 @@ inline CascadeDispatchPlan build_cascade_dispatch_plan(const CascadePrefixTree& 
             cascade_detail::sat_mul_u32(d.grid_x, d.grid_y), d.grid_z);
         if (spec.secondary_compute_units > 0u && spec.compute_units > 0u && d.total_workgroups > 0u) {
             // Dual-GPU 28 GiB proportional split (60:28 RX 7800 XT : RTX 3060).
-            const std::uint64_t numer = cascade_detail::sat_add_u64(
-                cascade_detail::sat_mul_u64(static_cast<std::uint64_t>(d.total_workgroups),
+            const std::uint64_t numer = sota_common::saturating_add_u64(
+                sota_common::saturating_mul_u64(static_cast<std::uint64_t>(d.total_workgroups),
                                             static_cast<std::uint64_t>(spec.primary_compute_units)),
                 static_cast<std::uint64_t>(spec.compute_units / 2u));
             std::uint32_t primary = static_cast<std::uint32_t>(
@@ -1376,9 +1327,9 @@ inline CascadeAttentionPlan plan_cascade_shared_prefix_attention(
 
     // 8. 0-SSD PASS memory residency check against safe VRAM + pinned host RAM budget.
     std::uint64_t unique_kv_bytes = 0ULL;
-    const bool kv_mul_ok = cascade_detail::checked_mul_u64(
+    const bool kv_mul_ok = sota_common::checked_mul_u64(
         plan.prefix_tree.total_unique_kv_tokens, bpt, unique_kv_bytes);
-    const std::uint64_t max_non_ssd_bytes = cascade_detail::sat_add_u64(
+    const std::uint64_t max_non_ssd_bytes = sota_common::saturating_add_u64(
         plan.dispatch.hardware.safe_vram_budget_bytes, cfg.pinned_host_ram_budget_bytes);
     if (!kv_mul_ok || unique_kv_bytes > max_non_ssd_bytes) {
         plan.status = CascadePlanStatus::RejectedZeroSsdViolation;
@@ -1441,7 +1392,7 @@ inline CascadeHybridModelSummary plan_hybrid_model_cascade_layers(
         summary.per_layer_status.push_back(p.status);
         if (p.status == CascadePlanStatus::Planned) {
             ++summary.softmax_layers_planned;
-            summary.total_model_bytes_saved = cascade_detail::sat_add_u64(
+            summary.total_model_bytes_saved = sota_common::saturating_add_u64(
                 summary.total_model_bytes_saved, p.bandwidth.bytes_saved);
         } else if (p.status == CascadePlanStatus::BypassedGdnLinearLayer) {
             ++summary.gdn_layers_bypassed;

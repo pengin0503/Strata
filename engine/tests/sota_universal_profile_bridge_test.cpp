@@ -444,6 +444,73 @@ void test_odr_coexistence_with_sota_profile_presets() {
     CHECK(kUniversalProfileEnvVar == "STRATA_SOTA_UNIVERSAL_PROFILE");
 }
 
+void test_adversarial_env_bypass_icase_and_corrupted_export_regressions() {
+    ScopedCleanEnv guard;
+    set_env("STRATA_SOTA_UNIVERSAL_PROFILE", "universal_fast");
+
+    // 1. Punctuation-only / malformed invariant values must fail closed (never treated as empty/0).
+    set_env("STRATA_ZERO_SSD_PASS", "---");
+    {
+        const auto res = universal_profile_resolve_from_env();
+        CHECK(!res.validation.ok);
+        CHECK(res.fail_closed_triggered);
+        CHECK(res.effective_id == UniversalProfileId::BaselineOff);
+        CHECK(has_violation_code(res.validation, UniversalProfileViolationCode::ZeroSsdPassDisabled));
+    }
+    set_env("STRATA_ZERO_SSD_PASS", "1");
+
+    set_env("STRATA_GDN_LINEAR_ONLY", "___");
+    {
+        const auto res = universal_profile_resolve_from_env();
+        CHECK(!res.validation.ok);
+        CHECK(res.fail_closed_triggered);
+        CHECK(has_violation_code(res.validation, UniversalProfileViolationCode::GdnLinearOnlyDisabled));
+    }
+    set_env("STRATA_GDN_LINEAR_ONLY", "1");
+
+    set_env("STRATA_HC_Q8", "0-");
+    {
+        const auto res = universal_profile_resolve_from_env();
+        CHECK(!res.validation.ok);
+        CHECK(res.fail_closed_triggered);
+        CHECK(has_violation_code(res.validation, UniversalProfileViolationCode::HcQ8Forbidden));
+    }
+    set_env("STRATA_HC_Q8", "0");
+
+    set_env("STRATA_KV_FP8", "_0_");
+    {
+        const auto res = universal_profile_resolve_from_env();
+        CHECK(!res.validation.ok);
+        CHECK(res.fail_closed_triggered);
+        CHECK(has_violation_code(res.validation, UniversalProfileViolationCode::KvFp8Forbidden));
+    }
+    set_env("STRATA_KV_FP8", "0");
+
+    // 2. Case-insensitive forbidden model-specific tag detection.
+    CHECK(universal_profile_contains_forbidden_model_tag("strata_pregated_moe_sched"));
+    CHECK(universal_profile_contains_forbidden_model_tag("Strata_Gdn_Hybrid_Compactor"));
+    CHECK(universal_profile_contains_forbidden_model_tag("strata_deepseek_nsa"));
+
+    // 3. Corrupted / out-of-range spec fails closed during env export.
+    auto bad_enum = universal_profile_get_spec(UniversalProfileId::UniversalFast);
+    bad_enum.id = static_cast<UniversalProfileId>(99u);
+    CHECK(universal_profile_to_enabled_env_pairs(bad_enum).empty());
+    const auto bad_pairs = universal_profile_to_env_pairs(bad_enum);
+    CHECK(bad_pairs[0].second == "baseline_off");
+    for (std::size_t i = 6u; i < bad_pairs.size(); ++i) {
+        CHECK(bad_pairs[i].second == "0");
+    }
+
+    auto bad_inv = universal_profile_get_spec(UniversalProfileId::UniversalFast);
+    bad_inv.invariants.kv_fp8_enabled = true;
+    CHECK(universal_profile_to_enabled_env_pairs(bad_inv).empty());
+    const auto bad_inv_pairs = universal_profile_to_env_pairs(bad_inv);
+    CHECK(bad_inv_pairs[0].second == "baseline_off");
+    for (std::size_t i = 6u; i < bad_inv_pairs.size(); ++i) {
+        CHECK(bad_inv_pairs[i].second == "0");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +524,7 @@ int main() {
     test_spec_validation_catches_corrupted_specs();
     test_env_export_and_shell_formatting();
     test_odr_coexistence_with_sota_profile_presets();
+    test_adversarial_env_bypass_icase_and_corrupted_export_regressions();
 
     if (g_tests_failed != 0) {
         std::cerr << "sota_universal_profile_bridge_test FAILED: " << g_tests_failed << " / "

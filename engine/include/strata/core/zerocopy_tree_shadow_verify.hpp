@@ -40,17 +40,7 @@
 //     and runtime.
 #pragma once
 
-#ifndef STRATA_KV_FP8
-#define STRATA_KV_FP8 0
-#endif
-static_assert(STRATA_KV_FP8 == 0,
-              "ZeroCopyTreeShadow invariant violated: STRATA_KV_FP8 must be 0.");
-
-#ifndef STRATA_HC_Q8
-#define STRATA_HC_Q8 0
-#endif
-static_assert(STRATA_HC_Q8 == 0,
-              "ZeroCopyTreeShadow invariant violated: STRATA_HC_Q8 must be 0.");
+#include "strata/core/sota_common_primitives.hpp"
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 
@@ -125,20 +115,10 @@ inline constexpr std::uint64_t mask_for_node_count(std::size_t n) noexcept {
     return (1ULL << n) - 1ULL;
 }
 
-inline constexpr std::uint64_t saturating_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
-    const std::uint64_t max_v = std::numeric_limits<std::uint64_t>::max();
-    return (a > max_v - b) ? max_v : (a + b);
-}
-
-inline constexpr std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t align) noexcept {
-    if (value == 0ULL || align <= 1ULL) {
-        return value;
-    }
+inline std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t align) noexcept {
+    if (value == 0ULL || align <= 1ULL) return value;
     const std::uint64_t rem = value % align;
-    if (rem == 0ULL) {
-        return value;
-    }
-    return saturating_add_u64(value, align - rem);
+    return (rem == 0ULL) ? value : sota_common::saturating_add_u64(value, align - rem);
 }
 
 inline constexpr std::uint32_t round_up_u32(std::uint32_t value, std::uint32_t align) noexcept {
@@ -155,20 +135,13 @@ inline constexpr std::uint32_t round_up_u32(std::uint32_t value, std::uint32_t a
 }
 
 inline double clamp_unit(double v) noexcept {
-    if (!std::isfinite(v) || v <= 0.0 || std::fpclassify(v) == FP_SUBNORMAL) {
-        return 0.0;
-    }
-    if (v > 1.0) {
-        return 1.0;
-    }
-    return v;
+    const double s = sota_common::sanitize_finite_f64(v, 0.0);
+    return s <= 0.0 ? 0.0 : (s > 1.0 ? 1.0 : s);
 }
 
 inline double safe_nonneg(double v) noexcept {
-    if (!std::isfinite(v) || v <= 0.0 || std::fpclassify(v) == FP_SUBNORMAL) {
-        return 0.0;
-    }
-    return v;
+    const double s = sota_common::sanitize_finite_f64(v, 0.0);
+    return s > 0.0 ? s : 0.0;
 }
 
 }  // namespace zerocopy_tree_shadow_detail
@@ -800,7 +773,7 @@ public:
         stats_.total_slots_reclaimed += kv.rejected_slots_reclaimed;
         stats_.total_kv_bytes_copied += kv.kv_bytes_copied;
         stats_.total_experts_prefetched += report.prefetch_plan.scheduled_expert_count;
-        stats_.total_prefetch_aligned_bytes = zerocopy_tree_shadow_detail::saturating_add_u64(
+        stats_.total_prefetch_aligned_bytes = sota_common::saturating_add_u64(
             stats_.total_prefetch_aligned_bytes,
             report.prefetch_plan.total_scheduled_aligned_bytes);
         stats_.total_ssd_spills_rejected += report.prefetch_plan.ssd_spill_rejected_count;
@@ -1138,7 +1111,7 @@ private:
             if (rc.request_pin && rc.aligned_bytes <= remaining_pin_bytes) {
                 target = ZeroCopyTreeShadowPrefetchTarget::FastCachePinned;
                 remaining_pin_bytes -= rc.aligned_bytes;
-                plan.newly_pinned_bytes = zerocopy_tree_shadow_detail::saturating_add_u64(
+                plan.newly_pinned_bytes = sota_common::saturating_add_u64(
                     plan.newly_pinned_bytes, rc.aligned_bytes);
                 ++plan.pinned_expert_count;
             } else if (config_.allow_vram_unpinned_overflow) {
@@ -1166,11 +1139,11 @@ private:
             plan.scheduled_experts.push_back(entry);
 
             ++plan.scheduled_expert_count;
-            plan.total_scheduled_aligned_bytes = zerocopy_tree_shadow_detail::saturating_add_u64(
+            plan.total_scheduled_aligned_bytes = sota_common::saturating_add_u64(
                 plan.total_scheduled_aligned_bytes, rc.aligned_bytes);
         }
 
-        plan.total_pinned_bytes_after = zerocopy_tree_shadow_detail::saturating_add_u64(
+        plan.total_pinned_bytes_after = sota_common::saturating_add_u64(
             plan.existing_pinned_bytes, plan.newly_pinned_bytes);
         plan.pin_cap_respected = (plan.total_pinned_bytes_after <= plan.fast_cache_pin_cap_bytes);
 

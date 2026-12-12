@@ -75,6 +75,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (strata::core::sota_prefill_hook_active()) {
         auto u32 = [](int64_t v) noexcept { return (v > 0) ? static_cast<uint32_t>((std::min<int64_t>)(v, static_cast<int64_t>((std::numeric_limits<uint32_t>::max)()))) : 0u; };
         strata::core::SotaPrefillChunkInput sota_in{};
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        sota_in.target_arch = strata::core::SotaPrefillTargetArch::Rtx3060Sm86;
+#endif
         sota_in.prompt_tokens = u32(n);
         if (C > 0) sota_in.requested_token_budget = u32(C);
         if (g.n_embd > 0) { sota_in.gemm_n = static_cast<uint64_t>(g.n_embd); sota_in.gemm_k = static_cast<uint64_t>(g.n_embd); }

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -46,6 +47,9 @@ void reset_all_env() {
     set_env_var(kHipGraphBucketEnvVar, nullptr);
     set_env_var(kHipGraphBucketHcQ8EnvVar, nullptr);
     set_env_var(kHipGraphBucketKvFp8EnvVar, nullptr);
+    set_env_var(kHipGraphBucketZeroSsdPassEnvVar, nullptr);
+    set_env_var(kHipGraphBucketAllowSsdSpillEnvVar, nullptr);
+    set_env_var(kHipGraphBucketGdnLinearOnlyEnvVar, nullptr);
 }
 
 strata::core::HipGraphBucketRequest make_valid_req(
@@ -544,6 +548,119 @@ void test_model_agnostic_all_architectures() {
     ++g_tests_passed;
 }
 
+
+void test_adversarial_regressions() {
+    using namespace strata::core;
+    reset_all_env();
+    set_env_var(kHipGraphBucketEnvVar, "1");
+
+    // 1. Fail-closed env invariants: STRATA_ZERO_SSD_PASS=0, STRATA_ALLOW_SSD_KV_SPILL=1, STRATA_GDN_LINEAR_ONLY=0
+    {
+        HipGraphBucketPlanner planner(
+            hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101));
+
+        set_env_var(kHipGraphBucketZeroSsdPassEnvVar, "0");
+        CHECK(!hip_graph_bucket_zero_ssd_invariant_ok());
+        auto dec = planner.plan_step(make_valid_req());
+        CHECK(dec.action == HipGraphBucketAction::RejectedInvariant);
+        CHECK(dec.reason == HipGraphBucketFallbackReason::SsdSpillInvariantViolation);
+        set_env_var(kHipGraphBucketZeroSsdPassEnvVar, nullptr);
+
+        set_env_var(kHipGraphBucketAllowSsdSpillEnvVar, "1");
+        CHECK(!hip_graph_bucket_zero_ssd_invariant_ok());
+        dec = planner.plan_step(make_valid_req());
+        CHECK(dec.action == HipGraphBucketAction::RejectedInvariant);
+        CHECK(dec.reason == HipGraphBucketFallbackReason::SsdSpillInvariantViolation);
+        set_env_var(kHipGraphBucketAllowSsdSpillEnvVar, nullptr);
+
+        set_env_var(kHipGraphBucketGdnLinearOnlyEnvVar, "0");
+        CHECK(!hip_graph_bucket_gdn_linear_only_invariant_ok());
+        dec = planner.plan_step(make_valid_req());
+        CHECK(dec.action == HipGraphBucketAction::RejectedInvariant);
+        CHECK(dec.reason == HipGraphBucketFallbackReason::GdnLinearOnlyInvariantViolation);
+        set_env_var(kHipGraphBucketGdnLinearOnlyEnvVar, nullptr);
+    }
+
+    // 2. Integer overflow in metadata estimation (must saturate, never wrap)
+    {
+        auto cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101);
+        cfg.per_node_meta_bytes = (std::numeric_limits<std::uint64_t>::max)() / 2ULL;
+        const std::uint64_t meta = hip_graph_bucket_estimate_meta_bytes(cfg, 10u);
+        CHECK(meta == (std::numeric_limits<std::uint64_t>::max)());
+
+        HipGraphBucketPlanner planner(cfg);
+        const auto dec = planner.plan_step(make_valid_req(1u, 1024u, 10u, 0x9001ULL));
+        CHECK(dec.action == HipGraphBucketAction::FallbackEager);
+        CHECK(dec.reason == HipGraphBucketFallbackReason::GraphExceedsVramBudget);
+    }
+
+    // 3. Integer overflow in LRU eviction condition (budget = UINT64_MAX)
+    {
+        auto cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::CudaRtx3060Sm86);
+        cfg.vram_metadata_budget_bytes = (std::numeric_limits<std::uint64_t>::max)();
+        cfg.max_cached_graphs = 4u;
+        HipGraphBucketPlanner planner(cfg);
+
+        const std::uint64_t big = ((std::numeric_limits<std::uint64_t>::max)() / 2ULL) + 100ULL;
+        auto r1 = make_valid_req(1u, 1024u, 200u, 0x9101ULL);
+        r1.explicit_graph_meta_bytes = big;
+        auto r2 = make_valid_req(2u, 1024u, 200u, 0x9101ULL);
+        r2.explicit_graph_meta_bytes = big;
+
+        const auto d1 = planner.plan_step(r1);
+        CHECK(d1.action == HipGraphBucketAction::CaptureAndCacheGraph);
+        const auto d2 = planner.plan_step(r2);
+        CHECK(d2.action == HipGraphBucketAction::CaptureAndCacheGraph);
+        CHECK(d2.evicted_count_this_step == 1u);
+        CHECK(!planner.contains(d1.key));
+        CHECK(planner.contains(d2.key));
+        CHECK(planner.stats().current_vram_bytes == big);
+    }
+
+    // 4. Float UB (breakeven_replays > UINT32_MAX), NaN/Inf/subnormal config overrides
+    {
+        auto cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101);
+        cfg.eager_launch_us_per_kernel = 18.000000000001;
+        cfg.graph_replay_base_us = 18.0;
+        cfg.graph_replay_per_node_us = 1e-15;
+        cfg.graph_capture_base_us = 1e9;
+        const auto est = hip_graph_bucket_estimate_cpu_overhead(cfg, 1u);
+        CHECK(std::isfinite(est.net_cpu_savings_us));
+        CHECK(est.breakeven_replays == (std::numeric_limits<std::uint32_t>::max)());
+
+        auto bad_cfg = hip_graph_bucket_make_preset_config(HipGraphBucketBackend::HipRx7800XtGfx1101);
+        bad_cfg.eager_launch_us_per_kernel = std::numeric_limits<double>::infinity();
+        bad_cfg.graph_replay_base_us = std::numeric_limits<double>::quiet_NaN();
+        bad_cfg.graph_replay_per_node_us = std::numeric_limits<double>::denorm_min();
+        bad_cfg.min_net_savings_us = std::numeric_limits<double>::quiet_NaN();
+        const auto bad_est = hip_graph_bucket_estimate_cpu_overhead(bad_cfg, 200u);
+        CHECK(std::isfinite(bad_est.eager_cpu_launch_us));
+        CHECK(std::isfinite(bad_est.net_cpu_savings_us));
+        CHECK(!bad_est.profitable);
+
+        HipGraphBucketPlanner planner(bad_cfg);
+        const auto dec = planner.plan_step(make_valid_req(1u, 1024u, 200u, 0x9201ULL));
+        CHECK(dec.action == HipGraphBucketAction::FallbackEager);
+        CHECK(dec.reason == HipGraphBucketFallbackReason::InsufficientLaunchSavings);
+    }
+
+    // 5. Unvalidated enum casts (kv_dtype and backend)
+    {
+        HipGraphBucketPlanner planner(
+            hip_graph_bucket_make_preset_config(static_cast<HipGraphBucketBackend>(99)));
+        CHECK(planner.config().backend == HipGraphBucketBackend::HipRx7800XtGfx1101);
+
+        auto req = make_valid_req();
+        req.kv_dtype = static_cast<HipGraphBucketKvDtype>(99);
+        const auto dec = planner.plan_step(req);
+        CHECK(dec.action == HipGraphBucketAction::FallbackEager);
+        CHECK(dec.reason == HipGraphBucketFallbackReason::InvalidRequest);
+    }
+
+    reset_all_env();
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -554,8 +671,9 @@ int main() {
     test_capture_unsafe_eager_fallback();
     test_cpu_launch_overhead_estimator_and_profitability();
     test_model_agnostic_all_architectures();
+    test_adversarial_regressions();
 
-    std::printf("PASS: hip_graph_bucket_planner_test (%d/7 test groups passed)\n",
+    std::printf("PASS: hip_graph_bucket_planner_test (%d/8 test groups passed)\n",
                 g_tests_passed);
     return 0;
 }

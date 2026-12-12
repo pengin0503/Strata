@@ -1,34 +1,8 @@
 #pragma once
 // engine/include/strata/core/entropy_adaptive_spec_depth.hpp
-//
-// Pack 22 Lane 3 (Track B: NOVEL ORIGINAL TECHNIQUE #5):
-// Wave32-Entropy-Spec — Adaptive Entropy-Gated Speculative Depth & Dynamic Tree Budget
-//
-// Problem:
-//   Fixed speculative depth (e.g., K=4 or K=8) wastes RX 7800 XT (gfx1101) verify
-//   compute on high-entropy creative tokens (low acceptance) while under-utilizing
-//   easy low-entropy code/JSON/boilerplate spans.
-//
-// Novel Solution (Wave32-Entropy-Spec):
-//   1. Dynamic env toggle entropy_spec_depth_enabled() reading STRATA_ENTROPY_SPEC_DEPTH
-//      dynamically on every call (NEVER static const-cached; default OFF).
-//   2. Single-pass Wave32-friendly 32-lane associative reduction computing numerically
-//      stable Shannon entropy H(p) = -sum(p_i * ln(p_i)), normalized entropy H / ln(V),
-//      and Top-1/Top-2 probability margin from draft logits without materializing p_i.
-//      Associative online state: (m, d, s) where d = sum exp(x_i - m) and
-//      s = sum exp(x_i - m) * (x_i - m), yielding H(p) = ln(d) - s / d.
-//   3. EntropyAdaptiveSpecController fuses live step entropy + Top-1/Top-2 margin with
-//      EMA acceptance-rate feedback (record_verify_outcome) to select target_depth
-//      (1..12), target_beam_width (1..4), and verify_node_budget (<= 64) maximizing
-//      expected accepted_tokens / step_latency_us.
-//   4. Early-stop trigger should_halt_draft_expansion(current_depth, cumulative_prob,
-//      step_entropy) aborts hopeless draft branches immediately.
-//   5. Full NaN / +Inf / -Inf / empty / all-neg-inf / overflow safety.
-//
-// Design invariants:
-//   - Header-only C++20 in namespace strata::core (zero external dependencies).
-//   - Unique symbol names to prevent ODR collisions across strata::core headers.
+// Wave32-Entropy-Spec: Single-pass Wave32 associative entropy estimator & adaptive speculative depth controller.
 
+#include "sota_common_primitives.hpp"
 #include "strata/core/strata_opt_common.hpp"
 
 #include <algorithm>
@@ -44,15 +18,14 @@ namespace strata::core {
 
 inline constexpr const char* kEnvEntropySpecDepth = "STRATA_ENTROPY_SPEC_DEPTH";
 
-inline constexpr std::uint32_t kEntropySpecWaveSize = 32u;
+inline constexpr std::uint32_t kEntropySpecWaveSize = sota_common::kRx7800XtWaveSize;
 inline constexpr std::uint32_t kEntropySpecMinDepth = 1u;
 inline constexpr std::uint32_t kEntropySpecMaxDepth = 12u;
 inline constexpr std::uint32_t kEntropySpecMinBeamWidth = 1u;
 inline constexpr std::uint32_t kEntropySpecMaxBeamWidth = 4u;
 inline constexpr std::uint32_t kEntropySpecMaxVerifyNodeBudget = 64u;
 
-// Dynamic env toggle: reads STRATA_ENTROPY_SPEC_DEPTH on every call (NEVER static-cached).
-// Default OFF; ONLY exact "1" enables.
+// Dynamic env toggle: default OFF; ONLY exact "1" enables.
 inline bool entropy_spec_depth_enabled() noexcept {
     return env_flag_enabled(kEnvEntropySpecDepth);
 }
@@ -86,9 +59,6 @@ enum class EntropySpecHaltReason : std::uint8_t {
     EmaCollapse = 6
 };
 
-// Associative per-lane state for single-pass Wave32 butterfly reduction of
-// online softmax partition d, entropy numerator s = sum exp(x - m) * (x - m),
-// and Top-1/Top-2 logits.
 struct Wave32EntropyLaneState {
     double max_logit = -std::numeric_limits<double>::infinity();
     double sum_exp = 0.0;
@@ -104,9 +74,7 @@ struct Wave32EntropyLaneState {
     bool has_nan = false;
 
     void push_top2(double val, std::int32_t idx) noexcept {
-        if (idx < 0 || !std::isfinite(val)) {
-            return;
-        }
+        if (idx < 0 || !std::isfinite(val)) return;
         if (val > top1_logit) {
             top2_logit = top1_logit;
             top2_index = top1_index;
@@ -119,20 +87,13 @@ struct Wave32EntropyLaneState {
     }
 
     void observe(double x, std::int32_t idx, double temperature = 1.0) noexcept {
-        if (std::isnan(x)) {
-            has_nan = true;
-            return;
-        }
+        if (std::isnan(x)) { has_nan = true; return; }
         if (std::isinf(x)) {
             if (x > 0.0) {
                 ++pos_inf_count;
-                if (first_pos_inf_index < 0) {
-                    first_pos_inf_index = idx;
-                } else if (second_pos_inf_index < 0) {
-                    second_pos_inf_index = idx;
-                }
+                if (first_pos_inf_index < 0) first_pos_inf_index = idx;
+                else if (second_pos_inf_index < 0) second_pos_inf_index = idx;
             }
-            // -Inf contributes 0 probability mass and does not affect finite stats.
             return;
         }
 
@@ -147,7 +108,7 @@ struct Wave32EntropyLaneState {
         }
 
         if (x > max_logit) {
-            const double raw_delta = max_logit - x;  // <= 0
+            const double raw_delta = max_logit - x;
             const double delta = (temperature == 1.0) ? raw_delta : (raw_delta / temperature);
             if (std::isfinite(delta)) {
                 const double scale = std::exp(delta);
@@ -159,13 +120,12 @@ struct Wave32EntropyLaneState {
                     sum_exp = 1.0;
                 }
             } else {
-                // Overflow in (max_logit - x) / T implies delta -> -Inf, so scale -> 0.
                 sum_x_exp = 0.0;
                 sum_exp = 1.0;
             }
             max_logit = x;
         } else {
-            const double raw_diff = x - max_logit;  // <= 0
+            const double raw_diff = x - max_logit;
             const double diff = (temperature == 1.0) ? raw_diff : (raw_diff / temperature);
             if (std::isfinite(diff)) {
                 const double w = std::exp(diff);
@@ -184,24 +144,18 @@ struct Wave32EntropyLaneState {
         out.has_nan = a.has_nan || b.has_nan;
         out.finite_count = a.finite_count + b.finite_count;
         out.pos_inf_count = a.pos_inf_count + b.pos_inf_count;
-
-        // Track up to two +Inf indices deterministically.
         out.first_pos_inf_index = a.first_pos_inf_index;
         out.second_pos_inf_index = a.second_pos_inf_index;
+
         auto push_pos_inf = [&](std::int32_t idx) noexcept {
-            if (idx < 0) {
-                return;
-            }
-            if (out.first_pos_inf_index < 0) {
-                out.first_pos_inf_index = idx;
-            } else if (out.second_pos_inf_index < 0 && idx != out.first_pos_inf_index) {
+            if (idx < 0) return;
+            if (out.first_pos_inf_index < 0) out.first_pos_inf_index = idx;
+            else if (out.second_pos_inf_index < 0 && idx != out.first_pos_inf_index)
                 out.second_pos_inf_index = idx;
-            }
         };
         push_pos_inf(b.first_pos_inf_index);
         push_pos_inf(b.second_pos_inf_index);
 
-        // Merge top-2 finite logits.
         out.top1_logit = a.top1_logit;
         out.top1_index = a.top1_index;
         out.top2_logit = a.top2_logit;
@@ -209,33 +163,22 @@ struct Wave32EntropyLaneState {
         out.push_top2(b.top1_logit, b.top1_index);
         out.push_top2(b.top2_logit, b.top2_index);
 
-        if (a.sum_exp == 0.0 && b.sum_exp == 0.0) {
-            return out;
-        }
+        if (a.sum_exp == 0.0 && b.sum_exp == 0.0) return out;
         if (a.sum_exp == 0.0) {
-            out.max_logit = b.max_logit;
-            out.sum_exp = b.sum_exp;
-            out.sum_x_exp = b.sum_x_exp;
+            out.max_logit = b.max_logit; out.sum_exp = b.sum_exp; out.sum_x_exp = b.sum_x_exp;
             return out;
         }
         if (b.sum_exp == 0.0) {
-            out.max_logit = a.max_logit;
-            out.sum_exp = a.sum_exp;
-            out.sum_x_exp = a.sum_x_exp;
+            out.max_logit = a.max_logit; out.sum_exp = a.sum_exp; out.sum_x_exp = a.sum_x_exp;
             return out;
         }
 
-        const double m = (a.max_logit >= b.max_logit) ? a.max_logit : b.max_logit;
+        const double m = std::max(a.max_logit, b.max_logit);
         out.max_logit = m;
+        const double da = (temperature == 1.0) ? (a.max_logit - m) : ((a.max_logit - m) / temperature);
+        const double db = (temperature == 1.0) ? (b.max_logit - m) : ((b.max_logit - m) / temperature);
 
-        const double raw_da = a.max_logit - m;  // <= 0
-        const double raw_db = b.max_logit - m;  // <= 0
-        const double da = (temperature == 1.0) ? raw_da : (raw_da / temperature);
-        const double db = (temperature == 1.0) ? raw_db : (raw_db / temperature);
-
-        double d_total = 0.0;
-        double s_total = 0.0;
-
+        double d_total = 0.0, s_total = 0.0;
         if (std::isfinite(da)) {
             const double alpha = std::exp(da);
             if (alpha > 0.0) {
@@ -250,7 +193,6 @@ struct Wave32EntropyLaneState {
                 s_total += beta * (b.sum_x_exp + b.sum_exp * db);
             }
         }
-
         out.sum_exp = d_total;
         out.sum_x_exp = s_total;
         return out;
@@ -258,11 +200,11 @@ struct Wave32EntropyLaneState {
 };
 
 struct DraftLogitEntropyMetrics {
-    double shannon_entropy = 0.0;      // H(p) in nats, clamped to [0, ln(V)]
-    double normalized_entropy = 1.0;   // H(p) / ln(V) in [0, 1] (1.0 on invalid fallback)
-    double top1_prob = 0.0;            // p_(1) in [0, 1]
-    double top2_prob = 0.0;            // p_(2) in [0, 1]
-    double top1_top2_margin = 0.0;     // max(0, p_(1) - p_(2)) in [0, 1]
+    double shannon_entropy = 0.0;
+    double normalized_entropy = 1.0;
+    double top1_prob = 0.0;
+    double top2_prob = 0.0;
+    double top1_top2_margin = 0.0;
     double max_logit = -std::numeric_limits<double>::infinity();
     std::int32_t top1_index = -1;
     std::int32_t top2_index = -1;
@@ -278,23 +220,18 @@ struct EntropyAdaptiveSpecConfig {
     std::uint32_t min_beam_width = kEntropySpecMinBeamWidth;
     std::uint32_t max_beam_width = kEntropySpecMaxBeamWidth;
     std::uint32_t max_verify_node_budget = kEntropySpecMaxVerifyNodeBudget;
-
-    // Fallback when env toggle STRATA_ENTROPY_SPEC_DEPTH is OFF (used by plan_step_gated).
     std::uint32_t fixed_fallback_depth = 4u;
     std::uint32_t fixed_fallback_beam_width = 1u;
 
-    // EMA acceptance feedback parameters.
     double ema_alpha = 0.25;
     double initial_ema_acceptance = 0.85;
     double ema_throttle_threshold = 0.40;
     double ema_emergency_halt_threshold = 0.15;
 
-    // RX 7800 XT (gfx1101) Wave32 speculative verify/draft latency model (microseconds).
     double verify_base_latency_us = 850.0;
     double draft_step_latency_us = 45.0;
     double verify_node_latency_us = 12.0;
 
-    // Early-stop branch pruning thresholds.
     double min_cumulative_prob = 0.05;
     double halt_step_entropy_nats = 3.0;
     double moderate_cum_prob_threshold = 0.20;
@@ -341,45 +278,30 @@ public:
           ema_acceptance_rate_(config_.initial_ema_acceptance),
           last_step_acceptance_rate_(config_.initial_ema_acceptance) {}
 
-    // Single-pass Wave32-friendly entropy & Top-1/Top-2 margin estimator over draft logits.
     template <typename FloatT>
     static DraftLogitEntropyMetrics compute_logit_entropy_wave32(
-        const FloatT* logits,
-        std::size_t vocab_size,
-        double temperature = 1.0) noexcept {
+        const FloatT* logits, std::size_t vocab_size, double temperature = 1.0) noexcept {
         DraftLogitEntropyMetrics out{};
         out.vocab_size = vocab_size;
-
         if (logits == nullptr || vocab_size == 0u) {
             out.status = EntropySpecNumericStatus::EmptyInput;
-            out.valid = false;
-            out.shannon_entropy = 0.0;
-            out.normalized_entropy = 1.0;
             return out;
         }
-
         if (!std::isfinite(temperature) || temperature <= 0.0) {
             out.status = EntropySpecNumericStatus::InvalidTemperature;
-            out.valid = false;
-            out.shannon_entropy = 0.0;
-            out.normalized_entropy = 1.0;
             return out;
         }
 
-        // 32-lane strided single pass mirroring RX 7800 XT Wave32 execution.
-        // Temperature is applied to shifted differences (x - max_logit) / T inside
-        // observe/merge to avoid 0 * +Inf = NaN on subnormal T or premature overflow.
         std::array<Wave32EntropyLaneState, kEntropySpecWaveSize> lanes{};
         for (std::size_t i = 0u; i < vocab_size; ++i) {
-            const double raw = static_cast<double>(logits[i]);
             const std::int32_t idx =
                 (i <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
                     ? static_cast<std::int32_t>(i)
                     : std::numeric_limits<std::int32_t>::max();
-            lanes[i & (kEntropySpecWaveSize - 1u)].observe(raw, idx, temperature);
+            lanes[i & (kEntropySpecWaveSize - 1u)].observe(
+                static_cast<double>(logits[i]), idx, temperature);
         }
 
-        // 5-step Wave32 butterfly tree reduction (strides 16, 8, 4, 2, 1).
         for (std::uint32_t stride = kEntropySpecWaveSize >> 1u; stride > 0u; stride >>= 1u) {
             for (std::uint32_t lane = 0u; lane < stride; ++lane) {
                 lanes[lane] =
@@ -392,93 +314,66 @@ public:
         const double max_entropy =
             (vocab_size > 1u) ? std::log(static_cast<double>(vocab_size)) : 0.0;
 
-        // NaN guard: conservative maximum-uncertainty fallback so controller shrinks depth safely.
         if (r.has_nan) {
             out.status = EntropySpecNumericStatus::NaNDetected;
-            out.valid = false;
             out.shannon_entropy = max_entropy;
             out.normalized_entropy = (vocab_size > 1u) ? 1.0 : 0.0;
-            out.top1_prob = 0.0;
-            out.top2_prob = 0.0;
-            out.top1_top2_margin = 0.0;
             return out;
         }
 
-        // +Inf handling: exact limit of softmax as logit -> +Inf.
         if (r.pos_inf_count > 0u) {
             out.max_logit = std::numeric_limits<double>::infinity();
             out.top1_index = r.first_pos_inf_index;
+            out.valid = true;
             if (r.pos_inf_count == 1u) {
                 out.status = EntropySpecNumericStatus::PosInfDetected;
-                out.valid = true;
-                out.shannon_entropy = 0.0;
                 out.normalized_entropy = 0.0;
                 out.top1_prob = 1.0;
-                out.top2_prob = 0.0;
                 out.top1_top2_margin = 1.0;
                 out.top2_index = r.top1_index;
             } else {
                 const double k = static_cast<double>(r.pos_inf_count);
-                const double h = std::log(k);
                 out.status = EntropySpecNumericStatus::PosInfTieFallback;
-                out.valid = true;
-                out.shannon_entropy = clamp_unit_range(h, 0.0, max_entropy);
+                out.shannon_entropy = clamp_unit_range(std::log(k), 0.0, max_entropy);
                 out.normalized_entropy =
                     (max_entropy > 0.0) ? clamp_unit_range(out.shannon_entropy / max_entropy, 0.0, 1.0)
                                         : 0.0;
                 out.top1_prob = 1.0 / k;
                 out.top2_prob = 1.0 / k;
-                out.top1_top2_margin = 0.0;
                 out.top2_index = r.second_pos_inf_index;
             }
             return out;
         }
 
-        // All -Inf (fully masked logits): uniform maximum-uncertainty fallback.
         if (r.finite_count == 0u || r.sum_exp <= 0.0 || !std::isfinite(r.sum_exp)) {
             out.status = EntropySpecNumericStatus::AllNegInfFallback;
-            out.valid = false;
             out.shannon_entropy = max_entropy;
             out.normalized_entropy = (vocab_size > 1u) ? 1.0 : 0.0;
             const double inv_v = 1.0 / static_cast<double>(vocab_size);
             out.top1_prob = inv_v;
             out.top2_prob = (vocab_size > 1u) ? inv_v : 0.0;
-            out.top1_top2_margin = 0.0;
             return out;
         }
 
-        // Standard finite softmax entropy: H(p) = ln(d) - s / d.
         double h = std::log(r.sum_exp) - (r.sum_x_exp / r.sum_exp);
-        if (!std::isfinite(h) || h < 0.0) {
-            h = 0.0;
-        }
-        if (max_entropy > 0.0 && h > max_entropy) {
-            h = max_entropy;
-        }
+        if (!std::isfinite(h) || h < 0.0) h = 0.0;
+        if (max_entropy > 0.0 && h > max_entropy) h = max_entropy;
 
-        double p1 = 0.0;
-        if (r.top1_index >= 0 && std::isfinite(r.top1_logit)) {
-            const double raw_d1 = r.top1_logit - r.max_logit;
-            const double d1 = (temperature == 1.0) ? raw_d1 : (raw_d1 / temperature);
-            p1 = std::isfinite(d1) ? (std::exp(d1) / r.sum_exp) : 0.0;
-        }
-        double p2 = 0.0;
-        if (r.top2_index >= 0 && std::isfinite(r.top2_logit)) {
-            const double raw_d2 = r.top2_logit - r.max_logit;
-            const double d2 = (temperature == 1.0) ? raw_d2 : (raw_d2 / temperature);
-            p2 = std::isfinite(d2) ? (std::exp(d2) / r.sum_exp) : 0.0;
-        }
+        auto top_prob = [&](std::int32_t idx, double logit) noexcept {
+            if (idx < 0 || !std::isfinite(logit)) return 0.0;
+            const double d = (temperature == 1.0) ? (logit - r.max_logit)
+                                                  : ((logit - r.max_logit) / temperature);
+            return std::isfinite(d) ? clamp_unit_range(std::exp(d) / r.sum_exp, 0.0, 1.0) : 0.0;
+        };
 
-        p1 = clamp_unit_range(p1, 0.0, 1.0);
-        p2 = clamp_unit_range(p2, 0.0, 1.0);
-        const double margin = clamp_unit_range(p1 - p2, 0.0, 1.0);
-
+        const double p1 = top_prob(r.top1_index, r.top1_logit);
+        const double p2 = top_prob(r.top2_index, r.top2_logit);
         out.shannon_entropy = h;
         out.normalized_entropy =
             (max_entropy > 0.0) ? clamp_unit_range(h / max_entropy, 0.0, 1.0) : 0.0;
         out.top1_prob = p1;
         out.top2_prob = p2;
-        out.top1_top2_margin = margin;
+        out.top1_top2_margin = clamp_unit_range(p1 - p2, 0.0, 1.0);
         out.max_logit = r.max_logit;
         out.top1_index = r.top1_index;
         out.top2_index = r.top2_index;
@@ -488,44 +383,31 @@ public:
     }
 
     static DraftLogitEntropyMetrics compute_logit_entropy_wave32(
-        std::span<const float> logits,
-        double temperature = 1.0) noexcept {
+        std::span<const float> logits, double temperature = 1.0) noexcept {
         return compute_logit_entropy_wave32(logits.data(), logits.size(), temperature);
     }
 
     static DraftLogitEntropyMetrics compute_logit_entropy_wave32(
-        const std::vector<float>& logits,
-        double temperature = 1.0) noexcept {
+        const std::vector<float>& logits, double temperature = 1.0) noexcept {
         return compute_logit_entropy_wave32(logits.data(), logits.size(), temperature);
     }
 
-    // Record target-model verification feedback to update EMA acceptance rate.
     void record_verify_outcome(std::uint32_t drafted, std::uint32_t accepted) noexcept {
-        if (drafted == 0u) {
-            return;
-        }
-        const std::uint32_t clamped_accepted = (accepted > drafted) ? drafted : accepted;
-        const double step_rate =
-            static_cast<double>(clamped_accepted) / static_cast<double>(drafted);
+        if (drafted == 0u) return;
+        const std::uint32_t clamped = std::min(accepted, drafted);
+        const double step_rate = static_cast<double>(clamped) / static_cast<double>(drafted);
 
         ++verify_steps_;
-        total_drafted_ += static_cast<std::uint64_t>(drafted);
-        total_accepted_ += static_cast<std::uint64_t>(clamped_accepted);
+        total_drafted_ += drafted;
+        total_accepted_ += clamped;
         last_step_acceptance_rate_ = step_rate;
-
-        ema_acceptance_rate_ =
-            config_.ema_alpha * step_rate + (1.0 - config_.ema_alpha) * ema_acceptance_rate_;
-        ema_acceptance_rate_ = clamp_unit_range(ema_acceptance_rate_, 0.0, 1.0);
-
-        if (step_rate < config_.ema_throttle_threshold) {
-            ++consecutive_low_accept_steps_;
-        } else {
-            consecutive_low_accept_steps_ = 0u;
-        }
+        ema_acceptance_rate_ = clamp_unit_range(
+            config_.ema_alpha * step_rate + (1.0 - config_.ema_alpha) * ema_acceptance_rate_,
+            0.0, 1.0);
+        consecutive_low_accept_steps_ =
+            (step_rate < config_.ema_throttle_threshold) ? (consecutive_low_accept_steps_ + 1u) : 0u;
     }
 
-    // Select (target_depth, target_beam_width, verify_node_budget) maximizing
-    // expected accepted_tokens / step_latency_us.
     EntropyAdaptiveSpecPlan plan_step(const DraftLogitEntropyMetrics& metrics) const noexcept {
         EntropyAdaptiveSpecPlan plan{};
         plan.metrics = metrics;
@@ -539,7 +421,6 @@ public:
             std::isfinite(metrics.top2_prob) &&
             std::isfinite(metrics.top1_top2_margin);
         if (!metrics.valid || !metrics_finite) {
-            // Safe conservative shrink on NaN / empty / all-neg-inf / invalid temperature.
             if (!metrics_finite) {
                 plan.metrics.valid = false;
                 plan.metrics.shannon_entropy = 0.0;
@@ -562,18 +443,14 @@ public:
             return plan;
         }
 
-        // Fuse live entropy confidence, Top-1 probability, Top-1/Top-2 margin, and EMA feedback.
         const double entropy_conf = clamp_unit_range(1.0 - metrics.normalized_entropy, 0.0, 1.0);
         const double p_live = clamp_unit_range(
             0.55 * entropy_conf + 0.30 * metrics.top1_prob + 0.15 * metrics.top1_top2_margin,
             0.02, 0.99);
-
         const double ema_clamped = clamp_unit_range(ema_acceptance_rate_, 0.05, 0.99);
-        // Weighted geometric fusion: either high entropy OR low EMA acceptance throttles p_base.
         const double p_base =
             clamp_unit_range(std::pow(p_live, 0.65) * std::pow(ema_clamped, 0.35), 0.02, 0.99);
 
-        // Search all valid (depth, beam_width) pairs under verify_node_budget <= 64.
         double best_score = -1.0;
         std::uint32_t best_depth = config_.min_depth;
         std::uint32_t best_beam = config_.min_beam_width;
@@ -582,34 +459,23 @@ public:
         double best_expected_accepted = 1.0;
         double best_latency_us = estimate_step_latency_us(best_depth, best_nodes);
 
-        // Marginal probability mass potentially captured by each extra beam candidate.
         const double safe_top2_prob = clamp_unit_range(metrics.top2_prob, 0.0, 1.0);
-        const double per_extra_beam_gain =
-            std::min(safe_top2_prob * 0.70, p_base * 0.35);
+        const double per_extra_beam_gain = std::min(safe_top2_prob * 0.70, p_base * 0.35);
 
         for (std::uint32_t depth = config_.min_depth; depth <= config_.max_depth; ++depth) {
-            for (std::uint32_t beam = config_.min_beam_width; beam <= config_.max_beam_width;
-                 ++beam) {
+            for (std::uint32_t beam = config_.min_beam_width; beam <= config_.max_beam_width; ++beam) {
                 const std::uint64_t raw_nodes =
                     1ull + static_cast<std::uint64_t>(depth) * static_cast<std::uint64_t>(beam);
-                if (raw_nodes > static_cast<std::uint64_t>(config_.max_verify_node_budget)) {
-                    continue;
-                }
+                if (raw_nodes > static_cast<std::uint64_t>(config_.max_verify_node_budget)) continue;
                 const std::uint32_t nodes = static_cast<std::uint32_t>(raw_nodes);
-
-                // Diminishing beam gain across B = 1..4 based on observed top2 mass.
-                double beam_boost = 0.0;
-                if (beam > 1u && per_extra_beam_gain > 0.0) {
-                    const double extra_beams = static_cast<double>(beam - 1u);
-                    // Diminishing returns: ln(1 + extra_beams) scales 1->0, 2->0.69, 3->1.10, 4->1.39
-                    beam_boost = per_extra_beam_gain * std::log1p(extra_beams);
-                }
+                const double beam_boost =
+                    (beam > 1u && per_extra_beam_gain > 0.0)
+                        ? (per_extra_beam_gain * std::log1p(static_cast<double>(beam - 1u)))
+                        : 0.0;
                 const double p_eff = clamp_unit_range(p_base + beam_boost, 0.02, 0.995);
-
                 const double exp_acc = expected_accepted_geometric(p_eff, depth);
                 const double lat_us = estimate_step_latency_us(depth, nodes);
                 const double score = exp_acc / lat_us;
-
                 if (score > best_score) {
                     best_score = score;
                     best_depth = depth;
@@ -643,8 +509,7 @@ public:
     }
 
     template <typename FloatT>
-    EntropyAdaptiveSpecPlan plan_step(const FloatT* logits,
-                                      std::size_t vocab_size,
+    EntropyAdaptiveSpecPlan plan_step(const FloatT* logits, std::size_t vocab_size,
                                       double temperature = 1.0) const noexcept {
         return plan_step(compute_logit_entropy_wave32(logits, vocab_size, temperature));
     }
@@ -654,14 +519,11 @@ public:
         return plan_step(logits.data(), logits.size(), temperature);
     }
 
-    // Env-gated entry point: returns fixed fallback plan when STRATA_ENTROPY_SPEC_DEPTH != "1".
     template <typename FloatT>
-    EntropyAdaptiveSpecPlan plan_step_gated(const FloatT* logits,
-                                            std::size_t vocab_size,
+    EntropyAdaptiveSpecPlan plan_step_gated(const FloatT* logits, std::size_t vocab_size,
                                             double temperature = 1.0) const noexcept {
         if (!entropy_spec_depth_enabled()) {
             EntropyAdaptiveSpecPlan fixed{};
-            fixed.env_enabled = false;
             fixed.target_depth = config_.fixed_fallback_depth;
             fixed.target_beam_width = config_.fixed_fallback_beam_width;
             fixed.verify_node_budget =
@@ -680,7 +542,6 @@ public:
         return plan_step(logits, vocab_size, temperature);
     }
 
-    // Early-stop trigger to abort hopeless draft branches immediately during rollout.
     EntropySpecHaltDecision evaluate_early_stop(std::uint32_t current_depth,
                                                 double cumulative_prob,
                                                 double step_entropy) const noexcept {
@@ -688,15 +549,11 @@ public:
             cumulative_prob < 0.0 || step_entropy < 0.0) {
             return {true, EntropySpecHaltReason::NonFiniteInput};
         }
-        if (current_depth >= config_.max_depth) {
-            return {true, EntropySpecHaltReason::DepthCapReached};
-        }
-        if (cumulative_prob < config_.min_cumulative_prob) {
+        if (current_depth >= config_.max_depth) return {true, EntropySpecHaltReason::DepthCapReached};
+        if (cumulative_prob < config_.min_cumulative_prob)
             return {true, EntropySpecHaltReason::LowCumulativeProb};
-        }
-        if (step_entropy > config_.halt_step_entropy_nats) {
+        if (step_entropy > config_.halt_step_entropy_nats)
             return {true, EntropySpecHaltReason::HighStepEntropy};
-        }
         if (current_depth >= 2u && cumulative_prob < config_.moderate_cum_prob_threshold &&
             step_entropy > config_.moderate_entropy_nats) {
             return {true, EntropySpecHaltReason::CombinedDecay};
@@ -708,8 +565,7 @@ public:
         return {false, EntropySpecHaltReason::Continue};
     }
 
-    bool should_halt_draft_expansion(std::uint32_t current_depth,
-                                     double cumulative_prob,
+    bool should_halt_draft_expansion(std::uint32_t current_depth, double cumulative_prob,
                                      double step_entropy) const noexcept {
         return evaluate_early_stop(current_depth, cumulative_prob, step_entropy).should_halt;
     }
@@ -727,32 +583,18 @@ public:
     double ema_acceptance_rate() const noexcept { return ema_acceptance_rate_; }
 
     EntropyAdaptiveSpecTelemetry telemetry() const noexcept {
-        EntropyAdaptiveSpecTelemetry t{};
-        t.verify_steps = verify_steps_;
-        t.total_drafted = total_drafted_;
-        t.total_accepted = total_accepted_;
-        t.ema_acceptance_rate = ema_acceptance_rate_;
-        t.last_step_acceptance_rate = last_step_acceptance_rate_;
-        t.consecutive_low_accept_steps = consecutive_low_accept_steps_;
-        return t;
+        return {verify_steps_, total_drafted_, total_accepted_,
+                ema_acceptance_rate_, last_step_acceptance_rate_, consecutive_low_accept_steps_};
     }
 
 private:
     static double clamp_unit_range(double v, double lo, double hi) noexcept {
-        if (!std::isfinite(v)) {
-            return lo;
-        }
-        if (v < lo) {
-            return lo;
-        }
-        if (v > hi) {
-            return hi;
-        }
-        return v;
+        return std::clamp(sota_common::sanitize_finite_f64(v, lo), lo, hi);
     }
 
     static double sanitize_positive(double v, double fallback) noexcept {
-        return (std::isfinite(v) && v > 0.0) ? v : fallback;
+        const double f = sota_common::sanitize_finite_f64(v, fallback);
+        return (f > 0.0) ? f : fallback;
     }
 
     static EntropyAdaptiveSpecConfig sanitize_config(EntropyAdaptiveSpecConfig cfg) noexcept {
@@ -762,9 +604,8 @@ private:
             std::clamp(cfg.min_beam_width, kEntropySpecMinBeamWidth, kEntropySpecMaxBeamWidth);
         cfg.max_beam_width =
             std::clamp(cfg.max_beam_width, cfg.min_beam_width, kEntropySpecMaxBeamWidth);
-        const std::uint32_t min_required_nodes =
-            1u + cfg.min_depth * cfg.min_beam_width;
-        const std::uint32_t budget_floor = std::max<std::uint32_t>(2u, min_required_nodes);
+        const std::uint32_t budget_floor =
+            std::max<std::uint32_t>(2u, 1u + cfg.min_depth * cfg.min_beam_width);
         cfg.max_verify_node_budget =
             std::clamp(cfg.max_verify_node_budget, budget_floor, kEntropySpecMaxVerifyNodeBudget);
         cfg.fixed_fallback_depth =
@@ -788,11 +629,9 @@ private:
         cfg.ema_throttle_threshold = clamp_unit_range(cfg.ema_throttle_threshold, 0.05, 0.95);
         cfg.ema_emergency_halt_threshold =
             clamp_unit_range(cfg.ema_emergency_halt_threshold, 0.01, cfg.ema_throttle_threshold);
-
         cfg.verify_base_latency_us = sanitize_positive(cfg.verify_base_latency_us, 850.0);
         cfg.draft_step_latency_us = sanitize_positive(cfg.draft_step_latency_us, 45.0);
         cfg.verify_node_latency_us = sanitize_positive(cfg.verify_node_latency_us, 12.0);
-
         cfg.min_cumulative_prob = clamp_unit_range(cfg.min_cumulative_prob, 1e-6, 0.99);
         cfg.halt_step_entropy_nats = sanitize_positive(cfg.halt_step_entropy_nats, 3.0);
         cfg.moderate_cum_prob_threshold =
@@ -802,18 +641,15 @@ private:
     }
 
     std::uint32_t compute_node_budget(std::uint32_t depth, std::uint32_t beam_width) const noexcept {
-        // Root (1 node) + depth levels capped at beam_width nodes per level, hard-capped <= 64.
         const std::uint64_t raw =
             1ull + static_cast<std::uint64_t>(depth) * static_cast<std::uint64_t>(beam_width);
-        const std::uint64_t cap = static_cast<std::uint64_t>(config_.max_verify_node_budget);
-        return static_cast<std::uint32_t>((raw > cap) ? cap : raw);
+        return static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(raw, config_.max_verify_node_budget));
     }
 
     static double expected_accepted_geometric(double p, std::uint32_t depth) noexcept {
         const double pc = clamp_unit_range(p, 0.0, 1.0);
-        if (1.0 - pc < 1e-9) {
-            return static_cast<double>(depth + 1u);
-        }
+        if (1.0 - pc < 1e-9) return static_cast<double>(depth + 1u);
         return (1.0 - std::pow(pc, static_cast<double>(depth + 1u))) / (1.0 - pc);
     }
 
