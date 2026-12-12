@@ -37,6 +37,9 @@ namespace {
 // ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "s2_expert_grouped requires gfx1101 Wave32");
+#endif
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
@@ -87,20 +90,14 @@ std::atomic<int> g_last_path{-1};
 bool old_kernels() {
     const int s = g_select_old.load(std::memory_order_relaxed);
     if (s >= 0) return s != 0;
-    static const bool env = [] {
-        const char* e = std::getenv("STRATA_OLD_GROUPED");
-        return e != nullptr && e[0] == '1';
-    }();
-    return env;
+    const char* e = std::getenv("STRATA_OLD_GROUPED");
+    return e != nullptr && e[0] == '1';
 }
 
 long long pair_min_hits() {
     if (g_select_old.load(std::memory_order_relaxed) >= 0) return 0;
-    static const long long n = [] {
-        const char* e = std::getenv("STRATA_GROUPED_PAIR_MIN_HITS");
-        return e != nullptr ? std::atoll(e) : 0LL;
-    }();
-    return n;
+    const char* e = std::getenv("STRATA_GROUPED_PAIR_MIN_HITS");
+    return e != nullptr ? std::atoll(e) : 0LL;
 }
 
 bool new_grouped(const void* x_q8_0, const void* scratch) {
@@ -145,11 +142,8 @@ void launch_hit_gu(bool fast, const uint8_t* blob_base, const int32_t* slot_inde
 }
 
 bool swiglu_q8_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_S2_SWIGLU_Q8");
-        return e == nullptr || e[0] != '0';
-    }();
-    return on;
+    const char* e = std::getenv("STRATA_S2_SWIGLU_Q8");
+    return e == nullptr || e[0] != '0';
 }
 
 void launch_hit_swiglu_q8(bool fast, float* gate_up, uint8_t* h_q8_0, float* h_scales, long long cap,

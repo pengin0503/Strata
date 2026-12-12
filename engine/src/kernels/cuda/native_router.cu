@@ -69,7 +69,7 @@ __device__ __forceinline__ int nr_shfl_xor_i32(int v) {
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xf, 0xf, false);
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O, 32);
@@ -240,14 +240,10 @@ __global__ void route_multi_k(const float* __restrict__ logits, int32_t* __restr
 }
 
 inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int& k2) {
-    static const int env_k1 = [] {
-        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K1");
-        return v ? std::atoi(v) : 0;
-    }();
-    static const int env_k2 = [] {
-        const char* v = std::getenv("STRATA_MOE_DECOUPLED_K2");
-        return v ? std::atoi(v) : 0;
-    }();
+    const char* v1 = std::getenv("STRATA_MOE_DECOUPLED_K1");
+    const char* v2 = std::getenv("STRATA_MOE_DECOUPLED_K2");
+    const int env_k1 = v1 ? std::atoi(v1) : 0;
+    const int env_k2 = v2 ? std::atoi(v2) : 0;
     active = (env_k1 > 0 || env_k2 > 0);
     if (!active) return;
     k1 = (env_k1 > 0 && env_k1 <= k) ? env_k1 : k;
@@ -287,7 +283,7 @@ void launch_route_multi(const float* logits, int32_t* ids, float* weights, int n
 // picked when its logit is within `margin` of the replaced one; the weights are then the softmax of the selected
 // logits (the router's renormalisation).  Tokens without a swap keep the router's exact bits.
 // stats (device, 4 x uint64): [0] tail entries seen, [1] swaps, [2] non-resident entries before, [3] after.
-STRATA_ROUTER_LAUNCH_BOUNDS(32, 4)
+STRATA_ROUTER_LAUNCH_BOUNDS(32, 8)
 __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                  const int32_t* __restrict__ res, int n_tok, float margin, int lo, int hi,
                                  unsigned long long* __restrict__ stats) {

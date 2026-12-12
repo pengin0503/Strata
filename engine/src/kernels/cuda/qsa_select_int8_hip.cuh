@@ -1,10 +1,17 @@
 // src/kernels/cuda/qsa_select_int8_hip.cuh - opt-in ROCm/HIP Wave32 INT8 pooled indexer
-// two-pass QSA block scoring hook.
+// two-pass QSA block scoring hook, tuned for RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2).
 // Included by qsa_select.cu inside namespace strata::kernels.
 #pragma once
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
 namespace {
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_select_int8_hip.cuh requires gfx1101 Wave32");
+#endif
+
+constexpr uint32_t kQsaIdx8Rx7800XtCUs = 60u;
+constexpr uint32_t kQsaIdx8ScatterMaxGrid = kQsaIdx8Rx7800XtCUs * 4u;  // 240 WGs persistent 60-CU grid
 
 // Opt-in default-OFF (`STRATA_QSA_INDEXER_INT8=1`) ROCm/HIP Wave32 INT8 pooled indexer
 // two-pass scoring hook (from `strata/kernels/qsa_indexer_int8_hip.cuh`).
@@ -16,7 +23,7 @@ inline const qsa_idx8::QsaIndexerInt8Config& qsa_idx8_hip_config() noexcept {
 
 #if defined(__HIPCC__)
 // Scatter rescored exact FP32 candidate scores back into a query's score row.
-__global__ void __launch_bounds__(256) qsa_idx8_scatter_scores_kernel(const int32_t* __restrict__ candidate_ids,
+__global__ void __launch_bounds__(256, 4) qsa_idx8_scatter_scores_kernel(const int32_t* __restrict__ candidate_ids,
                                                const float* __restrict__ candidate_scores,
                                                int64_t n_candidates,
                                                int64_t n_blocks,
@@ -210,7 +217,7 @@ static bool qsa_block_scores_int8_hip(const float* pooled, const float* dead, co
         const int64_t n_cand = (h_cand_count <= 0) ? 0
                              : (static_cast<int64_t>(h_cand_count) > q_blocks ? q_blocks : static_cast<int64_t>(h_cand_count));
 
-        // Pass 2: Exact FP32 candidate rescore + scatter back into q_scores.
+        // Pass 2: Exact FP32 candidate rescore + scatter back into q_scores on a 60-CU persistent grid.
         if (n_cand > 0) {
             if (!qsa_idx8::hip::launch_qsa_idx8_rescore_candidates_fp32(
                     cfg, pooled, q_idx + qi * IDX_HEADS * IDX_DIM, ws.d_cand_ids, n_cand, q_blocks,
@@ -219,7 +226,8 @@ static bool qsa_block_scores_int8_hip(const float* pooled, const float* dead, co
             }
             constexpr uint32_t kScatterThreads = 256u;
             const int64_t sblocks = (n_cand + kScatterThreads - 1) / kScatterThreads;
-            const uint32_t sgrid = (sblocks > 65535) ? 65535u : static_cast<uint32_t>(sblocks);
+            const uint32_t sgrid = (sblocks > kQsaIdx8ScatterMaxGrid) ? kQsaIdx8ScatterMaxGrid
+                                                                      : static_cast<uint32_t>(sblocks);
             qsa_idx8_scatter_scores_kernel<<<dim3(sgrid), dim3(kScatterThreads), 0, st>>>(
                 ws.d_cand_ids, ws.d_cand_scores, n_cand, q_blocks, q_scores);
         }

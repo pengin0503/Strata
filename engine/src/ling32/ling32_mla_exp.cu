@@ -504,4 +504,6 @@ void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const u
 
 }  // namespace strata::ling32::gpu
 
+#else
+// AMD RX 7800 XT (gfx1101, Wave32, HIP): expanded-form WMMA MLA is implemented in ling32_mla_exp_hip.cu (mla_exph_*).
 #endif  // !STRATA_USE_HIP

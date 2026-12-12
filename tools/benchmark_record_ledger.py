@@ -29,6 +29,7 @@ import datetime as _dt
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -55,7 +56,25 @@ def _utc_now_iso() -> str:
 
 
 def _canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def compute_record_sha256(kind: str, record: Dict[str, Any]) -> str:
@@ -120,14 +139,15 @@ def compute_efficiency(
     """Compute tok/J and JPY per 1M tokens at the configured electricity rate."""
     tps = _safe_float(tok_per_s)
     watts = _safe_float(avg_power_w)
+    rate = _safe_float(jpy_per_kwh)
     if tps is None or watts is None or tps <= 0.0 or watts <= 0.0:
         return {"tok_j": None, "jpy_per_1m_tok": None}
     tok_j = tps / watts
     # 1 kWh = 3.6e6 J -> JPY per 1M tok = (1e6 / tok_j) / 3.6e6 * jpy_per_kwh
-    jpy_per_1m_tok = (jpy_per_kwh / 3.6) / tok_j
+    jpy_per_1m_tok = ((rate / 3.6) / tok_j) if (rate is not None and rate >= 0.0) else None
     return {
         "tok_j": round(tok_j, 4),
-        "jpy_per_1m_tok": round(jpy_per_1m_tok, 2),
+        "jpy_per_1m_tok": round(jpy_per_1m_tok, 2) if jpy_per_1m_tok is not None else None,
     }
 
 
@@ -142,15 +162,20 @@ def compare_power_efficiency(
     jpy_per_kwh: float = ELECTRICITY_JPY_PER_KWH,
 ) -> Dict[str, Any]:
     """Compute candidate vs baseline power efficiency (tok/J and JPY/1M tok)."""
+    rate = _safe_float(jpy_per_kwh)
     cand_eff = compute_efficiency(cand_tok_s, cand_power_w, jpy_per_kwh=jpy_per_kwh)
-    if cand_eff["tok_j"] is None and _safe_float(cand_tok_j) and float(cand_tok_j) > 0.0:
-        tj = round(float(cand_tok_j), 4)
-        cand_eff = {"tok_j": tj, "jpy_per_1m_tok": round((jpy_per_kwh / 3.6) / tj, 2)}
+    cand_tj_raw = _safe_float(cand_tok_j)
+    if cand_eff["tok_j"] is None and cand_tj_raw is not None and cand_tj_raw > 0.0:
+        tj = round(cand_tj_raw, 4)
+        jpy_val = round((rate / 3.6) / cand_tj_raw, 2) if (rate is not None and rate >= 0.0) else None
+        cand_eff = {"tok_j": tj, "jpy_per_1m_tok": jpy_val}
 
     base_eff = compute_efficiency(base_tok_s, base_power_w, jpy_per_kwh=jpy_per_kwh)
-    if base_eff["tok_j"] is None and _safe_float(base_tok_j) and float(base_tok_j) > 0.0:
-        btj = round(float(base_tok_j), 4)
-        base_eff = {"tok_j": btj, "jpy_per_1m_tok": round((jpy_per_kwh / 3.6) / btj, 2)}
+    base_tj_raw = _safe_float(base_tok_j)
+    if base_eff["tok_j"] is None and base_tj_raw is not None and base_tj_raw > 0.0:
+        btj = round(base_tj_raw, 4)
+        bjpy_val = round((rate / 3.6) / base_tj_raw, 2) if (rate is not None and rate >= 0.0) else None
+        base_eff = {"tok_j": btj, "jpy_per_1m_tok": bjpy_val}
 
     tok_j_delta_pct: Optional[float] = None
     jpy_1m_delta: Optional[float] = None
@@ -339,7 +364,7 @@ def read_ledger(ledger_path: str | Path) -> List[Dict[str, Any]]:
     if not path.exists():
         return []
     entries: List[Dict[str, Any]] = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
@@ -785,14 +810,14 @@ def format_compact_json(
     max_chars: int = MAX_COMPACT_JSON_CHARS,
 ) -> str:
     """Serialize payload as compact JSON strictly <= max_chars (default 1600)."""
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(encoded) <= max_chars:
         return encoded
 
     trimmed = dict(payload)
     if "reasons" in trimmed and isinstance(trimmed["reasons"], list):
         trimmed["reasons"] = [str(r)[:48] for r in trimmed["reasons"][:3]]
-    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True)
+    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(encoded) <= max_chars:
         return encoded
 
@@ -803,7 +828,7 @@ def format_compact_json(
             "jpy_1m": p.get("jpy_1m"),
             "tok_j_delta_pct": p.get("tok_j_delta_pct"),
         }
-    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True)
+    encoded = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(encoded) <= max_chars:
         return encoded
 
@@ -814,11 +839,11 @@ def format_compact_json(
         "verdict": trimmed.get("verdict", "BLOCKED"),
         "reasons": [str(r)[:40] for r in (trimmed.get("reasons") or [])[:2]],
     }
-    encoded = json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)
+    encoded = json.dumps(minimal, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(encoded) <= max_chars:
         return encoded
     ultra_minimal = {"verdict": trimmed.get("verdict", "BLOCKED")}
-    encoded = json.dumps(ultra_minimal, separators=(",", ":"), ensure_ascii=True)
+    encoded = json.dumps(ultra_minimal, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(encoded) <= max_chars:
         return encoded
     raise ValueError(
@@ -1039,7 +1064,7 @@ def _load_json_file(path_str: str) -> Dict[str, Any]:
     if path_str == "-":
         data = json.load(sys.stdin)
     else:
-        data = json.loads(Path(path_str).read_text(encoding="utf-8"))
+        data = json.loads(Path(path_str).read_text(encoding="utf-8", errors="replace"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path_str}")
     return data
@@ -1150,7 +1175,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         compact = format_compact_json(res)
         if args.output:
-            Path(args.output).write_text(compact + "\n", encoding="utf-8")
+            _atomic_write_text(Path(args.output), compact + "\n")
         else:
             print(compact)
         if args.fail_on_reject and res.get("verdict") != "ACCEPT":
@@ -1167,7 +1192,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             audit_res = audit_bundle(bundle, run_id=args.run_id or "ledger")
         md = render_markdown_ledger(entries, audit_result=audit_res)
         if args.output:
-            Path(args.output).write_text(md, encoding="utf-8")
+            _atomic_write_text(Path(args.output), md)
         else:
             print(md, end="")
         return 0

@@ -251,13 +251,16 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
     if (model.layers, model.experts) != (LAYERS, EXPERTS):
         why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
+    import math
     need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
     need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
     if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
         has = f"{min(c.room_mib for c in cards) / 1024:.0f} GiB" + (" free" if any(c.free_mib is not None for c in cards) else "")   # free memory when it was read, else the size
         why.append(f"all the experts do not fit in the cards' memory (each card needs about {need_vram:.0f} GiB, has {has})")
-    if ram_available_gib < need_ram + RAM_SPARE_GIB:
-        why.append(f"there is not enough free RAM (about {need_ram + RAM_SPARE_GIB:.0f} GiB needed, {ram_available_gib:.0f} GiB free)")
+    ram_avail_ok = isinstance(ram_available_gib, (int, float)) and not isinstance(ram_available_gib, bool) and math.isfinite(ram_available_gib)
+    if not ram_avail_ok or ram_available_gib < need_ram + RAM_SPARE_GIB:
+        avail_shown = f"{ram_available_gib:.0f} GiB" if ram_avail_ok else "unknown"
+        why.append(f"there is not enough free RAM (about {need_ram + RAM_SPARE_GIB:.0f} GiB needed, {avail_shown} free)")
     facts = dict(arch="/".join(archs), routed_types=tuple(sorted(model.routed_types)))
     if why:
         return Decision(False, why, n, untested, need_vram, need_ram, **facts)
@@ -340,7 +343,11 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
     idx = 0
     for d in dirs:
         try:
-            props = dict(line.split(None, 1) for line in (d / "properties").read_text().splitlines() if line.strip())
+            props = {}
+            for line in (d / "properties").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    props[parts[0]] = parts[1]
             if int(props.get("simd_count", "0")) <= 0:
                 continue                                     # the CPU node
             gv = int(props.get("gfx_target_version", "0"))
@@ -349,16 +356,26 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
             mem = 0
             bank = d / "mem_banks/0/properties"
             if bank.is_file():
-                bp = dict(line.split(None, 1) for line in bank.read_text().splitlines() if line.strip())
+                bp = {}
+                for line in bank.read_text(encoding="utf-8", errors="replace").splitlines():
+                    parts = line.split(None, 1)
+                    if len(parts) == 2:
+                        bp[parts[0]] = parts[1]
                 mem = int(bp.get("size_in_bytes", "0")) >> 20
         except (OSError, ValueError):
             continue
         free = None
         try:                                                 # what is in use: the card's render node, found by the topology node's drm_render_minor
             minor = int(props.get("drm_render_minor", "0"))
-            if minor > 0 and mem:
-                used = int((pathlib.Path(root) / f"class/drm/renderD{minor}/device/mem_info_vram_used").read_text()) >> 20
-                free = max(0, mem - used)
+            if minor > 0:
+                drm_dev = pathlib.Path(root) / f"class/drm/renderD{minor}/device"
+                if not mem:
+                    total_path = drm_dev / "mem_info_vram_total"
+                    if total_path.is_file():
+                        mem = int(total_path.read_text(encoding="utf-8", errors="replace").strip()) >> 20
+                if mem:
+                    used = int((drm_dev / "mem_info_vram_used").read_text(encoding="utf-8", errors="replace").strip()) >> 20
+                    free = max(0, mem - used)
         except (OSError, ValueError):
             free = None
         cards.append(Card(idx, name, mem, 0, "amd", arch, free_mib=free))
@@ -368,11 +385,41 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
 
 def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
     """The NVIDIA cards (all, or the named ones) with their name, memory and compute capability, from nvidia-smi; [] when it cannot say."""
+    import os
+    import signal
     import subprocess
 
+    cmd = ["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,memory.free", "--format=csv,noheader,nounits"]
+    popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,memory.free", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20).stdout
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            out, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            return []
     except (OSError, subprocess.SubprocessError):
         return []
     cards = []
@@ -548,19 +595,28 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
     target = (os.environ if environ is None else environ).get("STRATA_MANIFEST")
     if not target:
         return False
+    import math
+    tmp = None
     try:
+        nv = round(d.need_vram_gib, 1) if math.isfinite(d.need_vram_gib) else 0.0
+        nr = round(d.need_ram_gib, 1) if math.isfinite(d.need_ram_gib) else 0.0
         doc = {"manifest_version": 1, "launch": {
             "split_engine_mode": mode_, "engine": "all-cards-split" if d.use_split else "native-layer-split", "reasons": list(d.reasons),
             "cards": d.cards, "card_arch": d.arch, "routed_types": list(d.routed_types), "untested": list(d.untested),
-            "need_vram_gib": round(d.need_vram_gib, 1), "need_ram_gib": round(d.need_ram_gib, 1), "amd_auto_rule": auto_rule(d)}}
+            "need_vram_gib": nv, "need_ram_gib": nr, "amd_auto_rule": auto_rule(d)}}
         path = target + ".launch.json"
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(doc, f, indent=2, sort_keys=True)
+            json.dump(doc, f, indent=2, sort_keys=True, allow_nan=False)
             f.write("\n")
         os.replace(tmp, path)
         return True
     except Exception:                                        # noqa: BLE001 - a diagnostic never stops a start
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return False
 
 
@@ -597,7 +653,10 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         model = (scan or scan_model)(native)
     except Exception as e:                                   # noqa: BLE001 - a file it cannot read is a reason, not a failed start
         return Decision(False, [f"the model file could not be read ({type(e).__name__})"])
-    context = int(_flag(args, "--max-context") or 8192)
+    try:
+        context = int(_flag(args, "--max-context") or 8192)
+    except (TypeError, ValueError):
+        context = 8192
     # an AMD architecture nobody has run (gfx1100..1103, gfx1200) starts only on the person's explicit "on", with the engine's own self-test as the guard
     experimental_ok = mode_ == "on" and bool(cards) and cards[0].vendor == "amd"
     d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
@@ -631,7 +690,10 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
             break
     if not vocab:
         return Decision(False, ["draft_vocab_en.bin is missing"], d.cards)
-    lanes = int(cfg.get("parallel") or _flag(args, "--batch") or (AMD_DEFAULT_LANES if amd else DEFAULT_LANES))
+    try:
+        lanes = int(cfg.get("parallel") or _flag(args, "--batch") or (AMD_DEFAULT_LANES if amd else DEFAULT_LANES))
+    except (TypeError, ValueError):
+        lanes = AMD_DEFAULT_LANES if amd else DEFAULT_LANES
     new = split_config(cfg, d, exe=exe, native=native, mtp_dir=mtp, draft_vocab=vocab, context=context, lanes=lanes,
                        vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack)
     cfg.clear()
@@ -655,8 +717,12 @@ def exe_takes_dflash2(exe) -> bool:
     try:
         path = pathlib.Path(exe)
         st = path.stat()
+        if st.st_size <= 0:
+            return False
         key = (str(path), st.st_size, st.st_mtime_ns)
         if key not in _split_df2:
+            if len(_split_df2) >= 64:
+                _split_df2.clear()
             with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 _split_df2[key] = data.find(_MARK_SPLIT_DF2) >= 0
         return _split_df2[key]

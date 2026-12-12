@@ -1,6 +1,6 @@
 // src/artifact/dequant.cpp - bounds/alignment/subnormal-safe dequantization runtime & `strata-dequant` CLI.
-// PR #19 Lane 03: hardened bounds checking, unaligned-safe loads, subnormal/non-finite handling,
-// IQ2 hard-block enforcement, and unrolled inner loops.
+// Zen 5 AVX-512F/F16C fast paths, L1D/L2 software prefetching, hardened bounds checking, unaligned-safe loads,
+// subnormal/non-finite handling, and IQ2 hard-block enforcement.
 #include "strata/artifact/dequant.hpp"
 
 #include <cmath>
@@ -9,6 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
+#include <immintrin.h>
+#endif
 
 namespace strata::artifact {
 
@@ -53,6 +57,26 @@ bool is_gguf_type_iq2(int32_t ggml_type) noexcept {
 
 namespace {
 
+inline void prefetch_l1(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+    (void) p;
+#endif
+}
+
+inline void prefetch_l2(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 2);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T1);
+#else
+    (void) p;
+#endif
+}
+
 inline uint16_t safe_read_u16_le(const uint8_t* p) noexcept {
     // Alignment-safe little-endian 16-bit read (zero UB on unaligned buffers).
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u));
@@ -78,6 +102,16 @@ inline float apply_scalar_safety(float v, const DequantSafeOptions& opts, bool& 
 }
 
 inline float safe_fp16_to_fp32_impl(uint16_t h, const DequantSafeOptions& opts, bool& had_nonfinite) noexcept {
+#if defined(__F16C__)
+    const uint32_t exp_bits = static_cast<uint32_t>(h) & 0x7C00u;
+    if (exp_bits == 0x7C00u) {
+        had_nonfinite = true;
+        if (opts.sanitize_nonfinite) return 0.0f;
+    } else if (exp_bits == 0u && (h & 0x03FFu) != 0u && opts.flush_subnormals) {
+        return 0.0f;
+    }
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+#else
     const uint32_t sign = (static_cast<uint32_t>(h) >> 15u) & 1u;
     uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
     uint32_t man = static_cast<uint32_t>(h) & 0x3FFu;
@@ -108,6 +142,7 @@ inline float safe_fp16_to_fp32_impl(uint16_t h, const DequantSafeOptions& opts, 
     float out = 0.0f;
     std::memcpy(&out, &f, sizeof(out));
     return out;
+#endif
 }
 
 inline float safe_bf16_to_fp32_impl(uint16_t h, const DequantSafeOptions& opts, bool& had_nonfinite) noexcept {
@@ -117,12 +152,32 @@ inline float safe_bf16_to_fp32_impl(uint16_t h, const DequantSafeOptions& opts, 
     return apply_scalar_safety(out, opts, had_nonfinite);
 }
 
-// Fast unrolled Q2_0 block dequantizer using a 4-entry LUT {-d, 0, +d, +2d} (4 elems/byte unrolled).
+// Fast Zen 5 AVX-512F / unrolled Q2_0 block dequantizer using 4-entry LUT {-d, 0, +d, +2d}.
 inline void dequant_block_q2_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
-    const float lut[4] = {-d, 0.0f, d, 2.0f * d};
     const uint8_t* qs = block + 2;
+#if defined(__AVX512F__)
+    alignas(64) const float lut16[16] = {
+        -d, 0.0f, d, 2.0f * d, -d, 0.0f, d, 2.0f * d,
+        -d, 0.0f, d, 2.0f * d, -d, 0.0f, d, 2.0f * d
+    };
+    const __m512 vlut = _mm512_load_ps(lut16);
+    const __m512i mask3 = _mm512_set1_epi32(0x03);
+    const __m512i shifts = _mm512_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6);
+    // Unpack 4 bytes -> 16 2-bit codes per ZMM store (4 iterations = 64 elements).
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t b0 = qs[g * 4 + 0];
+        const uint8_t b1 = qs[g * 4 + 1];
+        const uint8_t b2 = qs[g * 4 + 2];
+        const uint8_t b3 = qs[g * 4 + 3];
+        const __m512i bytes = _mm512_setr_epi32(
+            b0, b0, b0, b0, b1, b1, b1, b1, b2, b2, b2, b2, b3, b3, b3, b3);
+        const __m512i codes = _mm512_and_si512(_mm512_srlv_epi32(bytes, shifts), mask3);
+        _mm512_storeu_ps(out + g * 16, _mm512_permutexvar_ps(codes, vlut));
+    }
+#else
+    const float lut[4] = {-d, 0.0f, d, 2.0f * d};
     for (int i = 0; i < 16; ++i) {
         const uint8_t packed = qs[i];
         float* y = out + i * 4;
@@ -131,13 +186,25 @@ inline void dequant_block_q2_0_fast(const uint8_t* block, float* out, const Dequ
         y[2] = lut[(packed >> 4u) & 0x03u];
         y[3] = lut[(packed >> 6u) & 0x03u];
     }
+#endif
 }
 
-// Fast unrolled Q4_0 block dequantizer (4x unrolled nibble unpack).
+// Fast Zen 5 AVX-512F / unrolled Q4_0 block dequantizer.
 inline void dequant_block_q4_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
     const uint8_t* qs = block + 2;
+#if defined(__AVX512F__)
+    const __m512 vd = _mm512_set1_ps(d);
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    const __m512i bias8 = _mm512_set1_epi32(8);
+    const __m128i q_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m512i q32 = _mm512_cvtepu8_epi32(q_bytes);
+    const __m512i lo = _mm512_sub_epi32(_mm512_and_si512(q32, mask0f), bias8);
+    const __m512i hi = _mm512_sub_epi32(_mm512_srli_epi32(q32, 4), bias8);
+    _mm512_storeu_ps(out, _mm512_mul_ps(_mm512_cvtepi32_ps(lo), vd));
+    _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(hi), vd));
+#else
     for (int j = 0; j < 16; j += 4) {
         const uint8_t b0 = qs[j + 0], b1 = qs[j + 1], b2 = qs[j + 2], b3 = qs[j + 3];
         out[j + 0] = static_cast<float>(static_cast<int>(b0 & 0x0Fu) - 8) * d;
@@ -149,33 +216,80 @@ inline void dequant_block_q4_0_fast(const uint8_t* block, float* out, const Dequ
         out[j + 18] = static_cast<float>(static_cast<int>(b2 >> 4u) - 8) * d;
         out[j + 19] = static_cast<float>(static_cast<int>(b3 >> 4u) - 8) * d;
     }
+#endif
 }
 
-// Fast unrolled Q8_0 block dequantizer (4x unrolled).
+// Fast Zen 5 AVX-512F / unrolled Q8_0 block dequantizer.
 inline void dequant_block_q8_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
     const uint8_t* qs = block + 2;
+#if defined(__AVX512F__)
+    const __m512 vd = _mm512_set1_ps(d);
+    const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
+    _mm512_storeu_ps(out, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0)), vd));
+    _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1)), vd));
+#else
     for (int j = 0; j < 32; j += 4) {
         out[j + 0] = static_cast<float>(static_cast<int8_t>(qs[j + 0])) * d;
         out[j + 1] = static_cast<float>(static_cast<int8_t>(qs[j + 1])) * d;
         out[j + 2] = static_cast<float>(static_cast<int8_t>(qs[j + 2])) * d;
         out[j + 3] = static_cast<float>(static_cast<int8_t>(qs[j + 3])) * d;
     }
+#endif
 }
 
-// Fast alignment-safe Q5_0 block dequantizer.
+// Fast Zen 5 AVX-512F / alignment-safe Q5_0 block dequantizer.
 inline void dequant_block_q5_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
     const uint32_t h = safe_read_u32_le(block + 2);
     const uint8_t* qs = block + 6;
+#if defined(__AVX512F__)
+    const __m512 vd = _mm512_set1_ps(d);
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    const __m512i bit4 = _mm512_set1_epi32(16);
+    const __m128i q_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m512i q32 = _mm512_cvtepu8_epi32(q_bytes);
+    const __m512i lo4 = _mm512_and_si512(q32, mask0f);
+    const __m512i hi4 = _mm512_srli_epi32(q32, 4);
+    const __m512i x_lo = _mm512_sub_epi32(_mm512_mask_or_epi32(lo4, static_cast<__mmask16>(h & 0xFFFFu), lo4, bit4), bit4);
+    const __m512i x_hi = _mm512_sub_epi32(_mm512_mask_or_epi32(hi4, static_cast<__mmask16>(h >> 16), hi4, bit4), bit4);
+    _mm512_storeu_ps(out, _mm512_mul_ps(_mm512_cvtepi32_ps(x_lo), vd));
+    _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(x_hi), vd));
+#else
     for (int j = 0; j < 16; ++j) {
         const int x0 = static_cast<int>(qs[j] & 0x0Fu) | static_cast<int>(((h >> static_cast<unsigned>(j)) & 1u) << 4u);
         const int x1 = static_cast<int>(qs[j] >> 4u) | static_cast<int>(((h >> static_cast<unsigned>(j + 16)) & 1u) << 4u);
         out[j] = static_cast<float>(x0 - 16) * d;
         out[j + 16] = static_cast<float>(x1 - 16) * d;
     }
+#endif
+}
+
+// Fast Zen 5 AVX-512F IQ4_NL block dequantizer.
+inline void dequant_block_iq4_nl_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
+                                      bool& had_nonfinite) noexcept {
+#if defined(__AVX512F__) && defined(__AVX2__)
+    const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
+    const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(strata::kvalues_iq4nl)));
+    const __m256i mask256 = _mm256_set1_epi8(0x0F);
+    const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 2));
+    const __m128i hi_codes = _mm_srli_epi16(codes, 4);
+    const __m256i idx = _mm256_and_si256(
+        _mm256_inserti128_si256(_mm256_castsi128_si256(codes), hi_codes, 1), mask256);
+    const __m256i vals = _mm256_shuffle_epi8(lut256, idx);
+    const __m512 scale = _mm512_set1_ps(d);
+    const __m128i lo_i8 = _mm256_castsi256_si128(vals);
+    const __m128i hi_i8 = _mm256_extracti128_si256(vals, 1);
+    _mm512_storeu_ps(out, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8))));
+    _mm512_storeu_ps(out + 16, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8))));
+#else
+    (void) opts;
+    (void) had_nonfinite;
+    strata::dequantize_iq4_nl(block, out);
+#endif
 }
 
 struct BlockGeom {
@@ -258,79 +372,122 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
             break;
         }
         case 1: {  // F16
-            for (size_t i = 0; i < dst_elems; ++i) {
+            size_t i = 0;
+#if defined(__AVX512F__) && defined(__F16C__)
+            if (!post_scan) {
+                for (; i + 16 <= dst_elems; i += 16) {
+                    if (i + 64 < dst_elems) prefetch_l1(src + (i + 64) * 2);
+                    const __m256i h16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 2));
+                    _mm512_storeu_ps(dst + i, _mm512_cvtph_ps(h16));
+                }
+            }
+#endif
+            for (; i < dst_elems; ++i) {
                 dst[i] = safe_fp16_to_fp32_impl(safe_read_u16_le(src + i * 2), opts, had_nonfinite);
             }
             break;
         }
         case 30: {  // BF16
-            for (size_t i = 0; i < dst_elems; ++i) {
+            size_t i = 0;
+#if defined(__AVX512F__)
+            if (!post_scan) {
+                for (; i + 16 <= dst_elems; i += 16) {
+                    if (i + 64 < dst_elems) prefetch_l1(src + (i + 64) * 2);
+                    const __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 2));
+                    const __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16);
+                    _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(u32));
+                }
+            }
+#endif
+            for (; i < dst_elems; ++i) {
                 dst[i] = safe_bf16_to_fp32_impl(safe_read_u16_le(src + i * 2), opts, had_nonfinite);
             }
             break;
         }
         case 42: {  // Q2_0
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 18);
+                if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 18);
                 dequant_block_q2_0_fast(src + b * 18, dst + b * 64, opts, had_nonfinite);
             }
             break;
         }
         case 2: {  // Q4_0
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 18);
+                if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 18);
                 dequant_block_q4_0_fast(src + b * 18, dst + b * 32, opts, had_nonfinite);
             }
             break;
         }
         case 6: {  // Q5_0
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 22);
+                if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 22);
                 dequant_block_q5_0_fast(src + b * 22, dst + b * 32, opts, had_nonfinite);
             }
             break;
         }
         case 7: {  // Q5_1
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 24);
+                if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 24);
                 strata::dequantize_q5_1(src + b * 24, dst + b * 32);
             }
             break;
         }
         case 8: {  // Q8_0
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 34);
+                if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 34);
                 dequant_block_q8_0_fast(src + b * 34, dst + b * 32, opts, had_nonfinite);
             }
             break;
         }
         case 11: {  // Q3_K
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 110);
+                if (b + 6 < nblocks) prefetch_l2(src + (b + 6) * 110);
                 strata::dequantize_q3_K(src + b * 110, dst + b * 256);
             }
             break;
         }
         case 12: {  // Q4_K
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 144);
+                if (b + 6 < nblocks) prefetch_l2(src + (b + 6) * 144);
                 strata::dequantize_q4_K(src + b * 144, dst + b * 256);
             }
             break;
         }
         case 13: {  // Q5_K
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 176);
+                if (b + 6 < nblocks) prefetch_l2(src + (b + 6) * 176);
                 strata::dequantize_q5_K(src + b * 176, dst + b * 256);
             }
             break;
         }
         case 14: {  // Q6_K
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 210);
+                if (b + 6 < nblocks) prefetch_l2(src + (b + 6) * 210);
                 strata::dequantize_q6_K(src + b * 210, dst + b * 256);
             }
             break;
         }
         case 20: {  // IQ4_NL
             for (size_t b = 0; b < nblocks; ++b) {
-                strata::dequantize_iq4_nl(src + b * 18, dst + b * 32);
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 18);
+                if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 18);
+                dequant_block_iq4_nl_fast(src + b * 18, dst + b * 32, opts, had_nonfinite);
             }
             break;
         }
         case 23: {  // IQ4_XS
             for (size_t b = 0; b < nblocks; ++b) {
+                if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 136);
+                if (b + 6 < nblocks) prefetch_l2(src + (b + 6) * 136);
                 strata::dequantize_iq4_xs(src + b * 136, dst + b * 256);
             }
             break;

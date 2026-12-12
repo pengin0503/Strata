@@ -24,6 +24,7 @@ from enum import IntEnum
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -563,6 +564,8 @@ def run_preflight(
     def _check_max(name: str, val: float | None, limit: float, unit: str) -> None:
         if val is None:
             checks.append(CheckResult(name, "FAIL" if require_metrics else "SKIP", f"{name} not provided", None, f"<= {limit} {unit}"))
+        elif not math.isfinite(val):
+            checks.append(CheckResult(name, "FAIL", f"{name} is non-finite ({val!r})", str(val), f"<= {limit} {unit}"))
         elif val <= limit:
             checks.append(CheckResult(name, "PASS", f"{val:.1f} {unit} <= {limit:.1f} {unit}", val, limit))
         else:
@@ -575,11 +578,13 @@ def run_preflight(
 
     if sdma_mbps is None:
         checks.append(CheckResult("sdma_mbps", "FAIL" if require_metrics else "SKIP", "SDMA not provided", None, f">= {sdma_min_mbps} MB/s"))
+    elif not math.isfinite(sdma_mbps):
+        checks.append(CheckResult("sdma_mbps", "FAIL", f"SDMA is non-finite ({sdma_mbps!r})", str(sdma_mbps), f">= {sdma_min_mbps} MB/s"))
     elif sdma_mbps >= sdma_min_mbps:
         checks.append(CheckResult("sdma_mbps", "PASS", f"SDMA {sdma_mbps:.1f} MB/s >= {sdma_min_mbps:.1f} MB/s", sdma_mbps, sdma_min_mbps))
     else:
         payload = {"reason": "SDMA_DEGRADED", "sdma_mbps": sdma_mbps, "threshold_mbps": sdma_min_mbps, "timestamp_utc": datetime.now(timezone.utc).isoformat()}
-        atomic_write_bytes(resolved_sentinel, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+        atomic_write_bytes(resolved_sentinel, (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
         sentinel_written = True
         checks.append(CheckResult("sdma_mbps", "FAIL", f"SDMA {sdma_mbps:.1f} MB/s < {sdma_min_mbps:.1f} MB/s; wrote {resolved_sentinel}", sdma_mbps, sdma_min_mbps))
 
@@ -714,6 +719,18 @@ def evaluate_health_snapshot(
     emergency = False
     reasons: list[str] = []
 
+    for _metric_name, _metric_val in (
+        ("dedicated_vram_mib", snap.dedicated_vram_mib),
+        ("shared_vram_mib", snap.shared_vram_mib),
+        ("t_mem_c", snap.t_mem_c),
+        ("pagefile_mib", snap.pagefile_mib),
+        ("io_read_mbps", snap.io_read_mbps),
+        ("gpu_power_w", snap.gpu_power_w),
+    ):
+        if _metric_val is not None and not math.isfinite(_metric_val):
+            state = max(state, WatchState.S3_RED)
+            reasons.append(f"{_metric_name} is non-finite ({_metric_val!r})")
+
     if snap.dedicated_vram_mib > vram_limit_mib:
         state = max(state, WatchState.S3_RED)
         reasons.append(f"Dedicated VRAM {snap.dedicated_vram_mib:.1f} > {vram_limit_mib:.1f} MiB")
@@ -766,9 +783,16 @@ def parse_watch_text(text: str) -> list[HealthSnapshot]:
         return []
     if stripped.startswith(("{", "[")):
         data = json.loads(stripped)
-        items = data if isinstance(data, list) else [data]
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = [data]
+        else:
+            raise ValueError(f"Watch JSON must be object or array, got {type(data).__name__}")
         snaps_json: list[HealthSnapshot] = []
         for i, d in enumerate(items):
+            if not isinstance(d, dict):
+                raise ValueError(f"Watch JSON entry #{i} must be an object, got {type(d).__name__}")
             raw_pwr = d.get("gpu_power_w", d.get("tbp_watts"))
             snaps_json.append(HealthSnapshot(
                 dedicated_vram_mib=float(d.get("dedicated_vram_mib", d.get("vram_mib", 0.0))),
@@ -792,7 +816,9 @@ def parse_watch_text(text: str) -> list[HealthSnapshot]:
             kl = k.lower()
             if any(tok in kl for tok in keys):
                 try:
-                    return float(str(v).replace(",", "").strip())
+                    parsed = float(str(v).replace(",", "").strip())
+                    if math.isfinite(parsed):
+                        return parsed
                 except ValueError:
                     pass
         return default
@@ -862,7 +888,9 @@ def run_rollback(profiles_dir: Path, *, target: str = "lkg") -> RollbackResult:
 
     golden_before = golden_path.read_bytes() if golden_path.exists() else None
     data = src_path.read_bytes()
-    json.loads(data.decode("utf-8"))
+    parsed_profile = json.loads(data.decode("utf-8"))
+    if not isinstance(parsed_profile, dict):
+        raise ValueError(f"Rollback profile must be a JSON object: {src_path}")
     method = atomic_write_bytes(active_path, data)
     golden_preserved = (golden_before is None) or (golden_path.exists() and golden_path.read_bytes() == golden_before)
     return RollbackResult(
@@ -1135,14 +1163,16 @@ def estimate_batch_ram_gib(
     env: Mapping[str, str] | None = None,
 ) -> BatchRamBudgetReport:
     """Estimate host RAM for B>=1 using Round 25 Track 10's (1 + B) session formula."""
-    if ctx_k <= 0:
-        raise ValueError(f"ctx_k must be > 0, got {ctx_k}")
-    if kv_bits <= 0:
-        raise ValueError(f"kv_bits must be > 0, got {kv_bits}")
+    if not math.isfinite(ctx_k) or ctx_k <= 0:
+        raise ValueError(f"ctx_k must be finite and > 0, got {ctx_k}")
+    if not math.isfinite(kv_bits) or kv_bits <= 0:
+        raise ValueError(f"kv_bits must be finite and > 0, got {kv_bits}")
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
-    if base_ram_gib < 0:
-        raise ValueError(f"base_ram_gib must be >= 0, got {base_ram_gib}")
+    if not math.isfinite(base_ram_gib) or base_ram_gib < 0:
+        raise ValueError(f"base_ram_gib must be finite and >= 0, got {base_ram_gib}")
+    if not math.isfinite(ram_limit_gib) or ram_limit_gib <= 0:
+        raise ValueError(f"ram_limit_gib must be finite and > 0, got {ram_limit_gib}")
 
     sessions = 1 + int(batch_size)
     eff_bits = float(kv_bits) + (0.5 if kv_bits < 16.0 else 0.0)
@@ -1323,28 +1353,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "preflight":
         rep = run_preflight(vram_mib=args.vram_mib, ram_mib=args.ram_mib, pagefile_mib=args.pagefile_mib, io_read_mbps=args.io_read_mbps, sdma_mbps=args.sdma_mbps, sentinel_path=args.sentinel, require_metrics=args.require_metrics, require_v0229_env=args.require_v0229_env)
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if rep.ok else 1
     if args.cmd == "audit-spills":
-        raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.read()
+        raw = args.input.read_text(encoding="utf-8", errors="replace") if args.input else sys.stdin.read()
         rep = audit_spills_text(raw, target=args.target, max_vgpr=args.max_vgpr)
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if rep.ok else 1
     if args.cmd == "watch":
-        raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.read()
+        raw = args.input.read_text(encoding="utf-8", errors="replace") if args.input else sys.stdin.read()
         rep = run_watch(raw, power_preset=args.power_preset)
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if rep.ok else 1
     if args.cmd == "rollback":
         res = run_rollback(args.profiles_dir, target=args.target)
-        print(json.dumps(res.to_dict(), indent=2))
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if res.ok else 1
     if args.cmd == "audit-args":
         raw_args = list(args.launch_args)
         if raw_args and raw_args[0] == "--":
             raw_args = raw_args[1:]
         rep = audit_launch_args(raw_args, binary_kind=args.binary_kind)
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if rep.ok else 1
     if args.cmd == "batch-ram":
         rep = estimate_batch_ram_gib(
@@ -1354,7 +1384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.base_ram_gib,
             env=(os.environ if args.check_env else None),
         )
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if rep.ok else 1
     if args.cmd == "doctor":
         raw_args = list(args.launch_args)
@@ -1376,7 +1406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=args.batch_size,
             base_ram_gib=args.base_ram_gib,
         )
-        print(json.dumps(rep.to_dict(), indent=2))
+        print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if rep.ok else 1
     return 2
 

@@ -17,7 +17,7 @@ struct Opts {
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
     bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
 #if defined(STRATA_USE_HIP)
-    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
+    int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP (RX 7800 XT gfx1101): 1024-token prompt chunks
 #else
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
@@ -63,15 +63,18 @@ int ignored_flag_arity(const std::string& a) {
 // ids separated by commas and / or whitespace
 std::vector<int> parse_ids(const std::string& s) {
     std::vector<int> v;
+    v.reserve(s.size() / 4 + 1);
+    const char* const base = s.c_str();
+    const size_t n = s.size();
     size_t i = 0;
-    while (i < s.size()) {
-        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || (s[i] >= 9 && s[i] <= 13))) ++i;
-        if (i >= s.size()) break;
+    while (i < n) {
+        while (i < n && (base[i] == ',' || base[i] == ' ' || (base[i] >= 9 && base[i] <= 13))) ++i;
+        if (i >= n) break;
         char* e = nullptr;
-        const long x = std::strtol(s.c_str() + i, &e, 10);
-        if (e == s.c_str() + i) break;
+        const long x = std::strtol(base + i, &e, 10);
+        if (e == base + i) break;
         v.push_back(static_cast<int>(x));
-        i = static_cast<size_t>(e - s.c_str());
+        i = static_cast<size_t>(e - base);
     }
     return v;
 }
@@ -192,13 +195,15 @@ void write_f32(const std::string& path, const std::vector<float>& v) {
     f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(float)));
 }
 
-// top-K (descending) + logsumexp of one logits row
+// top-K (descending) + logsumexp of one logits row (zero per-row heap allocation via reusable thread_local index buffer)
 void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) {
-    std::vector<int> idx(V);
+    static thread_local std::vector<int> idx;
+    idx.resize(static_cast<size_t>(V));
     std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-    for (int k = 0; k < K; ++k) { ids[k] = idx[k]; vals[k] = lg[idx[k]]; }
-    const float m = vals[0];
+    const int kk = std::min(K, V);
+    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+    for (int k = 0; k < kk; ++k) { ids[k] = idx[static_cast<size_t>(k)]; vals[k] = lg[idx[static_cast<size_t>(k)]]; }
+    const float m = kk > 0 ? vals[0] : 0.0f;
     double s = 0.0;
     for (int i = 0; i < V; ++i) s += std::exp(static_cast<double>(lg[i]) - m);
     lse = static_cast<float>(m + std::log(s));

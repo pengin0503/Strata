@@ -519,4 +519,8 @@ inline bool enabled() {
 
 }  // namespace strata::prefill::mxfp8
 
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+namespace strata::prefill::mxfp8 {
+inline constexpr bool enabled() noexcept { return false; }
+}  // namespace strata::prefill::mxfp8
 #endif

@@ -327,4 +327,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
     }
 #endif
 }
+#else
+// AMD RX 7800 XT (gfx1101, Wave32, 64 KiB LDS): CUDA sm_80+ warp-specialized PTX is bypassed on HIP;
+// gfx1101 executes native Wave32 WMMA F16 (moe_f16_kq.cu / moe_f16_common.cuh) and Wave32 int8 paths.
 #endif  // !__HIPCC__

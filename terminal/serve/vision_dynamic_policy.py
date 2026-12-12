@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import os
 import queue
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -328,6 +331,15 @@ def build_rx7800xt_vision_env(
     env["STRATA_VISION_VRAM_MARGIN_MIB"] = str(VISION_VRAM_SAFETY_MARGIN_MIB)
     env["STRATA_VISION_DYNAMIC"] = "1" if dynamic_enabled else "0"
 
+    if os.name != "nt":
+        rocm_path = env.get("ROCM_PATH") or os.environ.get("ROCM_PATH")
+        rocm_lib = os.path.join(rocm_path, "lib") if rocm_path else ("/opt/rocm/lib" if os.path.isdir("/opt/rocm/lib") else "")
+        if rocm_lib:
+            existing_ld = env.get("LD_LIBRARY_PATH", "")
+            ld_parts = [p for p in existing_ld.split(":") if p]
+            if rocm_lib not in ld_parts:
+                env["LD_LIBRARY_PATH"] = ":".join([rocm_lib, *ld_parts])
+
     return env, ("STRATA_DRIVE_TEMP",)
 
 
@@ -437,8 +449,16 @@ def evaluate_vram_loan(
     borrowable tail slots are insufficient, ``can_loan`` is False with a
     ``no_room: ...`` reason so the controller cleanly falls back to CPU.
     """
-    if requested_loan_mib < 0 or resident_vram_mib < 0 or borrowable_tail_mib < 0:
-        raise ValueError("VRAM quantities must be non-negative.")
+    for _name, _val in (
+        ("resident_vram_mib", resident_vram_mib),
+        ("requested_loan_mib", requested_loan_mib),
+        ("borrowable_tail_mib", borrowable_tail_mib),
+        ("margin_mib", margin_mib),
+    ):
+        if not isinstance(_val, (int, float)) or isinstance(_val, bool) or not math.isfinite(_val):
+            raise ValueError(f"{_name} must be a finite number.")
+        if _val < 0:
+            raise ValueError("VRAM quantities must be non-negative.")
     canonical = normalize_os_profile(os_profile)
     safe_cap = OS_VRAM_CAPS_MIB[canonical]
     usable_ceiling = safe_cap - int(margin_mib)
@@ -512,7 +532,8 @@ def write_concatenated_sve(target: Path, sources: Sequence[Path]) -> Path:
     """Concatenate legacy ``SVE1`` embedding files into ``target``."""
     with target.open("wb") as dst:
         for src in sources:
-            dst.write(Path(src).read_bytes())
+            with Path(src).open("rb") as src_fh:
+                shutil.copyfileobj(src_fh, dst, length=1024 * 1024)
     return target
 
 
@@ -552,10 +573,14 @@ def encode_images_wire(
     else:
         head = "ENCM" if register else "ENC"
     pairs = " ".join(f"{img} {out}" for img, out in jobs)
-    proc.stdin.write(f"{head} {pairs}\n")
-    proc.stdin.flush()
+    try:
+        proc.stdin.write(f"{head} {pairs}\n")
+        proc.stdin.flush()
+    except (OSError, ValueError) as exc:
+        raise EngineDiedError("the engine pipe closed while sending ENC") from exc
 
-    deadline = time.monotonic() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
+    eff_timeout = float(timeout) if (isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout)) else 60.0
+    deadline = time.monotonic() + max(10.0, eff_timeout) * max(1, len(jobs))
     replies: List[str] = []
     while len(replies) < len(jobs):
         remaining = deadline - time.monotonic()
@@ -707,6 +732,41 @@ class DynamicVisionController:
             self._dynamic_fallback = False
             self.on_cpu = False
 
+    @staticmethod
+    def _reap_process_group(proc: Any, timeout: float = 3.0) -> None:
+        pid = getattr(proc, "pid", None)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                if os.name != "nt" and isinstance(pid, int) and pid > 0:
+                    os.killpg(pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                proc.wait(timeout=timeout)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                if os.name != "nt" and isinstance(pid, int) and pid > 0:
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                proc.wait(timeout=timeout)
+
+    @staticmethod
+    def _readline_bounded(stream: Any, *, timeout_s: float = 60.0, max_bytes: int = 65536) -> str:
+        if os.name != "nt":
+            fileno = getattr(stream, "fileno", None)
+            if callable(fileno):
+                try:
+                    fd = fileno()
+                except (OSError, ValueError, io.UnsupportedOperation if 'io' in globals() else AttributeError):
+                    fd = -1
+                if isinstance(fd, int) and fd >= 0:
+                    ready, _, _ = select.select([fd], [], [], timeout_s)
+                    if not ready:
+                        raise TimeoutError(f"CPU vision sidecar timed out after {timeout_s:.1f}s")
+        return str(stream.readline(max_bytes))
+
     def close_sidecar(self) -> None:
         """Terminate the CPU fallback sidecar process if running."""
         with self.lock:
@@ -722,10 +782,7 @@ class DynamicVisionController:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 proc.wait(timeout=3.0)
             if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=3.0)
+                self._reap_process_group(proc, timeout=3.0)
         finally:
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
@@ -820,26 +877,27 @@ class DynamicVisionController:
             base_env=self.env,
             dynamic_enabled=False,
         )
-        proc = self._popen(
-            args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            cwd=str(self.dir),
-            env=spawn_env,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "cwd": str(self.dir),
+            "env": spawn_env,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = self._popen(args, **popen_kwargs)
         try:
             if proc.stdout is None:
                 raise RuntimeError("CPU vision sidecar has no stdout pipe")
-            ready = proc.stdout.readline().strip()
+            ready = self._readline_bounded(proc.stdout, timeout_s=60.0, max_bytes=65536).strip()
             if not ready.startswith("READY"):
                 raise RuntimeError(f"CPU vision sidecar failed to start: {ready!r}")
         except BaseException:
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                proc.kill()
-            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                proc.wait(timeout=3.0)
+            self._reap_process_group(proc, timeout=3.0)
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
                     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
@@ -908,7 +966,7 @@ class DynamicVisionController:
                         cmd = f"ENC {img} {part}\n"
                     self.proc.stdin.write(cmd)
                     self.proc.stdin.flush()
-                    reply = self.proc.stdout.readline().strip()
+                    reply = self._readline_bounded(self.proc.stdout, timeout_s=VISION_ENCODE_TIMEOUT_S, max_bytes=65536).strip()
                     if not reply.startswith("OK "):
                         raise ValueError(f"CPU vision sidecar failed: {reply!r}")
                     n_tok = int(reply.split()[1])

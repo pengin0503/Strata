@@ -18,30 +18,33 @@
             return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         };
 
-        std::atomic<bool> stop_flag{false};
-        std::mutex in_mu;
-        std::condition_variable in_cv;
-        std::deque<std::string> in_lines;
-        bool in_eof = false;
-        std::thread reader_thread([&]() {
+        struct ServeInputState {
+            std::atomic<bool> stop_flag{false};
+            std::mutex in_mu;
+            std::condition_variable in_cv;
+            std::deque<std::string> in_lines;
+            bool in_eof = false;
+        };
+        auto input_state = std::make_shared<ServeInputState>();
+        std::thread reader_thread([st = input_state]() {
             std::string line;
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") {
-                    stop_flag.store(true);
+                    st->stop_flag.store(true, std::memory_order_relaxed);
                     continue;
                 }
                 {
-                    std::lock_guard<std::mutex> lk(in_mu);
-                    in_lines.push_back(std::move(line));
+                    std::lock_guard<std::mutex> lk(st->in_mu);
+                    st->in_lines.push_back(std::move(line));
                 }
-                in_cv.notify_one();
+                st->in_cv.notify_one();
             }
             {
-                std::lock_guard<std::mutex> lk(in_mu);
-                in_eof = true;
+                std::lock_guard<std::mutex> lk(st->in_mu);
+                st->in_eof = true;
             }
-            in_cv.notify_one();
+            st->in_cv.notify_one();
         });
         reader_thread.detach();
 
@@ -56,11 +59,11 @@
         while (true) {
             std::string line;
             {
-                std::unique_lock<std::mutex> lk(in_mu);
-                in_cv.wait(lk, [&]() { return !in_lines.empty() || in_eof; });
-                if (in_lines.empty() && in_eof) break;
-                line = std::move(in_lines.front());
-                in_lines.pop_front();
+                std::unique_lock<std::mutex> lk(input_state->in_mu);
+                input_state->in_cv.wait(lk, [&]() { return !input_state->in_lines.empty() || input_state->in_eof; });
+                if (input_state->in_lines.empty() && input_state->in_eof) break;
+                line = std::move(input_state->in_lines.front());
+                input_state->in_lines.pop_front();
             }
             if (line.empty()) continue;
             if (line == "QUIT") break;
@@ -69,11 +72,12 @@
                 continue;
             }
 
-            stop_flag.store(false);
+            input_state->stop_flag.store(false, std::memory_order_relaxed);
             std::istringstream iss(line);
             std::string cmd;
             int req_max_new = 256;
             iss >> cmd >> req_max_new;
+            if (req_max_new < 0) req_max_new = 0;
             std::string tok_str, last_field;
             while (iss >> tok_str) {
                 if (tok_str.find('=') != std::string::npos) {
@@ -119,7 +123,8 @@
             const size_t new_n = req_ids.size() - reused;
             int next_tok = -1;
             int32_t srv_draft[5] = {};
-            int srv_k = spec_k;
+            int srv_k = std::clamp(spec_k, 1, 4);
+            bool prefill_cancelled = false;
             if (new_n > 1 && prefill_chunk != 0) {
                 const int batch_n = static_cast<int>(new_n) - 1;
                 rt.prefill_chunks(req_ids.data() + reused, batch_n, prefill_chunk);
@@ -135,7 +140,7 @@
                 }
             } else {
                 for (size_t i = reused; i < req_ids.size(); ++i) {
-                    if (stop_flag.load()) break;
+                    if (input_state->stop_flag.load(std::memory_order_relaxed)) { prefill_cancelled = true; break; }
                     const bool is_last = (i + 1 == req_ids.size());
                     next_tok = rt.step(req_ids[i], is_last, false);
                     if (enable_spec) {
@@ -156,24 +161,32 @@
             const double prefill_tps = (prompt_ms > 0.0) ? (new_n / (prompt_ms / 1000.0)) : 0.0;
             proto("PP %zu %zu %.1f %.1f", new_n, new_n, prompt_ms, prefill_tps);
 
-            resident = req_ids;
+            if (prefill_cancelled) {
+                rt.reset();
+                resident.clear();
+            } else {
+                resident.reserve(req_ids.size() + static_cast<size_t>(req_max_new));
+                resident = req_ids;
+            }
             const double td0 = now_s();
             int made = 0;
             const char* reason = "length";
             auto is_stop_tok = [&](int tok) {
                 return tok == eos_id || tok == eot_id || tok == pad_id || tok == 248046 || tok == 248044;
             };
-            if (stop_flag.load()) {
+            if (prefill_cancelled || input_state->stop_flag.load(std::memory_order_relaxed)) {
                 reason = "cancel";
+            } else if (req_max_new == 0) {
+                reason = "length";
             } else if (!enable_spec) {
                 for (int step_i = 0; step_i < req_max_new; ++step_i) {
-                    if (stop_flag.load()) { reason = "cancel"; break; }
+                    if (input_state->stop_flag.load(std::memory_order_relaxed)) { reason = "cancel"; break; }
                     if (rt.pos + 1 >= rt.max_ctx) { reason = "length"; break; }
                     const int tok = next_tok;
                     if (is_stop_tok(tok)) { reason = "stop"; break; }
                     proto("T %d", tok);
                     ++made;
-                    if (step_i + 1 < req_max_new && !stop_flag.load()) {
+                    if (step_i + 1 < req_max_new && !input_state->stop_flag.load(std::memory_order_relaxed)) {
                         resident.push_back(tok);
                         next_tok = rt.step(tok, /*want_next=*/true, false);
                     }
@@ -187,7 +200,7 @@
                     ++made;
                     float ema_acc = 0.70f;
                     bool done_gen = (made >= req_max_new);
-                    while (!done_gen && !stop_flag.load()) {
+                    while (!done_gen && !input_state->stop_flag.load(std::memory_order_relaxed)) {
                         if (rt.pos + srv_k + 2 >= rt.max_ctx) { reason = "length"; break; }
                         const int N = srv_k + 1;
                         int32_t win[5] = {next_tok, srv_draft[0], srv_draft[1], srv_draft[2], srv_draft[3]};
@@ -212,8 +225,8 @@
                                 break;
                             }
                         }
-                        if (done_gen || stop_flag.load()) {
-                            if (stop_flag.load()) reason = "cancel";
+                        if (done_gen || input_state->stop_flag.load(std::memory_order_relaxed)) {
+                            if (input_state->stop_flag.load(std::memory_order_relaxed)) reason = "cancel";
                             break;
                         }
                         if (spec_auto) {
@@ -234,6 +247,10 @@
                         }
                     }
                 }
+            }
+            // Uphold strict resident/rt.pos invariant (e.g. if speculative verify broke early on stop/length)
+            if (resident.size() != static_cast<size_t>(rt.pos)) {
+                resident.clear();
             }
             const double td1 = now_s();
             const double decode_ms = (td1 - td0) * 1000.0;

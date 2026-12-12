@@ -46,6 +46,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -432,11 +433,18 @@ class GateEvaluation:
 def compute_fixed_baseline_delta_kld(
     candidate_kld: float, fixed_baseline_kld: float
 ) -> float:
-    return round(float(candidate_kld) - float(fixed_baseline_kld), 9)
+    c = float(candidate_kld)
+    b = float(fixed_baseline_kld)
+    if not (math.isfinite(c) and math.isfinite(b)):
+        raise ValueError(f"Non-finite KLD measurement: candidate={c!r}, baseline={b!r}")
+    return round(c - b, 9)
 
 
 def classify_kld_tier(delta_kld: float) -> str:
-    d = round(float(delta_kld), 9)
+    val = float(delta_kld)
+    if not math.isfinite(val):
+        return TIER_REJECT
+    d = round(val, 9)
     if d <= GOLD_MAX_DELTA_KLD:
         return TIER_GOLD
     if d <= SILVER_MAX_DELTA_KLD:
@@ -514,7 +522,9 @@ def validate_hardware_safety(
             )
 
     vram = float(peak_vram_mib)
-    if vram < 0.0:
+    if not math.isfinite(vram):
+        violations.append(f"peak_vram_mib={vram!r} is non-finite (invalid measurement)")
+    elif vram < 0.0:
         violations.append(f"peak_vram_mib={vram:.2f} MiB is negative (invalid measurement)")
     elif vram > VRAM_SAFE_CAP_MIB:
         violations.append(
@@ -548,8 +558,9 @@ def evaluate_against_fixed_baseline(
             quant=rec.quant,
         )
         verdict = kld_tier if safety_ok else VERDICT_REJECT_HW_SAFETY
-        speedup = (rec.tok_per_s / base_tok) if base_tok > 0.0 else 0.0
-        speedup_pct = (speedup - 1.0) * 100.0 if base_tok > 0.0 else 0.0
+        tok_ok = math.isfinite(base_tok) and base_tok > 0.0 and math.isfinite(rec.tok_per_s)
+        speedup = (rec.tok_per_s / base_tok) if tok_ok else 0.0
+        speedup_pct = (speedup - 1.0) * 100.0 if tok_ok else 0.0
         pack = normalize_pr18_pack(
             rec.pr18_pack or rec.switches.get("STRATA_PR18_PACK", "")
         )
@@ -1051,8 +1062,26 @@ def render_markdown_ledger(payload: Mapping[str, Any]) -> str:
 # I/O Helpers
 # ---------------------------------------------------------------------------
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def load_run_record(path: Path) -> RunRecord:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(data, dict) and "fixed_baseline" in data and isinstance(data["fixed_baseline"], dict):
         data = data["fixed_baseline"]
     if not isinstance(data, dict):
@@ -1063,13 +1092,17 @@ def load_run_record(path: Path) -> RunRecord:
 def load_candidate_records(paths: Iterable[Path]) -> List[RunRecord]:
     records: List[RunRecord] = []
     for p in paths:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, list):
-            for item in data:
+            for idx, item in enumerate(data):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Expected JSON object at {p}[{idx}], got {type(item).__name__}")
                 records.append(RunRecord.from_dict(item))
         elif isinstance(data, dict):
             if "candidates" in data and isinstance(data["candidates"], list):
-                for item in data["candidates"]:
+                for idx, item in enumerate(data["candidates"]):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"Expected JSON object at {p}.candidates[{idx}], got {type(item).__name__}")
                     records.append(RunRecord.from_dict(item))
             else:
                 records.append(RunRecord.from_dict(data))
@@ -1079,7 +1112,7 @@ def load_candidate_records(paths: Iterable[Path]) -> List[RunRecord]:
 
 
 def load_ctest_results(path: Path) -> Dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
@@ -1632,20 +1665,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.out_json:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(
+            args.out_json,
+            json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        )
     if args.out_md:
         md = render_markdown_ledger(payload)
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md, encoding="utf-8")
+        _atomic_write_text(args.out_md, md)
     if args.out_agy_summary:
-        args.out_agy_summary.parent.mkdir(parents=True, exist_ok=True)
-        args.out_agy_summary.write_text(
-            json.dumps(agy_summary, indent=2) + "\n", encoding="utf-8"
+        _atomic_write_text(
+            args.out_agy_summary,
+            json.dumps(agy_summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         )
 
     if args.json_only:
-        print(json.dumps(agy_summary, separators=(",", ":"), ensure_ascii=False))
+        print(json.dumps(agy_summary, separators=(",", ":"), ensure_ascii=False, allow_nan=False))
     elif not args.quiet:
         print(render_markdown_ledger(payload))
 

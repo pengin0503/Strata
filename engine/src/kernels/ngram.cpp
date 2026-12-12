@@ -31,7 +31,7 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__AVX__) || defined(__F16C__) || defined(__BMI2__)
 #include <immintrin.h>
 #endif
 
@@ -47,6 +47,26 @@ namespace strata::kernels {
 namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
+
+inline void prefetch_row_l1(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+    (void) p;
+#endif
+}
+
+inline void prefetch_row_l2(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 2);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T1);
+#else
+    (void) p;
+#endif
+}
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -108,6 +128,18 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
 
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
     const int n_prev = NGRAM_SIZE - 1;
+#if defined(__SIZEOF_INT128__)
+    // Exact 64-bit reciprocal modulo via 128-bit multiply (Zen 5 BMI2 `mulx`: 3c latency vs ~35c `div`).
+    // For inv = floor((2^64 - 1) / d), rem = x - floor(x * inv / 2^64) * d is strictly in [0, 2*d - 1]
+    // for every uint64_t x and every d >= 1, so one branchless subtraction is bit-exact.
+    uint64_t inv[PLE_N_HEADS];
+    const bool use_fast_mod = (n_tokens >= 4);
+    if (use_fast_mod) {
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            inv[h] = (~uint64_t{0}) / c.vocab[h];
+        }
+    }
+#endif
     for (int i = 0; i < n_tokens; ++i) {
         int64_t ctx[NGRAM_SIZE];
         ctx[0] = tokens[i];
@@ -123,12 +155,27 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
             cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
             ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
         }
+        uint64_t mixed = (uint64_t) ctx[0] * c.mult[0];
+        uint32_t* dst = out + (size_t) i * PLE_N_HEADS;
         for (int n = 2; n <= NGRAM_SIZE; ++n) {
-            const uint64_t mixed = ngram_mixed(ctx, c.mult, n);
+            mixed ^= (uint64_t) ctx[n - 1] * c.mult[n - 1];
             const int base = (n - 2) * HEADS_PER_NGRAM;
+#if defined(__SIZEOF_INT128__)
+            if (use_fast_mod) {
+                for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
+                    const int h = base + g;
+                    const uint64_t d = c.vocab[h];
+                    const uint64_t q = static_cast<uint64_t>((static_cast<__uint128_t>(mixed) * inv[h]) >> 64);
+                    uint64_t rem = mixed - q * d;
+                    if (rem >= d) rem -= d;
+                    dst[h] = (uint32_t) (rem + c.offset[h]);
+                }
+                continue;
+            }
+#endif
             for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
                 const int h = base + g;
-                out[i * PLE_N_HEADS + h] = (uint32_t) (mixed % c.vocab[h] + c.offset[h]);
+                dst[h] = (uint32_t) (mixed % c.vocab[h] + c.offset[h]);
             }
         }
     }
@@ -272,6 +319,30 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    void decode_mmap_rows16(const uint32_t* rows16, float* out2560) const {
+        if (data == nullptr) {
+            std::memset(out2560, 0, (size_t) PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
+        uint64_t ok_rows = 0;
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (h + 2 < PLE_N_HEADS && rows16[h + 2] < n_rows) {
+                prefetch_row_l1(data + (size_t) rows16[h + 2] * rb);
+            }
+            if (h + 6 < PLE_N_HEADS && rows16[h + 6] < n_rows) {
+                prefetch_row_l2(data + (size_t) rows16[h + 6] * rb);
+            }
+            float* dst = out2560 + (size_t) h * PLE_HEAD_DIM;
+            const uint32_t r = rows16[h];
+            if (r >= n_rows) {
+                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                continue;
+            }
+            decode(data + (size_t) r * rb, dst);
+            ++ok_rows;
+        }
+        bytes_read += ok_rows * (uint64_t) rb;
+    }
     void prefetch_mmap_rows16(const uint32_t* rows16) const {
         if (data == nullptr || !g_ple_prefetch || locked || faulted) return;
 #if defined(_WIN32)
@@ -485,23 +556,26 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void) madvise((void*) a0, a1 - a0, MADV_HUGEPAGE);
+#endif
+        (void) madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+        // Fault the table in with up to 8 threads (single-CCD Zen 5 physical cores) first: mlock (and a single
+        // toucher) brings it in one page at a time from one thread. The pages are then resident and mlock pins them.
         {
             constexpr uintptr_t kPiece = 64ull << 20;
             const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+            const unsigned threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
             std::atomic<uintptr_t> next{0};
             auto touch = [&] {
                 volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
+                for (uintptr_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pieces;)
                     for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
                         sink = sink + *(const volatile uint8_t*) p;
                 (void) sink;
             };
             std::vector<std::thread> pool;
+            pool.reserve(threads);
             for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
             for (auto& t : pool) t.join();
         }
@@ -673,15 +747,17 @@ bool PleTable::collect(float* out2560, std::string& err) {
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
-        for (int h = 0; h < PLE_N_HEADS; ++h)
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            if (h + 2 < PLE_N_HEADS) prefetch_row_l1(impl_->raw + (size_t) (h + 2) * impl_->rb);
             impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+        }
         if (Impl::check_on())
             for (int h = 0; h < PLE_N_HEADS; ++h)
                 impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    impl_->decode_mmap_rows16(impl_->rows, out2560);
     return true;
 }
 
@@ -713,12 +789,14 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 impl_->n_prefetch = 0;
                 if (!collect_ok) return false;
                 for (size_t t = 0; t < n_tokens; ++t) {
+                    const uint8_t* slot_raw = impl_->prefetch_raw[matched[t]];
                     for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                        if (h + 2 < PLE_N_HEADS) prefetch_row_l1(slot_raw + (size_t) (h + 2) * impl_->rb);
+                        impl_->decode(slot_raw + (size_t) h * impl_->rb,
                                       out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                         if (Impl::check_on())
                             impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
-                                             impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                             slot_raw + (size_t) h * impl_->rb,
                                              out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                     }
                 }
@@ -731,6 +809,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) {
+            if (i + 2 < n) prefetch_row_l1(raw.data() + (i + 2) * impl_->rb);
             impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
             if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
         }
@@ -776,13 +855,25 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
-        const auto decode_fn = [&](uint32_t row, float* dst) {
-            if (row >= n_rows) {
-                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-                return false;
+        const auto decode_range = [&](size_t lo, size_t hi) -> uint64_t {
+            uint64_t ok = 0;
+            for (size_t i = lo; i < hi; ++i) {
+                if (i + 2 < hi && rows[i + 2] < n_rows) {
+                    prefetch_row_l1(data + (size_t) rows[i + 2] * rb);
+                }
+                if (i + 8 < hi && rows[i + 8] < n_rows) {
+                    prefetch_row_l2(data + (size_t) rows[i + 8] * rb);
+                }
+                const uint32_t r = rows[i];
+                float* dst = out + i * PLE_HEAD_DIM;
+                if (r >= n_rows) {
+                    std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                    continue;
+                }
+                impl_->decode(data + (size_t) r * rb, dst);
+                ++ok;
             }
-            impl_->decode(data + (size_t) row * rb, dst);
-            return true;
+            return ok;
         };
         std::atomic<uint64_t> valid_rows{0};
         if (in_ram) {
@@ -792,9 +883,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             ple_gather_pool().run(use_thr, [&](unsigned tid) {
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
-                uint64_t ok = 0;
-                for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
-                valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                valid_rows.fetch_add(decode_range(lo, hi), std::memory_order_relaxed);
             });
             strata::core::progress_beat();
             impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
@@ -807,16 +896,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             const size_t cnt = e - w;
             const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((cnt + 255) / 256));
             if (use_thr <= 1u) {
-                uint64_t ok = 0;
-                for (size_t i = w; i < e; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
-                valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                valid_rows.fetch_add(decode_range(w, e), std::memory_order_relaxed);
             } else {
                 ple_gather_pool().run(use_thr, [&](unsigned tid) {
                     const size_t lo = w + (cnt * tid) / use_thr;
                     const size_t hi = w + (cnt * (tid + 1u)) / use_thr;
-                    uint64_t ok = 0;
-                    for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
-                    valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                    valid_rows.fetch_add(decode_range(lo, hi), std::memory_order_relaxed);
                 });
             }
             strata::core::progress_beat();
@@ -830,10 +915,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const size_t rb = impl_->rb;
         uint64_t valid_rows = 0;
         for (size_t i = 0; i < n; ++i) {
-#if defined(__GNUC__) || defined(__clang__)
-            if (i + 4 < n && rows[i + 4] < n_rows)
-                __builtin_prefetch(data + (size_t) rows[i + 4] * rb, 0, 0);
-#endif
+            if (i + 2 < n && rows[i + 2] < n_rows) {
+                prefetch_row_l1(data + (size_t) rows[i + 2] * rb);
+            }
+            if (i + 8 < n && rows[i + 8] < n_rows) {
+                prefetch_row_l2(data + (size_t) rows[i + 8] * rb);
+            }
             if (rows[i] >= n_rows) {
                 std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
                 continue;
@@ -859,9 +946,13 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
     for (size_t i = 0; i < n; ++i) {
+        if (i + 2 < n && rows[i + 2] < n_rows) prefetch_row_l1(data + (size_t) rows[i + 2] * PLE_ROW_BYTES);
+        if (i + 8 < n && rows[i + 8] < n_rows) prefetch_row_l2(data + (size_t) rows[i + 8] * PLE_ROW_BYTES);
         uint8_t* o = out + i * PLE_ROW_BYTES;
-        if (rows[i] >= impl_->n_rows) {
+        if (rows[i] >= n_rows) {
             // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
             // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
@@ -869,7 +960,7 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
                 std::memset(blk, 0, 2);
                 std::memset(blk + 2, 0x88, 16);
             }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        } else std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
@@ -923,7 +1014,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    impl_->decode_mmap_rows16(rows16, out2560);
 }
 
 }  // namespace strata::kernels

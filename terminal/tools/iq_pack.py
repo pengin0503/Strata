@@ -47,10 +47,12 @@ if sys.platform == "win32":
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -161,8 +163,10 @@ class Model:
         self.sizes = [p.stat().st_size for p in paths]
         check_split(self.files)
         self.where = {}
+        self.mmaps = []
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
+            self.mmaps.append(mm)
             for t in g.tensors:
                 size = t.expected_bytes()
                 if size is None or g.data_start + t.offset + size > mm.size:
@@ -174,6 +178,11 @@ class Model:
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
         return tensor_bytes(mm, g, t)
+
+    def close(self) -> None:
+        for mm in self.mmaps:
+            _close_memmap(mm)
+        self.mmaps.clear()
 
 
 def check_split(files) -> None:
@@ -208,13 +217,63 @@ ALIGN = 64
 NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
 
 
+def _reject_non_finite_json(token: str):
+    raise ValueError("non-finite JSON constant: %s" % token)
+
+
+def _run_subprocess_checked(cmd: list[str], timeout: float = 300.0) -> None:
+    popen_kwargs: dict = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        rc = proc.wait(timeout=timeout)
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        raise
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def _close_memmap(mm) -> None:
+    m = getattr(mm, "_mmap", None)
+    if m is not None:
+        try:
+            m.close()
+        except OSError:
+            pass
+
+
 def read_index(path: pathlib.Path):
     rows, header = {}, []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.startswith("#"):
             header.append(line)
             continue
         f = line.split()
+        if not f:
+            continue
         rows[f[0]] = f
     return header, rows
 
@@ -251,15 +310,17 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
         got = (np.frombuffer(data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
         rec.update(method="dequantize->bf16 round-to-nearest-even (--compat-bf16)" if type_name not in FLOAT else
                    "%s->bf16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        err_bf16 = float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(got, values)),
-                   max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
+                   max_abs_err=err_bf16 if math.isfinite(err_bf16) else None)
         return "4", data, len(data), rec
     if form == "F16":
         if type_name != "F32" and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
         h = f16_values(values, name)
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
-        rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
+        rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)),
+                   max_abs_err=err if math.isfinite(err) else None)
         if type_name == "F32":
             # The F32 bytes go into dense.bin as index kind 3 and the loader narrows them to F16 (nearest-even), the
             # form the PLE conv kernel reads (#255, gopinath87607): 4 B/elem in, 2 B/elem out.
@@ -396,39 +457,51 @@ def write_index(out, rows, src, served, n_extra, publish=True):
 
 
 def index_from_base(a, src, base, out, g, T, mm) -> int:
-    base_src = pathlib.Path(json.loads((base / "manifest.json").read_text(encoding="utf-8"))["source"]["shard1"])
+    try:
+        manifest = json.loads((base / "manifest.json").read_text(encoding="utf-8", errors="replace"),
+                              parse_constant=_reject_non_finite_json)
+        shard1 = manifest.get("source", {}).get("shard1") if isinstance(manifest, dict) and isinstance(manifest.get("source"), dict) else None
+    except (OSError, ValueError):
+        shard1 = None
+    if not isinstance(shard1, str) or not shard1:
+        print("cannot read source.shard1 from the base pack's manifest.json")
+        return 1
+    base_src = pathlib.Path(shard1)
     if not base_src.exists():
         print("cannot find the base pack's shard 1 from its manifest.json")
         return 1
     bg = G.GGUFFile(base_src)
     BT = {t.name: t for t in bg.tensors}
     bmm = np.memmap(base_src, dtype=np.uint8, mode="r")
-    header, rows = read_index(base / "index.txt")
-    new_rows, extra = [], []
-    served = 0
-    for name, f in rows.items():
-        t, bt = T.get(name), BT.get(name)
-        if t is None or bt is None:
-            print("tensor %s missing from one of the models" % name)
-            return 1
-        if t.type_name in FLOAT and bt.type_name in FLOAT:
-            if t.type_name != bt.type_name or t.shape != bt.shape or \
-                    not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
-                print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
+    try:
+        header, rows = read_index(base / "index.txt")
+        new_rows, extra = [], []
+        served = 0
+        for name, f in rows.items():
+            t, bt = T.get(name), BT.get(name)
+            if t is None or bt is None:
+                print("tensor %s missing from one of the models" % name)
                 return 1
-            new_rows.append(list(f))
-        elif t.type_name in FLOAT:
-            if t.type_name != "BF16":
-                print("unexpected float type %s for %s" % (t.type_name, name))
-                return 1
-            nbytes = t.expected_bytes()
-            off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
-            extra.append(tensor_bytes(mm, g, t).tobytes())
-            # file 3 = extra.bin, raw BF16 (index kind 4)
-            new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
-        else:
-            served += 1
-            new_rows.append([name, f[1], "0", "0", "0", "0", "0", f[7], f[8], "8", "0", "32"] + ["0"] * 7)
+            if t.type_name in FLOAT and bt.type_name in FLOAT:
+                if t.type_name != bt.type_name or t.shape != bt.shape or \
+                        not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
+                    print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
+                    return 1
+                new_rows.append(list(f))
+            elif t.type_name in FLOAT:
+                if t.type_name != "BF16":
+                    print("unexpected float type %s for %s" % (t.type_name, name))
+                    return 1
+                nbytes = t.expected_bytes()
+                off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
+                extra.append(tensor_bytes(mm, g, t).tobytes())
+                # file 3 = extra.bin, raw BF16 (index kind 4)
+                new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
+            else:
+                served += 1
+                new_rows.append([name, f[1], "0", "0", "0", "0", "0", f[7], f[8], "8", "0", "32"] + ["0"] * 7)
+    finally:
+        _close_memmap(bmm)
     write_index(out, new_rows, src, served, len(extra))
     with open(out / "extra.bin", "wb") as fo:
         for b in extra:
@@ -457,7 +530,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.
     n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
     if n_mtp > 0:
-        trunk = int(meta["qwen4exp.block_count"]) - n_mtp
+        bc = meta.get("qwen4exp.block_count")
+        if not isinstance(bc, int) or isinstance(bc, bool) or bc <= n_mtp:
+            return "missing or invalid qwen4exp.block_count for MTP model"
+        trunk = bc - n_mtp
         exps = [n for n in exps if int(n.split(".")[1]) < trunk]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
@@ -473,8 +549,12 @@ def expert_layout(model: Model, src: pathlib.Path):
     missing = [n for n in routers if n not in T]
     if missing:
         return "no router for %s" % ", ".join(missing)
+    if len(T[routers[0]].shape) < 2:
+        return "router %s has unexpected rank %d" % (routers[0], len(T[routers[0]].shape))
     n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship < 512)
-    if any(int(T[n].shape[1]) != n_expert for n in routers):
+    if n_expert <= 0:
+        return "router %s reports non-positive expert count %d" % (routers[0], n_expert)
+    if any(len(T[n].shape) < 2 or int(T[n].shape[1]) != n_expert for n in routers):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
     layout, lines, offset, n_split = [], [], 0, 0
     for b in blocks:
@@ -626,7 +706,8 @@ def experts_source(model: Model, text: str, total: int) -> dict:
 
 def read_json(path: pathlib.Path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"),
+                          parse_constant=_reject_non_finite_json)
     except (OSError, ValueError):
         return None
 
@@ -764,8 +845,7 @@ def main() -> int:
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
-        subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)],
-                       check=True)   # writes <out>/tokenizer/
+        _run_subprocess_checked([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)])   # writes <out>/tokenizer/
 
     # Store the Engram token remapping in the pack for runtime lookup.
     tmap = engram_token_map(model)
@@ -836,7 +916,7 @@ def main() -> int:
             fo.flush()
             os.fsync(fo.fileno())
             note = out / "experts.bin.tmp.json.new"
-            note.write_text(json.dumps({"want": want, "layers": l + 1}), encoding="utf-8")
+            note.write_text(json.dumps({"want": want, "layers": l + 1}, allow_nan=False), encoding="utf-8")
             note.replace(progress)
             if l % 8 == 0:
                 print("  layer %2d  %-8s/%-7s blob %8d  at %.2f GiB" % (l, ts[0].type_name, ts[2].type_name, blob,
@@ -844,7 +924,7 @@ def main() -> int:
     part.replace(path)
     progress.unlink(missing_ok=True)
     side_tmp = out / "experts.bin.src.json.tmp"
-    side_tmp.write_text(json.dumps(want, indent=2) + "\n", encoding="utf-8")
+    side_tmp.write_text(json.dumps(want, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     side_tmp.replace(sidecar)
     print("experts.bin: %d layers, %.2f GiB" % (len(layout), offset / 2**30))
     return 0

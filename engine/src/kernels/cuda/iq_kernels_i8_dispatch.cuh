@@ -14,13 +14,11 @@ bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
 int i8_switch_raw() {
-    static const int s = strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
-    return s;
+    return strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
 }
 // PR #8473 opt-in (default OFF): allow signed i-quant & IQ4_XS down types (16/17/18/21/22/23) on native_expert_i8.
 bool i8_iq_down_enabled() noexcept {
-    static const bool on = env_on("STRATA_I8_IQ_DOWN");
-    return on;
+    return env_on("STRATA_I8_IQ_DOWN");
 }
 int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_raw(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
 // the current device's gcnArchName, read once per device (a HIP card; "" on a CUDA card)
@@ -97,7 +95,7 @@ bool native_expert_i8_floor_gated() noexcept {
 // OWN-I8 few-rows route: STRATA_I8_FEWROWS read once (not set = the card's class default, 0 = off, N = a limit of N rows per expert); the class default asks the
 // current device's compute capability (a HIP card has none that matters: the CUDA rule's 10)
 int native_expert_i8_few_rows_limit() noexcept {
-    static const char* const text = std::getenv("STRATA_I8_FEWROWS");
+    const char* const text = std::getenv("STRATA_I8_FEWROWS");
     if (i8_switch_state() == 0) return 0;
     int major = 0, minor = 0;
 #if !defined(__HIPCC__)
@@ -136,9 +134,24 @@ namespace {
 struct I8RecArg {
     uint32_t w[kI8PutRecordMax / 4];
 };
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(128, 4) i8_put_record_kernel(const I8RecArg a, uint32_t* __restrict__ dst, int nw) {
+    if ((nw & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const int nw4 = nw >> 2;
+        for (int i = threadIdx.x; i < nw4; i += blockDim.x) {
+            const int b = i << 2;
+            d4[i] = make_uint4(a.w[b + 0], a.w[b + 1], a.w[b + 2], a.w[b + 3]);
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < nw; i += blockDim.x) dst[i] = a.w[i];
+}
+#else
 __global__ void __launch_bounds__(128) i8_put_record_kernel(const I8RecArg a, uint32_t* __restrict__ dst, int nw) {
     for (int i = threadIdx.x; i < nw; i += blockDim.x) dst[i] = a.w[i];
 }
+#endif
 }  // namespace
 
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream) {
@@ -193,7 +206,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     while (tm > 2 && i8_smem_bytes(L.gu_type, L.d_type, tm, gg) > smem_limit) tm = tm == 8 || tm == 5 ? 4 : tm - 1;
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
-    static const int i8_bisect = i8_env_int("STRATA_I8_BISECT", 0);
+    const int i8_bisect = i8_env_int("STRATA_I8_BISECT", 0);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_bisect, i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0 (kept dynamic for native_i8_parity)
     switch (L.gu_type) {

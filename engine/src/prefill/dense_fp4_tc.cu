@@ -377,6 +377,11 @@ DevState g_dev[32];
 std::atomic<bool> g_checked[32]{};
 
 DevState& dev_state(int dev) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    (void) dev;
+    static DevState none{};
+    return none;
+#else
     if (g_checked[dev].load(std::memory_order_acquire)) return g_dev[dev];
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_checked[dev].load(std::memory_order_relaxed)) {
@@ -402,6 +407,7 @@ DevState& dev_state(int dev) {
         g_checked[dev].store(true, std::memory_order_release);
     }
     return g_dev[dev];
+#endif
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/platform/cpu_relax.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -268,6 +269,9 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<int64_t> sizes;
+    const size_t est_slots = max_slots > 0 ? std::min<size_t>((size_t) max_slots, ranked.size()) : ranked.size();
+    pick.reserve(est_slots);
+    sizes.reserve(est_slots);
     uint64_t used = 0;
     for (const auto& pr : ranked) {
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
@@ -284,8 +288,9 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                                    : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
     if (!opened) { err = "peer experts: " + err; close(); return false; }
     // open() zeroes the arena with cudaMemset on the legacy stream, which is not ordered against the non-blocking
-    // refill stream: wait for it, or the zeroing can land on top of the fills
-    if (!ck(cudaDeviceSynchronize(), "arena zeroing", err)) { close(); return false; }
+    // refill stream: wait only on the legacy stream (avoiding a full device-wide sync stall)
+    if (!ck(cudaStreamSynchronize(nullptr), "arena zeroing", err)) { close(); return false; }
+    row_of_.reserve((size_t) CAP);
     // mapped reads: advise the next kAhead pairs so their reads overlap
     constexpr size_t kAhead = 256;
     const bool advise = src.advise_pairs(pick.data(), (int64_t) std::min(kAhead, pick.size()));
@@ -332,25 +337,26 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     if (n > CAP) { err = "peer experts: window too large"; return false; }
     Meta& m = *(Meta*) h_meta_;
     int groups = 0, rows = 0;
+    uint8_t visited[CAP];
+    std::memset(visited, 0, (size_t) n);
     // distinct experts in routing order; each one's entries become compact rows
     for (int64_t i = 0; i < n; ++i) {
-        if (kind[i] != 2) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
-        if (seen) continue;
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
+        if (kind[i] != 2 || visited[i]) continue;
+        const int32_t eid = ids[i];
+        const int32_t slot = res_[(size_t) (layer * n_expert_ + eid)];
         if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
         m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
         m.start[groups] = rows;
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) {
+        for (int64_t j = i; j < n; ++j) {
+            if (kind[j] == 2 && ids[j] == eid) {
+                visited[j] = 1;
                 m.dst[rows] = rows;
                 m.tok[rows] = (int32_t) (j / k);
                 m.out_row[rows] = (int32_t) j;
                 row_of_.push_back((int32_t) j);
                 ++rows;
             }
+        }
         ++groups;
         ++experts_;
     }
@@ -402,6 +408,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+            strata::platform::cpu_relax();
         }
         if (!ck(e, "finish", err)) return false;
     }
@@ -417,8 +424,11 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     if (!pending_.empty() || max_swaps <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
-    std::vector<Swap> swaps;
-    std::vector<std::pair<float, int32_t>> cand, vict;
+    thread_local std::vector<Swap> swaps;
+    thread_local std::vector<std::pair<float, int32_t>> cand, vict;
+    swaps.clear();
+    if (cand.capacity() < (size_t) n_expert_) cand.reserve((size_t) n_expert_);
+    if (vict.capacity() < (size_t) n_expert_) vict.reserve((size_t) n_expert_);
     for (int64_t l = 0; l < n_layers_; ++l) {
         cand.clear();
         vict.clear();
@@ -486,9 +496,11 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     }
     if (gated && issued_layer >= 0) tick(issued_layer);
     if (!ck(cudaEventRecord(refill_ev_, refill_), "refill event", err)) return false;
+#if defined(_WIN32)
     // #2188: hand the copies and their landing signals to the GPU now (WDDM batches a stream's work until a driver
-    // call flushes it, and the verify window only spins on the pinned int; Linux submits at once: a no-op)
+    // call flushes it, and the verify window only spins on the pinned int; Linux submits at once)
     if (gated && h_gate_ != nullptr && issued_layer >= 0) (void) cudaStreamQuery(refill_);
+#endif
     return true;
 }
 

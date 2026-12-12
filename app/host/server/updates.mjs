@@ -13,14 +13,22 @@ function compare(a, b) {
   return 0;
 }
 
-export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetch) {
+export async function checkUpdates(opts, fetcher = fetch) {
+  const { appVersion, engineVersion } = opts && typeof opts === 'object' ? opts : {};
   let strata;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(Object.assign(new Error('The release check timed out.'), { name: 'TimeoutError' }));
+  }, 10000);
+  timer.unref?.();
   try {
-    const response = await fetcher(RELEASES, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
+    const response = await fetcher(RELEASES, { headers: { accept: 'application/vnd.github+json' }, signal: controller.signal });
     if (!response.ok) throw new Error(response.status === 403 || response.status === 429 ? 'The release service is busy. Try again later.' : 'Could not reach the Strata release feed. Try again.');
     const releases = await response.json();
     if (!Array.isArray(releases)) throw new Error('The release service returned an invalid response.');
-    const candidates = releases.filter(r => !r.draft && !r.prerelease && versionParts(r.tag_name));
+    const candidates = releases.filter(r => r && typeof r === 'object' && !r.draft && !r.prerelease && versionParts(r.tag_name));
     candidates.sort((a, b) => compare(versionParts(b.tag_name), versionParts(a.tag_name)));
     const latest = candidates[0];
     const installed = versionParts(appVersion);
@@ -33,7 +41,9 @@ export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetc
       strata = { status: newer ? 'available' : 'current', latestVersion: latest.tag_name, releaseUrl, message: newer ? `Strata ${latest.tag_name} is available.` : 'Strata is up to date.' };
     }
   } catch (error) {
-    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.' };
+    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : (timedOut || error?.name === 'TimeoutError' || error?.name === 'AbortError') ? 'The release check timed out. Try again.' : error?.message ?? 'Could not check for updates.' };
+  } finally {
+    clearTimeout(timer);
   }
   return {
     checkedAt: new Date().toISOString(),
@@ -52,7 +62,8 @@ export const engineFailedBeforeText = (offered, installed) => `Engine ${offered 
  * on the app. Same result shape as `checkUpdates`, so the Settings screen needs no change. This is the only place the host
  * reaches the feed, and only when the user presses "Check for updates".
  */
-export async function checkComponentUpdates({ control, appUpdater = null, appVersion = null }) {
+export async function checkComponentUpdates(opts) {
+  const { control, appUpdater = null, appVersion = null } = opts && typeof opts === 'object' ? opts : {};
   const checkedAt = new Date().toISOString();
   let report;
   try {
@@ -60,10 +71,12 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   } catch (error) {
     const plain = plainUpdateError(error, 'Strata');
     const message = /update server|aren't available|No internet/.test(plain.headline) ? plain.message : `Couldn't check for updates. Try again in a moment.`;
-    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
+    return { checkedAt, strata: { installedVersion: appVersion ?? control?.version ?? null, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
   }
-  const mib = bytes => `${Math.round((bytes ?? 0) / 1_000_000)} MB`;      // decimal megabytes, like the Terminal and the release page
-  const engine = report.engine ?? {};
+  if (!report || typeof report !== 'object' || Array.isArray(report)) report = {};
+  const mib = bytes => { const n = Number(bytes); return `${Math.round((Number.isFinite(n) && n > 0 ? n : 0) / 1_000_000)} MB`; };      // decimal megabytes, like the Terminal and the release page
+  const engine = report.engine && typeof report.engine === 'object' ? report.engine : {};
+  const reasonsText = Array.isArray(engine.reasons) ? engine.reasons.join('\n') || undefined : undefined;
   const installedEngine = engine.installed?.version ?? null;
   const offered = engine.offered?.version ?? null;
   const engineView = { installedVersion: installedEngine, latestVersion: offered ?? undefined, canInstall: engine.status === 'available' || engine.status === 'install' };
@@ -74,11 +87,11 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   // offers the update again (the app's Update engine passes --force, so the press really tries it again). QAGUI-LIN 0213.
   else if (engine.status === 'failed-before') Object.assign(engineView, { status: 'available', canInstall: true, retry: true, message: engineFailedBeforeText(offered, installedEngine), details: engine.note });
   else if (engine.status === 'current' || engine.status === 'skipped') Object.assign(engineView, { status: 'current', message: 'The engine is up to date.', details: engine.note });
-  else if (engine.status === 'wrong-make') Object.assign(engineView, { status: 'unavailable', message: engine.note ?? 'Nothing was changed: the update was for another make of graphics card.', details: (engine.reasons ?? []).join('\n') || undefined });
+  else if (engine.status === 'wrong-make') Object.assign(engineView, { status: 'unavailable', message: engine.note ?? 'Nothing was changed: the update was for another make of graphics card.', details: reasonsText });
   else if (engine.status === 'not-in-feed') Object.assign(engineView, { status: 'current', message: 'No engine update is listed right now.' });
-  else Object.assign(engineView, { status: 'unavailable', message: "There isn't an engine for this PC's graphics card yet.", details: (engine.reasons ?? []).join('\n') || undefined });
-  const control_ = report.control ?? {};
-  const app = report.app ?? {};
+  else Object.assign(engineView, { status: 'unavailable', message: "There isn't an engine for this PC's graphics card yet.", details: reasonsText });
+  const control_ = report.control && typeof report.control === 'object' ? report.control : {};
+  const app = report.app && typeof report.app === 'object' ? report.app : {};
   let appNew = app.status === 'available' ? app.offered : null;
   let appNotes = app.notes ?? '';
   let appCheckFailed = null;   // the shell's own (Tauri) check threw: before this, the Settings check hid it and showed only Control's text
@@ -87,9 +100,11 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   if (appUpdater) {
     try {
       const verdict = await appUpdater.check();
-      appNew = verdict.available ? verdict.version : null;
-      appNotes = verdict.notes ?? appNotes;
-      installPathWarning = formatInstallPathWarning(verdict);
+      if (verdict && typeof verdict === 'object') {
+        appNew = verdict.available ? verdict.version : null;
+        appNotes = verdict.notes ?? appNotes;
+        installPathWarning = formatInstallPathWarning(verdict);
+      }
     } catch (error) {
       if (error?.code === 'app-update-unavailable' && appUpdater.unavailable) appCannot = appUpdater.unavailable;
       else appCheckFailed = String(error?.message ?? error ?? 'The app update check failed.');   // the app's own check did not work: say so, raw text behind Details
@@ -128,8 +143,9 @@ export function formatInstallPathWarning(verdict) {
  * One feed read, nothing downloaded. `status`: offer (a package fits), none (nothing fits; `reasons` say why), offline (the feed could not be
  * read), installed (an engine is already here), wrong-make (an engine for another make of card is installed).
  */
-export async function engineFirstRun({ control, gpus = [] }) {
-  const cards = gpus.map(g => ({
+export async function engineFirstRun(opts) {
+  const { control, gpus = [] } = opts && typeof opts === 'object' ? opts : {};
+  const cards = (Array.isArray(gpus) ? gpus : []).filter(g => g && typeof g === 'object').map(g => ({
     name: g.name ?? 'Graphics card',
     vramGb: g.vramGb ?? null,
     ...(g.arch != null ? { arch: g.arch } : {}),
@@ -145,16 +161,18 @@ export async function engineFirstRun({ control, gpus = [] }) {
     const plain = plainUpdateError(error, 'Strata');
     return { status: looksOffline(error) || /update server|No internet/.test(plain.headline ?? '') ? 'offline' : 'error', gpus: cards, message: plain.headline, details: plain.details };
   }
-  const engine = report.engine ?? {};
-  const hardware = report.hardware ?? {};
+  if (!report || typeof report !== 'object' || Array.isArray(report)) report = {};
+  const finitePos = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const engine = report.engine && typeof report.engine === 'object' ? report.engine : {};
+  const hardware = report.hardware && typeof report.hardware === 'object' ? report.hardware : {};
   const base = { gpus: cards, driver: hardware.nvidia_driver ?? null, backend: hardware.backend ?? null };
   if (engine.installed) return { ...base, status: 'installed', installedVersion: engine.installed.version ?? null };
-  if (engine.status === 'wrong-make') return { ...base, status: 'wrong-make', message: engine.note ?? null, reasons: engine.reasons ?? [] };
+  if (engine.status === 'wrong-make') return { ...base, status: 'wrong-make', message: engine.note ?? null, reasons: Array.isArray(engine.reasons) ? engine.reasons : [] };
   if (engine.offered && (engine.status === 'install' || engine.status === 'available')) {
     // A newer Strata Control in the same feed comes with the engine (an Arc user who has just installed the app needed 0.1.59.1's fix and had to find Settings > Updates; ARCFIX 0213).
-    const ctl = report.control ?? {};
-    const control = ctl.status === 'available' && ctl.offered ? { version: ctl.offered, bytes: ctl.download_bytes || 0 } : null;
-    return { ...base, status: 'offer', offer: { version: engine.offered.version, bytes: engine.download_bytes || engine.offered.size || 0, variant: engine.offered.variant ?? '', backend: engine.offered.backend ?? null }, control };
+    const ctl = report.control && typeof report.control === 'object' ? report.control : {};
+    const control = ctl.status === 'available' && ctl.offered ? { version: ctl.offered, bytes: finitePos(ctl.download_bytes) } : null;
+    return { ...base, status: 'offer', offer: { version: engine.offered.version, bytes: finitePos(engine.download_bytes) || finitePos(engine.offered.size), variant: engine.offered.variant ?? '', backend: engine.offered.backend ?? null }, control };
   }
-  return { ...base, status: 'none', message: engine.note ?? null, reasons: engine.reasons ?? [] };
+  return { ...base, status: 'none', message: engine.note ?? null, reasons: Array.isArray(engine.reasons) ? engine.reasons : [] };
 }

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import math
 import json
 import logging
 import re
@@ -372,8 +373,14 @@ def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePack
     return dataclasses.replace(pkg, shape=shape) if pkg is not None else None
 
 
+def _reject_non_finite_json(token: str):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _control_package(item: dict, version: str, skipped: list | None = None) -> ControlPackage | None:
     where = "control entry"
+    if not isinstance(item, dict):
+        raise FeedError("a control package entry in the feed is not an object")
     platform = _need(item, "platform", str, where)
     if platform not in PLATFORMS:
         _skipping(skipped, f"Control {version} {platform}", "for a platform this Strata does not know")
@@ -434,7 +441,7 @@ def _model_file(item, where: str) -> ModelFile:
 
 
 def _number(value, low: float, high: float) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and low <= value <= high
 
 
 def _model_entry(item) -> FeedModel:
@@ -548,7 +555,7 @@ def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
 def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
     """The feed document, strictly. Unknown members are ignored; missing or mistyped ones are errors."""
     try:
-        data = json.loads(payload.decode("utf-8-sig"))
+        data = json.loads(payload.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
     except (ValueError, UnicodeError):
         raise FeedError("the update feed is not valid JSON") from None
     if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
@@ -581,10 +588,13 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
                 continue
             if not isinstance(entry, dict):
                 raise FeedError(f"the feed's app entry for {target!r} is not an object")
+            app_size = _need(entry, "size", int, "app entry")
+            if app_size <= 0:
+                raise FeedError("the feed's app entry declares a size that cannot be a real file")
             parsed_platforms[plat] = {"url": _need(entry, "url", str, "app entry"),
                                       "signature": _need(entry, "signature", str, "app entry"),
                                       "sha256": _hex(entry.get("sha256"), "app entry"),
-                                      "size": _need(entry, "size", int, "app entry"), "target": target}
+                                      "size": app_size, "target": target}
         app = AppRelease(version=raw_app["version"], notes=str(raw_app.get("notes") or ""),
                          pub_date=str(raw_app.get("pub_date") or ""), platforms=parsed_platforms)
     control = []
@@ -594,7 +604,10 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
             raise FeedError("the feed's control member is not an object")
         cver = _need(raw_control, "version", str, "control entry")
         version_key(cver)
-        control = [c for c in (_control_package(item, cver, skipped) for item in (raw_control.get("packages") or [])) if c is not None]
+        raw_pkgs = raw_control.get("packages")
+        if raw_pkgs is not None and not isinstance(raw_pkgs, list):
+            raise FeedError("the feed's control packages member is not a list")
+        control = [c for c in (_control_package(item, cver, skipped) for item in (raw_pkgs or [])) if c is not None]
     engine = []
     raw_engine = data.get("engine")
     if raw_engine is not None:
@@ -656,9 +669,11 @@ def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, tru
         raise FeedError("this build trusts no update key (update_keys.json is empty and STRATA_UPDATE_TRUSTED_KEYS is not set), "
                         "so no update can be verified; nothing was downloaded")
     try:
-        signature = json.loads(signature_bytes.decode("utf-8-sig"))
+        signature = json.loads(signature_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
     except (ValueError, UnicodeError):
         raise FeedError("the update feed's signature file is not valid") from None
+    if not isinstance(signature, dict):
+        raise FeedError("the update feed's signature file is not valid")
     try:
         key_id = signing.verify_bytes(trusted, payload, signature)
     except signing.SignatureError as exc:
@@ -709,7 +724,8 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
     except transfer.Unreachable as exc:
         f = exc.failure                                  # the network rule (W7 and its two companions): the host, and that nothing installed is lost
         key = {"offline": "update_offline", "again": "update_again"}.get(f.kind, "update_no_answer")
-        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=max(1, int(round(f.seconds)))), 6) from None
+        secs = max(1, int(round(f.seconds))) if isinstance(f.seconds, (int, float)) and math.isfinite(f.seconds) else 1
+        raise FeedUnreachable(netpolicy.WORDS[key].format(host=f.host, seconds=secs), 6) from None
     except transfer.TransferError as exc:
         raise FeedError(f"the update feed could not be read: {exc}", 6) from None
     guards.setdefault("server_now", transfer.server_date())

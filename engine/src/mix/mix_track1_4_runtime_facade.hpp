@@ -176,7 +176,7 @@ using EnvMap = std::unordered_map<std::string, std::string>;
 
 namespace detail {
 
-inline std::string trim_copy(std::string_view sv) {
+inline std::string_view trim_view(std::string_view sv) noexcept {
   std::size_t start = 0;
   while (start < sv.size() &&
          std::isspace(static_cast<unsigned char>(sv[start])) != 0) {
@@ -187,26 +187,68 @@ inline std::string trim_copy(std::string_view sv) {
          std::isspace(static_cast<unsigned char>(sv[end - 1])) != 0) {
     --end;
   }
-  return std::string(sv.substr(start, end - start));
+  return sv.substr(start, end - start);
+}
+
+inline std::string trim_copy(std::string_view sv) {
+  return std::string(trim_view(sv));
+}
+
+inline char ascii_lower(char ch) noexcept {
+  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+}
+
+inline bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (ascii_lower(a[i]) != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool contains_ascii_ci(std::string_view haystack,
+                              std::string_view needle) noexcept {
+  if (needle.empty() || needle.size() > haystack.size()) {
+    return false;
+  }
+  const std::size_t limit = haystack.size() - needle.size();
+  for (std::size_t i = 0; i <= limit; ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < needle.size(); ++j) {
+      if (ascii_lower(haystack[i + j]) != needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
 }
 
 inline std::string to_lower_ascii(std::string_view sv) {
   std::string out;
   out.reserve(sv.size());
   for (char ch : sv) {
-    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    out.push_back(ascii_lower(ch));
   }
   return out;
 }
 
-inline bool parse_bool_strict(std::string_view raw, bool& out_val) {
-  const std::string lower = to_lower_ascii(trim_copy(raw));
-  if (lower.empty() || lower == "0" || lower == "false" || lower == "off" ||
-      lower == "no") {
+inline bool parse_bool_strict(std::string_view raw, bool& out_val) noexcept {
+  const std::string_view v = trim_view(raw);
+  if (v.empty() || v == "0" || equals_ascii_ci(v, "false") ||
+      equals_ascii_ci(v, "off") || equals_ascii_ci(v, "no")) {
     out_val = false;
     return true;
   }
-  if (lower == "1" || lower == "true" || lower == "on" || lower == "yes") {
+  if (v == "1" || equals_ascii_ci(v, "true") ||
+      equals_ascii_ci(v, "on") || equals_ascii_ci(v, "yes")) {
     out_val = true;
     return true;
   }
@@ -214,21 +256,21 @@ inline bool parse_bool_strict(std::string_view raw, bool& out_val) {
 }
 
 inline bool parse_sampler_preset_str(std::string_view raw,
-                                     SamplerPreset& out_preset) {
-  const std::string lower = to_lower_ascii(trim_copy(raw));
-  if (lower == "exact_greedy") {
+                                     SamplerPreset& out_preset) noexcept {
+  const std::string_view v = trim_view(raw);
+  if (equals_ascii_ci(v, "exact_greedy")) {
     out_preset = SamplerPreset::ExactGreedy;
     return true;
   }
-  if (lower == "code_json") {
+  if (equals_ascii_ci(v, "code_json")) {
     out_preset = SamplerPreset::CodeJson;
     return true;
   }
-  if (lower == "ja_chat") {
+  if (equals_ascii_ci(v, "ja_chat")) {
     out_preset = SamplerPreset::JaChat;
     return true;
   }
-  if (lower == "think_reasoning") {
+  if (equals_ascii_ci(v, "think_reasoning")) {
     out_preset = SamplerPreset::ThinkReasoning;
     return true;
   }
@@ -240,8 +282,8 @@ inline bool is_supported_yarn_target_ctx(uint32_t ctx) noexcept {
 }
 
 inline bool parse_yarn_target_ctx_str(std::string_view raw,
-                                      uint32_t& out_ctx) {
-  const std::string trimmed = trim_copy(raw);
+                                      uint32_t& out_ctx) noexcept {
+  const std::string_view trimmed = trim_view(raw);
   if (trimmed == "262144") {
     out_ctx = 262144u;
     return true;
@@ -265,9 +307,9 @@ inline std::vector<std::string> split_comma_list(std::string_view raw) {
     const std::string_view part =
         (comma == std::string_view::npos) ? raw.substr(start)
                                           : raw.substr(start, comma - start);
-    std::string cleaned = trim_copy(part);
+    const std::string_view cleaned = trim_view(part);
     if (!cleaned.empty()) {
-      items.push_back(std::move(cleaned));
+      items.emplace_back(cleaned);
     }
     if (comma == std::string_view::npos) {
       break;
@@ -278,34 +320,36 @@ inline std::vector<std::string> split_comma_list(std::string_view raw) {
 }
 
 inline bool has_lpfchan_os_software_conflict(
-    const std::vector<std::string>& adapters) {
+    const std::vector<std::string>& adapters) noexcept {
   bool has_lpfchan = false;
   bool has_os_software = false;
   for (const auto& adapter : adapters) {
-    const std::string lower = to_lower_ascii(adapter);
-    if (lower.find("lpfchan") != std::string::npos) {
+    if (!has_lpfchan && contains_ascii_ci(adapter, "lpfchan")) {
       has_lpfchan = true;
     }
-    if (lower.find("os-software") != std::string::npos) {
+    if (!has_os_software && contains_ascii_ci(adapter, "os-software")) {
       has_os_software = true;
     }
+    if (has_lpfchan && has_os_software) {
+      return true;
+    }
   }
-  return has_lpfchan && has_os_software;
+  return false;
 }
 
 inline int32_t argmax_prob_index(const std::vector<float>& probs) {
   if (probs.empty()) {
     throw std::invalid_argument("target_probs entry must not be empty");
   }
+  const float* __restrict__ p = probs.data();
+  const std::size_t n = probs.size();
   int32_t best_id = 0;
   bool found = false;
   float best_val = -std::numeric_limits<float>::infinity();
-  for (std::size_t i = 0; i < probs.size(); ++i) {
-    if (std::isnan(probs[i])) {
-      continue;
-    }
-    if (!found || probs[i] > best_val) {
-      best_val = probs[i];
+  for (std::size_t i = 0; i < n; ++i) {
+    const float v = p[i];
+    if (v > best_val || (!found && !(v != v))) {
+      best_val = v;
       best_id = static_cast<int32_t>(i);
       found = true;
     }
@@ -326,7 +370,7 @@ inline ValidationResult validate_config(const Track14RuntimeConfig& cfg) {
     res.add_error(ValidationErrorCode::HardLockKvFp8Enabled, "STRATA_KV_FP8",
                   "Hard lock violation: STRATA_KV_FP8=1 is rejected (must remain 0).");
   }
-  if (!detail::trim_copy(cfg.drive_temp_path).empty()) {
+  if (!detail::trim_view(cfg.drive_temp_path).empty()) {
     res.add_error(
         ValidationErrorCode::HardLockDriveTempSet, "STRATA_DRIVE_TEMP",
         "Hard lock violation: STRATA_DRIVE_TEMP must be unset/empty (strict 0-SSD on mix-s).");
@@ -396,7 +440,7 @@ inline EnvParseResult parse_config_from_env(const EnvMap& env) {
 
   // Sampler preset
   if (const auto it = env.find("STRATA_MIX_SAMPLER_PRESET");
-      it != env.end() && !detail::trim_copy(it->second).empty()) {
+      it != env.end() && !detail::trim_view(it->second).empty()) {
     SamplerPreset preset = SamplerPreset::ExactGreedy;
     if (!detail::parse_sampler_preset_str(it->second, preset)) {
       val.add_error(
@@ -410,7 +454,7 @@ inline EnvParseResult parse_config_from_env(const EnvMap& env) {
 
   // YaRN target context
   if (const auto it = env.find("STRATA_MIX_YARN_TARGET_CTX");
-      it != env.end() && !detail::trim_copy(it->second).empty()) {
+      it != env.end() && !detail::trim_view(it->second).empty()) {
     uint32_t target_ctx = 262144u;
     if (!detail::parse_yarn_target_ctx_str(it->second, target_ctx)) {
       val.add_error(
@@ -450,6 +494,7 @@ inline EnvMap read_known_process_env() {
       "STRATA_MIX_YARN_TARGET_CTX",
   };
   EnvMap env;
+  env.reserve(sizeof(kKnownKeys) / sizeof(kKnownKeys[0]));
   for (const char* key : kKnownKeys) {
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -709,6 +754,9 @@ class Track14RuntimeFacade {
       }
     }
 
+    if (config_.enable_quality_guards) {
+      out.think_steps.reserve(out.speculative.tokens.size());
+    }
     for (TokenId tok : out.speculative.tokens) {
       if (config_.enable_quality_guards) {
         const ThinkStepResult step = think_guard_.observe_token(tok);

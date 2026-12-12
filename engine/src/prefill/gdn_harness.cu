@@ -160,7 +160,14 @@ struct RunOut {
 RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int path, bool timed, bool download) {
     RunOut r;
     r.path = path;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream create");
+    ck(cudaMemcpyAsync(d.state, d.state0, (kStateFloats + (size_t) C * 3) * 4, cudaMemcpyDeviceToDevice, st), "reset state");
+#else
+    cudaStream_t st = nullptr;
     ck(cudaMemcpy(d.state, d.state0, (kStateFloats + (size_t) C * 3) * 4, cudaMemcpyDeviceToDevice), "reset state");
+#endif
     float* conv_hist = d.state + kStateFloats;
     sp::GdnProbe probe;
     probe.any_sms = a.any_sms;
@@ -175,20 +182,20 @@ RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int pa
     int64_t t0 = 0;
     size_t ci = 0;
     for (int64_t T : calls) {
-        if (timed) ck(cudaEventRecord(ev[ci * 4]), "ev");
-        sp::gdn_gates(d.ab + t0 * 2 * HV, d.dt, d.ssm_a, d.gate, d.beta, T, nullptr);
-        if (timed) ck(cudaEventRecord(ev[ci * 4 + 1]), "ev");
-        sp::gdn_conv(conv_hist, d.qkv + t0 * C, d.conv_w, d.h, T, EPS, nullptr);
-        if (timed) ck(cudaEventRecord(ev[ci * 4 + 2]), "ev");
+        if (timed) ck(cudaEventRecord(ev[ci * 4], st), "ev");
+        sp::gdn_gates(d.ab + t0 * 2 * HV, d.dt, d.ssm_a, d.gate, d.beta, T, st);
+        if (timed) ck(cudaEventRecord(ev[ci * 4 + 1], st), "ev");
+        sp::gdn_conv(conv_hist, d.qkv + t0 * C, d.conv_w, d.h, T, EPS, st);
+        if (timed) ck(cudaEventRecord(ev[ci * 4 + 2], st), "ev");
         probe.force = path;
-        sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, nullptr, d.ld16);
+        sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, st, d.ld16);
         if (probe.selected == sp::kGdnNone && a.fallback_incumbent && path != a.incumbent) {
             probe.force = a.incumbent;
-            sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, nullptr, d.ld16);
-            if (probe.selected == sp::kGdnNone) probe.force = sp::kGdnPipe, sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, nullptr, d.ld16);
+            sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, st, d.ld16);
+            if (probe.selected == sp::kGdnNone) probe.force = sp::kGdnPipe, sp::gdn_recurrence(d.state, d.h, d.gate, d.beta, d.z + t0 * HV * S, d.gamma, EPS, d.y, d.y16 + t0 * d.ld16, T, st, d.ld16);
             ++r.fallback_calls;
         }
-        if (timed) ck(cudaEventRecord(ev[ci * 4 + 3]), "ev");
+        if (timed) ck(cudaEventRecord(ev[ci * 4 + 3], st), "ev");
         if (probe.selected == sp::kGdnNone) {
             r.eligible = false;
             r.reason = std::string("call of ") + std::to_string((long long) T) + " tokens: " + probe.reason;
@@ -203,7 +210,12 @@ RunOut run_path(Dev& d, const Args& a, const std::vector<int64_t>& calls, int pa
         t0 += T;
         ++ci;
     }
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    ck(cudaStreamSynchronize(st), "run_path stream sync");
+    ck(cudaStreamDestroy(st), "stream destroy");
+#else
     ck(cudaDeviceSynchronize(), "run_path sync");
+#endif
     sp::gdn_probe_install(nullptr);
     if (timed && r.eligible)
         for (size_t i = 0; i < ci; ++i) {
@@ -447,7 +459,7 @@ int main(int argc, char** argv) {
     cudaRuntimeGetVersion(&rt);
     std::printf("gdn_harness sha=%s device=%s sms=%d cc=%d.%d driver=%d runtime=%d smem_optin=%zu\n", GDN_HARNESS_SHA, pr.name,
                 pr.multiProcessorCount, pr.major, pr.minor, drv, rt, (size_t) pr.sharedMemPerBlockOptin);
-    for (const char* e : {"STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",
+    for (const char* e : {"STRATA_GDN_CHUNK", "STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",
                           "STRATA_GDN_CONVL2", "STRATA_GDN_CONV_SERIAL", "STRATA_GDN_REC_HEADS", "STRATA_PF_PAD"})
         if (const char* v = std::getenv(e)) std::printf("env %s=%s\n", e, v);
     int fails = 0;

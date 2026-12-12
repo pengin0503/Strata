@@ -51,6 +51,9 @@
 #include <sstream>
 #include <vector>
 #include "strata/platform/cpu_relax.hpp"
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load: with the Strata quant layer (STRATA_OWN_CPU_QUANT) or, as
 // before, with ggml-base
@@ -110,6 +113,9 @@ bool mtp_catchup_all() {
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
 // the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
 // order; the replies do not depend on the drafts)
+#if defined(STRATA_USE_HIP)
+constexpr bool mtp_q8_sm60() noexcept { return false; }
+#else
 bool mtp_q8_sm60() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MTP_Q8_SM60");
@@ -117,6 +123,7 @@ bool mtp_q8_sm60() {
     }();
     return on;
 }
+#endif
 constexpr int GGML_Q8_0 = 8;
 constexpr int GGML_Q4_0 = 2;
 using Clock = std::chrono::steady_clock;
@@ -160,11 +167,18 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
         FILE* f;
         ~Closer() { if (f != nullptr) std::fclose(f); }
     } closer{f};
+#if defined(__linux__)
+    struct stat st{};
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 0) return false;
+    const long long n = (long long) st.st_size;
+    strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
+#else
     if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
     const long long n = (long long) STRATA_FILE_TELL64(f);
     if (n < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
 #if !defined(_WIN32)
     strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
+#endif
 #endif
     out.resize((size_t) n);
     return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
@@ -195,6 +209,12 @@ const char* mtp_ggml_type_name(int t) {
 }
 
 bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
+#if defined(__linux__)
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || st.st_size < 0) return false;
+    out_bytes = (uint64_t) st.st_size;
+    return true;
+#else
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
     struct Closer {
@@ -206,6 +226,7 @@ bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
     if (n < 0) return false;
     out_bytes = (uint64_t) n;
     return true;
+#endif
 }
 
 }  // namespace
@@ -280,9 +301,10 @@ bool mtp_tail_wait(const MtpDrafter* self, std::string* err) {
         }
         ev = it->second.ev;
     }
-    if (cudaEventSynchronize(ev) != cudaSuccess) {
-        if (err) *err = std::string("mtp draft tail sync: ") + cudaGetErrorString(cudaGetLastError());
-        else (void) cudaGetLastError();
+    const cudaError_t se = cudaEventSynchronize(ev);
+    if (se != cudaSuccess) {
+        if (err) *err = std::string("mtp draft tail sync: ") + cudaGetErrorString(se);
+        (void) cudaGetLastError();
         return false;
     }
     return true;
@@ -307,6 +329,7 @@ void mtp_tail_destroy(const MtpDrafter* self) {
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
+    if (side_) cudaStreamSynchronize(side_);
     mtp_tail_destroy(this);
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);

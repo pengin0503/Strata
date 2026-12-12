@@ -10,9 +10,53 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { extname, join, relative, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { cosineInt8, embedTextInt8, normalizeWorkspaceKey } from './cognitive-memory.mjs';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
+
+let cosineInt8;
+let embedTextInt8;
+let normalizeWorkspaceKey;
+try {
+  ({ cosineInt8, embedTextInt8, normalizeWorkspaceKey } = await import('./cognitive-memory.mjs'));
+} catch {
+  normalizeWorkspaceKey = (workspacePath) => {
+    if (!workspacePath || typeof workspacePath !== 'string' || workspacePath.includes('\0') || !workspacePath.trim()) return '';
+    const resolved = resolve(workspacePath.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  embedTextInt8 = (text) => {
+    const accum = new Float32Array(256);
+    const words = String(text ?? '').toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? [];
+    for (const w of words) {
+      let h1 = 0x811c9dc5 ^ 17;
+      let h2 = 0x811c9dc5 ^ 131;
+      for (let i = 0; i < w.length; i++) {
+        h1 = Math.imul(h1 ^ w.charCodeAt(i), 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ w.charCodeAt(i), 0x01000193) >>> 0;
+      }
+      accum[h1 % 256] += (h2 & 1) === 0 ? 2.0 : -2.0;
+    }
+    let normSq = 0;
+    for (let i = 0; i < 256; i++) normSq += accum[i] * accum[i];
+    const out = new Int8Array(256);
+    if (normSq <= 1e-9) return out;
+    const inv = 127 / Math.sqrt(normSq);
+    for (let i = 0; i < 256; i++) out[i] = Math.max(-127, Math.min(127, Math.round(accum[i] * inv)));
+    return out;
+  };
+  cosineInt8 = (a, b) => {
+    if (!a || !b || a.length !== 256 || b.length !== 256) return 0;
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < 256; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+    return na === 0 || nb === 0 ? 0 : dot / Math.sqrt(na * nb);
+  };
+}
 
 const VECTOR_DIM = 256;
 const RRF_K = 60;
@@ -125,17 +169,27 @@ export function chunkSourceFile(relPath, content) {
 }
 
 function toFtsQuery(query) {
-  const terms = [...new Set((String(query ?? '').toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? [])
-    .map(t => t.replace(/[^a-z0-9_]/gi, ''))
+  const normalized = String(query ?? '').replace(/\0/g, '').normalize('NFKC').toLowerCase();
+  const terms = [...new Set((normalized.match(/[\p{L}\p{N}_]{2,}/gu) ?? [])
+    .map(t => t.replace(/["\0]/g, ''))
     .filter(t => t.length >= 2))].slice(0, 16);
   if (!terms.length) return '';
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
 
-export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
+function escapeLike(value) {
+  return String(value ?? '').replace(/[\\%_]/g, '\\$&');
+}
+
+export function createWorkspaceIndexManager(opts) {
+  const { dataDir, maxOpenDbs = 4 } = opts && typeof opts === 'object' ? opts : {};
+  if (typeof dataDir !== 'string' || !dataDir.trim() || dataDir.includes('\0')) {
+    throw new Error('A valid dataDir is required for workspace index.');
+  }
   const rootDir = join(dataDir, 'memory', 'workspaces');
   const openDbs = new Map();
-  const dbLimit = Math.max(1, Number(maxOpenDbs) || 4);
+  const rawLimit = Number(maxOpenDbs);
+  const dbLimit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(32, Math.floor(rawLimit)) : 4;
 
   function dbPathForKey(wsKey) {
     const hash = createHash('sha256').update(wsKey).digest('hex').slice(0, 16);
@@ -160,6 +214,9 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
       try { oldest?.db?.close(); } catch { /* ignore */ }
     }
 
+    if (!DatabaseSync) {
+      throw new Error('Workspace SQLite index requires node:sqlite (Node 22.5+).');
+    }
     const dbPath = dbPathForKey(wsKey);
     const db = new DatabaseSync(dbPath);
     db.exec(`
@@ -229,7 +286,7 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
             const st = statSync(full);
             if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
             const rel = relative(rootPath, full).replace(/\\/g, '/');
-            if (!rel || rel.startsWith('..')) continue;
+            if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.includes('\0')) continue;
             found.push({ full, rel, mtimeMs: Math.round(st.mtimeMs), size: st.size });
           } catch { /* skip unreadable */ }
         }
@@ -239,7 +296,11 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     return found;
   }
 
-  function syncWorkspace(workspacePath, { blockedFolders = [], force = false } = {}) {
+  function syncWorkspace(workspacePath, opts) {
+    const { blockedFolders = [], force = false } = opts && typeof opts === 'object' ? opts : {};
+    if (typeof workspacePath !== 'string' || !workspacePath.trim() || workspacePath.includes('\0')) {
+      return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
+    }
     const rootPath = resolve(workspacePath);
     if (!existsSync(rootPath)) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
     const handle = openWorkspaceDb(rootPath);
@@ -323,21 +384,26 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     return { indexedFiles: diskFiles.length, updatedFiles, totalChunks };
   }
 
-  function searchWorkspace({ workspacePath, query, pathFilter = null, limit = 6, blockedFolders = [] }) {
-    const trimmed = String(query ?? '').trim();
+  function searchWorkspace(opts) {
+    const { workspacePath, query, pathFilter = null, limit = 6, blockedFolders = [] } = opts && typeof opts === 'object' ? opts : {};
+    const trimmed = String(query ?? '').replace(/\0/g, '').trim();
     if (!trimmed) throw new Error('Enter a search query for workspace_search.');
+    if (typeof workspacePath !== 'string' || !workspacePath.trim() || workspacePath.includes('\0')) {
+      throw new Error('A valid workspace folder is required for workspace_search.');
+    }
     const rootPath = resolve(workspacePath);
     if (isBlockedPath(rootPath, blockedFolders)) {
       throw new Error('This folder is blocked in Settings → Tools.');
     }
     const stats = syncWorkspace(rootPath, { blockedFolders });
     const { db } = openWorkspaceDb(rootPath);
-    const maxOut = Math.max(1, Math.min(20, Number(limit) || 6));
-    const filterNorm = pathFilter ? String(pathFilter).replace(/\\/g, '/').toLowerCase() : null;
+    const rawMax = Number(limit);
+    const maxOut = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(1, Math.min(20, Math.floor(rawMax))) : 6;
+    const filterNorm = pathFilter ? String(pathFilter).replace(/\0/g, '').replace(/\\/g, '/').toLowerCase() : null;
 
     // Phase 1: lightweight metadata + Int8 embeddings only (no header/body strings loaded into V8)
     const allChunks = filterNorm
-      ? db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ?').all(`%${filterNorm}%`)
+      ? db.prepare("SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ? ESCAPE '\\'").all(`%${escapeLike(filterNorm)}%`)
       : db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks').all();
     const validChunks = allChunks.filter(c => !isBlockedPath(join(rootPath, c.rel_path), blockedFolders));
     if (!validChunks.length) return { stats, results: [] };
@@ -353,8 +419,8 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     const queryTokens = (trimmed.toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).slice(0, 8);
     if (queryTokens.length) {
       for (const tok of queryTokens) {
-        const symHits = db.prepare('SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? LIMIT 25')
-          .all(tok, `${tok}%`);
+        const symHits = db.prepare("SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? ESCAPE '\\' LIMIT 25")
+          .all(tok, `${escapeLike(tok)}%`);
         symHits.forEach((sym, sIdx) => {
           const exact = sym.name.toLowerCase() === tok;
           for (const ch of validChunks) {
@@ -385,9 +451,10 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     const qVec = embedTextInt8(trimmed);
     const vecRanked = validChunks
       .map(ch => {
+        if (!ch.embedding || !ch.embedding.buffer) return { id: ch.id, sim: 0 };
         const cVec = new Int8Array(ch.embedding.buffer, ch.embedding.byteOffset, Math.min(VECTOR_DIM, ch.embedding.byteLength));
         const sim = cVec.length === VECTOR_DIM ? cosineInt8(qVec, cVec) : 0;
-        return { id: ch.id, sim };
+        return { id: ch.id, sim: Number.isFinite(sim) ? sim : 0 };
       })
       .filter(x => x.sim > 0.08)
       .sort((a, b) => b.sim - a.sim)
@@ -431,7 +498,7 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
         startLine: ch.start_line,
         endLine: full.end_line,
         header: full.header,
-        score: Number(score.toFixed(4)),
+        score: Number.isFinite(score) ? Number(score.toFixed(4)) : 0,
         snippet: full.body,
       });
     }

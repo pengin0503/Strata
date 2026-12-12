@@ -1,5 +1,9 @@
 // Included by q36_engine.cu inside anonymous namespace.
 // ------------------------------------------------------------------------------------------------ the model
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 struct Mat {
     const uint8_t* d = nullptr;   // device, GGUF blocks
     int type = -1;
@@ -68,17 +72,18 @@ size_t row_bytes(int type, int64_t n) {
     return (size_t) (n / be) * (size_t) bb;
 }
 
-float bf16_to_f32(uint16_t b) {
+inline float bf16_to_f32(uint16_t b) {
     const uint32_t u = (uint32_t) b << 16;
     float f;
     std::memcpy(&f, &u, 4);
     return f;
 }
 
-// IEEE binary16 -> f32 by hand. __ushort_as_half is a __device__ intrinsic and
-// upload_f32 runs on the host, so a CUDA toolkit older than 12.5 refuses the
-// call; widen the bits here instead, the way bf16_to_f32 does.
-float f16_to_f32(uint16_t h) {
+// IEEE binary16 -> f32. Uses F16C hardware instruction on Zen 5 / x86_64 when available; exact bit-twiddling fallback otherwise.
+inline float f16_to_f32(uint16_t h) {
+#if defined(__F16C__)
+    return _cvtsh_ss(h);
+#else
     const uint32_t sign = (uint32_t) (h & 0x8000) << 16;
     const uint32_t exponent = (h >> 10) & 0x1f;
     const uint32_t mantissa = h & 0x3ff;
@@ -102,38 +107,78 @@ float f16_to_f32(uint16_t h) {
     float f;
     std::memcpy(&f, &u, 4);
     return f;
+#endif
 }
 
-/// A tensor as f32 on the device (F32 as it is, BF16 / F16 widened).
+/// A tensor as f32 on the device (F32 uploaded directly without host copy; BF16 / F16 / Q8_0 widened with Zen 5 AVX-512 / F16C when available).
 float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
-    std::vector<float> h((size_t) t.elements());
-    if (t.type == 0) std::memcpy(h.data(), src, h.size() * 4);
-    else if (t.type == 30)
-        for (size_t i = 0; i < h.size(); ++i) h[i] = bf16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
-    else if (t.type == 1)   // F16
-        for (size_t i = 0; i < h.size(); ++i)
-            h[i] = f16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
-    else if (t.type == 8 && h.size() % 32 == 0) {
-        // Q8_0 (the Q8_0 file stores ssm_alpha / ssm_beta so): blocks of an fp16 scale and 32 int8, widened here
-        for (size_t b = 0; b < h.size() / 32; ++b) {
-            const uint8_t* q = src + b * 34;
-            const float d = f16_to_f32((uint16_t) (q[0] | (q[1] << 8)));
-            for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float) (int8_t) q[2 + j];
+    const size_t n = (size_t) t.elements();
+    float* d = nullptr;
+    CK(cudaMalloc(&d, n * 4));
+    if (t.type == 0) {
+        // Direct H2D from read-only mmap'd GGUF without intermediate host allocation or memcpy.
+        CK(cudaMemcpy(d, src, n * 4, cudaMemcpyHostToDevice));
+        return d;
+    }
+    static thread_local std::vector<float> h;
+    h.resize(n);
+    if (t.type == 30) {
+        size_t i = 0;
+#if defined(__AVX512F__)
+        for (; i + 16 <= n; i += 16) {
+            const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2 * i));
+            const __m512i v32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16);
+            _mm512_storeu_ps(h.data() + i, _mm512_castsi512_ps(v32));
         }
-    } else if (((t.type >= 11 && t.type <= 14) || t.type == 23) && h.size() % 256 == 0) {
+#elif defined(__AVX2__)
+        for (; i + 8 <= n; i += 8) {
+            const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i));
+            const __m256i v32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(v16), 16);
+            _mm256_storeu_ps(h.data() + i, _mm256_castsi256_ps(v32));
+        }
+#endif
+        for (; i < n; ++i) h[i] = bf16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+    } else if (t.type == 1) {   // F16
+        size_t i = 0;
+#if defined(__AVX512F__)
+        for (; i + 16 <= n; i += 16) {
+            const __m256i v16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2 * i));
+            _mm512_storeu_ps(h.data() + i, _mm512_cvtph_ps(v16));
+        }
+#elif defined(__F16C__) && defined(__AVX__)
+        for (; i + 8 <= n; i += 8) {
+            const __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i));
+            _mm256_storeu_ps(h.data() + i, _mm256_cvtph_ps(v16));
+        }
+#endif
+        for (; i < n; ++i) h[i] = f16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+    } else if (t.type == 8 && n % 32 == 0) {
+        // Q8_0 (the Q8_0 file stores ssm_alpha / ssm_beta so): blocks of an fp16 scale and 32 int8, widened here
+        for (size_t b = 0; b < n / 32; ++b) {
+            const uint8_t* q = src + b * 34;
+            const float d_sc = f16_to_f32((uint16_t) (q[0] | (q[1] << 8)));
+#if defined(__AVX512F__)
+            const __m512 vd = _mm512_set1_ps(d_sc);
+            const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 2));
+            const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 18));
+            _mm512_storeu_ps(h.data() + b * 32, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0)), vd));
+            _mm512_storeu_ps(h.data() + b * 32 + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1)), vd));
+#else
+            for (int j = 0; j < 32; ++j) h[b * 32 + j] = d_sc * (float) (int8_t) q[2 + j];
+#endif
+        }
+    } else if (((t.type >= 11 && t.type <= 14) || t.type == 23) && n % 256 == 0) {
         // Q3_K..Q6_K, IQ4_XS (mixed GGUFs store ssm_alpha / ssm_beta so): 256-value super-blocks
         static const struct { void (*f)(const uint8_t*, float*); size_t bytes; } kq[] = {
             {strata::dequantize_q3_K, 110}, {strata::dequantize_q4_K, 144}, {strata::dequantize_q5_K, 176},
             {strata::dequantize_q6_K, 210}, {strata::dequantize_iq4_xs, 136}};
         const auto& k = kq[t.type == 23 ? 4 : t.type - 11];
-        for (size_t b = 0; b < h.size() / 256; ++b) k.f(src + b * k.bytes, h.data() + b * 256);
+        for (size_t b = 0; b < n / 256; ++b) k.f(src + b * k.bytes, h.data() + b * 256);
     } else {
         std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16, Q8_0, Q3_K..Q6_K or IQ4_XS\n", t.name.c_str(), t.type_name());
         std::exit(1);
     }
-    float* d = nullptr;
-    CK(cudaMalloc(&d, h.size() * 4));
-    CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice));
     return d;
 }
 
@@ -158,6 +203,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
     uint64_t bytes = 0;
+    std::vector<uint8_t> pack_scratch;   // reused across Q8_0 matrices to avoid repeated load-time allocations
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &s);
         if (!t) {
@@ -192,11 +238,11 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         // STRATA_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
         if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
-            std::vector<uint8_t> packed(nb);
-            K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
+            pack_scratch.resize(nb);
+            K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), pack_scratch.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
             CK(cudaMalloc(&pd, nb));
-            CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(pd, pack_scratch.data(), nb, cudaMemcpyHostToDevice));
             K::native_q8_0_packed_register(d, pd, w.n_in, w.n_out);
             m.packed.emplace_back(d, pd, (size_t) nb);
             bytes += nb;
@@ -296,10 +342,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
 }
 
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
-void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {
-    std::memcpy(dst, L.src_g + (size_t) e * L.src_gsz, L.src_gsz);
-    std::memcpy(dst + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz);
-    std::memcpy(dst + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz);
+inline void expert_blob(const Layer& L, int64_t e, uint8_t* __restrict__ dst) {
+    const size_t ge = (size_t) e * L.src_gsz;
+    const size_t de = (size_t) e * L.src_dsz;
+    std::memcpy(dst, L.src_g + ge, L.src_gsz);
+    std::memcpy(dst + L.L.up_off, L.src_u + ge, L.src_gsz);
+    std::memcpy(dst + L.L.down_off, L.src_d + de, L.src_dsz);
 }
 
 // ------------------------------------------------------------------------------------------------ the engine
@@ -320,6 +368,5 @@ template <class T> T* dalloc_t(size_t n) {
 struct ImgKey {
     int64_t cell = 0, n = 0;
     uint64_t hash = 0;
-    bool operator==(const ImgKey& o) const { return cell == o.cell && n == o.n && hash == o.hash; }
+    bool operator==(const ImgKey& o) const noexcept { return cell == o.cell && n == o.n && hash == o.hash; }
 };
-

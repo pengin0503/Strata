@@ -512,6 +512,10 @@ struct DevState {
 };
 
 const DevState& dev_state() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    static const DevState none{};
+    return none;
+#else
     static std::mutex mu;
     static DevState per[32];
     static std::atomic<bool> done[32]{};
@@ -553,6 +557,7 @@ const DevState& dev_state() {
         done[dev].store(true, std::memory_order_release);
     }
     return per[dev];
+#endif
 }
 
 }  // namespace

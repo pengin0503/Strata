@@ -1,10 +1,45 @@
 // Split module from engine/src/prefill/kernels.cu: hyper-connection (GR) kernels.
 #pragma once
 
+constexpr int GRW_PER = (N + 255) / 256;
+constexpr int GRW_PER4 = ((N / 4) + 255) / 256;
+
+__device__ __forceinline__ float gr_div_hc(float v) {
+#if defined(__HIPCC__)
+    if constexpr ((HC & (HC - 1)) == 0) return v * (1.0f / (float) HC);
+#endif
+    return v / (float) HC;
+}
+
 // ---------------------------------------------------------------- hyper-connection
 __global__ void __launch_bounds__(256) gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                float* __restrict__ xn, uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo,
                                int f16img) {
+#if defined(__HIPCC__)
+    __shared__ float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
+    const int64_t row = blockIdx.x;                 // t * 4 + c
+    const int c = (int) (row % HC);
+    const float* r = R + row * N;
+    float rv[GRW_PER];
+    float ss = 0.0f;
+    int k = 0;
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        const float x = r[d];
+        rv[k] = x;
+        ss += x * x;
+    }
+    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    k = 0;
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        const float v = rv[k] * rs * w[c * N + d];
+        xn[row * N + d] = v;
+        const uint16_t h = act16(v);
+        xn16[row * N + d] = f16img ? bf_to_hf_conv(h) : h;
+        if (xn16_lo) xn16_lo[row * N + d] = bf_lo(v, h);
+    }
+#else
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
@@ -19,12 +54,39 @@ __global__ void __launch_bounds__(256) gr_norm_kernel(const float* __restrict__ 
         xn16[row * N + d] = f16img ? bf_to_hf_conv(h) : h;
         if (xn16_lo) xn16_lo[row * N + d] = bf_lo(v, h);
     }
+#endif
 }
 // F-1: the row scale only (and the BF16 image); gr_mix_r_kernel recomputes r * rs * w itself, in the same order,
 // so the FP32 copy of the normalized rows (T x 10240 floats) is neither written nor read
 __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                   float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                   uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+#if defined(__HIPCC__)
+    __shared__ float sh[8];   // 256 threads = 8 x Wave32 on gfx1101
+    const int64_t row = blockIdx.x;                 // t * 4 + c
+    const int c = (int) (row % HC);
+    const float* r = R + row * N;
+    const int64_t xo = (row / HC) * ldx + (int64_t) c * N;   // the BF16 image's row (token stride ldx)
+    float rv[GRW_PER];
+    float ss = 0.0f;
+    int k = 0;
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        const float x = r[d];
+        rv[k] = x;
+        ss += x * x;
+    }
+    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    if (threadIdx.x == 0) rs_out[row] = rs;
+    k = 0;
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        const float v = rv[k] * rs * w[c * N + d];
+        const uint16_t h = act16(v);
+        xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
+        if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
+    }
+#else
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int c = (int) (row % HC);
@@ -40,6 +102,7 @@ __global__ void __launch_bounds__(256) gr_norm_rs_kernel(const float* __restrict
         xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
     }
+#endif
 }
 __global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
@@ -54,7 +117,7 @@ __global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__
         const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
         s = fmaf(x, sigm(g[j]), s);
     }
-    s /= (float) HC;
+    s = gr_div_hc(s);
     mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
@@ -66,21 +129,23 @@ __global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
-constexpr int GRW_PER = (N + 255) / 256;
-constexpr int GRW_PER4 = ((N / 4) + 255) / 256;
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
                                                                float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                                uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+#if defined(__HIPCC__)
+    __shared__ float sh[8];
+#else
     __shared__ float sh[32];
+#endif
     __shared__ __align__(16) float xs[N];   // the vector path's row, read back in the scalar thread order
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
     const int64_t xo = t * ldx + (int64_t) c * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    const float sc = 2.0f * sigm(gr_div_hc(inj[t * inj_ld + c]));
     if constexpr ((N & 3) == 0) {
         if ((((uintptr_t) r | (uintptr_t) (bo + t * N) | (uintptr_t) (w + c * N)) & 15u) == 0 &&
             (((uintptr_t) (xn16 + xo)) & 7u) == 0 && (xn16_lo == nullptr || (((uintptr_t) (xn16_lo + xo)) & 7u) == 0)) {
@@ -162,13 +227,17 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     const float* __restrict__ v_l, const float* __restrict__ s_l, const int* __restrict__ on, int mode,
     const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
     uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+#if defined(__HIPCC__)
+    __shared__ float sh[8];
+#else
     __shared__ float sh[32];
     __shared__ float part[8];
+#endif
     const int64_t row = blockIdx.x;                 // t * 4 + c
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    const float sc = 2.0f * sigm(gr_div_hc(inj[t * inj_ld + c]));
     const float s = *s_l;
     const bool steer = *on != 0 && s != 0.0f;
     float x[GRW_PER];
@@ -181,6 +250,9 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         if (steer && mode == 0) dot = fmaf(xv, v_l[d], dot);
     }
     if (steer && mode == 0) {
+#if defined(__HIPCC__)
+        dot = block_sum(dot, sh) * s;
+#else
         dot = warp_sum(dot);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
         __syncthreads();
@@ -191,6 +263,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
         }
         __syncthreads();
         dot = part[0] * s;
+#endif
     }
     float ss = 0.0f;
     k = 0;
@@ -217,7 +290,7 @@ __global__ void __launch_bounds__(256) gr_silu_kernel(const float* __restrict__ 
                                int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float x = lo[i] / (float) HC;
+    const float x = gr_div_hc(lo[i]);
     const float v = x / (1.0f + __expf(-x));
     const uint16_t h = act16(v);
     lo16[i] = h;
@@ -235,7 +308,7 @@ __global__ void __launch_bounds__(256) gr_mix_kernel(const float* __restrict__ x
         const int64_t j = t * D + c * N + d;
         s = fmaf(xn[j], sigm(g[j]), s);
     }
-    s /= (float) HC;
+    s = gr_div_hc(s);
     mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
@@ -249,7 +322,7 @@ __global__ void __launch_bounds__(256) gr_write_kernel(float* __restrict__ R, co
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
-    R[i] = fmaf(bo[t * N + d], 2.0f * sigm(inj[t * inj_ld + c] / (float) HC), R[i]);
+    R[i] = fmaf(bo[t * N + d], 2.0f * sigm(gr_div_hc(inj[t * inj_ld + c])), R[i]);
 }
 __global__ void __launch_bounds__(256) gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -257,4 +330,3 @@ __global__ void __launch_bounds__(256) gr_broadcast_kernel(const float* __restri
     const int64_t t = i / D, d = i % N;
     R[i] = e[t * N + d];
 }
-

@@ -328,6 +328,8 @@ class DECSRedundancyDetector:
                         st.consecutive_redundant_steps += 1
                         st.redundancy_score += 1.0 * len(tail_markers)
                         st.matched_markers.extend(tail_markers)
+                        if len(st.matched_markers) > 128:
+                            del st.matched_markers[:-128]
             else:
                 # Pre-NRP markers are legitimate exploratory steps -> DO NOT penalize.
                 if markers:
@@ -345,6 +347,8 @@ class DECSRedundancyDetector:
                 st.consecutive_redundant_steps += 1
                 st.redundancy_score += 1.0 * len(markers)
                 st.matched_markers.extend(markers)
+                if len(st.matched_markers) > 128:
+                    del st.matched_markers[:-128]
             else:
                 chunk_fp = frozenset(_tokenize_bilingual(chunk_text))
                 is_sem_repeat = False
@@ -389,24 +393,27 @@ class DECSRedundancyDetector:
 
 def entropy_from_logprobs(logprobs: Sequence[float]) -> float:
     """Compute Shannon entropy (nats) from a list of top-k token log-probs."""
-    if not logprobs:
+    finite = [float(lp) for lp in (logprobs or ()) if isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(lp)]
+    if not finite:
         return 0.0
-    max_lp = max(logprobs)
-    exps = [math.exp(lp - max_lp) for lp in logprobs]
+    max_lp = max(finite)
+    exps = [math.exp(max(-700.0, lp - max_lp)) for lp in finite]
     total = sum(exps)
-    if total <= 0.0:
+    if not math.isfinite(total) or total <= 0.0:
         return 0.0
     h = 0.0
     for e in exps:
         p = e / total
         if p > 1e-12:
             h -= p * math.log(p)
-    return max(0.0, h)
+    return max(0.0, h) if math.isfinite(h) else 0.0
 
 
 def entropy_from_confidence(confidence: float) -> float:
     """Map scalar confidence in [0, 1] to binary Shannon entropy (nats)."""
-    p = min(max(confidence, 1e-9), 1.0 - 1e-9)
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not math.isfinite(confidence):
+        return 0.0
+    p = min(max(float(confidence), 1e-9), 1.0 - 1e-9)
     return max(0.0, -(p * math.log(p) + (1.0 - p) * math.log(1.0 - p)))
 
 
@@ -453,6 +460,8 @@ class EATConvergenceMonitor:
             else:
                 return self.state
 
+        if not isinstance(entropy, (int, float)) or isinstance(entropy, bool) or not math.isfinite(entropy):
+            return self.state
         h = max(0.0, float(entropy))
         st = self.state
         st.steps += 1
@@ -460,7 +469,8 @@ class EATConvergenceMonitor:
         st.spike_detected = False
         st._recent_entropies.append(h)
 
-        alpha = self.profile.eat_ema_alpha
+        raw_alpha = self.profile.eat_ema_alpha
+        alpha = min(1.0, max(1e-6, float(raw_alpha))) if isinstance(raw_alpha, (int, float)) and math.isfinite(raw_alpha) else 0.3
         if st.ema_mean is None:
             st.ema_mean = h
             st.ema_var = 0.0
@@ -779,7 +789,7 @@ class ReasoningSkillMemory:
             if len(keywords) >= 12:
                 break
 
-        digest = hashlib.sha256(f"{regime.value}:{','.join(sorted(keywords))}".encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(f"{regime.value}:{','.join(sorted(keywords))}".encode("utf-8", errors="replace")).hexdigest()[:12]
         skill_id = f"trs_distilled_{digest}"
         skill = ReasoningSkill(
             skill_id=skill_id,
@@ -787,7 +797,7 @@ class ReasoningSkillMemory:
             procedure=procedure,
             trigger_keywords=tuple(keywords),
             regimes=(regime,),
-            avg_token_savings_ratio=min(max(tokens_saved_ratio, 0.0), 0.90),
+            avg_token_savings_ratio=min(max(float(tokens_saved_ratio), 0.0), 0.90) if isinstance(tokens_saved_ratio, (int, float)) and not isinstance(tokens_saved_ratio, bool) and math.isfinite(tokens_saved_ratio) else 0.0,
             use_count=1,
             success_count=1,
         )
@@ -942,8 +952,11 @@ class ThinkingBudgetControllerV2:
                 min_score=profile.trs_min_score,
             )
             if retrieved:
-                top_score = min(1.0, retrieved[0].score)
+                raw_top = retrieved[0].score
+                top_score = min(1.0, max(0.0, float(raw_top))) if isinstance(raw_top, (int, float)) and math.isfinite(raw_top) else 0.0
                 reduction_blend = 1.0 - (1.0 - profile.trs_budget_reduction_factor) * min(1.0, top_score / 0.6)
+                if not math.isfinite(reduction_blend):
+                    reduction_blend = 1.0
                 effective_soft = max(
                     profile.min_nrp_tokens * 2,
                     int(round(profile.soft_close_tokens * reduction_blend)),
@@ -1207,8 +1220,9 @@ def simulate_reasoning_trace(
     has_trs = len(plan.retrieved_skills) > 0
     for chunk in chunks:
         effective_chunk_tokens = chunk.tokens
-        if has_trs and trs_detour_skip_factor > 0.0 and not chunk.is_critical_step:
-            effective_chunk_tokens = max(1, int(round(chunk.tokens * (1.0 - trs_detour_skip_factor))))
+        if has_trs and isinstance(trs_detour_skip_factor, (int, float)) and math.isfinite(trs_detour_skip_factor) and trs_detour_skip_factor > 0.0 and not chunk.is_critical_step:
+            skip_clamped = min(0.95, float(trs_detour_skip_factor))
+            effective_chunk_tokens = max(1, int(round(chunk.tokens * (1.0 - skip_clamped))))
 
         used_tokens += effective_chunk_tokens
         if chunk.is_critical_step:

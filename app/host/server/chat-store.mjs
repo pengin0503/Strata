@@ -49,6 +49,9 @@ export function storeFailure(error) {
 }
 
 export function createChatStore({ dir, io = realIo, privateDir = () => {}, now = () => new Date() }) {
+  if (typeof dir !== 'string' || !dir.trim() || dir.includes('\0')) {
+    throw new ChatStoreError('A valid chat store directory is required.', 500, 'bad-dir');
+  }
   const root = join(dir, 'chats');
   const conflictsDir = join(root, 'conflicts');
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -83,7 +86,10 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     try {
       const path = join(root, 'index.json');
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
-      if (parsed?.v === CHAT_FORMAT && Array.isArray(parsed.chats)) { saved = new Map(parsed.chats.filter(e => e && validChatId(e.id)).map(e => [e.id, e])); indexMs = statSync(path).mtimeMs; }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.v === CHAT_FORMAT && Array.isArray(parsed.chats)) {
+        saved = new Map(parsed.chats.filter(e => e && typeof e === 'object' && !Array.isArray(e) && validChatId(e.id) && Number.isInteger(e.rev) && e.rev >= 1 && Number.isFinite(e.bytes) && e.bytes >= 0).map(e => [e.id, e]));
+        indexMs = statSync(path).mtimeMs;
+      }
     } catch { /* every chat is read below */ }
     for (const id of files) {
       const known = saved?.get(id);
@@ -92,10 +98,12 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       }
       try {
         const parsed = JSON.parse(readFileSync(fileOf(id), 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a chat file');
         // A chat saved by a newer Strata (a higher format) is not damaged: it is kept apart, never offered for deletion, never overwritten.
-        if (Number.isInteger(parsed?.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
-        if (parsed?.v !== CHAT_FORMAT || !parsed.session || parsed.session.id !== id) throw new Error('not a chat file');
-        map.set(id, entryOf(id, Number(parsed.rev) || 1, parsed.session, statSync(fileOf(id)).size));
+        if (Number.isInteger(parsed.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
+        if (parsed.v !== CHAT_FORMAT || !parsed.session || typeof parsed.session !== 'object' || Array.isArray(parsed.session) || parsed.session.id !== id) throw new Error('not a chat file');
+        const rev = Number.isInteger(parsed.rev) && parsed.rev >= 1 ? parsed.rev : 1;
+        map.set(id, entryOf(id, rev, parsed.session, statSync(fileOf(id)).size));
       } catch { damaged.add(id); }
     }
     index = map;
@@ -125,9 +133,12 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
 
   async function keepDisplaced(id, rev) {
     try {
-      await io.mkdir(conflictsDir, { recursive: true });
+      await io.mkdir(conflictsDir, { recursive: true, mode: 0o700 });
       await io.copyFile(fileOf(id), join(conflictsDir, `${id}.rev${rev}.json`));
-      const mine = (await io.readdir(conflictsDir)).filter(n => n.startsWith(`${id}.rev`)).sort((a, b) => Number(a.match(/rev(\d+)/)?.[1]) - Number(b.match(/rev(\d+)/)?.[1]));
+      const prefix = `${id}.rev`;
+      const mine = (await io.readdir(conflictsDir))
+        .filter(n => n.startsWith(prefix) && /^\d+\.json$/.test(n.slice(prefix.length)))
+        .sort((a, b) => Number(a.slice(prefix.length, -5)) - Number(b.slice(prefix.length, -5)));
       for (const old of mine.slice(0, Math.max(0, mine.length - KEEP_CONFLICTS))) { try { await io.unlink(join(conflictsDir, old)); } catch { /* left */ } }
     } catch (e) {
       throw storeFailure(e);   // not saved rather than saved over the only copy of the other window's work
@@ -226,11 +237,12 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
  * Drain any in-flight HTTP chat saves and then wait for chatStore's write queue to flush to disk,
  * bounded by `timeoutMs` so host shutdown never drops the last edit or hangs indefinitely (#6661).
  */
-export async function drainChatStore(chatStore, { inFlight = [], timeoutMs = 5000 } = {}) {
+export async function drainChatStore(chatStore, opts) {
+  const { inFlight = [], timeoutMs = 5000 } = opts && typeof opts === 'object' ? opts : {};
   const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : 5000;
   let timer;
   const wait = (async () => {
-    const active = [...inFlight];
+    const active = inFlight && typeof inFlight[Symbol.iterator] === 'function' ? [...inFlight] : [];
     if (active.length) await Promise.allSettled(active);
     if (chatStore && typeof chatStore.flushIndex === 'function') await chatStore.flushIndex();
     if (chatStore && typeof chatStore.idle === 'function') await chatStore.idle();

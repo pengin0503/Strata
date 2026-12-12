@@ -28,6 +28,10 @@ namespace strata::kernels {
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "mix_mad1_bm64_split.cuh requires gfx1101 Wave32");
+#endif
+
 template <int B>
 __global__ void __launch_bounds__(128, 2)
 mix_mad1_moe_prefill_wmma_bm64_split_kernel(
@@ -45,9 +49,10 @@ mix_mad1_moe_prefill_wmma_bm64_split_kernel(
 
     constexpr int BM = 64;
     constexpr int BN = 64;
-    constexpr int STRIDE = 128;  // 64*128*2 + 64*128*2 = 32,768 B (exact 32.0 KiB)
+    constexpr int STRIDE = 128;  // 64*128*2 + 64*128*2 = 32,768 B (exact 32.0 KiB -> 2 WGs/CU on gfx1101)
     __shared__ __align__(16) uint16_t sX[BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[4][16][STRIDE];
+    static_assert(sizeof(sX) + sizeof(sW) == 32768u, "bm64 split LDS must stay exact 32 KiB for 2-WG/CU occupancy");
 
     const Mix1PrefillTask tk = tasks[blockIdx.y];
     const Mix1ExpertDesc desc = table[tk.expert];
@@ -205,6 +210,7 @@ inline void launch_mix_mad1_moe_prefill_wmma_bm64_split(
     uint32_t mad_b,
     hipStream_t s,
     const int32_t* d_n_tasks = nullptr) {
+    if (n_tasks <= 0 || N_out < 64) return;
     const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
         (mix_mad1_moe_prefill_wmma_bm64_split_kernel<2>),

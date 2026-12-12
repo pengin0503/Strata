@@ -118,6 +118,15 @@ class CoSchedulerConfig:
             raise ValueError("Invalid answer_k bounds.")
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
+        if not isinstance(self.base_decode_ms, (int, float)) or not math.isfinite(self.base_decode_ms) or self.base_decode_ms <= 0.0:
+            raise ValueError("base_decode_ms must be finite and > 0.")
+        for _fname, _fval in (
+            ("draft_token_ms", self.draft_token_ms),
+            ("verify_linear_slope", self.verify_linear_slope),
+            ("verify_quad_slope", self.verify_quad_slope),
+        ):
+            if not isinstance(_fval, (int, float)) or not math.isfinite(_fval) or _fval < 0.0:
+                raise ValueError(f"{_fname} must be finite and >= 0.")
 
 
 # DECS / NRP overthink & self-verification phrases
@@ -229,7 +238,7 @@ class ToolCallGuard:
             last_lt = combined.rfind("<")
             last_gt = combined.rfind(">")
             if last_lt != -1 and last_lt > last_gt:
-                self._carry = combined[last_lt:]
+                self._carry = combined[last_lt:][-256:]
             else:
                 self._carry = ""
 
@@ -248,15 +257,20 @@ def estimate_acceptance_from_entropy(
     sam_alpha_bonus: float = 0.12,
 ) -> float:
     """Map token entropy H_t (nats) + Auto-SAM match signal to per-token acceptance rate alpha."""
-    h = max(0.0, float(entropy_nats))
+    if not isinstance(entropy_nats, (int, float)) or isinstance(entropy_nats, bool) or not math.isfinite(entropy_nats):
+        h = 1.30
+    else:
+        h = max(0.0, float(entropy_nats))
     # Smooth logistic decay:
     # H_t ~ 0.3 -> alpha ~ 0.84
     # H_t ~ 1.0 -> alpha ~ 0.62
     # H_t ~ 1.8 -> alpha ~ 0.34
     # H_t ~ 2.4 -> alpha ~ 0.19
-    alpha = 1.0 / (1.0 + math.exp(1.30 * (h - 1.30)))
+    z = max(-60.0, min(60.0, 1.30 * (h - 1.30)))
+    alpha = 1.0 / (1.0 + math.exp(z))
     if sam_tree_boost and sam_match_len >= 3:
-        bonus = min(sam_alpha_bonus, 0.03 * sam_match_len)
+        bonus_cap = sam_alpha_bonus if isinstance(sam_alpha_bonus, (int, float)) and math.isfinite(sam_alpha_bonus) else 0.12
+        bonus = min(max(0.0, bonus_cap), 0.03 * sam_match_len)
         alpha = min(0.96, alpha + bonus)
     return max(0.05, min(0.96, alpha))
 
@@ -265,7 +279,10 @@ def expected_accepted_tokens(k_draft: int, alpha: float) -> float:
     """Expected tokens emitted per speculative verify step (accepted prefix + 1 bonus token)."""
     if k_draft <= 0:
         return 1.0
-    a = max(0.0, min(0.9999, alpha))
+    if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not math.isfinite(alpha):
+        a = 0.0
+    else:
+        a = max(0.0, min(0.9999, float(alpha)))
     if abs(1.0 - a) < 1e-6:
         return float(k_draft + 1)
     return (1.0 - (a ** (k_draft + 1))) / (1.0 - a)
@@ -308,6 +325,8 @@ def raw_spec_tok_s(
     """Expected raw generated tokens/sec for a given K and acceptance rate alpha."""
     emitted = expected_accepted_tokens(k_draft, alpha)
     step_ms = verify_step_latency_ms(k_draft, config, sam_tree_boost=sam_tree_boost)
+    if not math.isfinite(step_ms) or step_ms <= 0.0:
+        return 0.0
     return (emitted / step_ms) * 1000.0
 
 
@@ -376,6 +395,16 @@ class EntropySpecCoScheduler:
         """Run one co-scheduling step and return a 5-tuple:
         (k_draft, should_trigger_eat, phase_state, expected_effective_answer_tok_s, diagnostics).
         """
+        if not isinstance(entropy_nats, (int, float)) or isinstance(entropy_nats, bool) or not math.isfinite(entropy_nats):
+            entropy_nats = 1.30
+        else:
+            entropy_nats = max(0.0, float(entropy_nats))
+        if acceptance_rate is not None:
+            if not isinstance(acceptance_rate, (int, float)) or isinstance(acceptance_rate, bool) or not math.isfinite(acceptance_rate):
+                acceptance_rate = None
+            else:
+                acceptance_rate = max(0.0, min(1.0, float(acceptance_rate)))
+
         # Update token counters
         if think_tokens_used is not None:
             self._think_tokens_seen = max(0, int(think_tokens_used))
@@ -771,7 +800,7 @@ def simulate_turn(
     base_converge_ms = _simulate_phase_ms(workload.converge_overthink_tokens, fixed_k, alpha_converge, cfg_on, False)
     base_answer_ms = _simulate_phase_ms(workload.answer_tokens, fixed_k, alpha_answer_base, cfg_on, False)
     base_total_ms = base_explore_ms + base_tool_ms + base_converge_ms + base_answer_ms
-    base_eff_answer_tps = (workload.answer_tokens / (base_total_ms / 1000.0))
+    base_eff_answer_tps = (workload.answer_tokens / (base_total_ms / 1000.0)) if base_total_ms > 0.0 else 0.0
 
     # --- EG-STCS: coupled scheduler ---
     scheduler = EntropySpecCoScheduler(cfg_on)
@@ -852,7 +881,7 @@ def simulate_turn(
     )
 
     eg_total_ms = eg_explore_ms + eg_tool_ms + eg_converge_ms + eg_answer_ms
-    eg_eff_answer_tps = (workload.answer_tokens / (eg_total_ms / 1000.0))
+    eg_eff_answer_tps = (workload.answer_tokens / (eg_total_ms / 1000.0)) if eg_total_ms > 0.0 else 0.0
     speedup = eg_eff_answer_tps / max(1e-6, base_eff_answer_tps)
 
     return {
@@ -879,7 +908,7 @@ def simulate_turn(
             "answer_ms": round(eg_answer_ms, 2),
         },
         "speedup_ratio": round(speedup, 3),
-        "latency_reduction_pct": round(((base_total_ms - eg_total_ms) / base_total_ms) * 100.0, 2),
+        "latency_reduction_pct": round((((base_total_ms - eg_total_ms) / base_total_ms) * 100.0) if base_total_ms > 0.0 else 0.0, 2),
     }
 
 
@@ -956,7 +985,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     report = run_benchmark_simulation(cfg)
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
     else:
         agg = report["aggregate"]
         print(f"EG-STCS Benchmark ({report['target_hardware']} | {report['target_model']})")

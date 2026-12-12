@@ -44,6 +44,9 @@ export const KLD_TIER_BADGES = Object.freeze({
 });
 
 function roundNumber(value, precision = 1e9) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return 0;
+  }
   return Math.round(value * precision) / precision;
 }
 
@@ -83,7 +86,7 @@ function normalizeRlvrResult(raw) {
       badge: passed ? 'RLVR PASS' : 'RLVR FAIL',
     };
   }
-  if (typeof raw === 'object') {
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
     const rawScore =
       typeof raw.rlvrScore === 'number'
         ? raw.rlvrScore
@@ -123,7 +126,7 @@ function normalizeJaResult(raw) {
       badge: `JA ${Math.round(score * 100)}%`,
     };
   }
-  if (typeof raw === 'object') {
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
     const rawScore =
       typeof raw.jaScore === 'number'
         ? raw.jaScore
@@ -196,7 +199,8 @@ export function classifyAdapterKldTier(candidateKld, fixedBaselineKld) {
   };
 }
 
-export function formatKldTierBadge(deltaKld, { enabled = true } = {}) {
+export function formatKldTierBadge(deltaKld, opts) {
+  const { enabled = true } = opts && typeof opts === 'object' ? opts : {};
   if (enabled !== true) {
     return {
       ...KLD_TIER_BADGES.OFF,
@@ -265,11 +269,12 @@ export function createRlhfTelemetryTracker() {
     if (!result || typeof result !== 'object') return;
     bon.totalRuns += 1;
     bon.lastMode = typeof result.mode === 'string' ? result.mode : 'single';
-    if (result.mode === 'adaptive_bon' && result.bonMeta) {
-      bon.lastN = Number.isFinite(result.bonMeta.n) ? result.bonMeta.n : 1;
-      bon.totalCandidatesScored += Number.isFinite(result.bonMeta.rankedCount)
-        ? result.bonMeta.rankedCount
-        : bon.lastN;
+    if (result.mode === 'adaptive_bon' && result.bonMeta && typeof result.bonMeta === 'object') {
+      bon.lastN = Number.isFinite(result.bonMeta.n) && result.bonMeta.n >= 1 ? Math.trunc(result.bonMeta.n) : 1;
+      bon.totalCandidatesScored +=
+        Number.isFinite(result.bonMeta.rankedCount) && result.bonMeta.rankedCount >= 0
+          ? Math.trunc(result.bonMeta.rankedCount)
+          : bon.lastN;
       bon.lastMargin = Number.isFinite(result.bonMeta.margin)
         ? roundNumber(result.bonMeta.margin, 1e6)
         : 0.0;
@@ -288,9 +293,9 @@ export function createRlhfTelemetryTracker() {
   function recordRsdStep(result) {
     if (!result || typeof result !== 'object' || result.enabled !== true) return;
     rsd.totalSteps += 1;
-    const total = Number.isFinite(result.totalSegments) ? result.totalSegments : 0;
-    const accepted = Number.isFinite(result.acceptedCount) ? result.acceptedCount : 0;
-    const refined = Number.isFinite(result.refinedCount) ? result.refinedCount : 0;
+    const total = Number.isFinite(result.totalSegments) && result.totalSegments >= 0 ? Math.trunc(result.totalSegments) : 0;
+    const accepted = Number.isFinite(result.acceptedCount) && result.acceptedCount >= 0 ? Math.trunc(result.acceptedCount) : 0;
+    const refined = Number.isFinite(result.refinedCount) && result.refinedCount >= 0 ? Math.trunc(result.refinedCount) : 0;
     rsd.totalSegments += total;
     rsd.acceptedSegments += accepted;
     rsd.refinedSegments += refined;
@@ -304,14 +309,15 @@ export function createRlhfTelemetryTracker() {
     rsd.lastFlopsSavingsRatio = Number.isFinite(result.estimatedFlopsSavingsRatio)
       ? roundNumber(result.estimatedFlopsSavingsRatio, 1e6)
       : 0.0;
-    const draftRatio = Number.isFinite(result.draftFlopsRatio) ? result.draftFlopsRatio : 0.125;
+    const draftRatio = clampUnit(result.draftFlopsRatio, 0.125);
     rsd.estimatedFlopsSavingsRatio =
       rsd.totalSegments > 0
         ? roundNumber(Math.max(0, rsd.acceptRate - draftRatio), 1e6)
         : 0.0;
   }
 
-  function recordPromotion(promoResult, { fixedBaselineKld = null, candidateKld = null } = {}) {
+  function recordPromotion(promoResult, opts) {
+    const { fixedBaselineKld = null, candidateKld = null } = opts && typeof opts === 'object' ? opts : {};
     if (!promoResult || typeof promoResult !== 'object') return;
     if (typeof fixedBaselineKld === 'number' && Number.isFinite(fixedBaselineKld)) {
       kld.fixedBaselineKld = fixedBaselineKld;
@@ -337,9 +343,11 @@ export function createRlhfTelemetryTracker() {
     kld.lastTier = 'OFF';
   }
 
-  function snapshot({ enabled = false, pairCount = 0, maxN } = {}) {
+  function snapshot(opts) {
+    const { enabled = false, pairCount = 0, maxN } = opts && typeof opts === 'object' ? opts : {};
     const isEnabled = enabled === true;
-    const scheduledN = computeAdaptiveN(pairCount, { enabled: isEnabled, maxN });
+    const safePairCount = Number.isFinite(Number(pairCount)) && Number(pairCount) >= 0 ? Math.trunc(Number(pairCount)) : 0;
+    const scheduledN = computeAdaptiveN(safePairCount, { enabled: isEnabled, maxN });
     const effectiveDeltaKld = isEnabled ? kld.lastDeltaKld : 0.0;
     const kldTierBadge = formatKldTierBadge(effectiveDeltaKld, { enabled: isEnabled });
     return {
@@ -374,21 +382,22 @@ export function createRlhfTelemetryTracker() {
   };
 }
 
-export async function orchestrateRlhfTurn({
-  status,
-  prompt,
-  generateCandidate,
-  generateBatch,
-  useAdaptiveBon = false,
-  pairCount = 0,
-  rewardScorer,
-  codeVerifier,
-  jaScorer,
-  weights,
-  turnIndex = 0,
-  baseSeed = 0,
-  telemetry = null,
-} = {}) {
+export async function orchestrateRlhfTurn(opts) {
+  const {
+    status,
+    prompt,
+    generateCandidate,
+    generateBatch,
+    useAdaptiveBon = false,
+    pairCount = 0,
+    rewardScorer,
+    codeVerifier,
+    jaScorer,
+    weights,
+    turnIndex = 0,
+    baseSeed = 0,
+    telemetry = null,
+  } = opts && typeof opts === 'object' ? opts : {};
   const canUseAdaptiveBon =
     useAdaptiveBon === true &&
     status?.enabled === true &&
@@ -540,7 +549,7 @@ export async function orchestrateRlhfTurn({
         baseWeightDeltaKld: bonResult.baseWeightDeltaKld,
         seeds: bonResult.seeds,
         weights: bonResult.weights,
-        rankedCount: bonResult.rankedCandidates.length,
+        rankedCount: Array.isArray(bonResult?.rankedCandidates) ? bonResult.rankedCandidates.length : 0,
       },
       autoHint: {
         alpha,
@@ -654,15 +663,16 @@ export async function orchestrateRlhfTurn({
   return out;
 }
 
-export async function orchestrateRsdDraftStep({
-  status,
-  draftSegments = [],
-  rewardModel,
-  acceptThreshold,
-  refineWithTarget,
-  draftFlopsRatio,
-  telemetry = null,
-} = {}) {
+export async function orchestrateRsdDraftStep(opts) {
+  const {
+    status,
+    draftSegments = [],
+    rewardModel,
+    acceptThreshold,
+    refineWithTarget,
+    draftFlopsRatio,
+    telemetry = null,
+  } = opts && typeof opts === 'object' ? opts : {};
   const enabled = status?.enabled === true;
   const result = await runRewardGuidedSpeculativeStep({
     enabled,
@@ -730,13 +740,14 @@ function rollbackAdapterInStore(store) {
   store.activeAdapter = null;
 }
 
-export function evaluateAdapterPromotion({
-  candidateKld,
-  fixedBaselineKld,
-  adapterId,
-  store,
-  telemetry = null,
-} = {}) {
+export function evaluateAdapterPromotion(opts) {
+  const {
+    candidateKld,
+    fixedBaselineKld,
+    adapterId,
+    store,
+    telemetry = null,
+  } = opts && typeof opts === 'object' ? opts : {};
   const classification = classifyAdapterKldTier(candidateKld, fixedBaselineKld);
   const { deltaKld, tier } = classification;
 

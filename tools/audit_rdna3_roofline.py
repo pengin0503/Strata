@@ -218,6 +218,10 @@ def model_mall_residency(
     (`glc=0 slc=0 dlc=1`), cold routed weights bypass MALL allocation so hot
     state remains resident.
     """
+    if not (math.isfinite(hot_working_set_mib) and math.isfinite(cold_stream_mib)):
+        raise ValueError("hot_working_set_mib and cold_stream_mib must be finite")
+    if hot_working_set_mib < 0.0 or cold_stream_mib < 0.0:
+        raise ValueError("hot_working_set_mib and cold_stream_mib must be >= 0")
     mall_mib = hw.mall_mib
     if use_dlc_bypass:
         competing_mib = max(0.0, hot_working_set_mib)
@@ -667,8 +671,22 @@ def analyze_context_roofline(
 ) -> dict[str, Any]:
     """Compute theoretical roofline ceilings, bottlenecks, and cumulative A1-B8 trajectory."""
     ctx_k = normalize_ctx_k(ctx_k)
+    if not (math.isfinite(mtp_effective_al_ja) and mtp_effective_al_ja > 0.0):
+        raise ValueError(f"mtp_effective_al_ja must be finite and > 0, got {mtp_effective_al_ja}")
+    if not (math.isfinite(mtp_effective_al_code) and mtp_effective_al_code > 0.0):
+        raise ValueError(f"mtp_effective_al_code must be finite and > 0, got {mtp_effective_al_code}")
+    for _hw_name, _hw_val in (
+        ("sustained_bw_gb_s", hw.sustained_bw_gb_s),
+        ("peak_bw_gb_s", hw.peak_bw_gb_s),
+        ("fp16_wmma_212w_tflops", hw.fp16_wmma_212w_tflops),
+        ("fp16_wmma_peak_tflops", hw.fp16_wmma_peak_tflops),
+    ):
+        if not (math.isfinite(_hw_val) and _hw_val > 0.0):
+            raise ValueError(f"Hardware spec {_hw_name} must be finite and > 0, got {_hw_val}")
     traffic = compute_decode_traffic_mb(ctx_k)
     total_mb = traffic["total_mb"]
+    if not (math.isfinite(total_mb) and total_mb > 0.0):
+        raise ValueError(f"total_mb must be finite and > 0, got {total_mb}")
 
     # Decode AR (T=1) roofline ceiling (tok/s) = BW (MB/s) / total_mb
     ar_sustained_ceiling = (hw.sustained_bw_gb_s * 1000.0) / total_mb
@@ -1399,7 +1417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.as_json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(_format_human_report(report))
 

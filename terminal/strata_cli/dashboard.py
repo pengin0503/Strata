@@ -163,13 +163,20 @@ class MonitorHistory:
             self.device_vram[index].append(vram)
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
 def _spark(values: Any, glyphs: str, width: int = 8) -> str:
-    samples = list(values or [])[-(width * 2 if glyphs == "braille" else width):]
+    raw_samples = list(values or [])[-(width * 2 if glyphs == "braille" else width):]
+    samples = [_finite_number(value) for value in raw_samples]
     if not samples or all(value is None for value in samples):
         return "--"
     if glyphs != "braille":
         ramp = ".:-=+*#@" if glyphs == "ascii" else "▁▂▃▄▅▆▇█"
-        return "".join(" " if value is None else ramp[min(7, max(0, int(value / 100 * 7)))]
+        return "".join(" " if value is None else ramp[min(7, max(0, int(max(0.0, min(100.0, value)) / 100 * 7)))]
                        for value in samples)
     # Braille has two columns and four rows per cell. A cell represents two
     # consecutive utilization samples, with the newest sample at the right.
@@ -181,7 +188,7 @@ def _spark(values: Any, glyphs: str, width: int = 8) -> str:
         bits = 0
         for value, dots in ((first, left), (second, right)):
             if value is not None:
-                level = max(1, min(4, round(value / 100 * 4)))
+                level = max(1, min(4, round(max(0.0, min(100.0, value)) / 100 * 4)))
                 bits |= sum(dots[:level])
         graph.append(chr(0x2800 + bits) if bits else " ")
     return "".join(graph)
@@ -189,14 +196,15 @@ def _spark(values: Any, glyphs: str, width: int = 8) -> str:
 
 def _output_trend(values: Any, glyphs: str, compact: bool) -> str:
     width = 6 if compact else 8
-    samples = list(values or [])[-width * (2 if glyphs == "braille" else 1):]
+    samples = [_finite_number(value) for value in list(values or [])[-width * (2 if glyphs == "braille" else 1):]]
     valid = [value for value in samples if value is not None]
     label = "Output" if compact else "Output trend"
     if len(valid) < 2 or samples[-1] is None:
         return f"{label}  --"
     low, high = min(valid), max(valid)
+    diff = high - low
     scaled = [None if value is None else
-              0 if high == 0 else 50 if high == low else 100 * (value - low) / (high - low)
+              0 if high == 0 else 50 if not (diff > 0) else 100 * (value - low) / diff
               for value in samples]
     graph = _spark(scaled, glyphs, width)
     span = f"{low:.3g}" if high == low else f"{low:.3g}-{high:.3g}"
@@ -206,13 +214,14 @@ def _output_trend(values: Any, glyphs: str, compact: bool) -> str:
 def _work_trend(values: Any, glyphs: str, label: str, unit: str, digits: int = 0) -> str | None:
     """Show the range of displayed samples; never turn missing work into zero."""
     width = 8
-    samples = list(values or [])[-width * (2 if glyphs == "braille" else 1):]
+    samples = [_finite_number(value) for value in list(values or [])[-width * (2 if glyphs == "braille" else 1):]]
     valid = [value for value in samples if value is not None]
     if len(valid) < 2 or samples[-1] is None:
         return None
     low, high = min(valid), max(valid)
+    diff = high - low
     scaled = [None if value is None else
-              0 if high == 0 else 50 if high == low else 100 * (value - low) / (high - low)
+              0 if high == 0 else 50 if not (diff > 0) else 100 * (value - low) / diff
               for value in samples]
     span = number(low, "", digits)
     if high != low:
@@ -279,7 +288,7 @@ def _age(snapshot: dict) -> float | None:
 
 
 def _gib(value: Any) -> str:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
         return "--"
     return number(value / 2**30, "", 1)
 
@@ -317,7 +326,8 @@ def _groups(work: dict, compact: bool, glyphs: str) -> list[str]:
 
 def _replica_batch_line(work: dict, compact: bool) -> str:
     """Each replica reports its own batch window; there is no cross-replica average."""
-    rows = sorted(work.get("replica_batches") or [], key=lambda row: row["replica"])
+    raw_rows = [row for row in (work.get("replica_batches") or []) if isinstance(row, dict) and type(row.get("replica")) is int]
+    rows = sorted(raw_rows, key=lambda row: row["replica"])
     if not rows:
         return "Batch rows -- across replicas" if compact else "Rows/window -- across replicas"
     shown = rows[:2]
@@ -338,14 +348,16 @@ def _slot_phases(work: dict, compact: bool) -> str | None:
         return None
     counts = {"reading": 0, "decoding": 0, "idle": 0}
     for row in slots:
-        counts[row["state"]] += 1
+        state = row.get("state") if isinstance(row, dict) else None
+        if state in counts:
+            counts[state] += 1
     prefix = "Slot phases" if not compact else "Phases"
     return (f"{prefix}  read {counts['reading']}  decode {counts['decoding']}  "
             f"idle {counts['idle']}")
 
 
 def _hardware(snapshot: dict, history: MonitorHistory, glyphs: str, compact: bool) -> list[str]:
-    devices = snapshot.get("devices") or []
+    devices = [row for row in (snapshot.get("devices") or []) if isinstance(row, dict)]
     topology = snapshot.get("topology") or {}
     selected = [index for index in topology.get("selected_devices") or []
                 if type(index) is int and index >= 0]
@@ -846,9 +858,10 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
     if not compact:
         stages = (work.get("stage_in_flight") or []) if _current_sample(work, "stage_sample_age_s") else []
         replica_samples = work.get("replica_stage_samples") or []
+        replica_samples = [row for row in replica_samples if isinstance(row, dict) and "replica" in row]
         if replica_samples:
             for row in replica_samples[:2]:
-                samples = (row.get("stage_in_flight") or []) if _current_sample(row, "stage_sample_age_s") else []
+                samples = [s for s in (row.get("stage_in_flight") or []) if isinstance(s, dict)] if _current_sample(row, "stage_sample_age_s") else []
                 batch.append(f"Host span R{row['replica']} " + ("  ".join(
                     f"S{number(stage.get('stage'))} {number(stage.get('percent'), '%')}"
                     for stage in samples) + f"  age {number(row.get('stage_sample_age_s'), 's', 1)}"
@@ -874,7 +887,7 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
 
     hardware = _hardware(snapshot, history, glyphs, compact)
     ram = snapshot.get("ram") or {}
-    if isinstance(ram.get("used"), (int, float)) and isinstance(ram.get("total"), (int, float)):
+    if _finite_number(ram.get("used")) is not None and _finite_number(ram.get("total")) is not None:
         hardware.append(f"RAM {_gib(ram['used'])}/{_gib(ram['total'])} GiB")
     hardware.append(("Each request stays in one replica" if replica_count else "Groups are not GPU lanes") if compact else
                     ("Per-card sensors; replicas serve independently" if replica_count else
@@ -883,7 +896,7 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
     activity = _activity(snapshot, compact, filter_text)
     age = _age(snapshot)
     age_text = f"age {number(age, 's', 1)}"
-    footer = Text(nav.plain(0, max(20, width - len(age_text) - 4), connect) + "    " + age_text, style="dim")
+    footer = Text(nav.plain(0, max(20, width - display_width(age_text) - 4), connect) + "    " + age_text, style="dim")
     if width >= 126 and height >= 34:
         return _visual_overview(snapshot, history, width=width, height=height,
                                 header=header, footer=footer, live=live, glyphs=glyphs,
@@ -898,7 +911,7 @@ def render_dashboard(snapshot: dict, *, width: int, height: int, history: Monito
               f"Output {number(totals.get('output_tokens'))} tokens"], "SESSION"),
             ([f"Context {number(model.get('context'))} tokens",
               f"Topology {safe(topology.get('mode'), 26)}",
-              f"Last engine token {number(recent[0].get('first_engine_token_s') if recent else None, 's', 3)}"],
+              f"Last engine token {number(recent[0].get('first_engine_token_s') if recent and isinstance(recent[0], dict) else None, 's', 3)}"],
              "ENGINE"),
         ])
     right_sections = [(hardware, "HARDWARE"), (requests, "REQUESTS"),

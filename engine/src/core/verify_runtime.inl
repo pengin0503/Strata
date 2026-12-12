@@ -155,12 +155,13 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     }
     if (head_bitplane_used_) {
         ensure_head_logits(T);
-        (void) cudaStreamSynchronize(cs_);
     }
     ensure_full_logits(T, true);
-    // run() synchronized cs_ before returning, so the head of this window is complete
-    std::vector<float> h((size_t) T * (size_t) n_vocab_);
-    if (cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    // Copy on cs_ so it stays ordered behind any ensure_head_logits / ensure_full_logits work without stalling other streams
+    thread_local std::vector<float> h;
+    h.resize((size_t) T * (size_t) n_vocab_);
+    if (cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "window_logprobs: the head logits copy failed";
         return false;
     }
@@ -208,11 +209,13 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
             return v != nullptr ? std::max(0, std::min(256, std::atoi(v))) : 0;
         }();
         if (topk > 0) {
-            std::vector<int32_t> order((size_t) n_vocab_);
+            const int k_eff = std::min<int>(topk, (int) n_vocab_);
+            thread_local std::vector<int32_t> order;
+            order.resize((size_t) n_vocab_);
             for (int64_t v = 0; v < n_vocab_; ++v) order[(size_t) v] = (int32_t) v;
-            std::partial_sort(order.begin(), order.begin() + topk, order.end(),
+            std::partial_sort(order.begin(), order.begin() + k_eff, order.end(),
                               [&](int32_t a, int32_t b) { return row[a] > row[b]; });
-            for (int j = 0; j < topk; ++j)
+            for (int j = 0; j < k_eff; ++j)
                 std::fprintf(out, "\t%d:%.6f", order[(size_t) j], (double) row[order[(size_t) j]] - lse);
         }
         std::fprintf(out, "\n");
@@ -238,7 +241,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        std::atomic_thread_fence(std::memory_order_release);
+#else
         std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
         // next commit, when the pair has long completed); printed every 300 commits
         static struct CommitTiming {
@@ -271,7 +278,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
         } else {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
             if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+#if defined(_WIN32)
             (void) cudaStreamQuery(cs_);
+#endif
             commit_pending_ = true;
         }
     }

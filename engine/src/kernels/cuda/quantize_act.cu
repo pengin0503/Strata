@@ -30,8 +30,10 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -39,7 +41,11 @@ namespace {
 constexpr int QK8_0 = 32;
 constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 
-#if defined(__gfx1101__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requires Wave32");
+#endif
+
+#if defined(__gfx1101__) || defined(__HIP_PLATFORM_AMD__)
 #define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
 #define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
@@ -145,7 +151,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_kernel(cons
     out[2 + i] = (uint8_t) (int8_t) v;
 }
 
-__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x,
                                     long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
@@ -153,6 +159,20 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) dequant_q8_0_kernel(const uint8_
     const uint16_t dbits = (uint16_t) (blk[0] | (blk[1] << 8));
     const float d = f32_from_f16(dbits);
     float* out = x + b * QK8_0;
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        float4* out4 = reinterpret_cast<float4*>(out);
+#pragma unroll 4
+        for (int i = 0; i < QK8_0 / 4; ++i) {
+            const int base = 2 + i * 4;
+            out4[i] = make_float4((float) (int8_t) blk[base + 0] * d,
+                                  (float) (int8_t) blk[base + 1] * d,
+                                  (float) (int8_t) blk[base + 2] * d,
+                                  (float) (int8_t) blk[base + 3] * d);
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < QK8_0; ++i) out[i] = (float) (int8_t) blk[2 + i] * d;
 }
 
@@ -183,6 +203,20 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) dequant_q8_K_kernel(const uint8_t
     memcpy(&d, blk, 4);
     const int8_t* qs = (const int8_t*) (blk + 4);
     float* out = x + b * QK_K;
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        float4* out4 = reinterpret_cast<float4*>(out);
+#pragma unroll 4
+        for (int i = 0; i < QK_K / 4; ++i) {
+            const int base = i * 4;
+            out4[i] = make_float4((float) qs[base + 0] * d,
+                                  (float) qs[base + 1] * d,
+                                  (float) qs[base + 2] * d,
+                                  (float) qs[base + 3] * d);
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < QK_K; ++i) out[i] = (float) qs[i] * d;
 }
 
@@ -207,9 +241,56 @@ __device__ __forceinline__ float swilu_apply(float g, float u) {
 // One WARP per 32-element block of pairs: lane j computes pair j (parallel exp), the products stage through
 // shared memory, then the quantizer body runs on them exactly as `quantize_q8_0_kernel` did.
 template <int KIND, bool SCALED>
-__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) swilu_quantize_q8_0_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            float* __restrict__ gate_out, uint8_t* __restrict__ blocks,
                                            float* __restrict__ scales, long long n_blocks) {
+#if STRATA_QA_DPP_WAVE32
+    // gfx1101 Wave32: zero-LDS, zero-barrier lane-parallel DPP quantization (bit-exact).
+    const int warps_per_block = (int) (blockDim.x >> 5);
+    const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= n_blocks) return;
+    const long long i0 = b * Q8_0_BLOCK;
+    const float v = swilu_apply<KIND>(gate[i0 + lane], up[i0 + lane]);
+    gate_out[i0 + lane] = v;
+    uint8_t* out = blocks + b * 34;
+    const float amax = wave32_max(fmaxf(0.0f, fabsf(v)));
+    if constexpr (SCALED) {
+        const float s = amax > 0.f ? amax / 127.f : 0.f;
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        if (lane == 0) {
+            scales[b] = s;
+            const uint16_t d16bits = f16_from_f32(s);
+            out[0] = (uint8_t) (d16bits & 0xFF);
+            out[1] = (uint8_t) (d16bits >> 8);
+        }
+        const float t = v * inv;
+        const float r = t + (t >= 0.f ? 0.5f : -0.5f);
+        int q = (int) r;
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        out[2 + lane] = (uint8_t) (int8_t) q;
+    } else {
+        if (amax == 0.0f) {
+            if (lane == 0) {
+                const uint16_t zb = f16_from_f32(0.0f);
+                out[0] = (uint8_t) (zb & 0xFF);
+                out[1] = (uint8_t) (zb >> 8);
+            }
+            out[2 + lane] = 0;
+            return;
+        }
+        const float d32 = amax / 127.0f;
+        if (lane == 0) {
+            const uint16_t d16bits = f16_from_f32(d32);
+            out[0] = (uint8_t) (d16bits & 0xFF);
+            out[1] = (uint8_t) (d16bits >> 8);
+        }
+        double q = rint((double) v / (double) d32);
+        if (q > 127.0) q = 127.0;
+        if (q < -128.0) q = -128.0;
+        out[2 + lane] = (uint8_t) (int8_t) q;
+    }
+#else
     __shared__ float p[4][Q8_0_BLOCK];                     // one row per warp (4 warps per block)
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
@@ -225,6 +306,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) swilu_quantize_q8_0_kernel(const
         if constexpr (SCALED) quantize_q8_0_scaled_block(p[warp], blocks + b * 34, scales + b);
         else quantize_q8_0_block(p[warp], blocks + b * 34);
     }
+#endif
 }
 
 // The same for the Q8_K contract (the shared expert's down projection): one warp per 256-element block,
@@ -233,6 +315,24 @@ template <int KIND>
 __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            float* __restrict__ gate_out, uint8_t* __restrict__ blocks,
                                            long long n_blocks) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ float p[2][QK_K + 1];                       // +1 bank-conflict-free LDS padding on gfx1101
+    const int warps_per_block = (int) (blockDim.x >> 5);
+    const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (b < n_blocks) {
+        const long long i0 = b * QK_K;
+#pragma unroll
+        for (int j = lane; j < QK_K; j += 32) {
+            const float v = swilu_apply<KIND>(gate[i0 + j], up[i0 + j]);
+            gate_out[i0 + j] = v;
+            p[warp][j] = v;
+        }
+    }
+    __syncthreads();  // WGP-safe LDS barrier (no early warp return before barrier)
+    if (b < n_blocks && lane == 0) quantize_q8_K_block(p[warp], blocks + b * Q8K_BYTES);
+#else
     __shared__ float p[2][QK_K];                           // one row per warp (2 warps per block)
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long b = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
@@ -247,6 +347,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
     }
     __syncwarp();
     if (lane == 0) quantize_q8_K_block(p[warp], blocks + b * Q8K_BYTES);
+#endif
 }
 
 template <int KIND>
@@ -382,10 +483,8 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
-    static const bool old_q80 = [] {
-        const char* e = std::getenv("STRATA_OLD_Q80_SCALED");
-        return e != nullptr && e[0] == '1';
-    }();
+    const char* e_old = std::getenv("STRATA_OLD_Q80_SCALED");
+    const bool old_q80 = (e_old != nullptr && e_old[0] == '1');
     if (old_q80) {
         const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
         quantize_q8_0_scaled_thread_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);

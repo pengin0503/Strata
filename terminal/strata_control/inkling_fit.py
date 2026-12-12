@@ -22,6 +22,8 @@ Multi-request parallelism (`--parallel 1|4|8|32|64`):
 
 from __future__ import annotations
 
+import math
+
 GIB_TO_GB = 1.073741824
 VRAM_DRIVER_GB = 1.30            # CUDA context + runtime + the engine's working buffers beside the weights, measured: 1.54 GB of non-expert use on a 12 GiB card (was 1.60 with the margin inside; the margin is now VRAM_SAFETY_GB)
 VRAM_HYBRID_WORKSPACE_GB = 0.85  # hybrid ping-pong DMA ring + staging buffers + desktop margin (#6587, #6613)
@@ -154,10 +156,46 @@ def dspark_gb(ctx: int | None = None, enabled: bool = True, parallel: int = 1, b
     return round(DSPARK_BASE_GB + n * DSPARK_KV_BYTES_PER_TOK / 1e9, 3)
 
 
+def _finite_nonneg(value: float | int | None, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v) or v < 0.0:
+        return default
+    return v
+
+
+def _safe_ctx(ctx: int | None) -> int:
+    if ctx is None or isinstance(ctx, bool):
+        return DEFAULT_CONTEXT
+    try:
+        v = float(ctx)
+    except (TypeError, ValueError):
+        return DEFAULT_CONTEXT
+    if not math.isfinite(v):
+        return DEFAULT_CONTEXT
+    return max(1024, int(v))
+
+
+def _safe_slots(parallel: int | None) -> int:
+    if parallel is None or isinstance(parallel, bool):
+        return 1
+    try:
+        v = float(parallel)
+    except (TypeError, ValueError):
+        return 1
+    if not math.isfinite(v):
+        return 1
+    return max(1, min(MAX_PARALLEL, int(v or 1)))
+
+
 def kv_cache_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
     """KV + SWA-1024 + ShortConv state in GB for `ctx` context tokens across `parallel` concurrent request slots."""
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    n = _safe_ctx(ctx)
+    slots = _safe_slots(parallel)
     if _full_ctx_slots(backend):
         return round(slots * (n * GLOBAL_KV_BYTES_PER_TOK_FP16 / 1e9 + SWA_AND_SCONV_GB_FP16), 3)
     if fp8_kv or slots >= 16:
@@ -182,11 +220,11 @@ def auto_fp8_kv(vram_gib: float | None, ctx: int | None = None, parallel: int = 
     if _full_ctx_slots(b) or b == "metal":
         return False
     if b == "hip":
-        slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+        slots = _safe_slots(parallel)
         if slots >= 16:
             return True
         if str(kv_offload or "auto").lower() == "off":
-            v = float(vram_gib or 0.0)
+            v = _finite_nonneg(vram_gib, 0.0)
             return 0.0 < v <= 13.0
         return False
     return True
@@ -194,8 +232,8 @@ def auto_fp8_kv(vram_gib: float | None, ctx: int | None = None, parallel: int = 
 
 def global_kv_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
     """Global KV cache size in GB across the 8 global visits (spillable to mapped pinned host RAM via --kv-offload)."""
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    n = _safe_ctx(ctx)
+    slots = _safe_slots(parallel)
     if _full_ctx_slots(backend):
         return round(slots * n * GLOBAL_KV_BYTES_PER_TOK_FP16 / 1e9, 3)
     if fp8_kv or slots >= 16:
@@ -210,15 +248,15 @@ def global_kv_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False
 def global_kv_total_gb(ctx: int | None = None, parallel: int = 1, fp8_kv: bool = False) -> float:
     """All the global K/V of `parallel` slots at `ctx` tokens: what the mapped host K/V holds when the engine offloads it. Measured (strata-inkling, RTX 3060,
     SQ-10, ctx 32768): the host share is slots x (ctx - the on-device window) x bytes per token, 3.4 GiB at 4 slots (FP16) ... 31.7 GiB at 64 slots (FP8)."""
-    n = DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx))
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    n = _safe_ctx(ctx)
+    slots = _safe_slots(parallel)
     per_tok = (GLOBAL_KV_BYTES_PER_TOK_FP8 if (fp8_kv or slots >= 16) else GLOBAL_KV_BYTES_PER_TOK_FP16) / 1e9
     return round(slots * n * per_tok, 3)
 
 
 def swa_sconv_gb(parallel: int = 1, fp8_kv: bool = False, backend: str | None = None) -> float:
     """VRAM-resident 40x SWA-1024 + ShortConv state in GB."""
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
+    slots = _safe_slots(parallel)
     fixed = SWA_AND_SCONV_GB_FP16 if _full_ctx_slots(backend) else (SWA_AND_SCONV_GB_FP8 if (fp8_kv or slots >= 16) else SWA_AND_SCONV_GB_FP16)
     return round(slots * fixed, 3)
 
@@ -227,10 +265,10 @@ def non_expert_gb(ctx: int | None = None, parallel: int = 1, vision: bool = Fals
                   dspark: bool = True, fp8_kv: bool = False, hybrid: bool = False,
                   host_offload_global_kv: bool = False, backend: str | None = None) -> float:
     """Video memory kept free of expert bodies: driver/desktop + hybrid workspace + DSpark KV + KV/SWA/ShortConv (+ peak KV growth margin + Vision shard)."""
-    slots = max(1, min(MAX_PARALLEL, int(parallel or 1)))
-    kv_ctx = ctx
+    slots = _safe_slots(parallel)
+    kv_ctx = _safe_ctx(ctx)
     if str(backend or "").strip().lower() == "hip":      # HIP (a card of its own): room for the K/V window; the pool grows on demand and spills to the host when the card is full
-        kv_ctx = min(DEFAULT_CONTEXT if ctx is None else max(1024, int(ctx)), HIP_KV_WINDOW_TOKENS)
+        kv_ctx = min(kv_ctx, HIP_KV_WINDOW_TOKENS)
     if host_offload_global_kv:
         kv_vram = swa_sconv_gb(parallel, fp8_kv=fp8_kv, backend=backend)
     else:
@@ -302,8 +340,12 @@ def bodies_gb_for(build: str, backend: str | None = None) -> float:
     elems = info.get("expert_elems_e9")
     if info.get("format") != "gguf" or not elems or str(backend or "").strip().lower() not in TRANSCODE_BACKENDS:
         return native
+    if not all(t in GGUF_TYPE_ELEMS_BYTES and GGUF_TYPE_ELEMS_BYTES[t][0] > 0 for t in elems):
+        return native
     src = sum(e9 * 1e9 * GGUF_TYPE_ELEMS_BYTES[t][1] / GGUF_TYPE_ELEMS_BYTES[t][0] for t, e9 in elems.items())
     dst = sum(e9 * 1e9 * converted_expert_bytes_per_element(t) for t, e9 in elems.items()) + N_EXPERTS_TOTAL * EXPERT_BODY_OVERHEAD_BYTES
+    if not (math.isfinite(src) and src > 0.0 and math.isfinite(dst) and math.isfinite(native)):
+        return native
     return round(native * dst / src, 2)
 
 
@@ -323,13 +365,13 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
     info = dict(BUILDS[build])
     info["bodies_gb"] = bodies_gb_for(build, backend)      # GGUF experts a backend converts at load take their converted size
     info["dense_gb"] = dense_gb_for(build, backend, sm, split=bool(extra_vram_gib and extra_vram_gib > 0))
-    v_primary = float(vram_gib or 0.0)
-    v_extra = max(0.0, float(extra_vram_gib or 0.0))
+    v_primary = _finite_nonneg(vram_gib, 0.0)
+    v_extra = _finite_nonneg(extra_vram_gib, 0.0)
     v_gib = v_primary + v_extra
     split_overhead = SPLIT_GPU_OVERHEAD_GB if v_extra > 0.0 else 0.0
     vram_gb = max(0.0, v_gib * GIB_TO_GB - split_overhead - (VRAM_SAFETY_GB if v_gib > 0.0 else 0.0)
                   - (DESKTOP_RESERVE_GB if (desktop and v_gib > 0.0) else 0.0))
-    ram_gb = float(ram_gib or 0.0) * GIB_TO_GB
+    ram_gb = _finite_nonneg(ram_gib, 0.0) * GIB_TO_GB
     offload_mode = str(kv_offload or "auto").lower()
     backend_low = str(backend or "").strip().lower()
     # Only CUDA implements mapped pinned-host global KV offload (and auto-enables it on <= 13 GiB cards);
@@ -351,8 +393,10 @@ def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None,
     glob_kv = global_kv_total_gb(ctx, parallel, fp8_kv=fp8_kv) if supports_host_kv else global_kv_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend_low)
     ram_avail_for_model = max(0.0, ram_gb - OS_RESERVE_GB - (VISION_GB if vision else 0.0))
     if ram_free_gib is not None:        # the free RAM, not the installed RAM: what other programs hold is not there to give
-        ram_avail_for_model = max(0.0, min(ram_avail_for_model,
-                                           float(ram_free_gib) * GIB_TO_GB - FREE_RAM_MARGIN_GB - (VISION_GB if vision else 0.0)))
+        rf = _finite_nonneg(ram_free_gib, -1.0)
+        if rf >= 0.0:
+            ram_avail_for_model = max(0.0, min(ram_avail_for_model,
+                                               rf * GIB_TO_GB - FREE_RAM_MARGIN_GB - (VISION_GB if vision else 0.0)))
 
     # 1. Try 100%-VRAM expert residency with VRAM-resident global KV first
     full_need = dense_total + info["bodies_gb"] + non_expert_gb(
@@ -441,7 +485,7 @@ def compute_unified(build: str, pool_gib: float, ctx: int | None = None, vision:
         fp8_kv = False
     room = max(
         0.0,
-        float(pool_gib or 0.0) * GIB_TO_GB
+        _finite_nonneg(pool_gib, 0.0) * GIB_TO_GB
         - UMA_RESERVE_GB
         - dspark_gb(ctx, enabled=dspark, parallel=parallel, backend=backend)
         - kv_cache_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend)
@@ -473,13 +517,13 @@ def place(build: str, vram_gib: float | None, ram_gib: float, unified: bool = Fa
 def mode(placed: dict | float) -> str:
     """Placement verdict: full_vram (100% GPU/UMA), hybrid_ram_vram (zero SSD spill), near_resident_ssd, or cross_tier_ssd."""
     if isinstance(placed, dict):
-        ssd_gb = float(placed.get("ssd_gb", 0.0))
+        ssd_gb = _finite_nonneg(placed.get("ssd_gb", 0.0), 0.0)
         if ssd_gb <= 0.05:
             return "full_vram" if placed.get("full_vram") else "ram_vram_zero_ssd"
         if ssd_gb <= SSD_NEAR_RESIDENT_GB:
             return "near_resident_ssd"
         return "cross_tier_ssd"
-    ssd_gb = float(placed)
+    ssd_gb = _finite_nonneg(placed, 0.0)
     if ssd_gb <= 0.05:
         return "ram_vram_zero_ssd"
     if ssd_gb <= SSD_NEAR_RESIDENT_GB:
@@ -506,8 +550,8 @@ def recommend(vram_gib: float | None, ram_gib: float, unified: bool = False, ctx
       - 12 GiB discrete GPU (11..15 GiB): SQ-15 in quality mode (with >= 24 GiB RAM) or SQ-10 in speed mode / < 24 GiB RAM
       - 8 GiB discrete GPU (< 11 GiB) OR <= 16 GiB UMA -> SQ-10
     """
-    v = float(vram_gib or 0.0) + max(0.0, float(extra_vram_gib or 0.0))
-    r = float(ram_gib or 0.0)
+    v = _finite_nonneg(vram_gib, 0.0) + _finite_nonneg(extra_vram_gib, 0.0)
+    r = _finite_nonneg(ram_gib, 0.0)
     is_small_igpu = bool(igpu or is_igpu_arch(arch))
     if is_small_igpu:
         best = "SQ-10"

@@ -28,6 +28,7 @@ import datetime as dt
 import html
 import json
 import math
+import os
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -420,7 +421,7 @@ def load_day0_json_file(
     baseline_name: str = DEFAULT_BASELINE_NAME,
 ) -> List[NormalizedRun]:
     """Load one Day-0 harness JSON file (single dict or list/bundle of runs)."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if isinstance(raw, Mapping):
         if isinstance(raw.get("runs"), list):
             return [
@@ -470,18 +471,30 @@ def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
     for key in sorted(set(win_map.keys()) & set(lin_map.keys())):
         w = win_map[key]
         l = lin_map[key]
-        dec_delta = l.decode_tok_s - w.decode_tok_s
-        dec_pct = ((dec_delta / w.decode_tok_s) * 100.0) if w.decode_tok_s > 0 else None
-        pf_delta = l.prefill_tok_s - w.prefill_tok_s
-        pf_pct = ((pf_delta / w.prefill_tok_s) * 100.0) if w.prefill_tok_s > 0 else None
+        dec_ok = math.isfinite(l.decode_tok_s) and math.isfinite(w.decode_tok_s)
+        dec_delta = (l.decode_tok_s - w.decode_tok_s) if dec_ok else 0.0
+        dec_pct = ((dec_delta / w.decode_tok_s) * 100.0) if (dec_ok and w.decode_tok_s > 0) else None
+        pf_ok = math.isfinite(l.prefill_tok_s) and math.isfinite(w.prefill_tok_s)
+        pf_delta = (l.prefill_tok_s - w.prefill_tok_s) if pf_ok else 0.0
+        pf_pct = ((pf_delta / w.prefill_tok_s) * 100.0) if (pf_ok and w.prefill_tok_s > 0) else None
         vram_delta = (
             round(l.peak_vram_gib - w.peak_vram_gib, 3)
-            if (l.peak_vram_gib is not None and w.peak_vram_gib is not None)
+            if (
+                l.peak_vram_gib is not None
+                and w.peak_vram_gib is not None
+                and math.isfinite(l.peak_vram_gib)
+                and math.isfinite(w.peak_vram_gib)
+            )
             else None
         )
         kld_delta = (
             round(l.kld_max - w.kld_max, 6)
-            if (l.kld_max is not None and w.kld_max is not None)
+            if (
+                l.kld_max is not None
+                and w.kld_max is not None
+                and math.isfinite(l.kld_max)
+                and math.isfinite(w.kld_max)
+            )
             else None
         )
         deltas.append(
@@ -511,11 +524,11 @@ def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
 
 
 def _fmt_kld(kl: Optional[float]) -> str:
-    return f"{kl:.6f}" if kl is not None else "N/A"
+    return f"{kl:.6f}" if (kl is not None and math.isfinite(kl)) else "N/A"
 
 
 def _fmt_signed(val: Optional[float], suffix: str = "", digits: int = 2) -> str:
-    if val is None:
+    if val is None or not math.isfinite(val):
         return "N/A"
     sign = "+" if val > 0 else ""
     return f"{sign}{val:.{digits}f}{suffix}"
@@ -1055,12 +1068,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     md_text = render_markdown_report(runs, title=args.title, deltas=deltas)
     html_text = render_html_report(runs, title=args.title, deltas=deltas)
 
+    def _atomic_write_text(dest: Path, content: str) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, dest)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
     if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md_text, encoding="utf-8")
+        _atomic_write_text(args.out_md, md_text)
     if args.out_html is not None:
-        args.out_html.parent.mkdir(parents=True, exist_ok=True)
-        args.out_html.write_text(html_text, encoding="utf-8")
+        _atomic_write_text(args.out_html, html_text)
 
     if not args.quiet:
         sys.stdout.write(md_text)

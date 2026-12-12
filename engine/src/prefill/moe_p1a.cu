@@ -44,6 +44,10 @@
 namespace strata::prefill::fused::p1a {
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_p1a.cu requires RDNA3 Wave32");
+#endif
+
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define P1A_DEVICE 1
 #else
@@ -518,6 +522,10 @@ inline bool p1a_fast_flags() {
         return -1;
     }();
     if (env >= 0) return env == 1;
+#if defined(__gfx1101__)
+    // RX 7800 XT (gfx1101, 60 CUs): FL=3 (IL + XOR-swizzled double-buffered 32 KiB LDS) default without runtime prop query.
+    return true;
+#else
     // FL=3 (IL+DB, 32 KB LDS) wins on discrete gfx1100/1101/1102 (54..96 CUs), whereas 40-CU Strix Halo (gfx1151)
     // measured ~2.5% faster with FL=0 (16 KB LDS, 2x wave occupancy) at 0.000000e+00 KL.
     static int arch_fl3[64] = {};
@@ -529,6 +537,7 @@ inline bool p1a_fast_flags() {
                          !prop.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)) ? 2 : 1;
     }
     return arch_fl3[dev] == 2;
+#endif
 }
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,

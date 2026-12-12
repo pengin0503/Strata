@@ -12,9 +12,12 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
+import os
 import re
 import statistics
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -175,18 +178,55 @@ class ThermalAlert:
 # =============================================================================
 
 
+def resolve_rocm_path(env: Optional[Dict[str, str]] = None) -> Path:
+    """Resolve active ROCm installation root ($ROCM_PATH -> /opt/rocm-10.2* -> /opt/rocm)."""
+    env_map = os.environ if env is None else env
+    raw = (env_map.get("ROCM_PATH") or "").strip()
+    if raw:
+        return Path(raw)
+    opt_dir = Path("/opt")
+    if opt_dir.is_dir():
+        rocm102 = sorted(opt_dir.glob("rocm-10.2*"), reverse=True)
+        for cand in rocm102:
+            if cand.is_dir():
+                return cand
+    return Path("/opt/rocm")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _parse_float(raw: Any) -> Optional[float]:
     if raw is None:
         return None
     if isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        f = float(raw)
+        return f if math.isfinite(f) else None
     s = str(raw).strip()
-    if not s or s.upper() in ("N/A", "NA", "NONE", "NULL", "-"):
+    if not s or s.upper() in ("N/A", "NA", "NONE", "NULL", "-", "NAN", "INF", "-INF", "+INF"):
         return None
     m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
-    return float(m.group(0)) if m else None
+    if not m:
+        return None
+    f = float(m.group(0))
+    return f if math.isfinite(f) else None
 
 
 def _parse_bool(raw: Any) -> Optional[bool]:
@@ -205,13 +245,17 @@ def _parse_bool(raw: Any) -> Optional[bool]:
 def _parse_iso_timestamp(raw: Any) -> Optional[float]:
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        f = float(raw)
+        return f if math.isfinite(f) else None
     s = str(raw).strip()
     if not s:
         return None
     try:
-        return float(s)
+        f = float(s)
+        return f if math.isfinite(f) else None
     except ValueError:
         pass
     if s.endswith("Z"):
@@ -411,9 +455,17 @@ def parse_rocm_telemetry_jsonl(
         return []
     records: List[Dict[str, Any]]
     if text.startswith("["):
-        records = json.loads(text)
+        parsed = json.loads(text)
+        records = [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
     else:
-        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+        records = []
+        for line in text.splitlines():
+            stripped_line = line.strip()
+            if not stripped_line:
+                continue
+            item = json.loads(stripped_line)
+            if isinstance(item, dict):
+                records.append(item)
 
     samples: List[TelemetrySample] = []
     for idx, rec in enumerate(records):
@@ -584,7 +636,14 @@ def parse_rocm_smi_json(
         else:
             raise ValueError("Expected JSON object or array for rocm-smi --json")
     except json.JSONDecodeError:
-        snapshots = [json.loads(line) for line in text.splitlines() if line.strip()]
+        snapshots = []
+        for line in text.splitlines():
+            stripped_line = line.strip()
+            if not stripped_line:
+                continue
+            item = json.loads(stripped_line)
+            if isinstance(item, dict):
+                snapshots.append(item)
 
     samples: List[TelemetrySample] = []
     for idx, snap in enumerate(snapshots):
@@ -639,13 +698,16 @@ def integrate_trapezoid_j(
     total_j = 0.0
     for a, b in zip(samples, samples[1:]):
         delta_s = b.timestamp_s - a.timestamp_s
-        if delta_s > 0:
-            total_j += 0.5 * (power_fn(a) + power_fn(b)) * delta_s
+        if math.isfinite(delta_s) and delta_s > 0:
+            pa = power_fn(a)
+            pb = power_fn(b)
+            if math.isfinite(pa) and math.isfinite(pb):
+                total_j += 0.5 * (pa + pb) * delta_s
     return total_j
 
 
 def _series_stats(values: Sequence[Optional[float]]) -> Dict[str, Optional[float]]:
-    xs = [v for v in values if v is not None]
+    xs = [v for v in values if v is not None and math.isfinite(v)]
     if not xs:
         return {"avg": None, "min": None, "max": None, "count": 0}
     return {
@@ -746,6 +808,14 @@ def analyze_samples(
     """Compute tok/W, JPY per 1M tokens, PPT <= 212W, voltage <= 1050 mV, and thermal alerts."""
     if not samples:
         raise ValueError("Cannot analyze empty telemetry sample list.")
+    if not math.isfinite(cfg.psu_efficiency) or cfg.psu_efficiency <= 0.0:
+        raise ValueError(f"psu_efficiency must be finite and > 0, got {cfg.psu_efficiency}")
+    if not math.isfinite(cfg.jpy_per_kwh) or cfg.jpy_per_kwh < 0.0:
+        raise ValueError(f"jpy_per_kwh must be finite and >= 0, got {cfg.jpy_per_kwh}")
+    if duration_s is not None and not math.isfinite(duration_s):
+        raise ValueError(f"duration_s must be finite, got {duration_s}")
+    if tok_per_s is not None and not math.isfinite(tok_per_s):
+        raise ValueError(f"tok_per_s must be finite, got {tok_per_s}")
 
     ordered = sorted(samples, key=lambda s: s.timestamp_s)
     sample_span_s = max(0.0, ordered[-1].timestamp_s - ordered[0].timestamp_s)
@@ -1034,11 +1104,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(
+            args.out_json,
+            json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        )
 
     if args.print_json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         print(format_report_text(report))
 

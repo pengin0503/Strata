@@ -35,6 +35,9 @@ namespace strata::kernels {
 namespace {
 constexpr int N = strata::core::kCompiledGeometry.n_embd, H = strata::core::kCompiledGeometry.hc, D = N * H, HISTORY = 9;
 static_assert(N == strata::core::kCompiledGeometry.n_embd && H == strata::core::kCompiledGeometry.hc, "native_ple_postops is compiled for core/geometry.hpp");
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_ple_postops requires gfx1101 Wave32");
+#endif
 __device__ __forceinline__ float warp_sum(float x) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
@@ -76,16 +79,47 @@ __global__ void __launch_bounds__(512, 2) gate_kernel(const float* key, const fl
         gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
     }
 }
-__global__ void __launch_bounds__(256, 4) broadcast_kernel(const float* value, const float* gate, float* gated) {
+__global__ void __launch_bounds__(256, 4) broadcast_kernel(const float* __restrict__ value, const float* __restrict__ gate, float* __restrict__ gated) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256, 4) broadcast_vec4_kernel(const float4* __restrict__ value4, const float* __restrict__ gate, float4* __restrict__ gated4) {
+    constexpr int N4 = N / 4, D4 = D / 4;
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 < D4) {
+        const float4 v = value4[i4 % N4];
+        const float g = gate[i4 / N4];
+        gated4[i4] = make_float4(__fmul_rn(v.x, g), __fmul_rn(v.y, g), __fmul_rn(v.z, g), __fmul_rn(v.w, g));
+    }
+}
+#endif
 __global__ void __launch_bounds__(256, 4) conv_residual_kernel(const float* history, const float* normalized,
                                     const uint16_t* weights, const float* hidden,
                                     const float* gated, float* conv, float* result) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float sum = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    uint16_t w_taps[4];
+    if ((reinterpret_cast<uintptr_t>(weights) & 7u) == 0u) {
+        const uint2 w2 = reinterpret_cast<const uint2*>(weights)[c];
+        w_taps[0] = (uint16_t) (w2.x & 0xffffu);
+        w_taps[1] = (uint16_t) (w2.x >> 16);
+        w_taps[2] = (uint16_t) (w2.y & 0xffffu);
+        w_taps[3] = (uint16_t) (w2.y >> 16);
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w_taps[k] = weights[c * 4 + k];
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
+        const float w = __half2float(__ushort_as_half(w_taps[k]));
+        const float term = __fmul_rn(x, w);
+        sum = k == 0 ? term : __fadd_rn(sum, term);
+    }
+#else
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
@@ -93,6 +127,7 @@ __global__ void __launch_bounds__(256, 4) conv_residual_kernel(const float* hist
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
+#endif
     const float activation = sum / (1.0f + expf(-sum));
     conv[c] = activation;
     // Exact hidden/result alias is safe: each thread owns one element.
@@ -108,6 +143,32 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* __restric
     input += row_offset;
     output += row_offset;
     gamma += size_t(blockIdx.x % H) * N;
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr int kRegs = (N + BlockSize - 1) / BlockSize;
+    float vals[kRegs];
+    float partial = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int col = tid + r * BlockSize;
+        const float value = col < N ? input[col] : 0.0f;
+        vals[r] = value;
+        partial += value * value;
+    }
+    __shared__ float sums[32];
+    partial = warp_sum(partial);
+    const int lane = tid & 31;
+    if (lane == 0) sums[tid >> 5] = partial;
+    __syncthreads();
+    partial = (lane < BlockSize / 32) ? sums[lane] : 0.0f;
+    partial = warp_sum(partial);
+    const float mean = partial / N;
+    const float scale = rsqrtf(mean + NG_RMS_EPS);
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int col = tid + r * BlockSize;
+        if (col < N) output[col] = scale * vals[r] * gamma[col];
+    }
+#else
     float partial = 0.0f;
     for (int col = tid; col < N; col += BlockSize) {
         const float value = input[col];
@@ -124,6 +185,7 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_kernel(const float* __restric
     const float mean = partial / N;
     const float scale = rsqrtf(mean + NG_RMS_EPS);
     for (int col = tid; col < N; col += BlockSize) output[col] = scale * input[col] * gamma[col];
+#endif
 }
 // rms_rep_kernel with the column count as a RUN-TIME divisor, as weighted_rms_norm<1024> (native_gr_rms_norm_weighted,
 // the per-token path) divides: under --use_fast_math a division by the constant N may become a multiplication by its
@@ -153,12 +215,23 @@ __global__ void __launch_bounds__(1024, 1) rms_rep_rt_kernel(const float* __rest
     const float scale = rsqrtf(mean + epsilon);
     for (int col = tid; col < n_cols; col += BlockSize) output[col] = scale * input[col] * gamma[col];
 }
-__global__ void __launch_bounds__(256, 4) broadcast_batch_kernel(const float* value, const float* gate, float* gated, int T) {
+__global__ void __launch_bounds__(256, 4) broadcast_batch_kernel(const float* __restrict__ value, const float* __restrict__ gate, float* __restrict__ gated, int T) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const size_t t = i / D, d = i % D;
     gated[i] = __fmul_rn(value[t * N + d % N], gate[t * H + d / N]);
 }
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256, 4) broadcast_batch_vec4_kernel(const float4* __restrict__ value4, const float* __restrict__ gate, float4* __restrict__ gated4, int T) {
+    constexpr int N4 = N / 4, D4 = D / 4;
+    const size_t i4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i4 >= size_t(T) * D4) return;
+    const size_t t = i4 / D4, d4 = i4 % D4;
+    const float4 v = value4[t * N4 + d4 % N4];
+    const float g = gate[t * H + d4 / N4];
+    gated4[i4] = make_float4(__fmul_rn(v.x, g), __fmul_rn(v.y, g), __fmul_rn(v.z, g), __fmul_rn(v.w, g));
+}
+#endif
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 __global__ void __launch_bounds__(256, 4) conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
                                            float* hidden, const float* gated, int T) {
@@ -166,6 +239,27 @@ __global__ void __launch_bounds__(256, 4) conv_residual_batch_kernel(const float
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
     float sum = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    uint16_t w_taps[4];
+    if ((reinterpret_cast<uintptr_t>(weights) & 7u) == 0u) {
+        const uint2 w2 = reinterpret_cast<const uint2*>(weights)[c];
+        w_taps[0] = (uint16_t) (w2.x & 0xffffu);
+        w_taps[1] = (uint16_t) (w2.x >> 16);
+        w_taps[2] = (uint16_t) (w2.y & 0xffffu);
+        w_taps[3] = (uint16_t) (w2.y >> 16);
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w_taps[k] = weights[c * 4 + k];
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int p = t - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
+        const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
+        const float wk = __half2float(__ushort_as_half(w_taps[k]));
+        const float term = __fmul_rn(x, wk);
+        sum = k == 0 ? term : __fadd_rn(sum, term);
+    }
+#else
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int p = t - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
@@ -174,6 +268,7 @@ __global__ void __launch_bounds__(256, 4) conv_residual_batch_kernel(const float
         const float term = __fmul_rn(x, wk);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
+#endif
     const float activation = sum / (1.0f + expf(-sum));
     hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
@@ -253,6 +348,12 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
     auto st = static_cast<cudaStream_t>(stream);
     gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((N & 3) == 0 && (D & 3) == 0 && ((reinterpret_cast<uintptr_t>(value) | reinterpret_cast<uintptr_t>(b.gated)) & 15u) == 0u) {
+        broadcast_vec4_kernel<<<unsigned((D / 4 + 255) / 256), 256, 0, st>>>(
+            reinterpret_cast<const float4*>(value), b.gate, reinterpret_cast<float4*>(b.gated));
+    } else
+#endif
     broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
@@ -270,6 +371,13 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
     rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((N & 3) == 0 && (D & 3) == 0 && ((reinterpret_cast<uintptr_t>(value) | reinterpret_cast<uintptr_t>(gated)) & 15u) == 0u) {
+        const unsigned blocks4 = unsigned((size_t(T) * (D / 4) + 255) / 256);
+        broadcast_batch_vec4_kernel<<<blocks4, 256, 0, st>>>(
+            reinterpret_cast<const float4*>(value), gate, reinterpret_cast<float4*>(gated), T);
+    } else
+#endif
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
@@ -287,6 +395,13 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((N & 3) == 0 && (D & 3) == 0 && ((reinterpret_cast<uintptr_t>(value) | reinterpret_cast<uintptr_t>(gated)) & 15u) == 0u) {
+        const unsigned blocks4 = unsigned((size_t(T) * (D / 4) + 255) / 256);
+        broadcast_batch_vec4_kernel<<<blocks4, 256, 0, st>>>(
+            reinterpret_cast<const float4*>(value), gate, reinterpret_cast<float4*>(gated), T);
+    } else
+#endif
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);

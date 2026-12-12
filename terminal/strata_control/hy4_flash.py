@@ -5,6 +5,7 @@ import math
 import mmap
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -36,8 +37,12 @@ def runtime_capabilities(exe: str) -> set[str]:
         st = os.stat(exe)
     except OSError:
         return set()
+    if st.st_size <= 0:
+        return set()
     key = (os.path.abspath(exe), st.st_size, st.st_mtime_ns)
     if key not in _CAPABILITY_CACHE:
+        if len(_CAPABILITY_CACHE) >= 64:
+            _CAPABILITY_CACHE.clear()
         _CAPABILITY_CACHE[key] = frozenset(_read_capabilities(exe))
     return set(_CAPABILITY_CACHE[key])
 
@@ -291,15 +296,48 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
 def available_vram_gib(card: dict) -> float:
     # The catalog rounds the physical capacity to 0.1 GiB. NVML free memory
     # already excludes the driver reservation included in the 4090 fit.
-    capacity = float(card.get("vram_gb") or 0)
+    raw_cap = card.get("vram_gb")
+    capacity = float(raw_cap) if isinstance(raw_cap, (int, float)) and not isinstance(raw_cap, bool) and math.isfinite(raw_cap) else 0.0
     available = max(0.0, capacity - 0.62)
-    if card.get("uma") or not card.get("driver"):
+    if card.get("uma") or not card.get("driver") or "index" not in card:
         return available
+    cmd = ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
-        measured = subprocess.check_output(
-            ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free",
-             "--format=csv,noheader,nounits"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-        return min(available, int(measured.strip()) / 1024)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            measured, _ = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            return available
+        if proc.returncode != 0:
+            return available
+        free_mib = float(measured.strip())
+        if not math.isfinite(free_mib) or free_mib < 0:
+            return available
+        return min(available, free_mib / 1024)
     except (OSError, ValueError, subprocess.SubprocessError):
         return available
 
@@ -600,7 +638,7 @@ def mtp_weight_bytes(path: Path, *, host_experts: bool = False) -> int:
                                     for i in range(1, int(match.group(3))+1)]
     prefix = f"blk.{blocks-count}."
     mapped = {prefix + f"ffn_{role}_exps.weight" for role in ("gate", "up", "down")} if host_experts else set()
-    return sum(t.expected_bytes() for p in files for t in (first if p == path else GGUFFile(p)).tensors
+    return sum((t.expected_bytes() or 0) for p in files for t in (first if p == path else GGUFFile(p)).tensors
                if t.name.startswith(prefix) and t.name not in mapped)
 
 

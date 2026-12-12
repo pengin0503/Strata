@@ -746,6 +746,19 @@ def estimate_roofline(
     decode_eval_ctx: int | None = None,
 ) -> RooflineEstimate:
     """First-principles RX 7800 XT (624 GB/s, 74.6 TFLOPS) + 9700X (55 GB/s) roofline model."""
+    for _hw_name, _hw_val in (
+        ("vram_peak_bw_gbs", hw.vram_peak_bw_gbs),
+        ("vram_sustained_bw_gbs", hw.vram_sustained_bw_gbs),
+        ("ram_bw_gbs", hw.ram_bw_gbs),
+        ("wmma_peak_tflops", hw.wmma_peak_tflops),
+        ("wmma_sustained_tflops", hw.wmma_sustained_tflops),
+    ):
+        if not (math.isfinite(_hw_val) and _hw_val > 0.0):
+            raise ValueError(f"HardwareBudget.{_hw_name} must be finite and > 0, got {_hw_val}")
+    if not (math.isfinite(vram_weights_gib) and math.isfinite(ram_weights_gib)):
+        raise ValueError("vram_weights_gib and ram_weights_gib must be finite")
+    if prefill_batch < 1:
+        raise ValueError(f"prefill_batch must be >= 1, got {prefill_batch}")
     # 1. Decode (batch=1) active weight traffic in GB (decimal, matching GB/s)
     if spec.is_moe:
         trunk_gb = min(vram_weights_gib, qspec.trunk_gib) * GIB_TO_GB
@@ -1227,6 +1240,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     ctx_tokens = parse_ctx_tokens(args.ctx)
+    if not (math.isfinite(args.vram_cap_gib) and args.vram_cap_gib > 0.0):
+        raise ValueError(f"--vram-cap-gib must be finite and > 0, got {args.vram_cap_gib}")
+    if not (math.isfinite(args.ram_cap_gib) and args.ram_cap_gib > 0.0):
+        raise ValueError(f"--ram-cap-gib must be finite and > 0, got {args.ram_cap_gib}")
     hw = HardwareBudget(vram_cap_gib=args.vram_cap_gib, ram_cap_gib=args.ram_cap_gib)
 
     if args.model == "gemma5-moe-template":
@@ -1243,7 +1260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.matrix or args.quant is None:
         results = plan_matrix(spec, ctx_tokens, kv_format=args.kv, hw=hw, strict_kld_gate=args.strict_kld_gate)
         if args.json:
-            print(json.dumps([verdict_to_dict(r) for r in results], indent=2, ensure_ascii=False))
+            print(json.dumps([verdict_to_dict(r) for r in results], indent=2, ensure_ascii=False, allow_nan=False))
         else:
             for r in results:
                 print(_format_human(r))
@@ -1260,7 +1277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict_kld_gate=args.strict_kld_gate,
     )
     if args.json:
-        print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False))
+        print(json.dumps(verdict_to_dict(verdict), indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(_format_human(verdict))
     return 0 if verdict.verdict == "PASS" else 2

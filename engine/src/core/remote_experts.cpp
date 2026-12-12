@@ -8,6 +8,7 @@
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/platform/cpu_relax.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -251,9 +252,12 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close(); return false;
     }
 
+    int64_t ff = FF;
+    if (lay.native)
+        for (const auto& f : lay.fmt) ff = std::max<int64_t>(ff, f.n_ff);
     const size_t scratch = std::max<size_t>(
-        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
-        strata::kernels::native_expert_scratch_bytes(CAP, FF));
+        (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, ff),
+        strata::kernels::native_expert_scratch_bytes(CAP, ff));
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
         check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
@@ -275,7 +279,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     }
     if (strata::kernels::cpu::hadamard_spec().any()) {
         d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
-        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) FF), (int) FF);
+        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff), (int) ff);
     }
     const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
     zero_copy_ = !(zc && zc[0] == '0') &&
@@ -345,15 +349,33 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         ++computed_;
     }
     if (group_id_.empty()) return true;
-    for (size_t g = 0; g < group_id_.size(); ++g) {
-        start_.push_back((int32_t) dst_.size());
-        for (int64_t i = 0; i < n; ++i) if (group_of_[(size_t) i] == (int32_t) g) {
-            original_row_.push_back((int32_t) i);
-            dst_.push_back((int32_t) dst_.size());
-            tok_.push_back((int32_t) (i / k));
-        }
+    const size_t ng = group_id_.size();
+    int32_t gcount[CAP];
+    int32_t gwrite[CAP];
+    std::memset(gcount, 0, ng * sizeof(int32_t));
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t g = group_of_[(size_t) i];
+        if (g >= 0) ++gcount[(size_t) g];
     }
-    start_.push_back((int32_t) dst_.size());
+    start_.resize(ng + 1);
+    int32_t total_rows = 0;
+    for (size_t g = 0; g < ng; ++g) {
+        start_[g] = total_rows;
+        gwrite[g] = total_rows;
+        total_rows += gcount[g];
+    }
+    start_[ng] = total_rows;
+    original_row_.resize((size_t) total_rows);
+    dst_.resize((size_t) total_rows);
+    tok_.resize((size_t) total_rows);
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t g = group_of_[(size_t) i];
+        if (g < 0) continue;
+        const int32_t pos = gwrite[(size_t) g]++;
+        original_row_[(size_t) pos] = (int32_t) i;
+        dst_[(size_t) pos] = pos;
+        tok_[(size_t) pos] = (int32_t) (i / k);
+    }
     const size_t x_bytes = (size_t) n_tok * (size_t) H * sizeof(float);
     std::memcpy(h_x_, x, x_bytes);
     auto* meta = (RemoteMeta*) h_meta_;
@@ -417,6 +439,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     if (spin) {
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+            strata::platform::cpu_relax();
         }
         if (!check(e, "finish", err, device_)) return false;
     } else if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) {
@@ -510,6 +533,7 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
     }
     uint64_t blobs = 0, bytes = 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
+    std::string err;
     for (size_t k = 0; k < helpers_.size(); ++k) {
         if (helpers_[k] == nullptr) continue;
         hl.clear(); he.clear(); hd.clear(); idx.clear();
@@ -519,7 +543,7 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
             }
         if (hl.empty()) continue;
         got.assign(hl.size(), 0);
-        std::string err;
+        err.clear();
         if (!helpers_[k]->copy_cached_blobs(hl.data(), he.data(), hd.data(), hl.size(), got.data(), err)) warn(err);
         for (size_t j = 0; j < got.size(); ++j)
             if (got[j]) {

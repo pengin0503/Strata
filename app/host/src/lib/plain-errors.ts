@@ -67,9 +67,16 @@ const RULES: Rule[] = [
   { kind: 'technical', match: /traceback|\bexit(?:ed)?(?: code)? \d+|errno|ERR_[A-Z_]+|\bat \S+:\d+|\[X\]|\bENOENT\b|\bEPERM\b|\bEACCES\b/i, message: 'Something went wrong.', next: 'Try again. If it keeps happening, open Details and share them when you ask for help.' },
 ];
 
+function asErrorText(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (raw == null) return '';
+  if (raw instanceof Error) return raw.message ?? '';
+  return String(raw);
+}
+
 /** The message as a person should read it, its next step, and the original text for the Details disclosure. */
 export function plainFailure(raw: string | null | undefined): PlainFailure {
-  const text = unwrapErrorPayload(String(raw ?? '').replace(/^\s*Fixture:\s*/i, '').trim());
+  const text = unwrapErrorPayload(asErrorText(raw).replace(/^\s*Fixture:\s*/i, '').trim());
   for (const rule of RULES) {
     const m = text.match(rule.match);
     if (!m) continue;
@@ -93,13 +100,22 @@ function unwrapErrorPayload(text: string): string {
   const body = text.replace(/^HTTP\s+\d{3}\s*:\s*/i, '').trim();
   if (!body.startsWith('{')) return text;
   try {
-    const parsed = JSON.parse(body) as Record<string, unknown>;
+    const parsed = JSON.parse(body) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return text;
+    const obj = parsed as Record<string, unknown>;
     // FastAPI and the host both use `detail`/`error`/`message`, and `detail`
     // is itself sometimes an object with a `message`.
-    const detail = parsed.detail;
+    const detail = obj.detail;
+    const detailMsg = typeof detail === 'string'
+      ? detail
+      : detail && typeof detail === 'object' && !Array.isArray(detail)
+        ? (detail as Record<string, unknown>).message
+        : undefined;
     // OpenAI-shaped bodies (strata serve, the Responses API) carry {"error": {"type", "message"}}: the message inside is the sentence.
-    const inner = parsed.error && typeof parsed.error === 'object' ? (parsed.error as Record<string, unknown>).message : undefined;
-    const candidate = [parsed.error, inner, parsed.message, typeof detail === 'string' ? detail : (detail as Record<string, unknown> | undefined)?.message]
+    const inner = obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+      ? (obj.error as Record<string, unknown>).message
+      : undefined;
+    const candidate = [obj.error, inner, obj.message, detailMsg]
       .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
     return candidate ? candidate.trim() : text;
   } catch {
@@ -115,12 +131,12 @@ function unwrapErrorPayload(text: string): string {
 export function chatFailure(raw: string | null | undefined): PlainFailure {
   const f = plainFailure(raw);
   if (f.kind !== 'plain') return f;
-  const text = unwrapErrorPayload(String(raw ?? '').trim());
+  const text = unwrapErrorPayload(asErrorText(raw).trim());
   return /^(?:(?:HTTP\s+)?5\d\d\b:?\s*)?[a-z]/.test(text) ? { kind: 'engine-error-answering', message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT, detail: text } : f;
 }
 
 /** Translated copy of a failure, ready to show. */
 export function plainFailureText(raw: string | null | undefined) {
   const f = plainFailure(raw);
-  return { ...f, message: tr(f.message), next: f.next ? tr(f.next) : undefined };
+  return { ...f, message: f.message ? tr(f.message) : '', next: f.next ? tr(f.next) : undefined };
 }

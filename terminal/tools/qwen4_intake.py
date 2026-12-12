@@ -95,6 +95,8 @@ class Geometry:
         return self.hc * self.n_embd
 
     def is_qsa(self, layer: int) -> bool:
+        if self.qsa_interval <= 0:
+            return False
         return layer % self.qsa_interval == self.qsa_interval - 1
 
     def kind(self, layer: int) -> str:
@@ -151,7 +153,7 @@ QWEN35_LIMITS = [("attention.key_length", "head_dim", "==", 256), ("ssm.state_si
 
 
 def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def _int_key(md: dict, key: str, required: bool, default, problems: list):
@@ -211,6 +213,9 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         elif any(ratios):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
             block = 0
             for l, r in enumerate(ratios):
+                if not isinstance(r, int) or isinstance(r, bool):
+                    problems.append("%sattention.compress_ratios[%d] = %r is not an integer" % (p, l, r))
+                    break
                 if (r != 0) != g.is_qsa(l) or r < 0 or (block and r and r != block):
                     problems.append("%sattention.compress_ratios[%d] = %d, but full_attention_interval = %d makes layer %d %s"
                                     % (p, l, r, g.qsa_interval, l, "full attention" if g.is_qsa(l) else "linear attention"))
@@ -548,9 +553,9 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     if not isinstance(toks, list):
         r["problems"] = ["the file carries no tokenizer.ggml.tokens"]
         return r
-    r["tokens_sha256"] = hashlib.sha256("\n".join(toks).encode()).hexdigest()
+    r["tokens_sha256"] = hashlib.sha256("\n".join(str(t) for t in toks).encode("utf-8", errors="replace")).hexdigest()
     if isinstance(merges, list):
-        r["merges_sha256"] = hashlib.sha256("\n".join(merges).encode()).hexdigest()
+        r["merges_sha256"] = hashlib.sha256("\n".join(str(m) for m in merges).encode("utf-8", errors="replace")).hexdigest()
     special = []
     counts: dict[int, int] = {}
     if isinstance(types, list):
@@ -611,7 +616,7 @@ def template_report(md: dict) -> dict:
     src = md.get("tokenizer.chat_template")
     if not isinstance(src, str):
         return {"present": False}
-    h = hashlib.sha256(src.encode()).hexdigest()
+    h = hashlib.sha256(src.encode("utf-8", errors="replace")).hexdigest()
     known = KNOWN_TEMPLATES.get(h[:12])
     r = {"present": True, "sha256": h, "chars": len(src), "known_as": known, "tool_call_format": toolformat.tool_format(src)}
     r.update(toolformat.thinking_tags(src))
@@ -660,17 +665,31 @@ def file_sha256(path: str) -> str:
     return d.hexdigest()
 
 
+def _reject_non_finite_json(token: str):
+    raise ValueError("non-finite JSON constant: %s" % token)
+
+
 def hf_list(repo: str, rev: str, subdir: str = "") -> list[dict]:
     base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
     url = "%s/api/models/%s/tree/%s/%s?recursive=true" % (base, repo, urllib.parse.quote(rev, safe=""), urllib.parse.quote(subdir.strip("/")))
-    out = []
-    while url:
-        req = urllib.request.urlopen(url, timeout=60)
-        out += json.load(req)
-        link = req.headers.get("Link", "")
+    out: list[dict] = []
+    max_pages = 200
+    max_bytes = 32 * 1024 * 1024
+    pages = 0
+    while url and pages < max_pages:
+        pages += 1
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError("HF tree response exceeded %d bytes" % max_bytes)
+            page = json.loads(raw.decode("utf-8", errors="replace"), parse_constant=_reject_non_finite_json)
+            link = resp.headers.get("Link", "")
+        if not isinstance(page, list):
+            raise ValueError("HF tree response is not a JSON list")
+        out.extend(e for e in page if isinstance(e, dict))
         m = re.search(r'<([^>]+)>;\s*rel="next"', link)
         url = m.group(1) if m else None
-    return [e for e in out if e.get("type") == "file" and e["path"].lower().endswith(".gguf")]
+    return [e for e in out if e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith(".gguf")]
 
 
 def read_hf_entry(repo: str, rev: str, e: dict) -> FileInfo:
@@ -994,7 +1013,8 @@ def draft_entry(rep: dict, files: list[FileInfo], arch: str | None) -> tuple[dic
                  "engine_path": rep["verdict"]["path"], "backends": rep["verdict"]["backends"], "model_name": slug(name),
                  "gguf_first_shard": files[0].name}
     if fam and g:
-        n_attn = g["n_layers"] // g["qsa_interval"]
+        qsa_interval = g.get("qsa_interval") or 0
+        n_attn = (g["n_layers"] // qsa_interval) if qsa_interval > 0 else 0
         cfg["geometry"] = {k: g[k] for k in ("n_embd", "n_layers", "n_expert", "n_expert_used", "n_ff", "n_head", "n_head_kv", "head_dim", "qsa_interval")}
         if fam == "qwen35moe":
             # setup.py OWN_PATH_FAMILIES['qwen36']: "kv_bytes_per_token": 11 * 2 * 256 * 2 * 4 and "state_gb" (the GDN recurrent state)
@@ -1018,7 +1038,7 @@ def collect(args) -> tuple[list[FileInfo], list[str]]:
         entries = hf_list(args.hf, rev, args.dir or "")
         if not entries:
             raise SystemExit("no .gguf files in %s@%s/%s" % (args.hf, rev, args.dir or ""))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(args.threads))) as ex:
             infos = list(ex.map(lambda e: read_hf_entry(args.hf, rev, e), entries))
         return infos, notes
     paths: list[pathlib.Path] = []
@@ -1043,7 +1063,7 @@ def collect(args) -> tuple[list[FileInfo], list[str]]:
         if r not in seen:
             seen.add(r)
             uniq.append(p)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.threads) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(args.threads))) as ex:
         infos = list(ex.map(read_local, uniq))
     if args.sha256:
         for f in infos:
@@ -1126,7 +1146,7 @@ def main(argv=None) -> int:
     t_read = time.time() - t0
     report = run(infos, build_tokenizer=not a.no_tokenizer_build)
     report["seconds"] = {"headers": round(t_read, 1), "total": round(time.time() - t0, 1)}
-    pathlib.Path(a.out).write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+    pathlib.Path(a.out).write_text(json.dumps(report, indent=1, default=str, allow_nan=False), encoding="utf-8")
     if not a.quiet:
         print(render(report))
         print("\nJSON: %s   (%.1f s, headers %.1f s)" % (a.out, report["seconds"]["total"], t_read))

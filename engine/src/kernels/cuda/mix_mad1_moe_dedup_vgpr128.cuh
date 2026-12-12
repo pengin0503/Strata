@@ -20,11 +20,16 @@ namespace strata::kernels {
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "mix_mad1_moe_dedup_vgpr128 requires gfx1101 Wave32");
+#endif
+
 template <int NUM_WAVES, int MAX_C>
-union MoeDedupSharedUnion {
+union alignas(16) MoeDedupSharedUnion {
     float smem16[NUM_WAVES][16][2];
     float smem8[NUM_WAVES][8][MAX_C >= 3 ? MAX_C : 1];
 };
+static_assert(sizeof(MoeDedupSharedUnion<4, 4>) <= 65536u, "MoeDedupSharedUnion exceeds gfx1101 64 KB/CU LDS");
 
 template <int B, bool USE_DPP = false>
 __global__ void __launch_bounds__(128, 4)
@@ -246,11 +251,8 @@ moe_dedup_down_mid_c_kernel(
 }
 
 inline bool mix_moe_dedup_vgpr128_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_MIX_MOE_DEDUP_VGPR128");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_MIX_MOE_DEDUP_VGPR128");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 template <bool USE_DPP>
@@ -266,6 +268,7 @@ inline void launch_moe_dedup_gate_up_vgpr128(
     uint32_t mad_a,
     uint32_t mad_b,
     hipStream_t s) {
+    if (M <= 0 || n_gu <= 0) return;
     const dim3 grid_gu(static_cast<unsigned>(n_gu / 16), static_cast<unsigned>(M));
     hipLaunchKernelGGL((moe_dedup_gate_up_small_c_kernel<2, USE_DPP>), grid_gu, dim3(128), 0, s,
                        d_gate_up_table, d_plan, d_x_rot, d_gu, n_gu, n_embd, mad_a, mad_b);
@@ -296,6 +299,7 @@ inline void launch_moe_dedup_down_vgpr128(
     uint32_t mad_a,
     uint32_t mad_b,
     hipStream_t s) {
+    if (M <= 0 || n_embd <= 0) return;
     const dim3 grid_dn(static_cast<unsigned>(n_embd / 16), static_cast<unsigned>(M));
     const dim3 blk(static_cast<unsigned>(NUM_WAVES * 32));
     hipLaunchKernelGGL((moe_dedup_down_small_c_kernel<2, NUM_WAVES, USE_DPP>), grid_dn, blk, 0, s,

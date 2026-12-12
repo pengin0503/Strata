@@ -5,7 +5,7 @@
  * starts a real engine process through the supervisor — no model files, no process, no load.
  */
 import { existsSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 import { CONTEXT_TOKENS, VARIANTS, downloadUrl, footprint, localModels, refreshLocalCatalog, variant } from './catalog.mjs';
 
@@ -30,6 +30,7 @@ const downloads = new Map(); // id -> AbortController
 let hubRef = null;
 
 export function pathFor(v) {
+  if (!v || typeof v !== 'object') return null;
   if (v.local) return v.local.path;
   return locateModelFile(MODELS_DIR, v) ?? join(MODELS_DIR, v.id, v.source.file);
 }
@@ -46,21 +47,33 @@ export function isOnDisk(id) {
 export function diskUsage(id) {
   const v = variant(id);
   if (!v) return 0;
-  if (v.local) return v.local.files.reduce((n, f) => n + f.bytes, 0) / 1024 ** 3;
-  if (!existsSync(pathFor(v))) return REAL ? 0 : v.diskGb; // simulated installs keep the catalog size
-  return statSync(pathFor(v)).size / 1024 ** 3;
+  if (v.local) {
+    const files = Array.isArray(v.local.files) ? v.local.files : [];
+    return files.reduce((n, f) => n + (Number.isFinite(f?.bytes) && f.bytes > 0 ? f.bytes : 0), 0) / 1024 ** 3;
+  }
+  const p = pathFor(v);
+  if (!p || !existsSync(p)) return REAL ? 0 : (Number.isFinite(v.diskGb) ? v.diskGb : 0); // simulated installs keep the catalog size
+  try {
+    return statSync(p).size / 1024 ** 3;
+  } catch {
+    return REAL ? 0 : (Number.isFinite(v.diskGb) ? v.diskGb : 0);
+  }
 }
 
 export function init(hub) {
   hubRef = hub;
+  for (const ac of downloads.values()) { try { ac.abort(); } catch { /* ignore */ } }
+  downloads.clear();
   supervisor.init(hub);
   if (!REAL) {
     const previous = getStore();
     const old = Object.keys(previous.installed ?? {}).filter(id => !id.startsWith('local-') && !VARIANTS.some(v=>v.id===id));
     if (old.length) {
-      const balanced=VARIANTS.find(v=>v.quant==='Q4_K_M').id;
-      update({installed:{...previous.installed,[balanced]:{installedAt:nowIso(),simulated:true}},
-        ...(old.includes(previous.loaded)?{loaded:balanced}:{}),...(old.includes(previous.current)?{current:balanced}: {})});
+      const balanced=(VARIANTS.find(v=>v.quant==='Q4_K_M') ?? VARIANTS[0])?.id;
+      if (balanced) {
+        update({installed:{...(previous.installed ?? {}),[balanced]:{installedAt:nowIso(),simulated:true}},
+          ...(old.includes(previous.loaded)?{loaded:balanced}:{}),...(old.includes(previous.current)?{current:balanced}: {})});
+      }
     }
   }
 
@@ -183,8 +196,11 @@ export function remove(id) {
   cancel(id);
   try {
     const file = pathFor(v);
-    // Existing folders may contain unrelated weights. Delete only this variant's file.
-    if (existsSync(file)) rmSync(file, { force: true });
+    const modelsRoot = resolve(MODELS_DIR);
+    // Existing folders may contain unrelated weights. Delete only this variant's file inside MODELS_DIR.
+    if (typeof file === 'string' && file && !file.includes('\0') && resolve(file).startsWith(modelsRoot + sep) && existsSync(file)) {
+      rmSync(file, { force: true });
+    }
   } catch (err) {
     hubRef?.send('log', { level: 'warn', message: `Could not delete ${v.family} ${v.quant}: ${err.message}`, at: nowIso() });
     throw new Error(`Could not delete model files: ${err.message}`);
@@ -205,20 +221,22 @@ export function remove(id) {
 /* -------------------------------------------------------------------- load --- */
 
 export async function load(id, hooks = {}) {
+  const safeHooks = hooks && typeof hooks === 'object' ? hooks : {};
   const v = variant(id);
   if (!v) throw new Error(`Unknown model ${id}`);
   if (!isOnDisk(id)) throw new Error(`${v.label} is not downloaded yet`);
 
   const s = getStore();
-  const port = Number(s.expert?.['server.port'] ?? 8080);
-  const hardware = hooks.hardware;
-  const config = hooks.config;
+  const rawPort = Number(s.expert?.['server.port'] ?? 8080);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 8080;
+  const hardware = safeHooks.hardware;
+  const config = safeHooks.config;
 
-  if (!REAL) return simulateLoad(v, hooks);
+  if (!REAL) return simulateLoad(v, safeHooks);
 
   runtime.set(id, { state: 'loading', progress: { pct: 10, mbps: 0, etaSec: 0, stage: 'Starting engine' } });
   emit();
-  await hooks.onPhase?.('loading', id);
+  await safeHooks.onPhase?.('loading', id);
 
   try {
     await supervisor.restart({
@@ -238,18 +256,19 @@ export async function load(id, hooks = {}) {
   update({ loaded: id, current: id });
   runtime.set(id, { state: 'loaded' });
   emit();
-  await hooks.onPhase?.('ready', id);
+  await safeHooks.onPhase?.('ready', id);
 
   return library();
 }
 
 export async function unload(hooks = {}) {
+  const safeHooks = hooks && typeof hooks === 'object' ? hooks : {};
   if (!REAL) {
     update({ loaded: null });
     const s = getStore();
     if (s.current && runtime.has(s.current)) runtime.set(s.current, { state: 'installed' });
     emit();
-    await hooks.onPhase?.('idle', null);
+    await safeHooks.onPhase?.('idle', null);
     return library();
   }
   await supervisor.stop();
@@ -257,7 +276,7 @@ export async function unload(hooks = {}) {
   const s = getStore();
   if (s.current && runtime.has(s.current)) runtime.set(s.current, { state: 'installed' });
   emit();
-  await hooks.onPhase?.('idle', null);
+  await safeHooks.onPhase?.('idle', null);
   return library();
 }
 
@@ -266,18 +285,25 @@ export async function unload(hooks = {}) {
 function simulateInstall(v) {
   const totalSec = 10; // Preview timing is independent of fictional file sizes.
   const startedAt = Date.now();
+  const ac = new AbortController();
+  downloads.set(v.id, ac);
   runtime.set(v.id, {
     state: 'downloading',
     progress: { pct: 0, mbps: 140, etaSec: totalSec, stage: `Fetching ${v.source.file}` },
   });
   emit();
 
+  const finish = () => {
+    clearInterval(tick);
+    if (downloads.get(v.id) === ac) downloads.delete(v.id);
+  };
+
   const tick = setInterval(() => {
     const elapsed = (Date.now() - startedAt) / 1000;
     const pct = Math.min(100, (elapsed / totalSec) * 100);
     const entry = runtime.get(v.id);
-    if (!entry || entry.state !== 'downloading') {
-      clearInterval(tick);
+    if (ac.signal.aborted || !entry || entry.state !== 'downloading') {
+      finish();
       return;
     }
     runtime.set(v.id, {
@@ -292,7 +318,7 @@ function simulateInstall(v) {
     emit();
 
     if (pct >= 100) {
-      clearInterval(tick);
+      finish();
       const s = getStore();
       update({
         installed: { ...(s.installed ?? {}), [v.id]: { installedAt: nowIso(), simulated: true } },
@@ -303,6 +329,12 @@ function simulateInstall(v) {
       emit();
     }
   }, 280);
+  tick.unref?.();
+  ac.signal.addEventListener('abort', () => {
+    finish();
+    runtime.set(v.id, { state: 'available' });
+    emit();
+  }, { once: true });
 
   hubRef?.send('log', { level: 'info', message: `Downloading ${v.label} (simulated)`, at: nowIso() });
   return library();
@@ -311,10 +343,10 @@ function simulateInstall(v) {
 async function simulateLoad(v, hooks) {
   runtime.set(v.id, { state: 'loading', progress: { pct: 12, mbps: 0, etaSec: 3, stage: 'Mapping weights into memory' } });
   emit();
-  await hooks.onPhase?.('loading', v.id);
+  await hooks?.onPhase?.('loading', v.id);
 
   for (const pct of [38, 64, 86, 100]) {
-    await new Promise((r) => setTimeout(r, 420));
+    await new Promise((r) => { const t = setTimeout(r, 420); t.unref?.(); });
     runtime.set(v.id, {
       state: 'loading',
       progress: { pct, mbps: 0, etaSec: Math.max(0, (100 - pct) / 30), stage: pct < 70 ? 'Mapping weights into memory' : 'Warming expert cache' },

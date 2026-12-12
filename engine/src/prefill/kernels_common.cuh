@@ -6,6 +6,11 @@ constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // routed ex
 constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;   // the routed (and shared) expert width: 640 for Flash-Next
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads, HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
 
+#if defined(__HIPCC__)
+constexpr int kGfx1101CUs = 60;
+constexpr int kGfx1101WaveSize = 32;
+#endif
+
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
@@ -132,14 +137,28 @@ __device__ __forceinline__ uint16_t act16(float f) { return g_act_f16 ? hf_sat(f
 __device__ __forceinline__ uint16_t act16(float f) { return bf(f); }
 #endif
 // block-wide sum for blockDim.x <= 1024, result broadcast
-__device__ float block_sum(float v, float* sh) {
+__device__ __forceinline__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     v = warp_sum(v);
     if (lane == 0) sh[w] = v;
     __syncthreads();
     const int nw = (blockDim.x + 31) >> 5;
     float t = (threadIdx.x < nw) ? sh[threadIdx.x] : 0.0f;
-    if (w == 0) t = warp_sum(t);
+    if (w == 0) {
+#if STRATA_PF_DPP_WAVE32
+        // On gfx1101 Wave32 with <= 256 threads (nw <= 8), only 3 single-cycle DPP steps are needed
+        // instead of 5 (skips permlanex16 and row_xmask 8 with identical reduction order).
+        if (nw <= 8) {
+            t += warp_xor_f32<4>(t);
+            t += warp_xor_f32<2>(t);
+            t += warp_xor_f32<1>(t);
+        } else {
+            t = warp_sum(t);
+        }
+#else
+        t = warp_sum(t);
+#endif
+    }
     if (threadIdx.x == 0) sh[0] = t;
     __syncthreads();
     return sh[0];
@@ -153,4 +172,3 @@ void check(const char* what) {
     }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
-

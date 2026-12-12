@@ -15,6 +15,16 @@ constexpr int kBlockThreads = 256;
 constexpr int kNumWarps = kBlockThreads / 32;
 static_assert(kBlockThreads == 256 && kNumWarps == 8, "alesha_v3_loop_kernels assumes 256 threads (8 Wave32 warps)");
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "alesha_v3_loop_kernels requires gfx1101 Wave32");
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ bool alesha_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 #else
@@ -54,6 +64,72 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     return smem[kNumWarps];
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Fused 2-channel WGP-safe block reduction (2 __syncthreads() instead of 4).
+__device__ __forceinline__ void block_reduce_sum2(float v0, float v1,
+                                                  float (&smem)[2][kNumWarps + 1],
+                                                  float& out0, float& out1) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    v0 = alesha_warp_sum_f32(v0);
+    v1 = alesha_warp_sum_f32(v1);
+    if (lane == 0) {
+        smem[0][warp] = v0;
+        smem[1][warp] = v1;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float w0 = lane < kNumWarps ? smem[0][lane] : 0.0f;
+        float w1 = lane < kNumWarps ? smem[1][lane] : 0.0f;
+        w0 = alesha_warp_sum_f32(w0);
+        w1 = alesha_warp_sum_f32(w1);
+        if (lane == 0) {
+            smem[0][kNumWarps] = w0;
+            smem[1][kNumWarps] = w1;
+        }
+    }
+    __syncthreads();
+    out0 = smem[0][kNumWarps];
+    out1 = smem[1][kNumWarps];
+}
+
+// Fused 3-channel WGP-safe block reduction (2 __syncthreads() instead of 6).
+__device__ __forceinline__ void block_reduce_sum3(float v0, float v1, float v2,
+                                                  float (&smem)[3][kNumWarps + 1],
+                                                  float& out0, float& out1, float& out2) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    v0 = alesha_warp_sum_f32(v0);
+    v1 = alesha_warp_sum_f32(v1);
+    v2 = alesha_warp_sum_f32(v2);
+    if (lane == 0) {
+        smem[0][warp] = v0;
+        smem[1][warp] = v1;
+        smem[2][warp] = v2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float w0 = lane < kNumWarps ? smem[0][lane] : 0.0f;
+        float w1 = lane < kNumWarps ? smem[1][lane] : 0.0f;
+        float w2 = lane < kNumWarps ? smem[2][lane] : 0.0f;
+        w0 = alesha_warp_sum_f32(w0);
+        w1 = alesha_warp_sum_f32(w1);
+        w2 = alesha_warp_sum_f32(w2);
+        if (lane == 0) {
+            smem[0][kNumWarps] = w0;
+            smem[1][kNumWarps] = w1;
+            smem[2][kNumWarps] = w2;
+        }
+    }
+    __syncthreads();
+    out0 = smem[0][kNumWarps];
+    out1 = smem[1][kNumWarps];
+    out2 = smem[2][kNumWarps];
+}
+#endif
+
 // 1. Per-stream GroupedRMSNorm: grid=(4), block=(256)
 __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_gnorm(const float* __restrict__ x,
                                const float* __restrict__ weight,
@@ -65,6 +141,32 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_gnorm(const float* 
     const int base = h * kHiddenDim;
 
     float ss = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((kHiddenDim & 3) == 0 && alesha_aligned16(x + base) && alesha_aligned16(weight + base) && alesha_aligned16(out + base)) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        constexpr int kVecDim = kHiddenDim / 4;
+#pragma unroll
+        for (int d = tid; d < kVecDim; d += kBlockThreads) {
+            const float4 v = x4[d];
+            ss = __fmaf_rn(v.x, v.x, ss);
+            ss = __fmaf_rn(v.y, v.y, ss);
+            ss = __fmaf_rn(v.z, v.z, ss);
+            ss = __fmaf_rn(v.w, v.w, ss);
+        }
+        const float sum_sq = block_reduce_sum(ss, smem);
+        const float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(kHiddenDim)) + eps);
+        const float4* w4 = reinterpret_cast<const float4*>(weight + base);
+        float4* o4 = reinterpret_cast<float4*>(out + base);
+#pragma unroll
+        for (int d = tid; d < kVecDim; d += kBlockThreads) {
+            const float4 v = x4[d];
+            const float4 w = w4[d];
+            o4[d] = make_float4((v.x * inv_rms) * w.x, (v.y * inv_rms) * w.y,
+                                (v.z * inv_rms) * w.z, (v.w * inv_rms) * w.w);
+        }
+        return;
+    }
+#endif
     for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
         const float v = x[base + d];
         ss = __fmaf_rn(v, v, ss);
@@ -89,8 +191,25 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_a(const float*
     const float* row = w_a + static_cast<size_t>(r) * static_cast<size_t>(in_dim);
 
     float acc = 0.0f;
-    for (int i = tid; i < in_dim; i += kBlockThreads) {
-        acc = __fmaf_rn(in[i], row[i], acc);
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((in_dim & 3) == 0 && alesha_aligned16(in) && alesha_aligned16(row)) {
+        const float4* in4 = reinterpret_cast<const float4*>(in);
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int n4 = in_dim >> 2;
+        for (int i = tid; i < n4; i += kBlockThreads) {
+            const float4 a = in4[i];
+            const float4 b = row4[i];
+            acc = __fmaf_rn(a.x, b.x, acc);
+            acc = __fmaf_rn(a.y, b.y, acc);
+            acc = __fmaf_rn(a.z, b.z, acc);
+            acc = __fmaf_rn(a.w, b.w, acc);
+        }
+    } else
+#endif
+    {
+        for (int i = tid; i < in_dim; i += kBlockThreads) {
+            acc = __fmaf_rn(in[i], row[i], acc);
+        }
     }
     const float sum = block_reduce_sum(acc, smem);
     if (tid == 0) h_mid[r] = sum;
@@ -101,7 +220,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_a(const float*
 __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_b(const float* __restrict__ h_mid,
                                 const float* __restrict__ w_b,
                                 float* __restrict__ delta) {
-    __shared__ float s_mid[kRank];
+    __shared__ alignas(16) float s_mid[kRank];
     const int tid = threadIdx.x;
     if (tid < kRank) s_mid[tid] = h_mid[tid];
     __syncthreads();
@@ -110,9 +229,26 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_b(const float*
     if (i >= kStateDim) return;
     const float* row = w_b + static_cast<size_t>(i) * static_cast<size_t>(kRank);
     float acc = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+    if ((kRank & 3) == 0 && alesha_aligned16(row)) {
+        const float4* m4 = reinterpret_cast<const float4*>(s_mid);
+        const float4* r4 = reinterpret_cast<const float4*>(row);
 #pragma unroll 4
-    for (int r = 0; r < kRank; ++r) {
-        acc = __fmaf_rn(s_mid[r], row[r], acc);
+        for (int r = 0; r < kRank / 4; ++r) {
+            const float4 m = m4[r];
+            const float4 w = r4[r];
+            acc = __fmaf_rn(m.x, w.x, acc);
+            acc = __fmaf_rn(m.y, w.y, acc);
+            acc = __fmaf_rn(m.z, w.z, acc);
+            acc = __fmaf_rn(m.w, w.w, acc);
+        }
+    } else
+#endif
+    {
+#pragma unroll 4
+        for (int r = 0; r < kRank; ++r) {
+            acc = __fmaf_rn(s_mid[r], row[r], acc);
+        }
     }
     delta[i] = acc;
 }
@@ -131,29 +267,99 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const
                                        int s_hat_rms_match,
                                        int delta_rms_match,
                                        float eps) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ float smem3[3][kNumWarps + 1];
+#else
     __shared__ float smem[kNumWarps + 1];
+#endif
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
 
     float sa = 0.0f, sns = 0.0f, sd = 0.0f;
-    for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
-        const int i = base + d;
-        const float va = a[i];
-        const float vs = n_s[i];
-        const float vd = delta[i];
-        sa  = __fmaf_rn(va, va, sa);
-        sns = __fmaf_rn(vs, vs, sns);
-        sd  = __fmaf_rn(vd, vd, sd);
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool vec4 = (kHiddenDim & 3) == 0 && alesha_aligned16(a + base) && alesha_aligned16(n_s + base) &&
+                      alesha_aligned16(delta + base) && alesha_aligned16(g_state_base + base) &&
+                      alesha_aligned16(g_state_pass_row + base) && alesha_aligned16(g_state_rem_row + base) &&
+                      alesha_aligned16(g_mix_base + base) && alesha_aligned16(g_mix_pass_row + base) &&
+                      alesha_aligned16(g_mix_rem_row + base) && alesha_aligned16(out + base);
+    if (vec4) {
+        const float4* a4  = reinterpret_cast<const float4*>(a + base);
+        const float4* ns4 = reinterpret_cast<const float4*>(n_s + base);
+        const float4* d4  = reinterpret_cast<const float4*>(delta + base);
+        constexpr int kVecDim = kHiddenDim / 4;
+#pragma unroll
+        for (int d = tid; d < kVecDim; d += kBlockThreads) {
+            const float4 va = a4[d];
+            const float4 vs = ns4[d];
+            sa  = __fmaf_rn(va.x, va.x, __fmaf_rn(va.y, va.y, __fmaf_rn(va.z, va.z, __fmaf_rn(va.w, va.w, sa))));
+            sns = __fmaf_rn(vs.x, vs.x, __fmaf_rn(vs.y, vs.y, __fmaf_rn(vs.z, vs.z, __fmaf_rn(vs.w, vs.w, sns))));
+            if (delta_rms_match) {
+                const float4 vd = d4[d];
+                sd = __fmaf_rn(vd.x, vd.x, __fmaf_rn(vd.y, vd.y, __fmaf_rn(vd.z, vd.z, __fmaf_rn(vd.w, vd.w, sd))));
+            }
+        }
+    } else
+#endif
+    {
+        for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
+            const int i = base + d;
+            const float va = a[i];
+            const float vs = n_s[i];
+            const float vd = delta[i];
+            sa  = __fmaf_rn(va, va, sa);
+            sns = __fmaf_rn(vs, vs, sns);
+            sd  = __fmaf_rn(vd, vd, sd);
+        }
     }
     const float inv_d = 1.0f / static_cast<float>(kHiddenDim);
+#if defined(__HIP_PLATFORM_AMD__)
+    float sum_a = 0.0f, sum_ns = 0.0f, sum_d = 0.0f;
+    block_reduce_sum3(sa, sns, sd, smem3, sum_a, sum_ns, sum_d);
+    const float rms_a     = sqrtf(sum_a  * inv_d + eps);
+    const float rms_ns    = sqrtf(sum_ns * inv_d + eps);
+    const float rms_delta = delta_rms_match ? sqrtf(sum_d * inv_d + eps) : 1.0f;
+#else
     const float rms_a     = sqrtf(block_reduce_sum(sa,  smem) * inv_d + eps);
     const float rms_ns    = sqrtf(block_reduce_sum(sns, smem) * inv_d + eps);
     const float rms_delta = delta_rms_match ? sqrtf(block_reduce_sum(sd, smem) * inv_d + eps) : 1.0f;
+#endif
 
     const float s_scale = s_hat_rms_match ? (rms_a / rms_ns) : rms_a;
     const float d_scale = delta_rms_match ? (rms_a / rms_delta) : 1.0f;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (vec4) {
+        const float4* a4   = reinterpret_cast<const float4*>(a + base);
+        const float4* ns4  = reinterpret_cast<const float4*>(n_s + base);
+        const float4* d4   = reinterpret_cast<const float4*>(delta + base);
+        const float4* gsb4 = reinterpret_cast<const float4*>(g_state_base + base);
+        const float4* gsp4 = reinterpret_cast<const float4*>(g_state_pass_row + base);
+        const float4* gsr4 = reinterpret_cast<const float4*>(g_state_rem_row + base);
+        const float4* gmb4 = reinterpret_cast<const float4*>(g_mix_base + base);
+        const float4* gmp4 = reinterpret_cast<const float4*>(g_mix_pass_row + base);
+        const float4* gmr4 = reinterpret_cast<const float4*>(g_mix_rem_row + base);
+        float4* o4         = reinterpret_cast<float4*>(out + base);
+        constexpr int kVecDim = kHiddenDim / 4;
+        auto combine_elem = [&](float av, float nsv, float dv, float gs, float gm) -> float {
+            const float s_hat = nsv * s_scale;
+            const float mixed = av + tanhf(gs) * (s_hat - av);
+            return delta_rms_match ? (mixed + tanhf(gm) * (dv * d_scale)) : (mixed + gm * dv);
+        };
+#pragma unroll
+        for (int d = tid; d < kVecDim; d += kBlockThreads) {
+            const float4 av  = a4[d], nsv = ns4[d], dv = d4[d];
+            const float4 gsb = gsb4[d], gsp = gsp4[d], gsr = gsr4[d];
+            const float4 gmb = gmb4[d], gmp = gmp4[d], gmr = gmr4[d];
+            o4[d] = make_float4(
+                combine_elem(av.x, nsv.x, dv.x, gsb.x + gsp.x + gsr.x, gmb.x + gmp.x + gmr.x),
+                combine_elem(av.y, nsv.y, dv.y, gsb.y + gsp.y + gsr.y, gmb.y + gmp.y + gmr.y),
+                combine_elem(av.z, nsv.z, dv.z, gsb.z + gsp.z + gsr.z, gmb.z + gmp.z + gmr.z),
+                combine_elem(av.w, nsv.w, dv.w, gsb.w + gsp.w + gsr.w, gmb.w + gmp.w + gmr.w));
+        }
+        return;
+    }
+#endif
     for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
         const int i = base + d;
         const float s_hat = n_s[i] * s_scale;
@@ -180,27 +386,91 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const
                                        float* __restrict__ out,
                                        int delta_rms_match,
                                        float eps) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ float smem2[2][kNumWarps + 1];
+#else
     __shared__ float smem[kNumWarps + 1];
+#endif
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
     const int base = h * kHiddenDim;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    const bool vec4 = (kHiddenDim & 3) == 0 && alesha_aligned16(x + base) && alesha_aligned16(delta + base) &&
+                      alesha_aligned16(dk_base + base) && alesha_aligned16(dk_pass_row + base) &&
+                      alesha_aligned16(dk_rem_row + base) && alesha_aligned16(gm_base + base) &&
+                      alesha_aligned16(gm_pass_row + base) && alesha_aligned16(gm_rem_row + base) &&
+                      alesha_aligned16(out + base);
+#endif
     float d_scale = 1.0f;
     if (delta_rms_match) {
         float sx = 0.0f, sd = 0.0f;
-        for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
-            const int i = base + d;
-            const float vx = x[i];
-            const float vd = delta[i];
-            sx = __fmaf_rn(vx, vx, sx);
-            sd = __fmaf_rn(vd, vd, sd);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (vec4) {
+            const float4* x4 = reinterpret_cast<const float4*>(x + base);
+            const float4* d4 = reinterpret_cast<const float4*>(delta + base);
+            constexpr int kVecDim = kHiddenDim / 4;
+#pragma unroll
+            for (int d = tid; d < kVecDim; d += kBlockThreads) {
+                const float4 vx = x4[d];
+                const float4 vd = d4[d];
+                sx = __fmaf_rn(vx.x, vx.x, __fmaf_rn(vx.y, vx.y, __fmaf_rn(vx.z, vx.z, __fmaf_rn(vx.w, vx.w, sx))));
+                sd = __fmaf_rn(vd.x, vd.x, __fmaf_rn(vd.y, vd.y, __fmaf_rn(vd.z, vd.z, __fmaf_rn(vd.w, vd.w, sd))));
+            }
+        } else
+#endif
+        {
+            for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
+                const int i = base + d;
+                const float vx = x[i];
+                const float vd = delta[i];
+                sx = __fmaf_rn(vx, vx, sx);
+                sd = __fmaf_rn(vd, vd, sd);
+            }
         }
         const float inv_d = 1.0f / static_cast<float>(kHiddenDim);
+#if defined(__HIP_PLATFORM_AMD__)
+        float sum_x = 0.0f, sum_d = 0.0f;
+        block_reduce_sum2(sx, sd, smem2, sum_x, sum_d);
+        const float rms_x     = sqrtf(sum_x * inv_d + eps);
+        const float rms_delta = sqrtf(sum_d * inv_d + eps);
+#else
         const float rms_x     = sqrtf(block_reduce_sum(sx, smem) * inv_d + eps);
         const float rms_delta = sqrtf(block_reduce_sum(sd, smem) * inv_d + eps);
+#endif
         d_scale = rms_x / rms_delta;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    if (vec4) {
+        const float4* x4   = reinterpret_cast<const float4*>(x + base);
+        const float4* d4   = reinterpret_cast<const float4*>(delta + base);
+        const float4* dkb4 = reinterpret_cast<const float4*>(dk_base + base);
+        const float4* dkp4 = reinterpret_cast<const float4*>(dk_pass_row + base);
+        const float4* dkr4 = reinterpret_cast<const float4*>(dk_rem_row + base);
+        const float4* gmb4 = reinterpret_cast<const float4*>(gm_base + base);
+        const float4* gmp4 = reinterpret_cast<const float4*>(gm_pass_row + base);
+        const float4* gmr4 = reinterpret_cast<const float4*>(gm_rem_row + base);
+        float4* o4         = reinterpret_cast<float4*>(out + base);
+        constexpr int kVecDim = kHiddenDim / 4;
+        auto mix_elem = [&](float xv, float dv, float dk, float gm) -> float {
+            return delta_rms_match ? ((1.0f + tanhf(dk)) * xv + tanhf(gm) * (dv * d_scale))
+                                   : ((1.0f + dk) * xv + gm * dv);
+        };
+#pragma unroll
+        for (int d = tid; d < kVecDim; d += kBlockThreads) {
+            const float4 xv  = x4[d], dv = d4[d];
+            const float4 dkb = dkb4[d], dkp = dkp4[d], dkr = dkr4[d];
+            const float4 gmb = gmb4[d], gmp = gmp4[d], gmr = gmr4[d];
+            o4[d] = make_float4(
+                mix_elem(xv.x, dv.x, dkb.x + dkp.x + dkr.x, gmb.x + gmp.x + gmr.x),
+                mix_elem(xv.y, dv.y, dkb.y + dkp.y + dkr.y, gmb.y + gmp.y + gmr.y),
+                mix_elem(xv.z, dv.z, dkb.z + dkp.z + dkr.z, gmb.z + gmp.z + gmr.z),
+                mix_elem(xv.w, dv.w, dkb.w + dkp.w + dkr.w, gmb.w + gmp.w + gmr.w));
+        }
+        return;
+    }
+#endif
     for (int d = tid; d < kHiddenDim; d += kBlockThreads) {
         const int i = base + d;
         const float dk = dk_base[i] + dk_pass_row[i] + dk_rem_row[i];

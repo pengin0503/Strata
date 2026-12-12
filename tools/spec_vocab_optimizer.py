@@ -28,8 +28,10 @@ from dataclasses import dataclass
 from enum import Enum
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import tempfile
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 # ---------------------------------------------------------------------------
@@ -375,9 +377,15 @@ def analytic_zipf_coverage(
     # Monotonic concave Zipfian CDF: 1 - ((V + c)^-(s) - (N + c)^-(s)) / ((1 + c)^-(s) - (N + c)^-(s))
     s = alpha - 1.0
     c = 12.0
+    if full_vocab_size <= 1:
+        return 1.0
     num = (float(draft_vocab_size) + c) ** (-s) - (float(full_vocab_size) + c) ** (-s)
     den = (1.0 + c) ** (-s) - (float(full_vocab_size) + c) ** (-s)
+    if not math.isfinite(den) or den == 0.0:
+        return 1.0
     cov = 1.0 - (num / den)
+    if not math.isfinite(cov):
+        return 0.0
     return min(max(cov, 0.0), 1.0)
 
 
@@ -390,7 +398,10 @@ def expected_accepted_length(
     """Compute E[L(k, V)] = 1 + sum_{i=1..k} prod_{j=1..i} (p_j * cov(V))."""
     if k <= 0:
         return 1.0
-    cov = min(max(float(vocab_coverage), 0.0), 1.0)
+    raw_cov = float(vocab_coverage)
+    if not math.isfinite(raw_cov):
+        raise ValueError(f"vocab_coverage must be finite, got {vocab_coverage}")
+    cov = min(max(raw_cov, 0.0), 1.0)
     exp_len = 1.0
     surv = 1.0
     for idx in range(min(int(k), len(base_accept_probs))):
@@ -553,8 +564,10 @@ class VerificationCostOptimizer:
         """Globally optimize (draft_vocab_size, k) under the strict < 64 MiB MALL constraint."""
         if len(bucket_weights) != CURVEK_CTX_BUCKETS:
             raise ValueError(f"bucket_weights must have length {CURVEK_CTX_BUCKETS}")
+        if any(not math.isfinite(w) or w < 0.0 for w in bucket_weights):
+            raise ValueError("bucket_weights must be finite and >= 0")
         b_sum = sum(bucket_weights)
-        if b_sum <= 0.0:
+        if not math.isfinite(b_sum) or b_sum <= 0.0:
             raise ValueError("bucket_weights must sum to > 0")
         b_norm = [float(w) / b_sum for w in bucket_weights]
 
@@ -964,7 +977,20 @@ class SpecVocabDomainAllocator:
             raise ValueError("Refusing to write draft_vocab.bin that exceeds 64 MiB MALL cap")
         path.parent.mkdir(parents=True, exist_ok=True)
         blob = struct.pack(f"<{len(ids)}I", *ids)
-        path.write_bytes(blob)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return len(blob)
 
 
@@ -1227,7 +1253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         g = report["global_optimization"]
         a = report["specvocab_domain_allocation"]
@@ -1243,7 +1269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"LCR={a['domain_coverages']['long_context_reasoning']:.4f} | "
             f"Cov/MiB={a['coverage_per_mib']:.5f}"
         )
-        print("CurveK k ceilings:", json.dumps(report["curvek_k_ceilings"]["k_ceilings"]))
+        print("CurveK k ceilings:", json.dumps(report["curvek_k_ceilings"]["k_ceilings"], ensure_ascii=False, allow_nan=False))
     return 0
 
 
