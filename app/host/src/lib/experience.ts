@@ -117,8 +117,8 @@ export function estimate(v: ModelVariant | undefined, hw: Hardware | null, confi
     return result;
 }
 export const FIT_TEXT = { comfortable: 'Comfortable fit · estimated', tight: 'Memory may be tight', 'too-large': 'Exceeds memory budget', unknown: 'Fit unknown', unsupported: 'Context not supported' };
-export function speedText(range: Range | null) { return range ? `${Math.round(range.low).toLocaleString(localeTag())}–${Math.round(range.high).toLocaleString(localeTag())}` : 'Not estimated'; }
-export function durationText(tokens: number, range: Range | null) { return range ? `${(tokens / range.high).toFixed(1)}–${(tokens / range.low).toFixed(1)} s` : 'Not estimated'; }
+export function speedText(range: Range | null) { return range && Number.isFinite(range.low) && Number.isFinite(range.high) ? `${Math.round(range.low).toLocaleString(localeTag())}–${Math.round(range.high).toLocaleString(localeTag())}` : 'Not estimated'; }
+export function durationText(tokens: number, range: Range | null) { return range && Number.isFinite(tokens) && tokens >= 0 && Number.isFinite(range.low) && Number.isFinite(range.high) && range.low > 0 && range.high > 0 ? `${(tokens / range.high).toFixed(1)}–${(tokens / range.low).toFixed(1)} s` : 'Not estimated'; }
 export function sourceText(e: Experience) { return e.source === 'demo' ? 'Illustrative estimate' : e.source === 'estimated' ? 'Estimated' : e.source === 'measured' ? 'Measured' : 'Unavailable'; }
 export interface Recommendation {
     unavailableReason?: 'hardware' | 'fit';

@@ -1,6 +1,6 @@
 import { tr } from '../lib/i18n';
 /** Quiet skill rows; all editing lives in one focused dialog. */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Btn, Dialog, Empty, Icon, IconBtn, Select, ErrorNotice } from '../components/ui';
 import { Screen } from '../components/layout';
 import { api } from '../lib/client';
@@ -8,8 +8,8 @@ import { pageIsOnThisComputer, postWithFolderFallback } from '../lib/folder-pick
 import { deleteSkill, editSkill, loadSkills, toggleSkill, useStore } from '../lib/store';
 import type { Skill } from '../lib/types';
 export function SkillsScreen() {
-    const skills = useStore(s => s.skills);
-    const workspaces = useStore(s => s.workspaces);
+    const skills = useStore(s => s.skills) ?? [];
+    const workspaces = useStore(s => s.workspaces) ?? [];
     const workspace = useStore(s => s.activeWorkspace);
     const [query, setQuery] = useState('');
     const [pending, setPending] = useState<string | null>(null);
@@ -18,18 +18,30 @@ export function SkillsScreen() {
     const [editing, setEditing] = useState<Skill | null>(null);
     const [confirmDelete, setConfirmDelete] = useState<Skill | null>(null);
     const [triggers, setTriggers] = useState('');
-    const visible = skills.filter(s => `${s.source === 'bundled' ? tr(s.name) : s.name} ${s.source === 'bundled' ? tr(s.description) : s.description} ${s.triggers.join(' ')}`.toLowerCase().includes(query.toLowerCase()));
+    const mountedRef = useRef(true);
+    const pendingRef = useRef(false);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
+    const visible = skills.filter(s => `${s.source === 'bundled' ? tr(s.name) : s.name} ${s.source === 'bundled' ? tr(s.description) : s.description} ${(s.triggers ?? []).join(' ')}`.toLowerCase().includes(query.toLowerCase()));
     async function action(id: string, fn: () => Promise<void>) {
-        setPending(id);
+        if (pendingRef.current)
+            return;
+        pendingRef.current = true;
+        setPending(id || '__new__');
         setError('');
         try {
             await fn();
         }
         catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
+            if (mountedRef.current)
+                setError(e instanceof Error ? e.message : String(e));
         }
         finally {
-            setPending(null);
+            pendingRef.current = false;
+            if (mountedRef.current)
+                setPending(null);
         }
     }
     async function add() {
@@ -43,14 +55,14 @@ export function SkillsScreen() {
             cancelled?: boolean;
             added?: string;
         };
-        if (!result.cancelled)
+        if (!result?.cancelled)
             await loadSkills();
     }
     /** A skill written here: a name, what it is for, and the instructions. Saved as a folder the assistant reads; it is there for the next message. */
     function openNew() { setTab('details'); setEditing({ id: '', name: '', description: '', body: '', triggers: [], enabled: true, source: 'created', onlyIn: null, sizeKb: 0, useCount: 0, lastUsedAt: null } as unknown as Skill); setTriggers(''); setError(''); }
-    function openEditor(skill: Skill) { setTab('details'); setEditing({ ...skill }); setTriggers(skill.triggers.join(', ')); setError(''); }
+    function openEditor(skill: Skill) { setTab('details'); setEditing({ ...skill }); setTriggers((skill.triggers ?? []).join(', ')); setError(''); }
     function closeEditor() {
-        if (!pending) {
+        if (!pending && !pendingRef.current) {
             setEditing(null);
             setError('');
         }
@@ -58,21 +70,27 @@ export function SkillsScreen() {
     async function save() {
         if (!editing)
             return;
+        const name = (editing.name ?? '').trim();
+        const description = (editing.description ?? '').trim();
+        const body = editing.body ?? '';
+        const parsedTriggers = triggers.split(',').map(t => t.trim()).filter(Boolean);
         if (!editing.id) {
             await api.post('/api/skills', {
-                name: editing.name.trim(),
-                description: editing.description.trim(),
-                body: editing.body ?? '',
+                name,
+                description,
+                body,
                 enabled: editing.enabled,
-                triggers: triggers.split(',').map(t => t.trim()).filter(Boolean),
+                triggers: parsedTriggers,
                 onlyIn: editing.onlyIn ?? null,
             });
             await loadSkills();
-            setEditing(null);
+            if (mountedRef.current)
+                setEditing(null);
             return;
         }
-        await editSkill(editing.id, { name: editing.name.trim(), description: editing.description.trim(), body: editing.body, triggers: triggers.split(',').map(t => t.trim()).filter(Boolean), enabled: editing.enabled, onlyIn: editing.onlyIn ?? null });
-        setEditing(null);
+        await editSkill(editing.id, { name, description, body, triggers: parsedTriggers, enabled: editing.enabled, onlyIn: editing.onlyIn ?? null });
+        if (mountedRef.current)
+            setEditing(null);
     }
     return <Screen title={tr("Skills")} titleDetail={tr("Manage your skills library")} actions={<><Btn icon="plus" variant="primary" disabled={!!pending} onClick={openNew}>{tr("New skill")}</Btn><Btn icon="folder-plus" disabled={!!pending} onClick={() => void action('add', add)}>{tr("Add skill")}</Btn><input className="st-input skills-header-search" type="search" aria-label={tr("Search skills")} placeholder={tr("Search skills…")} value={query} onChange={e => setQuery(e.target.value)}/><IconBtn name="refresh" title={tr("Refresh skills")} disabled={!!pending} onClick={() => void action('refresh', loadSkills)}/></>}>
     <div className="skills-page">{tr(error && !editing ? <ErrorNotice message={error} action={tr("Retry")} onRetry={() => void action('refresh', loadSkills)} onDismiss={() => setError('')}/> : null)}
@@ -80,11 +98,13 @@ export function SkillsScreen() {
       {tr(!visible.length ? <Empty icon="skills" title={tr(skills.length ? 'No matching skills' : 'No skills yet')} body={skills.length ? 'Try another search.' : 'Write a new skill or add a folder containing SKILL.md.'} action={tr(skills.length ? <Btn onClick={() => setQuery('')}>{tr('Clear search')}</Btn> : <><Btn variant="primary" onClick={openNew}>{tr('New skill')}</Btn><Btn onClick={() => void action('add', add)}>{tr('Add skill')}</Btn></>)}/> : null)}
       
     </div>
-    <Dialog open={!!confirmDelete} compact title={tr("Delete skill?")} onClose={() => { if (!pending) setConfirmDelete(null); }} actions={<><Btn disabled={!!pending} onClick={() => setConfirmDelete(null)}>{tr("Cancel")}</Btn><Btn variant="danger" disabled={!!pending} onClick={() => { if (!confirmDelete) return; const target = confirmDelete; void action(target.id, async () => { await deleteSkill(target.id); setConfirmDelete(null); }); }}>{tr(pending === confirmDelete?.id ? 'Deleting…' : 'Delete skill')}</Btn></>}>
+    <Dialog open={!!confirmDelete} compact title={tr("Delete skill?")} onClose={() => { if (!pending && !pendingRef.current) setConfirmDelete(null); }} actions={<><Btn disabled={!!pending} onClick={() => setConfirmDelete(null)}>{tr("Cancel")}</Btn><Btn variant="danger" disabled={!!pending} onClick={() => { if (!confirmDelete) return; const target = confirmDelete; void action(target.id, async () => { await deleteSkill(target.id); if (mountedRef.current) setConfirmDelete(null); }); }}>{tr(pending === confirmDelete?.id ? 'Deleting…' : 'Delete skill')}</Btn></>}>
       <p>{confirmDelete?.source === 'bundled' ? tr('Remove "{0}" from your library?', [tr(confirmDelete.name)]) : tr('Remove "{0}" from your library? A backup copy is kept in skills-removed.', [confirmDelete?.name ?? ''])}</p>
     </Dialog>
-    <Dialog open={!!editing} title={tr(editing && !editing.id ? 'New skill' : 'Edit skill')} onClose={closeEditor} actions={<>{editing && (!editing.name.trim() || !editing.body?.trim()) ? <span className="xs muted" style={{ marginRight: 'auto' }}>{tr("Add a name and instructions to save.")}</span> : null}<Btn disabled={!!pending} onClick={closeEditor}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!pending || !editing?.name.trim() || !editing?.body?.trim()} onClick={() => void action(editing!.id, save)}>{tr(pending ? 'Saving…' : editing && !editing.id ? 'Save skill' : 'Save changes')}</Btn></>}>
+    <Dialog open={!!editing} title={tr(editing && !editing.id ? 'New skill' : 'Edit skill')} onClose={closeEditor} actions={<>{editing && (!(editing.name ?? '').trim() || !(editing.body ?? '').trim()) ? <span className="xs muted" style={{ marginRight: 'auto' }}>{tr("Add a name and instructions to save.")}</span> : null}<Btn disabled={!!pending} onClick={closeEditor}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!pending || !(editing?.name ?? '').trim() || !(editing?.body ?? '').trim()} onClick={() => { if (!editing) return; void action(editing.id || '__new__', save); }}>{tr(pending ? 'Saving…' : editing && !editing.id ? 'Save skill' : 'Save changes')}</Btn></>}>
       {tr(editing ? <><div className="editor-tabs" role="tablist" aria-label={tr("Skill editor sections")}>{tr((['details', 'instructions'] as const).map(t => <button key={t} id={`skill-tab-${t}`} role="tab" aria-selected={tab === t} aria-controls={`skill-panel-${t}`} tabIndex={tab === t ? 0 : -1} onClick={() => setTab(t)} onKeyDown={e => {
+                    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process')
+                        return;
                     if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
                         e.preventDefault();
                         const next = tab === 'details' ? 'instructions' : 'details';

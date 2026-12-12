@@ -83,6 +83,9 @@ struct SpecProbScratch {
     std::vector<std::vector<int32_t>> draft_q_touched;
     std::vector<std::vector<float>> target_p;
     std::vector<std::vector<int32_t>> target_p_touched;
+    std::vector<TokenCandidate> cands;
+    std::vector<int32_t> sorted_touched;
+    std::vector<double> sparse_residual;
     int vocab = 0;
 
     void init(int full_vocab, int max_k = 4) {
@@ -102,6 +105,9 @@ struct SpecProbScratch {
             target_p_touched[static_cast<size_t>(i)].clear();
             target_p_touched[static_cast<size_t>(i)].reserve(256);
         }
+        cands.reserve(256);
+        sorted_touched.reserve(256);
+        sparse_residual.reserve(256);
     }
 
     void ensure_target_rows(int n_rows, int full_vocab) {
@@ -166,8 +172,9 @@ inline int32_t sample_spec_prob_draft(
     dcfg.dry_multiplier = 0.0f;
 
     static const std::vector<int32_t> kEmptyHist{};
-    const auto cands = LosslessSampler::compute_candidates(
-        draft_logits, static_cast<size_t>(draft_rows), kEmptyHist, dcfg);
+    thread_local std::vector<TokenCandidate> cands;
+    LosslessSampler::compute_candidates_into(
+        draft_logits, static_cast<size_t>(draft_rows), kEmptyHist, dcfg, cands);
     if (cands.empty()) return 0;
 
     for (const auto& c : cands) {
@@ -206,8 +213,9 @@ inline int32_t sample_spec_prob_draft(
     dcfg.dry_multiplier = 0.0f;
 
     static const std::vector<int32_t> kEmptyHist{};
-    const auto cands = LosslessSampler::compute_candidates(
-        draft_logits, static_cast<size_t>(draft_rows), kEmptyHist, dcfg);
+    thread_local std::vector<TokenCandidate> cands;
+    LosslessSampler::compute_candidates_into(
+        draft_logits, static_cast<size_t>(draft_rows), kEmptyHist, dcfg, cands);
     if (cands.empty()) return 0;
 
     for (const auto& c : cands) {
@@ -289,6 +297,163 @@ inline SpeculativeResult verify_dense_rows_exact(
     return result;
 }
 
+// Sparse bit-exact Leviathan/Chen rejection loop using sorted non-zero target_p_touched
+// indices (<=256 entries vs 248K vocab scan) with identical ascending-ID IEEE-754 order.
+template <typename Rng>
+inline int32_t sample_categorical_sparse_exact(
+    const std::vector<float>& probs,
+    const std::vector<int32_t>& touched,
+    std::vector<int32_t>& sorted_ids,
+    Rng& rng) {
+    if (touched.empty()) {
+        return LosslessSampler::sample_categorical(probs, rng);
+    }
+    sorted_ids.assign(touched.begin(), touched.end());
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+    double total = 0.0;
+    for (int32_t id : sorted_ids) {
+        const float p = probs[static_cast<size_t>(id)];
+        if (std::isfinite(p) && p > 0.0f) {
+            total += static_cast<double>(p);
+        }
+    }
+    if (total <= 0.0 || !std::isfinite(total)) {
+        return LosslessSampler::sample_categorical(probs, rng);
+    }
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const double target = uni(rng) * total;
+    double cumsum = 0.0;
+    int32_t last_positive = sorted_ids[0];
+    for (int32_t id : sorted_ids) {
+        const float p = probs[static_cast<size_t>(id)];
+        if (std::isfinite(p) && p > 0.0f) {
+            last_positive = id;
+            cumsum += static_cast<double>(p);
+            if (target < cumsum) {
+                return id;
+            }
+        }
+    }
+    return last_positive;
+}
+
+template <typename Rng>
+inline int32_t sample_residual_sparse_exact(
+    const std::vector<float>& target_p,
+    const std::vector<float>& draft_q,
+    const std::vector<int32_t>& target_touched,
+    std::vector<int32_t>& sorted_ids,
+    std::vector<double>& sparse_res,
+    Rng& rng) {
+    if (target_touched.empty()) {
+        return LosslessSampler::sample_residual(target_p, draft_q, rng);
+    }
+    sorted_ids.assign(target_touched.begin(), target_touched.end());
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+    sparse_res.resize(sorted_ids.size());
+    double sum = 0.0;
+    for (size_t k = 0; k < sorted_ids.size(); ++k) {
+        const size_t idx = static_cast<size_t>(sorted_ids[k]);
+        const double tp = (std::isfinite(target_p[idx]) && target_p[idx] > 0.0f)
+                              ? static_cast<double>(target_p[idx])
+                              : 0.0;
+        const double dq = (std::isfinite(draft_q[idx]) && draft_q[idx] > 0.0f)
+                              ? static_cast<double>(draft_q[idx])
+                              : 0.0;
+        const double diff = tp - dq;
+        if (diff > 0.0) {
+            sparse_res[k] = diff;
+            sum += diff;
+        } else {
+            sparse_res[k] = 0.0;
+        }
+    }
+    if (sum <= 0.0 || !std::isfinite(sum)) {
+        return sample_categorical_sparse_exact(target_p, target_touched, sorted_ids, rng);
+    }
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    const double u = uni(rng) * sum;
+    double cumsum = 0.0;
+    int32_t last_positive = sorted_ids[0];
+    for (size_t k = 0; k < sorted_ids.size(); ++k) {
+        if (sparse_res[k] > 0.0) {
+            last_positive = sorted_ids[k];
+            cumsum += sparse_res[k];
+            if (u < cumsum) {
+                return sorted_ids[k];
+            }
+        }
+    }
+    return last_positive;
+}
+
+template <typename Rng>
+inline SpeculativeResult verify_sparse_rows_exact(
+    const int32_t* draft_ids,
+    int K,
+    const std::vector<std::vector<float>>& draft_q_rows,
+    const std::vector<std::vector<float>>& target_p_rows,
+    const std::vector<std::vector<int32_t>>& target_p_touched,
+    std::vector<int32_t>& sorted_ids,
+    std::vector<double>& sparse_res,
+    Rng& rng) {
+    const size_t ku = static_cast<size_t>(K);
+    if (draft_q_rows.size() < ku) {
+        throw std::invalid_argument("draft_probs.size() must be >= K");
+    }
+    if (target_p_rows.size() < ku + 1) {
+        throw std::invalid_argument("target_probs.size() must be >= K + 1");
+    }
+
+    SpeculativeResult result;
+    result.tokens.reserve(ku + 1);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    for (size_t i = 0; i < ku; ++i) {
+        const int32_t x_i = draft_ids[i];
+        const auto& q_i = draft_q_rows[i];
+        const auto& p_i = target_p_rows[i];
+        if (q_i.size() != p_i.size() || q_i.empty()) {
+            throw std::invalid_argument("Mismatched or empty vocab size in speculative verification");
+        }
+        if (x_i < 0 || static_cast<size_t>(x_i) >= q_i.size()) {
+            throw std::out_of_range("Draft token index out of range");
+        }
+
+        const float raw_px = p_i[static_cast<size_t>(x_i)];
+        const float raw_qx = q_i[static_cast<size_t>(x_i)];
+        const double px = (std::isfinite(raw_px) && raw_px > 0.0f) ? static_cast<double>(raw_px) : 0.0;
+        const double qx = (std::isfinite(raw_qx) && raw_qx > 0.0f) ? static_cast<double>(raw_qx) : 0.0;
+
+        double accept_prob = 0.0;
+        if (qx <= 0.0) {
+            accept_prob = (px > 0.0) ? 1.0 : 0.0;
+        } else {
+            accept_prob = std::min(1.0, px / qx);
+        }
+
+        const double u = uni(rng);
+        if (u < accept_prob) {
+            result.tokens.push_back(x_i);
+            ++result.num_accepted;
+        } else {
+            const int32_t resampled = sample_residual_sparse_exact(
+                p_i, q_i, target_p_touched[i], sorted_ids, sparse_res, rng);
+            result.tokens.push_back(resampled);
+            result.all_accepted = false;
+            result.rejected_index = static_cast<int>(i);
+            return result;
+        }
+    }
+
+    const int32_t bonus = sample_categorical_sparse_exact(
+        target_p_rows[ku], target_p_touched[ku], sorted_ids, rng);
+    result.tokens.push_back(bonus);
+    result.all_accepted = true;
+    result.rejected_index = -1;
+    return result;
+}
+
 }  // namespace detail
 
 // Zero-allocation exact Leviathan/Chen probabilistic verification using reusable SpecProbScratch
@@ -317,9 +482,9 @@ inline SpeculativeResult verify_spec_prob_round(
         touched.clear();
 
         const float* row = target_logits_flat + static_cast<size_t>(i) * static_cast<size_t>(full_vocab);
-        const auto cands = LosslessSampler::compute_candidates(
-            row, static_cast<size_t>(full_vocab), mutable_history, target_cfg);
-        for (const auto& c : cands) {
+        LosslessSampler::compute_candidates_into(
+            row, static_cast<size_t>(full_vocab), mutable_history, target_cfg, scratch.cands);
+        for (const auto& c : scratch.cands) {
             dense[static_cast<size_t>(c.id)] = c.prob;
             touched.push_back(c.id);
         }
@@ -327,7 +492,9 @@ inline SpeculativeResult verify_spec_prob_round(
     }
     mutable_history.resize(base_hist_len);
 
-    return detail::verify_dense_rows_exact(draft_ids, K, scratch.draft_q, scratch.target_p, rng);
+    return detail::verify_sparse_rows_exact(
+        draft_ids, K, scratch.draft_q, scratch.target_p, scratch.target_p_touched,
+        scratch.sorted_touched, scratch.sparse_residual, rng);
 }
 
 // Backward-compatible exact Leviathan/Chen probabilistic verification on flat target_logits[N * full_vocab]
@@ -358,16 +525,18 @@ inline SpeculativeResult verify_spec_prob_round(
         touched.clear();
 
         const float* row = target_logits_flat + static_cast<size_t>(i) * static_cast<size_t>(full_vocab);
-        const auto cands = LosslessSampler::compute_candidates(
-            row, static_cast<size_t>(full_vocab), tl_history, target_cfg);
-        for (const auto& c : cands) {
+        LosslessSampler::compute_candidates_into(
+            row, static_cast<size_t>(full_vocab), tl_history, target_cfg, tl_scratch.cands);
+        for (const auto& c : tl_scratch.cands) {
             dense[static_cast<size_t>(c.id)] = c.prob;
             touched.push_back(c.id);
         }
         if (i < K) tl_history.push_back(draft_ids[i]);
     }
 
-    return detail::verify_dense_rows_exact(draft_ids, K, draft_q_rows, tl_scratch.target_p, rng);
+    return detail::verify_sparse_rows_exact(
+        draft_ids, K, draft_q_rows, tl_scratch.target_p, tl_scratch.target_p_touched,
+        tl_scratch.sorted_touched, tl_scratch.sparse_residual, rng);
 }
 
 }  // namespace mix

@@ -85,6 +85,7 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
         if (!visible)
             return;
         const escape = (event: KeyboardEvent) => {
+            if (event.isComposing || event.keyCode === 229) return;
             if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('.dialog-layer')) {
                 event.preventDefault();
                 close();

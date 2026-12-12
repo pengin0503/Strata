@@ -45,8 +45,9 @@ export function gpuReported(devices:GpuInfo[],readings:GpuReading[]|undefined,ke
 }
 
 export function gpuCapacity(devices:GpuInfo[]) {
-  const shared=devices.filter(g=>g.unified).map(g=>g.vramGb);
-  return devices.filter(g=>!g.unified).reduce((n,g)=>n+g.vramGb,0)+(shared.length?Math.max(...shared):0);
+  const valid=(g:GpuInfo)=>hasReading(g.vramGb)&&g.vramGb>=0;
+  const shared=devices.filter(g=>g.unified&&valid(g)).map(g=>g.vramGb);
+  return devices.filter(g=>!g.unified&&valid(g)).reduce((n,g)=>n+g.vramGb,0)+(shared.length?Math.max(...shared):0);
 }
 
 /**

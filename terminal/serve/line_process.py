@@ -58,11 +58,10 @@ def _terminate(proc, grace: float, kill_wait: float | None = None) -> bool:
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
-            if kill_wait is not None:
-                proc.wait(timeout=kill_wait)
+            proc.wait(timeout=kill_wait if kill_wait is not None else 5.0)
             return True
         except subprocess.TimeoutExpired:
-            return False
+            return kill_wait is None
         except OSError:
             return True
     except OSError:
@@ -85,10 +84,15 @@ def shutdown(proc, quit_wait: float, term_wait: float, kill_wait: float | None =
         return True
     try:
         if proc.stdin is not None:
-            proc.stdin.write("QUIT\n")
-            proc.stdin.flush()
-            if close_stdin:
-                proc.stdin.close()
+            try:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+            finally:
+                if close_stdin:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
         proc.wait(timeout=quit_wait)
         return True
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):

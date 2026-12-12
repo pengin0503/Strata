@@ -45,6 +45,7 @@ const ACTION: Record<BoardAction, { label: string; icon?: IconName }> = {
 const everyShort = (ms: number) => (ms % 3_600_000 === 0 || ms < 60_000 ? loopEvery(ms) : tr('every {0} min', [Math.round(ms / 60_000)]));
 
 const span = (ms: number) => {
+  if (!Number.isFinite(ms)) return tr('under 1 min');
   const min = Math.floor(ms / 60_000);
   if (min < 1) return tr('under 1 min');
   if (min < 60) return tr('{0} min', [min]);
@@ -52,10 +53,16 @@ const span = (ms: number) => {
   return tr('{0} d', [Math.floor(min / 1440)]);
 };
 const ago = (ms: number) => (ms < 60_000 ? tr('just now') : tr('{0} ago', [span(ms)]));
-const clock = (at: number) => new Date(at).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' });
+const clock = (at: number) => {
+  if (!Number.isFinite(at)) return '';
+  const d = new Date(at);
+  return Number.isFinite(d.getTime()) ? d.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' }) : '';
+};
 /** "today 07:00", "yesterday", "Mon 07:00" for a day that has a time on it. */
 function day(at: number, now: number) {
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return '';
   const d = new Date(at), n = new Date(now);
+  if (!Number.isFinite(d.getTime()) || !Number.isFinite(n.getTime())) return '';
   const midnight = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((midnight(n) - midnight(d)) / 86_400_000);
   if (days === 0) return tr('today {0}', [clock(at)]);

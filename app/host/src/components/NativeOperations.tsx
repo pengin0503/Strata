@@ -17,8 +17,10 @@ export function NativeBenchmark({ open, onClose }: {
     const instance = native?.instances.find(i => i.id === selected) ?? native?.instances.find(i => i.id === native.defaultId) ?? native?.instances[0];
     const job = native?.jobs.find(j => j.id === jobId), active = native?.jobs.some(j => j.state === 'running');
     useEffect(() => {
-        if (open)
-            void api.get<Record<string, any> | null>('/api/native/benchmark').then(setReport).catch(() => { });
+        if (!open) return;
+        let alive = true;
+        void api.get<Record<string, any> | null>('/api/native/benchmark').then(r => { if (alive) setReport(r); }).catch(() => { });
+        return () => { alive = false; };
     }, [open]);
     useEffect(() => {
         if (job?.state === 'done' && job.result)
@@ -43,10 +45,12 @@ export function NativeBenchmark({ open, onClose }: {
         const a = document.createElement('a');
         a.href = url;
         a.download = 'strata-benchmark.json';
+        document.body.appendChild(a);
         a.click();
-        URL.revokeObjectURL(url);
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
-    return <Dialog open={open} title={tr("Measure performance")} onClose={onClose} actions={<><Btn onClick={onClose}>{tr("Close")}</Btn>{tr(job?.state === 'running' ? <Btn onClick={() => void nativeAction(`operations/${job.id}/cancel`).catch(e => setError(e.message))}>{tr("Stop benchmark")}</Btn> : null)}{tr(report ? <Btn icon="download" onClick={download}>{tr("Save report")}</Btn> : null)}<Btn variant="primary" disabled={!instance || instance.status !== 'ready' || active} onClick={() => void run()}>{tr(active ? 'Measuring…' : 'Run short benchmark')}</Btn></>}><div className="stack"><p className="small muted">{tr("A fixed prompt with thinking off and up to 200 output tokens. Usually takes 10\u201360 seconds. Results are measured by your engine.")}</p>{tr((native?.instances.length ?? 0) > 1 ? <Select ariaLabel={tr("Benchmark model")} value={instance?.id ?? ''} options={(native?.instances ?? []).map(i => ({ value: i.id, label: i.label }))} onChange={setSelected}/> : null)}{tr(!instance ? <p>{tr("Load a native model first.")}</p> : null)}{tr(job?.state === 'running' ? <p role="status">{tr(job.summary)}</p> : null)}{tr(report ? <div className="native-benchmark"><div><span>{tr("Generating")}</span><strong>{tr(report.outputTps == null ? '—' : Number(report.outputTps).toFixed(1))} <small>{tr("tok/s")}</small></strong></div><div><span>{tr("Reading")}</span><strong>{tr(report.promptTps == null ? '—' : Number(report.promptTps).toFixed(0))} <small>{tr("tok/s")}</small></strong></div><p className="xs muted">{tr(report.model)} · {tr(new Date(report.at).toLocaleString(localeTag()))} · {tr(report.settings)}</p></div> : null)}{tr(error ? <ErrorNotice message={error}/> : null)}</div></Dialog>;
+    return <Dialog open={open} title={tr("Measure performance")} onClose={onClose} actions={<><Btn onClick={onClose}>{tr("Close")}</Btn>{tr(job?.state === 'running' ? <Btn onClick={() => void nativeAction(`operations/${job.id}/cancel`).catch(e => setError(e.message))}>{tr("Stop benchmark")}</Btn> : null)}{tr(report ? <Btn icon="download" onClick={download}>{tr("Save report")}</Btn> : null)}<Btn variant="primary" disabled={!instance || instance.status !== 'ready' || active} onClick={() => void run()}>{tr(active ? 'Measuring…' : 'Run short benchmark')}</Btn></>}><div className="stack"><p className="small muted">{tr("A fixed prompt with thinking off and up to 200 output tokens. Usually takes 10\u201360 seconds. Results are measured by your engine.")}</p>{tr((native?.instances.length ?? 0) > 1 ? <Select ariaLabel={tr("Benchmark model")} value={instance?.id ?? ''} options={(native?.instances ?? []).map(i => ({ value: i.id, label: i.label }))} onChange={setSelected}/> : null)}{tr(!instance ? <p>{tr("Load a native model first.")}</p> : null)}{tr(job?.state === 'running' ? <p role="status">{tr(job.summary)}</p> : null)}{tr(report ? <div className="native-benchmark"><div><span>{tr("Generating")}</span><strong>{tr(report.outputTps != null && Number.isFinite(Number(report.outputTps)) ? Number(report.outputTps).toFixed(1) : '—')} <small>{tr("tok/s")}</small></strong></div><div><span>{tr("Reading")}</span><strong>{tr(report.promptTps != null && Number.isFinite(Number(report.promptTps)) ? Number(report.promptTps).toFixed(0) : '—')} <small>{tr("tok/s")}</small></strong></div><p className="xs muted">{tr(report.model)} · {tr(report.at && Number.isFinite(Date.parse(report.at)) ? new Date(report.at).toLocaleString(localeTag()) : '—')} · {tr(report.settings)}</p></div> : null)}{tr(error ? <ErrorNotice message={error}/> : null)}</div></Dialog>;
 }
 export function NativeOperations() {
     const native = useNative();
@@ -60,12 +64,13 @@ export function NativeOperations() {
     useEffect(() => {
         if (!showLogs)
             return;
+        let alive = true;
         const read = () => void api.get<{
             logs: typeof logs;
-        }>('/api/native/logs').then(value => { setLogs(value.logs); }).catch(() => { });
+        }>('/api/native/logs').then(value => { if (alive && Array.isArray(value?.logs)) setLogs(value.logs); }).catch(() => { });
         read();
         const timer = setInterval(read, 2000);
-        return () => clearInterval(timer);
+        return () => { alive = false; clearInterval(timer); };
     }, [showLogs]);
     // The window cannot save a download, so the host writes the file to Downloads and says where.
     async function saveLogs() {

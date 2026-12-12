@@ -100,17 +100,24 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
         return _PROBES[key]
     from strata_control.childenv import quiet_crash_env
     env = quiet_crash_env(dict(os.environ))
-    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    dirs = [str(d) for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    if sys.platform.startswith("linux"):
+        rocm_root = env.get("ROCM_PATH") or "/opt/rocm"
+        for sub in ("lib", "lib64"):
+            cand = str(Path(rocm_root) / sub)
+            if Path(cand).is_dir() and cand not in dirs:
+                dirs.append(cand)
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+        existing = [p for p in env.get(var, "").split(os.pathsep) if p]
+        env[var] = os.pathsep.join(dirs + [p for p in existing if p not in dirs])
     cmd = [str(exe), "--info", str(model)]
     if vision:
         cmd += ["--vision", str(vision)]
     if dspark:
         cmd += ["--dspark", str(dspark)]
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+        done = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, errors="replace",
                               timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):

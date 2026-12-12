@@ -21,21 +21,24 @@ export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch
     catch (e) { throw new TransportError(e instanceof Error ? e.message : 'The host did not answer.', 0, 'offline', true); }
     if (res.ok) return res;
     let code: string | undefined, message = `Request failed (${res.status})`;
-    try { const data = await res.json() as { error?: string; code?: string }; code = data.code; if (data.error) message = data.error; } catch { /* no body */ }
+    try { const data = await res.json() as { error?: string; code?: string } | null; if (data && typeof data === 'object' && !Array.isArray(data)) { code = data.code; if (data.error) message = data.error; } } catch { /* no body */ }
     throw new TransportError(message, res.status, code);
   }
   return {
     async list() { return await (await call('GET', '/api/chats')).json() as { chats: HostChatEntry[]; damaged?: string[]; newer?: string[] }; },
     async get(id) {
       try {
-        const data = await (await call('GET', `/api/chats/${encodeURIComponent(id)}`)).json() as { rev: number; session: Session };
-        return { rev: Number(data.rev) || 0, session: data.session };
+        const data = await (await call('GET', `/api/chats/${encodeURIComponent(id)}`)).json() as { rev?: unknown; session?: unknown } | null;
+        if (!data || typeof data !== 'object' || Array.isArray(data) || !data.session || typeof data.session !== 'object' || Array.isArray(data.session)) return null;
+        const revNum = Number(data.rev);
+        return { rev: Number.isFinite(revNum) ? revNum : 0, session: data.session as Session };
       } catch (e) { if (isTransportError(e) && (e as TransportError).status === 404) return null; throw e; }
     },
     async put(id, text, baseRev, opts) {
       const res = await call('PUT', `/api/chats/${encodeURIComponent(id)}`, { body: text, headers: { 'content-type': 'application/json', ...(baseRev !== null ? { 'x-strata-base-rev': String(baseRev) } : {}), ...(opts?.durable === false ? { 'x-strata-save-mode': 'checkpoint' } : {}) } });
-      const data = await res.json() as { rev: number; conflict?: boolean };
-      return { rev: Number(data.rev) || 0, conflict: data.conflict === true };
+      const data = await res.json() as { rev?: unknown; conflict?: unknown } | null;
+      const revNum = data && typeof data === 'object' && !Array.isArray(data) ? Number(data.rev) : 0;
+      return { rev: Number.isFinite(revNum) ? revNum : 0, conflict: !!(data && typeof data === 'object' && !Array.isArray(data) && data.conflict === true) };
     },
     async remove(id) { await call('DELETE', `/api/chats/${encodeURIComponent(id)}`); },
     async importMany(sessions) {
@@ -220,7 +223,7 @@ export function keepLastMomentCopy(storage: StorageLike, sessions: Session[]): b
 /** At start: chats from the last-moment copy that are newer than the host's (or the host lacks) replace the host's version in memory, to be saved. */
 export function takeLastMomentCopy(storage: StorageLike, sessions: Session[], revs: Map<string, number>): { sessions: Session[]; ids: string[] } {
   let kept: Session[] = [];
-  try { const raw = storage.getItem(PENDING_KEY); if (raw) { const parsed = JSON.parse(raw) as unknown; if (Array.isArray(parsed)) kept = parsed.filter((s): s is Session => !!s && typeof (s as Session).id === 'string'); } } catch { kept = []; }
+  try { const raw = storage.getItem(PENDING_KEY); if (raw) { const parsed = JSON.parse(raw) as unknown; if (Array.isArray(parsed)) kept = parsed.filter((s): s is Session => !!s && typeof s === 'object' && !Array.isArray(s) && typeof (s as Session).id === 'string' && (s as Session).id.length > 0); } } catch { kept = []; }
   if (!kept.length) return { sessions, ids: [] };
   const byId = new Map(sessions.map(s => [s.id, s]));
   const ids: string[] = [];

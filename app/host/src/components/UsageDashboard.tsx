@@ -21,8 +21,10 @@ export function UsageDashboard({ loaded }: {
     const start = new Date(now);
     start.setHours(0, 0, 0, 0);
     const earliest = [...usage.days.keys()].sort()[0];
-    const earliestDate = earliest ? new Date(`${earliest}T00:00:00`) : null;
-    const span = period === '7d' ? 7 : period === '30d' ? 30 : earliestDate ? (Date.UTC(start.getFullYear(), start.getMonth(), start.getDate()) - Date.UTC(earliestDate.getFullYear(), earliestDate.getMonth(), earliestDate.getDate())) / 86400000 + 1 : 91;
+    const rawEarliest = earliest ? new Date(`${earliest}T00:00:00`) : null;
+    const earliestDate = rawEarliest && Number.isFinite(rawEarliest.getTime()) ? rawEarliest : null;
+    const rawSpan = period === '7d' ? 7 : period === '30d' ? 30 : earliestDate ? (Date.UTC(start.getFullYear(), start.getMonth(), start.getDate()) - Date.UTC(earliestDate.getFullYear(), earliestDate.getMonth(), earliestDate.getDate())) / 86400000 + 1 : 91;
+    const span = Number.isFinite(rawSpan) && rawSpan >= 1 ? rawSpan : 91;
     start.setDate(start.getDate() - span + 1);
     const chartDays = calendarDays(start, now);
     const heatStart = new Date(start);
@@ -45,8 +47,8 @@ export function UsageDashboard({ loaded }: {
         return { dates, amounts, total: Object.values(amounts).reduce((n, v) => n + v, 0) };
     });
     const maxTokens = Math.max(1, ...bins.map(b => b.total));
-    const dateLabel = (key: string) => new Date(`${key}T00:00:00`).toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' });
-    const peak = usage.peakHour === null ? '—' : new Date(2026, 0, 1, usage.peakHour).toLocaleTimeString(localeTag(), { hour: 'numeric', minute: '2-digit' });
+    const dateLabel = (key: string) => { if (!key) return ''; const d = new Date(`${key}T00:00:00`); return Number.isFinite(d.getTime()) ? d.toLocaleDateString(localeTag(), { month: 'short', day: 'numeric' }) : ''; };
+    const peak = usage.peakHour === null || !Number.isFinite(usage.peakHour) ? '—' : new Date(2026, 0, 1, usage.peakHour).toLocaleTimeString(localeTag(), { hour: 'numeric', minute: '2-digit' });
     return <section className="usage-home" aria-label={tr("Usage dashboard")}>
     <div className="usage-home__head"><h2>{tr("What do we start with?")}</h2></div>
     <div className="usage-card">

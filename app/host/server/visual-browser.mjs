@@ -8,9 +8,10 @@
  * local HTML deliverables right inside the right-hand sidebar.
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { endTreeThenKill, ownGroup } from './process-tree.mjs';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
@@ -192,15 +193,20 @@ function connectWebSocket(wsUrl) {
 export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null } = {}) {
   const input = String(rawUrl ?? '').trim();
   if (!input) throw new Error('Provide a URL or HTML file path to open.');
+  if (input.includes('\0')) throw new Error('Invalid browser URL.');
 
   if (workspacePath && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && !input.startsWith('//')) {
-    const root = realpathSync(workspacePath);
-    const full = resolve(root, input);
-    if (existsSync(full)) {
-      const real = realpathSync(full);
-      const inside = real === root || real.startsWith(root + sep);
-      if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
-      return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
+    let root;
+    try { root = realpathSync(workspacePath); } catch { root = null; }
+    if (root) {
+      const prefix = root.endsWith(sep) ? root : root + sep;
+      const full = resolve(root, input);
+      if (existsSync(full)) {
+        const real = realpathSync(full);
+        const inside = real === root || real.startsWith(prefix);
+        if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
+        return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
+      }
     }
   }
 
@@ -213,10 +219,12 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
 
   if (parsed.protocol === 'file:') {
     if (!workspacePath) throw new Error('Local file:// URLs require an active workspace folder.');
-    const root = realpathSync(workspacePath);
+    let root;
+    try { root = realpathSync(workspacePath); } catch { throw new Error('Local file:// URLs require an active workspace folder.'); }
+    const prefix = root.endsWith(sep) ? root : root + sep;
     let targetPath;
     try { targetPath = realpathSync(new URL(parsed.href)); } catch { throw new Error('That local file does not exist.'); }
-    if (targetPath !== root && !targetPath.startsWith(root + sep)) {
+    if (targetPath !== root && !targetPath.startsWith(prefix)) {
       throw new Error('Browser file:// access outside the chat workspace folder is blocked.');
     }
     return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath };
@@ -256,6 +264,7 @@ class CdpConnection {
     ws.onMessage(raw => {
       let msg;
       try { msg = JSON.parse(raw); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
       if (msg.id) {
         const entry = this.pending.get(msg.id);
         if (!entry) return;
@@ -438,49 +447,61 @@ export function createVisualBrowserManager({
         : []),
       'about:blank',
     ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(found.path, args, { windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'] });
     sess.proc = proc;
 
-    const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
-      let stderr = '', settled = false;
-      const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
-      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
-      const onData = chunk => {
-        stderr += chunk.toString('utf8');
-        const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
-        if (m) finish(resolvePromise, m[1].trim());
-      };
-      /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
-       * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
-      const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
-      proc.stderr.on('data', onData);
-      proc.once('error', err => finish(rejectPromise, err));
-      proc.once('exit', code => {
-        if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
-        finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+    let ws;
+    try {
+      const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
+        let stderr = '', settled = false;
+        const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
+        const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
+        timer.unref?.();
+        const onData = chunk => {
+          stderr += chunk.toString('utf8');
+          const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
+          if (m) finish(resolvePromise, m[1].trim());
+        };
+        /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
+         * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
+        const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
+        poll.unref?.();
+        proc.stderr.on('data', onData);
+        proc.once('error', err => finish(rejectPromise, err));
+        proc.once('exit', code => {
+          if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
+          finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+        });
       });
-    });
 
-    const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
-    let pageWsUrl = null;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      try {
-        const res = await fetch(`${cdpOrigin}/json/list`, { signal: AbortSignal.timeout(2500) });
-        if (res.ok) {
-          const targets = await res.json();
-          const page = Array.isArray(targets) ? targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl) : null;
-          if (page) { pageWsUrl = page.webSocketDebuggerUrl; break; }
-        }
-      } catch { /* wait for target */ }
-      await sleep(120);
+      const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
+      let pageWsUrl = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        try {
+          const res = await fetch(`${cdpOrigin}/json/list`, { signal: AbortSignal.timeout(2500) });
+          if (res.ok) {
+            const targets = await res.json();
+            const page = Array.isArray(targets) ? targets.find(t => t && t.type === 'page' && t.webSocketDebuggerUrl) : null;
+            if (page) { pageWsUrl = page.webSocketDebuggerUrl; break; }
+          }
+        } catch { /* wait for target */ }
+        await sleep(120);
+      }
+      if (!pageWsUrl) {
+        const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
+        const created = await res.json();
+        pageWsUrl = created?.webSocketDebuggerUrl ?? null;
+      }
+      if (!pageWsUrl) throw new Error(`${found.name} did not expose a DevTools page target.`);
+      ws = await connectWebSocket(pageWsUrl);
+    } catch (err) {
+      if (Number.isInteger(proc?.pid) && proc.pid > 0) endTreeThenKill(proc, 2000);
+      else { try { proc.kill('SIGTERM'); } catch {} }
+      sess.proc = null;
+      try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+      sess.profileDir = null;
+      throw err;
     }
-    if (!pageWsUrl) {
-      const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
-      const created = await res.json();
-      pageWsUrl = created.webSocketDebuggerUrl;
-    }
-
-    const ws = await connectWebSocket(pageWsUrl);
     const cdp = new CdpConnection(ws);
     sess.cdp = cdp;
 
@@ -775,15 +796,8 @@ export function createVisualBrowserManager({
     }
     try { sess.cdp?.close(); } catch {}
     if (sess.proc) {
-      const pid = sess.proc.pid;
-      try { sess.proc.kill(); } catch {}
-      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && sess.proc.exitCode === null) {
-        let alive = false;
-        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
-        if (alive) {
-          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
-        }
-      }
+      if (Number.isInteger(sess.proc.pid) && sess.proc.pid > 0) endTreeThenKill(sess.proc, 2000);
+      else { try { sess.proc.kill('SIGTERM'); } catch {} }
     }
     if (sess.profileDir) {
       const userDataDir = sess.profileDir;
@@ -847,15 +861,19 @@ export function createVisualBrowserManager({
         return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
       }
       const raw = String(url ?? '').trim();
-      if (workspacePath && raw && !/^https?:\/\//i.test(raw)) {
-        const root = realpathSync(workspacePath);
-        const candidate = resolve(root, raw);
-        if (existsSync(candidate)) {
-          const real = realpathSync(candidate);
-          if ((real === root || real.startsWith(root + sep)) && /\.html?$/i.test(extname(real))) {
-            const fileHtml = readFileSync(real, 'utf8');
-            const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
-            return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      if (workspacePath && raw && !raw.includes('\0') && !/^https?:\/\//i.test(raw)) {
+        let root = null;
+        try { root = realpathSync(workspacePath); } catch { root = null; }
+        if (root) {
+          const prefix = root.endsWith(sep) ? root : root + sep;
+          const candidate = resolve(root, raw);
+          if (existsSync(candidate)) {
+            const real = realpathSync(candidate);
+            if ((real === root || real.startsWith(prefix)) && /\.html?$/i.test(extname(real)) && statSync(real).isFile()) {
+              const fileHtml = readFileSync(real, 'utf8');
+              const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
+              return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+            }
           }
         }
       }
@@ -1063,12 +1081,35 @@ export function createVisualBrowserManager({
       sess.status = 'updating';
       let savedRelative = null;
       if (filePath && workspacePath && mode !== 'plan') {
-        const root = realpathSync(workspacePath);
-        const full = resolve(root, String(filePath));
-        const parent = resolve(full, '..');
-        if ((full === root || full.startsWith(root + sep)) && existsSync(parent)) {
-          writeFileSync(full, content, 'utf8');
-          savedRelative = String(filePath);
+        const fp = String(filePath);
+        if (!fp.includes('\0')) {
+          let root = null;
+          try { root = realpathSync(workspacePath); } catch { root = null; }
+          if (root) {
+            const prefix = root.endsWith(sep) ? root : root + sep;
+            const full = resolve(root, fp);
+            const parent = resolve(full, '..');
+            if (full !== root && full.startsWith(prefix) && existsSync(parent)) {
+              const realParent = realpathSync(parent);
+              const parentInside = realParent === root || realParent.startsWith(prefix);
+              let safeTarget = parentInside;
+              if (safeTarget) {
+                try {
+                  const lst = lstatSync(full);
+                  if (lst.isSymbolicLink()) {
+                    const realFull = realpathSync(full);
+                    safeTarget = realFull.startsWith(prefix);
+                  } else if (!lst.isFile()) {
+                    safeTarget = false;
+                  }
+                } catch { /* new file */ }
+              }
+              if (safeTarget) {
+                writeFileSync(full, content, 'utf8');
+                savedRelative = fp;
+              }
+            }
+          }
         }
       }
       const snap = await openStageHtml(sess, {

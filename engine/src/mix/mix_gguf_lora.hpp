@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
 #include "strata/kernels/lm_head_lora.hpp"
@@ -41,7 +43,10 @@ struct GgufLoraHost {
     }
 
     bool load_from_file(const std::string& path, int max_layers, std::string& err) {
-        std::ifstream f(path, std::ios::binary);
+        std::vector<char> io_buf(256u * 1024u);
+        std::ifstream f;
+        f.rdbuf()->pubsetbuf(io_buf.data(), static_cast<std::streamsize>(io_buf.size()));
+        f.open(path, std::ios::binary);
         if (!f) { err = "cannot open GGUF LoRA: " + path; return false; }
 
         auto read_u32 = [&]() -> uint32_t { uint32_t v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
@@ -126,43 +131,67 @@ struct GgufLoraHost {
             return false;
         };
 
-        for (const auto& ti : infos) {
-            bool is_a = (ti.name.size() > 7 && ti.name.compare(ti.name.size() - 7, 7, ".lora_a") == 0);
-            bool is_b = (ti.name.size() > 7 && ti.name.compare(ti.name.size() - 7, 7, ".lora_b") == 0);
+        // Resolve target slots with zero temporary strings and sort by file offset for
+        // strictly sequential forward read-only SSD I/O.
+        struct LoadJob {
+            size_t info_idx;
+            GgufLoraPairHost* slot;
+            bool is_a;
+            bool is_3d;
+        };
+        std::vector<LoadJob> jobs;
+        jobs.reserve(infos.size());
+        for (size_t idx = 0; idx < infos.size(); ++idx) {
+            const auto& ti = infos[idx];
+            const std::string_view sv(ti.name);
+            const bool is_a = (sv.size() > 7 && sv.substr(sv.size() - 7) == ".lora_a");
+            const bool is_b = (!is_a && sv.size() > 7 && sv.substr(sv.size() - 7) == ".lora_b");
             if (!is_a && !is_b) continue;
-            std::string base = ti.name.substr(0, ti.name.size() - 7);
+            const std::string_view base = sv.substr(0, sv.size() - 7);
 
             GgufLoraPairHost* slot = nullptr;
             bool is_3d = false;
             if (base == "output.weight") {
                 slot = &lm_head;
-            } else if (base.rfind("blk.", 0) == 0) {
-                size_t dot2 = base.find('.', 4);
-                if (dot2 == std::string::npos) continue;
-                int il = std::atoi(base.substr(4, dot2 - 4).c_str());
-                if (il < 0 || il >= max_layers) continue;
-                std::string suffix = base.substr(dot2 + 1);
+            } else if (base.size() > 4 && base.substr(0, 4) == "blk.") {
+                const size_t dot2 = base.find('.', 4);
+                if (dot2 == std::string_view::npos || dot2 == 4) continue;
+                int il = 0;
+                bool valid_il = true;
+                for (size_t k = 4; k < dot2; ++k) {
+                    const char ch = base[k];
+                    if (ch < '0' || ch > '9') { valid_il = false; break; }
+                    il = il * 10 + (ch - '0');
+                }
+                if (!valid_il || il < 0 || il >= max_layers) continue;
+                const std::string_view suffix = base.substr(dot2 + 1);
                 if (suffix == "attn_output.weight" || suffix == "ssm_out.weight") {
-                    slot = &layers[il].attn_out;
+                    slot = &layers[static_cast<size_t>(il)].attn_out;
                 } else if (suffix == "ffn_down_shexp.weight") {
-                    slot = &layers[il].sh_down;
+                    slot = &layers[static_cast<size_t>(il)].sh_down;
                 } else if (suffix == "ffn_down_exps.weight") {
-                    slot = &layers[il].moe_down;
+                    slot = &layers[static_cast<size_t>(il)].moe_down;
                     is_3d = true;
                 }
             }
             if (!slot) continue;
-
-            if (is_a) {
-                if (!load_tensor_f16(ti, slot->a_f16)) return false;
-                slot->k_in = static_cast<int>(ti.dims[0]);
-                slot->rank = static_cast<int>(ti.dims[1]);
-                if (is_3d) slot->n_exp = static_cast<int>(ti.dims[2]);
+            jobs.push_back(LoadJob{idx, slot, is_a, is_3d});
+        }
+        std::sort(jobs.begin(), jobs.end(), [&](const LoadJob& a, const LoadJob& b) {
+            return infos[a.info_idx].offset < infos[b.info_idx].offset;
+        });
+        for (const auto& job : jobs) {
+            const auto& ti = infos[job.info_idx];
+            if (job.is_a) {
+                if (!load_tensor_f16(ti, job.slot->a_f16)) return false;
+                job.slot->k_in = static_cast<int>(ti.dims[0]);
+                job.slot->rank = static_cast<int>(ti.dims[1]);
+                if (job.is_3d) job.slot->n_exp = static_cast<int>(ti.dims[2]);
             } else {
-                if (!load_tensor_f16(ti, slot->b_f16)) return false;
-                slot->rank = static_cast<int>(ti.dims[0]);
-                slot->n_out = static_cast<int>(ti.dims[1]);
-                if (is_3d) slot->n_exp = static_cast<int>(ti.dims[2]);
+                if (!load_tensor_f16(ti, job.slot->b_f16)) return false;
+                job.slot->rank = static_cast<int>(ti.dims[0]);
+                job.slot->n_out = static_cast<int>(ti.dims[1]);
+                if (job.is_3d) job.slot->n_exp = static_cast<int>(ti.dims[2]);
             }
         }
         return true;

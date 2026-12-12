@@ -286,7 +286,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
 }
 /** Split long Markdown into immutable completed top-level segments + active streaming tail so streaming renders in O(L) instead of O(L^2). */
 export function splitMarkdownSegments(text: string): string[] {
-    const lines = text.split(/\r\n|\r|\n/);
+    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
     if (lines.length < 16)
         return [lines.join('\n')];
     let mathHoldFrom = lines.length;
@@ -379,7 +379,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
     const nodes: ReactNode[] = [];
     // A file written on Windows has \r\n: the \r stays at the end of every line, where `.` does not match it, so a list line was never taken and the
     // list loop below never moved on (an endless loop that filled the page's memory, found in the sidebar preview). Line ends are read as one.
-    const lines = text.split(/\r\n|\r|\n/);
+    const lines = (typeof text === 'string' ? text : '').split(/\r\n|\r|\n/);
     for (let i = 0; i < lines.length;) {
         const line = lines[i];
         if (!line.trim()) {

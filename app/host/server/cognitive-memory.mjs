@@ -6,8 +6,8 @@
  * verification, deduplication, and post-turn procedural/episodic auto-consolidation.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const VECTOR_DIM = 256;
@@ -36,7 +36,7 @@ SYNONYM_CONCEPTS.forEach((group, idx) => {
 });
 
 export function normalizeWorkspaceKey(workspacePath) {
-  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) return '';
+  if (!workspacePath || typeof workspacePath !== 'string' || workspacePath.includes('\0') || !workspacePath.trim()) return '';
   const resolved = resolve(workspacePath.trim()).replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -125,10 +125,30 @@ function toFtsQuery(query) {
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
 
+function resolveCitationPath(raw, workspacePath) {
+  if (!raw || raw.includes('\0')) return null;
+  if (isAbsolute(raw)) return resolve(raw);
+  if (!workspacePath || String(workspacePath).includes('\0')) return null;
+  const root = resolve(workspacePath);
+  const full = resolve(root, raw);
+  const rel = relative(root, full);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (existsSync(full)) {
+    try {
+      const realRoot = realpathSync(root);
+      const realFull = realpathSync(full);
+      const realRel = relative(realRoot, realFull);
+      if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return null;
+      return realFull;
+    } catch { return null; }
+  }
+  return full;
+}
+
 function snapshotFileCitation(filePath, workspacePath) {
   const raw = String(filePath ?? '').trim();
-  if (!raw) return null;
-  const full = isAbsolute(raw) ? raw : workspacePath ? resolve(workspacePath, raw) : null;
+  if (!raw || raw.includes('\0')) return null;
+  const full = resolveCitationPath(raw, workspacePath);
   if (!full || !existsSync(full)) return { path: raw, mtimeMs: null, size: null, hash: null };
   try {
     const st = statSync(full);
@@ -146,8 +166,8 @@ function verifyCitations(citedFiles, workspacePath) {
   if (!Array.isArray(citedFiles) || !citedFiles.length) return { stale: false, staleFiles: [] };
   const staleFiles = [];
   for (const cite of citedFiles) {
-    if (!cite?.path) continue;
-    const full = isAbsolute(cite.path) ? cite.path : workspacePath ? resolve(workspacePath, cite.path) : null;
+    if (!cite?.path || typeof cite.path !== 'string' || cite.path.includes('\0')) continue;
+    const full = resolveCitationPath(cite.path, workspacePath);
     if (!full) continue;
     try {
       if (!existsSync(full)) {
@@ -240,8 +260,8 @@ export function createCognitiveMemoryStore({ dataDir }) {
   function hydrateRow(row, workspacePath = null) {
     if (!row) return null;
     let tags = [], citedFiles = [];
-    try { tags = JSON.parse(row.tags_json); } catch { tags = []; }
-    try { citedFiles = JSON.parse(row.citations_json); } catch { citedFiles = []; }
+    try { const parsed = JSON.parse(row.tags_json); tags = Array.isArray(parsed) ? parsed : []; } catch { tags = []; }
+    try { const parsed = JSON.parse(row.citations_json); citedFiles = Array.isArray(parsed) ? parsed.filter(c => c && typeof c === 'object' && typeof c.path === 'string') : []; } catch { citedFiles = []; }
     const check = verifyCitations(citedFiles, workspacePath || row.workspace_path);
     return {
       id: row.id,

@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -91,6 +93,13 @@ class CheckSpec:
             raise TimeSkipError(f"check {raw['id']}: kind must be 'deterministic' or 'advice'")
         if not raw.get("command") and not raw.get("file"):
             raise TimeSkipError(f"check {raw['id']}: needs a command or a file")
+        raw_timeout = raw.get("timeout_s")
+        try:
+            timeout_s = 300.0 if raw_timeout is None else float(raw_timeout)
+        except (TypeError, ValueError):
+            raise TimeSkipError(f"check {raw['id']}: timeout_s must be a positive number") from None
+        if isinstance(raw_timeout, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise TimeSkipError(f"check {raw['id']}: timeout_s must be a positive finite number")
         return CheckSpec(
             id=str(raw["id"]),
             command=raw.get("command"),
@@ -98,7 +107,7 @@ class CheckSpec:
             sha256=raw.get("sha256"),
             kind=kind,
             description=str(raw.get("description") or ""),
-            timeout_s=float(raw.get("timeout_s") or 300.0),
+            timeout_s=timeout_s,
         )
 
 
@@ -160,8 +169,35 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
     so a hung check would block here until it ended on its own. On Windows the whole tree is killed.
     """
     if os.name != "nt":
-        return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace",
-                              timeout=timeout, env=env)
+        with subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, errors="replace", env=env, start_new_session=True) as process:
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                raise
+            return subprocess.CompletedProcess(command, process.returncode, out, err)
     with subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", env=env) as process:
         try:
@@ -376,7 +412,13 @@ class TimeSkipRun:
         p = Path(root) / run_id / "run.json"
         if not p.exists():
             raise TimeSkipError(f"no Time-skip run {run_id}")
-        return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise TimeSkipError(f"could not read Time-skip run {run_id}: {e}") from None
+        if not isinstance(data, dict):
+            raise TimeSkipError(f"Time-skip run {run_id} is malformed")
+        return data
 
     # ---- cancellation ----------------------------------------------------
 
@@ -708,6 +750,8 @@ class TimeSkipStore:
                     data = json.loads(f.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
+                if not isinstance(data, dict):
+                    continue
                 out.append({k: data.get(k) for k in
                             ("id", "state", "workspace", "prompt", "started_at", "finished_at", "decision")})
         return out
@@ -724,7 +768,10 @@ class TimeSkipStore:
         path = Path(workspace) / ".strata" / "checks.json"
         if not path.exists():
             return []
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise TimeSkipError(f"{path}: could not read checks: {e}") from None
         items = raw.get("checks") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
             raise TimeSkipError(f"{path}: expected a list of checks")

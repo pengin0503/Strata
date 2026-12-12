@@ -20,7 +20,9 @@ export function ReferenceSpark({ data, maximum, tone = 'var(--st-accent)', secon
     const primary = referencePaths(data, maximum), other = secondary ? referencePaths(secondary.data) : null;
     const empty = !data.some(value => typeof value === 'number' && Number.isFinite(value)) && !secondary?.data.some(value => typeof value === 'number' && Number.isFinite(value));
     const value = (values: (number | null | undefined)[]) => activeHover !== null && typeof values[activeHover] === 'number' && Number.isFinite(values[activeHover]) ? `${Math.round(values[activeHover]! * 10) / 10} ${unit}` : 'Unavailable';
-    const ago = activeHover !== null && timestamps[activeHover] != null ? Math.max(0, Math.round(((timestamps.at(-1) ?? 0) - timestamps[activeHover]) / 1000)) : 0;
+    const lastTs = timestamps?.at(-1);
+    const hoverTs = activeHover !== null ? timestamps?.[activeHover] : undefined;
+    const ago = typeof lastTs === 'number' && Number.isFinite(lastTs) && typeof hoverTs === 'number' && Number.isFinite(hoverTs) ? Math.max(0, Math.round((lastTs - hoverTs) / 1000)) : 0;
     const line = (paths: ReturnType<typeof referencePaths>['paths'], color: string) => paths.map((path, i) => <g key={i} style={{ color }}><path d={path.area} fill="currentColor" opacity=".12"/><path d={path.line} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke"/></g>);
     return <div className="spark monitor-spark" tabIndex={data.length > 1 ? 0 : undefined} role="group" aria-label={tr("{0}, last 60 seconds. Use arrow keys to inspect samples.", [label])} onMouseMove={event => {
             const rect = event.currentTarget.getBoundingClientRect();
@@ -77,13 +79,14 @@ export function Spark({ data, height = 28, tone = 'var(--st-accent)', domain, ax
     reference?: boolean;
 }) {
     const [hover, setHover] = useState<number | null>(null);
-    const series = data.length > 1 ? data.map(v => typeof v === 'number' && Number.isFinite(v) ? v : 0) : [0, 0];
-    const max = domain ? domain[1] : Math.max(...series);
-    const min = domain ? domain[0] : Math.min(...series);
+    const series = Array.isArray(data) && data.length > 1 ? data.map(v => typeof v === 'number' && Number.isFinite(v) ? v : 0) : [0, 0];
+    const validDomain = domain && Number.isFinite(domain[0]) && Number.isFinite(domain[1]);
+    const max = validDomain ? domain[1] : Math.max(...series);
+    const min = validDomain ? domain[0] : Math.min(...series);
     const span = max - min || 1;
+    const timed = Array.isArray(timestamps) && timestamps.length === series.length && timestamps.every(t => typeof t === 'number' && Number.isFinite(t)) && timestamps.at(-1)! > timestamps[0];
     const points = series.map((v, i) => {
-        const timed = timestamps?.length === series.length && timestamps.at(-1)! > timestamps[0];
-        const x = timed ? ((timestamps[i] - timestamps[0]) / (timestamps.at(-1)! - timestamps[0])) * 100 : (i / (series.length - 1)) * 100;
+        const x = timed ? ((timestamps![i] - timestamps![0]) / (timestamps!.at(-1)! - timestamps![0])) * 100 : (i / (series.length - 1)) * 100;
         const y = reference ? 30 - ((v - min) / span) * 26 : 25 - ((v - min) / span) * 22;
         return [x, y] as const;
     });
@@ -107,7 +110,9 @@ export function Spark({ data, height = 28, tone = 'var(--st-accent)', domain, ax
     };
     const activeHover = hover !== null && hover >= 0 && hover < points.length ? hover : null;
     const shown = activeHover !== null ? series[activeHover] : null;
-    const secondsAgo = activeHover !== null ? timestamps?.[activeHover] !== undefined ? Math.max(0, Math.round(((timestamps.at(-1) ?? 0) - timestamps[activeHover]) / 1000)) : series.length - 1 - activeHover : 0;
+    const sparkLastTs = timestamps?.at(-1);
+    const sparkHoverTs = activeHover !== null ? timestamps?.[activeHover] : undefined;
+    const secondsAgo = activeHover !== null ? (typeof sparkLastTs === 'number' && Number.isFinite(sparkLastTs) && typeof sparkHoverTs === 'number' && Number.isFinite(sparkHoverTs) ? Math.max(0, Math.round((sparkLastTs - sparkHoverTs) / 1000)) : series.length - 1 - activeHover) : 0;
     return (<div className="spark" style={{ height }} onMouseMove={onMove} onMouseLeave={() => setHover(null)} tabIndex={0} role="group" aria-label={tr("{0}. Use arrow keys to inspect samples.", [axisLabel ?? 'Chart'])} onFocus={() => setHover(series.length - 1)} onBlur={() => setHover(null)} onKeyDown={e => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
                 return;
@@ -138,15 +143,16 @@ export function Gauge({ value, size = 150, label, sub, tone = 'var(--st-accent)'
     sub?: string;
     tone?: string;
 }) {
+    const safeSize = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 150;
     const clamped = typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
     const dash = (ARC * clamped) / 100;
-    return (<div className="st-gauge" style={{ width: size, height: size }}>
-      <svg viewBox="0 0 120 120" width={size} height={size} role="img" aria-label={tr(label ?? `${Math.round(clamped)}%`)}>
+    return (<div className="st-gauge" style={{ width: safeSize, height: safeSize }}>
+      <svg viewBox="0 0 120 120" width={safeSize} height={safeSize} role="img" aria-label={tr(label ?? `${Math.round(clamped)}%`)}>
         <circle className="st-gauge__track" cx="60" cy="60" r="50" fill="none" strokeWidth="10" strokeLinecap="round" strokeDasharray={`${ARC} ${CIRC}`} transform="rotate(135 60 60)"/>
         <circle className="st-gauge__fill" cx="60" cy="60" r="50" fill="none" stroke={tone} strokeWidth="10" strokeLinecap="round" strokeDasharray={`${dash} ${CIRC}`} transform="rotate(135 60 60)" style={{ transition: 'stroke-dasharray 400ms var(--st-ease)', opacity: dash >= 3 ? 1 : 0 }}/>
       </svg>
       <div className="gauge__readout">
-        <span style={{ fontSize: size * 0.2, fontWeight: 900, lineHeight: 1, fontVariantNumeric: 'tabular-nums' }}>
+        <span style={{ fontSize: safeSize * 0.2, fontWeight: 900, lineHeight: 1, fontVariantNumeric: 'tabular-nums' }}>
           {tr(label ?? `${Math.round(clamped)}%`)}
         </span>
         {tr(sub ? <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--st-ink-muted)' }}>{tr(sub)}</span> : null)}

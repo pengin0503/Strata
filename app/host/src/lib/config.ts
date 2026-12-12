@@ -31,7 +31,12 @@ export function readConfig(text: string): ConfigDocument {
   if (!value.expert || typeof value.expert !== 'object') throw new Error('Add an expert settings object.');
   // Accept the original array export when opening older saved files.
   const expert = Array.isArray(value.expert)
-    ? Object.fromEntries(value.expert.map(p => [p.id, p.value]))
+    ? Object.fromEntries(value.expert.map((p, idx) => {
+        if (!p || typeof p !== 'object' || Array.isArray(p) || typeof (p as { id?: unknown }).id !== 'string' || !(p as { id: string }).id) {
+          throw new Error(`expert[${idx}]: each entry must be an object with a text id.`);
+        }
+        return [(p as { id: string }).id, (p as { value?: unknown }).value];
+      }))
     : value.expert;
   for (const [key, v] of Object.entries(expert)) {
     if (!['string', 'number', 'boolean'].includes(typeof v)) throw new Error(`${key}: use a text, number or true/false value.`);

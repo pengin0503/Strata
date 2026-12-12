@@ -34,11 +34,13 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import math
 import os
 import random
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -110,6 +112,8 @@ def parse_request(req: dict, cfg: dict) -> dict:
     """The fields of one /v1/images/generations request, checked.  Unknown OpenAI fields (quality, style, user,
     moderation) are accepted and ignored; an output format other than PNG is refused.  OpenAI's background:
     "transparent" keeps the model's own alpha; "opaque", "auto" or none puts the picture on white (flatten_png)."""
+    if not isinstance(req, dict):
+        raise ImageRequestError("request body must be a JSON object")
     prompt = req.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ImageRequestError("prompt: a non-empty string")
@@ -179,9 +183,18 @@ def image_env(cfg: dict, base: dict | None = None) -> dict:
     GPU to use when the config names one, and the config's own "env"."""
     env = quiet_crash_env(dict(os.environ if base is None else base))      # ggml's backtrace starts gdb: never on a user's machine
     dirs = [str(d) for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    if sys.platform.startswith("linux"):
+        rocm_root = env.get("ROCM_PATH") or ("/opt/rocm" if base is None and cfg.get("backend") == "hip" else "")
+        if rocm_root:
+            for sub in ("lib", "lib64"):
+                cand = str(Path(rocm_root) / sub)
+                if Path(cand).is_dir() and cand not in dirs:
+                    dirs.append(cand)
     if dirs:
-        var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        existing = [p for p in env.get(var, "").split(os.pathsep) if p]
+        merged = dirs + [p for p in existing if p not in dirs]
+        env[var] = os.pathsep.join(merged)
     gpu = cfg.get("gpu")
     if gpu is not None:
         var = {"cuda": "CUDA_VISIBLE_DEVICES", "hip": "HIP_VISIBLE_DEVICES",
@@ -426,7 +439,12 @@ class ImageGen:
 
     def _prune(self) -> None:
         """Keep the newest keep_files PNGs of response_format url (the oldest go)."""
-        files = sorted((p for p in self.dir.glob("*.png") if FILE_NAME.match(p.name)), key=lambda p: p.stat().st_mtime)
+        def _mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+        files = sorted((p for p in self.dir.glob("*.png") if FILE_NAME.match(p.name)), key=_mtime)
         for p in files[:max(0, len(files) - self.keep_files)]:
             with contextlib.suppress(OSError):
                 p.unlink()
@@ -456,46 +474,75 @@ class ImageGen:
             with contextlib.suppress(OSError):
                 work.rmdir()
             raise
-        timeout = float(self.cfg.get("timeout_s") or 3600)
+        raw_timeout = self.cfg.get("timeout_s")
+        try:
+            timeout = float(raw_timeout) if raw_timeout is not None else 3600.0
+            if not math.isfinite(timeout) or timeout <= 0:
+                timeout = 3600.0
+        except (TypeError, ValueError):
+            timeout = 3600.0
         logf = work / "sd-cli.log"
         t0 = time.monotonic()
         self.progress = (0, job["steps"])
-        with self.lock:
-            with open(logf, "w", encoding="utf-8", errors="replace") as lf:
-                try:
-                    from serve import lifeline
-                    proc = lifeline.popen(cmd, "image", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                          stdin=subprocess.DEVNULL, env=image_env(self.cfg),
-                                          cwd=str(work), text=True, errors="replace", bufsize=1)
-                except OSError as e:
-                    raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
-                why = None
-
-                def pump():
-                    for line in proc.stdout:
-                        lf.write(line)
-                        m = STEP_LINE.search(line)
-                        if m:
-                            self.progress = (int(m.group(1)), int(m.group(2)))
-                reader = threading.Thread(target=pump, daemon=True)
-                reader.start()
-                while proc.poll() is None:
-                    if cancel is not None and cancel.is_set():
-                        why = "cancelled (the client left)"
-                    elif time.monotonic() - t0 > timeout:
-                        why = f"it ran past timeout_s ({timeout:g} s)"
-                    if why:
-                        proc.kill()
-                        break
-                    time.sleep(0.2)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=30)
-                reader.join(timeout=10)
-        secs = time.monotonic() - t0
-        self.progress = None
-        log = logf.read_text(encoding="utf-8", errors="replace")
-        outs = [work / f"img_{i}.png" for i in range(job["n"])]
         try:
+            with self.lock:
+                with open(logf, "w", encoding="utf-8", errors="replace") as lf:
+                    try:
+                        from serve import lifeline
+                        proc = lifeline.popen(cmd, "image", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                              stdin=subprocess.DEVNULL, env=image_env(self.cfg),
+                                              cwd=str(work), text=True, errors="replace", bufsize=1)
+                    except OSError as e:
+                        self.totals["failed"] += 1
+                        raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
+                    why = None
+
+                    def pump():
+                        try:
+                            for line in proc.stdout:
+                                lf.write(line)
+                                m = STEP_LINE.search(line)
+                                if m:
+                                    self.progress = (int(m.group(1)), int(m.group(2)))
+                        except (OSError, ValueError):
+                            pass
+                    reader = threading.Thread(target=pump, daemon=True)
+                    reader.start()
+                    try:
+                        while proc.poll() is None:
+                            if cancel is not None and cancel.is_set():
+                                why = "cancelled (the client left)"
+                            elif time.monotonic() - t0 > timeout:
+                                why = f"it ran past timeout_s ({timeout:g} s)"
+                            if why:
+                                with contextlib.suppress(OSError):
+                                    proc.terminate()
+                                try:
+                                    proc.wait(timeout=3.0)
+                                except subprocess.TimeoutExpired:
+                                    with contextlib.suppress(OSError):
+                                        proc.kill()
+                                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                                        proc.wait(timeout=5.0)
+                                break
+                            time.sleep(0.2)
+                        if proc.poll() is None:
+                            try:
+                                proc.wait(timeout=30)
+                            except subprocess.TimeoutExpired:
+                                with contextlib.suppress(OSError):
+                                    proc.kill()
+                                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                                    proc.wait(timeout=5.0)
+                    finally:
+                        if proc.stdout is not None:
+                            with contextlib.suppress(OSError):
+                                proc.stdout.close()
+                        reader.join(timeout=10)
+            secs = time.monotonic() - t0
+            self.progress = None
+            log = logf.read_text(encoding="utf-8", errors="replace")
+            outs = [work / f"img_{i}.png" for i in range(job["n"])]
             if why or proc.returncode != 0 or not all(p.is_file() for p in outs):
                 self.totals["failed"] += 1
                 tail = "\n".join(log.strip().splitlines()[-12:])
@@ -505,6 +552,7 @@ class ImageGen:
                 raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
             images = [p.read_bytes() for p in outs]
         finally:
+            self.progress = None
             for p in work.iterdir():
                 with contextlib.suppress(OSError):
                     p.unlink()

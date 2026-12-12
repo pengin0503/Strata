@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -294,14 +295,24 @@ struct MixMtpDrafter {
                 } else if (std::strcmp(env_tier, "auto") == 0) {
                     size_t free_b = 0, total_b = 0;
                     if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+                        size_t eff_free_b = free_b;
+                        if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
+                            const long long cap_v = std::atoll(cap_env);
+                            if (cap_v >= 4096) {
+                                const size_t cap_b = static_cast<size_t>(cap_v) << 20;
+                                const size_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
+                                const size_t cap_avail = (cap_b > used_b) ? (cap_b - used_b) : 0;
+                                eff_free_b = std::min(eff_free_b, cap_avail);
+                            }
+                        }
                         size_t reserve_mib = 1024;
                         if (const char* env_res = std::getenv("STRATA_MIX_MTP_EXPERT_VRAM_RESERVE_MIB")) {
                             const long r = std::strtol(env_res, nullptr, 10);
                             if (r >= 0 && r <= 16384) reserve_mib = static_cast<size_t>(r);
                         }
                         const size_t reserve_b = reserve_mib << 20;
-                        if (free_b < reserve_b + total_packed) {
-                            const size_t budget = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+                        if (eff_free_b < reserve_b + total_packed) {
+                            const size_t budget = (eff_free_b > reserve_b) ? (eff_free_b - reserve_b) : 0;
                             size_t used = 0;
                             vram_keep = 0;
                             for (int e = 0; e < c.n_exp; ++e) {
@@ -353,25 +364,32 @@ struct MixMtpDrafter {
             const uint8_t* d_sec4_ram = nullptr;
             if (ram_cur > 0) {
                 check(hipHostMalloc(&h_sec4_ram_pinned, ram_cur, hipHostMallocMapped), "mtp sec4 ram pinned");
-                std::memset(h_sec4_ram_pinned, 0, ram_cur);
                 void* d_ram_ptr = nullptr;
                 check(hipHostGetDevicePointer(&d_ram_ptr, h_sec4_ram_pinned, 0), "mtp sec4 ram devptr");
                 d_sec4_ram = static_cast<const uint8_t*>(d_ram_ptr);
             }
 
-            std::vector<uint8_t> packed_vram(vram_cur, 0);
+            // Avoid full-buffer zero-fill on DDR5; zero only each expert's 0..255B alignment tail.
+            std::unique_ptr<uint8_t[]> packed_vram(vram_cur > 0 ? new uint8_t[vram_cur] : nullptr);
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
-                uint8_t* dst = in_vram[e] ? (packed_vram.data() + pool_offs[e]) : (h_sec4_ram_pinned + pool_offs[e]);
+                uint8_t* dst = in_vram[e] ? (packed_vram.get() + pool_offs[e]) : (h_sec4_ram_pinned + pool_offs[e]);
                 uint16_t* sxd = reinterpret_cast<uint16_t*>(dst);
                 for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;  // fp16 1.0
                 const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
-                std::memcpy(dst + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
+                const size_t body_len = static_cast<size_t>(en.dn_offset) + dn_b;
+                std::memcpy(dst + sx, raw.data() + en.body_offset, body_len);
+                const size_t payload_b = sx + body_len;
+                const size_t pad_b = static_cast<size_t>(desc[e].body_bytes) - payload_b;
+                if (pad_b > 0) std::memset(dst + payload_b, 0, pad_b);
             }
+            // Release raw staging buffer before VRAM allocation/upload to cut peak DDR5 RSS in half.
+            raw.clear();
+            raw.shrink_to_fit();
 
             if (vram_cur > 0) {
                 check(hipMalloc(&sec4, vram_cur), "mtp sec4");
-                check(hipMemcpy(sec4, packed_vram.data(), vram_cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
+                check(hipMemcpy(sec4, packed_vram.get(), vram_cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
             }
             sec4_dev_base = sec4 ? sec4 : d_sec4_ram;
             expert_bytes = vram_cur;
@@ -538,8 +556,8 @@ struct MixMtpDrafter {
             const size_t q4_b = static_cast<size_t>(frspec_rows) * (head.K / 2);
             const size_t s4_b = static_cast<size_t>(frspec_rows) * (head.K / 128) * sizeof(uint16_t);
             check(hipMalloc(&d_fr_ids, ids_b), "mtp d_fr_ids");
-            check(hipMemcpy(d_fr_ids, fr_ids.data(), ids_b, hipMemcpyHostToDevice), "mtp fr_ids h2d");
-            h_fr_ids = fr_ids;
+            h_fr_ids = std::move(fr_ids);
+            check(hipMemcpyAsync(d_fr_ids, h_fr_ids.data(), ids_b, hipMemcpyHostToDevice, stream), "mtp fr_ids h2d");
             check(hipMalloc(&d_lm_q4, q4_b), "mtp d_fr_q4");
             check(hipMalloc(&d_lm_s4, s4_b), "mtp d_fr_s4");
             q4_lm_bytes = ids_b + q4_b + s4_b;

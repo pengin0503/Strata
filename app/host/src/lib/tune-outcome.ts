@@ -59,7 +59,7 @@ export function readOutcome(result: TuneResult | null | undefined, jobState: 'do
   }
 }
 
-export const tokS = (n: number | null): string => (n == null ? '—' : `${(Math.round(n * 10) / 10).toFixed(1)}`);
+export const tokS = (n: number | null): string => (n == null || !Number.isFinite(n) ? '—' : `${(Math.round(n * 10) / 10).toFixed(1)}`);
 
 /**
  * What the Details of a tuning that did not finish say (#4805): the tuner's own sentence for why (for a start that failed, the engine's last words;
@@ -73,7 +73,7 @@ export function failureDetails(result: TuneResult | null | undefined, hardware?:
   for (const note of result?.notes ?? []) say(note);
   if (!lines.length) return null;
   const machine: string[] = [];
-  if (typeof hardware?.ram_gb === 'number' && hardware.ram_gb > 0) machine.push(`Memory: ${Math.round(hardware.ram_gb)} GB in this PC`);
-  for (const g of hardware?.gpus ?? []) if (g?.name) machine.push(`Graphics card: ${g.name}${g.vram_gb ? `, ${Math.round(g.vram_gb)} GB` : ''}`);
+  if (typeof hardware?.ram_gb === 'number' && Number.isFinite(hardware.ram_gb) && hardware.ram_gb > 0) machine.push(`Memory: ${Math.round(hardware.ram_gb)} GB in this PC`);
+  for (const g of hardware?.gpus ?? []) if (g?.name) machine.push(`Graphics card: ${g.name}${typeof g.vram_gb === 'number' && Number.isFinite(g.vram_gb) && g.vram_gb > 0 ? `, ${Math.round(g.vram_gb)} GB` : ''}`);
   return [...lines, ...(machine.length ? ['', ...machine] : [])].join('\n');
 }

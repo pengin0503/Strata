@@ -19,7 +19,7 @@
  */
 import { spawn } from 'node:child_process';
 import { endTreeThenKill, ownGroup } from './process-tree.mjs';
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { timeSkipDir } from './platform-paths.mjs';
 
@@ -32,7 +32,8 @@ function readRun(root, id) {
   const file = join(root, id, 'run.json');
   if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     // A partially written record is not a run: the job writes atomically, so a parse failure means
     // something else touched the file. Report it as missing rather than as an empty run.
@@ -206,14 +207,22 @@ export function runRoots(record) {
 
 /** The absolute path of one picture of a run, for one side, or null: not a picture, not inside the run's folder, missing or too big. */
 export function runImagePath(record, relPath, version) {
-  if (!imageTypeOf(relPath)) return null;
+  const rel = String(relPath ?? '');
+  if (!rel || rel.includes('\0') || !imageTypeOf(rel)) return null;
   const { baseRoot, updatedRoot } = runRoots(record);
   const root = version === 'original' ? baseRoot : version === 'updated' ? updatedRoot : null;
   if (!root) return null;
-  const full = resolve(root, ...String(relPath).split('/'));
+  const full = resolve(root, ...rel.split('/'));
   const inside = relative(resolve(root), full);
   if (!inside || inside.startsWith('..') || isAbsolute(inside)) return null;
-  try { const st = statSync(full); return st.isFile() && st.size <= MAX_IMAGE_BYTES ? full : null; } catch { return null; }
+  try {
+    const realRoot = realpathSync(root);
+    const realFull = realpathSync(full);
+    const realInside = relative(realRoot, realFull);
+    if (!realInside || realInside.startsWith('..') || isAbsolute(realInside)) return null;
+    const st = statSync(realFull);
+    return st.isFile() && st.size <= MAX_IMAGE_BYTES ? realFull : null;
+  } catch { return null; }
 }
 
 /**
@@ -316,6 +325,7 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       const child = spawn(python, [...pythonArgs, cli, ...args, '--output', 'json'], {
         cwd: repoRoot,
         windowsHide: true,
+        detached: ownGroup(),
         env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', STRATA_TIMESKIP_DIR: root },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -324,18 +334,11 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
+        killTree(child);
       }, timeoutMs);
+      timer.unref?.();
       const onAbort = () => {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
+        killTree(child);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -365,7 +368,7 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
         } catch {
           parsed = null;
         }
-        if (!parsed) {
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           resolve({ ok: false, code, error: stderr.trim() || stdout.trim() || `the command exited ${code} with no JSON` });
           return;
         }
@@ -486,7 +489,7 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
         await new Promise(r => setTimeout(r, 100));
       }
       if (!id) {
-        if (!closed) { try { child.kill('SIGTERM'); } catch { /* gone */ } return { ok: false, code: 6, error: 'the Time-skip job did not start in time' }; }
+        if (!closed) { killTree(child); return { ok: false, code: 6, error: 'the Time-skip job did not start in time' }; }
         let message = closed.error ?? '';
         try { const parsed = JSON.parse(out.trim().split('\n').filter(Boolean).pop() ?? ''); message = message || parsed?.error?.message || parsed?.error || ''; } catch { /* not JSON */ }
         return { ok: false, code: closed.code ?? 6, error: String(message || err.trim() || out.trim() || 'the Time-skip command ended without a run').slice(0, 600) };
@@ -497,7 +500,8 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       // before it settled (afterwards `?? Promise.resolve()` answers at once), so the ended run leaves both. The
       // run's own record on disk is what stays, and `list` reads that.
       void ended.then(() => { live.delete(id); endedOf.delete(id); });
-      return { ok: true, run: withLive(summarise(readRun(root, id))) };
+      const started = readRun(root, id);
+      return started ? { ok: true, run: withLive(summarise(started)) } : { ok: false, code: 6, error: 'the Time-skip run record disappeared' };
     },
 
     /** Apply the retained result, or preview it. Refuses when the destination changed. */

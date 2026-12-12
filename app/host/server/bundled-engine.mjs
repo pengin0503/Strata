@@ -11,7 +11,7 @@
  */
 import { constants as fsConstants, createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -34,7 +34,7 @@ async function readManifest(folder) {
 }
 
 function plainRelative(path) {
-  if (typeof path !== 'string' || !path || path.startsWith('/') || path.startsWith('\\') || /^[a-z]:/i.test(path)) return null;
+  if (typeof path !== 'string' || !path || path.includes('\0') || path.startsWith('/') || path.startsWith('\\') || /^[a-z]:/i.test(path)) return null;
   const parts = path.split(/[\\/]/);
   return parts.some(p => !p || p === '..' || p === '.') ? null : parts.join('/');
 }
@@ -104,25 +104,26 @@ const BACKEND_OF_VENDOR = [['10de', 'cuda'], ['1002', 'hip'], ['8086', 'sycl']];
  * Every engine family this PC's graphics cards can run, in the order NVIDIA, AMD, Intel; STRATA_ENGINE_BACKEND wins. A PC with two
  * makes lists both, so a build for either make is accepted (recommend, never force).
  */
-export function gpuBackendsHere(env = process.env, { vendors = windowsDisplayVendors() } = {}) {
+export function gpuBackendsHere(env = process.env, { vendors = windowsDisplayVendors(), drmDir = '/sys/class/drm', nvidiaDriver = nvidiaDriverVersion } = {}) {
   const forced = String(env.STRATA_ENGINE_BACKEND ?? '').trim().toLowerCase();
   if (forced) return ['cuda', 'hip', 'sycl'].includes(forced) ? [forced] : [];
   if (vendors.size) {
     const list = BACKEND_OF_VENDOR.filter(([vendor]) => vendors.has(vendor)).map(([, backend]) => backend);
     if (list.length) return list;
   }
-  if (nvidiaDriverVersion()) return ['cuda'];
+  const found = new Set();
+  if (nvidiaDriver()) found.add('cuda');
   try {
-    const base = '/sys/class/drm';
     const seen = new Set();
-    for (const card of readdirSync(base)) {
+    for (const card of readdirSync(drmDir)) {
       if (!/^card\d+$/.test(card)) continue;
-      try { seen.add(readFileSync(`${base}/${card}/device/vendor`, 'utf8').trim().toLowerCase()); } catch { /* no vendor file */ }
+      try { seen.add(readFileSync(`${drmDir}/${card}/device/vendor`, 'utf8').trim().toLowerCase()); } catch { /* no vendor file */ }
     }
-    const list = [['0x10de', 'cuda'], ['0x1002', 'hip'], ['0x8086', 'sycl']].filter(([vendor]) => seen.has(vendor)).map(([, backend]) => backend);
-    if (list.length) return list;
+    for (const [vendor, backend] of [['0x10de', 'cuda'], ['0x1002', 'hip'], ['0x8086', 'sycl']]) {
+      if (seen.has(vendor)) found.add(backend);
+    }
   } catch { /* not Linux */ }
-  return [];
+  return ['cuda', 'hip', 'sycl'].filter(backend => found.has(backend));
 }
 
 /**
@@ -167,7 +168,7 @@ export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
     if (!rel || !/^[0-9a-f]{64}$/i.test(String(item.sha256 ?? '')) || !Number.isInteger(item.bytes)) return false;
     const path = join(folder, ...rel.split('/'));
     let info;
-    try { info = await stat(path); } catch { return false; }
+    try { info = await lstat(path); } catch { return false; }
     if (!info.isFile() || info.size !== item.bytes) return false;
     if (deep && (await sha256(path)).toLowerCase() !== String(item.sha256).toLowerCase()) return false;
   }

@@ -92,24 +92,28 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
     const file = useRef<HTMLInputElement>(null);
     const started = useRef(false);
 
+    const mounted = useRef(true);
+    useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const look = useCallback(() => {
         setInfo(null);
         setProblem('');
-        api.get<FirstRunInfo>('/api/engine/first-run').then(setInfo, e => setInfo({ status: 'error', gpus: [], message: e instanceof Error ? e.message : String(e) }));
+        api.get<FirstRunInfo>('/api/engine/first-run').then(v => { if (mounted.current) setInfo(v); }, e => { if (mounted.current) setInfo({ status: 'error', gpus: [], message: e instanceof Error ? e.message : String(e) }); });
     }, []);
     useEffect(() => { look(); }, [look]);
 
     // follow the download / install job
     useEffect(() => {
+        let alive = true;
         const timer = setInterval(() => {
             if (!started.current) return;
             api.get<{ job: NativeJob | null }>('/api/engine/job').then(r => {
+                if (!alive) return;
                 setJob(r.job);
                 if (r.job?.state === 'done') setFinished(true);
                 if (r.job && r.job.state !== 'running') started.current = false;
             }, () => { });
         }, 700);
-        return () => clearInterval(timer);
+        return () => { alive = false; clearInterval(timer); };
     }, []);
 
     async function start() {

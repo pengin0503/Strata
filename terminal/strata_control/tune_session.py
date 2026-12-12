@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import random
 import re
@@ -249,7 +250,13 @@ class FileLock:
             return self
         except TimeoutError:
             self._fh.close()
+            self._fh = None
             raise StartFailed("TIMEOUT", f"the lock {self.path} was not free within {int(self.wait_s)} s") from None
+        except BaseException:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+            raise
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, old)
@@ -270,11 +277,17 @@ class FileLock:
             except OSError:
                 if time.time() > deadline:
                     self._fh.close()
+                    self._fh = None
                     raise StartFailed("TIMEOUT", f"the lock {self.path} was not free within {int(self.wait_s)} s")
                 if not told:
                     self.log(f"waiting for the lock {self.path}")
                     told = True
                 time.sleep(2.0)
+            except BaseException:
+                if self._fh is not None:
+                    self._fh.close()
+                    self._fh = None
+                raise
 
     def __exit__(self, *exc: object) -> None:
         try:
@@ -356,8 +369,19 @@ class WorkerEngine:
         try:
             with loopback.urlopen(req, timeout=timeout) as r:
                 data = json.loads(r.read())
+            if not isinstance(data, dict):
+                raise ValueError("the worker returned a non-object JSON response")
         except urllib.error.HTTPError as e:
-            reason = f"the worker refused the request ({e.code}): {e.read()[:200]!r}"
+            try:
+                err_body = e.read()[:200]
+            except OSError:
+                err_body = b""
+            finally:
+                try:
+                    e.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            reason = f"the worker refused the request ({e.code}): {err_body!r}"
             status = "NO_TOKENS"
             if e.code >= 500:                    # the engine stopped under this request: its own last error line is the cause, and an allocation failure is an OOM (#5078)
                 native = native_failure(self.log_text()[-8000:])
@@ -377,9 +401,12 @@ class WorkerEngine:
     def decode_once(self, tune: dict[str, Any] | None = None, tokens: int = 200) -> float | None:
         for prompt in DECODE_PROMPTS:
             data = self.chat(prompt, tokens, tune)
-            t = data.get("timings") or {}
+            raw_t = data.get("timings")
+            t = raw_t if isinstance(raw_t, dict) else {}
             n, rate = t.get("predicted_n"), t.get("predicted_per_second")
-            if n and rate and n >= max(32, tokens // 2):
+            if (isinstance(n, (int, float)) and not isinstance(n, bool) and n >= max(32, tokens // 2)
+                    and isinstance(rate, (int, float)) and not isinstance(rate, bool)
+                    and math.isfinite(float(rate)) and float(rate) > 0):
                 return float(rate)
         return None
 
@@ -413,10 +440,12 @@ class WorkerEngine:
         salt = secrets.token_hex(6)
         text = make_prompt(tokens, salt, self.s.chars_per_token)
         data = self.chat(text, 8)
-        t = data.get("timings") or {}
-        usage = data.get("usage") or {}
+        raw_t = data.get("timings")
+        t = raw_t if isinstance(raw_t, dict) else {}
+        raw_u = data.get("usage")
+        usage = raw_u if isinstance(raw_u, dict) else {}
         pt = usage.get("prompt_tokens")
-        if isinstance(pt, int) and pt > 64 and not self.s.calibrated:
+        if isinstance(pt, int) and not isinstance(pt, bool) and pt > 64 and not self.s.calibrated:
             self.s.chars_per_token = max(2.0, min(8.0, self.s.chars_per_token * tokens / pt))
             self.s.calibrated = True
         rate = t.get("prompt_per_second")
@@ -424,8 +453,10 @@ class WorkerEngine:
         if t.get("cache_n") and t.get("prompt_n") and t["cache_n"] > 0.1 * (t["prompt_n"] + t["cache_n"]):
             rate = None
         ms = t.get("prompt_ms")
-        return {"rate": float(rate) if rate else None, "ttft_s": float(ms) / 1000.0 if ms else None,
-                "tokens": pt if isinstance(pt, int) else None}
+        rate_ok = isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)) and float(rate) > 0
+        ms_ok = isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(float(ms)) and float(ms) > 0
+        return {"rate": float(rate) if rate_ok else None, "ttft_s": float(ms) / 1000.0 if ms_ok else None,
+                "tokens": pt if isinstance(pt, int) and not isinstance(pt, bool) else None}
 
     def measure(self, spec: RequestSet) -> RunResult:
         t0 = time.time()
@@ -558,8 +589,14 @@ class WorkerSession:
                     spawn_env.pop(k, None)
             spawn_env["PYTHONUNBUFFERED"] = "1"
             spawn_env["STRATA_NO_PRESET"] = "1"          # measure the configuration as given, not a saved tuning on top
+            if sys.platform.startswith("linux"):
+                rocm_root = spawn_env.get("ROCM_PATH") or "/opt/rocm"
+                rocm_dirs = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
+                if rocm_dirs:
+                    existing = [p for p in spawn_env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+                    spawn_env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
             before = tune_machine.gpu_used_mib()
-            wl = open(worker_log, "w")
+            wl = open(worker_log, "w", encoding="utf-8", errors="replace")
             argv = [self.python, "-m", "serve.server", "--engine", "strata", "--config", str(cfg_path),
                     "--host", "127.0.0.1", "--port", str(port)]
             t0 = time.time()
@@ -598,12 +635,15 @@ class WorkerSession:
             finally:
                 try:
                     if proc.poll() is None:
-                        proc.terminate()
+                        with contextlib.suppress(OSError):
+                            proc.terminate()
                         try:
                             proc.wait(timeout=60)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=30)
+                            with contextlib.suppress(OSError):
+                                proc.kill()
+                            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                                proc.wait(timeout=30)
                 finally:
                     wl.close()
                     # the engine gives its graphics memory back a moment after it exits

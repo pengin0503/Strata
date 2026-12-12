@@ -39,8 +39,10 @@ export function RunExpertEditor({ engine, config, text, onChange, onText, onRest
         const link = document.createElement('a');
         link.href = url;
         link.download = 'strata-run-config.json';
+        document.body.appendChild(link);
         link.click();
-        URL.revokeObjectURL(url);
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
     return <section className="run-expert run-card" aria-label={tr("Expert settings")}>
     <div className="run-card__head"><span><Icon name="sliders" size={19}/><h2>{tr("Expert settings")}</h2></span><span className="xs muted">{tr(changed.length)}{tr(" custom values")}</span></div>
@@ -64,7 +66,7 @@ export function RunExpertEditor({ engine, config, text, onChange, onText, onRest
             const selected = e.target.files?.[0];
             e.target.value = '';
             if (selected)
-                void selected.text().then(value => { onChange(readConfig(value)); setTab('json'); }).catch(error => onError(error.message));
+                void selected.text().then(value => { onChange(readConfig(value)); setTab('json'); }).catch(error => onError(error instanceof Error ? error.message : String(error ?? 'Could not read configuration file.')));
         }}/>
   </section>;
 }

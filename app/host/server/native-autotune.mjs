@@ -5,6 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { endTreeThenKill, ownGroup } from './process-tree.mjs';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -19,7 +20,7 @@ function parseJsonOutput(raw) {
   if (!text) return null;
   const start = text.indexOf('{');
   if (start < 0) return null;
-  try { return JSON.parse(text.slice(start)); } catch { return null; }
+  try { const p = JSON.parse(text.slice(start)); return p && typeof p === 'object' && !Array.isArray(p) ? p : null; } catch { return null; }
 }
 
 function lastErrorLine(stderr, fallback) {
@@ -59,7 +60,7 @@ export function createAutoTune({ launcher, workDir, spawnProcess = spawn, pollMs
 
   const spawnStrata = args => {
     const l = launcher();
-    return spawnProcess(l.command, [...(l.prefix ?? []), ...args], { cwd: l.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: l.env });
+    return spawnProcess(l.command, [...(l.prefix ?? []), ...args], { cwd: l.cwd, windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'], env: l.env });
   };
 
   /** Run one CLI command and read its JSON. Rejects only when the command cannot start or times out. */
@@ -69,7 +70,12 @@ export function createAutoTune({ launcher, workDir, spawnProcess = spawn, pollMs
       const streams = collectStreams(child);
       let done = false;
       const finish = (fn, v) => { if (done) return; done = true; clearTimeout(alarm); fn(v); };
-      const alarm = setTimeout(() => { try { child.kill(); } catch { /* gone */ } finish(reject, new Error('Strata did not answer in time.')); }, timeoutMs);
+      const alarm = setTimeout(() => {
+        if (Number.isInteger(child?.pid) && child.pid > 0) endTreeThenKill(child, 2000);
+        else { try { child.kill('SIGTERM'); } catch { /* gone */ } }
+        finish(reject, new Error('Strata did not answer in time.'));
+      }, timeoutMs);
+      alarm.unref?.();
       child.on('error', e => finish(reject, new Error(`Strata could not start: ${e.message}`)));
       child.on('close', code => {
         finish(resolve, { code, json: parseJsonOutput(streams.out), text: streams.out.trim(), stderr: streams.err.trim() });
@@ -138,7 +144,7 @@ export function createAutoTune({ launcher, workDir, spawnProcess = spawn, pollMs
           if (raw === lastStatusRaw) return;
           lastStatusRaw = raw;
           const p = JSON.parse(raw);
-          if (p && p.state !== 'done') {
+          if (p && typeof p === 'object' && !Array.isArray(p) && p.state !== 'done') {
             job.progress = {
               stage: p.stage, text: p.text ?? null, minutesLeft: p.minutes_left ?? null,
               runsDone: p.runs_done ?? 0, runsPlanned: p.runs_planned ?? 0, elapsedS: p.elapsed_s ?? 0,
@@ -149,6 +155,7 @@ export function createAutoTune({ launcher, workDir, spawnProcess = spawn, pollMs
         } catch { /* not written yet */ }
       };
       const timer = setInterval(poll, pollMs);
+      timer.unref?.();
       try {
         const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
         clearInterval(timer);

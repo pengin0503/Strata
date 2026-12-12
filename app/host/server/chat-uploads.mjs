@@ -8,8 +8,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, sep } from 'node:path';
 
 export const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
 export const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
@@ -17,6 +17,7 @@ export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_IMAGES = 4;
 
 const safeName = name => String(name ?? 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file';
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** The files of a multipart/form-data body: [{ name, type, bytes }]. */
 export function parseMultipart(body, contentType) {
@@ -51,8 +52,13 @@ export function createUploads({ dir, folderOf, attachments }) {
   const index = new Map();   // id -> { id, chatId, name, type, size, file }
   const metaFile = id => join(dir, id + '.json');
   const load = id => {
+    if (!SAFE_ID_RE.test(id)) return null;
     if (index.has(id)) return index.get(id);
-    try { const m = JSON.parse(readFileSync(metaFile(id), 'utf8')); index.set(id, m); return m; } catch { return null; }
+    try {
+      const m = JSON.parse(readFileSync(metaFile(id), 'utf8'));
+      if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+      index.set(id, m); return m;
+    } catch { return null; }
   };
 
   /** Store one file; returns what the page needs to show it. */
@@ -73,9 +79,16 @@ export function createUploads({ dir, folderOf, attachments }) {
     const root = folderOf(chatId);
     const target = join(root, '.strata', 'attachments');
     mkdirSync(target, { recursive: true });
-    let name = safeName(f.name), n = 1;
-    while (existsSync(join(target, name))) name = `${basename(f.name, extname(f.name))}-${++n}${extname(f.name)}`.replace(/[\\/:*?"<>|]/g, '_');
-    const path = join(target, name);
+    const realRoot = realpathSync(root);
+    const realTarget = realpathSync(target);
+    const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+    if (realTarget !== realRoot && !realTarget.startsWith(rootPrefix)) throw Object.assign(new Error('Attachment folder is outside this chat workspace.'), { code: 'outside' });
+    const baseSafe = safeName(f.name);
+    const ext = extname(baseSafe);
+    const stem = basename(baseSafe, ext) || 'file';
+    let name = baseSafe, n = 1;
+    while (existsSync(join(realTarget, name))) name = safeName(`${stem.slice(0, 100)}-${++n}${ext}`);
+    const path = join(realTarget, name);
     writeFileSync(path, f.bytes);
     attachments.add(chatId, path);
     return { id: null, kind: 'file', name, type: f.type, size: f.bytes.length, path, attached: true };
@@ -89,8 +102,10 @@ export function createUploads({ dir, folderOf, attachments }) {
       if (/^multipart\/form-data/i.test(ct)) files = parseMultipart(body, ct);
       else if (/^application\/json/i.test(ct)) {
         const j = JSON.parse(body.toString('utf8') || '{}');
+        if (!j || typeof j !== 'object') throw new Error('This upload is not readable. Try again.');
         const list = Array.isArray(j.files) ? j.files : [j];
         files = list.map(x => {
+          if (!x || typeof x !== 'object') throw new Error('A picture must be sent as a data address (data:image/png;base64,...).');
           const m = /^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/.exec(String(x.dataUrl ?? x.url ?? ''));
           if (!m) throw new Error('A picture must be sent as a data address (data:image/png;base64,...).');
           return { name: x.name ?? 'Picture', type: m[1], bytes: Buffer.from(m[2], 'base64') };
@@ -102,8 +117,14 @@ export function createUploads({ dir, folderOf, attachments }) {
     /** The picture of an upload as { bytes, type, name }, for the page and for the model. */
     image(id) {
       const m = load(String(id));
-      if (!m || m.kind !== 'image') return null;
-      try { return { bytes: readFileSync(m.file), type: m.type, name: m.name, chatId: m.chatId }; } catch { return null; }
+      if (!m || m.kind !== 'image' || typeof m.file !== 'string' || m.file.includes('\0')) return null;
+      try {
+        const realDir = realpathSync(dir);
+        const realFile = realpathSync(m.file);
+        const dirPrefix = realDir.endsWith(sep) ? realDir : realDir + sep;
+        if (!realFile.startsWith(dirPrefix) || !lstatSync(realFile).isFile()) return null;
+        return { bytes: readFileSync(realFile), type: m.type, name: m.name, chatId: m.chatId };
+      } catch { return null; }
     },
     /** The pictures a message names (imageIds), as data addresses the engine and the agent take. */
     dataUrls(chatId, ids) {

@@ -4,15 +4,17 @@ import { tr } from './i18n';
 /** Minutes left from recent samples of "GB done": the rate over the last minute and a half, so a stall or a burst does not
  *  swing the estimate. Null until there is enough to say (about 10 s of samples) or when nothing is moving. */
 export function etaMinutes(samples: { at: number; done: number }[], remainingGb: number | undefined): number | null {
-  if (!Number.isFinite(remainingGb) || samples.length < 2) return null;
+  if (!Number.isFinite(remainingGb) || remainingGb! <= 0 || samples.length < 2) return null;
   const first = samples[0], last = samples[samples.length - 1];
+  if (!Number.isFinite(first.at) || !Number.isFinite(last.at) || !Number.isFinite(first.done) || !Number.isFinite(last.done)) return null;
   const seconds = (last.at - first.at) / 1000, gained = last.done - first.done;
-  if (seconds < 10 || gained <= 0) return null;
-  return Math.max(1, Math.ceil((remainingGb! / (gained / seconds)) / 60));
+  if (!Number.isFinite(seconds) || !Number.isFinite(gained) || seconds < 10 || gained <= 0) return null;
+  const mins = Math.ceil((remainingGb! / (gained / seconds)) / 60);
+  return Number.isFinite(mins) ? Math.max(1, mins) : null;
 }
 
 export function etaLabel(minutes: number | null): string {
-  if (minutes === null) return '';
+  if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) return '';
   if (minutes >= 90) {
     const h = Math.floor(minutes / 60), m = minutes % 60;
     return m ? tr('About {0} h {1} min left', [h, m]) : tr('About {0} h left', [h]);
@@ -46,18 +48,26 @@ export function installProgress(install: InstallParts | undefined): { done_gb: n
   /* setup is checking files that are all on disk (strata_mcp combined_progress: file "checking files"): the check's own figure, not the
      parts' (which stood at 96% for the whole check, DL99) */
   const check = install?.download;
-  if (check?.file === 'checking files' && Number.isFinite(check.done_gb) && Number.isFinite(check.total_gb) && (check.total_gb ?? 0) > 0)
-    return { done_gb: check.done_gb!, total_gb: check.total_gb!, remaining_gb: Math.max(0, check.total_gb! - check.done_gb!), percent: Math.min(100, Math.max(0, check.percent ?? Math.floor(100 * check.done_gb! / check.total_gb!))), file: check.file };
+  if (check?.file === 'checking files' && Number.isFinite(check.done_gb) && Number.isFinite(check.total_gb) && (check.total_gb ?? 0) > 0) {
+    const doneGb = Math.max(0, check.done_gb!);
+    const pct = Number.isFinite(check.percent) ? check.percent! : Math.floor(100 * doneGb / check.total_gb!);
+    return { done_gb: doneGb, total_gb: check.total_gb!, remaining_gb: Math.max(0, check.total_gb! - doneGb), percent: Math.min(100, Math.max(0, pct)), file: check.file };
+  }
   const parts =(install?.parts ?? []).filter(p => Number.isFinite(p.total_gb) && (p.total_gb ?? 0) > 0 && p.state !== 'skipped' && p.state !== 'current');
   if (parts.length) {
     const total = parts.reduce((n, p) => n + (p.total_gb ?? 0), 0);
-    const done = Math.min(total, parts.reduce((n, p) => n + Math.min(p.done_gb ?? 0, p.total_gb ?? 0), 0));
+    const done = Math.min(total, parts.reduce((n, p) => n + (Number.isFinite(p.done_gb) ? Math.max(0, Math.min(p.done_gb!, p.total_gb ?? 0)) : 0), 0));
     // 100 once every part is whole (the engine's too); 99 at most while one is still coming
     const whole = parts.every(p => p.state === 'done');
-    return { done_gb: done, total_gb: total, remaining_gb: Math.max(0, total - done), percent: whole ? 100 : Math.min(99, Math.floor(100 * done / total)), file: install?.download?.file };
+    return { done_gb: done, total_gb: total, remaining_gb: Math.max(0, total - done), percent: whole ? 100 : Math.max(0, Math.min(99, Math.floor(100 * done / total))), file: install?.download?.file };
   }
   const d = install?.download;
-  if (d && Number.isFinite(d.done_gb) && Number.isFinite(d.total_gb)) return { done_gb: d.done_gb!, total_gb: d.total_gb!, remaining_gb: Number.isFinite(d.remaining_gb) ? d.remaining_gb! : Math.max(0, d.total_gb! - d.done_gb!), percent: d.percent ?? 0, file: d.file };
+  if (d && Number.isFinite(d.done_gb) && Number.isFinite(d.total_gb)) {
+    const doneGb = Math.max(0, d.done_gb!), totalGb = Math.max(0, d.total_gb!);
+    const remGb = Number.isFinite(d.remaining_gb) ? Math.max(0, d.remaining_gb!) : Math.max(0, totalGb - doneGb);
+    const pct = Number.isFinite(d.percent) ? Math.min(100, Math.max(0, d.percent!)) : 0;
+    return { done_gb: doneGb, total_gb: totalGb, remaining_gb: remGb, percent: pct, file: d.file };
+  }
   return undefined;
 }
 
@@ -68,8 +78,11 @@ export function installStage(install: { parts?: { kind?: string; state?: string;
   const now = parts.find(p => p.state === 'downloading') ?? parts.find(p => !['done', 'current', 'skipped', 'failed'].includes(p.state ?? ''));
   if (!now) return undefined;
   const kind = now.kind === 'model' || now.kind === 'vision' || now.kind === 'engine' || now.kind === 'draft' ? now.kind : 'other';
-  const count = Number(now.files_total) > 1 ? Number(now.files_total) : undefined;
-  return { kind, ...(count ? { index: Math.min(count, Number(now.files_done ?? 0) + 1), count } : {}) };
+  const rawTotal = Number(now.files_total);
+  const count = Number.isFinite(rawTotal) && rawTotal > 1 ? Math.floor(rawTotal) : undefined;
+  const rawDone = Number(now.files_done ?? 0);
+  const doneFiles = Number.isFinite(rawDone) && rawDone >= 0 ? Math.floor(rawDone) : 0;
+  return { kind, ...(count ? { index: Math.min(count, doneFiles + 1), count } : {}) };
 }
 /** While a download server has not answered yet (setup's waiting phase, strata_control/netpolicy.py): setup's own line, translated (net-<lang>.json); undefined otherwise. */
 export function waitingText(install: { phase?: string; label?: string } | undefined): string | undefined {

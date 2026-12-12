@@ -545,6 +545,8 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary,
     onDismiss?: () => void;
 }) {
     const [copied, setCopied] = useState(false);
+    const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => () => { if (copyTimer.current !== null) clearTimeout(copyTimer.current); }, []);
     // A known failure is shown as a sentence and a next step; the original text stays under Details for experts.
     const plain = plainFailure(message);
     const known = plain.kind !== 'plain';
@@ -555,6 +557,6 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary,
     // An unrecognised failure still goes through plainFailure: it peels an
     // `{"error":"…"}` body down to the sentence, where userError only capitalised
     // the JSON and showed an object to the person.
-    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void navigator.clipboard?.writeText(raw).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }, () => {}); }}>{copied ? tr("Copied") : copyLabel}</button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
+    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void navigator.clipboard?.writeText(raw).then(() => { setCopied(true); if (copyTimer.current !== null) clearTimeout(copyTimer.current); copyTimer.current = setTimeout(() => { copyTimer.current = null; setCopied(false); }, 1600); }, () => {}); }}>{copied ? tr("Copied") : copyLabel}</button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
 }
 export function PreviewBadge() { const demo = useStore(s => s.library?.mode === 'simulated'); return demo ? <span className="preview-badge">{tr("Preview build")}</span> : null; }

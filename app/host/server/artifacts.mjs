@@ -1,10 +1,25 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { externalEnvironment } from './external-env.mjs';
-const run=(command,args)=>promisify(execFile)(command,args,{env:externalEnvironment()});   // xdg-open and the apps it starts: the environment the AppImage was started from
+const run=(command,args)=>{
+  const env=externalEnvironment();   // xdg-open and the apps it starts: the environment the AppImage was started from
+  if(command==='xdg-open'){
+    return new Promise((res,rej)=>{
+      let child;
+      try{child=spawn(command,args,{detached:true,stdio:'ignore',env});}catch(e){return rej(e);}
+      let done=false;
+      const finish=(fn,v)=>{if(done)return;done=true;clearTimeout(timer);fn(v);};
+      const timer=setTimeout(()=>{try{child.unref?.();}catch{}finish(res);},400);
+      timer.unref?.();
+      child.once('error',e=>finish(rej,e));
+      child.once('exit',code=>code===0?finish(res):finish(rej,new Error(`xdg-open exited with code ${code}`)));
+    });
+  }
+  return promisify(execFile)(command,args,{env,timeout:15000});
+};
 const extensions=new Set(['.md','.txt','.pdf','.html','.htm','.png','.jpg','.jpeg','.webp','.gif','.svg','.csv','.ts','.tsx','.js','.jsx','.py','.json','.css','.rs','.go','.sh','.mp4','.webm']);
 /** A request this opener will not carry out (a scheme other than http(s), a file outside the previews): a 400 with its reason, not a server error. */
 const refused=message=>Object.assign(new Error(message),{status:400});
@@ -13,6 +28,7 @@ export async function openArtifact(body,{examplesDir,previewsDir,platform=proces
   if(typeof body.url==='string') {
     // #4721: a web address goes to the person's default browser (the app window drops window.open: WebView2 has no new-window handler). http and https only, no shell.
     if(body.action!=='open')throw refused('A web address can only be opened.');
+    if(body.url.includes('\0'))throw refused('This is not a web address.');
     let address;try{address=new URL(body.url);}catch{throw refused('This is not a web address.');}
     if(!['http:','https:'].includes(address.protocol)||body.url.length>4096)throw refused('Only http and https addresses can be opened.');
     if(platform==='darwin')await launch('open',[address.href]);
@@ -23,12 +39,13 @@ export async function openArtifact(body,{examplesDir,previewsDir,platform=proces
   let file;
   if(typeof body.path==='string') {
     // Only public example assets can be addressed by path. Never accept host paths.
-    if(!body.path.startsWith('/examples/'))throw refused('This file is not a local preview.');
-    const base=await realpath(examplesDir);
-    file=await realpath(resolve(base,body.path.slice('/examples/'.length)));
-    if(!file.startsWith(base+sep)||!(await stat(file)).isFile())throw refused('This file is not a local preview.');
+    if(!body.path.startsWith('/examples/')||body.path.includes('\0'))throw refused('This file is not a local preview.');
+    let base;
+    try{base=await realpath(examplesDir);file=await realpath(resolve(base,body.path.slice('/examples/'.length)));}catch{throw refused('This file is not a local preview.');}
+    const prefix=base.endsWith(sep)?base:base+sep;
+    if(!file.startsWith(prefix)||!(await stat(file)).isFile())throw refused('This file is not a local preview.');
   } else {
-    const name=basename(String(body.name??'document.txt')).replace(/[^\w. -]/g,'_').slice(0,120);
+    const name=basename(String(body.name??'document.txt')).replace(/[^\w. -]/g,'_').replace(/^\.+/, '').slice(0,120)||'document.txt';
     if(!extensions.has(extname(name).toLowerCase()))throw refused('This file type cannot be opened from a preview.');
     if(typeof body.content!=='string'&&typeof body.base64!=='string')throw refused('No file content was supplied.');
     const bytes=typeof body.base64==='string'?Buffer.from(body.base64,'base64'):Buffer.from(body.content,'utf8');
@@ -54,7 +71,7 @@ export function sweepPreviews(previewsDir, maxAgeMs = 24 * 3600_000, { now = Dat
     if (!entry.name.startsWith('preview-')) continue;
     const full = join(previewsDir, entry.name);
     try {
-      const st = statSync(full);
+      const st = lstatSync(full);
       if (st.mtimeMs <= cutoff) {
         rmSync(full, { recursive: true, force: true });
         removed++;
@@ -74,7 +91,7 @@ export function sweepIncomingEngines(incomingDir, maxAgeMs = 6 * 3600_000, { now
   for (const entry of entries) {
     const full = join(incomingDir, entry.name);
     try {
-      const st = statSync(full);
+      const st = lstatSync(full);
       if (st.mtimeMs <= cutoff) {
         rmSync(full, { recursive: true, force: true });
         removed++;

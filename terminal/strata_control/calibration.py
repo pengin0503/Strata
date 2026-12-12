@@ -96,8 +96,12 @@ def preview(ref: str) -> dict:
     """Inspect a proposed decode sweep without starting the engine or writing files."""
     path, profile, revision, cfg = _target(ref)
     components = inspect_components(path, profile_id=profile["id"] if profile else None)
-    source_bytes = path.read_bytes()
-    if json.loads(source_bytes.decode("utf-8-sig")) != cfg:
+    try:
+        source_bytes = path.read_bytes()
+        parsed = json.loads(source_bytes.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
+        raise ProfileError("run config changed during calibration preview; retry", 6) from None
+    if parsed != cfg:
         raise ProfileError("run config changed during calibration preview; retry", 6)
     return {"profile": profile["id"] if profile else None, "profile_revision": revision,
             "source_config": str(path), "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
@@ -234,7 +238,12 @@ def _write_new(path: Path, payload: bytes) -> None:
         raise ProfileError("report output directory does not exist", 5)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -392,12 +401,17 @@ def _smoke(cfg: dict, source_path: Path) -> int:
     from serve import inkling_kind
     cal = _full_folder("tools.calibrate")
     tokdir = _resolved(cfg["tokenizer"], cfg, source_path)
-    vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
+    try:
+        vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
+        token_types = json.loads((tokdir / "token_type.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ProfileError(f"cannot read tokenizer files ({type(exc).__name__})", 5) from None
+    if not isinstance(vocab, dict) or not isinstance(token_types, list):
+        raise ProfileError("tokenizer metadata files have an unsupported shape", 5)
     tokens = [None] * len(vocab)
     for token, index in vocab.items():
         tokens[index] = token
-    tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
+    tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"), token_types)
     engine = StrataEngine(str(_resolved(cfg["exe"], cfg, source_path)), engine_args(cfg),
                           cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg),
                           inkling=inkling_kind.is_inkling(cfg))
@@ -414,7 +428,12 @@ def _smoke(cfg: dict, source_path: Path) -> int:
 def _replace_bytes(path: Path, payload: bytes) -> None:
     descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -557,7 +576,10 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
     from strata_control import arg_layers
     arg_layers.record_calibration(candidate, cfg, report["settings"])     # the origin is kept: a launch puts these over Auto again (#5132)
     smoke_candidate = _runtime_cfg(candidate, profile)
-    candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError):
+        raise ProfileError("candidate run config contains non-finite or invalid values; config unchanged", 5) from None
     if len(source) > MAX_REPORT_BYTES or len(candidate_bytes) > MAX_REPORT_BYTES:
         raise ProfileError("run config exceeds the calibration rollback size limit; config unchanged", 5)
     try:

@@ -58,15 +58,35 @@
         }
         (void)hipblasSetStream(blas, stream);
 
-        // Temporary prefill buffers (freed at end of prefill_chunks)
+        // Temporary prefill buffers coalesced into a single 256B-aligned GPU arena
+        // and a single 64B-aligned pinned host arena (eliminates ~35 hipMalloc/hipFree
+        // + up to 6 hipHostMalloc/hipHostFree calls and page-rounding VRAM waste).
         const size_t C = static_cast<size_t>(Cmax);
-        auto af = [](float** p, size_t n, const char* w) { check_hip(hipMalloc(p, n * sizeof(float)), w); };
-        auto ab = [](uint16_t** p, size_t n, const char* w) { check_hip(hipMalloc(p, n * sizeof(uint16_t)), w); };
+        static const bool use_pf_combine = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
+            return v && std::atoi(v) != 0;
+        }();
+        static const bool use_pf_async_ple = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
+            return v && std::atoi(v) != 0;
+        }();
+        static const bool use_pf_gpu_route_plan = []() {
+            const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+
+        auto align8 = [](size_t x) -> size_t { return (x + 7u) & ~size_t(7u); };
+        auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~size_t(63u); };
+        auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
+
+        const size_t moe_meta_max_bytes =
+            align8(static_cast<size_t>(has_layer_lora ? 3 : 2) * C * kTopK * sizeof(int32_t)) +
+            (C * kTopK + kNExp) * sizeof(strata::kernels::Mix1PrefillTask);
+        const size_t pf_gdn_sc_bytes = strata::q4lite::gdn_scratch_bytes(gdn_shape, Cmax);
+        const size_t pf_attn_sc_bytes = strata::q4lite::attn_scratch_bytes(attn_shape, Cmax, max_ctx);
+        const size_t pf_x_bf16_elems = std::max(C * kHD, C * kTopK * kD);
 
         uint16_t *p_w_bf16 = nullptr, *p_x_bf16 = nullptr;
-        ab(&p_w_bf16, 8192ULL * 2048ULL, "pf w_bf16");        // 32 MiB reusable weight tile
-        ab(&p_x_bf16, std::max(C * kHD, C * kTopK * kD), "pf x_bf16");
-
         float *p_emb = nullptr, *p_h = nullptr, *p_hn = nullptr, *p_t = nullptr, *p_u = nullptr, *p_raw = nullptr;
         float *p_x = nullptr, *p_xr = nullptr, *p_y = nullptr;
         float *p_qkv = nullptr, *p_z = nullptr, *p_a = nullptr, *p_b = nullptr, *p_mout = nullptr, *p_mrot = nullptr;
@@ -82,79 +102,107 @@
         unsigned int *p_rctr = nullptr;
         float *p_lora_z = nullptr;
         uint16_t *p_lora_z16 = nullptr;
+        uint8_t *p_gdn_sc_buf = nullptr, *p_attn_sc_buf = nullptr;
+        uint8_t* pf_arena = nullptr;
 
-        static const bool use_pf_combine = []() {
-            const char* v = std::getenv("STRATA_MIX_PF_COMBINE");
-            return v && std::atoi(v) != 0;
-        }();
-        static const bool use_pf_async_ple = []() {
-            const char* v = std::getenv("STRATA_MIX_PF_ASYNC_PLE");
-            return v && std::atoi(v) != 0;
-        }();
-        static const bool use_pf_gpu_route_plan = []() {
-            const char* v = std::getenv("STRATA_MIX_PF_GPU_ROUTE_PLAN");
-            return v && v[0] == '1' && v[1] == '\0';
-        }();
-
-        af(&p_emb, C * kD, "pf emb"); af(&p_h, C * kHD, "pf h"); af(&p_hn, C * kHD, "pf hn");
-        af(&p_t, C * kHcRank, "pf t"); af(&p_u, C * kHD, "pf u"); af(&p_raw, C * kHc, "pf raw");
-        af(&p_x, C * kD, "pf x"); af(&p_xr, C * kD, "pf xr"); af(&p_y, C * kD, "pf y");
-        af(&p_qkv, C * 8192, "pf qkv"); af(&p_z, C * 4096, "pf z"); af(&p_a, C * 32, "pf a"); af(&p_b, C * 32, "pf b");
-        af(&p_mout, C * 4096, "pf mout"); if (!use_pf_fuse) af(&p_mrot, C * 4096, "pf mrot");
-        af(&p_k, C * 512, "pf k"); af(&p_v, C * 512, "pf v"); af(&p_ix, C * 640, "pf ix");
-        auto align8 = [](size_t x) -> size_t { return (x + 7u) & ~size_t(7u); };
-        const size_t moe_meta_max_bytes =
-            align8(static_cast<size_t>(has_layer_lora ? 3 : 2) * C * kTopK * sizeof(int32_t)) +
-            (C * kTopK + kNExp) * sizeof(strata::kernels::Mix1PrefillTask);
-        af(&p_rlog, C * kNExp, "pf rlog"); af(&p_sg, C, "pf sg");
-        check_hip(hipMalloc(&p_route_d2h, 2 * C * kTopK * sizeof(uint32_t)), "pf route_d2h");
-        check_hip(hipMalloc(&p_rctr, C * sizeof(unsigned int)), "pf rctr");
+        auto layout_pf_gpu = [&](uint8_t* base) -> size_t {
+            size_t off = 0;
+            auto take = [&](auto*& ptr, size_t bytes) {
+                if (base) ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(base + off);
+                off += align256(bytes);
+            };
+            take(p_w_bf16, 8192ULL * 2048ULL * sizeof(uint16_t));
+            take(p_x_bf16, pf_x_bf16_elems * sizeof(uint16_t));
+            take(p_emb, C * kD * sizeof(float));
+            take(p_h, C * kHD * sizeof(float));
+            take(p_hn, C * kHD * sizeof(float));
+            take(p_t, C * kHcRank * sizeof(float));
+            take(p_u, C * kHD * sizeof(float));
+            take(p_raw, C * kHc * sizeof(float));
+            take(p_x, C * kD * sizeof(float));
+            take(p_xr, C * kD * sizeof(float));
+            take(p_y, C * kD * sizeof(float));
+            take(p_qkv, C * 8192ULL * sizeof(float));
+            take(p_z, C * 4096ULL * sizeof(float));
+            take(p_a, C * 32ULL * sizeof(float));
+            take(p_b, C * 32ULL * sizeof(float));
+            take(p_mout, C * 4096ULL * sizeof(float));
+            if (!use_pf_fuse) take(p_mrot, C * 4096ULL * sizeof(float));
+            take(p_k, C * 512ULL * sizeof(float));
+            take(p_v, C * 512ULL * sizeof(float));
+            take(p_ix, C * 640ULL * sizeof(float));
+            take(p_rlog, C * kNExp * sizeof(float));
+            take(p_sg, C * sizeof(float));
+            take(p_route_d2h, 2ULL * C * kTopK * sizeof(uint32_t));
+            take(p_rctr, C * sizeof(unsigned int));
+            take(p_moe_meta, moe_meta_max_bytes);
+            take(p_shg, C * kIShared * sizeof(float));
+            take(p_shu, C * kIShared * sizeof(float));
+            take(p_sha, C * kIShared * sizeof(float));
+            take(p_shar, C * kIShared * sizeof(float));
+            take(p_shy, C * kD * sizeof(float));
+            if (!use_pf_fuse) take(p_moe_in, C * kTopK * kD * sizeof(float));
+            take(p_gu, C * kTopK * 2ULL * kIMoe * sizeof(float));
+            if (!use_pf_fuse) take(p_hrot, C * kTopK * kIMoe * sizeof(float));
+            take(p_dn_out, C * kTopK * kD * sizeof(float));
+            if (!use_pf_combine) take(p_moe_out, C * kD * sizeof(float));
+            if (has_ple) {
+                take(p_ple_emb, C * kPleDim * sizeof(float));
+                take(p_ple_key, C * kHD * sizeof(float));
+                take(p_ple_kn, C * kHD * sizeof(float));
+                take(p_ple_qn, C * kHD * sizeof(float));
+                take(p_ple_val, C * kD * sizeof(float));
+                take(p_ple_gv, C * kHD * sizeof(float));
+                take(p_ple_gvn, C * kHD * sizeof(float));
+            }
+            if (has_layer_lora) {
+                take(p_lora_z, C * 512ULL * sizeof(float));
+                take(p_lora_z16, C * 512ULL * sizeof(uint16_t));
+            }
+            take(p_gdn_sc_buf, pf_gdn_sc_bytes);
+            take(p_attn_sc_buf, pf_attn_sc_bytes);
+            if (use_pf_gpu_route_plan) {
+                take(p_gpu_route_plan, static_cast<size_t>(4 * kNExp + 3) * sizeof(int32_t));
+            }
+            return off;
+        };
+        const size_t pf_arena_bytes = layout_pf_gpu(nullptr);
+        check_hip(hipMalloc(&pf_arena, pf_arena_bytes), "pf workspace arena");
+        (void)layout_pf_gpu(pf_arena);
         check_hip(hipMemsetAsync(p_rctr, 0, C * sizeof(unsigned int), stream), "pf rctr 0");
-        check_hip(hipMalloc(&p_moe_meta, moe_meta_max_bytes), "pf moe_meta");
-        af(&p_shg, C * kIShared, "pf shg"); af(&p_shu, C * kIShared, "pf shu");
-        af(&p_sha, C * kIShared, "pf sha"); af(&p_shar, C * kIShared, "pf shar"); af(&p_shy, C * kD, "pf shy");
-        if (!use_pf_fuse) af(&p_moe_in, C * kTopK * kD, "pf moe_in");
-        af(&p_gu, C * kTopK * 2 * kIMoe, "pf gu");
-        if (!use_pf_fuse) af(&p_hrot, C * kTopK * kIMoe, "pf hrot");
-        af(&p_dn_out, C * kTopK * kD, "pf dn_out");
-        if (!use_pf_combine) af(&p_moe_out, C * kD, "pf moe_out");
-        if (has_ple) {
-            af(&p_ple_emb, C * kPleDim, "pf ple_emb");
-            af(&p_ple_key, C * kHD, "pf ple_key"); af(&p_ple_kn, C * kHD, "pf ple_kn");
-            af(&p_ple_qn, C * kHD, "pf ple_qn"); af(&p_ple_val, C * kD, "pf ple_val");
-            af(&p_ple_gv, C * kHD, "pf ple_gv"); af(&p_ple_gvn, C * kHD, "pf ple_gvn");
-        }
-        if (has_layer_lora) {
-            af(&p_lora_z, C * 512ULL, "pf lora_z");
-            ab(&p_lora_z16, C * 512ULL, "pf lora_z16");
-        }
 
         // GDN & Attn chunk scratch for Cmax
-        uint8_t *p_gdn_sc_buf = nullptr, *p_attn_sc_buf = nullptr;
         strata::q4lite::GdnScratch pf_gdn_sc{};
         strata::q4lite::AttnScratch pf_attn_sc{};
-        check_hip(hipMalloc(&p_gdn_sc_buf, strata::q4lite::gdn_scratch_bytes(gdn_shape, Cmax)), "pf gdn_sc");
         strata::q4lite::gdn_scratch_assign(gdn_shape, Cmax, p_gdn_sc_buf, pf_gdn_sc);
-        check_hip(hipMalloc(&p_attn_sc_buf, strata::q4lite::attn_scratch_bytes(attn_shape, Cmax, max_ctx)), "pf attn_sc");
         strata::q4lite::attn_scratch_assign(attn_shape, Cmax, max_ctx, p_attn_sc_buf, pf_attn_sc);
 
-        if (use_pf_gpu_route_plan) {
-            check_hip(hipMalloc(&p_gpu_route_plan, static_cast<size_t>(4 * kNExp + 3) * sizeof(int32_t)), "pf gpu_route_plan");
-        }
+        // Two-pass 64B-aligned pinned host arena layout (1 hipHostMalloc instead of up to 6).
         float *h_emb_p[2] = {nullptr, nullptr}, *h_ple_p[2] = {nullptr, nullptr};
-        check_hip(hipHostMalloc(&h_emb_p[0], C * kD * sizeof(float)), "pf h_emb0");
-        if (use_pf_async_ple) check_hip(hipHostMalloc(&h_emb_p[1], C * kD * sizeof(float)), "pf h_emb1");
-        if (has_ple) {
-            check_hip(hipHostMalloc(&h_ple_p[0], C * kPleDim * sizeof(float)), "pf h_ple0");
-            if (use_pf_async_ple) check_hip(hipHostMalloc(&h_ple_p[1], C * kPleDim * sizeof(float)), "pf h_ple1");
-        }
-
         uint32_t* h_route_d2h_p = nullptr;
         uint8_t* h_moe_meta_p = nullptr;
-        if (!use_pf_gpu_route_plan) {
-            check_hip(hipHostMalloc(&h_route_d2h_p, 2 * C * kTopK * sizeof(uint32_t)), "pf h_route_d2h");
-            check_hip(hipHostMalloc(&h_moe_meta_p, moe_meta_max_bytes), "pf h_moe_meta");
-        }
+        uint8_t* h_pf_pinned_arena = nullptr;
+        auto layout_pf_host = [&](uint8_t* base) -> size_t {
+            size_t off = 0;
+            auto take = [&](auto*& ptr, size_t bytes) {
+                if (base) ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(base + off);
+                off += align64(bytes);
+            };
+            take(h_emb_p[0], C * kD * sizeof(float));
+            if (use_pf_async_ple) take(h_emb_p[1], C * kD * sizeof(float));
+            if (has_ple) {
+                take(h_ple_p[0], C * kPleDim * sizeof(float));
+                if (use_pf_async_ple) take(h_ple_p[1], C * kPleDim * sizeof(float));
+            }
+            if (!use_pf_gpu_route_plan) {
+                take(h_route_d2h_p, 2ULL * C * kTopK * sizeof(uint32_t));
+                take(h_moe_meta_p, moe_meta_max_bytes);
+            }
+            return off;
+        };
+        const size_t h_pf_pinned_bytes = layout_pf_host(nullptr);
+        check_hip(hipHostMalloc(&h_pf_pinned_arena, h_pf_pinned_bytes), "pf pinned host arena");
+        (void)layout_pf_host(h_pf_pinned_arena);
         std::vector<uint32_t> h_ple_rows_buf[2];
         h_ple_rows_buf[0].resize(C * 16);
         if (use_pf_async_ple) h_ple_rows_buf[1].resize(C * 16);
@@ -607,24 +655,9 @@
         if (prefetch_thr.joinable()) prefetch_thr.join();
         check_hip(hipStreamSynchronize(stream), "pf final sync");
 
-        // Free temporary prefill workspace
+        // Free temporary prefill workspace (1 hipHostFree + 1 hipFree)
         (void)hipblasDestroy(blas);
-        auto freeh = [](auto*& p) { if (p) { (void)hipHostFree(p); p = nullptr; } };
-        freeh(h_emb_p[0]); freeh(h_emb_p[1]); freeh(h_ple_p[0]); freeh(h_ple_p[1]);
-        freeh(h_route_d2h_p); freeh(h_moe_meta_p);
-        auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
-        freep(p_w_bf16); freep(p_x_bf16);
-        freep(p_emb); freep(p_h); freep(p_hn); freep(p_t); freep(p_u); freep(p_raw);
-        freep(p_x); freep(p_xr); freep(p_y);
-        freep(p_qkv); freep(p_z); freep(p_a); freep(p_b); freep(p_mout); freep(p_mrot);
-        freep(p_k); freep(p_v); freep(p_ix);
-        freep(p_rlog); freep(p_sg); freep(p_route_d2h); freep(p_rctr);
-        freep(p_moe_meta); freep(p_gpu_route_plan);
-        freep(p_lora_z); freep(p_lora_z16);
-        freep(p_shg); freep(p_shu); freep(p_sha); freep(p_shar); freep(p_shy);
-        freep(p_moe_in); freep(p_gu); freep(p_hrot); freep(p_dn_out); freep(p_moe_out);
-        freep(p_ple_emb); freep(p_ple_key); freep(p_ple_kn); freep(p_ple_qn);
-        freep(p_ple_val); freep(p_ple_gv); freep(p_ple_gvn);
-        freep(p_gdn_sc_buf); freep(p_attn_sc_buf);
+        if (h_pf_pinned_arena) { (void)hipHostFree(h_pf_pinned_arena); h_pf_pinned_arena = nullptr; }
+        if (pf_arena) { (void)hipFree(pf_arena); pf_arena = nullptr; }
     }
 

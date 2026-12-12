@@ -27,7 +27,7 @@ export function readUiResume(maxAgeMs = SESSION_WINDOW_MS): UiResumeSnapshot | n
     const raw = localStorage.getItem(UI_RESUME_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<UiResumeSnapshot>;
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.savedAt !== 'number') return null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.savedAt !== 'number') return null;
     const age = Date.now() - parsed.savedAt;
     if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) return null;
     return {
@@ -37,7 +37,9 @@ export function readUiResume(maxAgeMs = SESSION_WINDOW_MS): UiResumeSnapshot | n
         ? { connectionId: parsed.remoteModel.connectionId, modelId: parsed.remoteModel.modelId }
         : null,
       previewOpen: typeof parsed.previewOpen === 'string' ? parsed.previewOpen : null,
-      drafts: parsed.drafts && typeof parsed.drafts === 'object' ? parsed.drafts : {},
+      drafts: parsed.drafts && typeof parsed.drafts === 'object' && !Array.isArray(parsed.drafts)
+        ? Object.fromEntries(Object.entries(parsed.drafts).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+        : {},
       ...(typeof parsed.scrollTop === 'number' && Number.isFinite(parsed.scrollTop) ? { scrollTop: parsed.scrollTop } : {}),
       fromUpdate: parsed.fromUpdate === true,
       savedAt: parsed.savedAt,

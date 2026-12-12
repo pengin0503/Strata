@@ -25,7 +25,9 @@ export interface Location {
 
 export function parseLocation(hash: string): Location {
   const raw = hash.replace(/^#\/?/, '');
-  const [pathPart, queryPart] = raw.split('?');
+  const qIdx = raw.indexOf('?');
+  const pathPart = qIdx === -1 ? raw : raw.slice(0, qIdx);
+  const queryPart = qIdx === -1 ? '' : raw.slice(qIdx + 1);
   const segments = pathPart.split('/').filter(Boolean);
   const first = segments[0] as Route | undefined;
   // Chat is the landing screen; an unknown or retired route (a stale #/launch
@@ -100,7 +102,7 @@ export function closeSettings() {
  * 2.52, under Xvfb and on a real NVIDIA/Wayland desktop alike; one startViewTransition call is enough). The route
  * cross-fade is only a nicety, so on that engine a route changes at once.
  */
-export function isWebKitGtk(ua: string = navigator.userAgent): boolean {
+export function isWebKitGtk(ua: string = typeof navigator !== 'undefined' ? navigator.userAgent : ''): boolean {
   return /AppleWebKit/.test(ua) && /Linux|X11/.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|Android/.test(ua);
 }
 
@@ -115,21 +117,28 @@ export function isWebKitGtk(ua: string = navigator.userAgent): boolean {
 export function afterRouteUpdate(done: () => void, timeoutMs = 150): void {
   let settled = false;
   let observer: MutationObserver | undefined;
+  let mutTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   const finish = () => {
     if (settled) return;
     settled = true;
     observer?.disconnect();
+    clearTimeout(mutTimer);
+    clearTimeout(deadlineTimer);
     done();
   };
   try {
     if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
-      observer = new MutationObserver(() => setTimeout(finish, 0));
+      observer = new MutationObserver(() => {
+        observer?.disconnect();
+        if (mutTimer === undefined) mutTimer = setTimeout(finish, 0);
+      });
       observer.observe(document.body, { childList: true, subtree: true });
     }
   } catch {
     /* the deadline alone is enough */
   }
-  setTimeout(finish, timeoutMs);
+  deadlineTimer = setTimeout(finish, timeoutMs);
 }
 
 function navigateHash(next: string, morph = true) {

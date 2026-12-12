@@ -119,7 +119,7 @@ export function ArtifactPanel({ items, selected, onSelect, onClose, onCloseTab, 
                 setText(content);
         }).catch(e => {
             if (!abort.signal.aborted)
-                setError(e.message);
+                setError(e instanceof Error ? e.message : String(e ?? 'Could not load file.'));
         }).finally(() => {
             if (!abort.signal.aborted)
                 setLoading(false);
@@ -256,9 +256,9 @@ export function ArtifactTabs({ items, selected, onSelect, onCloseTab, extraTabs 
     const tabIds = tabs.map(t => t.id).join('|');
     const revealSelected = useCallback(() => {
         const strip = ref.current, tab = strip?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
-        if (!strip || !tab)
+        if (!strip || !tab || !tab.parentElement)
             return;
-        const r = tab.parentElement!.getBoundingClientRect(), box = strip.getBoundingClientRect();
+        const r = tab.parentElement.getBoundingClientRect(), box = strip.getBoundingClientRect();
         if (r.left < box.left)
             strip.scrollLeft -= box.left - r.left + 4;
         else if (r.right > box.right)
@@ -306,6 +306,7 @@ export function ArtifactTabs({ items, selected, onSelect, onCloseTab, extraTabs 
                     return;
                 }
                 if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+                    if (!tabs.length) return;
                     e.preventDefault();
                     const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
                     onSelect(tabs[next].id);

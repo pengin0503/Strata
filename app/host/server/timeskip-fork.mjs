@@ -14,7 +14,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { diffRun, runImagePath, isNoisePath } from './timeskip.mjs';
 import { isViewStep } from './agent/plan.mjs';
 
@@ -141,7 +141,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       try {
         if (existsSync(metaFile)) parsed = JSON.parse(readFileSync(metaFile, 'utf8'));
       } catch { parsed = null; }
-      if (!parsed || typeof parsed !== 'object' || parsed.phase !== 'completed' || !parsed.id || !parsed.workspace) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.phase !== 'completed' || !parsed.id || !parsed.workspace) {
         // Dead-session in-progress, failed, cancelled, or corrupt run directory: remove orphaned A/ & B/ copies.
         try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ }
         continue;
@@ -381,7 +381,14 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       if (restore) {
         if (!existsSync(back)) throw new Error('There is nothing to put back.');
         cpSync(back, r.workspace, { recursive: true, force: true });
-        for (const rel of readIndex(back).created) { try { rmSync(join(r.workspace, rel), { force: true }); } catch { /* gone */ } }
+        const wsRoot = resolve(r.workspace);
+        for (const rel of readIndex(back).created) {
+          if (typeof rel !== 'string' || !rel || rel.includes('\0')) continue;
+          const target = resolve(wsRoot, rel);
+          const inside = relative(wsRoot, target);
+          if (!inside || inside.startsWith('..') || isAbsolute(inside)) continue;
+          try { rmSync(target, { force: true }); } catch { /* gone */ }
+        }
         rmSync(back, { recursive: true, force: true });
         r.decision = null;
         persist(r);
@@ -430,5 +437,10 @@ function* walkGen(root, base = root) {
   }
 }
 const walk = root => [...walkGen(root)];
-function readIndex(back) { try { return JSON.parse(readFileSync(join(back, '.index.json'), 'utf8')); } catch { return { created: [] }; } }
+function readIndex(back) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(back, '.index.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' && Array.isArray(parsed.created) ? { created: parsed.created } : { created: [] };
+  } catch { return { created: [] }; }
+}
 void stepObjectiveBriefing; void statSync;

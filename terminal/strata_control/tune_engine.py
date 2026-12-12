@@ -29,6 +29,7 @@ measurement, and neither is a run whose `produced` is zero.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -87,11 +88,13 @@ class EngineMeasurement:
         Only finite numbers are emitted, so a missing measurement stays missing rather than becoming
         a zero that a comparison might treat as a very slow result.
         """
-        out: dict[str, float] = {"tokens_per_s": self.tokens_per_s}
+        out: dict[str, float] = {}
+        if isinstance(self.tokens_per_s, (int, float)) and not isinstance(self.tokens_per_s, bool) and math.isfinite(float(self.tokens_per_s)):
+            out["tokens_per_s"] = float(self.tokens_per_s)
         for key in ("prompt_tokens_per_s", "decode_tokens_per_s", "ttft_ms", "client_ttft_ms",
                     "memory_mib", "peak_memory_mib"):
             value = getattr(self, key)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
                 out[key] = float(value)
         return out
 
@@ -123,6 +126,8 @@ def parse_done(line: str) -> dict[str, Any]:
         decode_ms = float(parts[3])
     except ValueError as e:
         raise MeasurementError(f"a DONE line with an unreadable number: {line[:120]!r}") from e
+    if not (math.isfinite(prompt_ms) and math.isfinite(decode_ms)):
+        raise MeasurementError(f"a DONE line with a non-finite timing: {line[:120]!r}")
     return {
         "produced": produced,
         "prompt_tokens": prompt_tokens,
@@ -156,6 +161,8 @@ def parse_pp(line: str) -> dict[str, float]:
     out = {"processed": float(m.group(1)), "total": float(m.group(2)), "ms": float(m.group(3))}
     if m.group(4):
         out["tok_s"] = float(m.group(4))
+    if any(not math.isfinite(v) for v in out.values()):
+        raise MeasurementError(f"a PP line with a non-finite number: {line[:120]!r}")
     return out
 
 
@@ -447,34 +454,38 @@ class EngineHarness:
 
         self._reader = LineReader(self._proc.stdout, "engine")
         deadline = time.monotonic() + self.boot_timeout_s
-        while True:
-            if time.monotonic() >= deadline:
-                if self._proc.poll() is not None:
+        try:
+            while True:
+                if time.monotonic() >= deadline:
+                    if self._proc.poll() is not None:
+                        raise MeasurementError(
+                            f"the engine exited with code {self._exit_code()} before it was ready"
+                            + self._stderr_tail())
+                    raise MeasurementError(
+                        f"the engine did not report READY within {self.boot_timeout_s:.0f}s")
+                try:
+                    line = self._reader.read_line(deadline)
+                except EOFError:
                     raise MeasurementError(
                         f"the engine exited with code {self._exit_code()} before it was ready"
-                        + self._stderr_tail())
-                raise MeasurementError(
-                    f"the engine did not report READY within {self.boot_timeout_s:.0f}s")
-            try:
-                line = self._reader.read_line(deadline)
-            except EOFError:
-                raise MeasurementError(
-                    f"the engine exited with code {self._exit_code()} before it was ready"
-                    + self._stderr_tail()) from None
-            if line is None:
-                # Nothing yet. Only a *finished* process means failure; a slow boot does not.
-                if self._proc.poll() is not None:
-                    raise MeasurementError(
-                        f"the engine exited with code {self._exit_code()} before it was ready"
-                        + self._stderr_tail())
-                continue
-            line = line.strip()
-            if line.startswith("READY"):
-                self._context = parse_ready(line)
-                self._ready_ms = (time.monotonic() - started) * 1000.0
-                return
-            if line.startswith("ERR"):
-                raise MeasurementError(f"the engine refused to start: {line}")
+                        + self._stderr_tail()) from None
+                if line is None:
+                    # Nothing yet. Only a *finished* process means failure; a slow boot does not.
+                    if self._proc.poll() is not None:
+                        raise MeasurementError(
+                            f"the engine exited with code {self._exit_code()} before it was ready"
+                            + self._stderr_tail())
+                    continue
+                line = line.strip()
+                if line.startswith("READY"):
+                    self._context = parse_ready(line)
+                    self._ready_ms = (time.monotonic() - started) * 1000.0
+                    return
+                if line.startswith("ERR"):
+                    raise MeasurementError(f"the engine refused to start: {line}")
+        except BaseException:
+            self.close()
+            raise
 
     def _exit_code(self) -> int | None:
         """The engine's exit code, reaped if necessary.
@@ -577,18 +588,26 @@ class EngineHarness:
         if self._proc is None:
             return
         try:
-            if self._proc.poll() is None and self._proc.stdin is not None:
-                self._proc.stdin.write("QUIT\n")
-                self._proc.stdin.flush()
-                try:
-                    self._proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-        except (OSError, ValueError):
-            try:
-                self._proc.kill()
-            except OSError:
-                pass
+            if self._proc.poll() is None:
+                if self._proc.stdin is not None:
+                    try:
+                        self._proc.stdin.write("QUIT\n")
+                        self._proc.stdin.flush()
+                        self._proc.wait(timeout=10)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        pass
+                if self._proc.poll() is None:
+                    try:
+                        self._proc.terminate()
+                        self._proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            self._proc.kill()
+                            self._proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    except OSError:
+                        pass
         finally:
             for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 try:

@@ -7,6 +7,7 @@
  */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
+import { endTreeThenKill, ownGroup } from './process-tree.mjs';
 import { exec } from './util.mjs';
 import { externalEnvironment } from './external-env.mjs';
 
@@ -60,14 +61,16 @@ const answerOf = stdout => String(stdout ?? '').split(/\r?\n/).filter(line => li
 export function watchedWindowsDialog(shell, args, { readyMs = 30_000, openMs = 24 * 3600_000, spawnProcess = spawn } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnProcess(shell, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    let stdout = '', ready = false, settled = false;
+    let stdout = '', ready = false, settled = false, openTimer = null;
     child.stdout?.setEncoding?.('utf8');                 // a multi-byte letter of a Cyrillic folder must not be cut between two chunks
-    const end = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); try { child.kill(); } catch { /* gone */ } fn(value); };
+    const killProc = () => { if (Number.isInteger(child?.pid) && child.pid > 0) endTreeThenKill(child, 1500); else { try { child.kill(); } catch { /* gone */ } } };
+    const end = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(openTimer); killProc(); fn(value); };
     const timer = setTimeout(() => end(resolve, ready ? { stdout: '' } : { noDialog: true }), readyMs);
-    const later = () => { clearTimeout(timer); ready = true; setTimeout(() => end(resolve, { stdout: '' }), openMs).unref?.(); };
+    timer.unref?.();
+    const later = () => { clearTimeout(timer); ready = true; openTimer = setTimeout(() => end(resolve, { stdout: '' }), openMs); openTimer.unref?.(); };
     child.stdout?.on('data', chunk => { stdout += chunk; if (!ready && /^READY\s*$/m.test(stdout)) { clearTimeout(timer); later(); } });
     child.on('error', error => end(reject, error));
-    child.on('close', code => { if (settled) return; settled = true; clearTimeout(timer);
+    child.on('close', code => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(openTimer);
       // PowerShell ended before its window opened (security software ended it, #3831): the person types the path instead.
       if (!ready) return resolve({ noDialog: true });
       code === 0 ? resolve({ stdout }) : reject(Object.assign(new Error('exit ' + code), { code })); });
@@ -151,7 +154,7 @@ async function chooseLinuxFolder(prompt, { run, portal }) {
  * The answer arrives as a Response signal on the request the call returns, so a monitor is started first.
  */
 export async function portalFolder(prompt, { run = exec, env = externalEnvironment(), spawnProcess = spawn, timeoutMs = 10 * 60_000 } = {}) {
-  const monitor = spawnProcess('gdbus', ['monitor', '--session', '--dest', 'org.freedesktop.portal.Desktop'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const monitor = spawnProcess('gdbus', ['monitor', '--session', '--dest', 'org.freedesktop.portal.Desktop'], { env, detached: ownGroup(), stdio: ['ignore', 'pipe', 'ignore'] });
   let seen = '';
   let ended = false;
   monitor.on('error', () => { ended = true; });
@@ -174,14 +177,17 @@ export async function portalFolder(prompt, { run = exec, env = externalEnvironme
         const m = /\(uint32 (\d+), (.*)\)\s*$/.exec(line);
         if (!m || m[1] !== '0') return { cancelled: true };
         const uri = /'(file:\/\/[^']*)'/.exec(m[2])?.[1];
-        return uri ? { path: cleanChosenPath(decodeURIComponent(uri.replace(/^file:\/\//, ''))) } : { cancelled: true };
+        if (!uri) return { cancelled: true };
+        const rawPath = uri.replace(/^file:\/\//, '');
+        try { return { path: cleanChosenPath(decodeURIComponent(rawPath)) }; } catch { return { path: cleanChosenPath(rawPath) }; }
       }
       if (ended) return null;
       await new Promise(r => setTimeout(r, 100));
     }
     return { cancelled: true };
   } finally {
-    try { monitor.kill(); } catch { /* already gone */ }
+    if (Number.isInteger(monitor?.pid) && monitor.pid > 0) endTreeThenKill(monitor, 1500);
+    else { try { monitor.kill('SIGTERM'); } catch { /* already gone */ } }
   }
 }
 

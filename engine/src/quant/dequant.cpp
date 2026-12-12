@@ -508,7 +508,8 @@ void dequant_iq1_m(const block_iq1_m* STRATA_RESTRICT x, float* STRATA_RESTRICT 
     iq1m_scale_t scale;
 
     for (int64_t i = 0; i < nb; ++i) {
-        const uint16_t* sc = reinterpret_cast<const uint16_t*>(x[i].scales);
+        uint16_t sc[4];
+        std::memcpy(sc, x[i].scales, sizeof(sc));
         scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
         const float d = fp16_to_fp32(scale.f16);
 

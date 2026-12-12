@@ -12,6 +12,7 @@
  * installed, start a saved profile, stop it.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { endTreeThenKill, ownGroup } from './process-tree.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,7 +66,10 @@ export function findControl({ env = process.env, platform = process.platform, ex
     const python = bundledPython(candidate.dir, platform);
     if (!(exists(python) && exists(join(candidate.dir, 'strata.py')) && exists(join(candidate.dir, 'strata_control')))) continue;
     let bundle = null;
-    try { bundle = JSON.parse(readFileSync(join(candidate.dir, 'BUNDLE.json'), 'utf8').replace(/^﻿/, '')); } catch { /* optional */ }
+    try {
+      const parsed = JSON.parse(readFileSync(join(candidate.dir, 'BUNDLE.json'), 'utf8').replace(/^﻿/, ''));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) bundle = parsed;
+    } catch { /* optional */ }
     const found = { dir: candidate.dir, python, cli: join(candidate.dir, 'strata.py'), bundle, key: versionKey(bundle?.version ?? candidate.version) };
     if (!best || newer(found.key, best.key)) best = found;
   }
@@ -150,29 +154,31 @@ const BOOT = {
 export function runCli(control, args, { env = process.env, timeoutMs = 60_000, spawnProcess = spawn, components, acquire = false, onLine = null, signal = null, boot = null, track = null } = {}) {
   return new Promise((resolveRun, reject) => {
     const child = spawnProcess(control.python, boot ? ['-c', BOOT[boot], ...args] : [control.cli, ...args], {
-      cwd: control.dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: control.dir, windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'],
       env: controlEnvironment(control, { env, acquire, ...(components ? { components } : {}) }),
     });
     if (track) { try { track(child); } catch { /* a tracker must not break a call */ } }
+    const onAbort = () => endChild(child);
     if (signal) {
-      if (signal.aborted) { try { child.kill(); } catch { /* gone */ } }
-      else signal.addEventListener('abort', () => { try { child.kill(); } catch { /* gone */ } }, { once: true });
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
     }
     let out = '', err = '', done = false, pending = '';
-    const finish = (fn, value) => { if (done) return; done = true; clearTimeout(alarm); fn(value); };
+    const finish = (fn, value) => { if (done) return; done = true; clearTimeout(alarm); signal?.removeEventListener('abort', onAbort); fn(value); };
     const alarm = setTimeout(() => {
-      try { child.kill(); } catch { /* already gone */ }
+      endChild(child);
       finish(reject, new ControlError(`Strata Control did not answer within ${Math.round(timeoutMs / 1000)} s (${args.slice(0, 2).join(' ')}).`, { code: 'control_timeout' }));
     }, timeoutMs);
+    alarm.unref?.();
     child.stdout.on('data', c => {
-      out += c; if (out.length > 4_000_000) child.kill();
+      out += c; if (out.length > 4_000_000) endChild(child);
       if (onLine) {                                       // JSON lines (--output jsonl): each complete line is one event
         pending += c;
         let at;
         while ((at = pending.indexOf('\n')) >= 0) {
           const line = pending.slice(0, at).trim(); pending = pending.slice(at + 1);
           if (!line.startsWith('{')) continue;
-          try { onLine(JSON.parse(line)); } catch { /* not an event */ }
+          try { const ev = JSON.parse(line); if (ev && typeof ev === 'object' && !Array.isArray(ev)) onLine(ev); } catch { /* not an event */ }
         }
       }
     });
@@ -183,8 +189,11 @@ export function runCli(control, args, { env = process.env, timeoutMs = 60_000, s
       const text = out.trim();
       if (onLine) {                                       // the last line is the result record
         const last = text.split(/\r?\n/).filter(line => line.startsWith('{')).pop();
-        if (last) { try { json = JSON.parse(last); } catch { /* not JSON */ } }
-      } else if (text) { try { json = JSON.parse(text.slice(text.indexOf('{'))); } catch { /* not JSON: caller reads text */ } }
+        if (last) { try { const parsed = JSON.parse(last); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed; } catch { /* not JSON */ } }
+      } else if (text) {
+        const idx = text.indexOf('{');
+        if (idx >= 0) { try { const parsed = JSON.parse(text.slice(idx)); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed; } catch { /* not JSON: caller reads text */ } }
+      }
       finish(resolveRun, { code, json, text, stderr: err.trim() });
     });
   });
@@ -210,7 +219,12 @@ export function controlCallName(args) {
 
 /** End one Control program with what it started: Windows takes the tree (taskkill /T), elsewhere it is asked to stop (SIGTERM) and, if it is still there two seconds later, ended (SIGKILL). */
 export function endChild(child) {
+  if (!child) return;
   try {
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      endTreeThenKill(child, 2000);
+      return;
+    }
     if (process.platform === 'win32' && child.pid) { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }); return; }
     child.kill('SIGTERM');
     const later = setTimeout(() => { try { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); } catch { /* gone */ } }, 2000);

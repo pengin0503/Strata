@@ -72,7 +72,7 @@
         const size_t g_hb = strata::q4lite::gdn_hist_bytes(gdn_shape);
         const size_t g_stride = ((g_sb + g_hb + 255) / 256) * 256;
         check_hip(hipMalloc(&d_gdn_state_buf, g_stride * 30), "gdn_states");
-        check_hip(hipMemset(d_gdn_state_buf, 0, g_stride * 30), "gdn_states memset");
+        check_hip(hipMemsetAsync(d_gdn_state_buf, 0, g_stride * 30, stream), "gdn_states memset");
         int g_idx = 0;
         for (int l = 0; l < kLayers; ++l) {
             if (!model.layers()[l].is_qsa) {
@@ -257,7 +257,7 @@
         alloc_f(&d_sg, N, "d_sg");
         check_hip(hipMalloc(&d_ridx, N * kTopK * sizeof(int)), "d_ridx");
         check_hip(hipMalloc(&d_rctr, N * sizeof(unsigned int)), "d_rctr");
-        check_hip(hipMemset(d_rctr, 0, N * sizeof(unsigned int)), "d_rctr memset");
+        check_hip(hipMemsetAsync(d_rctr, 0, N * sizeof(unsigned int), stream), "d_rctr memset");
         alloc_f(&d_gu, N * kTopK * 2 * kIMoe, "d_gu");
         alloc_f(&d_hrot, N * kTopK * kIMoe, "d_hrot");
         alloc_f(&d_moe_out, N * kD, "d_moe_out");
@@ -295,7 +295,7 @@
         alloc_f(&d_ple_gvn, N * kHD, "d_ple_gvn");
         alloc_f(&d_ple_hist, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram, "d_ple_hist");
         alloc_f(&d_ple_tmp, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram, "d_ple_tmp");
-        check_hip(hipMemset(d_ple_hist, 0, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram * sizeof(float)), "ple_hist");
+        check_hip(hipMemsetAsync(d_ple_hist, 0, static_cast<size_t>(kHD) * (kPleConvK - 1) * kNgram * sizeof(float), stream), "ple_hist");
 
         check_hip(hipHostMalloc(&h_embed_pinned, N * kD * sizeof(float)), "h_embed_pinned");
         check_hip(hipHostMalloc(&h_ple_pinned, N * kPleDim * sizeof(float)), "h_ple_pinned");
@@ -341,7 +341,7 @@
                 if (v.empty()) return;
                 const size_t nb = v.size() * sizeof(uint16_t);
                 check_hip(hipMalloc(&dst, nb), tag);
-                check_hip(hipMemcpy(dst, v.data(), nb, hipMemcpyHostToDevice), tag);
+                check_hip(hipMemcpyAsync(dst, v.data(), nb, hipMemcpyHostToDevice, stream), tag);
                 total_bytes += nb;
             };
             if (g.lm_head.rank > 0 && !g.lm_head.a_f16.empty() && !g.lm_head.b_f16.empty()) {
@@ -387,6 +387,7 @@
                 layer_lora_scale = user_scale;
                 has_layer_lora = true;
             }
+            check_hip(hipStreamSynchronize(stream), "gguf lora h2d sync");
             lora_mib = static_cast<double>(total_bytes) / 1048576.0;
             std::fprintf(stderr, "GGUF LORA LOADED: %s (layers=%d, lm_head_r=%d, %.2f MiB FP16 VRAM, scale=%.3f)\n",
                          lhl_path.c_str(), n_active_layers, lora_rank, lora_mib, user_scale);
@@ -423,8 +424,9 @@
         check_hip(hipMalloc(&d_lora_A, a_bytes), "d_lora_A");
         check_hip(hipMalloc(&d_lora_B, b_bytes), "d_lora_B");
         check_hip(hipMalloc(&d_lora_z, z_bytes), "d_lora_z");
-        check_hip(hipMemcpy(d_lora_A, a_ptr, a_bytes, hipMemcpyHostToDevice), "lora A h2d");
-        check_hip(hipMemcpy(d_lora_B, b_ptr, b_bytes, hipMemcpyHostToDevice), "lora B h2d");
+        check_hip(hipMemcpyAsync(d_lora_A, a_ptr, a_bytes, hipMemcpyHostToDevice, stream), "lora A h2d");
+        check_hip(hipMemcpyAsync(d_lora_B, b_ptr, b_bytes, hipMemcpyHostToDevice, stream), "lora B h2d");
+        check_hip(hipStreamSynchronize(stream), "lora h2d sync");
         lora_rank = static_cast<int>(lora.rank);
         lora_eff_scale = lora.effective_scale(user_scale);
         lora_mib = static_cast<double>(a_bytes + b_bytes + z_bytes) / 1048576.0;

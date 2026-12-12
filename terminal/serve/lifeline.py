@@ -202,14 +202,21 @@ def release(child: subprocess.Popen | None) -> None:
     if watcher is None:
         return
     try:
-        watcher.stdin.write(b"x")
-        watcher.stdin.close()
+        if watcher.stdin is not None:
+            try:
+                watcher.stdin.write(b"x")
+            finally:
+                watcher.stdin.close()
     except (OSError, ValueError):
         pass
     try:
         watcher.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        watcher.kill()
+        try:
+            watcher.kill()
+            watcher.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 # ---------------------------------------------------------------------------------------------------- popen

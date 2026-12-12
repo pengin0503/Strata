@@ -15,14 +15,25 @@ import { pathToFileURL } from 'node:url';
 import { externalEnvironment } from './external-env.mjs';
 
 /** A folder no chat may use as its project: the top of a drive, or the system's own folders. */
-export function refusedFolder(dir) {
-  const p = resolve(dir);
+function checkRefusedPath(p) {
   if (dirname(p) === p) return 'Choose a folder inside a drive, not the whole drive.';
   if (process.platform === 'win32') {
     const win = (process.env.SystemRoot ?? 'C:\\Windows').toLowerCase();
     const q = p.toLowerCase();
     if (q === win || q.startsWith(win + sep) || /^[a-z]:\\(program files( \(x86\))?|programdata)(\\|$)/.test(q)) return 'That is a system folder. Choose one of your own folders.';
   } else if (/^\/(bin|boot|dev|etc|lib|lib64|proc|root|run|sbin|sys|usr|var)(\/|$)/.test(p) && !/^\/run\/media\/[^/]+\/./.test(p)) return 'That is a system folder. Choose one of your own folders.';
+  return null;
+}
+export function refusedFolder(dir) {
+  const raw = String(dir ?? '');
+  if (!raw || raw.includes('\0')) return 'Choose a valid folder path.';
+  const p = resolve(raw);
+  const direct = checkRefusedPath(p);
+  if (direct) return direct;
+  try {
+    const real = realpathSync(p);
+    if (real !== p) return checkRefusedPath(real);
+  } catch { /* may not exist yet */ }
   return null;
 }
 
@@ -44,8 +55,10 @@ export function createChatFolders({ file }) {
     get(chatId) { const p = table[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
     info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
     set(chatId, dir) {
-      const target = resolve(String(dir ?? '').trim());
-      if (!String(dir ?? '').trim() || !isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
+      const rawDir = String(dir ?? '').trim();
+      if (!rawDir || rawDir.includes('\0')) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
+      const target = resolve(rawDir);
+      if (!isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
       let st; try { st = statSync(target); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
       if (!st.isDirectory()) throw Object.assign(new Error("That's a file, not a folder."), { code: 'folder-missing' });
       const why = refusedFolder(target);
@@ -74,7 +87,7 @@ export function chatRootOf({ chosen = null, used = null, fallback = null } = {})
 export function resolveChatFile(root, rawPath) {
   if (!root) throw Object.assign(new Error('This chat has no folder yet. Choose one first.'), { code: 'no-folder' });
   const given = String(rawPath ?? '').trim();
-  if (!given) throw Object.assign(new Error('Which file?'), { code: 'file-missing' });
+  if (!given || given.includes('\0')) throw Object.assign(new Error('Which file?'), { code: 'file-missing' });
   const full = isAbsolute(given) ? resolve(given) : resolve(root, given);
   let real; try { real = realpathSync(full); } catch { throw Object.assign(new Error('That file is no longer there.'), { code: 'file-missing' }); }
   let realRoot; try { realRoot = realpathSync(root); } catch { realRoot = resolve(root); }

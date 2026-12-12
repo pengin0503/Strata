@@ -269,11 +269,13 @@ public:
         }
     }
 
-    static std::vector<TokenCandidate> compute_candidates(
+    static void compute_candidates_into(
         const float* raw_logits_data,
         size_t vocab_size,
         const std::vector<int32_t>& history,
-        const SamplerConfig& config) {
+        const SamplerConfig& config,
+        std::vector<TokenCandidate>& candidates) {
+        candidates.clear();
         if (!raw_logits_data || vocab_size == 0) {
             throw std::invalid_argument("raw_logits must not be empty");
         }
@@ -323,7 +325,8 @@ public:
                     best_id = static_cast<int32_t>(i);
                 }
             }
-            return {TokenCandidate{best_id, best_logit, 1.0f}};
+            candidates.push_back(TokenCandidate{best_id, best_logit, 1.0f});
+            return;
         }
 
         auto cmp_desc = [](const TokenCandidate& a, const TokenCandidate& b) noexcept {
@@ -333,7 +336,7 @@ public:
             return a.id < b.id;
         };
 
-        std::vector<TokenCandidate> candidates;
+        // Reuse caller-provided candidates buffer to avoid per-step heap allocations.
         if (config.top_k > 0 && static_cast<size_t>(config.top_k) < vocab_size &&
             static_cast<size_t>(config.top_k) <= 512u && vocab_size > static_cast<size_t>(config.top_k) * 2u) {
             // L1-cache-resident fixed-size min-heap (worst of top-K at front):
@@ -425,7 +428,7 @@ public:
                 if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) {
                     candidates.resize(1);
                     candidates[0].prob = 1.0f;
-                    return candidates;
+                    return;
                 }
                 for (size_t i = 0; i < candidates.size(); ++i) {
                     probs_d[i] /= sum_exp;
@@ -484,6 +487,15 @@ public:
         for (size_t i = 0; i < candidates.size(); ++i) {
             candidates[i].prob = static_cast<float>(probs_d[i]);
         }
+    }
+
+    static std::vector<TokenCandidate> compute_candidates(
+        const float* raw_logits_data,
+        size_t vocab_size,
+        const std::vector<int32_t>& history,
+        const SamplerConfig& config) {
+        std::vector<TokenCandidate> candidates;
+        compute_candidates_into(raw_logits_data, vocab_size, history, config, candidates);
         return candidates;
     }
 
@@ -499,8 +511,9 @@ public:
         const std::vector<int32_t>& history,
         const SamplerConfig& config) {
         std::vector<float> dense(raw_logits.size(), 0.0f);
-        const auto candidates = compute_candidates(raw_logits, history, config);
-        for (const auto& c : candidates) {
+        thread_local std::vector<TokenCandidate> tl_candidates;
+        compute_candidates_into(raw_logits.data(), raw_logits.size(), history, config, tl_candidates);
+        for (const auto& c : tl_candidates) {
             dense[static_cast<size_t>(c.id)] = c.prob;
         }
         return dense;
@@ -575,8 +588,9 @@ public:
         const std::vector<int32_t>& history,
         const SamplerConfig& config,
         Rng& rng) {
-        const auto candidates = compute_candidates(raw_logits, history, config);
-        return sample_from_candidates(candidates, rng);
+        thread_local std::vector<TokenCandidate> tl_candidates;
+        compute_candidates_into(raw_logits.data(), raw_logits.size(), history, config, tl_candidates);
+        return sample_from_candidates(tl_candidates, rng);
     }
 
     template <typename Rng>

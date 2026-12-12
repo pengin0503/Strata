@@ -58,10 +58,13 @@ inline float h2f(ggml_half h) {
     std::memcpy(&u, &h, 2);
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u)));
 }
-inline float half_at(const void* block, int i) {
-    ggml_half h;
-    std::memcpy(&h, (const uint8_t*) block + 2 * i, 2);
-    return h2f(h);
+// Convert two contiguous fp16 values in one F16C instruction (bit-exact with two half_at calls).
+inline void half2_at(const void* block, float& f0, float& f1) {
+    uint32_t u32;
+    std::memcpy(&u32, block, 4);
+    const __m128 v = _mm_cvtph_ps(_mm_cvtsi32_si128((int) u32));
+    f0 = _mm_cvtss_f32(v);
+    f1 = _mm_cvtss_f32(_mm_movehdup_ps(v));
 }
 // ggml's hsum_float_8 (ggml-cpu/arch/x86/quants.c), verbatim
 inline float hsum_float_8(const __m256 x) {
@@ -70,15 +73,6 @@ inline float hsum_float_8(const __m256 x) {
     res = _mm_add_ps(res, _mm_movehl_ps(res, res));
     res = _mm_add_ss(res, _mm_movehdup_ps(res));
     return _mm_cvtss_f32(res);
-}
-inline __m256i bytes_from_bits_32(const uint8_t* x) {
-    uint32_t x32;
-    std::memcpy(&x32, x, sizeof(uint32_t));
-    const __m256i shuf_mask = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0x0000000000000000);
-    __m256i bytes = _mm256_shuffle_epi8(_mm256_set1_epi32((int) x32), shuf_mask);
-    const __m256i bit_mask = _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe);
-    bytes = _mm256_or_si256(bytes, bit_mask);
-    return _mm256_cmpeq_epi8(bytes, _mm256_set1_epi64x(-1));
 }
 inline __m256i bytes_from_nibbles_32(const uint8_t* rsi) {
     const __m128i tmp = _mm_loadu_si128((const __m128i*) rsi);
@@ -105,8 +99,7 @@ inline void q4k_expand(const block_q4_K* x, int nb, Q4KExp* e) {
             kq_prefetch_opt(&x[i + 2]);
             kq_prefetch_opt(reinterpret_cast<const uint8_t*>(&x[i + 2]) + 64);
         }
-        e[i].xd = half_at(&x[i], 0);
-        e[i].xdmin = half_at(&x[i], 1);
+        half2_at(&x[i], e[i].xd, e[i].xdmin);
         uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
         utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
@@ -182,11 +175,11 @@ inline void q51_expand(const block_q5_1* x, int nb, Q51Exp* e) {
     const bool do_pf = kq_zen5_nta_on() || kq_zen5_l2_tile_on();
     for (int ib = 0; ib < nb; ++ib) {
         if (do_pf && ib + 4 < nb) kq_prefetch_opt(&x[ib + 4]);
-        e[ib].dx = half_at(&x[ib], 0);
-        e[ib].xm = half_at(&x[ib], 1);
-        __m256i qx = bytes_from_nibbles_32(x[ib].qs);
-        __m256i bxhi = bytes_from_bits_32(x[ib].qh);
-        bxhi = _mm256_and_si256(bxhi, _mm256_set1_epi8(0x10));
+        half2_at(&x[ib], e[ib].dx, e[ib].xm);
+        const __m256i qx = bytes_from_nibbles_32(x[ib].qs);
+        uint32_t qh32;
+        std::memcpy(&qh32, x[ib].qh, sizeof(uint32_t));
+        const __m256i bxhi = _mm256_maskz_set1_epi8((__mmask32) qh32, 0x10);
         e[ib].qx = _mm256_or_si256(qx, bxhi);
     }
 }
@@ -306,8 +299,8 @@ inline void q51_prep(const void* const* act, int nt, int nb, float* yt) {
     for (int t = 0; t < nt; ++t)
         for (int ib = 0; ib < nb; ++ib) {
             const block_q8_1* y = (const block_q8_1*) act[t] + ib;
-            yt[2 * ((size_t) t * (size_t) nb + (size_t) ib)] = half_at(y, 0);
-            yt[2 * ((size_t) t * (size_t) nb + (size_t) ib) + 1] = half_at(y, 1);
+            float* dst = yt + 2 * ((size_t) t * (size_t) nb + (size_t) ib);
+            half2_at(y, dst[0], dst[1]);
         }
 }
 inline void q80_prep(const void* const* act, int nt, int nb, float* yd) {

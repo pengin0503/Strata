@@ -17,8 +17,13 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
   let saved = { schema: 2, selected: 'off', applied: 'off', installed: {}, installedByDirectory: {} };
   try {
     const previous = JSON.parse(readFileSync(stateFile, 'utf8'));
-    saved = { ...saved, selected: choices.has(previous.selected) ? previous.selected : 'off',
-      applied: choices.has(previous.applied) ? previous.applied : 'off', installedByDirectory: previous.installedByDirectory ?? { [directory()]: previous.installed ?? {} } };
+    if (previous && typeof previous === 'object' && !Array.isArray(previous)) {
+      const byDir = previous.installedByDirectory && typeof previous.installedByDirectory === 'object' && !Array.isArray(previous.installedByDirectory)
+        ? previous.installedByDirectory
+        : { [directory()]: (previous.installed && typeof previous.installed === 'object' && !Array.isArray(previous.installed)) ? previous.installed : {} };
+      saved = { ...saved, selected: choices.has(previous.selected) ? previous.selected : 'off',
+        applied: choices.has(previous.applied) ? previous.applied : 'off', installedByDirectory: byDir };
+    }
   } catch { /* A new library starts off without downloading anything. */ }
   const runtime = new Map();
   const jobs = new Map();
@@ -86,27 +91,38 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
         } else {
           mkdirSync(join(directory(), 'image', v.id), { recursive: true });
           const url = library().variants.find(row => row.id === id).downloadUrl;
-          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30 * 60 * 1000)]);
-          const response = await fetcher(url, { signal, redirect: 'follow' });
-          if (!response.ok || !response.body) throw new Error(`Image download failed (${response.status}).`);
-          const hash = createHash('sha256');
-          let received = 0, magic = Buffer.alloc(0), lastEmit = 0;
-          const verify = new Transform({ transform(chunk, encoding, callback) {
-            received += chunk.length;
-            if (magic.length < 4) magic = Buffer.concat([magic, chunk.subarray(0, 4 - magic.length)]);
-            if (received > v.bytes) return callback(new Error('The image model file is larger than expected.'));
-            hash.update(chunk);
-            if (Date.now() - lastEmit > 250) {
-              lastEmit = Date.now();
-              runtime.set(id, { state: 'downloading', progress: { pct: Math.min(99, received / v.bytes * 100), stage: 'Downloading' } });
-              emit();
-            }
-            callback(null, chunk);
-          } });
-          await pipeline(Readable.fromWeb(response.body), verify, createWriteStream(part), { signal });
-          if (received !== v.bytes || magic.toString() !== 'GGUF' || hash.digest('hex') !== v.sha256) throw new Error('The downloaded image model did not pass verification. Retry the download.');
-          signal.throwIfAborted();
-          renameSync(part, fileFor(v));
+          const combined = new AbortController();
+          const onCancel = () => combined.abort(controller.signal.reason);
+          if (controller.signal.aborted) onCancel();
+          else controller.signal.addEventListener('abort', onCancel, { once: true });
+          const dlTimer = setTimeout(() => combined.abort(new Error('The image model download timed out.')), 30 * 60 * 1000);
+          dlTimer.unref?.();
+          const signal = combined.signal;
+          try {
+            const response = await fetcher(url, { signal, redirect: 'follow' });
+            if (!response.ok || !response.body) throw new Error(`Image download failed (${response.status}).`);
+            const hash = createHash('sha256');
+            let received = 0, magic = Buffer.alloc(0), lastEmit = 0;
+            const verify = new Transform({ transform(chunk, encoding, callback) {
+              received += chunk.length;
+              if (magic.length < 4) magic = Buffer.concat([magic, chunk.subarray(0, 4 - magic.length)]);
+              if (received > v.bytes) return callback(new Error('The image model file is larger than expected.'));
+              hash.update(chunk);
+              if (Date.now() - lastEmit > 250) {
+                lastEmit = Date.now();
+                runtime.set(id, { state: 'downloading', progress: { pct: Math.min(99, received / v.bytes * 100), stage: 'Downloading' } });
+                emit();
+              }
+              callback(null, chunk);
+            } });
+            await pipeline(Readable.fromWeb(response.body), verify, createWriteStream(part), { signal });
+            if (received !== v.bytes || magic.toString() !== 'GGUF' || hash.digest('hex') !== v.sha256) throw new Error('The downloaded image model did not pass verification. Retry the download.');
+            signal.throwIfAborted();
+            renameSync(part, fileFor(v));
+          } finally {
+            clearTimeout(dlTimer);
+            controller.signal.removeEventListener('abort', onCancel);
+          }
         }
         controller.signal.throwIfAborted();
         saved = { ...saved, installedByDirectory: { ...saved.installedByDirectory, [directory()]: { ...entries(), [id]: { simulated: !real, sha256: v.sha256, installedAt: new Date().toISOString() } } } };

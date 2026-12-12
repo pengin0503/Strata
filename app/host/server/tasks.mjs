@@ -8,6 +8,7 @@ import { lastLine } from './task-report.mjs';
 const frequencies = ['hourly', 'daily', 'weekdays', 'weekly'];
 export const TASK_MODES = ['plan', 'manual', 'bypass'];
 export function validateTask(input) {
+  if (!input || typeof input !== 'object') throw new Error('Invalid task payload.');
   const title = String(input.title ?? '').trim(), prompt = String(input.prompt ?? '').trim();
   if (!title || title.length > 120) throw new Error('Use a task name of 1–120 characters.');
   if (!prompt || prompt.length > 12000) throw new Error('Use instructions of 1–12,000 characters.');
@@ -42,7 +43,8 @@ export function nextRun(task, after = Date.now()) {
   throw new Error('Could not calculate the next run.');
 }
 export function createTaskService({ read, write, run, notify = () => {}, now = Date.now, timeoutMs = 15 * 60_000 }) {
-  let records = read().map(t => ({ ...t, status: t.status === 'running' ? 'interrupted' : t.status, nextRunAt: t.enabled && !t.archived ? nextRun(t, now()) : null }));
+  const initial = read();
+  let records = (Array.isArray(initial) ? initial : []).filter(t => t && typeof t === 'object').map(t => ({ ...t, status: t.status === 'running' ? 'interrupted' : t.status, nextRunAt: t.enabled && !t.archived ? nextRun(t, now()) : null }));
   const controllers = new Map();
   const save = () => write(records);
   if (records.length) save();
@@ -66,8 +68,8 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     t.status = 'running'; t.lastRunAt = new Date(now()).toISOString(); t.error = null; t.attention = null; t.ackedAt = null; t.lastLine = null; t.finishedAt = null; t.files = [];
     t.nextRunAt = t.enabled ? nextRun(t, now()) : null; save();
     const timeout = setTimeout(() => controller.abort(), timeoutMs); timeout.unref?.();
-    try { const result = await run(t, controller.signal); t.output = result.text.slice(0, 100000); t.demo = result.demo; t.attention = result.attention ?? null; t.lastLine = lastLine(result.text); t.files = Array.isArray(result.files) ? result.files.slice(0, 30) : []; t.status = 'done'; }
-    catch (e) { t.status = controller.signal.aborted ? 'cancelled' : 'error'; t.error = controller.signal.aborted ? 'Run stopped.' : String(e.message ?? e); }
+    try { const result = await run(t, controller.signal); const outText = String(result?.text ?? ''); t.output = outText.slice(0, 100000); t.demo = result?.demo; t.attention = result?.attention ?? null; t.lastLine = lastLine(outText); t.files = Array.isArray(result?.files) ? result.files.slice(0, 30) : []; t.status = 'done'; }
+    catch (e) { t.status = controller.signal.aborted ? 'cancelled' : 'error'; t.error = controller.signal.aborted ? 'Run stopped.' : String(e?.message ?? e); }
     finally { t.finishedAt = new Date(now()).toISOString(); clearTimeout(timeout); controllers.delete(id); save(); try { notify(t); } catch { /* a notification is a courtesy */ } }
   }
   function remove(id) {

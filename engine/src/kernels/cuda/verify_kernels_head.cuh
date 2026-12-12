@@ -484,6 +484,24 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
     check("or_u32_rows");
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+inline bool is_rdna3_or_gfx12_head_device() {
+    static std::atomic<int> arch[64]{};   // 0 unknown, 1 gfx11/gfx12 (RDNA3/RDNA4 Wave32), 2 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int st = arch[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                         strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName));
+        st = ok ? 1 : 2;
+        arch[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
+}
+#endif
+
 bool multi_block_head_ops() {
 #if defined(STRATA_HIP_GFX906)
     return false;
@@ -491,17 +509,7 @@ bool multi_block_head_ops() {
     static const int env = env_tristate("STRATA_MULTI_BLOCK_ARGMAX");
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
-    static int arch[64] = {};   // 0 unknown, 1 gfx11/gfx12 (RDNA3/RDNA4 Wave32), 2 other
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                        (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
-                         strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName));
-        arch[dev] = ok ? 1 : 2;
-    }
-    return arch[dev] == 1;
+    return is_rdna3_or_gfx12_head_device();
 #else
     return true;
 #endif
@@ -515,17 +523,7 @@ bool argmax_rows_wanted() {
     static const int env = env_tristate("STRATA_ARGMAX_ROWS");
     if (env >= 0) return env != 0 && multi_block_head_ops();
 #if defined(__HIPCC__)
-    static int arch[64] = {};   // 0 unknown, 1 gfx11/gfx12 (RDNA3/RDNA4 Wave32), 2 other
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                        (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
-                         strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName));
-        arch[dev] = ok ? 1 : 2;
-    }
-    return arch[dev] == 1 && multi_block_head_ops();
+    return is_rdna3_or_gfx12_head_device() && multi_block_head_ops();
 #else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {

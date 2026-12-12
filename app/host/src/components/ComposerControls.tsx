@@ -61,7 +61,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
         if (preferences !== 'mode')
             return;
         const onKey = (event: KeyboardEvent) => {
-            if (event.metaKey || event.ctrlKey || event.altKey)
+            if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey)
                 return;
             const option = modes[Number(event.key) - 1];
             if (!option)
@@ -173,6 +173,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     useEffect(() => {
         folder.current?.setAttribute('webkitdirectory', '');
         const key = (e: KeyboardEvent) => {
+            if (e.isComposing || e.keyCode === 229) return;
             if (!e.defaultPrevented && (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a' && !document.querySelector('.dialog-layer') && !streaming && !reading) {
                 e.preventDefault();
                 files.current?.click();

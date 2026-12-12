@@ -185,9 +185,21 @@ export function createDuckDuckGoSearch({ fetch: fetchImpl = globalThis.fetch, no
   });
 
   async function get(url, init, signal) {
-    const timeout = AbortSignal.timeout(15_000);
-    const res = await fetchImpl(url, { redirect: 'follow', ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    return { res, status: res.status, html: await res.text() };
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal.reason);
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(new Error('The search request timed out.')), 15_000);
+    timer.unref?.();
+    try {
+      const res = await fetchImpl(url, { redirect: 'follow', ...init, signal: controller.signal });
+      return { res, status: res.status, html: await res.text() };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   /** One page request with one retry after a pause for a timeout, a network error or a server error. Throws SearchUnavailable only for cancel. */

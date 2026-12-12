@@ -28,6 +28,7 @@ import base64
 import hashlib
 from pathlib import Path
 import json
+import math
 import os
 import re
 import shutil
@@ -114,10 +115,13 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
     if slot.error:
         raise slot.error
     msg = slot.msg
+    if not isinstance(msg, dict):
+        raise McpError("the server returned a malformed response")
     if "error" in msg:
         err = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
         raise McpError(f"{err.get('message') or 'error'} (code {err.get('code')})")
-    return msg.get("result") or {}
+    res = msg.get("result")
+    return res if isinstance(res, dict) else {}
 
 
 # ------------------------------------------------------------------------------------------------ transports
@@ -290,6 +294,10 @@ class StdioTransport:
             p.kill()
         except OSError:
             pass
+        try:
+            p.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 class HttpTransport:
@@ -354,6 +362,11 @@ class HttpTransport:
                 body = e.read(65536).decode("utf-8", "replace")
             except OSError:
                 pass
+            finally:
+                try:
+                    e.close()
+                except Exception:  # noqa: BLE001
+                    pass
             detail = body[:300]
             gone = bool(self.session) and (e.code == 404 or (e.code == 400 and _session_gone_text(body)))
             if gone:                                     # the session expired: a restart starts a new one
@@ -459,7 +472,8 @@ class McpServer:
                                            "clientInfo": {"name": "strata", "title": "Strata", "version": "1"}},
                             timeout)
             t.protocol = str(res.get("protocolVersion") or PROTOCOL)
-            self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
+            sinfo = res.get("serverInfo")
+            self.info = {k: v for k, v in (sinfo if isinstance(sinfo, dict) else {}).items() if k in ("name", "title", "version")}
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")
             tools, cursor = [], None
@@ -525,6 +539,8 @@ class McpServer:
 # ------------------------------------------------------------------------------------------------ the hub
 def result_text(result: dict) -> str:
     """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
+    if not isinstance(result, dict):
+        return ""
     parts = []
     for block in result.get("content") or []:
         if not isinstance(block, dict):
@@ -533,7 +549,8 @@ def result_text(result: dict) -> str:
         if kind == "text":
             parts.append(str(block.get("text", "")))
         elif kind == "resource":
-            res = block.get("resource") or {}
+            res = block.get("resource")
+            res = res if isinstance(res, dict) else {}
             parts.append(str(res["text"]) if "text" in res else f"[resource {res.get('uri', '')} "
                                                                   f"({res.get('mimeType', 'binary')}), not shown]")
         elif kind == "resource_link":
@@ -740,8 +757,9 @@ def servers_from(block, where: str) -> dict[str, dict]:
 def settings_from(cfg: dict) -> dict:
     """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results."""
     out = {}
-    for key, value in (cfg.get("mcp") or {}).items():
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    raw_mcp = cfg.get("mcp")
+    for key, value in (raw_mcp if isinstance(raw_mcp, dict) else {}).items():
+        number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         if key == "image_results":
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a boolean")
@@ -781,7 +799,12 @@ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | N
 
 
 if __name__ == "__main__":                               # python -m serve.mcp config.json: list what a config offers
-    hub = hub_from_config(json.load(open(sys.argv[1], encoding="utf-8-sig")) if len(sys.argv) > 1 else {},
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], encoding="utf-8-sig") as _f:
+            _cfg = json.load(_f)
+    else:
+        _cfg = {}
+    hub = hub_from_config(_cfg if isinstance(_cfg, dict) else {},
                           sys.argv[2] if len(sys.argv) > 2 else None)
     if hub is None:
         sys.exit("no MCP servers configured")

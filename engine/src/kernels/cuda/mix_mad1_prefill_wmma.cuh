@@ -59,10 +59,18 @@ mix_quantize_i8_to_q4_indexed_kernel(
         int a2 = c2 < 0 ? -static_cast<int>(c2) : static_cast<int>(c2);
         int a3 = c3 < 0 ? -static_cast<int>(c3) : static_cast<int>(c3);
         int m = max(max(a0, a1), max(a2, a3));
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+        m = max(m, __builtin_amdgcn_permlanex16(m, m, 0x76543210u, 0xfedcba98u, false, false));
+        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x168, 0xF, 0xF, false));
+        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x164, 0xF, 0xF, false));
+        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x162, 0xF, 0xF, false));
+        m = max(m, __builtin_amdgcn_mov_dpp(m, 0x161, 0xF, 0xF, false));
+#else
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             m = max(m, __shfl_xor(m, off, 32));
         }
+#endif
 
         const float inv = (m > 0) ? (7.0f / static_cast<float>(m)) : 0.0f;
         if (lane == 0) {
@@ -746,10 +754,18 @@ mix_router_topk_sg_kernel(
         p[i] = v;
         if (v > vmax) vmax = v;
     }
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(vmax), __float_as_int(vmax), 0x76543210u, 0xfedcba98u, false, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x168, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x164, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x162, 0xF, 0xF, false)));
+    vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x161, 0xF, 0xF, false)));
+#else
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         vmax = fmaxf(vmax, __shfl_xor(vmax, off, 32));
     }
+#endif
     float esum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -780,12 +796,30 @@ mix_router_topk_sg_kernel(
         }
         float mv = bv;
         int mi = bi;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+        {
+            const float ov = __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(mv), __float_as_int(mv), 0x76543210u, 0xfedcba98u, false, false));
+            const int oi = __builtin_amdgcn_permlanex16(mi, mi, 0x76543210u, 0xfedcba98u, false, false);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+#define STRATA_MIX_DPP_ARGMAX(CTRL) do { \
+            const float ov = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(mv), (CTRL), 0xF, 0xF, false)); \
+            const int oi = __builtin_amdgcn_mov_dpp(mi, (CTRL), 0xF, 0xF, false); \
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; } \
+        } while (0)
+        STRATA_MIX_DPP_ARGMAX(0x168);
+        STRATA_MIX_DPP_ARGMAX(0x164);
+        STRATA_MIX_DPP_ARGMAX(0x162);
+        STRATA_MIX_DPP_ARGMAX(0x161);
+#undef STRATA_MIX_DPP_ARGMAX
+#else
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) {
             const float ov = __shfl_xor(mv, off, 32);
             const int oi = __shfl_xor(mi, off, 32);
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
         }
+#endif
         chosen[k] = mv;
         cidx[k] = mi;
         csum += mv;

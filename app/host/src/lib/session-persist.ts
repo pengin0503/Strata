@@ -62,8 +62,8 @@ function readIndex(storage: StorageLike): string[] {
   try {
     const raw = storage.getItem(SESSION_INDEX_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as { ids?: unknown };
-    return Array.isArray(parsed.ids) ? parsed.ids.filter((id): id is string => typeof id === 'string') : [];
+    const parsed = JSON.parse(raw) as { ids?: unknown } | null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.ids) ? parsed.ids.filter((id): id is string => typeof id === 'string') : [];
   } catch {
     return [];
   }
@@ -99,7 +99,7 @@ export function readBrowserSessions(storage: StorageLike): { sessions: Session[]
     for (const key of keys) {
       try {
         const parsed = JSON.parse(storage.getItem(key) ?? 'null') as Session | null;
-        if (parsed && typeof parsed === 'object' && typeof parsed.id === 'string') found.set(parsed.id, parsed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string' && parsed.id.length > 0) found.set(parsed.id, parsed);
         else damaged.push(key);
       } catch { damaged.push(key); }
     }
@@ -229,10 +229,11 @@ export function purgeMigratedBrowserSessions(storage: StorageLike): number {
 
 export function createSessionWriter(options: SessionWriterOptions) {
   const transport = options.transport;
-  const delayMs = options.delayMs ?? 1_000;
-  const retryMs = options.retryMs ?? 8_000;
-  const bytesPerSecond = options.bytesPerSecond ?? 64 * 1024;
-  const maxDelayMs = Math.max(delayMs, options.maxDelayMs ?? 5_000);
+  const delayMs = Number.isFinite(options.delayMs) && options.delayMs! >= 0 ? options.delayMs! : 1_000;
+  const retryMs = Number.isFinite(options.retryMs) && options.retryMs! > 0 ? options.retryMs! : 8_000;
+  const bytesPerSecond = Number.isFinite(options.bytesPerSecond) && options.bytesPerSecond! > 0 ? options.bytesPerSecond! : 64 * 1024;
+  const rawMaxDelay = Number.isFinite(options.maxDelayMs) && options.maxDelayMs! >= 0 ? options.maxDelayMs! : 5_000;
+  const maxDelayMs = Math.max(delayMs, rawMaxDelay);
   let scheduled: Session[] = [];
   let enabled = options.enabled ?? true;
   let timer: ReturnType<typeof setTimeout> | null = null;

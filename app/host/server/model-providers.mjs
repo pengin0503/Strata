@@ -49,6 +49,17 @@ export function normalizeBaseUrl(value) {
   if (/\/(chat\/completions|responses|messages|models)\/?$/.test(url.pathname)) fail('Enter the API base URL, without /chat/completions, /responses, /messages, or /models.');
   return url.href.replace(/\/+$/, '');
 }
+function withTimeoutSignal(signal, ms) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(new Error('The model API request timed out.')), ms);
+  timer.unref?.();
+  return { signal: controller.signal, cleanup: () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); } };
+}
 const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, apiKeySet: !!apiKey });
 const numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 
@@ -175,20 +186,21 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   }
   async function discover(body, signal) {
     const connection = draft(body);
-    const timeout = AbortSignal.timeout(20000);
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const { signal: requestSignal, cleanup } = withTimeoutSignal(signal, 20000);
     let data, rows = [], after = null;
-    // Anthropic paginates /models. Most compatible APIs return the list in one page.
-    for (let page = 0; page < 20; page++) {
-      const path = connection.protocol === 'anthropic' ? `models?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ''}` : 'models';
-      const res = await request(connection, path, { signal: requestSignal });
-      try { data = await res.json(); } catch { fail('The API did not return a model list. You can add a model ID manually.'); }
-      if (!Array.isArray(data.data)) fail('The API did not return a model list. You can add a model ID manually.');
-      rows.push(...data.data);
-      if (connection.protocol !== 'anthropic' || !data.has_more) break;
-      after = data.last_id; if (!after) break;
-    }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    try {
+      // Anthropic paginates /models. Most compatible APIs return the list in one page.
+      for (let page = 0; page < 20; page++) {
+        const path = connection.protocol === 'anthropic' ? `models?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ''}` : 'models';
+        const res = await request(connection, path, { signal: requestSignal });
+        try { data = await res.json(); } catch { fail('The API did not return a model list. You can add a model ID manually.'); }
+        if (!data || typeof data !== 'object' || !Array.isArray(data.data)) fail('The API did not return a model list. You can add a model ID manually.');
+        rows.push(...data.data);
+        if (connection.protocol !== 'anthropic' || !data.has_more) break;
+        after = data.last_id; if (!after) break;
+      }
+    } finally { cleanup(); }
+    const models = [...new Map(rows.filter(m => m && typeof m === 'object' && text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
@@ -224,9 +236,12 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
           payload.reasoning_effort = effort;
       }
     }
-    const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]) : AbortSignal.timeout(10 * 60 * 1000);
-    const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
-    if (!res.body) fail('The model API returned an empty response.');
+    const { signal: requestSignal, cleanup: cleanupSignal } = withTimeoutSignal(signal, 10 * 60 * 1000);
+    let res;
+    try {
+      res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
+    } catch (err) { cleanupSignal(); throw err; }
+    if (!res.body) { cleanupSignal(); fail('The model API returned an empty response.'); }
     onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
     let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
     function emit(type, value) {
@@ -241,6 +256,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       tokensOut = numeric(value.completion_tokens ?? value.output_tokens) ?? tokensOut;
     }
     function consume(data) {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
       if (data.error || data.type === 'error' || data.type === 'response.failed') fail('The model API could not complete this response. Check the provider and try again.');
       if (protocol === 'anthropic') {
         if (data.type === 'message_start') usage(data.message?.usage);
@@ -285,7 +301,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       requestSignal.throwIfAborted();
       if (!finished) fail('The API connection ended early. Partial output is preserved; try again.');
       if (!textLength) fail('The model returned no text. Choose a model that supports text chat.');
-    } finally { stopListening(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    } finally { cleanupSignal(); stopListening(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
     const durationMs = Date.now() - started;
     const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
     onFrame({ type: 'done', ...result }); return result;

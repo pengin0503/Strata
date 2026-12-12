@@ -26,11 +26,12 @@ function put(value:NativeState){if(state&&JSON.stringify(state)===JSON.stringify
 export function applyNativeEvent(value:unknown){if(value&&typeof value==='object'&&'available' in value&&'jobs' in value)put(value as NativeState);}
 const READ_LIMIT_MS=60000;
 function read(force:boolean):Promise<void>{
- const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`);
+ const controller=new AbortController();
+ const request=api.get<NativeState>(`/api/native${force?'?refresh=1':''}`,controller.signal);
  // A read that never answers must not freeze the page: after the limit the next poll starts a fresh one.
  let stop:ReturnType<typeof setTimeout>|undefined;
- const limit=new Promise<never>((_,reject)=>{stop=setTimeout(()=>reject(new Error('The host did not answer in time.')),READ_LIMIT_MS);});
- return Promise.race([request,limit]).then(put).catch(error=>{if(state){state={...state,error:error.message,instances:state.instances.map(i=>({...i,metrics:null,phase:'unavailable'}))};listeners.forEach(fn=>fn());}}).finally(()=>{clearTimeout(stop);if(!settled){settled=true;listeners.forEach(fn=>fn());}});
+ const limit=new Promise<never>((_,reject)=>{stop=setTimeout(()=>{controller.abort();reject(new Error('The host did not answer in time.'));},READ_LIMIT_MS);});
+ return Promise.race([request,limit]).then(put).catch(error=>{if(state){state={...state,error:error instanceof Error?error.message:String(error),instances:state.instances.map(i=>({...i,metrics:null,phase:'unavailable'}))};listeners.forEach(fn=>fn());}}).finally(()=>{clearTimeout(stop);if(!settled){settled=true;listeners.forEach(fn=>fn());}});
 }
 /* Two kinds of read that never wait for each other: the light poll (the host answers at once with the jobs it holds) and the forced read after an action (the host
    re-reads the installation, which can take many seconds while a download is writing). A slow forced read used to hold every later poll, so a running download looked stuck. */

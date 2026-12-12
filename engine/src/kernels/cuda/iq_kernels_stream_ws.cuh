@@ -598,8 +598,14 @@ __device__ __forceinline__ void dws_row40(const uint8_t* row, const block_q8_1* 
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x164, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x162, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x161, 0xF, 0xF, false));
+#else
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+#endif
     }
 }
 
@@ -664,8 +670,15 @@ __device__ __forceinline__ void dws_row20(const uint8_t* row, const block_q8_1* 
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         s[c] = __fadd_rn(s[c], s16[c]);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x168, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x164, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x162, 0xF, 0xF, false));
+        s[c] += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(s[c]), 0x161, 0xF, 0xF, false));
+#else
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+#endif
     }
 }
 

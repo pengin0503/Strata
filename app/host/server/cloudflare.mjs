@@ -1,5 +1,6 @@
 /** A supervised Cloudflare connector with a private, inference-only origin. */
 import { spawn } from 'node:child_process';
+import { endTree, ownGroup } from './process-tree.mjs';
 import { probe, which } from './util.mjs';
 import { classifyRunning, describeConnector, otherTunnelMessage, ownTunnelMessage } from './cloudflared-find.mjs';
 
@@ -38,11 +39,12 @@ export function createCloudflare({ origin, originUrl, hasKey, changed = () => {}
   async function terminate() {
     clearTimeout(timer); timer = null;
     const processRef = child; child = null;
-    if (processRef) {
+    if (processRef && processRef.exitCode == null && processRef.signalCode == null) {
+      const sendSig = sig => { if (Number.isInteger(processRef.pid) && processRef.pid > 0) endTree(processRef, sig); else { try { processRef.kill(sig); } catch { /* gone */ } } };
       await new Promise(resolve => {
-        const fallback = setTimeout(() => { processRef.kill('SIGKILL'); resolve(); }, 1500);
+        const fallback = setTimeout(() => { sendSig('SIGKILL'); resolve(); }, 1500);
         processRef.once('exit', () => { clearTimeout(fallback); resolve(); });
-        processRef.kill('SIGTERM');
+        sendSig('SIGTERM');
       });
     }
     await origin.stop();
@@ -72,7 +74,7 @@ export function createCloudflare({ origin, originUrl, hasKey, changed = () => {}
       for (const key of Object.keys(env)) if (key.startsWith('TUNNEL_')) delete env[key];
       if (token) env.TUNNEL_TOKEN = token;
       const args = ['tunnel', '--no-autoupdate', '--loglevel', 'info', '--grace-period', '1s', ...(hostname ? ['run'] : ['--url', originUrl])];
-      child = launch(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      child = launch(binary, args, { env, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let tail = '', publicUrl = hostname ? `https://${hostname}` : null, registered = false;
       const read = chunk => {
         if (generation !== id) return;

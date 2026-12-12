@@ -18,34 +18,49 @@ export function ContextPanel({ session, open, inline = false, onClose }: {
     useEffect(() => {
         if (!open) return;
         let alive = true;
-        api.get<{ state?: string; reason?: string }>('/api/agent/status').then(s => { if (alive) setAgentStatus(s); }).catch(() => undefined);
-        return () => { alive = false; };
+        const controller = new AbortController();
+        void api.get<{ state?: string; reason?: string }>('/api/agent/status', controller.signal)
+            .then(s => { if (alive && !controller.signal.aborted) setAgentStatus(s); })
+            .catch(() => undefined);
+        return () => { alive = false; controller.abort(); };
     }, [open]);
     const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
         try {
-            return JSON.parse(localStorage.getItem('strata.inspector-sections') ?? '{"conversation":true}');
+            const parsed: unknown = JSON.parse(localStorage.getItem('strata.inspector-sections') ?? '{"conversation":true}');
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                ? (parsed as Record<string, boolean>)
+                : { conversation: true };
         }
         catch {
             return { conversation: true };
         }
     });
-    const calls = session?.messages.flatMap(m => m.tools ?? []) ?? [];
-    const replies = session?.messages.filter(m => m.role === 'assistant' && !m.streaming) ?? [];
+    const messages = Array.isArray(session?.messages) ? session!.messages : [];
+    const calls = messages.flatMap(m => m?.tools ?? []);
+    const replies = messages.filter(m => m?.role === 'assistant' && !m.streaming);
     const lastRequest = [...replies].reverse().find(m => m.requestId);
     const usageKnown = session?.statsAvailable !== false && replies.length > 0 && replies.every(m => ['reported', 'demo'].includes(m.usageSource ?? ''));
     const usageLabel = replies.some(m => m.usageSource === 'demo') ? 'Tokens in / out (example)' : 'Recorded tokens in / out';
-    const requestSize = lastRequest?.inputTokens !== undefined && lastRequest.tokens !== undefined ? lastRequest.inputTokens + lastRequest.tokens : null;
-    const model = library?.variants.find(v => v.id === library.loaded);
+    const requestSize = typeof lastRequest?.inputTokens === 'number' && Number.isFinite(lastRequest.inputTokens)
+        && typeof lastRequest?.tokens === 'number' && Number.isFinite(lastRequest.tokens)
+        ? lastRequest.inputTokens + lastRequest.tokens
+        : null;
+    const model = library?.variants?.find(v => v.id === library.loaded);
     function change(key: string, value: boolean) {
         const next = { ...expanded, [key]: value };
         setExpanded(next);
-        localStorage.setItem('strata.inspector-sections', JSON.stringify(next));
+        try {
+            localStorage.setItem('strata.inspector-sections', JSON.stringify(next));
+        }
+        catch {
+            /* ignore storage errors */
+        }
     }
     const content = <aside className="contextpanel" aria-label={tr("Conversation context")}>
     <header className="contextpanel__head st-card__head"><div><h2 className="h4">{tr("Conversation context")}</h2><p className="xs muted">{session ? sessionTitle(session) : tr('No conversation selected')}</p></div><IconBtn name="x" title={tr("Close conversation context")} onClick={onClose}/></header>
     <div className="contextpanel__body">
       <details className="disclosure" open={expanded.conversation} onToggle={e => change('conversation', e.currentTarget.open)}><summary>{tr("This conversation")}</summary><div>
-        <dl className="summary-list"><div><dt>{tr("Messages")}</dt><dd>{tr(session?.messages.length ?? 0)}</dd></div><div><dt>{tr(usageLabel)}</dt><dd>{tr(usageKnown ? `${tokens(session?.tokensIn)} / ${tokens(session?.tokensOut)}` : 'Not available for every request')}</dd></div><div><dt>{tr("Last request size")}</dt><dd>{tr(requestSize === null ? 'Not available' : `${tokens(requestSize)}${lastRequest?.contextMax ? ` / ${tokens(lastRequest.contextMax)}` : ''} tokens${lastRequest?.demo ? ' · Example' : ''}`)}</dd></div>{tr(lastRequest?.model ? <div><dt>{tr("Answered by")}</dt><dd>{tr(lastRequest.model)}</dd></div> : null)}</dl>
+        <dl className="summary-list"><div><dt>{tr("Messages")}</dt><dd>{tr(messages.length)}</dd></div><div><dt>{tr(usageLabel)}</dt><dd>{tr(usageKnown ? `${tokens(session?.tokensIn)} / ${tokens(session?.tokensOut)}` : 'Not available for every request')}</dd></div><div><dt>{tr("Last request size")}</dt><dd>{tr(requestSize === null ? 'Not available' : `${tokens(requestSize)}${typeof lastRequest?.contextMax === 'number' && Number.isFinite(lastRequest.contextMax) && lastRequest.contextMax > 0 ? ` / ${tokens(lastRequest.contextMax)}` : ''} tokens${lastRequest?.demo ? ' · Example' : ''}`)}</dd></div>{tr(lastRequest?.model ? <div><dt>{tr("Answered by")}</dt><dd>{tr(lastRequest.model)}</dd></div> : null)}</dl>
         <p className="xs muted">{tr("Request size is input plus output at completion. It is not a live reading of the model cache. Older messages may have no recorded usage.")}</p>
         {tr(lastRequest?.skillsUsed?.length ? <p className="small">{tr("Instructions sent: ")}{tr(lastRequest.skillsUsed.join(', '))}.</p> : null)}
       </div></details>

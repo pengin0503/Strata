@@ -158,7 +158,7 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       <div className="subagent-thread__meta">
         <strong>{item.role === 'user' ? tr('You') : a.name}</strong>
         {item.delivery && <span className="subagent-thread__badge">{tr(item.delivery === 'steer' ? 'Live steer' : 'Follow-up')}</span>}
-        {item.at && <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>}
+        {item.at && Number.isFinite(Date.parse(item.at)) && <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>}
       </div>
       <div className="subagent-thread__text">{item.text}</div>
     </li>)}</ol>

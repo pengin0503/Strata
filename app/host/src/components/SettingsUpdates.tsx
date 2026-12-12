@@ -14,7 +14,9 @@ import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpda
 import { shownEngineVersion } from '../lib/engine-version';
 /** A check from an earlier day shows its date too, because the result is kept between visits. */
 function checkedLabel(at: string) {
-    const when = new Date(at), sameDay = when.toDateString() === new Date().toDateString();
+    const when = new Date(at);
+    if (!Number.isFinite(when.getTime())) return '';
+    const sameDay = when.toDateString() === new Date().toDateString();
     return sameDay ? when.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' }) : when.toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' });
 }
 /** Installed versions are real host values. Installation needs a host updater. */

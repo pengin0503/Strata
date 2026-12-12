@@ -26,7 +26,7 @@ async function refresh() {
     shared = {
       tasks: tasks.tasks,
       // Unknown (the host did not answer) is not the same as "nothing waits": the chats' own cards are trusted then.
-      pending: waiting ? waiting.chats.map(c => ({ chatId: c.chatId, folder: c.folder, callIds: c.pending.map(p => p.callId), at: Math.min(...c.pending.map(p => p.at)) })) : null,
+      pending: waiting ? waiting.chats.map(c => { const times = c.pending.map(p => p.at).filter(Number.isFinite); return { chatId: c.chatId, folder: c.folder, callIds: c.pending.map(p => p.callId), at: times.length ? Math.min(...times) : Date.now() }; }) : null,
       ready: true, error: '',
     };
   } catch (e) {
@@ -81,7 +81,7 @@ export function useBoard(): { board: BoardResult; ready: boolean; error: string;
   const sessions = useStore(s => s.sessions), activeSession = useStore(s => s.activeSession), live = useStore(s => s.liveChats);
   // The clock moves the "waiting 4 min" labels and the seven-day window on, without needing a new fetch.
   const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
-  useEffect(() => { const t = setInterval(() => setMinute(Math.floor(Date.now() / 60_000)), 30_000); return () => clearInterval(t); }, []);
+  useEffect(() => { const t = setInterval(() => { if (!isHidden()) setMinute(Math.floor(Date.now() / 60_000)); }, 30_000); return () => clearInterval(t); }, []);
   const board = useMemo(
     () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, activeSession, now: Date.now() }),
     // `live` (how many chats are mid-turn) changes whenever a turn starts or ends; the shared snapshot changes by object identity.
