@@ -39,7 +39,8 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+    // Always map pinned exchange buffers when the complement is pinned so soft_commit_exchanges() gets a device pointer on ROCm HIP.
+    if (cudaHostAlloc(&p, total, (eligible || complement_pinned_) ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();
@@ -132,7 +133,7 @@ int64_t FileExpertSource::commit_exchanges() {
     for (const Exchange& x : staged_)
         if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
     for (const Exchange& x : staged_) {
-        const uint8_t* src = override_[x.out];
+        const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
         if (exchange_storage_.active()) {
             if (!exchange_storage_.commit(x.in, x.out, (size_t)x.q, src, (size_t)x.bytes)) {
                 // Admitting the GPU swap after a failed RAM ownership update would lose an expert.
@@ -168,7 +169,6 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
     const uint64_t at = complement_offsets_[i_out], bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in] != kNoComplement || at > complement_bytes_ ||
         bytes > complement_bytes_ - at) return false;
-    (void) at;
     // read beside the copy first: a failed read leaves `out` where it was
     if (ram_adapt_buf_.size() < (size_t) bytes) ram_adapt_buf_.resize((size_t) bytes);
     const auto t0 = std::chrono::steady_clock::now();
@@ -238,10 +238,8 @@ bool FileExpertSource::ram_stage(int64_t layer, int64_t in, int64_t out) {
         return false;
     {
         std::lock_guard<std::mutex> lk(ram_mu_);
-        static const size_t cap = [] {
-            const char* v = std::getenv("STRATA_RAM_ADAPT_QUEUE");
-            return v != nullptr ? (size_t) std::max(1, std::atoi(v)) : (size_t) 64;
-        }();
+        const char* cap_env = std::getenv("STRATA_RAM_ADAPT_QUEUE");
+        const size_t cap = cap_env != nullptr ? (size_t) std::max(1, std::atoi(cap_env)) : (size_t) 64;
         if (ram_jobs_.size() >= cap) return false;
         for (const auto& j : ram_jobs_)
             if (j->layer == layer && (j->in == in || j->out == out || j->in == out || j->out == in)) return false;
@@ -362,7 +360,7 @@ int64_t FileExpertSource::commit_flip() {
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
     for (const Exchange& x : staged_) {
-        const uint8_t* src = override_[x.out];
+        const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
         if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
             if (!exchange_storage_.commit(x.in, x.out, (size_t) x.q, src, (size_t) x.bytes)) {
                 std::fprintf(stderr, "FileExpertSource: invalid exchange rotation commit; refusing corrupt residency\n");

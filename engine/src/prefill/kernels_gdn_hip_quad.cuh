@@ -1,28 +1,55 @@
 // Split module from engine/src/prefill/kernels.cu: HIP quad-lane GDN recurrence and output-norm loop kernels.
+// Optimized strictly for AMD RX 7800 XT (gfx1101, 60 CUs / 30 WGPs, Wave32, 64 KiB LDS/CU, ROCm 10.2 / HIP).
 #pragma once
 
-#if defined(__HIPCC__)   // the Aurora (gfx11) recurrence kernels: AMD builds only
+#if defined(__HIPCC__)
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kernels_gdn_hip_quad.cuh requires Wave32 (gfx1101)");
+#endif
+
+// Zero-LDS Wave32 quad-group (stride-8) reductions via RDNA3 DPP (row_xmask 0x168) + v_permlanex16_b32.
+// Replaces 4x ds_bpermute_b32 per reduction while preserving exact left-to-right ((p0 + p1) + p2) + p3 order.
+__device__ __forceinline__ float gdn_dpp_xor8(float v) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+}
+__device__ __forceinline__ float gdn_permlanex16(float v) {
+    const int iv = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlanex16(iv, iv, 0x76543210u, 0xfedcba98u, false, false));
+}
+__device__ __forceinline__ float gdn_quad_sum_all(float v, int g) {
+    const float v8 = gdn_dpp_xor8(v);
+    const float v16 = gdn_permlanex16(v);
+    const float v24 = gdn_permlanex16(v8);
+    const float p01 = (g < 2) ? (v + v8) : (v16 + v24);
+    const float p2 = (g == 0) ? v16 : (g == 1) ? v24 : (g == 2) ? v : v8;
+    const float p3 = (g == 0) ? v24 : (g == 1) ? v16 : (g == 2) ? v8 : v;
+    return (p01 + p2) + p3;
+}
+__device__ __forceinline__ float gdn_quad_sum_g0(float v) {
+    const float o1 = gdn_dpp_xor8(v);
+    const float o2 = gdn_permlanex16(v);
+    const float o3 = gdn_permlanex16(o1);
+    return ((v + o1) + o2) + o3;
+}
+
 // Aurora (S23): the recurrence with the column-split grid of gdn_rec_cols_pipe_kernel (four 32-column blocks per value
-// head) but FOUR LANES per column, lane g holding the column's state rows 32g .. 32g + 31 in registers - exactly the
-// row group the old kernel's thread (col, rg = g) held - so a token needs no __syncthreads: the four kv / o partials
-// meet through wave shuffles and are added in the old order red[0] + red[1] + red[2] + red[3] (the same bits;
-// tests/hip/gdn_rec_head.cpp).  The q/k rows, v, gate and beta are staged in LDS HT tokens at a time, the next chunk
-// loaded into registers while this one computes, and a token's k and q rows are read into registers before its
-// products (one LDS latency per token, not one per load).  The old kernels took ~4 barriers per token and ~3.5 us
-// per token and layer on the Radeon 8060S; the output norm runs after it in gdn_out_norm_warp_kernel.
-// STRATA_GDN_HEAD=0: the old kernels.
-constexpr int HT = 4;                           // tokens per staged chunk (LDS ~10 KB: all 192 blocks resident)
+// head) and FOUR Wave32 LANES per column, lane g holding the column's state rows 32g .. 32g + 31 in registers - so a
+// token needs no __syncthreads: the four kv / o partials meet through zero-LDS RDNA3 DPP/permlanex16 lane ops and are
+// added in the exact order ((p0 + p1) + p2) + p3.  STRATA_GDN_HEAD=0: the base kernels.
+constexpr int HT = 4;                           // tokens per staged chunk (LDS ~10 KB: all 192 blocks resident on 60 CUs)
 constexpr int QCB = 32;                         // columns per block
-constexpr int QTH = QCB * 4;                    // threads per block: 4 lanes per column
-constexpr int QRS = 36;                         // staged row-group stride (32 rows + 4 pad: the 4 groups' reads
-                                                // land in different LDS banks)
+constexpr int QTH = QCB * 4;                    // threads per block: 4 Wave32 waves, 4 lanes per column
+constexpr int QRS = 36;                         // staged row-group stride (32 rows + 4 pad: bank-conflict-free)
 constexpr int QPF = HT * 2 * S / 4 / QTH;       // float4 of q/k each thread prefetches per chunk (2)
-__global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ state, const float* __restrict__ h,
-                                                           const float* __restrict__ gate, const float* __restrict__ beta,
-                                                           float* __restrict__ oc_out, int64_t T) {
+
+__global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                              const float* __restrict__ gate,
+                                                              const float* __restrict__ beta,
+                                                              float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];   // [buffer][token][q | k][group][row (padded)]
     __shared__ float sgb[2][2][HT];                         // [buffer][gate | beta][token]
     __shared__ float sv[2][HT][QCB];                        // [buffer][token][column] v
+    static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad_kernel LDS exceeds gfx1101 64 KiB/CU");
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * QCB + cl;   // row group, column in block / head
@@ -35,8 +62,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
     }
     float4 pf[QPF];
     float pv[HT], pgb = 0.0f;
-    // chunk c's inputs into registers: q/k (float4 i of the chunk's [token][q|k][S/4] block), the column's v (lanes of
-    // group 0) and gate (threads 0..HT-1) / beta (HT..2HT-1) of token `tid % HT`
     auto fetch = [&](int64_t c) {
         const int64_t t0 = c * HT;
 #pragma unroll
@@ -60,7 +85,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
         }
     };
     const float rs_s = rsqrtf((float) S);
-    const int src0 = lane & 7;                       // lane of group 0 for this column; group j is src0 + 8 j
     const int64_t nch = (T + HT - 1) / HT;
     if (nch > 0) fetch(0);
     for (int64_t c = 0; c < nch; ++c) {
@@ -97,9 +121,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) kv = fmaf(s[r], k[r], kv);
-            const float p0 = __shfl_sync(0xffffffffu, kv, src0), p1 = __shfl_sync(0xffffffffu, kv, src0 + 8),
-                        p2 = __shfl_sync(0xffffffffu, kv, src0 + 16), p3 = __shfl_sync(0xffffffffu, kv, src0 + 24);
-            const float kv_col = p0 + p1 + p2 + p3;
+            const float kv_col = gdn_quad_sum_all(kv, g);
             const float cvt = sv[b][tt][cl], cbt = sgb[b][1][tt];
             const float delta = (cvt - g_exp * kv_col) * cbt;
             float o = 0.0f;
@@ -108,9 +130,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
                 s[r] = fmaf(g_exp, s[r], k[r] * delta);
                 o = fmaf(s[r], q[r], o);
             }
-            const float o0 = __shfl_sync(0xffffffffu, o, src0), o1 = __shfl_sync(0xffffffffu, o, src0 + 8),
-                        o2 = __shfl_sync(0xffffffffu, o, src0 + 16), o3 = __shfl_sync(0xffffffffu, o, src0 + 24);
-            if (g == 0) oc_out[(t0 + tt) * HV * S + head * S + col] = (o0 + o1 + o2 + o3) * rs_s;
+            const float o_sum = gdn_quad_sum_g0(o);
+            if (g == 0) oc_out[(t0 + tt) * HV * S + head * S + col] = o_sum * rs_s;
         }
     }
     {
@@ -119,18 +140,16 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_kernel(float* __restrict__ s
         for (int r = 0; r < 32; ++r) base[(size_t) r * HV * S] = s[r];
     }
 }
-// Aurora (S23, opt-in STRATA_GDN_PP=1): gdn_rec_quad_kernel with the same arithmetic in the same order, two changes in
-// how it is compiled.  (1) The VGPR count: the 32 state-row addresses of the first loads were kept live across the
-// whole walk to be reused by the final stores (64 VGPRs, 196 in all = 7 waves a SIMD for the 192 blocks of 4 waves
-// that need 9.6): the stores' lane offset goes through an asm so the addresses are made again, 133 VGPRs, all blocks
-// resident.  (2) A full chunk's four tokens run with the state alternating between two register sets (the update
-// writes the other set), so the compiler emits no 32 register copies after the update.
-__global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict__ state, const float* __restrict__ h,
-                                                           const float* __restrict__ gate, const float* __restrict__ beta,
-                                                           float* __restrict__ oc_out, int64_t T) {
+
+// Aurora (S23, opt-in STRATA_GDN_PP=1): gdn_rec_quad_kernel with ping-pong register state & VGPR-trimmed final store.
+__global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_pp_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                 const float* __restrict__ gate,
+                                                                 const float* __restrict__ beta,
+                                                                 float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];   // [buffer][token][q | k][group][row (padded)]
     __shared__ float sgb[2][2][HT];                         // [buffer][gate | beta][token]
     __shared__ float sv[2][HT][QCB];                        // [buffer][token][column] v
+    static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad_pp_kernel LDS exceeds gfx1101 64 KiB/CU");
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * QCB + cl;   // row group, column in block / head
@@ -144,8 +163,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
     }
     float4 pf[QPF];
     float pv[HT], pgb = 0.0f;
-    // chunk c's inputs into registers: q/k (float4 i of the chunk's [token][q|k][S/4] block), the column's v (lanes of
-    // group 0) and gate (threads 0..HT-1) / beta (HT..2HT-1) of token `tid % HT`
     auto fetch = [&](int64_t c) {
         const int64_t t0 = c * HT;
 #pragma unroll
@@ -169,7 +186,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
         }
     };
     const float rs_s = rsqrtf((float) S);
-    const int src0 = lane & 7;                       // lane of group 0 for this column; group j is src0 + 8 j
     const int64_t nch = (T + HT - 1) / HT;
     if (nch > 0) fetch(0);
     for (int64_t c = 0; c < nch; ++c) {
@@ -206,9 +222,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
             float kv = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) kv = fmaf(sin[r], k[r], kv);
-            const float p0 = __shfl_sync(0xffffffffu, kv, src0), p1 = __shfl_sync(0xffffffffu, kv, src0 + 8),
-                        p2 = __shfl_sync(0xffffffffu, kv, src0 + 16), p3 = __shfl_sync(0xffffffffu, kv, src0 + 24);
-            const float kv_col = p0 + p1 + p2 + p3;
+            const float kv_col = gdn_quad_sum_all(kv, g);
             const float cvt = sv[b][tt][cl], cbt = sgb[b][1][tt];
             const float delta = (cvt - g_exp * kv_col) * cbt;
             float o = 0.0f;
@@ -217,9 +231,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
                 sout[r] = fmaf(g_exp, sin[r], k[r] * delta);
                 o = fmaf(sout[r], q[r], o);
             }
-            const float o0 = __shfl_sync(0xffffffffu, o, src0), o1 = __shfl_sync(0xffffffffu, o, src0 + 8),
-                        o2 = __shfl_sync(0xffffffffu, o, src0 + 16), o3 = __shfl_sync(0xffffffffu, o, src0 + 24);
-            if (g == 0) oc_out[(t0 + tt) * HV * S + head * S + col] = (o0 + o1 + o2 + o3) * rs_s;
+            const float o_sum = gdn_quad_sum_g0(o);
+            if (g == 0) oc_out[(t0 + tt) * HV * S + head * S + col] = o_sum * rs_s;
         };
         if (nt == HT) {   // the state alternates between two register sets: no copy after the update
             float s2[32];
@@ -245,24 +258,18 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad_pp_kernel(float* __restrict_
     }
 }
 
-// Aurora (S23, opt-in STRATA_GDN_PP=2): gdn_rec_quad_kernel with two columns per lane (a wave: 4 row groups x 8 lanes x
-// 2 columns = 16 columns; a block of 4 waves 64 columns, 96 blocks).  A lane's two columns share the k / q rows it
-// reads from shared memory (half the LDS reads and shuffles per column, the kernel's limit) and give each wave two
-// independent dependency chains; the 384 waves fit in one round at 230 VGPRs.  Per column the same arithmetic in
-// the same order (the same bits as gdn_rec_quad_kernel).  The store of the state goes through an asm for the reason
-// given at gdn_rec_quad_pp_kernel.
-
-// ---- C2: two columns per lane (a wave: 4 row groups x 8 lanes x 2 columns = 16 columns; a block of 4 waves 64
-// columns).  A lane's two columns share the k / q rows it reads from LDS (half the LDS reads and shuffles per column
-// and two independent dependency chains in each wave).  Per column the same arithmetic in the same order.
+// Aurora (S23, opt-in STRATA_GDN_PP=2): two columns per lane (64 columns/block, 96 blocks = 1.6 waves on 60 CUs).
+// A lane's two columns share the k / q rows from LDS and run two independent FMA dependency chains per Wave32 wave.
 constexpr int C2CB = 64;                          // columns per block
 constexpr int C2PF = HT * 2 * S / 4 / QTH;        // float4 of q/k each thread prefetches per chunk (2)
-__global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__ state, const float* __restrict__ h,
-                                                             const float* __restrict__ gate, const float* __restrict__ beta,
-                                                             float* __restrict__ oc_out, int64_t T) {
+__global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                const float* __restrict__ gate,
+                                                                const float* __restrict__ beta,
+                                                                float* __restrict__ oc_out, int64_t T) {
     __shared__ __align__(16) float sqk[2][HT][2][4 * QRS];
     __shared__ float sgb[2][2][HT];
     __shared__ float sv[2][HT][C2CB];
+    static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad2c_kernel LDS exceeds gfx1101 64 KiB/CU");
     const int head = blockIdx.x / (S / C2CB), cb = blockIdx.x % (S / C2CB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl0 = wave * 16 + (lane & 7), cl1 = cl0 + 8;   // the lane's two columns in the block
@@ -301,7 +308,6 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
         }
     };
     const float rs_s = rsqrtf((float) S);
-    const int src0 = lane & 7;
     const int64_t nch = (T + HT - 1) / HT;
     if (nch > 0) fetch(0);
     for (int64_t c = 0; c < nch; ++c) {
@@ -338,11 +344,7 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
             float kv0 = 0.0f, kv1 = 0.0f;
 #pragma unroll
             for (int r = 0; r < 32; ++r) { kv0 = fmaf(s0[r], k[r], kv0); kv1 = fmaf(s1[r], k[r], kv1); }
-            const float a0 = __shfl_sync(0xffffffffu, kv0, src0), a1 = __shfl_sync(0xffffffffu, kv0, src0 + 8),
-                        a2 = __shfl_sync(0xffffffffu, kv0, src0 + 16), a3 = __shfl_sync(0xffffffffu, kv0, src0 + 24);
-            const float b0 = __shfl_sync(0xffffffffu, kv1, src0), b1 = __shfl_sync(0xffffffffu, kv1, src0 + 8),
-                        b2 = __shfl_sync(0xffffffffu, kv1, src0 + 16), b3 = __shfl_sync(0xffffffffu, kv1, src0 + 24);
-            const float kvc0 = a0 + a1 + a2 + a3, kvc1 = b0 + b1 + b2 + b3;
+            const float kvc0 = gdn_quad_sum_all(kv0, g), kvc1 = gdn_quad_sum_all(kv1, g);
             const float cbt = sgb[b][1][tt];
             const float d0 = (sv[b][tt][cl0] - g_exp * kvc0) * cbt, d1 = (sv[b][tt][cl1] - g_exp * kvc1) * cbt;
             float o0 = 0.0f, o1 = 0.0f;
@@ -353,13 +355,10 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
                 o0 = fmaf(s0[r], q[r], o0);
                 o1 = fmaf(s1[r], q[r], o1);
             }
-            const float x0 = __shfl_sync(0xffffffffu, o0, src0), x1 = __shfl_sync(0xffffffffu, o0, src0 + 8),
-                        x2 = __shfl_sync(0xffffffffu, o0, src0 + 16), x3 = __shfl_sync(0xffffffffu, o0, src0 + 24);
-            const float y0 = __shfl_sync(0xffffffffu, o1, src0), y1 = __shfl_sync(0xffffffffu, o1, src0 + 8),
-                        y2 = __shfl_sync(0xffffffffu, o1, src0 + 16), y3 = __shfl_sync(0xffffffffu, o1, src0 + 24);
+            const float os0 = gdn_quad_sum_g0(o0), os1 = gdn_quad_sum_g0(o1);
             if (g == 0) {
-                oc_out[(t0 + tt) * HV * S + head * S + col0] = (x0 + x1 + x2 + x3) * rs_s;
-                oc_out[(t0 + tt) * HV * S + head * S + col1] = (y0 + y1 + y2 + y3) * rs_s;
+                oc_out[(t0 + tt) * HV * S + head * S + col0] = os0 * rs_s;
+                oc_out[(t0 + tt) * HV * S + head * S + col1] = os1 * rs_s;
             }
         }
     }
@@ -372,13 +371,13 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
     }
 }
 
-// gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows: the old kernel launched a 128-thread
-// block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
-// per row with four values per lane rounded differently in its first xor step).
+// gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows (gfx1101 RDNA3 Wave32).
 template <bool WY>
-__global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
-                                                              float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
-                                                              int64_t rows, int64_t ld16) {
+__global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __restrict__ z,
+                                                                 const float* __restrict__ gamma,
+                                                                 float eps, float* __restrict__ y,
+                                                                 uint16_t* __restrict__ y16,
+                                                                 int64_t rows, int64_t ld16) {
     __shared__ float wsum[2][4];
     const int col = threadIdx.x;
     const float gam = gamma[col];
@@ -403,16 +402,10 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
             y[at] = v;
             y16[o16] = hf(v);
         } else {
-            // STRATA_GDN_NOY=1: nothing reads the FP32 result (403 MB per 16K chunk).  The FP16 value is what the
-            // compiler makes of hf(v) next to the store: v_fma_mixlo_f16, the product rounded to FP16 once
-#if defined(__gfx900__)
-            // gfx900 has no v_fma_mix (gfx906+): the FP32 product rounded to FP16, which may differ in the last bit
-            y16[o16] = hf(bp * sg);
-#else
+            // STRATA_GDN_NOY=1: gfx1101 native v_fma_mixlo_f16 (single rounding to FP16)
             unsigned r;
             asm("v_fma_mixlo_f16 %0, %1, %2, 0" : "=v"(r) : "v"(sg), "v"(bp));
             y16[o16] = (uint16_t) r;
-#endif
         }
     }
 }

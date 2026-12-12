@@ -66,14 +66,16 @@ export async function detect({ force = false } = {}) {
   // Tests only: STRATA_TEST_HARDWARE='{"totalGb":128,"freeGb":100,"gpus":[...]}' stands in for the probes, so a
   // test about routing or lifecycle does not depend on how much memory the machine running it has.
   const forced = testHardware();
-  const totalGb = forced?.totalGb ?? os.totalmem() / GIB;
+  const forcedTotal = Number(forced?.totalGb);
+  const totalGb = Number.isFinite(forcedTotal) && forcedTotal > 0 ? forcedTotal : os.totalmem() / GIB;
   // os.freemem() ignores reclaimable pages, which reads as "0 GB free" on macOS.
   const [freeGbProbe, cpu, gpus] = await Promise.all([
-    forced?.freeGb !== undefined ? Promise.resolve(forced.freeGb) : availableMemoryGb(platform),
+    forced?.freeGb !== undefined ? Promise.resolve(Number(forced.freeGb)) : availableMemoryGb(platform),
     detectCpu(platform),
-    forced?.gpus ? Promise.resolve(forced.gpus) : detectGpus(platform, totalGb),
+    Array.isArray(forced?.gpus) ? Promise.resolve(forced.gpus) : detectGpus(platform, totalGb),
   ]);
-  const freeGb = freeGbProbe ?? os.freemem() / GIB;
+  const rawFreeGb = Number.isFinite(freeGbProbe) ? freeGbProbe : os.freemem() / GIB;
+  const freeGb = Math.max(0, Math.min(totalGb, Number.isFinite(rawFreeGb) ? rawFreeGb : 0));
   const accelerator = pickAccelerator(gpus, cpu, totalGb);
 
   const hw = {
@@ -90,7 +92,7 @@ export async function detect({ force = false } = {}) {
     memory: {
       totalGb: round(totalGb, 1),
       freeGb: round(freeGb, 1),
-      usedGb: round(totalGb - freeGb, 1),
+      usedGb: round(Math.max(0, totalGb - freeGb), 1),
       pressure: totalGb > 0 && freeGb / totalGb > 0.35 ? 'low' : totalGb > 0 && freeGb / totalGb > 0.18 ? 'medium' : 'high',
     },
     disk: {
@@ -121,7 +123,7 @@ export async function availableMemoryGb(platform) {
     try {
       const raw = await readFile('/proc/meminfo', 'utf8');
       const available = Number(MEM_AVAIL_RE.exec(raw)?.[1]);
-      return available > 0 ? available / KIB_PER_GIB : null;
+      return Number.isFinite(available) && available > 0 ? available / KIB_PER_GIB : null;
     } catch { return null; }
   }
   if (platform !== 'darwin') return null;
@@ -244,12 +246,15 @@ async function detectGpus(platform, totalGb) {
   gpus.push(...parseNvidiaDevices(smi));
   if (platform === 'linux') {
     const drm = await detectDrmGpus();
+    const normBus = (b) => typeof b === 'string' ? b.trim().toLowerCase().replace(/^00000000:/, '0000:') : '';
     const byBus = new Map();
     for (const g of gpus) {
-      if (g.busId) byBus.set(g.busId.replace(/^00000000:/, '0000:'), g);
+      const key = normBus(g.busId);
+      if (key) byBus.set(key, g);
     }
     for (const gpu of drm) {
-      const existing = gpu.busId ? byBus.get(gpu.busId) : null;
+      const key = normBus(gpu.busId);
+      const existing = key ? byBus.get(key) : null;
       if (existing) {
         existing.sensorPath = gpu.sensorPath;
         continue;
@@ -260,6 +265,12 @@ async function detectGpus(platform, totalGb) {
           if (devId) gpu.deviceId = devId;
           if (devId === '0x747e') gpu.arch = 'gfx1101';
         } catch {}
+        if (!(Number(gpu.vramGb) > 0)) {
+          try {
+            const vramBytes = Number((await readFile(`${gpu.sensorPath}/mem_info_vram_total`, 'utf8')).trim());
+            if (Number.isFinite(vramBytes) && vramBytes > 0) gpu.vramGb = round(vramBytes / GIB, 1);
+          } catch {}
+        }
       }
       gpus.push(gpu);
     }
@@ -277,8 +288,9 @@ async function detectGpus(platform, totalGb) {
   }
   if (platform === 'win32') {
     const raw = await probe('powershell.exe', [...PS_BASE_ARGS, PS_GPU_SCRIPT]);
-    try {
+    if (raw) try {
       const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') throw new Error('empty');
       const hasNvidia = gpus.some(g => g.vendor === 'nvidia');
       const rows = (Array.isArray(parsed) ? parsed : [parsed]).filter(row => row?.Name && !(hasNvidia && NVIDIA_RE.test(row.Name)));
       const dx = rows.length ? parseDxAdapters(await probe('powershell.exe', [...PS_BASE_ARGS, DX_ADAPTERS_SCRIPT], 8000)) : [];
@@ -293,7 +305,7 @@ async function detectGpus(platform, totalGb) {
 function pickAccelerator(gpus, cpu, totalGb) {
   let best = null;
   for (const g of gpus) {
-    if (g.backend !== 'cpu' && (!best || g.vramGb > best.vramGb)) best = g;
+    if (g?.backend !== 'cpu' && (!best || (Number(g.vramGb) || 0) > (Number(best.vramGb) || 0))) best = g;
   }
   if (best) {
     return {

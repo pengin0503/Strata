@@ -79,67 +79,9 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
 bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                   const SessionState& ss, const ModelGeometry& g,
                                   const QsaState* draft, int64_t active_tokens, std::string& error) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     (void) plan; (void) incoming; (void) ss; (void) g; (void) draft; (void) active_tokens;
     error = "conversation swap: host mapping is not verified on this backend";
     return false;
-#else
-    const size_t main_layers = (size_t) std::max<int64_t>(ss.qsa_alloc, 0);
-    if (!main_layers || incoming.kv.size() != main_layers + (draft ? 1 : 0)) {
-        error = "conversation swap: incompatible layer count";
-        return false;
-    }
-    plan.layers.clear();
-    plan.layers.reserve(incoming.kv.size());
-    const int64_t incoming_tokens = (int64_t) incoming.live.ids.size();
-    for (size_t j = 0; j < incoming.kv.size(); ++j) {
-        const bool index = j < main_layers;
-        const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
-        ConversationKv& image = incoming.kv[j];
-        Layout a{}, b{};
-        if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
-            image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
-            !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
-            !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
-            !conversation_kv_validate(image, st, g, incoming_tokens, index, error)) {
-            if (error.empty()) error = "conversation swap: unsupported host K/V";
-            return false;
-        }
-        ConversationKvSwapLayer layer;
-        layer.state = &st;
-        layer.image = &image;
-        layer.active_bytes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
-        layer.incoming_bytes = {b.data, b.value_data, b.scales, b.value_scales, b.pooled};
-        if (index && (st.idx_pooled != st.idx_pooled_allocation ||
-                      std::max(a.pooled, b.pooled) > st.idx_pooled_allocation_bytes ||
-                      !swap_range(st.idx_pooled_allocation, st.idx_pooled_allocation_bytes))) {
-            error = "conversation swap: device index outside its allocation";
-            return false;
-        }
-        layer.format = a.format; layer.cells = a.cells; layer.pooled_rows = a.pooled_rows; layer.page_size = a.page_size;
-        const auto aliases = pools(st);
-        const uintptr_t cpu = reinterpret_cast<uintptr_t>(st.host_cpu_base);
-        const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
-        if (!swap_range(st.host_cpu_base, st.host_allocation_bytes) ||
-            !swap_range(st.host_device_base, st.host_allocation_bytes)) {
-            error = "conversation swap: invalid mapped allocation";
-            return false;
-        }
-        for (size_t i = 0; i < 4; ++i) {
-            const size_t n = std::max(layer.active_bytes[i], layer.incoming_bytes[i]);
-            if (!n) continue;
-            const uintptr_t alias = reinterpret_cast<uintptr_t>(aliases[i]);
-            if (alias < base || alias - base > st.host_allocation_bytes ||
-                n > st.host_allocation_bytes - (alias - base)) {
-                error = "conversation swap: host alias outside its allocation";
-                return false;
-            }
-            layer.active[i] = reinterpret_cast<uint8_t*>(cpu + (alias - base));
-        }
-        plan.layers.push_back(std::move(layer));
-    }
-    return swap_ranges_valid(plan, nullptr, 0, error);
-#endif
 }
 
 bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, size_t block_bytes,
@@ -448,6 +390,7 @@ bool conversation_park_async_launch(std::string& error) {
             }
         land(b);
         land(b ^ 1);
+        if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
         for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
         return e;
     });

@@ -1,16 +1,29 @@
 // Split from engine/src/kernels/cuda/iq_kernels.cu (Wave 20 modular split: row_dot sub-warp & MMVQ kernels).
 namespace {
 
-// Wave32 DPP in-register XOR shuffle/reduction helpers (RDNA3/4 Wave32, exact fallback on CUDA/Wave64).
+// Exclusive RX 7800 XT (gfx1101, Wave32) DPP in-register XOR shuffle/reduction helpers.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels_rowdot.cuh requires Wave32 (gfx1101)");
+#endif
+
+__device__ __forceinline__ void rowdot_sync_lds() {
+#if defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__)
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+#else
+    iq_sync_lds();
+#endif
+}
+
 template<int O>
 __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     else
         return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 + O, 0xF, 0xF, false));
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(0xffffffffull, v, O);
 #endif
 }
 template<int START_OFF>
@@ -33,13 +46,13 @@ __device__ __forceinline__ float iq_dpp_max_f32(float v) {
 }
 template<int O>
 __device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (O == 16)
         return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xfedcba98u, false, false);
     else
         return (uint32_t) __builtin_amdgcn_mov_dpp((int) v, 0x160 + O, 0xF, 0xF, false);
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(0xffffffffull, v, O);
 #endif
 }
 template<int O>
@@ -49,31 +62,20 @@ __device__ __forceinline__ uint64_t iq_dpp_sum_u64_step(uint64_t h) {
     return h + (((uint64_t) hi << 32) | (uint64_t) lo);
 }
 __device__ __forceinline__ uint64_t iq_dpp_sum_u64(uint64_t h) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     h = iq_dpp_sum_u64_step<16>(h);
     h = iq_dpp_sum_u64_step<8>(h);
     h = iq_dpp_sum_u64_step<4>(h);
     h = iq_dpp_sum_u64_step<2>(h);
     h = iq_dpp_sum_u64_step<1>(h);
     return h;
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
-    return h;
-#endif
 }
 
-// Lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).
+// Lock-free atomic per-device property cache for ROCm/HIP (gfx1101).
 struct IqDevProps {
     std::atomic<int> state{0};  // 0 = uninit, 1 = populating, 2 = valid, 3 = failed
     int major = 0;
     int minor = 0;
-#if defined(__HIPCC__)
     char gcn_arch[64] = {};
-#else
-    size_t smem_sm = 0;
-    size_t smem_reserved = 0;
-#endif
 };
 const IqDevProps* iq_dev_props(int dev) noexcept {
     if (dev < 0 || dev >= 64) return nullptr;
@@ -85,7 +87,6 @@ const IqDevProps* iq_dev_props(int dev) noexcept {
     int expected = 0;
     if (e.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
         bool ok = true;
-#if defined(__HIPCC__)
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
             e.major = p.major;
@@ -95,25 +96,6 @@ const IqDevProps* iq_dev_props(int dev) noexcept {
             (void) cudaGetLastError();
             ok = false;
         }
-#else
-        int maj = 0, mnr = 0, sm = 0, res = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            e.major = maj;
-            e.minor = mnr;
-            if (cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess && sm > 0)
-                e.smem_sm = (size_t) sm;
-            else
-                (void) cudaGetLastError();
-            if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess && res > 0)
-                e.smem_reserved = (size_t) res;
-            else
-                (void) cudaGetLastError();
-        } else {
-            (void) cudaGetLastError();
-            ok = false;
-        }
-#endif
         e.state.store(ok ? 2 : 3, std::memory_order_release);
         return ok ? &e : nullptr;
     }
@@ -548,62 +530,57 @@ __device__ __forceinline__ void stage_iq3s_masks(uint32_t* s_buf, int tid, int n
 }
 #endif
 
+__device__ __forceinline__ void stage_u32_vec128(uint32_t* __restrict__ dst, const void* __restrict__ src,
+                                                 int n_u32, int tid, int nthreads) {
+    if (((uintptr_t) src & 15u) == 0u && ((uintptr_t) dst & 15u) == 0u && (n_u32 & 3) == 0) {
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        const int n4 = n_u32 >> 2;
+        for (int i = tid; i < n4; i += nthreads) d4[i] = s4[i];
+    } else {
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
+        for (int i = tid; i < n_u32; i += nthreads) dst[i] = s[i];
+    }
+}
+
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int tid, int nthreads) {
     if constexpr (!STAGE_GRID) {
         return nullptr;
     } else if constexpr (TY == 16) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq2xxs_grid;
-        for (int i = tid; i < 256; i += nthreads) dst[i] = src[i];
-        iq_sync_lds();
+        stage_u32_vec128(s_buf, iq2xxs_grid, 512, tid, nthreads);
+        rowdot_sync_lds();
         return s_buf;
     } else if constexpr (TY == 17) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq2xs_grid;
-        for (int i = tid; i < 512; i += nthreads) dst[i] = src[i];
-        iq_sync_lds();
+        stage_u32_vec128(s_buf, iq2xs_grid, 1024, tid, nthreads);
+        rowdot_sync_lds();
         return s_buf;
     } else if constexpr (TY == 22) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq2s_grid;
-        for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
-        iq_sync_lds();
+        stage_u32_vec128(s_buf, iq2s_grid, 2048, tid, nthreads);
+        rowdot_sync_lds();
         return s_buf;
     } else if constexpr (TY == 29) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq1s_grid_gpu;
-        for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
-        iq_sync_lds();
+        stage_u32_vec128(s_buf, iq1s_grid_gpu, 2048, tid, nthreads);
+        rowdot_sync_lds();
         return s_buf;
     } else if constexpr (TY == 18) {
-        // 256 codebook words, then two 128-word tables of the per-byte sign masks (signs 0-3, signs 4-7).  A
-        // mask depends only on the 7 bits it is unpacked from, and iq3xxs_grid's bytes are all >= 4, so the
-        // consumer applies it as (g ^ mask) + (mask & 0x01010101): a negate per set byte, with no carry into
-        // the next.  One pass per block replaces the per-lookup unpack_ksigns / __vcmpne4 / __vsub4 chain.
-        // Ported from shinbunbun/llama-cpp-p100-patches (MIT), patches 29 `mmvq-iq3xxs-grid-smem` and 30
-        // `mmvq-ksigns-smem`, measured there on a Tesla P100 (sm_60).
-        for (int i = tid; i < 256; i += nthreads) s_buf[i] = iq3xxs_grid[i];
+        stage_u32_vec128(s_buf, iq3xxs_grid, 256, tid, nthreads);
 #if !STRATA_IQ3_SWAR_NEG
         stage_iq3xxs_masks(s_buf, tid, nthreads);
 #endif
-        iq_sync_lds();
+        rowdot_sync_lds();
         return s_buf;
     } else if constexpr (kTqType<TY>) {
-        // the trellis types' int8 codebook: 2048 u16 (4 KB), read by 8 random lookups per 16 weights
-        const uint32_t* src = (const uint32_t*) tq_lut_i8;
-        for (int i = tid; i < 1024; i += nthreads) s_buf[i] = src[i];
-        __syncthreads();
+        // Trellis int8 codebook: 2048 u16 (4 KB = 1024 u32), 128-bit staged into LDS
+        stage_u32_vec128(s_buf, tq_lut_i8, 1024, tid, nthreads);
+        rowdot_sync_lds();
         return s_buf;
     } else if constexpr (TY == 21) {
-        // 512 codebook words, then two 256-word tables: the byte masks of a sign byte's bits 0-3 and of its bits
-        // 4-7 (IQ3_S stores one sign byte per 8 values).  As for IQ3_XXS, one pass per block replaces the
-        // per-lookup __vcmpne4 / __vsub4 chain, and the codebook reads leave global memory.
-        for (int i = tid; i < 512; i += nthreads) s_buf[i] = iq3s_grid[i];
+        stage_u32_vec128(s_buf, iq3s_grid, 512, tid, nthreads);
 #if !STRATA_IQ3_SWAR_NEG
         stage_iq3s_masks(s_buf, tid, nthreads);
 #endif
-        iq_sync_lds();
+        rowdot_sync_lds();
         return s_buf;
     } else {
         return nullptr;
@@ -624,14 +601,10 @@ struct IqGridWords {
 // #778: `__shared__ alignas(16)` does not compile for gfx1030 (HIP); the attribute after the declarator does, but nvcc
 // with MSVC as host does not take it.  Same layout either way.  #5795 / #5518: the int4 staging arrays of the expdec kernels
 // take the same form (ROCm 6.4 and Fedora's ROCm stopped there).
-#if defined(__HIPCC__)
 #define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ T name[__VA_ARGS__] __attribute__((aligned(16)))
-#else
-#define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ alignas(16) T name[__VA_ARGS__]
-#endif
 #define STRATA_SHARED_ALIGN16_U32(name, ...) STRATA_SHARED_ALIGN16(uint32_t, name, __VA_ARGS__)
 template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>, bool EXACT_N = false>
-__global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+__global__ void __launch_bounds__(128, 4) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
                                                          int n_in, int n_out, int ncols) {
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);

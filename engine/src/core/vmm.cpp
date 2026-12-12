@@ -3,184 +3,7 @@
 #include <atomic>
 #include <limits>
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-#include <cuda.h>
-#include <cuda_runtime.h>
-
-#include <mutex>
-
-namespace strata::core {
-namespace {
-
-struct Api {
-    bool ok = false;
-    uint64_t gran = 0;
-    int dev = -1;
-    decltype(&cuMemAddressReserve) reserve = nullptr;
-    decltype(&cuMemAddressFree) free_va = nullptr;
-    decltype(&cuMemCreate) create = nullptr;
-    decltype(&cuMemRelease) release = nullptr;
-    decltype(&cuMemMap) map = nullptr;
-    decltype(&cuMemUnmap) unmap = nullptr;
-    decltype(&cuMemSetAccess) access = nullptr;
-};
-
-template <class F> bool resolve(const char* name, F& f) {
-    cudaDriverEntryPointQueryResult q{};
-    void* p = nullptr;
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else   // the versioned query arrived in CUDA 12.5
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = (F) p;
-    return true;
-}
-
-// never destroyed: the K/V pools and the cache release their chunks from static destructors at exit
-const Api& api() {
-    static Api& a = *new Api;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        decltype(&cuDeviceGetAttribute) attr = nullptr;
-        decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
-        if (cudaGetDevice(&a.dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return;
-        }
-        if (!resolve("cuDeviceGetAttribute", attr) || !resolve("cuMemGetAllocationGranularity", granularity) ||
-            !resolve("cuMemAddressReserve", a.reserve) || !resolve("cuMemAddressFree", a.free_va) ||
-            !resolve("cuMemCreate", a.create) || !resolve("cuMemRelease", a.release) || !resolve("cuMemMap", a.map) ||
-            !resolve("cuMemUnmap", a.unmap) || !resolve("cuMemSetAccess", a.access))
-            return;
-        int vmm = 0;
-        if (attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) a.dev) != CUDA_SUCCESS || !vmm)
-            return;
-        CUmemAllocationProp prop{};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = a.dev;
-        size_t g = 0;
-        if (granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g == 0) return;
-        a.gran = g;
-        a.ok = true;
-    });
-    return a;
-}
-
-}  // namespace
-
-bool vmm_available() { return api().ok; }
-uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
-
-VmmChunk vmm_chunk_new() {
-    const Api& a = api();
-    if (!a.ok || a.gran == 0) return 0;
-    CUmemAllocationProp prop{};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = a.dev;
-    CUmemGenericAllocationHandle h = 0;
-    if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
-    return (VmmChunk) h;
-}
-
-void vmm_chunk_free(VmmChunk h) {
-    if (h != 0 && api().ok) (void) api().release((CUmemGenericAllocationHandle) h);
-}
-
-bool VmmRange::reserve(uint64_t bytes) {
-    release();
-    const Api& a = api();
-    if (!a.ok || a.gran == 0 || bytes == 0) return false;
-    // Overflow-safe ceiling chunk count and total byte size check.
-    const uint64_t n = bytes / a.gran + (bytes % a.gran != 0 ? 1ull : 0ull);
-    if (n == 0 || n > (std::numeric_limits<size_t>::max)() / a.gran) return false;
-    const size_t total_bytes = (size_t) (n * a.gran);
-    CUdeviceptr p = 0;
-    if (a.reserve(&p, total_bytes, 0, 0, 0) != CUDA_SUCCESS || p == 0) return false;
-    try {
-        h_.assign((size_t) n, 0);
-    } catch (...) {
-        (void) a.free_va(p, total_bytes);
-        h_.clear();
-        return false;
-    }
-    base_ = (unsigned long long) p;
-    return true;
-}
-
-void VmmRange::release() {
-    if (base_ == 0) {
-        h_.clear();
-        return;
-    }
-    const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    if (a.ok && a.gran > 0 && !h_.empty()) {
-        (void) a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
-    }
-    base_ = 0;
-    h_.clear();
-}
-
-int64_t VmmRange::mapped_count() const {
-    int64_t n = 0;
-    for (const VmmChunk h : h_) n += h != 0;
-    return n;
-}
-
-bool VmmRange::map_one(int64_t i, VmmChunk h) {
-    const Api& a = api();
-    if (!a.ok || base_ == 0 || h == 0 || i < 0 || i >= chunks() || h_[(size_t) i] != 0) return false;
-    if (a.map((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran, 0, (CUmemGenericAllocationHandle) h, 0) !=
-        CUDA_SUCCESS)
-        return false;
-    h_[(size_t) i] = h;
-    return true;
-}
-
-bool VmmRange::set_access(int64_t lo, int64_t hi) {
-    if (hi <= lo) return true;
-    const Api& a = api();
-    if (!a.ok || base_ == 0 || lo < 0 || hi > chunks()) return false;
-    CUmemAccessDesc d{};
-    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    d.location.id = a.dev;
-    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
-           CUDA_SUCCESS;
-}
-
-bool VmmRange::commit_run(int64_t lo, int64_t hi) {
-    if (hi <= lo) return true;
-    if (lo < 0 || hi > chunks()) return false;
-    if (set_access(lo, hi)) return true;
-    for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
-    return false;
-}
-
-VmmChunk VmmRange::unmap(int64_t i) {
-    if (!mapped(i) || base_ == 0) return 0;
-    const Api& a = api();
-    if (!a.ok || a.gran == 0) return 0;
-    const VmmChunk h = h_[(size_t) i];
-    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
-    h_[(size_t) i] = 0;
-    return h;
-}
-
-}  // namespace strata::core
-
-#else  // not CUDA
-// HIP (ROCm 6+): the same elastic range through hipMemAddressReserve / hipMemCreate / hipMemMap / hipMemSetAccess.  Available
-// only where the device reports virtual memory management support (STRATA_HIP_VMM=0 turns it off): --kv-grow stays off
-// otherwise, as before.  Everything else (Metal, gfx906, ROCm older than 6): no virtual memory, the elastic K/V stays off.
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_USE_HIP)
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
 
@@ -189,17 +12,32 @@ VmmChunk VmmRange::unmap(int64_t i) {
 #include <mutex>
 #endif
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
+#if defined(STRATA_USE_HIP) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
 namespace strata::core {
 namespace {
 struct Api {
     bool ok = false;
     uint64_t gran = 0;
     int dev = -1;
-    uint64_t opt_in_max_bytes = 0;  // 0 = disabled (default OFF, Delta-KLD=0); opt-in via STRATA_VMM_MAX_MIB
 };
 
 std::atomic<uint64_t> g_vmm_live_bytes{0};
+
+bool vmm_env_disabled() {
+    const char* off = std::getenv("STRATA_HIP_VMM");
+    return off != nullptr && off[0] == '0';
+}
+
+uint64_t vmm_opt_in_max_bytes() {
+    const char* cap_env = std::getenv("STRATA_VMM_MAX_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') return 0;
+    char* endp = nullptr;
+    const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
+    if (endp != cap_env && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
+        return (uint64_t) mib << 20;
+    }
+    return 0;
+}
 
 void fail(const char* what, hipError_t e) {
     static std::atomic<int> n{0};
@@ -222,8 +60,6 @@ const Api& api() {
     static Api& a = *new Api;   // never destroyed: the K/V pools and the cache release their chunks from static destructors
     static std::once_flag once;
     std::call_once(once, [] {
-        const char* off = std::getenv("STRATA_HIP_VMM");
-        if (off != nullptr && off[0] == '0') return;
         if (hipGetDevice(&a.dev) != hipSuccess) { (void) hipGetLastError(); return; }
         int vmm = 0;
         if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, a.dev) != hipSuccess || !vmm) {
@@ -232,48 +68,54 @@ const Api& api() {
         }
         const hipMemAllocationProp prop = alloc_prop(a.dev);
         size_t g = 0;
-        if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || g == 0) {
+        if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
             (void) hipGetLastError();
-            return;
-        }
-        // gfx1201 reports a 4 KiB minimum granularity; the elastic range works in 2 MiB chunks like CUDA's (any multiple of the minimum)
-        const uint64_t want = 2ull << 20;
-        a.gran = g >= want ? g : (want + g - 1) / g * g;
-
-        // Opt-in VMM ceiling (default OFF = 0) to prevent fragmentation/OOM oversubscription under WDDM.
-        const char* cap_env = std::getenv("STRATA_VMM_MAX_MIB");
-        if (cap_env != nullptr && cap_env[0] != '\0') {
-            char* endp = nullptr;
-            const unsigned long long mib = std::strtoull(cap_env, &endp, 10);
-            if (endp != cap_env && mib > 0 && mib <= ((std::numeric_limits<uint64_t>::max)() >> 20)) {
-                a.opt_in_max_bytes = (uint64_t) mib << 20;
+            if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || g == 0) {
+                (void) hipGetLastError();
+                return;
             }
         }
+        // Align chunk granularity to at least 2 MiB for gfx1101 huge-page TLB efficiency (multiple of reported granularity).
+        const uint64_t want = 2ull << 20;
+        a.gran = g >= want ? g : (want + g - 1) / g * g;
         a.ok = true;
     });
     return a;
 }
+
+void release_live_bytes(uint64_t gran) {
+    uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
+    while (cur >= gran && !g_vmm_live_bytes.compare_exchange_weak(cur, cur - gran, std::memory_order_relaxed)) {
+    }
+}
 }  // namespace
 
-bool vmm_available() { return api().ok; }
-uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
+bool vmm_available() { return !vmm_env_disabled() && api().ok; }
+uint64_t vmm_granularity() { return (!vmm_env_disabled() && api().ok) ? api().gran : 0; }
 
 VmmChunk vmm_chunk_new() {
+    if (vmm_env_disabled()) return 0;
     const Api& a = api();
     if (!a.ok || a.gran == 0) return 0;
-    if (a.opt_in_max_bytes > 0) {
-        const uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
-        if (cur > a.opt_in_max_bytes || a.gran > a.opt_in_max_bytes - cur) {
-            return 0;  // Clean OOM guardrail: refuse allocation past opt-in VMM ceiling
+    const uint64_t max_bytes = vmm_opt_in_max_bytes();
+    if (max_bytes > 0) {
+        uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
+        for (;;) {
+            if (cur > max_bytes || a.gran > max_bytes - cur) {
+                return 0;  // Clean OOM guardrail: refuse allocation past opt-in VMM ceiling
+            }
+            if (g_vmm_live_bytes.compare_exchange_weak(cur, cur + a.gran, std::memory_order_relaxed)) break;
         }
+    } else {
+        g_vmm_live_bytes.fetch_add(a.gran, std::memory_order_relaxed);
     }
     const hipMemAllocationProp prop = alloc_prop(a.dev);
     hipMemGenericAllocationHandle_t h = nullptr;
     if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess || h == nullptr) {
+        release_live_bytes(a.gran);
         fail("hipMemCreate", e != hipSuccess ? e : hipErrorMemoryAllocation);
         return 0;
     }
-    g_vmm_live_bytes.fetch_add(a.gran, std::memory_order_relaxed);
     return (VmmChunk) (uintptr_t) h;
 }
 
@@ -282,14 +124,13 @@ void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && a.ok) {
         const hipError_t e = hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
         if (e != hipSuccess) fail("hipMemRelease", e);
-        uint64_t cur = g_vmm_live_bytes.load(std::memory_order_relaxed);
-        while (cur >= a.gran && !g_vmm_live_bytes.compare_exchange_weak(cur, cur - a.gran, std::memory_order_relaxed)) {
-        }
+        release_live_bytes(a.gran);
     }
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
     release();
+    if (vmm_env_disabled()) return false;
     const Api& a = api();
     if (!a.ok || a.gran == 0 || bytes == 0) return false;
     // Overflow-safe ceiling chunk count and total byte size check.
@@ -297,7 +138,8 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (n == 0 || n > (std::numeric_limits<size_t>::max)() / a.gran) return false;
     const size_t total_bytes = (size_t) (n * a.gran);
     void* p = nullptr;
-    if (const hipError_t e = hipMemAddressReserve(&p, total_bytes, 0, nullptr, 0); e != hipSuccess || p == nullptr) {
+    // Request 2 MiB (granularity) VA alignment on gfx1101 for optimal huge-page TLB coalescing.
+    if (const hipError_t e = hipMemAddressReserve(&p, total_bytes, (size_t) a.gran, nullptr, 0); e != hipSuccess || p == nullptr) {
         fail("hipMemAddressReserve", e != hipSuccess ? e : hipErrorMemoryAllocation);
         return false;
     }
@@ -319,10 +161,19 @@ void VmmRange::release() {
         return;
     }
     const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    if (a.ok && a.gran > 0 && !h_.empty()) {
-        const hipError_t e = hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
-        if (e != hipSuccess) fail("hipMemAddressFree", e);
+    if (a.ok && a.gran > 0) {
+        for (size_t i = 0; i < h_.size(); ++i) {
+            const VmmChunk h = h_[i];
+            if (h == 0) continue;
+            const hipError_t e = hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran);
+            if (e != hipSuccess) fail("hipMemUnmap", e);
+            h_[i] = 0;
+            vmm_chunk_free(h);
+        }
+        if (!h_.empty()) {
+            const hipError_t e = hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+            if (e != hipSuccess) fail("hipMemAddressFree", e);
+        }
     }
     base_ = 0;
     h_.clear();
@@ -385,8 +236,6 @@ VmmChunk VmmRange::unmap(int64_t i) {
 }
 }  // namespace strata::core
 #else
-
-
 namespace strata::core {
 bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
@@ -403,6 +252,4 @@ bool VmmRange::set_access(int64_t, int64_t) { return false; }
 bool VmmRange::commit_run(int64_t, int64_t) { return false; }
 VmmChunk VmmRange::unmap(int64_t) { return 0; }
 }  // namespace strata::core
-
-#endif
 #endif

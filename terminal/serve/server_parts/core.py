@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import codecs
+import math
 from collections.abc import Mapping, Sequence
 import os
 import re
@@ -91,7 +92,7 @@ def token_limit(value, name: str):
         return None
     if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
         value = int(value)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and not value.is_integer()) \
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and (not math.isfinite(value) or not value.is_integer())) \
             or value < -1:
         raise ValueError(f"{name} must be a whole number, 1 or more, or -1 or 0 for no cap")
     return int(value)
@@ -286,6 +287,9 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
             "or answer in plain text if no tool is needed.")
 
 
+_MAX_HOLD_CHARS = 512 * 1024  # cap unclosed tool-call markup hold buffer
+
+
 class ToolMarkupHold:
     """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
     (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
@@ -341,7 +345,9 @@ class ToolMarkupHold:
             if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
                 near = self.text[-(len(text) + len(CALL_END)):]
                 self.closed = CALL_END in near or FUNC_END in near
-            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
+            if len(self.text) > _MAX_HOLD_CHARS:
+                out += self.release()
+            elif self.closed and text.strip() and dead_markup_tail(self.text) is None:
                 out += self.release()                   # text after the block: the reply goes on
         return out
 
@@ -391,24 +397,40 @@ def add_carry(carry: dict, last: dict) -> dict:
     return out
 
 
+def _finite_pos(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def _finite_nonneg(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f >= 0 else None
+
+
 def answer_speed(last: dict, generated: int, wall_s: float | None = None) -> float | None:
     """The one definition of "answer speed": every token the model produced (thinking and answer, the tokens it kept - not
     the MTP drafts it threw away) over the decode time, first generated token to last.  The engine's DONE line holds both
     numbers; /metrics (`decode_tok_s`), the timings (`predicted_per_second`), the Terminal monitor and the app all use them.
     Only an engine that sent no DONE falls back to the server's own clock from the first token, and a clock younger than
     RATE_MIN_SPAN_S says nothing (it printed 1000000 tok/s for a one-token reply).  Prompt reading is never in it."""
-    produced, decode_ms = last.get("generated"), last.get("decode_ms")
-    if produced and produced >= 2 and decode_ms and decode_ms > 0:       # one token has no first-to-last span (a 1-token probe printed 1,250 tok/s)
+    produced, decode_ms = last.get("generated"), _finite_pos(last.get("decode_ms"))
+    if produced and produced >= 2 and decode_ms is not None:       # one token has no first-to-last span (a 1-token probe printed 1,250 tok/s)
         return round(produced / (decode_ms / 1000), 1)
-    if generated and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
-        return round(generated / wall_s, 1)
+    wall_f = _finite_pos(wall_s)
+    if generated and wall_f is not None and wall_f >= RATE_MIN_SPAN_S:
+        return round(generated / wall_f, 1)
     return None
 
 
 def _tok_s(tokens: int | None, ms: float | None, min_tokens: int = 1) -> float | None:
-    if tokens is None or ms is None or tokens < min_tokens or ms <= 0:
+    ms_f = _finite_pos(ms)
+    if tokens is None or ms_f is None or tokens < min_tokens:
         return None
-    return round(tokens / (ms / 1000.0), 1)
+    return round(tokens / (ms_f / 1000.0), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -783,7 +805,10 @@ class ThinkSplit:
             self.answer_parts.append(answer_delta)
 
         if tokens is not None:
-            tok_n = max(0, int(tokens))
+            try:
+                tok_n = max(0, int(tokens)) if not (isinstance(tokens, float) and not math.isfinite(tokens)) else 0
+            except (TypeError, ValueError, OverflowError):
+                tok_n = 0
             if think_delta and answer_delta:
                 t_len, a_len = len(think_delta), len(answer_delta)
                 t_share = int(round(tok_n * (t_len / (t_len + a_len))))
@@ -873,10 +898,13 @@ def think_split_metrics(
     else:
         total_tokens = int(generated or 0)
 
-    if decode_ms is not None:
-        total_decode_ms = float(decode_ms)
-    elif think_ms is not None or answer_ms is not None:
-        total_decode_ms = max(0.0, float(think_ms or 0.0)) + max(0.0, float(answer_ms or 0.0))
+    decode_ms_f = _finite_nonneg(decode_ms)
+    think_ms_f = _finite_nonneg(think_ms)
+    answer_ms_f = _finite_nonneg(answer_ms)
+    if decode_ms_f is not None:
+        total_decode_ms = decode_ms_f
+    elif think_ms_f is not None or answer_ms_f is not None:
+        total_decode_ms = (think_ms_f or 0.0) + (answer_ms_f or 0.0)
     else:
         total_decode_ms = None
 
@@ -915,16 +943,18 @@ def think_split_metrics(
     else:
         effective_answer_tok_s = None
 
-    explicit_ttfa = last.get("ttfa_ms")
+    explicit_ttfa = _finite_nonneg(last.get("ttfa_ms"))
+    prompt_ms_f = _finite_nonneg(prompt_ms)
+    think_ms_cur = _finite_nonneg(think_ms)
     if answer_tokens == 0:
         ttfa_ms = None
-    elif explicit_ttfa is not None and float(explicit_ttfa) >= 0:
-        ttfa_ms = round(float(explicit_ttfa), 1)
+    elif explicit_ttfa is not None:
+        ttfa_ms = round(explicit_ttfa, 1)
     elif answer_tokens is not None and answer_tokens > 0:
-        if prompt_ms is not None and float(prompt_ms) >= 0:
-            ttfa_ms = round(float(prompt_ms) + max(0.0, float(think_ms or 0.0)), 1)
-        elif has_split and think_ms is not None and float(think_ms) >= 0:
-            ttfa_ms = round(float(think_ms), 1)
+        if prompt_ms_f is not None:
+            ttfa_ms = round(prompt_ms_f + (think_ms_cur or 0.0), 1)
+        elif has_split and think_ms_cur is not None:
+            ttfa_ms = round(think_ms_cur, 1)
         else:
             ttfa_ms = None
     else:
@@ -956,7 +986,10 @@ def request_timings(
         # #1870: the engine says how many prompt tokens it read: the slot's own session may have held the rest
         # (not the conversation cache), so the rate is not made of tokens it never read
         cache_n = max(cache_n, max(0, prompt_tokens - int(last["prompt_read"])))
-    prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), last.get("decode_ms")
+    prompt_ms_f = _finite_nonneg(last.get("prompt_ms"))
+    if prompt_ms_f is None:
+        return None
+    prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), prompt_ms_f, _finite_nonneg(last.get("decode_ms"))
     decoded = last.get("generated")          # explicit zero and missing native work are not the API's output count
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,

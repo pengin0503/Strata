@@ -13,6 +13,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -25,6 +29,7 @@
 #include <linux/aio_abi.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #endif
 #endif
@@ -37,8 +42,22 @@ double now_us() {
 }
 
 void* DirectFile::alloc_aligned(size_t bytes) {
+    if (bytes == 0) return nullptr;
 #if defined(_WIN32)
     return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__linux__)
+    // Align large I/O slabs (>= 2 MiB) to 2 MiB and hint MADV_HUGEPAGE for Zen 5 dTLB & O_DIRECT DMA.
+    constexpr size_t kHuge = 2ull << 20;
+    const size_t req_align = bytes >= kHuge ? kHuge : std::max<size_t>(alignment(), 4096u);
+    void* p = nullptr;
+    if (posix_memalign(&p, req_align, bytes) != 0) {
+        if (req_align > alignment() && posix_memalign(&p, alignment(), bytes) == 0) return p;
+        return nullptr;
+    }
+#ifdef MADV_HUGEPAGE
+    if (bytes >= kHuge) (void) ::madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+    return p;
 #else
     void* p = nullptr;
     return posix_memalign(&p, alignment(), bytes) == 0 ? p : nullptr;
@@ -73,8 +92,14 @@ int io_threads(int dflt) {
     return std::clamp(n, 1, 64);
 }
 
-bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) noexcept {
-    return length != 0 && (offset % align) == 0 && (length % align) == 0 &&
+// Branchless power-of-2 O_DIRECT alignment check (avoids integer division on every read req).
+inline bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) noexcept {
+    if (length == 0 || align == 0) return false;
+    if ((align & (align - 1u)) == 0u) {
+        const uint64_t mask = static_cast<uint64_t>(align - 1u);
+        return ((offset | static_cast<uint64_t>(length) | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer))) & mask) == 0u;
+    }
+    return (offset % align) == 0 && (length % align) == 0 &&
            (((uintptr_t) buffer) % align) == 0;
 }
 }  // namespace
@@ -421,7 +446,10 @@ struct DirectFile::Impl {
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
-            const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+            ssize_t got = -1;
+            do {
+                got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+            } while (got < 0 && errno == EINTR);
             {
                 std::lock_guard<std::mutex> dlk(mu);
                 done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
@@ -449,12 +477,16 @@ DirectFile::~DirectFile() { close(); delete impl_; }
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
 #if defined(__APPLE__)   // macOS has no O_DIRECT: F_NOCACHE keeps the reads out of the unified buffer cache
-    impl_->fd = ::open(path.c_str(), O_RDONLY);
+    impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
 #else
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    // Strict read-only NVMe direct I/O (0 B SSD writes, O_DIRECT bypasses page cache, O_CLOEXEC prevents fd leak).
+    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 #endif
     if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
+#if defined(__linux__)
+    (void) ::posix_fadvise(impl_->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
@@ -516,18 +548,21 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
 #if defined(__linux__)
     if (impl_->use_aio) {
         constexpr int kMaxChunk = 64;
-        struct iocb cbs[kMaxChunk];
+        alignas(64) struct iocb cbs[kMaxChunk]{};
         struct iocb* ptrs[kMaxChunk];
+        const uint32_t fildes = (uint32_t) impl_->fd;
         int submitted = 0;
         while (submitted < count) {
             const int chunk = std::min(count - submitted, kMaxChunk);
             for (int i = 0; i < chunk; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+                if (i + 4 < chunk) _mm_prefetch(reinterpret_cast<const char*>(&reqs[submitted + i + 4]), _MM_HINT_T0);
+#endif
                 const ReadReq& r = reqs[submitted + i];
                 struct iocb& cb = cbs[i];
-                std::memset(&cb, 0, sizeof(cb));
                 cb.aio_data = r.tag;
                 cb.aio_lio_opcode = IOCB_CMD_PREAD;
-                cb.aio_fildes = (uint32_t) impl_->fd;
+                cb.aio_fildes = fildes;
                 cb.aio_buf = (uint64_t) (uintptr_t) r.buffer;
                 cb.aio_nbytes = r.length;
                 cb.aio_offset = (int64_t) r.offset;

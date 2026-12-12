@@ -10,7 +10,7 @@ const engineState = {
   startedAt: null,
   uptimeSec: 0,
   version: 'strata-engine 0.1.0',
-  backend: 'metal',
+  backend: process.platform === 'darwin' ? 'metal' : process.platform === 'linux' ? 'rocm' : 'vulkan',
   timer: null,
 };
 
@@ -22,7 +22,8 @@ export function init(hub) {
   if (engineState.timer) clearInterval(engineState.timer);
   engineState.timer = setInterval(() => {
     if (!engineState.running || !engineState.startedAt) return;
-    engineState.uptimeSec = Math.round((Date.now() - new Date(engineState.startedAt).getTime()) / 1000);
+    const startedMs = Date.parse(engineState.startedAt);
+    engineState.uptimeSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((Date.now() - startedMs) / 1000)) : 0;
   }, 1000);
   engineState.timer.unref?.();
 }
@@ -58,6 +59,7 @@ export function params() {
 }
 
 function loadArgs(args) {
+  if (!Array.isArray(args)) return [];
   const sampling = new Set(['--temp', '--top-p', '--top-k', '--repeat-penalty', '--seed']);
   const result = [];
   for (let i = 0; i < args.length; i++) {
@@ -73,14 +75,16 @@ export async function config() {
   const v = id ? variant(id) : null;
   const hw = await detect();
   const sup = supervisor.status();
-  const ctxLabel = String(s.beginner.contextLength).toUpperCase();
+  const ctxLabel = String(s?.beginner?.contextLength ?? '32K').toUpperCase();
   const ctxTokens = CONTEXT_TOKENS[ctxLabel.toLowerCase()] ?? 32768;
+  const rawPort = Number(s?.expert?.['server.port']);
+  const safePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 8080;
 
   const { pathFor } = await import('./models.mjs');
   const previewArgs = v ? supervisor.buildArgs({
     modelPath: sup.running ? pathFor(v) : `<models>/${v.id}/${v.source.file}`,
     config: { beginner: s.beginner, expert: params(), serving: s.serving, layerCount: v.layerCount },
-    hardware: hw, port: Number(s.expert?.['server.port'] ?? 8080),
+    hardware: hw, port: safePort,
   }) : [];
 
   return {
@@ -96,7 +100,7 @@ export async function config() {
       running: sup.running,
       status: sup.status,
       pid: sup.pid ?? undefined,
-      uptimeSec: sup.startedAt ? Math.round((Date.now() - new Date(sup.startedAt).getTime()) / 1000) : 0,
+      uptimeSec: (() => { const t = sup.startedAt ? Date.parse(sup.startedAt) : NaN; return Number.isFinite(t) ? Math.max(0, Math.round((Date.now() - t) / 1000)) : 0; })(),
       version: sup.binary ? `llama.cpp · ${sup.binary.source}` : engineState.version,
       backend: hw.accelerator.backend,
       startedAt: sup.startedAt ?? undefined,
@@ -108,18 +112,20 @@ export async function config() {
   };
 }
 
-export function predict(beginner, hw, v, expert = getStore().expert ?? {}) {
+export function predict(beginner, hw, v, expert = getStore()?.expert ?? {}) {
+  const b = beginner && typeof beginner === 'object' ? beginner : {};
+  const exp = expert && typeof expert === 'object' ? expert : {};
   const notes = [];
-  const ctx = CONTEXT_TOKENS[String(beginner?.contextLength ?? '').toLowerCase()] ?? 32768;
+  const ctx = CONTEXT_TOKENS[String(b.contextLength ?? '').toLowerCase()] ?? 32768;
 
-  const speed = beginner.priority === 'speed' ? 'Larger prompt batches' : beginner.priority === 'quality' ? 'Lower randomness' : beginner.priority === 'coding' ? 'Focused sampling' : 'Balanced';
+  const speed = b.priority === 'speed' ? 'Larger prompt batches' : b.priority === 'quality' ? 'Lower randomness' : b.priority === 'coding' ? 'Focused sampling' : 'Balanced';
   let memory = 'Recommended';
   let restartNeeded = true;
 
-  if (beginner.priority === 'speed' && ctx <= 16384) notes.push('Short context keeps the KV cache small.');
-  if (beginner.priority === 'quality') notes.push('Lower temperature makes responses less varied; it does not guarantee accuracy.');
-  if (beginner.priority === 'coding') notes.push('Lower temperature favors repeatable responses.');
-  if (beginner.readImages) {
+  if (b.priority === 'speed' && ctx <= 16384) notes.push('Short context keeps the KV cache small.');
+  if (b.priority === 'quality') notes.push('Lower temperature makes responses less varied; it does not guarantee accuracy.');
+  if (b.priority === 'coding') notes.push('Lower temperature favors repeatable responses.');
+  if (b.readImages) {
     memory = 'Higher — vision layer adds ~1.8 GB';
     notes.push('Vision needs the multimodal projector loaded alongside the model.');
   }
@@ -127,17 +133,17 @@ export function predict(beginner, hw, v, expert = getStore().expert ?? {}) {
     memory = 'Much higher — long context dominates memory';
     notes.push('Longer context allocates a larger KV cache. Actual usage varies by architecture and cache format.');
   }
-  if (typeof beginner.gpuIdle === 'string' && beginner.gpuIdle !== 'never') {
-    notes.push(`Freeing the GPU after ${beginner.gpuIdle.replace('m', ' minutes').replace('1h', 'an hour')} means the next prompt reloads the model.`);
+  if (typeof b.gpuIdle === 'string' && b.gpuIdle !== 'never') {
+    notes.push(`Freeing the GPU after ${b.gpuIdle.replace('m', ' minutes').replace('1h', 'an hour')} means the next prompt reloads the model.`);
   } else {
     notes.push('Keeping the model loaded avoids a model reload between requests. Prompt reading still takes time.');
   }
   if (v && hw) {
-    const headroom = hw.accelerator.unified ? hw.memory.totalGb * 0.72 : hw.accelerator.usableVramGb;
+    const headroom = hw.accelerator?.unified ? (hw.memory?.totalGb ?? 0) * 0.72 : (hw.accelerator?.usableVramGb ?? 0);
     const fp = { ...footprint(v, ctx) };
-    const kvFactor = ['FP16'].includes(expert['ctx.kvMode']) ? 2 : expert['ctx.kvMode'] === 'Q4_0' ? .5 : 1;
+    const kvFactor = ['FP16'].includes(exp['ctx.kvMode']) ? 2 : exp['ctx.kvMode'] === 'Q4_0' ? .5 : 1;
     fp.kvGb *= kvFactor; fp.totalGb = fp.weightsGb + fp.kvGb + fp.overheadGb;
-    if (headroom) {
+    if (Number.isFinite(headroom) && headroom > 0) {
       const verdict = fp.totalGb <= headroom * 0.85 ? 'Comfortable' : fp.totalGb <= headroom ? 'Tight' : 'Above estimated memory budget';
       /* Non-breaking spaces inside the measurement: in the narrow effect
          panel this wrapped after "of", leaving an orphaned "12 GB" on a line
@@ -159,12 +165,15 @@ export function predict(beginner, hw, v, expert = getStore().expert ?? {}) {
 }
 
 export async function patch(body) {
+  if (!body || typeof body !== 'object') return config();
   const s = getStore();
   const next = { ...s };
 
-  if (body.beginner) {
+  if (body.beginner && typeof body.beginner === 'object' && !Array.isArray(body.beginner)) {
     next.beginner = { ...s.beginner, ...body.beginner };
-    if (body.beginner.contextLength) next.expert = { ...(s.expert ?? {}), 'ctx.length': body.beginner.contextLength === 'recommended' ? '128K' : body.beginner.contextLength.toUpperCase() };
+    if (typeof body.beginner.contextLength === 'string' && body.beginner.contextLength) {
+      next.expert = { ...(s.expert ?? {}), 'ctx.length': body.beginner.contextLength === 'recommended' ? '128K' : body.beginner.contextLength.toUpperCase() };
+    }
   }
   if (Array.isArray(body.expert)) {
     const overrides = body.replaceExpert ? {} : { ...(next.expert ?? {}) };
@@ -210,16 +219,18 @@ export async function restart() {
   hubRef?.send('log', { level: 'info', message: `Restarting engine with ${v.label}`, at: nowIso() });
   try {
     const { pathFor } = await import('./models.mjs');
+    const rawPort = Number(s.expert?.['server.port']);
+    const safePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 8080;
     await supervisor.restart({
       modelId: v.id,
       modelPath: pathFor(v),
-      port: Number(s.expert?.['server.port'] ?? 8080),
+      port: safePort,
       config: { beginner: s.beginner, expert: params(), serving: s.serving, layerCount: v.layerCount },
       hardware: hw,
     });
-    markRunning(hw.accelerator.backend);
+    markRunning(hw.accelerator?.backend);
   } catch (err) {
-    hubRef?.send('log', { level: 'error', message: `Restart failed: ${err.message}`, at: nowIso() });
+    hubRef?.send('log', { level: 'error', message: `Restart failed: ${err?.message ?? String(err)}`, at: nowIso() });
     markStopped();
   }
 
@@ -235,13 +246,16 @@ export async function restart() {
  *   status quo rather than a preview of the choice in front of you.
  */
 export async function validate(draft = {}) {
+  const d = draft && typeof draft === 'object' ? draft : {};
   const hw = await detect();
   const s = getStore();
-  const beginner = { ...s.beginner, ...(draft?.beginner ?? {}) };
-  const v = variant(draft?.variantId ?? s.loaded ?? s.current);
+  const beginner = { ...s.beginner, ...(d.beginner && typeof d.beginner === 'object' ? d.beginner : {}) };
+  const v = variant(d.variantId ?? s.loaded ?? s.current);
   const issues = [];
   const values = Object.fromEntries(params().map(p => [p.id, p.value]));
-  for (const p of draft?.expert ?? []) values[p.id] = p.value;
+  for (const p of Array.isArray(d.expert) ? d.expert : []) {
+    if (p && typeof p.id === 'string') values[p.id] = p.value;
+  }
   const addError = (key, message) => issues.push({ level: 'error', key, message: `${key}: ${message}` });
   const enums = { priority: ['speed', 'balanced', 'quality', 'coding'], contextLength: Object.keys(CONTEXT_TOKENS), gpuIdle: ['never'] };
   for (const [key, options] of Object.entries(enums)) if (!options.includes(beginner[key])) addError(key, 'choose a supported value.');
@@ -265,7 +279,7 @@ export async function validate(draft = {}) {
   }
   if (!CONTEXT_TOKENS[String(values['ctx.length']).toLowerCase()] || String(values['ctx.length']).toLowerCase() === 'recommended') addError('ctx.length', 'enter a whole context size from 1K to 1024K.');
   const kv = values['ctx.kvMode'];
-  if (draft?.beginner && draft?.expert?.some(p => p.id === 'ctx.length')) {
+  if (d.beginner && Array.isArray(d.expert) && d.expert.some(p => p?.id === 'ctx.length')) {
     const effective = beginner.contextLength === 'recommended' ? '128K' : String(beginner.contextLength).toUpperCase();
     if (values['ctx.length'] !== effective) addError('ctx.length', 'match beginner.contextLength (Recommended means 128K).');
   }

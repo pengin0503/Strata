@@ -18,12 +18,10 @@
  * - Strict 0-SSD invariant monitoring via `/proc/meminfo` (`swapUsedMiB === 0`).
  */
 
+import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
+import { spawn } from 'node:child_process';
 
 export const TELEMETRY_SCHEMA_VERSION = 'strata.rx7800xt.telemetry.v1';
 
@@ -38,6 +36,7 @@ export const RX7800XT_CONSTANTS = Object.freeze({
   MAX_VALID_TEMP_C: 150,
   MAX_VALID_POWER_W: 1000,
   MAX_VALID_BUSY_PERCENT: 100,
+  MAX_VALID_SCLK_MHZ: 5000,
 });
 
 export const LINUX_ROCM_PROFILES = Object.freeze({
@@ -368,6 +367,7 @@ export async function readSysfsGpuMetrics(deviceDir) {
     vramUsedRaw,
     vramTotalRaw,
     gpuBusyRaw,
+    ppDpmSclkRaw,
   ] = await Promise.all([
     hwmonDir ? safeReadText(path.join(hwmonDir, 'temp1_input')) : Promise.resolve(null),
     hwmonDir ? safeReadText(path.join(hwmonDir, 'temp2_input')) : Promise.resolve(null),
@@ -382,6 +382,7 @@ export async function readSysfsGpuMetrics(deviceDir) {
     safeReadText(path.join(deviceDir, 'mem_info_vram_used')),
     safeReadText(path.join(deviceDir, 'mem_info_vram_total')),
     safeReadText(path.join(deviceDir, 'gpu_busy_percent')),
+    safeReadText(path.join(deviceDir, 'pp_dpm_sclk')),
   ]);
 
   const parseMilliCelsius = (raw, label) => {
@@ -428,7 +429,7 @@ export async function readSysfsGpuMetrics(deviceDir) {
   const maxPowerUw = RX7800XT_CONSTANTS.MAX_VALID_POWER_W * 1e6;
   const avgUw = powerAvgRaw !== null ? parseStrictNumber(powerAvgRaw, { min: 0, max: maxPowerUw }) : null;
   const inputUw = powerInputRaw !== null ? parseStrictNumber(powerInputRaw, { min: 0, max: maxPowerUw }) : null;
-  if (avgUw !== null) {
+  if (avgUw !== null && (avgUw > 0 || inputUw === null || inputUw === 0)) {
     powerW = roundOrNull(avgUw / 1e6, 2);
   } else if (inputUw !== null) {
     powerW = roundOrNull(inputUw / 1e6, 2);
@@ -467,6 +468,14 @@ export async function readSysfsGpuMetrics(deviceDir) {
     }
   }
 
+  let sclkMhz = null;
+  if (ppDpmSclkRaw !== null) {
+    sclkMhz = parsePpDpmSclkMhz(ppDpmSclkRaw);
+    if (sclkMhz === null && ppDpmSclkRaw.trim() !== '') {
+      anomalies.push('invalid_sysfs_pp_dpm_sclk');
+    }
+  }
+
   return {
     hwmonDir,
     edgeTempC,
@@ -478,8 +487,68 @@ export async function readSysfsGpuMetrics(deviceDir) {
     vramUsedMiB: vramUsedBytes !== null ? roundOrNull(vramUsedBytes / BYTES_PER_MIB, 2) : null,
     vramTotalMiB: vramTotalBytes !== null ? roundOrNull(vramTotalBytes / BYTES_PER_MIB, 2) : null,
     gpuBusyPercent,
+    sclkMhz,
     anomalies,
   };
+}
+
+/**
+ * Parses Linux amdgpu `pp_dpm_sclk` sysfs output (e.g. `1: 1500Mhz *`) for the active shader clock in MHz.
+ * @param {string | null | undefined} raw
+ * @returns {number | null}
+ */
+export function parsePpDpmSclkMhz(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const activeLine = lines.find((l) => /\*$/.test(l));
+  if (!activeLine) return null;
+  const match = /(\d+(?:\.\d+)?)\s*mhz/i.exec(activeLine);
+  if (!match) return null;
+  const mhz = parseStrictNumber(match[1], { min: 1, max: RX7800XT_CONSTANTS.MAX_VALID_SCLK_MHZ });
+  return mhz !== null ? roundOrNull(mhz, 1) : null;
+}
+
+/**
+ * Safely parses JSON from CLI output that may contain leading/trailing warning lines.
+ * @param {string} text
+ * @returns {unknown | null}
+ */
+function parseCliJsonResilient(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const firstObj = trimmed.indexOf('{');
+    const firstArr = trimmed.indexOf('[');
+    let start = -1;
+    let end = -1;
+    if (firstArr >= 0 && (firstObj < 0 || firstArr < firstObj)) {
+      start = firstArr;
+      end = trimmed.lastIndexOf(']');
+    } else if (firstObj >= 0) {
+      start = firstObj;
+      end = trimmed.lastIndexOf('}');
+    }
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function firstParsed(parser, ...candidates) {
+  for (const c of candidates) {
+    if (c === undefined || c === null) continue;
+    const v = parser(c);
+    if (v !== null) return v;
+  }
+  return null;
 }
 
 /**
@@ -560,12 +629,8 @@ function parseAmdSmiTempC(field) {
 export function parseAmdSmiJson(jsonText, { pciSlot = null } = {}) {
   if (typeof jsonText !== 'string' || !jsonText.trim()) return null;
 
-  let parsed;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    return null;
-  }
+  const parsed = parseCliJsonResilient(jsonText);
+  if (parsed === null) return null;
 
   let entries = [];
   if (Array.isArray(parsed)) {
@@ -626,31 +691,39 @@ export function parseAmdSmiJson(jsonText, { pciSlot = null } = {}) {
   const memObj = selected.mem_usage || selected.vram_usage || selected.memory || selected.vram || {};
   const usageObj = selected.usage || {};
 
-  const edgeTempC = parseAmdSmiTempC(tempObj.edge ?? selected.edge_temp_c);
-  const junctionTempC = parseAmdSmiTempC(
-    tempObj.hotspot ?? tempObj.junction ?? selected.junction_temp_c
+  const edgeTempC = firstParsed(parseAmdSmiTempC, tempObj.edge, selected.edge_temp_c);
+  const junctionTempC = firstParsed(parseAmdSmiTempC, tempObj.hotspot, tempObj.junction, selected.junction_temp_c);
+  const tMemC = firstParsed(parseAmdSmiTempC, tempObj.mem, tempObj.memory, tempObj.vram, selected.mem_temp_c);
+  const powerW = firstParsed(
+    parseAmdSmiPowerW,
+    powerObj.socket_power,
+    powerObj.average_socket_power,
+    powerObj.current_socket_power,
+    selected.power_w
   );
-  const tMemC = parseAmdSmiTempC(
-    tempObj.mem ?? tempObj.memory ?? tempObj.vram ?? selected.mem_temp_c
+  const vramTotalMiB = firstParsed(
+    parseAmdSmiMemoryMiB,
+    memObj.total_vram,
+    memObj.vram_total,
+    memObj.total,
+    selected.vram_total_mib
   );
-  const powerW = parseAmdSmiPowerW(
-    powerObj.socket_power ?? powerObj.average_socket_power ?? powerObj.current_socket_power ?? selected.power_w
-  );
-  const vramTotalMiB = parseAmdSmiMemoryMiB(
-    memObj.total_vram ?? memObj.vram_total ?? memObj.total ?? selected.vram_total_mib
-  );
-  let vramUsedMiB = parseAmdSmiMemoryMiB(
-    memObj.used_vram ?? memObj.vram_used ?? memObj.used ?? selected.vram_used_mib
+  let vramUsedMiB = firstParsed(
+    parseAmdSmiMemoryMiB,
+    memObj.used_vram,
+    memObj.vram_used,
+    memObj.used,
+    selected.vram_used_mib
   );
   if (vramUsedMiB !== null && vramTotalMiB !== null && vramUsedMiB > vramTotalMiB * 1.05) {
     vramUsedMiB = null;
   }
 
-  const busyField = unwrapAmdSmiField(usageObj.gfx_activity ?? usageObj.gpu_busy ?? selected.gpu_busy_percent);
-  const gpuBusyPercent = parseStrictNumber(busyField.value, {
-    min: 0,
-    max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT,
-  });
+  const parseBusy = (field) => {
+    const { value } = unwrapAmdSmiField(field);
+    return parseStrictNumber(value, { min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT });
+  };
+  const gpuBusyPercent = firstParsed(parseBusy, usageObj.gfx_activity, usageObj.gpu_busy, selected.gpu_busy_percent);
 
   return {
     edgeTempC,
@@ -673,12 +746,7 @@ export function parseAmdSmiJson(jsonText, { pciSlot = null } = {}) {
  */
 export function parseRocmSmiJson(jsonText, { pciSlot = null } = {}) {
   if (typeof jsonText !== 'string' || !jsonText.trim()) return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    return null;
-  }
+  const parsed = parseCliJsonResilient(jsonText);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
   const normBdf = (raw) =>
@@ -717,10 +785,11 @@ export function parseRocmSmiJson(jsonText, { pciSlot = null } = {}) {
   const edgeTempC = parseAmdSmiTempC(selected['Temperature (Sensor edge) (C)']);
   const junctionTempC = parseAmdSmiTempC(selected['Temperature (Sensor junction) (C)']);
   const tMemC = parseAmdSmiTempC(selected['Temperature (Sensor memory) (C)']);
-  const powerW = parseAmdSmiPowerW(
-    selected['Average Graphics Package Power (W)'] ??
-      selected['Current Socket Graphics Package Power (W)'] ??
-      selected['Power (W)']
+  const powerW = firstParsed(
+    parseAmdSmiPowerW,
+    selected['Average Graphics Package Power (W)'],
+    selected['Current Socket Graphics Package Power (W)'],
+    selected['Power (W)']
   );
   const vramTotalBytes = parseStrictNumber(selected['VRAM Total Memory (B)'], { min: 1 });
   const vramTotalMiB = vramTotalBytes !== null ? roundOrNull(vramTotalBytes / BYTES_PER_MIB, 2) : null;
@@ -890,12 +959,105 @@ export function computePowerEfficiency({
  * @param {string[]} args
  * @returns {Promise<{ stdout: string, stderr: string }>}
  */
-async function defaultExecCommand(command, args) {
-  const { stdout, stderr } = await execFileAsync(command, args, {
-    timeout: 3000,
-    maxBuffer: 1024 * 1024,
+function rocmCliEnv(baseEnv = process.env) {
+  const next = { ...baseEnv };
+  const rocmRoots = [];
+  if (typeof next.ROCM_PATH === 'string' && next.ROCM_PATH.trim()) rocmRoots.push(next.ROCM_PATH.trim());
+  if (!rocmRoots.includes('/opt/rocm')) rocmRoots.push('/opt/rocm');
+  const appendPath = (key, dir) => {
+    try { if (!existsSync(dir)) return; } catch { return; }
+    const cur = typeof next[key] === 'string' ? next[key] : '';
+    const parts = cur ? cur.split(path.delimiter).filter(Boolean) : [];
+    if (!parts.includes(dir)) next[key] = cur ? `${cur}${path.delimiter}${dir}` : dir;
+  };
+  for (const root of rocmRoots) {
+    appendPath('PATH', path.join(root, 'bin'));
+    appendPath('LD_LIBRARY_PATH', path.join(root, 'lib'));
+    appendPath('LD_LIBRARY_PATH', path.join(root, 'lib64'));
+  }
+  return next;
+}
+
+/**
+ * Process-group-safe command runner with bounded stdout/stderr buffers and SIGTERM -> SIGKILL fallback.
+ * @param {string} command
+ * @param {string[]} args
+ * @returns {Promise<{ stdout: string, stderr: string }>}
+ */
+async function defaultExecCommand(command, args, { timeoutMs = 3000, maxBuffer = 1024 * 1024 } = {}) {
+  return new Promise((resolveRun, reject) => {
+    let settled = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let killFallback = null;
+
+    const proc = spawn(command, args, {
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: rocmCliEnv(process.env),
+    });
+
+    const killGroup = (signal) => {
+      if (process.platform !== 'win32' && Number.isInteger(proc.pid) && proc.pid > 0) {
+        try { process.kill(-proc.pid, signal); return; } catch { /* group gone */ }
+      }
+      try { proc.kill(signal); } catch { /* already exited */ }
+    };
+
+    const cleanupTimers = () => {
+      clearTimeout(alarm);
+      if (killFallback) { clearTimeout(killFallback); killFallback = null; }
+    };
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      if (err) reject(err);
+      else resolveRun(value);
+    };
+
+    const terminateFor = (message) => {
+      killGroup('SIGTERM');
+      killFallback = setTimeout(() => {
+        if (proc.exitCode == null && proc.signalCode == null) killGroup('SIGKILL');
+      }, 500);
+      killFallback.unref?.();
+      finish(new Error(message));
+    };
+
+    const alarm = setTimeout(() => terminateFor(`${command} timed out after ${timeoutMs}ms`), timeoutMs);
+    alarm.unref?.();
+
+    proc.stdout?.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxBuffer) {
+        terminateFor(`${command} stdout exceeded ${maxBuffer} bytes`);
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
+
+    proc.stderr?.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      stderrBytes += buf.length;
+      if (stderrBytes <= 65536) stderrChunks.push(buf);
+    });
+
+    proc.once('error', (err) => finish(err));
+    proc.once('close', (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code === 0) finish(null, { stdout, stderr });
+      else finish(new Error(`${command} exited with code ${code}${stderr ? `: ${stderr.slice(0, 200)}` : ''}`));
+    });
   });
-  return { stdout, stderr };
 }
 
 /**
@@ -923,7 +1085,10 @@ export function createLinuxRocmTelemetryReader({
    * @param {{ tokensPerSec?: number | null }} [sampleOptions]
    */
   async function readSnapshot({ tokensPerSec = null } = {}) {
-    const timestampIso = now().toISOString();
+    const nowDate = typeof now === 'function' ? now() : new Date();
+    const timestampIso = nowDate instanceof Date && !Number.isNaN(nowDate.getTime())
+      ? nowDate.toISOString()
+      : new Date().toISOString();
     const anomalies = [];
 
     const [card, system] = await Promise.all([
@@ -1025,6 +1190,7 @@ export function createLinuxRocmTelemetryReader({
     const vramUsedMiB = pick('vramUsedMiB');
     const vramTotalMiB = pick('vramTotalMiB');
     const gpuBusyPercent = pick('gpuBusyPercent');
+    const sclkMhz = sysfsMetrics?.sclkMhz ?? null;
 
     let source = 'unavailable';
     if (hasAnySysfsMetric && usedAmdSmi) source = 'sysfs+amd-smi';
@@ -1085,6 +1251,7 @@ export function createLinuxRocmTelemetryReader({
         vramCapMiB: displayInfo.vramCapMiB,
         vramHeadroomMiB,
         gpuBusyPercent,
+        sclkMhz,
       },
       system: {
         ramTotalGiB: system.ramTotalGiB,
@@ -1110,6 +1277,7 @@ export function createLinuxRocmTelemetryReader({
         vram_cap_mib: displayInfo.vramCapMiB,
         vram_over_cap: vramOverCap,
         gpu_busy_percent: gpuBusyPercent,
+        sclk_mhz: sclkMhz,
         swap_used_mib: system.swapUsedMiB,
         zero_ssd_ok: system.zeroSsdCompliant,
         fail_closed: failClosed,

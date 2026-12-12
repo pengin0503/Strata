@@ -259,7 +259,8 @@ function applyPrefs() {
   root.dataset.measure = state.replyWidth;
   root.style.setProperty('--st-content-fs', `${state.contentFontSize}px`);
   root.style.setProperty('--st-ui-scale', '1');
-  root.style.setProperty('zoom', state.uiScale === 1 ? '' : String(state.uiScale));
+  if (!Number.isFinite(state.uiScale) || state.uiScale <= 0 || state.uiScale === 1) root.style.removeProperty('zoom');
+  else root.style.setProperty('zoom', String(state.uiScale));
   if (state.motion === 'system') delete root.dataset.motion; else root.dataset.motion = state.motion;
   if (state.focus) root.dataset.focus = 'true'; else delete root.dataset.focus;
   if (state.transparency === 'opaque') root.dataset.transparency = 'opaque'; else delete root.dataset.transparency;
@@ -518,11 +519,6 @@ export function newSession(): Session {
   return session;
 }
 
-if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.addEventListener) {
-  const archiveSweep = setInterval(() => { pruneExpiredArchivedSessions(); }, 60 * 60 * 1000);
-  (archiveSweep as unknown as { unref?: () => void }).unref?.();
-}
-
 /* ------------------------------------------- agent follow-up, asks & steer */
 
 function recordAgentFollowUp(sessionId: string, value: { id?: unknown; text?: unknown; at?: unknown } | null | undefined, replyId: string): string | null {
@@ -609,7 +605,8 @@ export function exportConversation() {
   if (!session) return;
   const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(m.content) : m.content)).join('\n\n');
   const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const a = document.createElement('a'); a.href = url; a.download = session.title.replace(/[^a-z0-9 -]/gi, '').slice(0, 60) + '.md';
+  const safeName = session.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').trim().slice(0, 60) || 'conversation';
+  const a = document.createElement('a'); a.href = url; a.download = safeName + '.md'; a.style.display = 'none';
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -695,7 +692,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   const started = performance.now();
   const imageSlots = photoHistorySlots(prior, pictures.length);
   const applyReasoning = (text: string) => patchAssistant((m) => ({ ...m, reasoning: (m.reasoning ?? '') + text, reasoningStartedAt: m.reasoningStartedAt ?? Date.now() }));
-  const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Date.now() - m.reasoningStartedAt }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??Math.ceil((body.length+prior.reduce((n,p)=>n+p.content.length,0))/4),usageSource:'estimated'}; });
+  const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Math.max(0, Date.now() - m.reasoningStartedAt) }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??Math.ceil((body.length+prior.reduce((n,p)=>n+p.content.length,0))/4),usageSource:'estimated'}; });
   const coalescer = createStreamCoalescer({
     onDelta: applyDelta,
     onReasoning: applyReasoning,
@@ -711,29 +708,33 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     if (!coalescer.queueText(kind, text)) waitingTimer ??= setTimeout(flushWaiting, 90);
   };
   try {
+    const history = reattach ? undefined : await (async () => {
+      let missing = false;
+      const built = await Promise.all(prior.map(async (m, index) => {
+        const included = pictureCheck.ok ? (m.photos ?? []).filter((_, p) => imageSlots.has(`${index}:${p}`)) : [];
+        const omitted = (m.photos ?? []).filter(p => !included.includes(p));
+        const { found, lost } = await readHistoryPictures(included, photoData);
+        if (lost.length) missing = true;
+        const text = m.content + (omitted.length ? `\n[Earlier pictures: ${omitted.map(p => p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]` : '') + lostPicturesNote(lost);
+        return { role: m.role, content: found.length ? [{ type: 'text', text }, ...found.map(f => ({ type: 'image_url', image_url: { url: f.url } }))] : text };
+      }));
+      if (missing) pushToast('warn', 'Some earlier pictures are missing', 'Pictures from earlier messages are no longer stored in this browser, so the model does not see them in this answer. Attach them again if they matter.');
+      return built;
+    })();
+    if (turnAbort.signal.aborted) return;
+    const imageIds = !reattach && pictures.length ? await uploadChatPhotos(pictures, sessionId) : undefined;
+    if (turnAbort.signal.aborted) return;
     await streamPost(
       reattach ? '/api/chat/attach' : planStart ? '/api/plan/start-goal' : '/api/chat/stream',
       reattach ? { sessionId, ...(options.requestId ? { requestId: options.requestId } : {}) } : {
         sessionId,
         ...(planStart ? { planId: planStart } : {}),
         ...(resume ? { goalAction: 'resume' } : planStart ? {} : { message: body }),
-        history: await (async () => {
-          let missing = false;
-          const built = await Promise.all(prior.map(async (m, index) => {
-            const included = pictureCheck.ok ? (m.photos ?? []).filter((_, p) => imageSlots.has(`${index}:${p}`)) : [];
-            const omitted = (m.photos ?? []).filter(p => !included.includes(p));
-            const { found, lost } = await readHistoryPictures(included,photoData);
-            if (lost.length) missing = true;
-            const text = m.content + (omitted.length ? `\n[Earlier pictures: ${omitted.map(p => p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]` : '') + lostPicturesNote(lost);
-            return { role: m.role, content: found.length ? [{ type: 'text', text }, ...found.map(f => ({ type: 'image_url', image_url: { url: f.url } }))] : text };
-          }));
-          if (missing) pushToast('warn', 'Some earlier pictures are missing', 'Pictures from earlier messages are no longer stored in this browser, so the model does not see them in this answer. Attach them again if they matter.');
-          return built;
-        })(),
+        history,
         model: state.library?.loaded ?? state.library?.current ?? null,
         remoteModel: state.remoteModel,
         nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
-        ...(pictures.length ? { imageIds: await uploadChatPhotos(pictures, sessionId) } : {}),
+        ...(imageIds ? { imageIds } : {}),
         useTools: state.sessions.find(s => s.id === sessionId)?.preferences?.useTools === true,
         ...(state.sessions.find(s => s.id === sessionId)?.preferences?.agent === false ? { agent: false } : {}),
         thinking: resolveDefaultThinking(state, sessionId),
@@ -831,7 +832,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           turnFinished = true;
         } else if (type === 'done') {
           clearStatus(sessionId);
-          workFinished(state.doneSound, Number(frame.durationMs ?? performance.now() - started));
+          const rawDur = Number(frame.durationMs);
+          workFinished(state.doneSound, Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : Math.max(0, performance.now() - started));
           patchSession(sessionId, (sess) => applyDoneSessionFrame(sess, frame));
           patchAssistant((m) => applyDoneMessageFrame(m, frame, started));
           turnFinished = true;
@@ -844,7 +846,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     flushWaiting();
     if (reattach && (err as { status?: number } | null)?.status === 404) {
       patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
-    } else if ((err as Error).name !== 'AbortError') {
+    } else if (!turnAbort.signal.aborted && (err as { name?: string } | null)?.name !== 'AbortError') {
       patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined, error: err instanceof Error ? err.message : 'Engine error' }));
       pushToast('error', 'Generation failed', err instanceof Error ? err.message : undefined);
     } else {
@@ -853,6 +855,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     turnFinished = true;
   } finally {
     flushWaiting();
+    coalescer.cancel();
     if (!turnFinished) {
       patchAssistant((m) => (m.streaming ? { ...m, streaming: false, drafts: undefined } : m));
     }
@@ -866,7 +869,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     const next = releasedMessages.get(sessionId)?.shift();
     if (next !== undefined) {
       if (!releasedMessages.get(sessionId)?.length) releasedMessages.delete(sessionId);
-      setTimeout(() => void sendMessage(next), 0);
+      if (state.sessions.some(s => s.id === sessionId)) setTimeout(() => void sendMessage(next), 0);
     }
   }
 }
@@ -913,10 +916,14 @@ async function takeOverTurns() {
 }
 
 if (typeof matchMedia === 'function') {
-  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
+  const mq = matchMedia('(prefers-color-scheme: dark)');
+  const onScheme = () => { if (state.theme === 'system') applyPrefs(); };
+  if (typeof mq?.addEventListener === 'function') mq.addEventListener('change', onScheme);
+  else mq?.addListener?.(onScheme);
 }
 
 export function extendActiveSessionThinkingBudget(nextBudget: number) {
+  if (!Number.isFinite(nextBudget)) return;
   const clamped = Math.max(256, Math.min(4096, Math.round(nextBudget)));
   const mixPrefs = loadDesktopMixUiPrefs();
   saveDesktopMixUiPrefs({ ...mixPrefs, thinkBudget: clamped });
@@ -927,12 +934,18 @@ let rxReloadInFlight = false;
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('strata:rx7800xt-mix-config', (ev: Event) => {
     const detail = (ev as CustomEvent<DesktopMixRuntimeConfig | undefined>).detail;
-    if (!detail || !state.activeSession) return;
+    if (!detail || !detail.budget || !state.activeSession) return;
     const cur = state.sessions.find(s => s.id === state.activeSession);
-    setChatPreferences(state.activeSession, {
-      thinkingBudget: detail.thinkBudget,
-      rx7800xtOverrides: { ...(cur?.preferences?.rx7800xtOverrides ?? {}), temperature: detail.temperature, nCtx: detail.budget.nCtx, osProfile: detail.budget.osProfile },
-    });
+    const patch: NonNullable<Session['preferences']> = {
+      rx7800xtOverrides: {
+        ...(cur?.preferences?.rx7800xtOverrides ?? {}),
+        ...(Number.isFinite(detail.temperature) ? { temperature: detail.temperature } : {}),
+        ...(Number.isFinite(detail.budget.nCtx) && detail.budget.nCtx > 0 ? { nCtx: detail.budget.nCtx } : {}),
+        osProfile: detail.budget.osProfile,
+      },
+    };
+    if (Number.isFinite(detail.thinkBudget) && detail.thinkBudget >= 0) patch.thinkingBudget = detail.thinkBudget;
+    setChatPreferences(state.activeSession, patch);
   });
 
   window.addEventListener('strata:rx7800xt-reload-model', (ev: Event) => {

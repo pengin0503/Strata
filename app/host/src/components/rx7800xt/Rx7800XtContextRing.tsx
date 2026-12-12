@@ -81,9 +81,9 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
 }) => {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [mixBarOpen, setMixBarOpen] = useState(false);
-  const [alwaysShowMixBar, setAlwaysShowMixBar] = useState<boolean>(
-    () => loadDesktopMixUiPrefs().alwaysShowMixBar
-  );
+  const [alwaysShowMixBar, setAlwaysShowMixBar] = useState<boolean>(() => {
+    try { return loadDesktopMixUiPrefs().alwaysShowMixBar; } catch { return false; }
+  });
   const [localOverrides, setLocalOverrides] =
     useState<ManualAutoTuneOverrides | null>(null);
   const [rememberedModelRev, setRememberedModelRev] = useState(0);
@@ -93,10 +93,12 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
 
   useEffect(() => {
     if (currentModelPath && currentModelPath.trim()) {
-      saveLastLoadedModel({
-        path: currentModelPath,
-        name: currentModelName ?? undefined,
-      });
+      try {
+        saveLastLoadedModel({
+          path: currentModelPath,
+          name: currentModelName ?? undefined,
+        });
+      } catch { /* restricted WebKitGTK storage */ }
       setRememberedModelRev((rev) => rev + 1);
     }
   }, [currentModelPath, currentModelName]);
@@ -113,7 +115,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
       }
     };
     const handlePointerDown = (event: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+      if (wrapRef.current && event.target instanceof Node && !wrapRef.current.contains(event.target)) {
         setPopoverOpen(false);
       }
     };
@@ -170,25 +172,31 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
     [onReloadRememberedModel]
   );
 
+  const safeUsedTokens = typeof usedTokens === "number" && Number.isFinite(usedTokens) && usedTokens >= 0 ? usedTokens : 0;
+  const safePromptTokens = typeof promptTokens === "number" && Number.isFinite(promptTokens) && promptTokens >= 0 ? promptTokens : 0;
+  const safeCurrentCtx = typeof currentCtx === "number" && Number.isFinite(currentCtx) && currentCtx > 0 ? currentCtx : DEFAULT_INITIAL_CTX;
+  const safeAcceptance = typeof observedAcceptanceRate === "number" && Number.isFinite(observedAcceptanceRate) ? Math.min(1, Math.max(0, observedAcceptanceRate)) : 0.72;
+  const safePreviousEwma = typeof previousEwma === "number" && Number.isFinite(previousEwma) ? Math.min(1, Math.max(0, previousEwma)) : null;
+
   const baseAutoTune = useMemo(
     () =>
       computeZeroConfigAutoTune({
         promptText,
-        usedTokens,
-        promptTokens,
-        currentCtx,
+        usedTokens: safeUsedTokens,
+        promptTokens: safePromptTokens,
+        currentCtx: safeCurrentCtx,
         osProfile,
-        observedAcceptanceRate,
-        previousEwma,
+        observedAcceptanceRate: safeAcceptance,
+        previousEwma: safePreviousEwma,
       }),
     [
       promptText,
-      usedTokens,
-      promptTokens,
-      currentCtx,
+      safeUsedTokens,
+      safePromptTokens,
+      safeCurrentCtx,
       osProfile,
-      observedAcceptanceRate,
-      previousEwma,
+      safeAcceptance,
+      safePreviousEwma,
     ]
   );
 
@@ -198,9 +206,16 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   );
 
   const ring = useMemo(
-    () => computeContextRingState({ usedTokens, autoTune: effectiveTune, radius: 8 }),
-    [usedTokens, effectiveTune]
+    () => computeContextRingState({ usedTokens: safeUsedTokens, autoTune: effectiveTune, radius: 8 }),
+    [safeUsedTokens, effectiveTune]
   );
+
+  const safeRadius = Number.isFinite(ring.radius) && ring.radius > 0 ? ring.radius : 8;
+  const safeCircumference = Number.isFinite(ring.circumference) && ring.circumference > 0 ? ring.circumference : 2 * Math.PI * safeRadius;
+  const safeDashoffset = Number.isFinite(ring.strokeDashoffset) ? Math.min(safeCircumference, Math.max(0, ring.strokeDashoffset)) : safeCircumference;
+  const safePercent = Number.isFinite(ring.percent) ? Math.min(100, Math.max(0, Math.round(ring.percent))) : 0;
+  const safeTemp = Number.isFinite(effectiveTune.temperature) ? effectiveTune.temperature : DESKTOP_TEMPERATURE_SLIDER.min;
+  const safeDraftN = Number.isFinite(effectiveTune.draftN) ? Math.min(6, Math.max(0, Math.round(effectiveTune.draftN))) : 0;
 
   const strokeColor = TONE_COLORS[ring.tone] ?? TONE_COLORS.calm;
   const allowedTiers = useMemo(
@@ -265,7 +280,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           <circle
             cx="10"
             cy="10"
-            r={ring.radius}
+            r={safeRadius}
             fill="none"
             stroke="currentColor"
             strokeOpacity={0.18}
@@ -274,13 +289,13 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           <circle
             cx="10"
             cy="10"
-            r={ring.radius}
+            r={safeRadius}
             fill="none"
             stroke={strokeColor}
             strokeWidth={2.2}
             strokeLinecap="round"
-            strokeDasharray={ring.circumference}
-            strokeDashoffset={ring.strokeDashoffset}
+            strokeDasharray={safeCircumference}
+            strokeDashoffset={safeDashoffset}
             style={{ transition: "stroke-dashoffset 220ms ease, stroke 220ms ease" }}
           />
         </svg>
@@ -351,27 +366,29 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                 : `Auto (${effectiveTune.intentLabel})`}
             </span>
             <span style={{ opacity: 0.75 }}>
-              {ring.percent}% · {ring.tierLabel}
+              {safePercent}% · {ring.tierLabel}
             </span>
           </div>
 
           <label style={{ display: "block", marginBottom: 8 }}>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
               <span>Temperature</span>
-              <span>{effectiveTune.temperature.toFixed(2)}</span>
+              <span>{safeTemp.toFixed(2)}</span>
             </div>
             <input
               type="range"
               min={DESKTOP_TEMPERATURE_SLIDER.min}
               max={DESKTOP_TEMPERATURE_SLIDER.max}
               step={DESKTOP_TEMPERATURE_SLIDER.step}
-              value={effectiveTune.temperature}
-              onChange={(e) =>
+              value={safeTemp}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isFinite(v)) return;
                 updateOverrides({
                   ...activeOverrides,
-                  temperature: Number(e.target.value),
-                })
-              }
+                  temperature: v,
+                });
+              }}
               style={{ width: "100%" }}
             />
           </label>
@@ -380,12 +397,14 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             <div>Context Window (0-SSD)</div>
             <select
               value={effectiveTune.nCtx}
-              onChange={(e) =>
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isFinite(v) || v <= 0) return;
                 updateOverrides({
                   ...activeOverrides,
-                  nCtx: Number(e.target.value),
-                })
-              }
+                  nCtx: v,
+                });
+              }}
               style={{ width: "100%", marginTop: 2 }}
             >
               {allowedTiers.map((tier) => (
@@ -399,20 +418,22 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           <label style={{ display: "block", marginBottom: 8 }}>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
               <span>MTP Draft n</span>
-              <span>{effectiveTune.draftN}</span>
+              <span>{safeDraftN}</span>
             </div>
             <input
               type="range"
               min={0}
               max={6}
               step={1}
-              value={effectiveTune.draftN}
-              onChange={(e) =>
+              value={safeDraftN}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isFinite(v)) return;
                 updateOverrides({
                   ...activeOverrides,
-                  draftN: Number(e.target.value),
-                })
-              }
+                  draftN: v,
+                });
+              }}
               style={{ width: "100%" }}
             />
           </label>

@@ -1,8 +1,9 @@
-// Modular fragment of src/prefill/moe_fused_iq.cu: HIP gfx11 FP16 WMMA native_h11p_kernel.
-// STRATA_PF_F16=2 (gfx1100..gfx1151): 128-token pair FP16 WMMA kernel (native_h11p_kernel, MIT, ported from Strata-rdna3).
+// Modular fragment of src/prefill/moe_fused_iq.cu: RX 7800 XT (gfx1101) HIP FP16 WMMA native_h11p_kernel.
+// STRATA_PF_F16=2 (gfx1101, 60 CUs / 30 WGPs, Wave32, 64 KiB LDS/CU, 128 KiB LDS/WGP):
+// 128-token pair FP16 WMMA kernel (native_h11p_kernel, MIT, ported from Strata-rdna3).
 // Decodes each 64-value K stage once for 128 routed tokens (halving VALU decode/FLOP), stages B[128][72] in LDS, skips empty
 // 16-token columns (STRATA_NH_COLSKIP), uses FP16 IQ codebooks + 128-byte nibble sign-bit masks (STRATA_NH_HGRID -> 3 blocks/WGP),
-// and writes FP16 H directly from accumulators plus FP16 down rows when DM16=true (moe_combine16).
+// and writes FP16 H directly from accumulators plus FP16 down rows when D16=true (moe_combine16).
 #ifndef STRATA_NH_COLSKIP
 #define STRATA_NH_COLSKIP 1
 #endif
@@ -15,18 +16,16 @@
 #ifndef STRATA_NH_WPE
 #define STRATA_NH_WPE 1
 #endif
+static_assert(STRATA_NAT_W11 != 0, "RX 7800 XT (gfx1101) requires STRATA_NAT_W11=1");
+static_assert(NW_THREADS % 32 == 0, "gfx1101 Wave32 requires NW_THREADS multiple of 32");
+
 typedef _Float16 nh_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 nh_h2 __attribute__((ext_vector_type(2)));
 typedef float nh_f8 __attribute__((ext_vector_type(8)));
 constexpr int HLD = 72;   // 64 halves + 8 pad for bank-conflict-free 32B loads
+
 __device__ __forceinline__ nh_f8 nh_wmma(nh_h16 a, nh_h16 b, nh_f8 c) {
-#if STRATA_NAT_W11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-    (void) a; (void) b;
-    __builtin_trap();
-    return c;
-#endif
 }
 __device__ __forceinline__ uint32_t nh_pack(float a, float b) {
     const nh_h2 v = {(_Float16) a, (_Float16) b};
@@ -139,7 +138,6 @@ template <int WT, bool GU, bool D16 = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
-#if STRATA_NAT_W11
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
@@ -159,6 +157,8 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     __shared__ __align__(16) uint4 ssign[SGN];
     __shared__ int srow[TP];
     __shared__ int spp[kMaxBatch + 1];
+    static_assert(sizeof(smem) + sizeof(sgrid) + sizeof(ssign) + sizeof(srow) + sizeof(spp) <= 65536u,
+                  "native_h11p_kernel LDS exceeds gfx1101 64 KiB/CU budget");
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     if constexpr (grid_bytes(WT) > 0) {
@@ -398,12 +398,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
         }
     }
-#else
-    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
-    __builtin_trap();
-#endif
 }
 
+// Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
 template <int T, bool GU, bool D16 = false>
 int nh_blocks_wgp() {
     static const int v = [] {

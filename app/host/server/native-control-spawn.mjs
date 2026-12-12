@@ -29,7 +29,10 @@ export function safeReadJson(path, fallback = {}) {
 /** Propagate ROCm/HIP library and binary paths on Linux desktop/AppImage launches without clobbering user env. */
 export function linuxRocmEnv(baseEnv) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
-  const rocm = typeof baseEnv.ROCM_PATH === 'string' && baseEnv.ROCM_PATH.trim() ? baseEnv.ROCM_PATH.trim() : '';
+  let rocm = typeof baseEnv.ROCM_PATH === 'string' && baseEnv.ROCM_PATH.trim() ? baseEnv.ROCM_PATH.trim() : '';
+  if (!rocm) {
+    try { if (existsSync('/opt/rocm')) rocm = '/opt/rocm'; } catch { /* ignore */ }
+  }
   if (!rocm) return baseEnv;
   let next = baseEnv;
   const ensureList = (key, dir) => {
@@ -43,6 +46,7 @@ export function linuxRocmEnv(baseEnv) {
     next[key] = current ? `${current}${delimiter}${dir}` : dir;
   };
   ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
+  ensureList('LD_LIBRARY_PATH', join(rocm, 'lib64'));
   ensureList('PATH', join(rocm, 'bin'));
   return next;
 }
@@ -65,6 +69,7 @@ export async function stopProcessGracefully(proc) {
       clearTimeout(timeout);
       proc.off?.('exit', finish);
       proc.off?.('close', finish);
+      proc.off?.('error', finish);
       resolve();
     };
     const timeout = setTimeout(() => {
@@ -74,29 +79,78 @@ export async function stopProcessGracefully(proc) {
     timeout.unref?.();
     proc.once?.('exit', finish);
     proc.once?.('close', finish);
+    proc.once?.('error', finish);
     terminateProcess(proc, 'SIGTERM');
   });
 }
 
+const MAX_STREAM_LINE_BUFFER = 64 * 1024;
+
 export function attachStreamLines(stream, onLines) {
   if (!stream || typeof stream.on !== 'function') return;
+  let pending = '';
+  const flush = (raw = '') => {
+    const tail = pending.trim();
+    pending = '';
+    if (tail) onLines([tail], raw || tail);
+  };
   stream.on('data', chunk => {
     const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
-    const lines = text.split(/\r?\n/).filter(Boolean);
+    if (!text) return;
+    pending += text;
+    if (pending.length > MAX_STREAM_LINE_BUFFER) {
+      pending = pending.slice(-MAX_STREAM_LINE_BUFFER);
+    }
+    const parts = pending.split(/\r?\n/);
+    pending = parts.pop() ?? '';
+    const lines = parts.filter(Boolean);
     if (lines.length) onLines(lines, text);
   });
+  stream.once?.('end', () => flush());
+  stream.once?.('close', () => flush());
 }
 
-export function executeCommand(spawnProcess, append, cmd, args, cwd) {
+export function executeCommand(spawnProcess, append, cmd, args, cwd, { timeoutMs = 60000 } = {}) {
   return new Promise((resolveRun, reject) => {
-    let output = '', settled = false;
-    const done = (fn, value) => { if (settled) return; settled = true; fn(value); };
-    const proc = spawnProcess(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-    proc.stdout?.on('data', c => {
-      output += Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '');
-      if (output.length > 100000) terminateProcess(proc, 'SIGTERM');
+    let output = '', settled = false, killed = false, killFallback = null;
+    const clearTimers = () => {
+      clearTimeout(alarm);
+      if (killFallback) { clearTimeout(killFallback); killFallback = null; }
+    };
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      fn(value);
+    };
+    const proc = spawnProcess(cmd, args, {
+      cwd,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    proc.stderr?.on('data', c => append('update', Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '')));
+    const abortProc = (reason) => {
+      if (killed) return;
+      killed = true;
+      terminateProcess(proc, 'SIGTERM');
+      killFallback = setTimeout(() => {
+        if (proc.exitCode == null && proc.signalCode == null) terminateProcess(proc, 'SIGKILL');
+      }, 2000);
+      killFallback.unref?.();
+      if (reason) done(reject, new Error(reason));
+    };
+    const alarm = setTimeout(() => abortProc(`Command timed out after ${timeoutMs}ms: ${cmd}`), timeoutMs);
+    alarm.unref?.();
+    proc.stdout?.on('data', c => {
+      if (killed) return;
+      const chunk = Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '');
+      if (output.length < 100000) output += chunk.slice(0, 100000 - output.length);
+      if (output.length >= 100000) abortProc(null);
+    });
+    proc.stderr?.on('data', c => {
+      const chunk = Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '');
+      if (chunk) append('update', chunk.slice(0, 4096));
+    });
     proc.on('error', err => done(reject, err));
     proc.on('exit', code => done(code === 0 ? resolveRun : reject, code === 0 ? output : new Error('Git could not update this installation. Open diagnostics.')));
   });
@@ -240,7 +294,10 @@ export function createMcpClient({
           if (proc.exitCode == null && proc.signalCode == null) terminateProcess(proc, 'SIGKILL');
         }, 3000);
         killTimer.unref?.();
-        proc.once?.('exit', () => clearTimeout(killTimer));
+        const clearKill = () => clearTimeout(killTimer);
+        proc.once?.('exit', clearKill);
+        proc.once?.('close', clearKill);
+        proc.once?.('error', clearKill);
       }
     }
   }
@@ -267,7 +324,7 @@ export function createMcpClient({
     const client = child = spawnProcess(
       py0.command,
       [...py0.args, script, ...(packaged ? ['--root', folder, '--src', control.control.dir] : [])],
-      { cwd: packaged ? control.control.dir : folder, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: linuxRocmEnv({ ...baseEnv, ...modelsEnv }) },
+      { cwd: packaged ? control.control.dir : folder, detached: process.platform !== 'win32', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: linuxRocmEnv({ ...baseEnv, ...modelsEnv }) },
     );
     client.stdin?.on?.('error', () => { /* handle EPIPE cleanly via exit/pending rejection */ });
     client.stdout?.on('data', chunk => {
@@ -299,7 +356,7 @@ export function createMcpClient({
         }
       }
     });
-    client.stderr?.on('data', chunk => append('control', Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '')));
+    client.stderr?.on('data', chunk => append('control', (Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '')).slice(0, 4096)));
     client.on('error', error => {
       if (child === client) { setSnapshotError(error.message); disconnect(); }
     });
@@ -414,20 +471,25 @@ export async function startPackagedInstance({
       .then(() => control.saveProfile(instance.profile, configPath))
       .then(() => control.start(instance.profile, { waitSeconds: startWait }));
   };
+  const safeErrorText = e => {
+    let out = '';
+    try { out = JSON.stringify(e?.output ?? ''); } catch { out = String(e?.output ?? ''); }
+    return String(e?.message ?? e ?? '') + out;
+  };
   const stillLoading = async e => {
-    if (!/startup_wait_expired|runtime operation wait expired/i.test(String(e?.message ?? '') + JSON.stringify(e?.output ?? ''))) return false;
+    if (!/startup_wait_expired|runtime operation wait expired/i.test(safeErrorText(e))) return false;
     if (!instance.profile || typeof control.status !== 'function' || job.state !== 'running') return false;
     try { const st = await control.status(instance.profile); return st?.state === 'starting' || st?.state === 'ready'; } catch { return false; }
   };
 
   let retried = null, adopted = false, parallelNote = initialParallelNote;
   let started = startWith(cfg);
-  started.then(() => append(id, 'Strata Control reports the engine is ready.'), error => { append(id, error.message); });
+  started.then(() => append(id, 'Strata Control reports the engine is ready.'), error => { append(id, error?.message ?? String(error)); });
   try {
     await started;
   } catch (firstError) {
     let error = firstError;
-    const isAccess = e => /PermissionError|access is denied|EACCES/i.test(String(e?.message ?? '') + JSON.stringify(e?.output ?? ''));
+    const isAccess = e => /PermissionError|access is denied|EACCES/i.test(safeErrorText(e));
     if (isAccess(error) && typeof control.repairAccess === 'function' && job.state === 'running') {
       await control.repairAccess();
       append(id, 'Strata repaired access to its own files; starting again.');

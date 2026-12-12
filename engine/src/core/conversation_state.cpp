@@ -38,6 +38,18 @@ bool sync(std::string& error) {
     return false;
 }
 
+bool sync_private_stream(std::string& error) {
+    cudaStream_t s = nullptr;
+    cudaError_t status = conversation_detail::private_stream(s);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(s);
+    if (status == cudaSuccess) {
+        progress_beat();
+        return true;
+    }
+    error = std::string("conversation snapshot stream synchronize: ") + cudaGetErrorString(status);
+    return false;
+}
+
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
     if (!bytes) return true;
     if (!dst || !src) return fail(error, "missing running-state buffer");
@@ -119,8 +131,7 @@ void set_ple_prev_from_ids(SessionState& ss, const std::vector<int32_t>& ids) {
 }
 
 bool park_trace_on() {
-    static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
-    return on;
+    return std::getenv("STRATA_PARK_TRACE") != nullptr;
 }
 
 double elapsed_ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -183,16 +194,6 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     return true;
 }
 
-#if defined(STRATA_GPU_METAL)
-}  // namespace strata::core
-namespace strata::metal_engine {
-// the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers
-bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& error);
-bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& error);
-}  // namespace strata::metal_engine
-namespace strata::core {
-#endif
-
 namespace {
 struct CkptAsync {
     std::mutex mu;
@@ -215,8 +216,8 @@ struct VramSlot { void* p = nullptr; size_t n = 0; uint64_t tag = 0, used = 0; i
 struct VramSlots { std::vector<VramSlot> s; uint64_t clock = 0, next_tag = 0; };
 VramSlots& vram_slots() { static VramSlots v; return v; }
 int vram_slots_n() {
-    static const int n = [] { const char* v = std::getenv("STRATA_CKPT_VRAM_SLOTS"); return v ? std::max(0, std::min(16, std::atoi(v))) : 0; }();
-    return n;
+    const char* v = std::getenv("STRATA_CKPT_VRAM_SLOTS");
+    return v ? std::max(0, std::min(16, std::atoi(v))) : 0;
 }
 // a slot for `n` bytes on `dev`: a free one, a new one if VRAM allows, else the least recently used (nullptr: none)
 VramSlot* vram_slot_for(size_t n, int dev) {
@@ -235,12 +236,8 @@ VramSlot* vram_slot_for(size_t n, int dev) {
     return best;
 }
 bool ckpt_async_on() {
-#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return false;
-#else
-    static const bool on = [] { const char* v = std::getenv("STRATA_CKPT_ASYNC"); return v != nullptr && v[0] == '1'; }();
-    return on;
-#endif
+    const char* v = std::getenv("STRATA_CKPT_ASYNC");
+    return v != nullptr && v[0] == '1';
 }
 // STRATA_CKPT_GATHER=1 (CUDA, opt-in): the small running-state vectors (ple, then each layer's indexer tail, dead row
 // and block position: 1 + 3 x layers pieces) are gathered device to device into one buffer, allocated once, and
@@ -251,19 +248,9 @@ bool ckpt_async_on() {
 struct CkptGather { std::mutex mu; void* stage = nullptr; void* host = nullptr; size_t cap = 0; int dev = -1; };
 CkptGather& ckpt_gather() { static CkptGather a; return a; }
 bool ckpt_gather_on() {
-#if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return false;
-#elif defined(STRATA_USE_HIP)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_CKPT_GATHER");
-        if (v == nullptr || v[0] == '\0') return true;
-        return v[0] != '0';
-    }();
-    return on;
-#else
-    static const bool on = [] { const char* v = std::getenv("STRATA_CKPT_GATHER"); return v != nullptr && v[0] == '1'; }();
-    return on;
-#endif
+    const char* v = std::getenv("STRATA_CKPT_GATHER");
+    if (v == nullptr || v[0] == '\0') return true;
+    return v[0] != '0';
 }
 // 1: the vectors are filled; 0: no buffers (the caller copies them one by one); -1: a copy failed (`error` set)
 int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const ConversationStateSizes& z,
@@ -332,10 +319,6 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     const auto j0 = std::chrono::steady_clock::now();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
     if (atr) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n", elapsed_ms(j0, std::chrono::steady_clock::now()));
-#if defined(STRATA_GPU_METAL)
-    (void) g;
-    return strata::metal_engine::window_checkpoint_save(c, &ss, error);
-#endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
@@ -400,17 +383,31 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                 conversation_detail::background_thread_placement();
                 (void) cudaSetDevice(dev);
                 ckpt_test_point(2);
-                cudaEvent_t done = nullptr;
-                cudaError_t e = cudaEventCreateWithFlags(&done, cudaEventDisableTiming | cudaEventBlockingSync);
+                cudaEvent_t done[2] = {nullptr, nullptr};
+                cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
+                if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
                 constexpr size_t PIECE = (size_t) 4 << 20;
+                // Double-buffer 4 MiB D2H DMA pieces so PCIe transfer overlaps with host DDR5 memcpy.
+                size_t pend_o[2] = {0, 0}, pend_k[2] = {0, 0};
+                int slot_idx = 0;
+                auto land = [&](int s) {
+                    if (pend_k[s] == 0 || e != cudaSuccess) return;
+                    e = cudaEventSynchronize(done[s]);
+                    if (e == cudaSuccess) std::memcpy(dst + pend_o[s], (const uint8_t*) host + pend_o[s], pend_k[s]);
+                    pend_k[s] = 0;
+                };
                 for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
                     const size_t k = std::min(PIECE, n - o);
-                    e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
-                    if (e == cudaSuccess) e = cudaEventRecord(done, st);
-                    if (e == cudaSuccess) e = cudaEventSynchronize(done);
-                    if (e == cudaSuccess) std::memcpy(dst + o, (const uint8_t*) host + o, k);
+                    land(slot_idx);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
+                    if (e == cudaSuccess) e = cudaEventRecord(done[slot_idx], st);
+                    if (e == cudaSuccess) { pend_o[slot_idx] = o; pend_k[slot_idx] = k; }
+                    slot_idx ^= 1;
                 }
-                if (done) (void) cudaEventDestroy(done);
+                land(slot_idx);
+                land(slot_idx ^ 1);
+                if (e != cudaSuccess) (void) cudaStreamSynchronize(st);
+                for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
                 return e;
             });
             staged = true;
@@ -424,14 +421,31 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             const int r = ckpt_gather_small(c, ss, z, layers, error);
             if (r != 0) return r > 0;
         }
-        if (!copy(c.ple.data(), ss.ple_hist, c.ple.size(), error)) return false;
+        // Queue all small D2H copies on the private stream and sync once to avoid 1 + 3 * layers stream stalls.
+        struct QueuedSaveGuard {
+            bool armed = false;
+            ~QueuedSaveGuard() {
+                if (!armed) return;
+                cudaStream_t s = nullptr;
+                if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
+                (void) cudaGetLastError();
+            }
+        } sguard;
+        auto scopy = [&](void* dst, const void* src, size_t bytes) {
+            if (!bytes) return true;
+            sguard.armed = true;
+            return copy(dst, src, bytes, error, true);
+        };
+        if (!scopy(c.ple.data(), ss.ple_hist, c.ple.size())) return false;
         for (size_t j = 0; j < layers; ++j) {
             const auto& st = owned(ss, j);
-            if (!copy(c.tails.data() + j * z.tail, st.idx_tail, z.tail, error) ||
-                !copy(c.dead.data() + j * z.dead, st.idx_dead, z.dead, error) ||
-                !copy(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
+            if (!scopy(c.tails.data() + j * z.tail, st.idx_tail, z.tail) ||
+                !scopy(c.dead.data() + j * z.dead, st.idx_dead, z.dead) ||
+                !scopy(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos)) return false;
         }
-        return true;
+        if (!sguard.armed) return true;
+        sguard.armed = false;
+        return sync_private_stream(error);
     }();
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
@@ -447,13 +461,6 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
 
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
-#if defined(STRATA_GPU_METAL)
-    conversation_checkpoint_join(c.gdn.data());
-    (void) g;
-    if (!strata::metal_engine::window_checkpoint_restore(c, &ss, error)) return false;
-    set_ple_prev_from_ids(ss, c.ids);
-    return true;
-#endif
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
@@ -506,7 +513,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     set_ple_prev_from_ids(ss, c.ids);
     qguard.armed = false;
-    return sync(error);
+    return sync_private_stream(error);
 }
 
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,

@@ -18,7 +18,13 @@
 #include <unordered_map>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <xmmintrin.h>
+#define STRATA_PLE_X86 1
+#include <immintrin.h>
+#if !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+#else
+#define STRATA_PLE_X86 0
 #endif
 
 #ifdef _WIN32
@@ -30,7 +36,11 @@
 #endif
 #include <windows.h>
 #elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace strata::ngram {
@@ -79,7 +89,7 @@ size_t ple_prefetch_lookahead() {
 }
 
 inline void prefetch_row_lines(const uint8_t* p, uint32_t rb) noexcept {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if STRATA_PLE_X86
     for (uint32_t off = 0; off < rb; off += 64)
         _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T0);
     if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), _MM_HINT_T0);
@@ -91,24 +101,89 @@ inline void prefetch_row_lines(const uint8_t* p, uint32_t rb) noexcept {
 #endif
 }
 
+inline void prefetch_row_lines_l2(const uint8_t* p, uint32_t rb) noexcept {
+#if STRATA_PLE_X86
+    for (uint32_t off = 0; off < rb; off += 64)
+        _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T1);
+    if (rb > 0) _mm_prefetch(reinterpret_cast<const char*>(p + rb - 1), _MM_HINT_T1);
+#elif defined(__GNUC__) || defined(__clang__)
+    for (uint32_t off = 0; off < rb; off += 64) __builtin_prefetch(p + off, 0, 2);
+    if (rb > 0) __builtin_prefetch(p + rb - 1, 0, 2);
+#else
+    (void) p; (void) rb;
+#endif
+}
+
+#if STRATA_PLE_X86 && (defined(__GNUC__) || defined(__clang__))
+struct PleSimdCaps {
+    bool avx2 = false;
+    bool avx512vl = false;
+};
+
+inline const PleSimdCaps& ple_simd_caps() noexcept {
+    static const PleSimdCaps caps = [] {
+        PleSimdCaps c{};
+        const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
+        if (max_leaf < 7u) return c;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        if ((ecx & (1u << 27)) == 0u) return c;  // OSXSAVE
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        const uint64_t xcr0 = (static_cast<uint64_t>(xhi) << 32) | xlo;
+        const bool os_ymm = (xcr0 & 0x06ull) == 0x06ull;
+        const bool os_zmm = (xcr0 & 0xE6ull) == 0xE6ull;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        c.avx2 = os_ymm && ((ebx & (1u << 5)) != 0u);
+        c.avx512vl = os_zmm && ((ebx & (1u << 16)) != 0u) && ((ebx & (1u << 31)) != 0u);
+        return c;
+    }();
+    return caps;
+}
+
+__attribute__((target("avx512f,avx512vl")))
+inline uint32_t rowcache_match_mask_avx512(const uint32_t* base_keys, uint32_t needle) noexcept {
+    const __m256i vkeys = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base_keys));
+    const __m256i vneed = _mm256_set1_epi32(static_cast<int>(needle));
+    return static_cast<uint32_t>(_mm256_cmpeq_epi32_mask(vkeys, vneed));
+}
+
+__attribute__((target("avx2")))
+inline uint32_t rowcache_match_mask_avx2(const uint32_t* base_keys, uint32_t needle) noexcept {
+    const __m256i vkeys = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base_keys));
+    const __m256i vneed = _mm256_set1_epi32(static_cast<int>(needle));
+    const __m256i cmp = _mm256_cmpeq_epi32(vkeys, vneed);
+    return static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(cmp)));
+}
+#endif
+
 // Non-pinned RAM allocation (VirtualAlloc without VirtualLock on Windows to avoid
-// ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts; 2 MiB-aligned + MADV_HUGEPAGE on Linux;
-// std::malloc on other POSIX). Zero SSD wear.
+// ERROR_WORKING_SET_QUOTA 1453 on 32 GB hosts; 2 MiB-aligned + MADV_HUGEPAGE + MADV_RANDOM
+// on Linux; std::malloc on other POSIX). Zero SSD wear.
 uint8_t* alloc_nopin_ram(size_t bytes) noexcept {
     if (bytes == 0) return nullptr;
 #ifdef _WIN32
     return static_cast<uint8_t*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes),
                                               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 #elif defined(__linux__)
+    constexpr size_t kHugeAlign = 2ULL << 20;
+    const size_t rounded = (bytes <= (std::numeric_limits<size_t>::max)() - (kHugeAlign - 1u))
+                               ? ((bytes + kHugeAlign - 1u) & ~(kHugeAlign - 1u))
+                               : bytes;
     void* p = nullptr;
-    if (posix_memalign(&p, 2ULL << 20, bytes) != 0 || p == nullptr) {
+    size_t advise_bytes = rounded;
+    if (posix_memalign(&p, kHugeAlign, rounded) != 0 || p == nullptr) {
         p = std::malloc(bytes);
+        advise_bytes = bytes;
     }
-#ifdef MADV_HUGEPAGE
     if (p != nullptr) {
-        (void) ::madvise(p, bytes, MADV_HUGEPAGE);
-    }
+#ifdef MADV_HUGEPAGE
+        (void) ::madvise(p, advise_bytes, MADV_HUGEPAGE);
 #endif
+#ifdef MADV_RANDOM
+        (void) ::madvise(p, advise_bytes, MADV_RANDOM);
+#endif
+    }
     return static_cast<uint8_t*>(p);
 #else
     return static_cast<uint8_t*>(std::malloc(bytes));
@@ -124,6 +199,55 @@ void free_nopin_ram(uint8_t* ptr) noexcept {
 #endif
 }
 
+#ifdef __linux__
+struct ScopedRoFd {
+    int fd = -1;
+    explicit ScopedRoFd(int f = -1) noexcept : fd(f) {}
+    ~ScopedRoFd() { if (fd >= 0) ::close(fd); }
+    ScopedRoFd(const ScopedRoFd&) = delete;
+    ScopedRoFd& operator=(const ScopedRoFd&) = delete;
+};
+
+bool open_ro_fd(const char* path, ScopedRoFd& out_fd, uint64_t& out_size) noexcept {
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        return false;
+    }
+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    out_fd.fd = fd;
+    out_size = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+
+bool pread_exact(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) noexcept {
+    if (total_bytes == 0) return true;
+    if (dst == nullptr) return false;
+    constexpr size_t kChunk = 4u * 1024u * 1024u;
+    uint64_t done = 0;
+    while (done < total_bytes) {
+        const size_t step = static_cast<size_t>(std::min<uint64_t>(kChunk, total_bytes - done));
+        ssize_t n = 0;
+        do {
+            n = ::pread(fd, dst + done, step, static_cast<off_t>(offset + done));
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        done += static_cast<uint64_t>(n);
+    }
+    return true;
+}
+
+bool stream_fd_into_ram(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) noexcept {
+    if (total_bytes == 0) return true;
+    (void) ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(total_bytes), POSIX_FADV_WILLNEED);
+    const bool ok = pread_exact(fd, offset, total_bytes, dst);
+    // Drop duplicate kernel page-cache residency after copying into non-pinned RAM (protects 32 GiB DDR5 headroom).
+    (void) ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(total_bytes), POSIX_FADV_DONTNEED);
+    return ok;
+}
+#else
 bool stream_file_into_ram(std::ifstream& ifs, uint64_t offset, uint64_t total_bytes, uint8_t* dst) {
     if (total_bytes == 0) return true;
     if (dst == nullptr) return false;
@@ -140,6 +264,7 @@ bool stream_file_into_ram(std::ifstream& ifs, uint64_t offset, uint64_t total_by
     }
     return true;
 }
+#endif
 
 /// Set-associative row cache: 8 ways per set, CLOCK (2nd-chance) replacement inside a set. Bounded by construction.
 struct RowCache {
@@ -187,15 +312,32 @@ struct RowCache {
         const uint64_t h = mix(row);
         return static_cast<size_t>(set_mask != 0 ? (h & set_mask) : (h % sets));
     }
+    static uint32_t match_mask_8(const uint32_t* base_keys, uint32_t needle) noexcept {
+#if STRATA_PLE_X86 && (defined(__GNUC__) || defined(__clang__))
+        const PleSimdCaps& caps = ple_simd_caps();
+        if (caps.avx512vl) return rowcache_match_mask_avx512(base_keys, needle);
+        if (caps.avx2)     return rowcache_match_mask_avx2(base_keys, needle);
+#endif
+        uint32_t mask = 0;
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            mask |= static_cast<uint32_t>(base_keys[w] == needle) << w;
+        }
+        return mask;
+    }
     const uint8_t* find(uint32_t row) const {
         if (sets == 0 || row == EMPTY) return nullptr;
         const size_t s = set_index(row);
         const size_t base = s * WAYS;
-        for (uint32_t w = 0; w < WAYS; ++w) {
-            if (keys[base + w] == row) {
-                ref_bits[s] |= static_cast<uint8_t>(1u << w);
-                return &data[(base + w) * rb];
-            }
+        const uint32_t hit_mask = match_mask_8(&keys[base], row);
+        if (hit_mask != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+            const uint32_t w = static_cast<uint32_t>(__builtin_ctz(hit_mask));
+#else
+            uint32_t w = 0;
+            while (((hit_mask >> w) & 1u) == 0u) ++w;
+#endif
+            ref_bits[s] |= static_cast<uint8_t>(1u << w);
+            return &data[(base + w) * rb];
         }
         return nullptr;
     }
@@ -203,24 +345,45 @@ struct RowCache {
         if (sets == 0 || row == EMPTY) return;
         const size_t s = set_index(row);
         const size_t base = s * WAYS;
-        uint32_t empty_w = WAYS;
-        for (uint32_t w = 0; w < WAYS; ++w) {
-            const uint32_t k = keys[base + w];
-            if (k == row) {
-                ref_bits[s] |= static_cast<uint8_t>(1u << w);
-                return;
-            }
-            if (k == EMPTY && empty_w == WAYS) empty_w = w;
+        const uint32_t hit_mask = match_mask_8(&keys[base], row);
+        if (hit_mask != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+            const uint32_t w = static_cast<uint32_t>(__builtin_ctz(hit_mask));
+#else
+            uint32_t w = 0;
+            while (((hit_mask >> w) & 1u) == 0u) ++w;
+#endif
+            ref_bits[s] |= static_cast<uint8_t>(1u << w);
+            return;
         }
-        uint32_t w = empty_w;
-        if (w < WAYS) {
+        const uint32_t empty_mask = match_mask_8(&keys[base], EMPTY);
+        uint32_t w = 0;
+        if (empty_mask != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+            w = static_cast<uint32_t>(__builtin_ctz(empty_mask));
+#else
+            while (((empty_mask >> w) & 1u) == 0u) ++w;
+#endif
             ++used;
         } else {
             uint8_t bits = ref_bits[s];
-            w = next[s] & 7u;
-            while ((bits & static_cast<uint8_t>(1u << w)) != 0u) {
-                bits &= static_cast<uint8_t>(~(1u << w));
-                w = (w + 1u) & 7u;
+            const uint32_t hand = next[s] & 7u;
+            const uint32_t inv = (~static_cast<uint32_t>(bits)) & 0xFFu;
+            if (inv == 0u) {
+                bits = 0u;
+                w = hand;
+            } else {
+                const uint32_t rot = ((inv >> hand) | (inv << (8u - hand))) & 0xFFu;
+#if defined(__GNUC__) || defined(__clang__)
+                const uint32_t steps = static_cast<uint32_t>(__builtin_ctz(rot));
+#else
+                uint32_t steps = 0;
+                while (((rot >> steps) & 1u) == 0u) ++steps;
+#endif
+                const uint32_t clear_rot = (1u << steps) - 1u;
+                const uint32_t clear_mask = ((clear_rot << hand) | (clear_rot >> (8u - hand))) & 0xFFu;
+                bits &= static_cast<uint8_t>(~clear_mask);
+                w = (hand + steps) & 7u;
             }
             ref_bits[s] = bits;
             next[s] = static_cast<uint8_t>((w + 1u) & 7u);
@@ -305,6 +468,8 @@ struct PleReader::Impl {
     std::vector<Job> queue;               // not yet submitted (consumed from queue_head; reset when drained)
     size_t queue_head = 0;
     std::vector<TicketSlot> tickets;      // flat active tickets (pre-reserved; zero heap alloc on issue/collect)
+    std::unordered_map<uint64_t, size_t> scratch_by_page; // reusable page dedup map (zero-alloc steady state)
+    std::vector<Job> scratch_jobs;        // reusable batch job buffer (zero-alloc steady state)
     uint32_t next_ticket = 1;
     RowCache cache;
     ReaderStats stats;
@@ -599,6 +764,24 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     // non-pinned RAM (0 B SSD I/O during inference, zero VirtualLock) and decode on-the-fly in `issue`.
     const char* cp2_env = std::getenv("STRATA_PLE_CP2_PATH");
     if (cp2_env != nullptr && cp2_env[0] != '\0') {
+        uint64_t file_sz = 0;
+        PleCp2FileHeader hdr{};
+#ifdef __linux__
+        ScopedRoFd ro_fd;
+        if (!open_ro_fd(cp2_env, ro_fd, file_sz)) {
+            err = std::string("PleReader: failed to open STRATA_PLE_CP2_PATH: ") + cp2_env;
+            return false;
+        }
+        if (file_sz < sizeof(PleCp2FileHeader)) {
+            err = "PleReader: STRATA_PLE_CP2_PATH file is shorter than 24-byte header";
+            return false;
+        }
+        if (!pread_exact(ro_fd.fd, 0, sizeof(hdr), reinterpret_cast<uint8_t*>(&hdr)) ||
+            std::memcmp(hdr.magic, "PLCP", 4) != 0 || hdr.version != 1u) {
+            err = "PleReader: invalid .ple2 header (expected magic PLCP, version 1)";
+            return false;
+        }
+#else
         std::ifstream ifs(cp2_env, std::ios::binary | std::ios::ate);
         if (!ifs.is_open()) {
             err = std::string("PleReader: failed to open STRATA_PLE_CP2_PATH: ") + cp2_env;
@@ -609,14 +792,14 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             err = "PleReader: STRATA_PLE_CP2_PATH file is shorter than 24-byte header";
             return false;
         }
-        const uint64_t file_sz = static_cast<uint64_t>(raw_sz);
+        file_sz = static_cast<uint64_t>(raw_sz);
         ifs.seekg(0, std::ios::beg);
-        PleCp2FileHeader hdr{};
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
         if (!ifs || std::memcmp(hdr.magic, "PLCP", 4) != 0 || hdr.version != 1u) {
             err = "PleReader: invalid .ple2 header (expected magic PLCP, version 1)";
             return false;
         }
+#endif
         const size_t expected_rb = ple_cp2_row_bytes(hdr.dim);
         if (hdr.dim == 0 || expected_rb == 0 || hdr.row_bytes != expected_rb ||
             hdr.dim > PAGE / sizeof(float)) {
@@ -645,7 +828,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             err = "PleReader: failed to allocate non-pinned RAM for .ple2 table";
             return false;
         }
-        if (!stream_file_into_ram(ifs, sizeof(PleCp2FileHeader), payload_bytes, buf)) {
+#ifdef __linux__
+        const bool cp2_loaded = stream_fd_into_ram(ro_fd.fd, sizeof(PleCp2FileHeader), payload_bytes, buf);
+#else
+        const bool cp2_loaded = stream_file_into_ram(ifs, sizeof(PleCp2FileHeader), payload_bytes, buf);
+#endif
+        if (!cp2_loaded) {
             free_nopin_ram(buf);
             err = "PleReader: short read while loading .ple2 table into RAM";
             return false;
@@ -680,10 +868,17 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     const char* nopin_env = std::getenv("STRATA_PLE_RAM_NOPIN");
     if (nopin_env != nullptr && nopin_env[0] == '1' && total_bytes > 0 &&
         total_bytes <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+        uint64_t file_sz = 0u;
+#ifdef __linux__
+        ScopedRoFd ro_fd;
+        const bool file_ok = open_ro_fd(path.c_str(), ro_fd, file_sz);
+#else
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         const std::streamoff raw_sz = ifs.is_open() ? static_cast<std::streamoff>(ifs.tellg()) : static_cast<std::streamoff>(-1);
-        const uint64_t file_sz = (raw_sz >= 0) ? static_cast<uint64_t>(raw_sz) : 0u;
-        if (raw_sz >= 0 && table_offset <= file_sz && total_bytes <= file_sz - table_offset) {
+        const bool file_ok = (raw_sz >= 0);
+        if (file_ok) file_sz = static_cast<uint64_t>(raw_sz);
+#endif
+        if (file_ok && table_offset <= file_sz && total_bytes <= file_sz - table_offset) {
             bool nopin_ram_ok = true;
 #if defined(_WIN32) || defined(__linux__)
             uint64_t headroom_bytes = 2048ull * 1024ull * 1024ull;
@@ -738,7 +933,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 #endif
             uint8_t* buf = nopin_ram_ok ? alloc_nopin_ram(static_cast<size_t>(total_bytes)) : nullptr;
             if (buf != nullptr) {
-                if (stream_file_into_ram(ifs, table_offset, total_bytes, buf)) {
+#ifdef __linux__
+                const bool ram_loaded = stream_fd_into_ram(ro_fd.fd, table_offset, total_bytes, buf);
+#else
+                const bool ram_loaded = stream_file_into_ram(ifs, table_offset, total_bytes, buf);
+#endif
+                if (ram_loaded) {
                     impl_->ram_table = buf;
                     impl_->ram_table_bytes = static_cast<size_t>(total_bytes);
                     impl_->error.clear();
@@ -842,6 +1042,8 @@ void PleReader::close() {
     m.queue.clear();
     m.queue_head = 0;
     m.tickets.clear();
+    m.scratch_by_page.clear();
+    m.scratch_jobs.clear();
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
@@ -885,18 +1087,38 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
     if (m.cp2_table != nullptr) {
+        const uint8_t* cp2 = m.cp2_table;
+        const uint64_t n_rows = m.n_rows;
         const uint32_t rb = m.row_bytes;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            ++m.stats.requests;
-            if (rows[i] >= m.n_rows) {
-                std::memset(dst, 0, rb);
-            } else {
-                const uint8_t* src_row = m.cp2_table + static_cast<uint64_t>(rows[i]) * m.cp2_row_bytes;
-                ple_cp2_dequantize_row(src_row, m.cp2_dim, reinterpret_cast<float*>(dst));
-                ++m.stats.cache_hits;
+        const uint32_t cp2_rb = m.cp2_row_bytes;
+        const uint32_t cp2_dim = m.cp2_dim;
+        constexpr size_t kCp2AheadL1 = 8u;
+        constexpr size_t kCp2AheadL2 = 16u;
+        const size_t pre = std::min(n, kCp2AheadL1);
+        for (size_t i = 0; i < pre; ++i) {
+            if (rows[i] < n_rows) {
+                prefetch_row_lines(cp2 + static_cast<uint64_t>(rows[i]) * cp2_rb, cp2_rb);
             }
         }
+        uint64_t hits = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i + kCp2AheadL1 < n && rows[i + kCp2AheadL1] < n_rows) {
+                prefetch_row_lines(cp2 + static_cast<uint64_t>(rows[i + kCp2AheadL1]) * cp2_rb, cp2_rb);
+            }
+            if (i + kCp2AheadL2 < n && rows[i + kCp2AheadL2] < n_rows) {
+                prefetch_row_lines_l2(cp2 + static_cast<uint64_t>(rows[i + kCp2AheadL2]) * cp2_rb, cp2_rb);
+            }
+            uint8_t* dst = out_raw + i * rb;
+            if (rows[i] >= n_rows) {
+                std::memset(dst, 0, rb);
+            } else {
+                const uint8_t* src_row = cp2 + static_cast<uint64_t>(rows[i]) * cp2_rb;
+                ple_cp2_dequantize_row(src_row, cp2_dim, reinterpret_cast<float*>(dst));
+                ++hits;
+            }
+        }
+        m.stats.requests += static_cast<uint64_t>(n);
+        m.stats.cache_hits += hits;
         return Ticket{id};
     }
     if (m.ram_table != nullptr) {
@@ -907,6 +1129,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (was_locked) lk.unlock();
         const bool pf = ple_prefetch_overlap_on();
         const size_t lookahead = pf ? ple_prefetch_lookahead() : 0;
+        const size_t lookahead_l2 = lookahead * 2u;
         if (pf) {
             const size_t pre = std::min(n, lookahead);
             for (size_t i = 0; i < pre; ++i) {
@@ -916,8 +1139,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
         uint64_t hits = 0;
         for (size_t i = 0; i < n; ++i) {
-            if (pf && i + lookahead < n && rows[i + lookahead] < n_rows) {
-                prefetch_row_lines(ram + static_cast<uint64_t>(rows[i + lookahead]) * rb, rb);
+            if (pf) {
+                if (i + lookahead < n && rows[i + lookahead] < n_rows) {
+                    prefetch_row_lines(ram + static_cast<uint64_t>(rows[i + lookahead]) * rb, rb);
+                }
+                if (i + lookahead_l2 < n && rows[i + lookahead_l2] < n_rows) {
+                    prefetch_row_lines_l2(ram + static_cast<uint64_t>(rows[i + lookahead_l2]) * rb, rb);
+                }
             }
             uint8_t* dst = out_raw + i * rb;
             if (rows[i] >= n_rows) {
@@ -990,11 +1218,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             ++n_jobs;
         }
     } else {
-        std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
-        std::vector<Job> jobs;
+        auto& by_page = m.scratch_by_page;                // aligned offset -> index in `jobs`
+        auto& jobs = m.scratch_jobs;
+        by_page.clear();
+        jobs.clear();
         const size_t est = std::min<size_t>(n, 4096u);
-        by_page.reserve(est);
-        jobs.reserve(est);
+        if (by_page.bucket_count() < est) by_page.reserve(est);
+        if (jobs.capacity() < est) jobs.reserve(est);
         const uint32_t rb = m.row_bytes;
         for (size_t i = 0; i < n; ++i) {
             uint8_t* dst = out_raw + i * rb;

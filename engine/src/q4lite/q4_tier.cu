@@ -262,9 +262,18 @@ public:
             }
         }
 
-        for (uint32_t k : changed_) {
-            e = cudaMemcpyAsync(d_tab_ + k, h_tab_.data() + k, sizeof(void*), cudaMemcpyHostToDevice, s);
+        // RX 7800 XT (HIP): sort & coalesce contiguous slab-table pointer updates to cut H2D submission overhead
+        if (changed_.size() > 1) {
+            std::sort(changed_.begin(), changed_.end());
+            changed_.erase(std::unique(changed_.begin(), changed_.end()), changed_.end());
+        }
+        for (size_t ci = 0; ci < changed_.size(); ) {
+            const uint32_t k0 = changed_[ci];
+            size_t cj = ci + 1;
+            while (cj < changed_.size() && changed_[cj] == k0 + static_cast<uint32_t>(cj - ci)) ++cj;
+            e = cudaMemcpyAsync(d_tab_ + k0, h_tab_.data() + k0, (cj - ci) * sizeof(void*), cudaMemcpyHostToDevice, s);
             if (e != cudaSuccess) { err = cuda_err(e, "RO SSD tier: slab table update"); return false; }
+            ci = cj;
         }
         return true;
     }
@@ -340,7 +349,6 @@ uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes, bool* integrate
     const bool integ = tier_device_integrated(device);
     if (total_bytes) *total_bytes = tot;
     if (integrated) *integrated = integ;
-#ifdef __linux__
     if (integ) {   // unified memory: the page cache of the model file is reclaimable but cudaMemGetInfo counts it as used
         if (FILE* f = std::fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -355,7 +363,6 @@ uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes, bool* integrate
             }
         }
     }
-#endif
     return fr;
 }
 
@@ -503,13 +510,19 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         h_dev = static_cast<uint8_t*>(dp);
     }
 
-    // ---- read Section 4 in file order through a staging buffer (windows of up to 64 MiB), skipping RO-SSD slabs
+    // ---- read Section 4 in file order through double-buffered pinned staging (2 x 32 MiB) to overlap disk I/O with async PCIe H2D DMA
     const uint64_t base = f.section_offset(4);
     if (vram_bytes || host_bytes) {
+        constexpr size_t kHalfStage = kStage / 2;
         void* st = nullptr;
         e = cudaMallocHost(&st, kStage);
         if (e != cudaSuccess || st == nullptr) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
-        uint8_t* stage = static_cast<uint8_t*>(st);
+        uint8_t* stages[2] = { static_cast<uint8_t*>(st), static_cast<uint8_t*>(st) + kHalfStage };
+        cudaEvent_t ev[2] = { nullptr, nullptr };
+        bool ev_armed[2] = { false, false };
+        cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+        int buf = 0;
         size_t i = 0;
         bool ok = true;
         while (i < n && ok) {
@@ -517,13 +530,19 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             const uint64_t w0 = file_off[by_file[i]];
             size_t j = i;
             uint64_t w1 = w0;
-            while (j < n && tier[by_file[j]] != 2 && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= kStage) {
+            while (j < n && tier[by_file[j]] != 2 && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= kHalfStage) {
                 w1 += experts[by_file[j]].body_bytes;
                 ++j;
             }
             if (j == i) { err = "slab larger than the staging window"; ok = false; break; }
+            if (ev_armed[buf]) {
+                cudaEventSynchronize(ev[buf]);
+                ev_armed[buf] = false;
+            }
+            uint8_t* stage = stages[buf];
             if (!f.reader().read_at(base + w0, stage, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
             // consecutive slabs of the same tier in the window are one contiguous copy
+            bool any_h2d = false;
             size_t a = i;
             while (a < j) {
                 const uint32_t k = by_file[a];
@@ -532,14 +551,24 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                 uint64_t len = experts[k].body_bytes;
                 while (b < j && tier[by_file[b]] == tk) { len += experts[by_file[b]].body_bytes; ++b; }
                 if (tk == 0) {
-                    e = cudaMemcpy(sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), cudaMemcpyHostToDevice);
-                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); ok = false; break; }
+                    e = cudaMemcpyAsync(sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), cudaMemcpyHostToDevice, 0);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpyAsync H2D (experts)"); ok = false; break; }
+                    any_h2d = true;
                 } else {
                     std::memcpy(h_sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len));
                 }
                 a = b;
             }
+            if (any_h2d && ok) {
+                cudaEventRecord(ev[buf], 0);
+                ev_armed[buf] = true;
+                buf ^= 1;
+            }
             i = j;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (ev_armed[b]) cudaEventSynchronize(ev[b]);
+            if (ev[b]) cudaEventDestroy(ev[b]);
         }
         cudaFreeHost(st);
         if (!ok) return false;
@@ -583,9 +612,4 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 
 }  // namespace strata::q4lite
 
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-// the HIP shim routes cudaMemGetInfo through the main engine's WDDM-budget helper (src/core/device.cu); this standalone engine uses the runtime's own numbers (as src/ling32 does)
-namespace strata::hip_compat {
-hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) { return hipMemGetInfo(free_bytes, total_bytes); }
-}  // namespace strata::hip_compat
-#endif
+

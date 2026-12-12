@@ -571,18 +571,27 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
     for backend, command in probes:
         if vendors_here and vendor_of[backend] not in vendors_here:
             continue                                  # the adapters list no card of this make: a tool that answers is a leftover
-        tool = nvidia_smi_path() if command[0] == "nvidia-smi" else shutil.which(command[0])
+        if command[0] == "nvidia-smi":
+            tool = nvidia_smi_path()
+        elif command[0] == "rocminfo":
+            tool = rocminfo_path()
+        else:
+            tool = shutil.which(command[0])
         if not tool:
             continue
-        try:
-            done = subprocess.run([tool, *command[1:]], capture_output=True, timeout=8, text=True, errors="replace",
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if done.returncode == 0 and (done.stdout or "").strip():
-            if backend == "hip" and "gfx" not in done.stdout:
-                continue
-            if backend == "sycl" and "level_zero" not in done.stdout.lower() and "gpu" not in done.stdout.lower():
+        rc, stdout_text = _run_probe([tool, *command[1:]], timeout=8)
+        if rc == 0 and stdout_text.strip():
+            if backend == "hip":
+                gfx_tokens = sorted(set(re.findall(r"\bgfx[0-9a-f]{3,4}\b", stdout_text, re.I)))
+                if not gfx_tokens:
+                    continue
+                if os.name != "nt":
+                    discrete_gfx = [g for g in gfx_tokens if _gfx_base(g) not in HIP_IGPU_ARCHS]
+                    if not discrete_gfx:
+                        drm_makes = _drm_vendor_makes()
+                        if drm_makes - {"hip"}:
+                            continue
+            if backend == "sycl" and "level_zero" not in stdout_text.lower() and "gpu" not in stdout_text.lower():
                 continue
             return backend, command[0]
     found = _drm_vendor_backend() if os.name != "nt" else _windows_vendor_backend()
@@ -621,15 +630,25 @@ def gpu_makes_present() -> set[str]:
 
 def _drm_vendor_makes(root: str = "/sys/class/drm") -> set[str]:
     vendors = set()
+    amd_discrete = False
+    amd_any = False
     try:
         for card in sorted(Path(root).glob("card[0-9]*")):
             if "-" not in card.name:
                 try:
-                    vendors.add((card / "device" / "vendor").read_text().strip().lower())
+                    vendor = (card / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
                 except OSError:
                     continue
+                if vendor == "0x1002":
+                    amd_any = True
+                    if _own_vram(card) is not False:
+                        amd_discrete = True
+                else:
+                    vendors.add(vendor)
     except OSError:
         return set()
+    if amd_discrete or (amd_any and not (vendors & {"0x10de", "0x8086"})):
+        vendors.add("0x1002")
     return {backend for vendor, backend in (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl")) if vendor in vendors}
 
 
@@ -942,15 +961,13 @@ def hip_archs_from_pci(drm_root: str = "/sys/class/drm", lspci: bool = True) -> 
     if not ids and lspci and os.name != "nt":
         tool = shutil.which("lspci")
         if tool:
-            try:
-                done = subprocess.run([tool, "-nn"], capture_output=True, text=True, errors="replace", timeout=10)
-                for line in (done.stdout or "").splitlines():
+            rc, out = _run_probe([tool, "-nn"], timeout=10)
+            if rc == 0 and out:
+                for line in out.splitlines():
                     if re.search(r"VGA|Display|3D", line):
                         found = re.search(r"\[1002:([0-9a-f]{4})\]", line, re.I)
                         if found:
                             ids.append(int(found.group(1), 16))
-            except (OSError, subprocess.SubprocessError):
-                pass
     discrete = sorted({WIN_AMD_DEVICE_ARCH[i] for i in ids if i in WIN_AMD_DEVICE_ARCH})
     if discrete:
         return discrete
@@ -986,6 +1003,97 @@ def _driver_store_smi(base: str | None = None) -> str | None:
     return found[0] if found else None
 
 
+def rocm_path(environ=None) -> str | None:
+    """Locate the ROCm installation root on Linux ($ROCM_PATH, /opt/rocm, /opt/rocm-10.2*, /opt/rocm-*)."""
+    if os.name == "nt":
+        return None
+    env = os.environ if environ is None else environ
+    candidates: list[Path] = []
+    env_rocm = (env.get("ROCM_PATH") or "").strip()
+    if env_rocm:
+        candidates.append(Path(env_rocm))
+    candidates.append(Path("/opt/rocm"))
+    try:
+        versioned = sorted(Path("/opt").glob("rocm-*"), reverse=True)
+        candidates.extend(versioned)
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_dir() and ((cand / "bin" / "rocminfo").is_file() or (cand / "lib").is_dir()):
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def rocminfo_path(environ=None) -> str | None:
+    """rocminfo on PATH, else under $ROCM_PATH/bin or /opt/rocm/bin (Ubuntu 24.04 + ROCm 10.2)."""
+    if os.name == "nt":
+        return None
+    env = os.environ if environ is None else environ
+    base = (env.get("ROCM_PATH") or "").strip()
+    if base:
+        cand = Path(base) / "bin" / "rocminfo"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    tool = shutil.which("rocminfo")
+    if tool:
+        return tool
+    root = rocm_path(env)
+    if root:
+        cand = Path(root) / "bin" / "rocminfo"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _run_probe(cmd: list[str], timeout: float = 8.0, max_bytes: int = 4 << 20) -> tuple[int, str]:
+    """Run a short-lived probe subprocess with bounded UTF-8 capture and process-group cleanup on timeout."""
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except OSError:
+        return -1, ""
+    try:
+        out_bytes, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            import signal
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return -1, ""
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    if out_bytes is None:
+        return proc.returncode, ""
+    if len(out_bytes) > max_bytes:
+        out_bytes = out_bytes[:max_bytes]
+    return proc.returncode, out_bytes.decode("utf-8", errors="replace")
+
+
 def nvidia_smi_path() -> str | None:
     """nvidia-smi on PATH, else (Windows only) the one in the driver store of a GPU-PV guest; None when there is none."""
     tool = shutil.which("nvidia-smi")
@@ -998,12 +1106,8 @@ def _smi_query_now(field_name: str) -> list[str]:
     tool = nvidia_smi_path()
     if not tool:
         return []
-    try:
-        done = subprocess.run([tool, f"--query-gpu={field_name}", "--format=csv,noheader"], capture_output=True,
-                              timeout=8, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return [line.strip() for line in (done.stdout or "").splitlines() if line.strip()] if done.returncode == 0 and done.stdout else []
+    rc, out = _run_probe([tool, f"--query-gpu={field_name}", "--format=csv,noheader"], timeout=8)
+    return [line.strip() for line in out.splitlines() if line.strip()] if rc == 0 and out else []
 
 
 def nvidia_driver_version() -> str | None:
@@ -1229,8 +1333,9 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     hip_here = hip_archs_present() if wanted == "hip" else []
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
-    hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_cards = hip_cards_present() if wanted == "hip" else []
+    hip_main = hip_main_arch(hip_cards) if wanted == "hip" else ""
+    hip_here_base = set(hip_counted(hip_here, main=hip_main))            # the discrete cards; the iGPU only when it is the only one or explicitly selected (#6650)
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"

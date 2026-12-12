@@ -62,6 +62,28 @@ bool exceeds_host_pin_safety_cap(uint64_t requested_bytes, std::string& reason) 
     return false;
 }
 
+#if !defined(_WIN32)
+inline uintptr_t page_size_bytes() noexcept {
+    static const uintptr_t pg = [] {
+        const long ps = sysconf(_SC_PAGE_SIZE);
+        return ps > 0 ? static_cast<uintptr_t>(ps) : static_cast<uintptr_t>(4096u);
+    }();
+    return pg;
+}
+
+// Page-aligns [p, p + bytes) for Linux KFD/ROCm pinned memory alignment and optionally hints MADV_HUGEPAGE.
+inline void align_region_for_kfd(void* p, uint64_t bytes, void*& aligned_p, size_t& aligned_len) noexcept {
+    const uintptr_t pg = page_size_bytes();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t a_start = start & ~(pg - 1u);
+    const uintptr_t delta = start - a_start;
+    const uint64_t raw_len = bytes + delta;
+    const uint64_t a_len = (raw_len + pg - 1u) & ~(static_cast<uint64_t>(pg) - 1u);
+    aligned_p = reinterpret_cast<void*>(a_start);
+    aligned_len = static_cast<size_t>(a_len);
+}
+#endif
+
 }  // namespace
 
 #if defined(_WIN32)
@@ -235,14 +257,22 @@ LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
     if (exceeds_host_pin_safety_cap(bytes, r.note)) return r;
-    if (mlock(p, (size_t) bytes) != 0) {
+    void* aligned_p = nullptr;
+    size_t aligned_len = 0;
+    align_region_for_kfd(p, bytes, aligned_p, aligned_len);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (aligned_len >= (2ull << 20)) {
+        (void) ::madvise(aligned_p, aligned_len, MADV_HUGEPAGE);
+    }
+#endif
+    if (mlock(aligned_p, aligned_len) != 0) {
         const int err = errno;
         r.note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err) + "; raise ulimit -l)";
         return r;
     }
     r.ok = true;
     r.locked_bytes = bytes;
-    r.note = "mlock";
+    r.note = "mlock (KFD/ROCm page-aligned)";
     return r;
 }
 
@@ -261,7 +291,15 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
     if (exceeds_host_pin_safety_cap(total, r.note)) return r;
     for (const auto& g : regions) {
         if (g.first == nullptr || g.second == 0) continue;
-        if (mlock(g.first, (size_t) g.second) != 0) {
+        void* aligned_p = nullptr;
+        size_t aligned_len = 0;
+        align_region_for_kfd(g.first, g.second, aligned_p, aligned_len);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (aligned_len >= (2ull << 20)) {
+            (void) ::madvise(aligned_p, aligned_len, MADV_HUGEPAGE);
+        }
+#endif
+        if (mlock(aligned_p, aligned_len) != 0) {
             const int err = errno;
             r.note = "mlock failed (errno " + std::to_string(err) + ": " + std::strerror(err) + "; raise ulimit -l)";
             r.ok = r.locked_bytes > 0;
@@ -270,12 +308,16 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
         r.locked_bytes += g.second;
     }
     r.ok = r.locked_bytes > 0;
-    r.note = r.ok ? "mlock of " + std::to_string(regions.size()) + " regions" : "nothing to lock";
+    r.note = r.ok ? "mlock of " + std::to_string(regions.size()) + " KFD/ROCm page-aligned regions" : "nothing to lock";
     return r;
 }
 
 void unlock_resident(void* p, uint64_t bytes) {
-    if (p != nullptr && bytes != 0) (void) munlock(p, (size_t) bytes);
+    if (p == nullptr || bytes == 0) return;
+    void* aligned_p = nullptr;
+    size_t aligned_len = 0;
+    align_region_for_kfd(p, bytes, aligned_p, aligned_len);
+    (void) munlock(aligned_p, aligned_len);
 }
 
 bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, std::string& why) {
@@ -305,14 +347,25 @@ void advise_willneed(const void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0 || !read_ahead_enabled()) return;
     const uintptr_t start = (uintptr_t) p;
     if (bytes > (std::numeric_limits<uintptr_t>::max)() - start) return;
-    const long ps = sysconf(_SC_PAGE_SIZE);
-    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = start + (uintptr_t) bytes;
-    for (uintptr_t a = start & ~(pg - 1); a < end; a += kAdviseStep)
+    const uintptr_t pg = page_size_bytes(), end = start + (uintptr_t) bytes;
+    const uintptr_t aligned_start = start & ~(pg - 1u);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr uint64_t kHuge = 2ull << 20;
+    if (bytes >= kHuge && (aligned_start & (kHuge - 1u)) == 0u) {
+        (void) madvise((void*) aligned_start, (size_t) (end - aligned_start), MADV_HUGEPAGE);
+    }
+#endif
+    for (uintptr_t a = aligned_start; a < end; a += kAdviseStep)
         (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || bytes == 0 || !read_ahead_enabled()) return;
+#if defined(__linux__)
+    if (bytes >= (256ull << 10)) {
+        (void) posix_fadvise(fd, (off_t) offset, (off_t) bytes, POSIX_FADV_SEQUENTIAL);
+    }
+#endif
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
 #if defined(__APPLE__)   // macOS: F_RDADVISE is the read-ahead hint
     {

@@ -1,6 +1,6 @@
 // Split from verify.cpp: Verifier::record_window::post, layer/Alesha loops, and head.
     // ---------------------------------------------------------------- post(l, group): experts, combine
-    static const bool fuse_head_gr_env =
+    const bool fuse_head_gr_env =
         strata::core::resolve_fusion_flag("STRATA_FUSE_HEAD_GR", /*fallback_mega_fuse=*/false) ||
         strata::core::resolve_fusion_flag("STRATA_DECODE_HC_WRITE_NORM_FUSE", /*fallback_mega_fuse=*/true);
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
@@ -130,12 +130,12 @@
                 cudaEventRecord(ev_join_, sh_cs_);
                 l2pf_forked = true;
             }
+            const bool fuse_rows = !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else {
-                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
@@ -158,7 +158,7 @@
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
+            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) fuse_rows, (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Wait when either the shared-expert fork or the L2 prefetch fork ran on sh_cs_ (graph capture requires
@@ -263,10 +263,7 @@
             ++step;
         }
         flush_pending();
-        for (int t = 0; t < T; ++t) {
-            cudaMemcpyAsync(alesha_a_prelude_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
-                            Rt(t), r_bytes, cudaMemcpyDeviceToDevice, cs);
-        }
+        cudaMemcpyAsync(alesha_a_prelude_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs);
         // Looped core: layers 10..29 repeated T_passes times
         for (int pass = 0; pass < T_passes; ++pass) {
             if (pass >= 1) {
@@ -303,10 +300,7 @@
                 }
             }
             if (!next_clear) flush_pending();
-            for (int t = 0; t < T; ++t) {
-                cudaMemcpyAsync(alesha_s_prev_ + (size_t) t * strata::loop::alesha_v3::kStateDim,
-                                Rt(t), r_bytes, cudaMemcpyDeviceToDevice, cs);
-            }
+            cudaMemcpyAsync(alesha_s_prev_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs);
         }
         // Coda: layers 30..39
         for (int64_t l = strata::loop::alesha_v3::kCoreEndLayer; l < strata::loop::alesha_v3::kNumLayers; ++l) {
@@ -340,7 +334,7 @@
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump && !lm_head_lora_runtime().ready;
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {

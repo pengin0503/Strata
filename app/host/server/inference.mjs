@@ -65,25 +65,43 @@ function strataUrl() {
  * server because it happens to hold the port is exactly the silent substitution the architecture
  * forbids, so the identity check is required.
  */
+const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    const err = new Error(`Request timed out after ${timeoutMs}ms`);
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function probeStrata(baseUrl) {
   try {
-    const res = await fetch(`${baseUrl.replace(/\/v1$/, '')}/v1/status`, { signal: AbortSignal.timeout(900) });
+    const res = await fetchWithTimeout(`${baseUrl.replace(/\/v1$/, '')}/v1/status`, {}, 900);
     if (!res.ok) return null;
     const status = await res.json().catch(() => null);
     if (!status || typeof status !== 'object') return null;
     if (status.service !== 'strata') return null;
-    const models = await fetch(`${baseUrl}/models`, { signal: AbortSignal.timeout(900) })
-      .then((r) => (r.ok ? r.json() : null))
+    const models = await fetchWithTimeout(`${baseUrl}/models`, {}, 900)
+      .then((r) => (r.ok ? r.json().catch(() => null) : null))
       .catch(() => null);
+    const modelList = Array.isArray(models?.data) ? models.data : [];
     return {
       kind: 'strata',
       name: 'Strata engine',
       baseUrl,
-      models: (models?.data ?? []).map((m) => m.id).filter(Boolean),
+      models: modelList.map((m) => m?.id).filter((id) => typeof id === 'string' && id),
       modelId: status.model ?? null,
       context: status.context?.native ?? null,
       loaded: status.loaded === true,
-      dialects: status.dialects ?? [],
+      dialects: Array.isArray(status.dialects) ? status.dialects : [],
     };
   } catch {
     return null;
@@ -120,10 +138,11 @@ export async function detectBackend({ force = false } = {}) {
 
   for (const c of CANDIDATES) {
     try {
-      const res = await fetch(`${c.url}/models`, { signal: AbortSignal.timeout(700) });
+      const res = await fetchWithTimeout(`${c.url}/models`, {}, 700);
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
-        const models = (data?.data ?? []).map((m) => m?.id).filter((id) => typeof id === 'string' && id);
+        const rawList = Array.isArray(data?.data) ? data.data : [];
+        const models = rawList.map((m) => m?.id).filter((id) => typeof id === 'string' && id);
         if (!chatModelId(models)) continue;   // a server that lists no model has nothing to answer with: not adopted (#5574)
         backend = {
           kind: 'openai-compatible',
@@ -199,10 +218,20 @@ function tokenize(text) {
 }
 
 export function estimateTokens(text) {
-  return Math.max(1, Math.round(text.length / 3.8));
+  const s = typeof text === 'string' ? text : '';
+  return Math.max(1, Math.round(s.length / 3.8));
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) { resolve(); return; }
+  const onAbort = () => { clearTimeout(t); resolve(); };
+  const t = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  t.unref?.();
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
 
 /* -------------------------------------------------------------- the stream --- */
 
@@ -251,14 +280,17 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={} }) {
   const started = Date.now();
   engine?.beginReading(0, engine.variantId);
+  const safeHistory = Array.isArray(history) ? history : [];
+  const safeImages = Array.isArray(images) ? images : [];
   const messages = [
     ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-    ...history.filter((m) => m && ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content })),
-    { role: 'user', content:images.length?[{type:'text',text:message},...images.map(i=>({type:'image_url',image_url:{url:i.url}}))]:message },
+    ...safeHistory.filter((m) => m && ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content })),
+    { role: 'user', content:safeImages.length?[{type:'text',text:message},...safeImages.map(i=>({type:'image_url',image_url:{url:i?.url}}))]:message },
   ];
 
-  const defaults = getStore().expert ?? {};
-  const sampling = { temperature: defaults['sample.temp'] ?? 0.6, top_p: defaults['sample.topP'] ?? 0.95, top_k: defaults['sample.topK'] ?? 40, repeat_penalty: defaults['sample.repeat'] ?? 1.05, seed: defaults['sample.seed'] ?? -1, experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number(defaults['sample.maxTokens']) > 0 ? {max_tokens: Number(defaults['sample.maxTokens'])} : {}) };
+  const defaults = getStore()?.expert ?? {};
+  const maxTok = Number(defaults['sample.maxTokens']);
+  const sampling = { temperature: defaults['sample.temp'] ?? 0.6, top_p: defaults['sample.topP'] ?? 0.95, top_k: defaults['sample.topK'] ?? 40, repeat_penalty: defaults['sample.repeat'] ?? 1.05, seed: defaults['sample.seed'] ?? -1, experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number.isFinite(maxTok) && maxTok > 0 ? {max_tokens: maxTok} : {}) };
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },
@@ -298,13 +330,16 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   const liveStats=()=>{if(supervised||firstTokenAt===null)return;const now=Date.now();if(now-lastStats<400)return;const seconds=(now-firstTokenAt)/1000;if(seconds<.5)return;lastStats=now;
    const tokens=chars/Math.max(1,chunks)<8?chunks:Math.ceil(chars/4);onFrame({type:'stats',tokensOut:tokens,tps:Number((tokens/seconds).toFixed(1)),source:'stream'});};
 
+  let metricsInFlight = false;
   const metricsTicker = supervised
     ? setInterval(() => {
+        if (metricsInFlight || !streaming) return;
+        metricsInFlight = true;
         void supervisor.pollMetrics().then((m) => {
-          if (streaming && m.source === 'engine' && m.outputTps > 0) {
+          if (streaming && m?.source === 'engine' && Number.isFinite(m.outputTps) && m.outputTps > 0) {
             onFrame({ type: 'stats', tokensOut: out, tps: m.outputTps, promptTps: m.promptTps, source: 'engine' });
           }
-        }).catch(() => {});
+        }).catch(() => {}).finally(() => { metricsInFlight = false; });
       }, 900)
     : null;
   metricsTicker?.unref?.();
@@ -315,6 +350,9 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
       const { done, value } = await reader.read();
       if (done) streamDone = true;
       buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw new Error('Engine SSE stream exceeded maximum line buffer size.');
+      }
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
 
@@ -345,14 +383,14 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
         if (!delta) continue;
 
         // Qwen3-style thinking models stream reasoning separately.
-        if (delta.reasoning_content) {
+        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
           if (firstTokenAt === null) engine?.beginThinking();
           if (firstTokenAt === null) firstTokenAt = Date.now();
           chunks++; chars+=delta.reasoning_content.length;
           onFrame({ type: 'reasoning', text: delta.reasoning_content });
           liveStats();
         }
-        if (delta.content) {
+        if (typeof delta.content === 'string' && delta.content) {
           if (!writing) { engine?.beginGenerating(); writing = true; }
           if (firstTokenAt === null) firstTokenAt = Date.now();
           chunks++; chars+=delta.content.length;
@@ -515,10 +553,10 @@ async function demoCompletion({ message, modelLabel, onFrame, signal, engine, ca
   for (let done = 0; done <= promptTokens; done += step) {
     signal?.throwIfAborted();
     engine?.progressReading(Math.min(done, promptTokens));
-    await sleep(CHUNK_MS * 2);
+    await sleep(CHUNK_MS * 2, signal);
   }
   engine?.progressReading(promptTokens);
-  await sleep(220);
+  await sleep(220, signal);
   signal?.throwIfAborted();
 
   engine?.beginGenerating();
@@ -534,7 +572,7 @@ async function demoCompletion({ message, modelLabel, onFrame, signal, engine, ca
       const seconds = Math.max(0.001, (Date.now() - started) / 1000);
       onFrame({ type: 'stats', tokensOut: emitted, tps: Number((emitted / seconds).toFixed(1)) });
     }
-    await sleep(CHUNK_MS);
+    await sleep(CHUNK_MS, signal);
   }
 
   const durationMs = Date.now() - started;

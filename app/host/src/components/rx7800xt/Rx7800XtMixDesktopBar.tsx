@@ -109,7 +109,27 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   onClearRememberedModel,
   onApplyConfig,
 }) => {
-  const savedPrefs = useMemo(() => loadDesktopMixUiPrefs(), []);
+  const savedPrefs = useMemo(() => {
+    try { return loadDesktopMixUiPrefs(); }
+    catch {
+      return {
+        alwaysShowMixBar: false,
+        presetId: "chat" as DesktopMixPresetId,
+        thinkBudget: undefined,
+        temperature: undefined,
+        kvFormat: "auto" as DesktopKvRequest,
+        track14: {
+          enableLosslessSampler: false,
+          enableCompositeDrafter: false,
+          enableQualityGuards: false,
+          enableJsonGrammarMask: false,
+          enableServeSession: false,
+          enableYarnLeansparse: false,
+          yarnTargetCtx: null,
+        },
+      };
+    }
+  }, []);
   const [presetId, setPresetId] = useState<DesktopMixPresetId>(
     initialPreset ?? savedPrefs.presetId
   );
@@ -120,9 +140,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(
     savedPrefs.alwaysShowMixBar
   );
-  const [rememberedModel, setRememberedModel] = useState<RememberedModelRecord | null>(() =>
-    loadLastLoadedModel()
-  );
+  const [rememberedModel, setRememberedModel] = useState<RememberedModelRecord | null>(() => {
+    try { return loadLastLoadedModel(); } catch { return null; }
+  });
 
   const alwaysShow = controlledAlwaysShow ?? internalAlwaysShow;
 
@@ -140,18 +160,20 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   );
 
   useEffect(() => {
-    saveDesktopMixUiPrefs({
-      alwaysShowMixBar: alwaysShow,
-      presetId,
-      thinkBudget,
-      temperature,
-      kvFormat,
-      track14,
-    });
+    try {
+      saveDesktopMixUiPrefs({
+        alwaysShowMixBar: alwaysShow,
+        presetId,
+        thinkBudget,
+        temperature,
+        kvFormat,
+        track14,
+      });
+    } catch { /* restricted WebKitGTK storage */ }
   }, [alwaysShow, presetId, thinkBudget, temperature, kvFormat, track14]);
 
   useEffect(() => {
-    setRememberedModel(loadLastLoadedModel());
+    try { setRememberedModel(loadLastLoadedModel()); } catch { setRememberedModel(null); }
   }, [currentModelPath, isOpen, rememberedModelRev]);
 
   const onApplyConfigRef = useRef(onApplyConfig);
@@ -183,10 +205,16 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   };
 
   const handleForgetModel = () => {
-    clearLastLoadedModel();
+    try { clearLastLoadedModel(); } catch { /* restricted WebKitGTK storage */ }
     setRememberedModel(null);
     onClearRememberedModel?.();
   };
+
+  const safeThinkBudget = Number.isFinite(config.thinkBudget) ? config.thinkBudget : 1024;
+  const safeTemperature = Number.isFinite(config.temperature) ? config.temperature : DESKTOP_TEMPERATURE_SLIDER.min;
+  const safePeakMib = Number.isFinite(config.budget.estimatedPeakMib) ? config.budget.estimatedPeakMib : 0;
+  const safeCeilingMib = Number.isFinite(config.budget.safeCeilingMib) ? config.budget.safeCeilingMib : 0;
+  const safeCapMib = Number.isFinite(config.budget.safeCapMib) ? config.budget.safeCapMib : 0;
 
   const isRememberedCurrentlyLoaded =
     Boolean(rememberedModel) &&
@@ -300,16 +328,17 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             min={0}
             max={DESKTOP_THINK_BUDGET_SLIDER.max}
             step={DESKTOP_THINK_BUDGET_SLIDER.step}
-            value={thinkBudget === 0 ? 0 : config.thinkBudget}
+            value={thinkBudget === 0 ? 0 : safeThinkBudget}
             onChange={(e) => {
-              hasUserInteractedRef.current = true;
               const v = Number(e.target.value);
+              if (!Number.isFinite(v)) return;
+              hasUserInteractedRef.current = true;
               setThinkBudget(v <= 0 ? 0 : clampThinkBudget(v));
             }}
             style={{ width: 120 }}
           />
           <span style={{ minWidth: 58, fontVariantNumeric: "tabular-nums" }}>
-            {thinkBudget === 0 ? "上限なし" : `${config.thinkBudget} tok`}
+            {thinkBudget === 0 ? "上限なし" : `${safeThinkBudget} tok`}
           </span>
         </label>
 
@@ -319,7 +348,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-extend-think-step"
             onClick={() => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : config.thinkBudget, "step"));
+              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "step"));
             }}
             style={{
               padding: "3px 8px",
@@ -338,7 +367,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-extend-think-double"
             onClick={() => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : config.thinkBudget, "double"));
+              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "double"));
             }}
             style={{
               padding: "3px 8px",
@@ -363,15 +392,17 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             min={DESKTOP_TEMPERATURE_SLIDER.min}
             max={DESKTOP_TEMPERATURE_SLIDER.max}
             step={DESKTOP_TEMPERATURE_SLIDER.step}
-            value={config.temperature}
+            value={safeTemperature}
             onChange={(e) => {
+              const v = Number(e.target.value);
+              if (!Number.isFinite(v)) return;
               hasUserInteractedRef.current = true;
-              setTemperature(clampTemperature(Number(e.target.value)));
+              setTemperature(clampTemperature(v));
             }}
             style={{ width: 96 }}
           />
           <span style={{ minWidth: 34, fontVariantNumeric: "tabular-nums" }}>
-            {config.temperature.toFixed(2)}
+            {safeTemperature.toFixed(2)}
           </span>
         </label>
       </div>
@@ -407,7 +438,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
 
         <span
           data-testid="rx7800xt-mix-summary-badge"
-          title={`ピーク予測 ${config.budget.estimatedPeakMib} / ${config.budget.safeCeilingMib} MiB (上限 ${config.budget.safeCapMib} MiB, MTP: ${config.mtpMode})${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
+          title={`ピーク予測 ${safePeakMib} / ${safeCeilingMib} MiB (上限 ${safeCapMib} MiB, MTP: ${config.mtpMode})${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
           style={{ opacity: 0.85, marginLeft: "auto" }}
         >
           {thinkBudget === 0
@@ -461,10 +492,12 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 data-testid="rx7800xt-track14-yarn-ctx"
                 value={track14.yarnTargetCtx ?? 524288}
                 onChange={(e) => {
+                  const nextCtx = Number(e.target.value);
+                  if (!Number.isFinite(nextCtx) || nextCtx <= 0) return;
                   hasUserInteractedRef.current = true;
                   setTrack14((prev) => ({
                     ...prev,
-                    yarnTargetCtx: Number(e.target.value) as Track14YarnTargetCtx,
+                    yarnTargetCtx: nextCtx as Track14YarnTargetCtx,
                   }));
                 }}
                 style={{ fontSize: 11, borderRadius: 4, padding: "1px 4px" }}

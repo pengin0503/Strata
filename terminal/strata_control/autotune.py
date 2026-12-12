@@ -143,23 +143,31 @@ class TuneResult:
 
 # --------------------------------------------------------------------------- pure decision rules
 
+def _pos_finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f > 0 else None
+
+
 def metric(run: dict[str, Any] | RunResult, use: str) -> float | None:
     """The number a configuration is judged on (6.1): decode speed for chat; for coding the geometric mean of decode
     speed and long-prompt speed (the 4K prompt when no long one was measured)."""
     get = (lambda k: run.get(k)) if isinstance(run, dict) else (lambda k: getattr(run, k, None))
     if use == "prompt":                       # a prompt-only knob (the chunk size): long-prompt speed, the 4K prompt otherwise
-        p = get("pp_long_tok_s") or get("pp_tok_s")
-        return float(p) if p else None
-    d = get("decode_tok_s")
-    if not d:
+        p = _pos_finite(get("pp_long_tok_s")) or _pos_finite(get("pp_tok_s"))
+        return p
+    d = _pos_finite(get("decode_tok_s"))
+    if d is None:
         return None
-    if get("load_tok_s"):                     # #4821: a tune run with --concurrency judges on all the requests' tokens per second
-        return float(get("load_tok_s"))
+    load_s = _pos_finite(get("load_tok_s"))
+    if load_s is not None:                    # #4821: a tune run with --concurrency judges on all the requests' tokens per second
+        return load_s
     if use == "coding":
-        p = get("pp_long_tok_s") or get("pp_tok_s")
-        if p:
+        p = _pos_finite(get("pp_long_tok_s")) or _pos_finite(get("pp_tok_s"))
+        if p is not None:
             return math.sqrt(d * p)
-    return float(d)
+    return d
 
 
 def median_ratio(ratios: list[float]) -> float | None:
@@ -631,7 +639,8 @@ class Tuner:
 
         # ---- result
         if end_base is not None and end_base.status == "PASS" and drift > 0.03 and winners:
-            gain_guess = statistics.median([metric(c, fu) / metric(b, fu) for b, c in final_pairs]) - 1.0 if final_pairs else 0.0
+            guess_ratios = [mc / mb_ for b, c in final_pairs if (mc := metric(c, fu)) and (mb_ := metric(b, fu))]
+            gain_guess = statistics.median(guess_ratios) - 1.0 if guess_ratios else 0.0
             if gain_guess < 2 * drift:
                 chosen_args, chosen_env, winners, final_pairs = {}, {}, [], []
                 per_request_chosen = {}
@@ -773,7 +782,14 @@ class Tuner:
         if not points:
             return []
         own = tune_knobs._current(self.ctx.base_args, "--spec-min-p")
-        control = ("control", float(own)) if own not in (None, "") and self.ctx.backend != "metal" else None
+        control = None
+        if own not in (None, "") and self.ctx.backend != "metal":
+            try:
+                own_f = float(own)
+                if math.isfinite(own_f):
+                    control = ("control", own_f)
+            except (TypeError, ValueError):
+                control = None
         rounds = 3
         default: dict[int, list[float]] = {}
         vals: dict[tuple[str, Any], dict[int, float]] = {pt: {} for pt in points + ([control] if control else [])}
@@ -783,13 +799,13 @@ class Tuner:
             for item in order:
                 self._check_cancel()
                 if item is None:
-                    d = eng.decode_once(None, 200)
-                    if d:
+                    d = _pos_finite(eng.decode_once(None, 200))
+                    if d is not None:
                         default.setdefault(rnd, []).append(d)
                 else:
                     key = "spec_min_p" if item[0] == "control" else item[0]
-                    d = eng.decode_once({key: item[1]}, 200)
-                    if d:
+                    d = _pos_finite(eng.decode_once({key: item[1]}, 200))
+                    if d is not None:
                         vals[item][rnd] = d
         ref = {i: statistics.mean(v) for i, v in default.items() if v}
         ctl = [vals[control][i] / ref[i] for i in range(rounds) if control and i in vals[control] and i in ref] if control else []
@@ -820,8 +836,8 @@ class Tuner:
                 got: dict[str, list[float]] = {"d": [], "t": []}
                 for who in (("d", "t") if i % 2 == 0 else ("t", "d")):
                     for _ in range(2):
-                        v = eng.decode_once(chosen if who == "t" else None, 200)
-                        if v:
+                        v = _pos_finite(eng.decode_once(chosen if who == "t" else None, 200))
+                        if v is not None:
                             got[who].append(v)
                 if got["d"] and got["t"]:
                     ratios.append(statistics.mean(got["t"]) / statistics.mean(got["d"]))
@@ -895,7 +911,10 @@ def model_gib_of(args: list[str]) -> float:
             for f in group:
                 if str(f) not in seen:
                     seen.add(str(f))
-                    total += f.stat().st_size
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
     return round(total / 1024 ** 3, 1)
 
 
@@ -975,22 +994,24 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
             return out
         out["measured"] = {"decode_tok_s": run.decode_tok_s, "pp4k_tok_s": run.pp_tok_s, "rss_peak_mib": run.rss_peak_mib,
                            "vram_peak_mib": run.vram_used_mib}
-        sd, sp = stored.get("decode_tok_s"), stored.get("pp4k_tok_s")
+        sd, sp = _pos_finite(stored.get("decode_tok_s")), _pos_finite(stored.get("pp4k_tok_s"))
+        run_d, run_p = _pos_finite(run.decode_tok_s), _pos_finite(run.pp_tok_s)
         if "pp_long_tok_s" not in stored:
             # #5324: a preset saved before the long prompt's speed had a key of its own may hold that speed (a 96K prompt) as pp4k: a 4K
             # recheck cannot be compared with it, so its prompt speed is not judged (answers and memory still are); a new tune writes both
             sp = None
         problems: list[str] = []
-        if sd and run.decode_tok_s and run.decode_tok_s < 0.95 * sd:
-            problems.append(f"answers are {100 * (1 - run.decode_tok_s / sd):.0f}% slower than when it was saved")
-        if sp and run.pp_tok_s and run.pp_tok_s < 0.95 * sp:
+        if sd and run_d and run_d < 0.95 * sd:
+            problems.append(f"answers are {100 * (1 - run_d / sd):.0f}% slower than when it was saved")
+        if sp and run_p and run_p < 0.95 * sp:
             again = one(args, env, "Checking prompt speed once more")
-            if again.status == "PASS" and again.pp_tok_s and again.pp_tok_s >= 0.95 * sp:
+            again_p = _pos_finite(again.pp_tok_s)
+            if again.status == "PASS" and again_p and again_p >= 0.95 * sp:
                 out["notes"].append("prompt speed varied between starts; the second start was fine")
             else:
                 problems.append("long prompts are slower than when it was saved")
-        for key, got in (("rss_peak_mib", run.rss_peak_mib), ("vram_peak_mib", run.vram_used_mib)):
-            ref = stored.get(key)
+        for key, got in (("rss_peak_mib", _pos_finite(run.rss_peak_mib)), ("vram_peak_mib", _pos_finite(run.vram_used_mib))):
+            ref = _pos_finite(stored.get(key))
             if ref and got and got > 1.05 * ref:
                 problems.append("it now uses more memory than when it was saved")
                 break

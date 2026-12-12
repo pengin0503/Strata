@@ -107,12 +107,16 @@ export function createStreamCoalescer(opts: StreamCoalescerOptions): StreamCoale
     if (cancelScheduled !== null) return true;
     const raf = getRaf();
     if (typeof raf !== 'function') return false;
+    let fired = false;
     const id = raf(() => {
+      fired = true;
       cancelScheduled = null;
       flushWaiting();
     });
-    const cancelRaf = getCancelRaf();
-    cancelScheduled = () => { if (typeof cancelRaf === 'function') cancelRaf(id); };
+    if (!fired) {
+      const cancelRaf = getCancelRaf();
+      cancelScheduled = () => { if (typeof cancelRaf === 'function') cancelRaf(id); };
+    }
     return true;
   };
 
@@ -235,9 +239,9 @@ export function applyNativeToolFrame(m: ChatMessage, frame: Record<string, unkno
 export function applyStatsFrame(m: ChatMessage, frame: Record<string, unknown>): ChatMessage {
   return {
     ...m,
-    tokens: typeof frame.tokensOut === 'number' ? frame.tokensOut : m.tokens,
-    tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
-    promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,
+    tokens: typeof frame.tokensOut === 'number' && Number.isFinite(frame.tokensOut) ? frame.tokensOut : m.tokens,
+    tps: typeof frame.tps === 'number' && Number.isFinite(frame.tps) ? frame.tps : m.tps,
+    promptTps: typeof frame.promptTps === 'number' && Number.isFinite(frame.promptTps) ? frame.promptTps : m.promptTps,
   };
 }
 
@@ -320,6 +324,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
     const t = toastTimers.get(id);
     if (t) clearTimeout(t);
     toastTimers.delete(id);
+    if (!core.getState().toasts.some((x) => x.id === id && !x.leaving)) return;
     core.set((s) => ({ toasts: s.toasts.map((x) => (x.id === id ? { ...x, leaving: true } : x)) }));
     setTimeout(() => core.set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })), 340);
   }
@@ -405,6 +410,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   function toggleFocus() { setFocus(!core.getState().focus); }
   function setShareTelemetry(on: boolean) { core.set({ shareTelemetry: on }); core.savePrefs(); }
   function setContentFontSize(px: number) {
+    if (!Number.isFinite(px)) return;
     const clamped = Math.min(CONTENT_FS_MAX, Math.max(CONTENT_FS_MIN, Math.round(px)));
     core.set({ contentFontSize: clamped });
     core.savePrefs();
@@ -428,13 +434,13 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   function setDoneSound(doneSound: boolean) { core.set({ doneSound }); core.savePrefs(); }
   function setApprovalNotify(approvalNotify: boolean) { core.set({ approvalNotify }); core.savePrefs(); }
   function setAutoUpdateCheck(autoUpdateCheck: boolean) { core.set({ autoUpdateCheck: autoUpdateCheck === true }); core.savePrefs(); }
-  function markAutoUpdateChecked(at = Date.now()) { core.set({ lastAutoUpdateCheckAt: at }); core.savePrefs(); }
+  function markAutoUpdateChecked(at = Date.now()) { core.set({ lastAutoUpdateCheckAt: Number.isFinite(at) ? at : Date.now() }); core.savePrefs(); }
   function setAutoChatTitle(autoChatTitle: boolean) { core.set({ autoChatTitle: autoChatTitle === true }); core.savePrefs(); }
   function setChatDefaults(patch: Partial<ChatDefaults>) {
     core.set({ chatDefaults: validChatDefaults({ ...core.getState().chatDefaults, ...patch }) });
     core.savePrefs();
   }
-  function setUiScale(uiScale: number) { core.set({ uiScale }); core.savePrefs(); }
+  function setUiScale(uiScale: number) { if (!Number.isFinite(uiScale) || uiScale <= 0) return; core.set({ uiScale }); core.savePrefs(); }
   function setContrast(contrast: 'standard' | 'increased') { core.set({ contrast }); core.savePrefs(); }
 
   function go(route: Route, param?: string) {
@@ -598,15 +604,19 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       }
       closeEvents?.();
       let reconnect = false;
-      closeEvents = onEvent(applyEvent, (status) => {
-        if (status === 'offline') reconnect = true;
-        if (status === 'live' && reconnect) {
-          reconnect = false;
-          void bootstrap().then(() => deps.takeOverTurns());
-          return;
-        }
-        core.set({ connection: status });
-      });
+      closeEvents = onEvent(
+        (ev) => { if (seq === bootstrapSeq) applyEvent(ev); },
+        (status) => {
+          if (seq !== bootstrapSeq) return;
+          if (status === 'offline') reconnect = true;
+          if (status === 'live' && reconnect) {
+            reconnect = false;
+            void bootstrap().then(() => deps.takeOverTurns()).catch(() => {});
+            return;
+          }
+          core.set({ connection: status });
+        },
+      );
       if (typeof window !== 'undefined' && !setup.complete && !setup.dismissed && !window.location.hash.includes('setup')) {
         navigate('setup');
       }
@@ -977,41 +987,47 @@ export function resolveDefaultThinking(state: AppState, sessionId: string): stri
     : 'Medium';
 }
 
+const finNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
 export function applyStartFrame(m: ChatMessage, frame: Record<string, unknown>): ChatMessage {
+  const ctxMax = Number(frame.contextMax);
   return {
     ...m,
     demo: frame.demo === true,
     remoteModel: frame.remoteModel === true,
     requestId: typeof frame.requestId === 'string' ? frame.requestId : m.requestId,
-    model: String(frame.model),
-    contextMax: Number(frame.contextMax),
+    model: typeof frame.model === 'string' ? frame.model : m.model,
+    contextMax: Number.isFinite(ctxMax) && ctxMax > 0 ? ctxMax : m.contextMax,
     skillsUsed: Array.isArray(frame.skills) ? frame.skills.map(String) : [],
   };
 }
 
 export function applyDoneMessageFrame(m: ChatMessage, frame: Record<string, unknown>, started: number): ChatMessage {
+  const rawDur = Number(frame.durationMs);
   return {
     ...m,
     streaming: false,
     drafts: undefined,
-    durationMs: Number(frame.durationMs ?? performance.now() - started),
-    tokens: typeof frame.tokensOut === 'number' ? frame.tokensOut : undefined,
-    ttftMs: typeof frame.ttftMs === 'number' ? frame.ttftMs : undefined,
-    inputTokens: typeof frame.tokensIn === 'number' ? frame.tokensIn : undefined,
-    contextUsed: typeof frame.contextTokens === 'number' ? frame.contextTokens : undefined,
+    durationMs: Number.isFinite(rawDur) && rawDur >= 0 ? rawDur : Math.max(0, performance.now() - started),
+    tokens: finNum(frame.tokensOut),
+    ttftMs: finNum(frame.ttftMs),
+    inputTokens: finNum(frame.tokensIn),
+    contextUsed: finNum(frame.contextTokens),
     usageSource: frame.usageSource === 'reported' || frame.usageSource === 'demo' ? frame.usageSource : 'unavailable',
-    tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
-    promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,
+    tps: finNum(frame.tps) ?? m.tps,
+    promptTps: finNum(frame.promptTps) ?? m.promptTps,
   };
 }
 
 export function applyDoneSessionFrame(sess: Session, frame: Record<string, unknown>): Session {
+  const addIn = finNum(frame.tokensIn) ?? 0;
+  const addOut = finNum(frame.tokensOut) ?? 0;
   return {
     ...sess,
-    tokensIn: sess.tokensIn + Number(frame.tokensIn ?? 0),
-    tokensOut: sess.tokensOut + Number(frame.tokensOut ?? 0),
-    statsAvailable: typeof frame.tokensIn === 'number'
-      && typeof frame.tokensOut === 'number'
+    tokensIn: (Number.isFinite(sess.tokensIn) ? sess.tokensIn : 0) + addIn,
+    tokensOut: (Number.isFinite(sess.tokensOut) ? sess.tokensOut : 0) + addOut,
+    statsAvailable: finNum(frame.tokensIn) !== undefined
+      && finNum(frame.tokensOut) !== undefined
       && sess.messages.filter(m => m.role === 'assistant' && !m.streaming).every(m => typeof m.inputTokens === 'number'),
   };
 }

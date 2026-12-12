@@ -21,10 +21,40 @@ namespace {
 #if STRATA_EXPERT_NIBBLE_BUILT
 namespace nibk = strata::core::nibble;
 
+// WGP-safe LDS-only barrier for gfx1101 (lgkmcnt(0) + s_barrier).
+__device__ __forceinline__ void nib_sync_lds() {
+#if defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__)
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+#else
+    __syncthreads();
+#endif
+}
+
+// Native RDNA3 byte-permute (v_perm_b32) replacing CUDA PTX prmt.b32 for 0..7 nibble selectors.
 __device__ __forceinline__ uint32_t nib_prmt(uint32_t a, uint32_t b, uint32_t sel) {
-    uint32_t r;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));   // the sign-replicate modes too
+    const uint32_t p = (sel & 0x7u)
+                     | (((sel >> 4) & 0x7u) << 8)
+                     | (((sel >> 8) & 0x7u) << 16)
+                     | (((sel >> 12) & 0x7u) << 24);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(b, a, p);
+#else
+    uint32_t r = 0;
+    const uint64_t ab = ((uint64_t) b << 32) | (uint64_t) a;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r |= ((uint32_t) ((ab >> (8 * ((sel >> (4 * i)) & 7u))) & 0xFFu)) << (8 * i);
     return r;
+#endif
+}
+
+// Bit-exact RDNA3 SWAR sign-mask unpacker for IQ3_XXS (replaces CUDA PTX prmt sign-replicate 0xD9C8/0xFBEA).
+__device__ __forceinline__ uint32_t nib_iq3xxs_sign_mask(uint32_t half_w) {
+    const uint32_t t = ((half_w >> 3) & 0x00000001u)
+                     | ((half_w << 1) & 0x00000100u)
+                     | ((half_w << 5) & 0x00010000u)
+                     | ((half_w << 9) & 0x01000000u);
+    return (t << 8) - t;
 }
 
 // One item's code -> the production W (what Split<TG>::load gives for the same GGUF item, byte for byte).
@@ -54,8 +84,8 @@ template<> struct NibLoad<18> {   // IQ3_XXS: magnitude PRMT into {4..62}, sign-
         const uint32_t qw[4] = { q.x, q.y, q.z, q.w };
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
-            const uint32_t w = qw[m], ms = w & 0x77777777u, a = w << 4;
-            const uint32_t m0 = nib_prmt(a, w, 0xD9C8u), m1 = nib_prmt(a, w, 0xFBEAu);
+            const uint32_t w = qw[m], ms = w & 0x77777777u;
+            const uint32_t m0 = nib_iq3xxs_sign_mask(w), m1 = nib_iq3xxs_sign_mask(w >> 16);
             const uint32_t g0 = nib_prmt(T0, T1, ms), g1 = nib_prmt(T0, T1, ms >> 16);
             r.g[2 * m + 0] = (int) ((g0 ^ m0) + (m0 & 0x01010101u));
             r.g[2 * m + 1] = (int) ((g1 ^ m1) + (m1 & 0x01010101u));
@@ -123,12 +153,21 @@ __device__ __forceinline__ void nib_pass_s(block_q8_1* s_x, const uint4* crow, c
     int tok[GRP_NC];
 #pragma unroll
     for (int c = 0; c < GRP_NC; ++c) tok[c] = ent_tok[e + min(c, n - 1)];
-    __syncthreads();
-    for (int i = threadIdx.x; i < n * 80 * 9; i += 256) {   // 80 blocks x 36 B an entry, as 9 words a block
-        const int c = i / 720, rem = i % 720;
-        ((int*) s_x)[c * 720 + rem] = ((const int*) (xq + (size_t) tok[c] * 80))[rem];
+    nib_sync_lds();
+    if (((uintptr_t) xq & 15u) == 0u) {
+        // 80 blocks x 36 B = 2880 B = 180 x int4 per entry (128-bit vectorized staging on gfx1101)
+        int4* s_x4 = reinterpret_cast<int4*>(s_x);
+        for (int i = threadIdx.x; i < n * 180; i += 256) {
+            const int c = i / 180, rem = i % 180;
+            s_x4[c * 180 + rem] = reinterpret_cast<const int4*>(xq + (size_t) tok[c] * 80)[rem];
+        }
+    } else {
+        for (int i = threadIdx.x; i < n * 80 * 9; i += 256) {   // 80 blocks x 36 B an entry, as 9 words a block
+            const int c = i / 720, rem = i % 720;
+            ((int*) s_x)[c * 720 + rem] = ((const int*) (xq + (size_t) tok[c] * 80))[rem];
+        }
     }
-    __syncthreads();
+    nib_sync_lds();
     if (n == 1) {
         const int o[1] = { 0 }; float s[1];
         nib_row_dot_s<TG, 1>(crow, srow, drow, s_x, o, t, s);
@@ -237,7 +276,7 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
     dh[0] = drow[kb]; dh[1] = drow[kb + 4]; dh[2] = drow[kb + 8]; dh[3] = drow[kb + 2]; dh[4] = drow[kb + 6];
     for (int e = e0; e < e1; e += GRP_NC) {
         const int n = min(GRP_NC, e1 - e);
-        __syncthreads();
+        nib_sync_lds();
         for (int i = threadIdx.x; i < n * 80; i += 256) {
             const int c = i >= 240 ? 3 : i >= 160 ? 2 : i >= 80 ? 1 : 0, kk = i - 80 * c;
             const int tok = ent_tok[e + c];
@@ -256,7 +295,7 @@ __device__ __forceinline__ void nib_group_p(NibXQ* s_x, float* s_d, int* s_xs, c
                 s_xs[i] = xs;
             }
         }
-        __syncthreads();
+        nib_sync_lds();
         if (n == 1) {
             float s[1]; nib_row_dot_p<TG, 1>(q, sc, dh, s_x, s_d, s_xs, t, s);
             if (t == 0) dst[(size_t) e * nibk::kNFf + r] = s[0];
@@ -280,7 +319,7 @@ constexpr int kNibXqWords = GRP_NC * 80 * (int) (sizeof(NibXQ) / 4);         // 
 template<int TG, int SKEL>
 inline constexpr int kNibSmemWords = SKEL == nibk::kSkelS ? kNibSWords : kNibXqWords + GRP_NC * 80 + (TG == 21 ? GRP_NC * 80 : 0);
 template<int TG, int SKEL>
-__global__ void __launch_bounds__(256) nib_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 2) nib_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                      const int32_t* __restrict__ grp_start,
                                                      const int32_t* __restrict__ n_groups,
                                                      const int32_t* __restrict__ ent_tok,
@@ -394,7 +433,7 @@ template<> struct NibBlk<21> { using B = block_iq3_s; };
 // decoded with the kernels' own decoders, compared with the load's W (and, for IQ3_S, the P skeleton's u against v);
 // `bad` counts the items that differ or hold a weight outside the code set.
 template<int TG>
-__global__ void __launch_bounds__(256) nib_transcode_kernel(const uint8_t* __restrict__ src, uint64_t raw_bytes,
+__global__ void __launch_bounds__(256, 4) nib_transcode_kernel(const uint8_t* __restrict__ src, uint64_t raw_bytes,
                                                             uint64_t gu_row, uint64_t up_off,
                                                             const unsigned long long* __restrict__ slots, long long n,
                                                             unsigned long long* __restrict__ bad) {
@@ -475,14 +514,14 @@ __device__ __forceinline__ int nib_mag22(uint32_t b) { return b == 8 ? 0 : b == 
 __device__ __forceinline__ int nib_mag18(uint32_t b) { return b == 62 ? 7 : ((b & 7) == 4 && b <= 52) ? (int) (b - 4) >> 3 : -1; }
 __device__ __forceinline__ int nib_mag21(uint32_t b) { return (b & 1) && b <= 15 ? (int) (b - 1) >> 1 : -1; }
 
-__global__ void __launch_bounds__(256) nib_rev_clear_kernel() {
+__global__ void __launch_bounds__(256, 4) nib_rev_clear_kernel() {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < kNibRev22) g_nib_rev22[i] = 0xFFFFFFFFu;
     if (i < kNibRev18) g_nib_rev18[i] = 0xFFFFFFFFu;
     if (i < kNibRev21) g_nib_rev21[i] = 0xFFFFFFFFu;
     if (i == 0) g_nib_rev_bad = 0;
 }
-__global__ void __launch_bounds__(256) nib_rev_fill_kernel() {
+__global__ void __launch_bounds__(256, 4) nib_rev_fill_kernel() {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t* tab = nullptr;
     int key = 0;
@@ -607,7 +646,7 @@ struct NibGgufArgs {
 // then written (gather) or compared (check) as 32-bit words; the rest: the down rows as uint4, and (gather, the last
 // expert) the zeroed tails after gate/up and down.
 template<int TG, bool CHECK>
-__global__ void __launch_bounds__(kNibGgufThreads) nib_gguf_kernel(NibGgufArgs a) {
+__global__ void __launch_bounds__(kNibGgufThreads, 4) nib_gguf_kernel(NibGgufArgs a) {
     constexpr int BB = (int) sizeof(typename NibBlk<TG>::B);
     __shared__ uint32_t s_rows[kNibGgufRows * 1100 / 4];
     const int q = a.first + (int) blockIdx.y;
@@ -621,7 +660,7 @@ __global__ void __launch_bounds__(kNibGgufThreads) nib_gguf_kernel(NibGgufArgs a
             const int rr = u / (int) nibk::kItems, k = u % (int) nibk::kItems;
             nib_gguf_item<TG>(sb + (size_t) rr * a.gu_row + (size_t) (k >> 3) * BB, k & 7, slot, r0 + rr, k);
         }
-        __syncthreads();
+        nib_sync_lds();
         const int nw = (int) (kNibGgufRows * a.gu_row / 4);
         uint32_t* dst = (uint32_t*) (a.gu + (size_t) q * a.gu_stride + (size_t) r0 * a.gu_row);
         for (int i = threadIdx.x; i < nw; i += kNibGgufThreads) {
@@ -656,7 +695,7 @@ __global__ void __launch_bounds__(kNibGgufThreads) nib_gguf_kernel(NibGgufArgs a
 
 // sum_i (w_i ^ i) * kHashMul mod 2^64 over the first `bytes` bytes of each slot (little-endian words, the last one
 // zero-extended): expert_nibble.hpp's hash_host.  A sum, so the blocks' order of adding does not change it.
-__global__ void __launch_bounds__(256) nib_hash_kernel(const unsigned long long* __restrict__ slots, uint64_t bytes,
+__global__ void __launch_bounds__(256, 4) nib_hash_kernel(const unsigned long long* __restrict__ slots, uint64_t bytes,
                                                        unsigned long long* __restrict__ out) {
     const uint8_t* p = (const uint8_t*) slots[blockIdx.y];
     const uint64_t n16 = bytes / 16, nw = (bytes + 3) / 4;
@@ -676,11 +715,11 @@ __global__ void __launch_bounds__(256) nib_hash_kernel(const unsigned long long*
     h = iq_dpp_sum_u64(h);
     __shared__ uint64_t s_h[8];
     if ((threadIdx.x & 31) == 0) s_h[threadIdx.x >> 5] = h;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        uint64_t t = 0;
-        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += s_h[w];
-        atomicAdd(out + blockIdx.y, (unsigned long long) t);
+    nib_sync_lds();
+    if (threadIdx.x < 32) {
+        uint64_t t = (threadIdx.x < (blockDim.x >> 5)) ? s_h[threadIdx.x] : 0ull;
+        t = iq_dpp_sum_u64(t);
+        if (threadIdx.x == 0) atomicAdd(out + blockIdx.y, (unsigned long long) t);
     }
 }
 #endif  // STRATA_EXPERT_NIBBLE_BUILT

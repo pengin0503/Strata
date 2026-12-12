@@ -30,6 +30,7 @@ import argparse
 import importlib.util
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -182,6 +183,38 @@ def ready_pack_dir(target, md) -> "Path | None":
     return Path(target) / "models" / str(repo).replace("/", "--") if repo else None
 
 
+_MAX_HTTP_BYTES = 16 * 1024 * 1024
+_MAX_MCP_LINE_BYTES = 16 * 1024 * 1024
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw):
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _preserve_rocm_env(env: dict) -> dict:
+    """On Linux, preserve $ROCM_PATH/lib and $ROCM_PATH/lib64 in LD_LIBRARY_PATH without duplicating entries."""
+    if WIN or sys.platform == "darwin":
+        return env
+    rocm_root = os.environ.get("ROCM_PATH") or env.get("ROCM_PATH")
+    if not rocm_root and Path("/opt/rocm").is_dir():
+        rocm_root = "/opt/rocm"
+    if not rocm_root:
+        return env
+    extras = [str(Path(rocm_root) / sub) for sub in ("lib", "lib64") if (Path(rocm_root) / sub).is_dir()]
+    if not extras:
+        return env
+    existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
+    for d in extras:
+        if d not in existing:
+            existing.append(d)
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(existing)
+    return env
+
+
 def log(msg: str) -> None:
     """Diagnostics go to stderr: stdout carries only the protocol."""
     try:
@@ -218,7 +251,7 @@ def proc_identity(pid) -> str | None:
     stat = Path(f"/proc/{pid}/stat")
     if _has_proc():
         try:
-            fields = stat.read_text().rsplit(")", 1)[1].split()
+            fields = stat.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
         except (OSError, IndexError):
             return None
         if fields[0] in ("Z", "X"):                     # a zombie has ended
@@ -241,7 +274,7 @@ def _has_proc() -> bool:
 def _ps_state(pid: int) -> str | None:
     """The process state letter(s) ps reports for the process ("S", "R+", "Z" ...), "" when no such process runs, None when ps cannot be asked."""
     try:
-        done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
     out = done.stdout.strip()
@@ -352,15 +385,25 @@ def proc_kill_tree(pid, ident) -> bool:
                            creationflags=CREATE_NO_WINDOW)
         kill_snapshot(tree)
         return r.returncode == 0 or not proc_alive(pid, ident)
-    try:
-        os.killpg(int(pid), signal.SIGKILL)             # started as a session leader: its group is its own
-        return True
-    except OSError:
+    pgid = int(pid)
+    sent = False
+    for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
         try:
-            os.kill(int(pid), signal.SIGKILL)
-            return True
+            os.killpg(pgid, sig)                        # started as a session leader: its group is its own
+            sent = True
         except OSError:
-            return False
+            try:
+                os.kill(pgid, sig)
+                sent = True
+            except OSError:
+                return sent or not proc_alive(pid, ident)
+        if grace > 0:
+            end = time.time() + grace
+            while time.time() < end:
+                if not proc_alive(pid, ident):
+                    return True
+                time.sleep(0.1)
+    return sent
 
 
 def end_group_leftovers(pgid) -> None:
@@ -411,7 +454,7 @@ def spawn_detached(cmd: list, cwd: Path, log_path: Path, env: dict | None = None
 def run_quiet(cmd, timeout=30) -> str:
     """A command's stdout ('' when it is missing or fails), without a console window flashing up on Windows."""
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
                               creationflags=CREATE_NO_WINDOW if WIN else 0).stdout or ""
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
@@ -461,14 +504,17 @@ def http_json(url: str, method="GET", body=None, api_key=None, timeout=3.0):
         req.add_header("Authorization", f"Bearer {api_key}")
     try:
         with _OPENER.open(req, timeout=timeout) as r:
-            raw = r.read()
+            raw = r.read(_MAX_HTTP_BYTES)
             status = r.status
     except urllib.error.HTTPError as e:
-        raw, status = e.read(), e.code
+        try:
+            raw, status = e.read(_MAX_HTTP_BYTES), e.code
+        finally:
+            e.close()
     except (OSError, ValueError):
         return 0, None
     try:
-        return status, json.loads(raw or b"null")
+        return status, _json_loads(raw or b"null")
     except ValueError:
         return status, None
 
@@ -738,7 +784,8 @@ class Strata:
         try:
             from strata_control import inkling_family
             cfg = next((c for c in self.configs() if c.stem == f"strata-{tag}"), None)
-            args = [str(a) for a in (json.loads(cfg.read_text(encoding="utf-8-sig")).get("args") or [])] if cfg is not None else []
+            raw_cfg = _json_loads(cfg.read_text(encoding="utf-8-sig", errors="replace")) if cfg is not None else {}
+            args = [str(a) for a in (raw_cfg.get("args") or [])] if isinstance(raw_cfg, dict) else []
             arg = lambda k: args[args.index(k) + 1] if k in args[:-1] else None      # noqa: E731
             return inkling_family.has_newer_file(model, arg("--native"), arg("--vision"))
         except Exception:                                # noqa: BLE001 - the list never fails on this
@@ -807,7 +854,7 @@ class Strata:
 
     def data_dir(self) -> Path:
         try:
-            s = json.loads(self.settings_path().read_text(encoding="utf-8"))
+            s = _json_loads(self.settings_path().read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             s = {}
         d = s.get("data_dir") if isinstance(s, dict) else None
@@ -904,7 +951,7 @@ class Strata:
 
     def state(self, name: str) -> dict:
         try:
-            d = json.loads((self.state_dir / f"{name}.json").read_text(encoding="utf-8"))
+            d = _json_loads((self.state_dir / f"{name}.json").read_text(encoding="utf-8", errors="replace"))
             return d if isinstance(d, dict) else {}
         except (OSError, ValueError):
             return {}
@@ -930,7 +977,7 @@ class Strata:
     @staticmethod
     def read_config(path: Path) -> dict:
         try:
-            cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+            cfg = _json_loads(path.read_text(encoding="utf-8-sig", errors="replace"))
             return cfg if isinstance(cfg, dict) else {}
         except (OSError, ValueError):
             return {}
@@ -1180,7 +1227,9 @@ class Strata:
     def engine_info(self) -> dict:
         for d in ("engine",):
             try:
-                meta = json.loads((self.root / d / "BUILD.json").read_text())
+                meta = _json_loads((self.root / d / "BUILD.json").read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(meta, dict):
+                    continue
                 return {"folder": d, "version": meta.get("version"), "source": meta.get("source"),
                         "backend": meta.get("backend")}
             except (OSError, ValueError):
@@ -1284,7 +1333,7 @@ class Strata:
               "machine": platform.machine(), "python": platform.python_version()}
         if not WIN and Path("/proc/version").exists():
             try:
-                hw["wsl"] = "microsoft" in Path("/proc/version").read_text().lower()
+                hw["wsl"] = "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
             except OSError:
                 pass
         try:
@@ -2222,10 +2271,11 @@ def own_ram_gb() -> float:
         ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
         return m.tp / 2**30
     try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemTotal"):
-                return int(line.split()[1]) * 1024 / 2**30
-    except OSError:
+        with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("MemTotal"):
+                    return int(line.split()[1]) * 1024 / 2**30
+    except (OSError, ValueError, IndexError):
         pass
     return 0.0
 
@@ -2347,7 +2397,7 @@ def kfd_gpus(sysfs: str = "/sys") -> list:
         return out
     for node in nodes:
         try:
-            props = dict(line.partition(" ")[::2] for line in (node / "properties").read_text().splitlines())
+            props = dict(line.partition(" ")[::2] for line in (node / "properties").read_text(encoding="utf-8", errors="replace").splitlines())
             ver, simd = int(props.get("gfx_target_version") or 0), int(props.get("simd_count") or 0)
         except (OSError, ValueError):
             continue
@@ -2356,11 +2406,11 @@ def kfd_gpus(sysfs: str = "/sys") -> list:
         arch = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
         dev = Path(sysfs) / f"class/drm/renderD{props.get('drm_render_minor', '').strip()}/device"
         try:
-            vram = int((dev / "mem_info_vram_total").read_text()) / 2 ** 30
+            vram = int((dev / "mem_info_vram_total").read_text(encoding="utf-8", errors="replace").strip()) / 2 ** 30
         except (OSError, ValueError):
             vram = 0.0
         try:
-            name = (dev / "product_name").read_text().strip() or f"AMD Radeon ({arch})"
+            name = (dev / "product_name").read_text(encoding="utf-8", errors="replace").strip() or f"AMD Radeon ({arch})"
         except OSError:
             name = f"AMD Radeon ({arch})"
         ok = arch in KFD_SUPPORTED
@@ -2372,8 +2422,10 @@ def kfd_gpus(sysfs: str = "/sys") -> list:
 def rocm_smi_gpus() -> list:
     s = run_quiet(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"])
     try:
-        d = json.loads(s)
+        d = _json_loads(s)
     except ValueError:
+        return []
+    if not isinstance(d, dict):
         return []
     out = []
     for i, (card, v) in enumerate(sorted(d.items())):
@@ -2641,7 +2693,7 @@ class Tools:
                 p = Path(item["path"])
                 try:
                     if p.is_dir() and not p.is_symlink():
-                        shutil.rmtree(p, onerror=_rmtree_ignore_missing)
+                        shutil.rmtree(p, onexc=_rmtree_ignore_missing) if sys.version_info >= (3, 12) else shutil.rmtree(p, onerror=_rmtree_ignore_missing)
                     else:
                         try:
                             p.unlink(missing_ok=True)
@@ -2720,6 +2772,7 @@ class Tools:
                 proc_kill_tree(j["pid"], j["ident"])
                 kill_snapshot(tree)
                 wait_gone(j["pid"], j["ident"], 15)
+                s.reap()
                 return {"summary": "the install was stopped; calling strata_install again resumes it (downloads "
                                    "continue where they stopped)", "install": s.install_job()}
             if job and job["running"]:
@@ -2946,9 +2999,10 @@ class Tools:
         spec_path = s.state_dir / "install-job.json"
         spec_path.write_text(json.dumps(spec, indent=1), encoding="utf-8")
         s.save_state("install-result", None)
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+        env = _preserve_rocm_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
         p = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--install-job", str(spec_path)],
                            s.root, log_path, env)
+        s.reap()
         s.children.append(p)
         time.sleep(0.2)
         ident = proc_identity(p.pid)
@@ -3009,12 +3063,13 @@ class Tools:
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(f"\n===== strata-mcp: start {desc['model']} on port {port} at "
                         f"{time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
-            env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+            env = _preserve_rocm_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
             try:
                 os.utime(cfg_path)                      # the most recently used model, as setup's start marks it
             except OSError:
                 pass
             p = spawn_detached(cmd, s.root, log_path, env)
+            s.reap()
             s.children.append(p)
             time.sleep(0.1)
             ident = proc_identity(p.pid)
@@ -3030,6 +3085,11 @@ class Tools:
             if p.poll() is not None or not proc_alive(p.pid, ident):
                 tail = read_tail(log_path, 15)
                 end_group_leftovers(p.pid)
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.SubprocessError:
+                    pass
+                s.reap()
                 s.save_state("server", None)
                 raise ToolError(f"Strata stopped while starting (exit code {p.poll()}). Its last output:\n"
                                 + "\n".join(tail))
@@ -3145,14 +3205,19 @@ class Tools:
         if st != 200 or not isinstance(r, dict):
             msg = (r or {}).get("error", {}).get("message") if isinstance(r, dict) else None
             raise ToolError(f"the request failed (HTTP {st}): {msg or 'no answer'}")
-        usage, tm = r.get("usage") or {}, r.get("timings") or {}
+        usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+        tm = r.get("timings") if isinstance(r.get("timings"), dict) else {}
+        choices = r.get("choices") if isinstance(r.get("choices"), list) else []
+        first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         n = usage.get("completion_tokens") or tm.get("predicted_n") or 0
+        pred_s = tm.get("predicted_per_second")
+        prompt_s = tm.get("prompt_per_second")
         out = {"model": r.get("model"), "port": p, "prompt_tokens": usage.get("prompt_tokens"),
                "output_tokens": n, "wall_s": round(wall, 2),
-               "output_tok_s": round(tm["predicted_per_second"], 1) if tm.get("predicted_per_second") else None,
-               "prompt_tok_s": round(tm["prompt_per_second"], 1) if tm.get("prompt_per_second") else None,
-               "wall_tok_s": round(n / wall, 1) if wall > 0 and n else None,
-               "finish_reason": ((r.get("choices") or [{}])[0]).get("finish_reason"),
+               "output_tok_s": round(pred_s, 1) if isinstance(pred_s, (int, float)) and not isinstance(pred_s, bool) and math.isfinite(pred_s) and pred_s > 0 else None,
+               "prompt_tok_s": round(prompt_s, 1) if isinstance(prompt_s, (int, float)) and not isinstance(prompt_s, bool) and math.isfinite(prompt_s) and prompt_s > 0 else None,
+               "wall_tok_s": round(n / wall, 1) if wall > 0 and isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 else None,
+               "finish_reason": first_choice.get("finish_reason"),
                "settings": f"greedy (temperature 0), thinking off, max_tokens {max_tokens}, a fixed story prompt"}
         speed = out["output_tok_s"] or out["wall_tok_s"]
         out["summary"] = (f"{n} tokens at {speed} tokens/s" + (f" (prompt {out['prompt_tok_s']} tokens/s)"
@@ -3289,11 +3354,14 @@ class McpServer:
         while pings and status calls are still answered)."""
         threads = []
         for raw in inp:
+            if len(raw) > _MAX_MCP_LINE_BYTES:
+                self.send(self.error(None, -32600, "request too large"))
+                continue
             line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
             if not line:
                 continue
             try:
-                msg = json.loads(line)
+                msg = _json_loads(line)
             except ValueError:
                 self.send(self.error(None, -32700, "parse error"))
                 continue
@@ -3326,13 +3394,16 @@ class McpServer:
 def install_job(spec_path: str) -> int:
     """The background half of strata_install (this file started again with --install-job): make .venv like
     START-HERE.bat / setup.sh do when it is missing, run setup, record its exit code."""
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    spec = _json_loads(Path(spec_path).read_text(encoding="utf-8", errors="replace"))
+    if not isinstance(spec, dict):
+        raise ValueError("install spec must be a JSON object")
     root = Path(spec["root"])
     result = Path(spec["result"])
 
     def record(**kw):
         try:
-            old = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
+            loaded = _json_loads(result.read_text(encoding="utf-8", errors="replace")) if result.exists() else {}
+            old = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
             old = {}
         tmp = result.with_suffix(".tmp")
@@ -3344,12 +3415,12 @@ def install_job(spec_path: str) -> int:
     try:
         if spec.get("create_venv"):
             venv = root / ".venv"
-            if py.exists() and subprocess.run([str(py), "-m", "pip", "--version"], capture_output=True).returncode:
+            if py.exists() and subprocess.run([str(py), "-m", "pip", "--version"], capture_output=True, timeout=30).returncode:
                 print("strata-mcp: .venv has no pip (an earlier run stopped half-way): making it again", flush=True)
                 shutil.rmtree(venv, ignore_errors=True)
             if not py.exists():
                 print(f"strata-mcp: creating Strata's Python environment in {venv} ...", flush=True)
-                r = subprocess.run([spec["base_python"], "-m", "venv", str(venv)])
+                r = subprocess.run([spec["base_python"], "-m", "venv", str(venv)], timeout=300)
                 if r.returncode or not py.exists():
                     print("\n  [X]  could not create the Python environment (.venv)", flush=True)
                     print("       Linux: install python3-venv (sudo apt install python3-venv) or run ./setup.sh "
@@ -3358,7 +3429,7 @@ def install_job(spec_path: str) -> int:
                     return 1
         cmd = [str(py), str(src / "setup.py"), *spec["args"]]
         print("strata-mcp: running " + " ".join(cmd), flush=True)
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+        env = _preserve_rocm_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
         if spec.get("control"):                         # the app: the installer's own mode, writing to `root`
             env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(root), PYTHONNOUSERSITE="1")
             for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):

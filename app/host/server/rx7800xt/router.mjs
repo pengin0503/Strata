@@ -85,7 +85,7 @@ async function readJsonBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
   const chunks = [];
   let totalBytes = 0;
   for await (const chunk of req) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    const buf = Buffer.isBuffer(chunk) ? chunk : (typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk));
     totalBytes += buf.length;
     if (totalBytes > maxBytes) {
       const err = new Error('Payload too large');
@@ -279,6 +279,8 @@ export function createRx7800xtRouter({
               t_edge_c: g.edgeTempC ?? snap.t_edge_c ?? null,
               vram_global_used_mib: g.vramUsedMiB ?? snap.vram_global_used_mib ?? null,
               dxgi_budget_mib: snap.vramCapMiB ?? g.vramCapMiB ?? snap.dxgi_budget_mib ?? 15360,
+              gpu_busy_percent: g.gpuBusyPercent ?? snap.gpu_busy_percent ?? null,
+              sclk_mhz: g.sclkMhz ?? snap.sclk_mhz ?? null,
               session_jpy: snap.session_jpy ?? 0,
             },
           };
@@ -448,10 +450,12 @@ export function createRx7800xtRouter({
           };
 
       const maxBudgetMib = String(unified.source).startsWith('linux-') ? 15872 : VRAM_CAP_MIB;
-      const clampedBudgetMib = Math.min(maxBudgetMib, parseOptionalNumber(unified.dxgi_budget_mib, maxBudgetMib));
+      const clampedBudgetMib = Math.max(0, Math.min(maxBudgetMib, parseOptionalNumber(unified.dxgi_budget_mib, maxBudgetMib)));
+      const usedMibNum = Number(unified.vram_global_used_mib);
       const vramCapExceeded = unified.vram_global_used_mib !== null &&
         unified.vram_global_used_mib !== undefined &&
-        Number(unified.vram_global_used_mib) > clampedBudgetMib;
+        Number.isFinite(usedMibNum) &&
+        usedMibNum > clampedBudgetMib;
 
       return sendJson(res, 200, {
         ok: true,
@@ -499,13 +503,22 @@ export function createRx7800xtRouter({
       early.cleanup();
       if (stream.closed) return;
       if (url.searchParams.get('once') === '1') {
-        const snap = await sampleTelemetry();
-        if (!stream.closed) stream.end('telemetry', snap);
+        try {
+          const snap = await sampleTelemetry();
+          if (!stream.closed) stream.end('telemetry', snap);
+        } catch {
+          stream.close('telemetry_error');
+        }
         return;
       }
-      const initialSnap = await sampleTelemetry();
-      if (stream.closed || stream.signal.aborted) return;
-      stream.send('telemetry', initialSnap);
+      try {
+        const initialSnap = await sampleTelemetry();
+        if (stream.closed || stream.signal.aborted) return;
+        stream.send('telemetry', initialSnap);
+      } catch {
+        stream.close('telemetry_error');
+        return;
+      }
       if (stream.closed || stream.signal.aborted) return;
 
       const intervalMs = Math.max(50, Math.min(60_000, parseOptionalNumber(url.searchParams.get('intervalMs'), 1000)));
@@ -518,6 +531,7 @@ export function createRx7800xtRouter({
           const snap = await sampleTelemetry();
           if (!stream.closed) stream.send('telemetry', snap);
         } catch {
+          clearInterval(timer);
           stream.close('telemetry_error');
         } finally {
           inFlight = false;
@@ -525,6 +539,7 @@ export function createRx7800xtRouter({
       }, intervalMs);
       timer.unref?.();
       stream.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+      if (stream.closed || stream.signal.aborted) clearInterval(timer);
       return;
     }
 
@@ -590,9 +605,12 @@ export function createRx7800xtRouter({
         q.get('usedRamGib') ?? q.get('ramUsedGiB'),
         providerSample.usedRamGib ?? providerSample.hostRamHeadroom?.usedRamGib ?? ram.usedGiB,
       );
+      const fallbackFreeRamGib = Number.isFinite(totalRamGib) && Number.isFinite(usedRamGib)
+        ? Number(Math.max(0, totalRamGib - usedRamGib).toFixed(2))
+        : null;
       const freeRamGib = parseOptionalNumber(
         q.get('freeRamGib') ?? q.get('freeRamGiB'),
-        providerSample.freeRamGib ?? providerSample.hostRamHeadroom?.freeRamGib ?? Number(Math.max(0, totalRamGib - usedRamGib).toFixed(2)),
+        providerSample.freeRamGib ?? providerSample.hostRamHeadroom?.freeRamGib ?? fallbackFreeRamGib,
       );
 
       const cacheHasSamples = prefixCacheMetrics && prefixCacheMetrics.requestsProcessed > 0;

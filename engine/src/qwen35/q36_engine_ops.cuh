@@ -8,7 +8,6 @@
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
         }
         CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
-        CK(cudaStreamSynchronize(st));
         pos = 0;
         sess[(size_t) cur].pos = 0;
         set_delta(0);
@@ -108,11 +107,11 @@
         }
         static const bool blas_f32 = std::getenv("STRATA_Q36_BLAS_F32") != nullptr;   // the hipBLAS / cuBLAS SGEMM (A/B)
         if (!blas_f32 && n_in % 4 == 0) {
-            // K split so that about 128 blocks run (the partials summed in a fixed order: deterministic); TM = 4 rows per
-            // thread for the 256-wide router, 1 for the narrow ones (alpha / beta 32, the gate 1)
+            // RX 7800 XT (60 CUs): target 120 blocks (2 blocks/CU) for balanced split-K occupancy; deterministic fixed-order sum
             const int tm = n_out > 64 ? 4 : 1;
             const int gx = (n_out + 63) / 64, gy = (T + 16 * tm - 1) / (16 * tm);
-            const int want = std::max(1, std::min(kSplitK, 128 / std::max(1, gx * gy)));
+            const int gxy = std::max(1, gx * gy);
+            const int want = std::max(1, std::min(kSplitK, (120 + gxy - 1) / gxy));
             const int kz = (n_in / want + 15) / 16 * 16;
             const int splits = (n_in + kz - 1) / kz;
             float* dst = splits > 1 ? sk_part : out;
@@ -151,7 +150,9 @@
     std::map<std::string, long long> v_by;   // mismatches per check
     void verify_cmp(const char* what, const float* a, const float* b, size_t n, const std::string& tag = "") {
         CK(cudaStreamSynchronize(st));
-        std::vector<float> ha(n), hb(n);
+        thread_local std::vector<float> ha, hb;
+        ha.resize(n);
+        hb.resize(n);
         CK(cudaMemcpy(ha.data(), a, n * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hb.data(), b, n * 4, cudaMemcpyDeviceToHost));
         ++v_calls;
@@ -277,19 +278,12 @@
             return false;
         const int nb = a.n_in / 32;
         const dim3 grid((unsigned) (FS / 32));
-        const bool pkd = false;
         const uint8_t* wa = a.d;
         const uint8_t* wb = b.d;
-        const half* da = nullptr;
-        const half* db = nullptr;
-#define Q36_SH(NCV)                                                                                          \
-    case NCV:                                                                                                \
-        if (pkd)                                                                                             \
-            q36k::k_sh_gu<NCV, 2, true><<<grid, 1024, 0, st>>>(wa, da, wb, db, (const q36k::QB*) xq,        \
-                                                               (q36k::QB*) q8, nb, FS);                      \
-        else                                                                                                 \
-            q36k::k_sh_gu<NCV, 2, false><<<grid, 1024, 0, st>>>(wa, nullptr, wb, nullptr, (const q36k::QB*) xq, \
-                                                                (q36k::QB*) q8, nb, FS);                     \
+#define Q36_SH(NCV)                                                                                              \
+    case NCV:                                                                                                    \
+        q36k::k_sh_gu<NCV, 2, false><<<grid, 1024, 0, st>>>(wa, nullptr, wb, nullptr, (const q36k::QB*) xq,      \
+                                                            (q36k::QB*) q8, nb, FS);                             \
         break;
         switch (T) { Q36_SH(1) Q36_SH(2) Q36_SH(3) Q36_SH(4) }
 #undef Q36_SH
@@ -341,8 +335,11 @@
         ++v_calls;
         bool bad = nn != no;
         if (!bad) {
-            std::vector<unsigned long long> a((size_t) nn + 1), b((size_t) nn + 1);
-            std::vector<int32_t> sa((size_t) nn + 1), sb((size_t) nn + 1), da(64), db(64), ta(64), tb(64);
+            thread_local std::vector<unsigned long long> a, b;
+            thread_local std::vector<int32_t> sa, sb, da, db, ta, tb;
+            a.resize((size_t) nn + 1); b.resize((size_t) nn + 1);
+            sa.resize((size_t) nn + 1); sb.resize((size_t) nn + 1);
+            da.resize(64); db.resize(64); ta.resize(64); tb.resize(64);
             CK(cudaMemcpy(a.data(), grp_ptr, (size_t) nn * 8, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(b.data(), o_ptr, (size_t) nn * 8, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(sa.data(), grp_start, ((size_t) nn + 1) * 4, cudaMemcpyDeviceToHost));

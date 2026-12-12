@@ -65,14 +65,17 @@ export function ChatTelemetry({ session }: {
     const hw = monitor?.hardware;
     const nhw = running?.metrics?.hardware;
     const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const finNonNeg = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+    const finPos = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
     const toGb = (b: unknown) => (typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b / 1024 ** 3 : null);
-    const cpuLoad = fin(nhw?.cpu_pct) ?? fin(nhw?.cpu) ?? fin(hw?.cpuLoad);
-    const gpuLoad = fin(nhw?.gpu_util) ?? fin(hw?.gpuLoad);
-    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? fin(hw?.vramUsedGb);
-    const vramTotalGb = toGb(nhw?.gpu_mem_total) || fin(hw?.vramTotalGb) || fin(hardware?.accelerator?.usableVramGb) || 0;
-    const ramUsedGb = toGb(nhw?.ram_used) ?? fin(hw?.ramUsedGb) ?? fin(hardware?.memory?.usedGb);
-    const ramTotalGb = toGb(nhw?.ram_total) || fin(hw?.ramTotalGb) || fin(hardware?.memory?.totalGb) || 0;
+    const cpuLoad = finNonNeg(nhw?.cpu_pct) ?? finNonNeg(nhw?.cpu) ?? finNonNeg(hw?.cpuLoad);
+    const gpuLoad = finNonNeg(nhw?.gpu_util) ?? finNonNeg(hw?.gpuLoad);
+    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? finNonNeg(hw?.vramUsedGb);
+    const vramTotalGb = finPos(toGb(nhw?.gpu_mem_total)) ?? finPos(hw?.vramTotalGb) ?? finPos(hardware?.accelerator?.usableVramGb) ?? 0;
+    const ramUsedGb = toGb(nhw?.ram_used) ?? finNonNeg(hw?.ramUsedGb) ?? finNonNeg(hardware?.memory?.usedGb);
+    const ramTotalGb = finPos(toGb(nhw?.ram_total)) ?? finPos(hw?.ramTotalGb) ?? finPos(hardware?.memory?.totalGb) ?? 0;
     const gpuTempC = fin(nhw?.gpu_temp) ?? fin(hw?.gpuTempC);
+    const safeCtxPct = m.pct !== null && Number.isFinite(m.pct) ? Math.min(100, Math.max(0, m.pct)) : null;
     const hasSystemMetrics = cpuLoad !== null || gpuLoad !== null || vramUsedGb !== null || vramTotalGb > 0 || ramUsedGb !== null || ramTotalGb > 0;
     const fmtGb = (used: number | null, total: number) => used !== null && total > 0 ? `${used.toFixed(1)}/${Math.round(total)} GB` : total > 0 ? `${Math.round(total)} GB` : tr('—');
     const cpuChip = cpuLoad !== null ? `${Math.round(cpuLoad)}%` : tr('—');
@@ -82,7 +85,7 @@ export function ChatTelemetry({ session }: {
     return <div className="telemetry xs muted" aria-label={tr("Chat statistics")}>
     <Chip icon="gauge" label={tr("{0}{1} tok/s{2}", [approx, speed === null ? tr('—') : Math.round(speed), m.streaming ? tr('') : tr(' · last reply')])} live={around(m.streaming ? "{0}{1} tok/s" : "{0}{1} tok/s · last reply", approx, <Num value={speed} format={int}/>)} title={tr("Session statistics")}>{tr(m.estimated ? <p className="xs muted">{tr("Live estimate from response length and elapsed time. Final usage comes from the engine.")}</p> : null)}<Row label={tr("Thinking time")} value={<Num value={m.thinkMs} format={dur}/>}/><Row label={tr("Writing time")} value={<Num value={m.writeMs} format={dur}/>}/><Row label={tr("Tool time")} value={<Num value={m.toolMs} format={dur}/>}/><Row label={tr("Average time to first token")} value={m.ttft === null ? tr('Not reported') : <Num value={m.ttft} format={dur}/>}/><Row label={tr("Latest response speed")} value={speed === null ? tr('Not reported') : <>{<Num value={speed} format={int}/>}{tr(' tokens/s')}</>}/><Row label={tr("Prompt reading")} value={m.promptSpeed === null ? tr('Not reported') : <>{<Num value={m.promptSpeed} format={int}/>}{tr(' tokens/s')}</>}/><Row label={tr("Turns / tool calls")} value={<><Num value={m.turns} format={int}/> / <Num value={m.steps} format={int}/></>}/></Chip>
     <Chip icon="memory" label={tr("{0}{1} total tokens", [approx, compactTokens(m.total)])} live={around("{0}{1} total tokens", approx, <Num value={m.total} format={compactTokens}/>)} title={tr("Token usage")}><Row label={tr("Total in this chat")} value={<Num value={m.total} format={compactTokens}/>}/><Row label={tr("Input tokens")} value={<Num value={m.input} format={compactTokens}/>}/><Row label={tr("Output tokens")} value={<Num value={m.output} format={compactTokens}/>}/></Chip>
-    <Chip visual={<ContextRing percent={m.pct}/>} label={tr(m.pct === null ? '—' : `${Math.round(m.pct)}% of context`)} live={m.pct === null ? undefined : <><Num value={m.pct} format={int}/>{tr('% of context')}</>} title={tr("Context length")}><Row label={tr("Context used")} value={m.pct === null ? tr('Not reported') : <><Num value={m.pct} format={int}/>%</>}/><div className="context-meter" role="meter" aria-label={tr("Context window used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={m.pct ?? undefined}><span style={{ width: `${m.pct ?? 0}%` }}/></div><Row label={tr("Current context")} value={<Num value={m.used} format={compactTokens}/>}/><Row label={tr("Context limit")} value={<Num value={m.max} format={compactTokens}/>}/><Row label={tr("Space remaining")} value={m.used !== null && m.max !== null ? <Num value={Math.max(0, m.max - m.used)} format={compactTokens}/> : '—'}/>{tr(room !== null ? <Row label={tr("Room left before older messages are summarized")} value={<Num value={room} format={compactTokens}/>}/> : null)}</Chip>
+    <Chip visual={<ContextRing percent={safeCtxPct}/>} label={tr(safeCtxPct === null ? '—' : `${Math.round(safeCtxPct)}% of context`)} live={safeCtxPct === null ? undefined : <><Num value={safeCtxPct} format={int}/>{tr('% of context')}</>} title={tr("Context length")}><Row label={tr("Context used")} value={safeCtxPct === null ? tr('Not reported') : <><Num value={safeCtxPct} format={int}/>%</>}/><div className="context-meter" role="meter" aria-label={tr("Context window used")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={safeCtxPct !== null ? Math.round(safeCtxPct) : undefined}><span style={{ width: `${safeCtxPct ?? 0}%` }}/></div><Row label={tr("Current context")} value={<Num value={m.used} format={compactTokens}/>}/><Row label={tr("Context limit")} value={<Num value={m.max} format={compactTokens}/>}/><Row label={tr("Space remaining")} value={m.used !== null && m.max !== null ? <Num value={Math.max(0, m.max - m.used)} format={compactTokens}/> : '—'}/>{tr(room !== null ? <Row label={tr("Room left before older messages are summarized")} value={<Num value={room} format={compactTokens}/>}/> : null)}</Chip>
     {tr(hasSystemMetrics ? <Chip icon="activity" label={tr("CPU {0} · GPU {1} · VRAM {2} · RAM {3}", [cpuChip, gpuChip, vramChip, ramChip])} title={tr("System load")}><Row label={tr("CPU load")} value={cpuLoad === null ? tr('Not reported') : `${Math.round(cpuLoad)}%`}/><Row label={tr("GPU load")} value={gpuLoad === null ? tr('Not reported') : `${Math.round(gpuLoad)}%`}/><Row label={tr("VRAM used")} value={vramUsedGb !== null && vramTotalGb > 0 ? `${vramUsedGb.toFixed(1)} / ${vramTotalGb.toFixed(1)} GB` : vramTotalGb > 0 ? `${vramTotalGb.toFixed(1)} GB` : tr('Not reported')}/><Row label={tr("System RAM")} value={ramUsedGb !== null && ramTotalGb > 0 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB` : ramTotalGb > 0 ? `${ramTotalGb.toFixed(1)} GB` : tr('Not reported')}/>{tr(gpuTempC !== null ? <Row label={tr("GPU temperature")} value={`${Math.round(gpuTempC)}°C`}/> : null)}</Chip> : null)}
   </div>;
 }
@@ -108,12 +111,17 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     }, [working]);
     useEffect(() => {
         if (!open) return;
-        void refreshNative();
-        if (!working) return;
-        const t = setInterval(() => {
-            void refreshNative();
-        }, 700);
-        return () => clearInterval(t);
+        let alive = true;
+        let inFlight = false;
+        const poll = () => {
+            if (!alive || inFlight) return;
+            inFlight = true;
+            void Promise.resolve(refreshNative()).catch(() => {}).finally(() => { inFlight = false; });
+        };
+        poll();
+        if (!working) return () => { alive = false; };
+        const t = setInterval(poll, 700);
+        return () => { alive = false; clearInterval(t); };
     }, [open, working]);
     const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
     if (m.max === null && !m.hasReplies)
@@ -122,50 +130,53 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const fmtTps = (n: number) => (!Number.isFinite(n) ? '—' : n >= 100 ? String(Math.round(n)) : n.toFixed(1));
     const dur = (n: number) => elapsed(n);
     const fmtCompact = (n: number | null) => n === null ? '0' : compactTokens(n);
-    const usedVal = m.used ?? m.total ?? 0;
-    const pct = m.max ? Math.min(100, Math.max(0, (100 * usedVal) / m.max)) : 0;
+    const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const finNonNeg = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+    const finPos = (v: unknown): number | null => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+    const rawUsed = m.used ?? m.total ?? 0;
+    const usedVal = Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0;
+    const maxVal = finPos(m.max);
+    const pct = maxVal ? Math.min(100, Math.max(0, (100 * usedVal) / maxVal)) : 0;
     const tone = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'good';
-    const readout = m.max ? `${fmtCompact(usedVal)} / ${fmtCompact(m.max)}` : fmtCompact(usedVal);
+    const readout = maxVal ? `${fmtCompact(usedVal)} / ${fmtCompact(maxVal)}` : fmtCompact(usedVal);
 
     const rawLive = running?.metrics?.live;
     const lastReq = running?.metrics?.requests?.[0];
     const isReadingLive = working && (rawLive?.state === 'reading' || monitor?.phase === 'reading');
     const isGeneratingLive = working && (rawLive?.state === 'generating' || monitor?.phase === 'generating' || monitor?.phase === 'thinking');
-    const lastReqPpts = lastReq && Number(lastReq.prompt_ms) > 0
-        ? (Math.max(0, (Number(lastReq.prompt_tokens ?? 0) - Number(lastReq.reused ?? 0))) || Number(lastReq.prompt_tokens ?? 0)) / (Number(lastReq.prompt_ms) / 1000)
+    const promptMs = finPos(lastReq?.prompt_ms);
+    const promptTok = finNonNeg(Number(lastReq?.prompt_tokens ?? 0)) ?? 0;
+    const reusedTok = finNonNeg(Number(lastReq?.reused ?? 0)) ?? 0;
+    const lastReqPpts = lastReq && promptMs
+        ? (Math.max(0, promptTok - reusedTok) || promptTok) / (promptMs / 1000)
         : null;
     const liveDecodeTps: number | null =
-        isGeneratingLive && Number(rawLive?.tok_s) > 0
-            ? Number(rawLive.tok_s)
-            : working && (m.speed ?? 0) > 0
+        isGeneratingLive && finPos(rawLive?.tok_s)
+            ? finPos(rawLive?.tok_s)
+            : working && finPos(m.speed)
                 ? m.speed
-                : m.hasReplies && (m.speed ?? 0) > 0
+                : m.hasReplies && finPos(m.speed)
                     ? m.speed
-                    : Number(lastReq?.decode_tok_s) > 0
-                        ? Number(lastReq.decode_tok_s)
-                        : null;
+                    : finPos(lastReq?.decode_tok_s);
     const livePromptTps: number | null =
-        isReadingLive && Number(rawLive?.prefill_tok_s_mean) > 0
-            ? Number(rawLive.prefill_tok_s_mean)
-            : working && (monitor?.promptTps ?? 0) > 0
+        isReadingLive && finPos(rawLive?.prefill_tok_s_mean)
+            ? finPos(rawLive?.prefill_tok_s_mean)
+            : working && finPos(monitor?.promptTps)
                 ? monitor!.promptTps
-                : (m.promptSpeed ?? 0) > 0
+                : finPos(m.promptSpeed)
                     ? m.promptSpeed
-                    : lastReqPpts && lastReqPpts > 0
-                        ? lastReqPpts
-                        : null;
+                    : finPos(lastReqPpts);
     const showSpeeds = working || liveDecodeTps !== null || livePromptTps !== null;
 
     const hw = monitor?.hardware;
     const nhw = running?.metrics?.hardware;
-    const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const toGb = (b: unknown) => (typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b / 1024 ** 3 : null);
-    const cpuLoad = fin(nhw?.cpu_pct) ?? fin(nhw?.cpu) ?? fin(hw?.cpuLoad);
-    const gpuLoad = fin(nhw?.gpu_util) ?? fin(hw?.gpuLoad);
-    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? fin(hw?.vramUsedGb);
-    const vramTotalGb = toGb(nhw?.gpu_mem_total) || fin(hw?.vramTotalGb) || fin(hardware?.accelerator?.usableVramGb) || 0;
-    const ramUsedGb = toGb(nhw?.ram_used) ?? fin(hw?.ramUsedGb) ?? fin(hardware?.memory?.usedGb);
-    const ramTotalGb = toGb(nhw?.ram_total) || fin(hw?.ramTotalGb) || fin(hardware?.memory?.totalGb) || 0;
+    const cpuLoad = finNonNeg(nhw?.cpu_pct) ?? finNonNeg(nhw?.cpu) ?? finNonNeg(hw?.cpuLoad);
+    const gpuLoad = finNonNeg(nhw?.gpu_util) ?? finNonNeg(hw?.gpuLoad);
+    const vramUsedGb = toGb(nhw?.gpu_mem_used) ?? finNonNeg(hw?.vramUsedGb);
+    const vramTotalGb = finPos(toGb(nhw?.gpu_mem_total)) ?? finPos(hw?.vramTotalGb) ?? finPos(hardware?.accelerator?.usableVramGb) ?? 0;
+    const ramUsedGb = toGb(nhw?.ram_used) ?? finNonNeg(hw?.ramUsedGb) ?? finNonNeg(hardware?.memory?.usedGb);
+    const ramTotalGb = finPos(toGb(nhw?.ram_total)) ?? finPos(hw?.ramTotalGb) ?? finPos(hardware?.memory?.totalGb) ?? 0;
     const gpuTempC = fin(nhw?.gpu_temp) ?? fin(hw?.gpuTempC);
     const vramPct = vramUsedGb !== null && vramTotalGb > 0 ? Math.min(100, Math.max(0, (100 * vramUsedGb) / vramTotalGb)) : null;
     const ramPct = ramUsedGb !== null && ramTotalGb > 0 ? Math.min(100, Math.max(0, (100 * ramUsedGb) / ramTotalGb)) : null;

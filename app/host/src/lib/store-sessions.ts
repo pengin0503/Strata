@@ -531,28 +531,40 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     }
   }
 
+  const sleepAbortable = (ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
+    if (signal?.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
   const followingTimeSkips = new Set<string>();
   async function followTimeSkip(sessionId: string, runId: string, ownedTurn?: LiveTurn) {
     const key = sessionId + ':' + runId;
     if (followingTimeSkips.has(key)) return;
     followingTimeSkips.add(key);
+    const signal = ownedTurn?.abort.signal;
     let misses = 0;
     try {
       for (;;) {
+        if (signal?.aborted) return;
         const run = core.getState().sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
         if (!run?.job?.id || run.completedAt) return;
         let job: TimeSkipJob | null = null;
-        try { job = (await api.get<{ run: TimeSkipJob }>('/api/timeskip/status?id=' + encodeURIComponent(run.job.id))).run; misses = 0; }
-        catch { misses += 1; }
+        try { job = (await api.get<{ run: TimeSkipJob }>('/api/timeskip/status?id=' + encodeURIComponent(run.job.id), signal)).run; misses = 0; }
+        catch { if (signal?.aborted) return; misses += 1; }
+        if (signal?.aborted) return;
         if (job && TS_TERMINAL.includes(job.phase)) {
           let files: TimeSkipFile[] = [], extra: Partial<TimeSkipJob> = {};
           for (let tryNo = 0; tryNo < 4; tryNo++) {
+            if (signal?.aborted) return;
             try {
-              const found = await api.get<{ files: TimeSkipFile[]; applyAttempt: number | null; more: number }>('/api/timeskip/files?id=' + encodeURIComponent(job.id));
+              const found = await api.get<{ files: TimeSkipFile[]; applyAttempt: number | null; more: number }>('/api/timeskip/files?id=' + encodeURIComponent(job.id), signal);
               files = found.files; extra = { files: found.files, applyAttempt: found.applyAttempt, moreFiles: found.more };
               break;
-            } catch { await new Promise(r => setTimeout(r, 700 * (tryNo + 1))); }
+            } catch { if (signal?.aborted) return; await sleepAbortable(700 * (tryNo + 1), signal); }
           }
+          if (signal?.aborted) return;
           const finished = { ...job, ...forkFields(job as unknown as Record<string, unknown>) };
           patchRun(sessionId, runId, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, ...finished, ...extra } }), timeSkipEnding(finished, files));
           if (files.length > 0 && !['failed', 'cancelled', 'interrupted'].includes(finished.phase)) {
@@ -568,7 +580,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
           patchRun(sessionId, runId, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, phase: 'interrupted' } }), tr('Time-skip lost contact with the app and stopped. Your files were not changed.'));
           return;
         }
-        await new Promise(r => setTimeout(r, 2000));
+        await sleepAbortable(2000, signal);
       }
     } finally {
       followingTimeSkips.delete(key);
@@ -638,7 +650,10 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     void api.post<{ stopped: boolean; ended?: string }>('/api/chat/stop', { sessionId }).then(
       result => {
         if (!result.stopped && result.ended !== 'unconfirmed') abort();
-        else setTimeout(() => { if (core.liveTurns.get(sessionId) === turn) abort(); }, 30000);
+        else {
+          const fallback = setTimeout(() => { if (core.liveTurns.get(sessionId) === turn) abort(); }, 30000);
+          turn.abort.signal.addEventListener('abort', () => clearTimeout(fallback), { once: true });
+        }
       },
       abort,
     );
@@ -673,7 +688,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
       updatedAt: now,
       messages: source.messages.slice(0, at + 1).map((m) => ({ ...m, id: uid('m') })),
       tokensIn: 0,
-      tokensOut: source.messages.slice(0, at + 1).reduce((n, m) => n + (m.tokens ?? 0), 0),
+      tokensOut: source.messages.slice(0, at + 1).reduce((n, m) => n + (typeof m.tokens === 'number' && Number.isFinite(m.tokens) ? m.tokens : 0), 0),
       statsAvailable: false,
     };
     const sessions = [branch, ...state.sessions];
@@ -698,7 +713,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
       ...s,
       messages: s.messages.slice(0, -1),
       tokensIn: 0,
-      tokensOut: s.messages.slice(0, -1).reduce((n, m) => n + (m.tokens ?? 0), 0),
+      tokensOut: s.messages.slice(0, -1).reduce((n, m) => n + (typeof m.tokens === 'number' && Number.isFinite(m.tokens) ? m.tokens : 0), 0),
     }));
     safeSessionStorageSet(`strata.chat-draft.${branchId}`, prompt);
     return prompt;

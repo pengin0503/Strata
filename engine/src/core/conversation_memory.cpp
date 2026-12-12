@@ -9,26 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-#include "strata/platform/commit.hpp"
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <sys/sysctl.h>
-#endif
 
 namespace strata::core {
 
@@ -93,16 +77,17 @@ ArenaCgroupRoom finalize_arena_room(uint64_t limit, uint64_t usage, uint64_t raw
 std::atomic<uint64_t> g_locked_own_file_bytes{0};
 std::atomic<uint64_t> g_memory_limit_bytes{0};
 
-#if defined(_WIN32)
-// Opt-in (default OFF) strict 0-SSD-wear guard: never count page-file growth above physical RAM.
-bool zero_ssd_spill_only() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ZERO_SSD_SPILL");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+bool read_proc_file(const fs::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.clear();
+    out.reserve(4096);
+    char buf[4096];
+    while (in.read(buf, sizeof buf) || in.gcount() > 0) {
+        out.append(buf, static_cast<size_t>(in.gcount()));
+    }
+    return !in.bad();
 }
-#endif
 
 // "<key> <n> kB", exactly once, nothing else on the line; the value in bytes.  Anything else is unknown.
 std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, std::string_view wanted) {
@@ -172,11 +157,9 @@ Value read_value(const fs::path& path) {
 // (cache_credit_from_stat in the header has the rules).  A memory.stat that is missing gives no credit - not an
 // unknown sample.
 CacheCredit reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
-    std::ifstream stat(dir / "memory.stat");
-    if (!stat) return {};
-    std::ostringstream text;
-    text << stat.rdbuf();
-    return cache_credit_from_stat(text.str(), current, v1);
+    std::string text;
+    if (!read_proc_file(dir / "memory.stat", text)) return {};
+    return cache_credit_from_stat(text, current, v1);
 }
 
 // What the cgroup files say: every finite limit with the usage charged against it (and the cache credits of that
@@ -436,13 +419,9 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats) {
 }
 
 uint64_t zfs_arc_reclaimable_bytes(const std::string& path) {
-    // the file is read on every system: only Linux has it (no file: 0), and memory_guard_test's fixture gives its own path
-    // on Windows too (a Linux-only read failed that test there)
-    std::ifstream in(path);
-    if (!in) return 0;
-    std::ostringstream text;
-    text << in.rdbuf();
-    const uint64_t b = zfs_arc_reclaimable_from_text(text.str());
+    std::string text;
+    if (!read_proc_file(path, text)) return 0;
+    const uint64_t b = zfs_arc_reclaimable_from_text(text);
     static std::atomic<bool> said{false};
     if (b >= (uint64_t(1) << 30) && !said.exchange(true))
         std::fprintf(stderr, "[strata] memory: %.1f GiB of the ZFS ARC is counted as available RAM (ZFS gives it back when "
@@ -475,55 +454,17 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     }
     std::optional<uint64_t> own_mapped;
     if (!cg.limits.empty()) {   // only a limit can use it
-        std::ifstream status(paths.self_status);
-        if (status) {
-            std::ostringstream text;
-            text << status.rdbuf();
-            own_mapped = own_evictable_mapped_bytes(text.str(), locked_own_file_bytes());
+        std::string text;
+        if (read_proc_file(paths.self_status, text)) {
+            own_mapped = own_evictable_mapped_bytes(text, locked_own_file_bytes());
         }
     }
     return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE")), own_mapped);
 }
 
 std::optional<HostMemoryReading> sample_host_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof status;
-    // #1607: the commit limit (RAM + page file) refuses an allocation while physical RAM is still free
-    if (!GlobalMemoryStatusEx(&status)) return {};
-    const uint64_t total_phys = static_cast<uint64_t>(status.ullTotalPhys);
-    const uint64_t avail_phys = std::min<uint64_t>(static_cast<uint64_t>(status.ullAvailPhys), total_phys);
-    // #5742: the commit with the room the page files may still grow by; opt-in STRATA_ZERO_SSD_SPILL=1
-    // omits page-file growth so Windows never relies on SSD paging for conversation parking.
-    const uint64_t commit = zero_ssd_spill_only()
-        ? static_cast<uint64_t>(status.ullAvailPageFile)
-        : strata::platform::commit_available(static_cast<uint64_t>(status.ullAvailPageFile),
-                                             strata::platform::commit_growth(total_phys));
-    return combine(std::min<uint64_t>(avail_phys, commit), total_phys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
-#elif defined(__linux__)
+    // Ubuntu/Linux: /proc/meminfo MemAvailable counts only free + reclaimable RAM (never swap: 0 B SSD write invariant).
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
-#elif defined(__APPLE__)
-    // The rule of metal/src/engine/arena_budget.h's arena_avail(): free + purgeable pages, plus the inactive and speculative
-    // ones only up to the file-backed page count (other programs' inactive anonymous memory is what compresses or swaps).
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &count) != KERN_SUCCESS) return {};
-    uint64_t total = 0;
-    size_t len = sizeof total;
-    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) return {};
-    const uint64_t pg = static_cast<uint64_t>(vm_page_size);
-    const uint64_t free_pages = sat_add(static_cast<uint64_t>(vs.free_count), static_cast<uint64_t>(vs.purgeable_count));
-    const uint64_t file_pages = std::min<uint64_t>(
-        sat_add(static_cast<uint64_t>(vs.inactive_count), static_cast<uint64_t>(vs.speculative_count)),
-        static_cast<uint64_t>(vs.external_page_count));
-    const uint64_t total_pages = sat_add(free_pages, file_pages);
-    const uint64_t available = pg > 0 && total_pages > std::numeric_limits<uint64_t>::max() / pg
-        ? std::numeric_limits<uint64_t>::max()
-        : total_pages * pg;
-    return combine(std::min<uint64_t>(available, total), total, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
-#else
-    return {};
-#endif
 }
 
 std::optional<uint64_t> available_host_bytes() {

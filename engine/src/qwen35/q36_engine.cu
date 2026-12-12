@@ -121,50 +121,93 @@ constexpr int kChunkCells = 256;   // attention split-K chunk
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
 
 
-// ---- RDNA3 / Wave32 DPP warp-reduction & pair-exchange helpers (CUDA & Wave64 exact fallback)
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+// ---- RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP) DPP warp-reduction & pair-exchange helpers
 constexpr unsigned long long kQ36WarpMask = 0xffffffffull;
-#else
-constexpr unsigned int kQ36WarpMask = 0xffffffffu;
-#endif
 
 __device__ __forceinline__ float q36_warp_sum_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__)
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-    return v;
-#else
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(kQ36WarpMask, v, m);
-    return v;
 #endif
+    return v;
 }
 
 __device__ __forceinline__ float q36_warp_max_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__)
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
-    return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(kQ36WarpMask, v, off));
-    return v;
 #endif
+    return v;
 }
 
 // Even-lane pair fetch: returns lane+1 for every even lane (lane ^ 1 == lane + 1 within each 16-lane row).
 __device__ __forceinline__ int q36_warp_pair_hi_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_amdgcn_mov_dpp(v, 0x161, 0xF, 0xF, false);
 #else
-    return __shfl_down_sync(kQ36WarpMask, v, 1);
+    return v;
 #endif
+}
+
+// Coalesced kernarg-packet scalar/metadata init kernels (eliminates per-step host-device syncs & tiny H2D DMAs)
+struct Q36Tok8 { int32_t v[8]; };
+struct Q36RowMeta8 {
+    int32_t tok[8], rcell[8], rslot[8], rdelta[8], gslot[8], grow0[8], gcnt[8];
+};
+
+__global__ void __launch_bounds__(1) k_q36_set_tok_pos(int32_t* __restrict__ tok, int32_t* __restrict__ pos0, int32_t t, int32_t p) {
+    if (threadIdx.x == 0) { *tok = t; *pos0 = p; }
+}
+
+__global__ void __launch_bounds__(1) k_q36_set_pos(int32_t* __restrict__ pos0, int32_t* __restrict__ pos0_m, int32_t p) {
+    if (threadIdx.x == 0) { *pos0 = p; if (pos0_m) *pos0_m = p; }
+}
+
+__global__ void __launch_bounds__(32) k_q36_set_tok_vec(int32_t* __restrict__ tok, int32_t* __restrict__ pos0, Q36Tok8 tv, int T, int32_t p) {
+    const int i = threadIdx.x;
+    if (i < T) tok[i] = tv.v[i];
+    if (i == 0 && pos0) *pos0 = p;
+}
+
+__global__ void __launch_bounds__(32) k_q36_set_rows(
+    int32_t* __restrict__ tok, int32_t* __restrict__ d_rcell, int32_t* __restrict__ d_rslot, int32_t* __restrict__ d_rdelta,
+    int32_t* __restrict__ d_gslot, int32_t* __restrict__ d_grow0, int32_t* __restrict__ d_gcnt,
+    Q36RowMeta8 meta, int T, int G) {
+    const int i = threadIdx.x;
+    if (i < T) {
+        tok[i] = meta.tok[i];
+        d_rcell[i] = meta.rcell[i];
+        d_rslot[i] = meta.rslot[i];
+        d_rdelta[i] = meta.rdelta[i];
+    }
+    if (i < G) {
+        d_gslot[i] = meta.gslot[i];
+        d_grow0[i] = meta.grow0[i];
+        d_gcnt[i] = meta.gcnt[i];
+    }
+}
+
+__global__ void __launch_bounds__(32) k_q36_set_mtp_rows(
+    int32_t* __restrict__ tok_m, int32_t* __restrict__ d_rcell, int32_t* __restrict__ d_rslot, int32_t* __restrict__ d_rdelta,
+    Q36RowMeta8 meta, int T) {
+    const int i = threadIdx.x;
+    if (i < T) {
+        tok_m[i] = meta.tok[i];
+        d_rcell[i] = meta.rcell[i];
+        d_rslot[i] = meta.rslot[i];
+        d_rdelta[i] = meta.rdelta[i];
+    }
+}
+
+__global__ void __launch_bounds__(32) k_q36_set_gcnt(int32_t* __restrict__ d_gcnt, Q36Tok8 gcnt, int G) {
+    const int i = threadIdx.x;
+    if (i < G) d_gcnt[i] = gcnt.v[i];
 }
 
 // ---- Cached non-dynamic environment flags (verified read-only across tests/ and engine/)
@@ -293,36 +336,19 @@ int strata::qwen35::run(int argc, char** argv) {
     if (strata::core::apply_default_cuda_module_loading()) {
         std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
-#if !defined(_WIN32)
     setenv("STRATA_Q8_PACKED", "1", 0);   // the packed Q8_0 decode copy unless STRATA_Q8_PACKED is set otherwise
     setenv("STRATA_MMQ_KQ", "1", 0);      // the K-quant MMQ prompt kernels (every expert of this family is a K-quant)
-#else
-    if (std::getenv("STRATA_MMQ_KQ") == nullptr) _putenv_s("STRATA_MMQ_KQ", "1");
-    if (std::getenv("STRATA_Q8_PACKED") == nullptr) _putenv_s("STRATA_Q8_PACKED", "1");   // as on Linux (it was missing here)
-#endif
     // Strata's fused prompt kernels for this family's formats (moe_fused_iq_q36.cu): the K-quant, Q6_K and Q8_0 gate/up
     // instances are opt-in for Flash-Next's packs; this engine sets them up by default (=0 keeps a format on MMQ), and in a build without MMQ the Turing set-up too
     // (own_only_switches.hpp, q36_entry_switches: the same switches on both entries, strata --model and the standalone strata-q36)
     for (const char* v : strata::prefill::q36_entry_switches(MMQ::built())) {
-#if !defined(_WIN32)
         setenv(v, "1", 0);
-#else
-        if (std::getenv(v) == nullptr) _putenv_s(v, "1");
-#endif
     }
-    // (HIP: gfx12 cards take the fused kernels through the same value: fused_tile::q36_takes_gfx12; other cards keep their route)
-    // A build without llama.cpp's MMQ (MMQ::built() false: strata_pf_own with mmq_absent.cpp) has no MMQ tile for any layer, so a layer takes the fused kernels or the
-    // whole prompt takes the grouped kernels.  `strata` already sets STRATA_PF_FUSED=1 before main in such a build (prefill.cpp, g_own_only_defaults), which makes every
-    // sm_80+ card whose kernels cover a layer's pair take them (fused_tile::q36_takes); this standalone engine does not link that code, so it does the same here: the same
-    // behaviour on both entry points.  A value you set is kept (=0 keeps every layer on the grouped kernels).  A build with MMQ is unchanged.
+    // A build without llama.cpp's MMQ (MMQ::built() false: strata_pf_own with mmq_absent.cpp) sets STRATA_PF_FUSED=1 unless explicitly overridden.
     {
         const int pf_now = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED"));
         if (pf_now < 0 && strata::prefill::fused_tile::q36_start_env(MMQ::built(), pf_now) == 1) {
-#if !defined(_WIN32)
             setenv("STRATA_PF_FUSED", "1", 1);
-#else
-            _putenv_s("STRATA_PF_FUSED", "1");
-#endif
         }
     }
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
@@ -474,6 +500,7 @@ int strata::qwen35::run(int argc, char** argv) {
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
     std::vector<float> lg;
     std::vector<int32_t> gen;
+    gen.reserve((size_t) std::max(n_gen, 0));
     if (!emb_file.empty()) {
         if (!vision) { std::fprintf(stderr, "strata-q36: --emb needs --vision\n"); return 2; }
         ImgReq ir;
@@ -490,6 +517,8 @@ int strata::qwen35::run(int argc, char** argv) {
     if (E.mtp_d > 0 && forced.empty() && !ff) {
         long long offered = 0, accepted = 0;
         std::vector<int32_t> fix, drafts;
+        fix.reserve(16);
+        drafts.reserve(16);
         int32_t picks[16];
         int nx = E.greedy();
         while ((int) gen.size() < n_gen) {

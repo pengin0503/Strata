@@ -93,12 +93,16 @@ inline bool zen5_large_pages_env_enabled() noexcept {
 }
 
 struct CpuAvx512Caps {
-    bool osxsave  = false;
-    bool avx512f  = false;
-    bool avx512bw = false;
-    bool avx512vl = false;
-    bool f16c     = false;
-    bool ready() const noexcept { return osxsave && avx512f && avx512bw && avx512vl; }
+    bool osxsave     = false;
+    bool avx512f     = false;
+    bool avx512bw    = false;
+    bool avx512vl    = false;
+    bool avx512vbmi  = false;
+    bool avx512vbmi2 = false;
+    bool avx512vnni  = false;
+    bool bmi2        = false;
+    bool f16c        = false;
+    bool ready() const noexcept { return osxsave && avx512f && avx512bw && avx512vl && f16c; }
 };
 
 inline CpuAvx512Caps detect_cpu_avx512_caps() noexcept {
@@ -121,6 +125,7 @@ inline CpuAvx512Caps detect_cpu_avx512_caps() noexcept {
     if (!os_zmm) return caps;
     __cpuidex(info, 7, 0);
     ebx = static_cast<uint32_t>(info[1]);
+    ecx = static_cast<uint32_t>(info[2]);
 #  else
     const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
     if (max_leaf < 7u) return caps;
@@ -135,11 +140,15 @@ inline CpuAvx512Caps detect_cpu_avx512_caps() noexcept {
     if (!os_zmm) return caps;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
 #  endif
-    caps.osxsave  = true;
-    caps.f16c     = has_f16c;
-    caps.avx512f  = (ebx & (1u << 16)) != 0u;
-    caps.avx512bw = (ebx & (1u << 30)) != 0u;
-    caps.avx512vl = (ebx & (1u << 31)) != 0u;
+    caps.osxsave     = true;
+    caps.f16c        = has_f16c;
+    caps.bmi2        = (ebx & (1u << 8))  != 0u;
+    caps.avx512f     = (ebx & (1u << 16)) != 0u;
+    caps.avx512bw    = (ebx & (1u << 30)) != 0u;
+    caps.avx512vl    = (ebx & (1u << 31)) != 0u;
+    caps.avx512vbmi  = (ecx & (1u << 1))  != 0u;
+    caps.avx512vbmi2 = (ecx & (1u << 6))  != 0u;
+    caps.avx512vnni  = (ecx & (1u << 11)) != 0u;
 #endif
     return caps;
 }
@@ -371,14 +380,20 @@ inline void dequant_row_scalar(const uint8_t* row, uint32_t dim, TableFormat fmt
 #  pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
 
+// Hardware F16C single-instruction FP16->FP32 (VCVTPH2PS): IEEE-754 bit-exact parity with fp16_bits_to_f32.
+STRATA_ZEN5_AVX512_TARGET
+inline float fp16_bits_to_f32_f16c(uint16_t h) noexcept {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+}
+
 STRATA_ZEN5_AVX512_TARGET
 inline void dequant_row_iq4nl_avx512(const uint8_t* __restrict row, uint32_t dim, float* __restrict out) noexcept {
-    const __m128i lut128   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4NlLut));
+    const __m128i lut128   = _mm_load_si128(reinterpret_cast<const __m128i*>(kIq4NlLut));
     const __m128i mask_nib = _mm_set1_epi8(0x0F);
     const uint32_t nb = dim / 32u;
     for (uint32_t b = 0; b < nb; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * 18u;
-        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32(load_u16_le(blk)));
+        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32_f16c(load_u16_le(blk)));
         const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
         const __m128i lo_idx = _mm_and_si128(qs, mask_nib);
         const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(qs, 4), mask_nib);
@@ -400,7 +415,7 @@ inline void dequant_row_q4_0_avx512(const uint8_t* __restrict row, uint32_t dim,
     const uint32_t nb = dim / 32u;
     for (uint32_t b = 0; b < nb; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * 18u;
-        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32(load_u16_le(blk)));
+        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32_f16c(load_u16_le(blk)));
         const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
         const __m512i q32 = _mm512_cvtepu8_epi32(qs);
         const __m512i lo = _mm512_sub_epi32(_mm512_and_si512(q32, mask_nib), eight);
@@ -418,7 +433,7 @@ inline void dequant_row_q5_0_avx512(const uint8_t* __restrict row, uint32_t dim,
     const uint32_t nb = dim / 32u;
     for (uint32_t b = 0; b < nb; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * 22u;
-        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32(load_u16_le(blk)));
+        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32_f16c(load_u16_le(blk)));
         const uint32_t h = load_u32_le(blk + 2);
         const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 6));
         const __m512i q32 = _mm512_cvtepu8_epi32(qs);
@@ -439,8 +454,8 @@ inline void dequant_row_q5_1_avx512(const uint8_t* __restrict row, uint32_t dim,
     const uint32_t nb = dim / 32u;
     for (uint32_t b = 0; b < nb; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * 24u;
-        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32(load_u16_le(blk)));
-        const __m512 vm = _mm512_set1_ps(fp16_bits_to_f32(load_u16_le(blk + 2)));
+        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32_f16c(load_u16_le(blk)));
+        const __m512 vm = _mm512_set1_ps(fp16_bits_to_f32_f16c(load_u16_le(blk + 2)));
         const uint32_t h = load_u32_le(blk + 4);
         const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 8));
         const __m512i q32 = _mm512_cvtepu8_epi32(qs);
@@ -460,7 +475,7 @@ inline void dequant_row_q8_0_avx512(const uint8_t* __restrict row, uint32_t dim,
     const uint32_t nb = dim / 32u;
     for (uint32_t b = 0; b < nb; ++b) {
         const uint8_t* blk = row + static_cast<size_t>(b) * 34u;
-        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32(load_u16_le(blk)));
+        const __m512 vd = _mm512_set1_ps(fp16_bits_to_f32_f16c(load_u16_le(blk)));
         const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
         const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 18));
         const __m512 f0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0));
@@ -482,8 +497,12 @@ inline void dequant_row_engram_i8_avx512(const uint8_t* __restrict row, uint32_t
         const __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16));
         _mm512_storeu_ps(out + j, _mm512_mul_ps(f, vs));
     }
-    for (; j < dim; ++j) {
-        out[j] = static_cast<float>(static_cast<int8_t>(q[j])) * s;
+    const uint32_t rem = dim - j;
+    if (rem > 0u) {
+        const __mmask16 mask = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m128i q16 = _mm_maskz_loadu_epi8(mask, q + j);
+        const __m512 f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q16));
+        _mm512_mask_storeu_ps(out + j, mask, _mm512_mul_ps(f, vs));
     }
 }
 
@@ -495,9 +514,12 @@ inline void dequant_row_bf16_avx512(const uint8_t* __restrict row, uint32_t dim,
         const __m512i f32_bits = _mm512_slli_epi32(_mm512_cvtepu16_epi32(bf), 16);
         _mm512_storeu_ps(out + j, _mm512_castsi512_ps(f32_bits));
     }
-    for (; j < dim; ++j) {
-        const uint32_t wide = static_cast<uint32_t>(load_u16_le(row + static_cast<size_t>(j) * 2u)) << 16;
-        std::memcpy(out + j, &wide, sizeof(float));
+    const uint32_t rem = dim - j;
+    if (rem > 0u) {
+        const __mmask16 mask = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m256i bf = _mm256_maskz_loadu_epi16(mask, row + static_cast<size_t>(j) * 2u);
+        const __m512i f32_bits = _mm512_slli_epi32(_mm512_cvtepu16_epi32(bf), 16);
+        _mm512_mask_storeu_ps(out + j, mask, _mm512_castsi512_ps(f32_bits));
     }
 }
 
@@ -524,7 +546,12 @@ inline void scale_row_avx512(float* __restrict out, uint32_t dim, float scale) n
     for (; j + 16u <= dim; j += 16u) {
         _mm512_storeu_ps(out + j, _mm512_mul_ps(_mm512_loadu_ps(out + j), vs));
     }
-    for (; j < dim; ++j) out[j] *= scale;
+    const uint32_t rem = dim - j;
+    if (rem > 0u) {
+        const __mmask16 mask = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m512 v = _mm512_maskz_loadu_ps(mask, out + j);
+        _mm512_mask_storeu_ps(out + j, mask, _mm512_mul_ps(v, vs));
+    }
 }
 
 STRATA_ZEN5_AVX512_TARGET
@@ -557,6 +584,22 @@ inline void prefetch_row_t0(const uint8_t* ptr, uint32_t row_bytes) noexcept {
 #if STRATA_ZEN5_X86
     for (uint32_t off = 0; off < row_bytes; off += 64u) {
         _mm_prefetch(reinterpret_cast<const char*>(ptr + off), _MM_HINT_T0);
+    }
+    if (row_bytes > 0u) {
+        _mm_prefetch(reinterpret_cast<const char*>(ptr + row_bytes - 1u), _MM_HINT_T0);
+    }
+#else
+    (void)ptr; (void)row_bytes;
+#endif
+}
+
+inline void prefetch_row_t1(const uint8_t* ptr, uint32_t row_bytes) noexcept {
+#if STRATA_ZEN5_X86
+    for (uint32_t off = 0; off < row_bytes; off += 64u) {
+        _mm_prefetch(reinterpret_cast<const char*>(ptr + off), _MM_HINT_T1);
+    }
+    if (row_bytes > 0u) {
+        _mm_prefetch(reinterpret_cast<const char*>(ptr + row_bytes - 1u), _MM_HINT_T1);
     }
 #else
     (void)ptr; (void)row_bytes;
@@ -609,11 +652,20 @@ inline void gather_dequant_ram_table(
     const bool use_avx512 = false;
 #endif
 
+    const size_t ahead_l2 = ahead * 2u;
     for (size_t i = 0; i < n_rows; ++i) {
-        if (ahead > 0u && i + ahead < n_rows) {
-            const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
-            if (next_rid < table_rows) {
-                prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
+        if (ahead > 0u) {
+            if (i + ahead < n_rows) {
+                const uint64_t next_rid = static_cast<uint64_t>(row_ids[i + ahead]);
+                if (next_rid < table_rows) {
+                    prefetch_row_t0(base + next_rid * static_cast<uint64_t>(rb), rb);
+                }
+            }
+            if (i + ahead_l2 < n_rows) {
+                const uint64_t far_rid = static_cast<uint64_t>(row_ids[i + ahead_l2]);
+                if (far_rid < table_rows) {
+                    prefetch_row_t1(base + far_rid * static_cast<uint64_t>(rb), rb);
+                }
             }
         }
         float* const dst = out_f32 + i * static_cast<size_t>(dim);
@@ -681,6 +733,9 @@ public:
             alloc_bytes_ = bytes;
             logical_bytes_ = bytes;
             large_pages_ = false;
+#  ifdef MADV_RANDOM
+            (void) ::madvise(data_, bytes, MADV_RANDOM);
+#  endif
             return true;
         }
         data_ = static_cast<uint8_t*>(p);
@@ -691,6 +746,9 @@ public:
 #  else
         (void)try_large_pages;
         large_pages_ = false;
+#  endif
+#  ifdef MADV_RANDOM
+        (void) ::madvise(data_, rounded, MADV_RANDOM);
 #  endif
         return true;
 #else
@@ -757,7 +815,12 @@ public:
         if (max_floats_per_slot == 0u) return false;
         ops_ = ops;
         const size_t raw_bytes = max_floats_per_slot * sizeof(float);
-        const size_t aligned_bytes = ((raw_bytes + 63u) / 64u) * 64u;
+#if defined(__linux__)
+        constexpr size_t kSlotAlign = 4096u;  // 4 KiB page-aligned for Linux KFD/ROCm CP-DMA
+#else
+        constexpr size_t kSlotAlign = 64u;
+#endif
+        const size_t aligned_bytes = ((raw_bytes + kSlotAlign - 1u) / kSlotAlign) * kSlotAlign;
         slot_floats_ = max_floats_per_slot;
         for (size_t s = 0; s < kSlots; ++s) {
             void* p = nullptr;
@@ -767,9 +830,9 @@ public:
             }
             if (p == nullptr) {
 #if defined(_WIN32)
-                p = _aligned_malloc(aligned_bytes, 64u);
+                p = _aligned_malloc(aligned_bytes, kSlotAlign);
 #else
-                if (posix_memalign(&p, 64u, aligned_bytes) != 0) p = nullptr;
+                if (posix_memalign(&p, kSlotAlign, aligned_bytes) != 0) p = nullptr;
 #endif
                 is_pinned_ = false;
             }

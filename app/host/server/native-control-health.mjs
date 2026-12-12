@@ -23,6 +23,34 @@ const SUPPORTED_OPERATIONS = new Set([
 
 export const busy = requests => requests.some(r => ['queued', 'generating'].includes(r.state));
 
+/** Node 18-compatible combined timeout + optional parent AbortSignal without timer or listener leaks. */
+function createFetchSignal(timeoutMs, parentSignal = null) {
+  const controller = new AbortController();
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
+  let timer = null;
+  const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error('Aborted'));
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+      return { signal: controller.signal, cleanup() {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  timer = setTimeout(() => {
+    const err = new Error(`Request timed out after ${ms}ms`);
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, ms);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
 export function exitCodeText(code) {
   const n = Number(code);
   if (!Number.isFinite(n) || n === 0) return '';
@@ -142,6 +170,7 @@ export function restoreSavedJobs(savedJobs, jobs, rootDir, thisAppVersion) {
   );
   const neverFinishedAppUpdate = j => closedForAppUpdate(j) && j.kind === 'update-strata' && typeof j.appUpdateFrom === 'string' && !!thisAppVersion() && thisAppVersion() === j.appUpdateFrom;
   for (const j of (Array.isArray(savedJobs) ? savedJobs : []).slice(-12)) {
+    if (!j || typeof j !== 'object' || typeof j.id !== 'string' || !j.id) continue;
     jobs.set(j.id, {
       ...j,
       ...(settledByAppUpdate(j)
@@ -207,8 +236,8 @@ export function mapPackagedStatusModels(list, installer) {
 }
 
 export function buildHardwareSummary(installer) {
-  const cores = os.cpus().length;
-  return installer.hardware
+  const cores = os.cpus()?.length || 1;
+  return installer?.hardware
     ? { ...installer.hardware, cpu: { ...(installer.hardware.cpu ?? {}), cores: installer.hardware.cpu?.cores ?? cores }, gpus: installer.hardware.gpus ?? [] }
     : { cpu: { cores }, ram_gb: Math.round(os.totalmem() / 1024 ** 3), gpus: [] };
 }
@@ -271,14 +300,16 @@ export async function waitForHealthReady({ fetcher, control, instance, key, job,
         throw new Error(instance.error);
       }
     }
+    const req = createFetchSignal(2000);
     try {
       const response = await fetcher(`http://127.0.0.1:${instance.port}/health`, {
         headers: { authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(2000),
+        signal: req.signal,
       });
       if (job.state !== 'running') return 'cancelled';
       if (response.ok) return 'ready';
     } catch {}
+    finally { req.cleanup(); }
     await sleep(1200);
   }
   return job.state !== 'running' ? 'cancelled' : 'timeout';
@@ -297,7 +328,8 @@ export function createJobLifecycle({
     void run(job).then(result => {
       if (job.state === 'running') Object.assign(job, { state: 'done', summary: result?.summary ?? 'Complete', result, finishedAt: new Date().toISOString() });
     }).catch(error => {
-      if (job.state === 'running') Object.assign(job, { state: 'error', error: error.message, summary: error.message, ...(error.details ? { details: error.details } : {}), finishedAt: new Date().toISOString() });
+      const msg = error?.message ?? String(error);
+      if (job.state === 'running') Object.assign(job, { state: 'error', error: msg, summary: msg, ...(error?.details ? { details: error.details } : {}), finishedAt: new Date().toISOString() });
     }).finally(() => {
       if (['install', 'remove', 'models-move', 'pictures', 'update-engine', 'update-strata', 'rollback', 'install-engine-file'].includes(job.kind)) invalidateDiskSpace();
       if (job.kind.startsWith('update') || job.kind === 'rollback') disconnect();
@@ -327,7 +359,7 @@ export function createJobLifecycle({
     job.engineAbort?.abort();
     if (job.kind === 'install') { await tool('strata_install', { cancel: true }); }
     else if (job.kind === 'models-move') {
-      try { writeFileSync(job.cancelFile, 'stop'); } catch {}
+      if (job.cancelFile) { try { writeFileSync(job.cancelFile, 'stop'); } catch {} }
       job.summary = 'Stopping…'; emit();
       return getState();
     } else if (job.abort) job.abort.abort();
@@ -353,7 +385,7 @@ export function createJobLifecycle({
       if (job.process) operations.push(stopProcessGracefully(job.process));
       if (job.state === 'running' && !(job.kind === 'update-strata' && typeof job.appUpdateFrom === 'string')) job.state = 'cancelled';
     }
-    await Promise.all(operations);
+    await Promise.allSettled(operations);
     await Promise.all([...instances.keys()].map(id => unload(id, true).catch(() => {})));
     if (typeof control?.killChildren === 'function') await control.killChildren().catch(() => {});
     jobStore.close(); disconnect();
@@ -398,12 +430,16 @@ export function createHealthController({
         try {
           const hadMetrics = !!instance.metrics;
           const full = !hadMetrics || instance.metrics.totals?.requests !== instance.lastFullRequestsTotal;
-          const response = await fetcher(`http://127.0.0.1:${instance.port}/metrics${full ? '?requests=all' : ''}`, {
-            headers: { authorization: `Bearer ${instance.key}` },
-            signal: AbortSignal.timeout(1500),
-          });
+          const mSig = createFetchSignal(1500);
+          let response;
+          try {
+            response = await fetcher(`http://127.0.0.1:${instance.port}/metrics${full ? '?requests=all' : ''}`, {
+              headers: { authorization: `Bearer ${instance.key}` },
+              signal: mSig.signal,
+            });
+          } finally { mSig.cleanup(); }
           if (!response.ok) throw new Error('Metrics unavailable');
-          const fresh = await response.json();
+          const fresh = await safeJsonResponse(response);
           if (!fresh || typeof fresh !== 'object') throw new Error('Metrics malformed');
           if (full) instance.lastFullRequestsTotal = fresh.totals?.requests;
           const older = instance.metrics?.requests, recent = fresh.requests;
@@ -423,15 +459,16 @@ export function createHealthController({
           const wantMcp = !hadMetrics || instance.lastMcp === undefined || ticks % 15 === 0;
           instance.pollTicks = ticks + 1;
           if (wantMcp) {
+            const mcpSig = createFetchSignal(1500);
             try {
               const tools = await fetcher(`http://127.0.0.1:${instance.port}/mcp`, {
                 headers: { authorization: `Bearer ${instance.key}` },
-                signal: AbortSignal.timeout(1500),
+                signal: mcpSig.signal,
               });
-              instance.lastMcp = tools.ok ? await tools.json().catch(() => null) : null;
+              instance.lastMcp = tools.ok ? await safeJsonResponse(tools) : null;
             } catch {
               instance.lastMcp = null;
-            }
+            } finally { mcpSig.cleanup(); }
           }
           if (instance.lastMcp) instance.metrics.mcp = instance.lastMcp;
           instance.phase = instance.metrics.live?.state ?? 'idle';
@@ -489,20 +526,27 @@ export function createHealthController({
     }
     const started = Date.now();
     job.abort = new AbortController();
-    const response = await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${instance.key}` },
-      signal: AbortSignal.any([job.abort.signal, AbortSignal.timeout(180000)]),
-      body: JSON.stringify({
-        model: instance.apiModelId,
-        messages: [{ role: 'user', content: 'Explain how a rainbow forms in clear, simple language.' }],
-        temperature: 0,
-        reasoning_effort: 'none',
-        max_tokens: 200,
-        stream: false,
-      }),
-    });
-    const body = await safeJsonResponse(response);
+    const bSig = createFetchSignal(180000, job.abort.signal);
+    let response, body;
+    try {
+      response = await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${instance.key}` },
+        signal: bSig.signal,
+        body: JSON.stringify({
+          model: instance.apiModelId,
+          messages: [{ role: 'user', content: 'Explain how a rainbow forms in clear, simple language.' }],
+          temperature: 0,
+          reasoning_effort: 'none',
+          max_tokens: 200,
+          stream: false,
+        }),
+      });
+      body = await safeJsonResponse(response);
+    } finally {
+      bSig.cleanup();
+      job.abort = null;
+    }
     if (!response.ok) throw new Error(body?.error?.message ?? `Benchmark failed (HTTP ${response.status}).`);
     if (!body || typeof body !== 'object') throw new Error('Benchmark returned a malformed response.');
     if (job.state !== 'running') return;
@@ -580,17 +624,19 @@ export function makeAutotuneLauncher({ packaged, control, python, repo }) {
 
 export async function readDraftingNote(fetcher, job, instance, key, splitFellBack) {
   let note = '', fellBack = false;
+  const dSig = createFetchSignal(2000);
   try {
     const r = await fetcher(`http://127.0.0.1:${instance.port}/metrics`, {
       headers: { authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(2000),
+      signal: dSig.signal,
     });
     if (r.ok) {
-      const engine = (await r.json())?.engine;
+      const engine = (await safeJsonResponse(r))?.engine;
       note = String(engine?.drafting_note ?? '');
       fellBack = engine?.split_fallback === true;
     }
   } catch {}
+  finally { dSig.cleanup(); }
   const lines = [job.drafterNote, fellBack ? splitFellBack : instance.splitNote, note].filter(Boolean);
   if (lines.length) job.details = [job.details, ...lines].filter(Boolean).join('\n');
 }

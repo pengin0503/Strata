@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import re
 import time
 import uuid
@@ -38,6 +39,14 @@ HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 class ResponsesError(ValueError):
@@ -101,7 +110,10 @@ def _reasoning_text(item, param) -> str:
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
+            if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
+                raise ValueError("invalid encrypted reasoning payload")
+            return obj["text"]
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
@@ -120,7 +132,7 @@ def _arguments(raw, param, declared=None) -> dict:
     if not isinstance(raw, str):
         raise ResponsesError("function_call arguments must be a JSON string", param)
     try:
-        value = json.loads(raw)
+        value = _json_loads(raw)
     except ValueError:
         if declared is None or "arguments" not in declared:
             cut = cut_arguments(raw)
@@ -150,7 +162,8 @@ def _agent_payload(enc) -> str:
         return _UNREADABLE_PAYLOAD
     if enc.startswith(ENCRYPTED_PREFIX):
         try:
-            text = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            obj = _json_loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
+            text = obj["text"] if isinstance(obj, dict) else None
         except (ValueError, KeyError, TypeError, UnicodeError):
             return _UNREADABLE_PAYLOAD
         return text if isinstance(text, str) else _UNREADABLE_PAYLOAD
@@ -482,7 +495,7 @@ def _turn_body(req: dict):
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
-        turn = json.loads(raw) if isinstance(raw, str) else None
+        turn = _json_loads(raw) if isinstance(raw, str) else None
     except ValueError:
         return None
     return turn if isinstance(turn, dict) else None
@@ -563,7 +576,7 @@ def _codex_turn(req: dict):
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
-        turn = json.loads(raw) if isinstance(raw, str) else None
+        turn = _json_loads(raw) if isinstance(raw, str) else None
     except ValueError:
         turn = None
     if not isinstance(turn, dict):
@@ -635,10 +648,15 @@ def check_request(req: dict) -> None:
     n = req.get("max_output_tokens")
     # -1 and 0 mean no cap, as max_tokens does on the chat path (docs/DETAILS.md); anything lower is a mistake
     # (a whole number sent as a float, 4096.0, is one: some clients write their JSON numbers that way, #4037)
-    if n is not None and (isinstance(n, bool) or not isinstance(n, (int, float)) or n < -1 or
-                          (isinstance(n, float) and not n.is_integer())):
+    if n is not None and (isinstance(n, bool) or not isinstance(n, (int, float)) or
+                          (isinstance(n, float) and (not math.isfinite(n) or not n.is_integer())) or n < -1):
         raise ResponsesError("max_output_tokens must be a whole number, 1 or more, or -1 or 0 for no cap",
                              "max_output_tokens")
+    for fp_name in ("temperature", "top_p"):
+        fp_val = req.get(fp_name)
+        if fp_val is not None and (isinstance(fp_val, bool) or not isinstance(fp_val, (int, float)) or
+                                   (isinstance(fp_val, float) and not math.isfinite(fp_val))):
+            raise ResponsesError(f"{fp_name} must be a finite number", fp_name)
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
@@ -896,6 +914,8 @@ def collect(events) -> dict:
     for e in events:
         if e is not None:
             last = e
+    if last is None:
+        return {}
     if last.get("timings"):                          # as on a whole /v1/chat/completions reply (#107)
         return {**last["response"], "timings": last["timings"]}
     return last["response"]

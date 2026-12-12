@@ -17,19 +17,14 @@
 namespace strata::kernels {
 namespace {
 
-// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+// Exclusive RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP) DPP helpers.
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
-#else
-constexpr unsigned int kWarpFullMask = 0xffffffffu;
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_q4.cu requires Wave32 (gfx1101)");
 #endif
 
-// Wave 23: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask + readfirstlane),
-// eliminating ds_bpermute LDS traffic in FWHT-256, Q4_0/TQ4 quantization, and scale broadcasts.
-// Excluded on gfx906 (Wave64 / STRATA_HIP_GFX906) and non-HIP (CUDA) builds.
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_DEVICE_COMPILE__)
 #define STRATA_KVQ4_DPP_W32 1
 #else
 #define STRATA_KVQ4_DPP_W32 0
@@ -43,7 +38,7 @@ __device__ __forceinline__ float kvq4_shfl_xor_f32(float v) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 | O, 0xf, 0xf, false));
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
     }
 #else
     return __shfl_xor_sync(kWarpFullMask, v, O, 32);
@@ -127,7 +122,7 @@ __device__ __forceinline__ float clamp_q4_scale(float d) {
 
 // Fast Walsh-Hadamard Transform for N = 256: one Wave32 per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
@@ -185,7 +180,7 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     kvq4_absmax_step<4>(amax, mval);
     kvq4_absmax_step<2>(amax, mval);
     kvq4_absmax_step<1>(amax, mval);
-    const float d = clamp_q4_scale(mval / -8.0f);
+    const float d = clamp_q4_scale(mval * -0.125f);
     const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
     const int q = __float2int_rz(xf * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
@@ -239,7 +234,7 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                     int step_stride, int planes,
@@ -255,8 +250,8 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
     const float x = __ldg(src + step_off + h * head_dim + b * QK4_0 + t);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, t, byte) : q4_group(x, t, byte);
-    const long long pg_idx = pos / page_size;
-    const long long pg_off = pos % page_size;
+    const long long pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
     const long long page = (long long) __ldg(table + pg_idx);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, t, d, byte);
     if (host.k_q4 != nullptr)
@@ -264,7 +259,7 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                           const int32_t* __restrict__ table, int64_t pos0,
                           const float* __restrict__ K, const float* __restrict__ V,
@@ -279,8 +274,8 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
     const float x = __ldg(src + t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th);
     uint8_t byte;
     const uint16_t d = use_tq4 ? q4_tq4_group(x, th, byte) : q4_group(x, th, byte);
-    const long long pg_idx = pos / page_size;
-    const long long pg_off = pos % page_size;
+    const long long pg_idx = (page_size == 4) ? (pos >> 2) : (pos / page_size);
+    const long long pg_off = (page_size == 4) ? (pos & 3)  : (pos % page_size);
     const long long page = (long long) __ldg(table + pg_idx);
     const long long row_id = (pg_idx * kv_heads + h) * page_size + pg_off;
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + pg_off, b, th, d, byte);
@@ -290,7 +285,7 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths).
 // Wave32-coalesced: 1 warp per 32-value block, broadcast block scales via readfirstlane/shuffle, guard invalid pages/scales.
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
@@ -311,13 +306,15 @@ kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict_
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
 
     const int cell = __ldg(ids + id);
-    const long long page = (cell >= 0) ? (long long) __ldg(table + (cell / page_size)) : -1LL;
+    const int c_pg = (page_size == 4) ? (cell >> 2) : (cell / page_size);
+    const int c_off = (page_size == 4) ? (cell & 3) : (cell % page_size);
+    const long long page = (cell >= 0) ? (long long) __ldg(table + c_pg) : -1LL;
     if (page < 0) {
         k_scratch[dst_offset] = 0u;
         v_scratch[dst_offset] = 0u;
         return;
     }
-    const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    const long long row = (page * kv_heads + h) * page_size + c_off;
 
     const block_q4_0* v_blk = reinterpret_cast<const block_q4_0*>(v_q4 + row * bytes_per_head) + b;
     const int j = t & 15;

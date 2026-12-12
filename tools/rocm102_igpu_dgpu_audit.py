@@ -29,6 +29,8 @@ import os
 import re
 import resource
 import stat
+import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -196,22 +198,67 @@ class AuditConfig:
     strict: bool = False
 
 
-def _run_command(cmd: Sequence[str], timeout: float = 10.0) -> tuple[int, str, str]:
+def _resolve_rocminfo(env: Mapping[str, str] | None = None) -> str:
+    env_map = os.environ if env is None else env
+    candidates: list[Path] = []
+    rocm_env = (env_map.get("ROCM_PATH") or "").strip()
+    if rocm_env:
+        candidates.append(Path(rocm_env) / "bin" / "rocminfo")
+    candidates.append(Path("/opt/rocm/bin/rocminfo"))
     try:
-        proc = subprocess.run(
-            list(cmd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        for p in sorted(Path("/opt").glob("rocm-*"), reverse=True):
+            candidates.append(p / "bin" / "rocminfo")
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return shutil.which("rocminfo") or "rocminfo"
+
+
+def _run_command(cmd: Sequence[str], timeout: float = 10.0, max_bytes: int = 4 << 20) -> tuple[int, str, str]:
+    try:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(list(cmd), **kwargs)
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
+    except OSError as exc:
+        return 1, "", str(exc)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
         return 124, "", f"command timed out: {' '.join(cmd)}"
     except OSError as exc:
         return 1, "", str(exc)
+    out_text = (out_b or b"")[:max_bytes].decode("utf-8", errors="replace")
+    err_text = (err_b or b"")[:max_bytes].decode("utf-8", errors="replace")
+    return proc.returncode, out_text, err_text
 
 
 def _read_text_file(path: Path) -> str | None:
@@ -396,9 +443,14 @@ def parse_rocminfo(text: str) -> list[RocmAgent]:
 def _is_rx7800xt_agent(agent: RocmAgent) -> bool:
     if agent.device_type != "GPU":
         return False
-    name_ok = agent.name.lower() == TARGET_GFX_ARCH
-    marketing_ok = "rx 7800 xt" in agent.marketing_name.lower()
-    return name_ok and marketing_ok
+    if agent.name.lower() != TARGET_GFX_ARCH:
+        return False
+    lower_mkt = agent.marketing_name.lower()
+    if "raphael" in lower_mkt or "integrated" in lower_mkt:
+        return False
+    if "7800 xt" in lower_mkt:
+        return True
+    return agent.compute_units == 60
 
 
 def _is_igpu_agent(agent: RocmAgent) -> bool:
@@ -483,7 +535,7 @@ def audit_rocminfo_and_visibility(
             recommended_env,
         )
 
-    rec_idx = str(dgpu.gpu_ordinal)
+    rec_idx = str(dgpu.gpu_ordinal if dgpu.gpu_ordinal is not None else 0)
     recommended_env["ROCR_VISIBLE_DEVICES"] = rec_idx
     recommended_env["HIP_VISIBLE_DEVICES"] = rec_idx
     recommended_env["HSA_OVERRIDE_GFX_VERSION"] = None
@@ -1097,7 +1149,7 @@ def run_audit(config: AuditConfig) -> dict[str, Any]:
     elif config.hardware_free:
         rocminfo_text = HARDWARE_FREE_ROCMINFO_OUTPUT
     else:
-        rc, out, err = _run_command(["rocminfo"])
+        rc, out, err = _run_command([_resolve_rocminfo(config.mock_env or os.environ)])
         rocminfo_text = out if rc == 0 else None
         rocminfo_err = err.strip() or None
 
@@ -1402,9 +1454,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict=args.strict,
     )
 
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     report = run_audit(config)
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_human_report(report))
     return int(report["exit_code"])

@@ -222,9 +222,15 @@ def stream_chat(target: Target, spec: dict, model: str | None, *, timeout_s: flo
             text = response.read(4096).decode("utf-8", "replace")
             raw["error"] = {"kind": f"http_{response.status}", "message": text.strip()[:300] or f"HTTP {response.status}"}
         else:
+            stream_bytes = 0
+            max_stream_bytes = 16 << 20
             while True:
                 line = response.readline(1 << 20)
                 if not line:
+                    break
+                stream_bytes += len(line)
+                if stream_bytes > max_stream_bytes:
+                    raw["error"] = {"kind": "stream_too_large", "message": "stream exceeded 16 MiB capture limit"}
                     break
                 if not line.startswith(b"data:"):
                     continue
@@ -368,7 +374,9 @@ def evaluate(spec: dict, status: str, answer: str, calls: list[dict]) -> dict:
 
 # ------------------------------------------------------------------------------------------------------------ one request
 def _round(value: float | None) -> float | None:
-    return None if value is None else round(value, 6)
+    if value is None or isinstance(value, bool) or not math.isfinite(value):
+        return None
+    return round(float(value), 6)
 
 
 def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -> tuple[dict, dict, dict]:
@@ -421,13 +429,17 @@ def record_of(spec: dict, raw: dict, meta: dict, why: facts.Why | None = None) -
     if note is None and output_tokens is not None and decode_tokens is not None and output_tokens != decode_tokens:
         note = (f"API usage.completion_tokens is {output_tokens}; the engine's decode count is {decode_tokens}. The engine count "
                 "feeds decode_tps; the API count feeds the concurrent aggregate")
-    prompt_tps = read / prompt_s if read and prompt_s else None
-    decode_tps = decode_tokens / decode_s if decode_tokens and decode_s else None
+    prompt_tps = (read / prompt_s) if (read and prompt_s and prompt_s > 0 and math.isfinite(prompt_s)) else None
+    decode_tps = (decode_tokens / decode_s) if (decode_tokens and decode_s and decode_s > 0 and math.isfinite(decode_s)) else None
+    if prompt_tps is not None and not math.isfinite(prompt_tps):
+        prompt_tps = None
+    if decode_tps is not None and not math.isfinite(decode_tps):
+        decode_tps = None
 
     text = "".join(raw["content"])
     calls = [raw["tool_calls"][k] for k in sorted(raw["tool_calls"], key=lambda k: (not isinstance(k, int), k))]
     ttft, first_answer = (first[0] if first else None), (answer[0] if answer else None)
-    total = round((raw["t_end"] - t0) / 1e9, 6)
+    total = round(max(0.0, (raw["t_end"] - t0) / 1e9), 6)
     kind_names = {"reasoning": "reasoning", "answer": "answer", "tool_call": "tool_call"}
     record = {
         "id": spec["id"], "phase": spec["phase"], "case_id": spec["case_id"], "repetition": spec["repetition"],
@@ -574,10 +586,10 @@ def summaries_of(records: list[dict], extras: dict, phase: str, cases: tuple[str
                               f"{extras[r['id']]['max_shared_prefix_tokens']}-token shared template prefix")
                 else:
                     value = r["metrics"].get(metric) if metric in ("prompt_tps", "decode_tps") else r["timings"].get(metric)
-                    if value is None:
+                    if value is None or isinstance(value, bool) or not math.isfinite(value):
                         reason = f"{metric} is not available for this request"
                     else:
-                        values.append(value)
+                        values.append(float(value))
                         included.append(r["id"])
                 if reason:
                     excluded.append({"request_id": r["id"], "reason": reason})
@@ -676,12 +688,16 @@ def start_engine(ref: str, target: Target, log_path: Path, log, timeout_s: float
     root = Path(__file__).resolve().parents[1]
     command = [sys.executable, str(root / "strata.py"), "serve", "--profile", ref, "--quiet"]
     handle = open(log_path, "wb")
-    kwargs = {}
+    kwargs = {"stdin": subprocess.DEVNULL}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(command, cwd=str(root), stdout=handle, stderr=subprocess.STDOUT, **kwargs)
+    try:
+        proc = subprocess.Popen(command, cwd=str(root), stdout=handle, stderr=subprocess.STDOUT, **kwargs)
+    except BaseException:
+        handle.close()
+        raise
     proc._strata_log = handle                              # closed by stop_engine
     if os.name == "nt":
         # Windows has no process group to signal: the engine tree is put in a job object this run owns, which ends every process in it in one call
@@ -711,10 +727,14 @@ def engine_log_since(console_log: Path, run_log: Path | None, offset: int) -> Pa
     console capture is empty; the engine's own lines are in the run config's `log` file, from `offset` (its size before
     the start). Falls back to the console capture when there is no such file or nothing new in it."""
     try:
-        if run_log is not None and run_log.is_file() and run_log.stat().st_size > offset:
-            with run_log.open("rb") as stream:
-                stream.seek(offset)
-                data = stream.read()
+        max_log_bytes = 4 << 20
+        if run_log is not None and run_log.is_file():
+            file_size = run_log.stat().st_size
+            if file_size > offset:
+                start_pos = max(offset, file_size - max_log_bytes)
+                with run_log.open("rb") as stream:
+                    stream.seek(start_pos)
+                    data = stream.read(max_log_bytes)
             if data.strip():
                 merged = console_log.with_name("engine-run.log")
                 merged.write_bytes(data)
@@ -794,15 +814,25 @@ def stop_engine(proc) -> str | None:
                 import signal
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 except OSError:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
                 try:
                     proc.wait(90)
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     except OSError:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
             try:
                 proc.wait(30)
             except subprocess.TimeoutExpired:
@@ -1349,7 +1379,12 @@ def compare(base: dict, cand: dict) -> dict:
             a, b = _find(base, "performance", case, metric), _find(cand, "performance", case, metric)
             am = a["median"] if a and a["n"] else None
             bm = b["median"] if b and b["n"] else None
-            change = round((bm - am) / am * 100, 1) if am and bm is not None else None
+            valid_pair = (
+                isinstance(am, (int, float)) and not isinstance(am, bool) and math.isfinite(am) and am > 0
+                and isinstance(bm, (int, float)) and not isinstance(bm, bool) and math.isfinite(bm)
+            )
+            raw_change = ((bm - am) / am * 100.0) if valid_pair else None
+            change = round(raw_change, 1) if (raw_change is not None and math.isfinite(raw_change)) else None
             better = None if not change else ("candidate" if (change > 0) == higher else "baseline")
             rows.append({"case_id": case, "metric": metric, "label": label, "digits": digits, "baseline": am, "candidate": bm,
                          "change_pct": change, "better": better})

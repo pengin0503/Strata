@@ -181,8 +181,13 @@ export function applyGpuSelection(cfg, args, config, snapshot, nativeEp) {
 export function createPreferencesStore({ settingsPath, packaged, instances, getPreferences, setPreferences, disconnect }) {
   function writeAtomic(next, suffix) {
     const temp = settingsPath + suffix;
-    writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    renameSync(temp, settingsPath);
+    try {
+      writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      renameSync(temp, settingsPath);
+    } catch (err) {
+      try { rmSync(temp, { force: true }); } catch {}
+      throw err;
+    }
     setPreferences(next);
   }
   function ramReserve() {
@@ -422,11 +427,15 @@ export function createModelConfigManager({
       next.mcp_servers = validateMcpServers(mcp, config.mcp_servers ?? config.mcpServers ?? {});
       delete next.mcpServers;
     }
-    copyFileSync(path, path + '.bak');
-    chmodSync(path + '.bak', 0o600);
+    if (existsSync(path)) { copyFileSync(path, path + '.bak'); chmodSync(path + '.bak', 0o600); }
     const temp = path + '.ui-tmp';
-    writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-    renameSync(temp, path);
+    try {
+      writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+      renameSync(temp, path);
+    } catch (err) {
+      try { rmSync(temp, { force: true }); } catch {}
+      throw err;
+    }
     return settings(model);
   }
 
@@ -442,11 +451,15 @@ export function createModelConfigManager({
   function writeModelConfig(path, next) {
     const mine = mergeUserArgs(captureUserArgs(safeReadJson(path)), next[USER_KEY] ?? []);
     next = stampedUserArgs(next, mine);
-    copyFileSync(path, path + '.bak');
-    chmodSync(path + '.bak', 0o600);
+    if (existsSync(path)) { copyFileSync(path, path + '.bak'); chmodSync(path + '.bak', 0o600); }
     const temp = path + '.ui-tmp';
-    writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-    renameSync(temp, path);
+    try {
+      writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+      renameSync(temp, path);
+    } catch (err) {
+      try { rmSync(temp, { force: true }); } catch {}
+      throw err;
+    }
   }
 
   function rememberSetting(configFile, key, value) {
@@ -533,6 +546,7 @@ export function createPicturesManager({
         catch { fallbackData = here?.runDataFolder ?? here?.dataFolder ?? null; }
         const got = await control.picturesFetch({ configPath: configFile, engineDir, vision: args.vision, dataDir: fallbackData, family: isInk ? 'inkling-2-mini' : 'hy4-flash', hardware: pictureCard(config), signal: job.abort.signal, onEvent: onProgress });
         if (job.state !== 'running') return keep;
+        if (!got || typeof got.mmproj !== 'string' || !got.mmproj) throw Object.assign(new Error('Picture reader file was not returned.'), { code: 'failed' });
         const stripFn = isInk ? withoutInklingVision : withoutHy4Vision;
         const nextArgs = [...stripFn(config.args), '--vision', got.mmproj];
         const next = { ...config, args: nextArgs, ...(Array.isArray(config.args_written) ? { args_written: [...nextArgs] } : {}) };
@@ -541,6 +555,7 @@ export function createPicturesManager({
         job.result = null; job.summary = PICTURES_WORDS.loading; job.details = undefined; emit();
         return { config: next, args, note: null };
       } catch (error) { return handleFetchError(error); }
+      finally { job.abort = null; }
     }
 
     const prepared = !!config.vision, asked = askedPictures(args.vision);
@@ -558,12 +573,14 @@ export function createPicturesManager({
       catch { fallbackData = here?.runDataFolder ?? here?.dataFolder ?? null; }
       const got = await control.picturesFetch({ configPath: configFile, engineDir, vision: args.vision, dataDir: fallbackData, family, hardware: pictureCard(config), signal: job.abort.signal, onEvent: onProgress });
       if (job.state !== 'running') return keep;
+      if (!got || !got.vision) throw Object.assign(new Error('Picture reader metadata was not returned.'), { code: 'failed' });
       const next = { ...config, vision: got.vision };
       writeModelConfig(configFile, next);
       if (got.note) append(args.model, `Picture files: ${got.note}`);
       job.result = null; job.summary = PICTURES_WORDS.loading; job.details = undefined; emit();
       return { config: next, args, note: null };
     } catch (error) { return handleFetchError(error); }
+    finally { job.abort = null; }
   }
 
   async function picturesOnly(job, args) {
@@ -612,7 +629,9 @@ export function createModelsFolderManager({
       return v === base || v.startsWith(base + sep) || v.startsWith(base + '/');
     });
     const scan = value => Array.isArray(value) ? value.some(scan) : value && typeof value === 'object' ? Object.values(value).some(scan) : under(value);
-    for (const name of readdirSync(folder)) {
+    let names = [];
+    try { names = readdirSync(folder); } catch { return aside; }
+    for (const name of names) {
       if (!/^strata-[a-z0-9_.-]+\.json$/i.test(name) || name.endsWith('.shared-settings.json')) continue;
       if (!scan(safeReadJson(join(folder, name)))) continue;
       mkdirSync(kept, { recursive: true });
@@ -655,7 +674,7 @@ export function createModelsFolderManager({
     if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('Finish or stop the download to change the folder.');
     const plan = await planModelsFolder(input);
     if (plan.issue) throw Object.assign(new Error(plan.issue.message), { details: plan.issue.details, code: plan.issue.code });
-    if (!plan.choices[choice].possible) throw Object.assign(new Error(plan.choices[choice].reason || 'That choice is not possible here.'), { code: 'not_possible' });
+    if (!plan?.choices?.[choice]?.possible) throw Object.assign(new Error(plan?.choices?.[choice]?.reason || 'That choice is not possible here.'), { code: 'not_possible' });
     if (instances.size) {
       if (!stopRunning) throw Object.assign(new Error('A model is running. Stop it first, then change the folder.'), { code: 'running' });
       for (const id of [...instances.keys()]) await unload(id);
@@ -791,7 +810,7 @@ export function createDraftingHelpers({ directory, packaged, control, getSnapsho
     if (typeof choice !== 'string') return args;
     try {
       const snap = getSnapshot();
-      const size = snap.catalog?.families?.find(f => f.family === args.family)?.sizes.find(s => s.model === args.model);
+      const size = snap.catalog?.families?.find(f => f.family === args.family)?.sizes?.find(s => s.model === args.model);
       const here = snap.installed?.models?.find(m => m.model === size?.id);
       const d = await control.draftingPlan({ mode: choice, family: args.family ?? null, model: args.model ?? null, dataDir: here?.runDataFolder ?? snap.installed?.data_folder ?? null });
       if (d?.choice === 'mtp' || d?.choice === 'dflash2') return { ...args, drafter: d.choice };

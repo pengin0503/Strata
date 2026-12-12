@@ -6,11 +6,25 @@
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
 #include "ling32_dev.cuh"
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-static __device__ __forceinline__ float q4_ldcg(const float* p) { return __builtin_nontemporal_load(p); }
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP): 128-bit non-temporal load + RDNA3 DPP warp reduction
+static __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_nontemporal_load(reinterpret_cast<const float4*>(p));
 #else
-static __device__ __forceinline__ float q4_ldcg(const float* p) { return __ldcg(p); }
+    return *reinterpret_cast<const float4*>(p);
 #endif
+}
+
+static __device__ __forceinline__ float q4_w32_sum_dpp(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+#endif
+    return v;
+}
 
 #include <cuda_fp16.h>
 
@@ -21,14 +35,12 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-#if defined(STRATA_USE_HIP)
 inline bool gemv_nt_hip_enabled() {
     static const bool on = [] {
         return env_is_one("STRATA_Q4_GEMV_NT_HIP");
     }();
     return on;
 }
-#endif
 
 template <int WPR, int UNR, int NT>
 __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
@@ -63,9 +75,7 @@ __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, 
         }
     }
 #pragma unroll
-    for (int t = 0; t < NT; ++t)
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    for (int t = 0; t < NT; ++t) acc[t] = q4_w32_sum_dpp(acc[t]);
     if (WPR == 1) {
         if (lane == 0 && row < rows)
 #pragma unroll
@@ -150,9 +160,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
 #pragma unroll
     for (int r = 0; r < RB; ++r)
 #pragma unroll
-        for (int t = 0; t < NT; ++t)
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+        for (int t = 0; t < NT; ++t) acc[r][t] = q4_w32_sum_dpp(acc[r][t]);
     if (WPR == 1) {
         if (lane == 0)
 #pragma unroll
@@ -229,9 +237,7 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
         }
     }
 #pragma unroll
-    for (int t = 0; t < NT; ++t)
-#pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    for (int t = 0; t < NT; ++t) acc[t] = q4_w32_sum_dpp(acc[t]);
     if (WPR == 1) {
         if (lane == 0 && row < rows)
 #pragma unroll
@@ -266,10 +272,9 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
         return;
     }
     if constexpr (NT <= 4) {
-#if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
             if (gemv_nt_hip_enabled()) {
-                const int nsb_hip = K / 256;
+                const int nsb_hip = K >> 8;
                 if (nsb_hip >= 16 && rows >= 1024) {
                     k_s8_nt<4, NT, 2, true><<<(rows + 1) / 2, 128, 0, s>>>(W, nullptr, rows, K, x, out, out_stride, nv);
                     return;
@@ -280,7 +285,6 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
                 }
             }
         }
-#endif
     if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
@@ -298,10 +302,9 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
         return;
     }
     if constexpr (NT <= 4) {
-#if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
             if (gemv_nt_hip_enabled()) {
-                const int nsb_hip = K / 256;
+                const int nsb_hip = K >> 8;
                 if (nsb_hip >= 16 && rows >= 1024) {
                     k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
                     return;
@@ -312,7 +315,6 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
                 }
             }
         }
-#endif
     if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
@@ -380,11 +382,8 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
         row_dot_s8f<NT>(Wu + static_cast<size_t>(row) * nsb * 262, nsb, act, K, N, t0, lane, au);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                ag[t] += __shfl_xor_sync(0xFFFFFFFFu, ag[t], off);
-                au[t] += __shfl_xor_sync(0xFFFFFFFFu, au[t], off);
-            }
+            ag[t] = q4_w32_sum_dpp(ag[t]);
+            au[t] = q4_w32_sum_dpp(au[t]);
         }
         if (lane == 0) {
 #pragma unroll
@@ -408,7 +407,8 @@ __global__ void __launch_bounds__(128) k_gemv2_swiglu_fwht128_s8(
     for (int t = warp; t < NT; t += 4) {
         if (t0 + t >= N) continue;
         const float* src = tmp + static_cast<size_t>(t0 + t) * rows + tile * 128 + lane * 4;
-        float v[4] = { q4_ldcg(src + 0), q4_ldcg(src + 1), q4_ldcg(src + 2), q4_ldcg(src + 3) };
+        const float4 v4 = q4_ldcg4(src);
+        float v[4] = { v4.x, v4.y, v4.z, v4.w };
         strata::ling32::gpu::dev::fwht128_warp(v, lane);
         *reinterpret_cast<float4*>(out + static_cast<size_t>(t0 + t) * out_stride + tile * 128 + lane * 4) =
             make_float4(v[0], v[1], v[2], v[3]);
@@ -426,7 +426,8 @@ __global__ void __launch_bounds__(128) k_fwht128_tile(
     const int t     = blockIdx.y;
     if (tile >= tiles || t >= N) return;
     const float* src = tmp + static_cast<size_t>(t) * rows + tile * 128 + lane * 4;
-    float v[4] = { q4_ldcg(src + 0), q4_ldcg(src + 1), q4_ldcg(src + 2), q4_ldcg(src + 3) };
+    const float4 v4 = q4_ldcg4(src);
+    float v[4] = { v4.x, v4.y, v4.z, v4.w };
     strata::ling32::gpu::dev::fwht128_warp(v, lane);
     *reinterpret_cast<float4*>(out + static_cast<size_t>(t) * out_stride + tile * 128 + lane * 4) =
         make_float4(v[0], v[1], v[2], v[3]);

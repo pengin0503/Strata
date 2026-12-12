@@ -118,10 +118,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // STRATA_CKPT_ASYNC: the running state lands in live.gdn after the save returns; the image waits for that copy
     // before the vector is freed (an eviction within the copy's ~70 ms), as `pending` does for the K/V.  The join is
     // selective: a no-op once the copy has landed or another checkpoint's is in flight.
+    static char kPendingSentinel = 0;
     if (live_staged)
-        captured.live_pending = std::shared_ptr<void>(new char, [dst = (const void*) captured.live.gdn.data()](void* p) {
+        captured.live_pending = std::shared_ptr<void>(&kPendingSentinel, [dst = (const void*) captured.live.gdn.data()](void*) {
             conversation_checkpoint_join(dst);
-            delete (char*) p;
         });
     if (!live_saved) return false;
     const auto p3 = now();
@@ -192,16 +192,13 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
         // the copy fills their buffers).  Without a slot: the image's join as before, no layer tokens.
         const uint64_t slot = conversation_park_slot_tag();
-        auto token = [slot] {
-            return std::shared_ptr<void>(new char, [slot](void* p) {
-                conversation_park_join();
-                conversation_park_slot_release(slot);
-                delete (char*) p;
-            });
-        };
-        captured.pending = token();
+        auto tok = std::shared_ptr<void>(&kPendingSentinel, [slot](void*) {
+            conversation_park_join();
+            conversation_park_slot_release(slot);
+        });
+        captured.pending = tok;
         if (slot != 0)
-            for (auto& k : captured.kv) k.pending = token();
+            for (auto& k : captured.kv) k.pending = tok;
     }
     image = std::move(captured);
     return true;
@@ -291,7 +288,7 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     plan = {};
     // The background park join reports a failed copy only in the log.  Do not
     // destructively exchange an image that could have been filled that way.
-    static const bool swap_env_disabled =
+    const bool swap_env_disabled =
         std::getenv("STRATA_PARK_ASYNC") != nullptr || std::getenv("STRATA_CKPT_ASYNC") != nullptr ||
         std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") != nullptr ||
         std::getenv("STRATA_CKPT_REREAD") != nullptr;

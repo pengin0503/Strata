@@ -17,11 +17,10 @@ struct MtpProf {
     int base = -1;   // the graph being captured (-1: none, no stamps)
     double sum[2][kMpSlots] = {};
     int64_t n[2] = {0, 0};
-    MtpProf() {
+    MtpProf() = default;
+    void init() {
         const char* e = std::getenv("STRATA_MTP_PROFILE");
         on = e != nullptr && e[0] == '1';
-    }
-    void init() {
         if (!on || d != nullptr) return;
         if (cudaMalloc((void**) &d, (size_t) kMpSlots * kMpGraphs * 8) != cudaSuccess) { on = false; d = nullptr; (void) cudaGetLastError(); return; }
         cudaMemset(d, 0, (size_t) kMpSlots * kMpGraphs * 8);
@@ -67,33 +66,18 @@ struct MtpProf {
 };
 MtpProf g_mp;
 
-// STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on HIP; counts on CUDA)
+// STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on ROCm HIP Linux)
 void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
-#if defined(STRATA_GPU_METAL)
-    (void) what;    // Metal has no graph nodes to list
-#else
-#if defined(STRATA_USE_HIP)
-    using NodeT = hipGraphNode_t;
-    using NodeTypeT = hipGraphNodeType;
-#define MTP_GET_NODES hipGraphGetNodes
-#define MTP_NODE_TYPE hipGraphNodeGetType
-#else
-    using NodeT = cudaGraphNode_t;
-    using NodeTypeT = cudaGraphNodeType;
-#define MTP_GET_NODES cudaGraphGetNodes
-#define MTP_NODE_TYPE cudaGraphNodeGetType
-#endif
     size_t nn = 0;
-    MTP_GET_NODES(graph, nullptr, &nn);
-    std::vector<NodeT> nodes(nn);
-    MTP_GET_NODES(graph, nodes.data(), &nn);
+    hipGraphGetNodes(graph, nullptr, &nn);
+    std::vector<hipGraphNode_t> nodes(nn);
+    hipGraphGetNodes(graph, nodes.data(), &nn);
     std::vector<std::pair<std::string, int>> kinds;
-    for (NodeT nd : nodes) {
-        NodeTypeT ty;
-        MTP_NODE_TYPE(nd, &ty);
+    for (hipGraphNode_t nd : nodes) {
+        hipGraphNodeType ty{};
+        hipGraphNodeGetType(nd, &ty);
         std::string name = "type" + std::to_string((int) ty);
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
         if (ty == hipGraphNodeTypeKernel) {
             hipKernelNodeParams kp{};
             if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
@@ -101,58 +85,34 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
                 if (fn != nullptr) name = fn;
             }
         }
-#elif defined(STRATA_USE_HIP)
-        if (ty == hipGraphNodeTypeKernel) name = "kernel";
-#else
-        if (ty == cudaGraphNodeTypeKernel) name = "kernel";
-#endif
         bool found = false;
         for (auto& k : kinds)
             if (k.first == name) { ++k.second; found = true; break; }
         if (!found) kinds.push_back({name, 1});
     }
-#undef MTP_GET_NODES
-#undef MTP_NODE_TYPE
     std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
     for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
     std::fprintf(stderr, "\n");
-#endif
 }
 
 bool mtp_qfuse_hc_on() {
-    static const int env = [] {
-        // only STRATA_QFUSE_HC (not STRATA_QFUSE, which the gfx1151 table sets): the draft layer's q8_1 images from the hyper-connection
-        // read were run on gfx1201 only (#3264), so every other target keeps the separate quantize unless asked
-        if (const char* v = std::getenv("STRATA_QFUSE_HC")) return std::atoi(v) != 0 ? 1 : 0;
-        return -1;
-    }();
-    if (env >= 0) return env != 0;
-#if defined(STRATA_USE_HIP)
-    static int per_dev[64];
+    // Only STRATA_QFUSE_HC (evaluated dynamically): gfx1101 keeps separate quantize unless explicitly enabled.
+    if (const char* v = std::getenv("STRATA_QFUSE_HC")) return std::atoi(v) != 0;
+    static std::atomic<int> per_dev[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                       strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
+    int st = per_dev[dev].load(std::memory_order_relaxed);
+    if (st == 0) {
+        cudaDeviceProp p{};
+        st = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+              strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 2 : 1;
+        per_dev[dev].store(st, std::memory_order_relaxed);
     }
-    return per_dev[dev] == 2;
-#else
-    return false;
-#endif
+    return st == 2;
 }
 
 bool mtp_head_mix_multi_on() {
-#if defined(STRATA_USE_HIP)
-    static const bool on = strata::core::resolve_fusion_flag("STRATA_HEAD_MIX_MULTI", /*fallback_mega_fuse=*/true);
-    return on;
-#else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    return on;
-#endif
+    return strata::core::resolve_fusion_flag("STRATA_HEAD_MIX_MULTI", /*fallback_mega_fuse=*/true);
 }
 }  // namespace
 
@@ -231,10 +191,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
-        static const bool no_batch_kv = [] {
-            const char* v = std::getenv("STRATA_NO_BATCH_KV_STEP");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        const char* no_batch_kv_env = std::getenv("STRATA_NO_BATCH_KV_STEP");
+        const bool no_batch_kv = no_batch_kv_env != nullptr && no_batch_kv_env[0] != '\0' && no_batch_kv_env[0] != '0';
         // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope fused (bit-identical to the pair, rope_parity
         // check 6; STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
         // are consecutive in `pos`, tokens are NH apart, so a one-token window is the fusable case.
@@ -326,7 +284,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
-        static const bool split_attn = strata::core::resolve_fusion_flag("STRATA_QSA_SPLIT_ATTN", /*fallback_mega_fuse=*/true);
+        const bool split_attn = strata::core::resolve_fusion_flag("STRATA_QSA_SPLIT_ATTN", /*fallback_mega_fuse=*/true);
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
@@ -364,20 +322,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (q8_mlp && T == 1) nsw.x_q8_1 = native_experts_ ? hit_xq_ : xq_;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
-            const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
+        const char* fuse_head_gr_env = std::getenv("STRATA_FUSE_HEAD_GR");
+        const bool fuse_head_gr = fuse_head_gr_env != nullptr && std::atoi(fuse_head_gr_env) != 0;
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
-        static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
-            return false;
-#else
+        const bool branch_on = [&]() -> bool {
+            if (side_ == nullptr || sh_fork_ == nullptr || sh_join_ == nullptr) return false;
             const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
-            return v == nullptr || std::atoi(v) != 0;
-#endif
+            return v != nullptr && std::atoi(v) != 0;
         }();
         cudaStream_t sh_cs = cs;
         if (branch_on) {
@@ -437,10 +390,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             shared_rows();
         }
         g_mp.stamp(11, cs);
-        static const bool no_multi_gr = [] {   // #783 PR-g: STRATA_NO_MULTI_GR=1 keeps the per-token GR calls
-            const char* v = std::getenv("STRATA_NO_MULTI_GR");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        const char* no_multi_gr_env = std::getenv("STRATA_NO_MULTI_GR");
+        const bool no_multi_gr = no_multi_gr_env != nullptr && no_multi_gr_env[0] != '\0' && no_multi_gr_env[0] != '0';
         for (int t = 0; t < T; ++t) {
             if (!(T > 1 && native_moe_combine_enabled())) {
                 if (native_moe_combine_enabled())
@@ -512,14 +463,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
-        static const bool qwen4_draft_head2 = [] {
-#if defined(STRATA_HIP_GFX906)
-            return false;
-#else
-            const char* v = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-#endif
-        }();
+        const char* qwen4_dh2_env = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
+        const bool qwen4_draft_head2 = qwen4_dh2_env != nullptr && qwen4_dh2_env[0] == '1' && qwen4_dh2_env[1] == '\0';
         if (qwen4_draft_head2 && !coupled_rec_) {
             draft_head2_argmax_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, arg_scratch_, out_ids_, probs_, cs);
         } else {

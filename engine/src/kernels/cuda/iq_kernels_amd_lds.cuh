@@ -6,35 +6,29 @@
 #else
 #define STRATA_EXP_LAYOUTS 0
 #endif
-#if defined(STRATA_HIP_GFX906)
-constexpr int kExpModeDefault = 7;
-constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
-constexpr bool kExpLds16 = false; // IQ2_XXS gate/up: R2 as measured on gfx906
-#else
+// Exclusive RX 7800 XT (gfx1101, Wave32) defaults (gfx906 Wave64 path stripped).
 constexpr int kExpModeDefault = 0;
-constexpr int kExpFallback = 0;   // ... the CUDA layout (V100, IQ2_XXS gate/up: R2 183 us vs 113)
-constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS too
-#endif
+constexpr int kExpFallback = 0;
+constexpr bool kExpLds16 = true;
 #if STRATA_EXP_LAYOUTS
-// ---- AMD layouts for the grouped native experts (STRATA_EXP_MODE; 0 = the CUDA one above).
-// 1 (W64): a row per 64-lane wavefront - 4x the wavefronts, ~1-2 calls per lane, a 64-lane butterfly.
-// 2 (R2):  a 32-lane logical warp computes TWO rows in one loop - two independent load chains in flight.
-// Either way a (row, entry) sum does not depend on the window size.
+// ---- AMD layouts for the grouped native experts (STRATA_EXP_MODE; 0 = default, 2 = R2, 4 = R4, 5-8 = LDS).
+// 1 (W64 legacy): emulated safely on Wave32 (gfx1101) via 2 Wave32 halves + LDS reduction (zero Wave64 shuffles).
+// 2 (R2):  a Wave32 computes TWO rows in one loop - two independent load chains in flight.
 template<int TY>
-__device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
+__device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1* x, int nb, int lane,
+                                           float (*s_w64)[2], int row_slot, bool valid) {
     using F = Fmt<TY>;
     float s = 0.0f;
-    for (int k = lane; k < nb * F::ipb; k += 64) {
-        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
+    if (valid) {
+        for (int k = lane; k < nb * F::ipb; k += 64) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
+        }
     }
-#if defined(__HIPCC__)
-#pragma unroll
-    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
-#else
-    __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
-#endif
-    return s;
+    s = warp_sum(s);
+    if ((lane & 31) == 0) s_w64[row_slot][lane >> 5] = s;
+    rowdot_sync_lds();
+    return s_w64[row_slot][0] + s_w64[row_slot][1];
 }
 template<int TY>
 __device__ __forceinline__ void row_dot2(const uint8_t* r0, const uint8_t* r1, const block_q8_1* x, int nb, int lane,
@@ -71,7 +65,7 @@ __device__ __forceinline__ void row_dotn(const uint8_t* const* r, const block_q8
     for (int i = 0; i < NR; ++i) o[i] = warp_sum(acc[i]);
 }
 template<int TG, int MODE>
-__global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 2) native_gu_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
                                                             const int32_t* __restrict__ n_groups,
                                                             const int32_t* __restrict__ ent_tok,
@@ -92,12 +86,14 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
     if constexpr (MODE == 1) {
-        const int lane = threadIdx.x & 63, row = blockIdx.x * 4 + (threadIdx.x >> 6);
-        if (row >= nrow) return;
-        const uint8_t* wr = wrow(row);
+        __shared__ float s_w64[4][2];
+        const int lane = threadIdx.x & 63, rslot = threadIdx.x >> 6, row = blockIdx.x * 4 + rslot;
+        const bool valid = row < nrow;
+        const uint8_t* wr = valid ? wrow(row) : nullptr;
         for (int e = e0; e < e1; ++e) {
-            const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
-            if (lane == 0) put(row, e, v);
+            const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane, s_w64, rslot, valid);
+            if (valid && lane == 0) put(row, e, v);
+            rowdot_sync_lds();
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -128,7 +124,7 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
     }
 }
 template<int TD, int MODE>
-__global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 2) native_down_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
@@ -141,12 +137,14 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     if constexpr (MODE == 1) {
-        const int lane = threadIdx.x & 63, r = blockIdx.x * 4 + (threadIdx.x >> 6);
-        if (r >= nrow) return;
-        const uint8_t* wr = blob + L.down_off + (size_t) r * L.d_row;
+        __shared__ float s_w64[4][2];
+        const int lane = threadIdx.x & 63, rslot = threadIdx.x >> 6, r = blockIdx.x * 4 + rslot;
+        const bool valid = r < nrow;
+        const uint8_t* wr = valid ? (blob + L.down_off + (size_t) r * L.d_row) : nullptr;
         for (int e = e0; e < e1; ++e) {
-            const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane);
-            if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
+            const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane, s_w64, rslot, valid);
+            if (valid && lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
+            rowdot_sync_lds();
         }
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -377,15 +375,9 @@ template<int SG> struct DotG<40, SG> { __device__ static __forceinline__ float f
 constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
-#if defined(STRATA_GFX11_LDS_BARRIER_OCC) && STRATA_GFX11_LDS_BARRIER_OCC && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__))
+// RX 7800 XT (gfx1101): 2 blocks/CU (16 Wave32s/CU -> <= 96 VGPRs/thread) balances LDS occupancy and spill-free regs.
 #define STRATA_LDS_LAUNCH_BOUNDS __launch_bounds__(256, 2)
 #define STRATA_LDS_OCC_BARRIER 1
-#else
-#define STRATA_LDS_LAUNCH_BOUNDS __launch_bounds__(256)
-#define STRATA_LDS_OCC_BARRIER 0
-#endif
 
 template<int TG, int SG, bool TI = false>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -396,13 +388,13 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
                                                             float* __restrict__ gate, float* __restrict__ up) {
     using GT = typename GridOf<TG>::T;
     using F = Fmt<TG>;
-    __shared__ GT sgrid[GridOf<TG>::N];
+    STRATA_SHARED_ALIGN16(GT, sgrid, GridOf<TG>::N);
     extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;       // uniform over the block
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const GT* gsrc = GridOf<TG>::src();
-    for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
+    stage_u32_vec128(reinterpret_cast<uint32_t*>(sgrid), GridOf<TG>::src(),
+                     (int) (GridOf<TG>::N * (sizeof(GT) / sizeof(uint32_t))), tid, 256);
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -416,14 +408,23 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned lon
         const bool is_up = row >= L.n_ff;
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
+    const int row_words = xb * 9;
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
-        __syncthreads();
+        rowdot_sync_lds();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+            int* dst = sx_raw + j * row_words;
+            if (((row_words & 3) == 0) && (((uintptr_t) src & 15u) == 0u) && (((uintptr_t) dst & 15u) == 0u)) {
+                const int4* src4 = reinterpret_cast<const int4*>(src);
+                int4* dst4 = reinterpret_cast<int4*>(dst);
+                const int n4 = row_words >> 2;
+                for (int i = tid; i < n4; i += 256) dst4[i] = src4[i];
+            } else {
+                for (int i = tid; i < row_words; i += 256) dst[i] = src[i];
+            }
         }
-        __syncthreads();
+        rowdot_sync_lds();
         for (int p = 0; p < LDS_RB / 16; ++p) {
             const int row0 = blockIdx.x * LDS_RB + p * 16 + warp, row1 = row0 + 8;
             if (row0 >= nrow) break;

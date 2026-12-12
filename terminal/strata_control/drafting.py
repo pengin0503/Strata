@@ -27,7 +27,9 @@ import json
 import mmap
 import os
 import re
+import shutil
 import struct
+import tempfile
 import sys
 import time
 from dataclasses import dataclass
@@ -38,6 +40,29 @@ MODES = ("auto", "mtp", "dflash2", "off")
 DEFAULT_MODE = "auto"
 LABELS = {"auto": "Auto (recommended)", "mtp": "MTP", "dflash2": "DFlash2", "off": "Off"}
 DRAFTERS = ("mtp", "dflash2", "off")
+_MAX_CACHE_ENTRIES = 64
+_MAX_VOCAB_BYTES = 64 * 1024 * 1024
+
+
+def _reject_json_constant(val: str):
+    raise ValueError(f"invalid JSON constant: {val}")
+
+
+def _json_loads(raw: str):
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    tmp = Path(tmp_name)
+    try:
+        with src.open("rb") as fin, os.fdopen(fd, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1 << 20)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 #: The engine families that have the DFlash2 code (CMakeLists.txt STRATA_HAVE_DFLASH2). Auto picks DFlash2 on these; a computer with any other engine keeps the
 #: MTP. Intel SYCL joined with the DF2-SYCL engine (Arc A750 measured: a tie with the MTP, section 8-9 of phaseA-tests/blackwell/RESULTS-DF2SYCL.md). Metal: the DF2-METAL engine.
@@ -720,8 +745,8 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
             return False
         marker = path.with_name(path.name + ".ok")
         try:
-            known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
+            known = _json_loads(marker.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(known, dict) and known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
                 return True
         except (OSError, ValueError):
             pass
@@ -763,6 +788,8 @@ def engine_reads_selector_q4(exe: str | os.PathLike[str] | None) -> bool:
         return False
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     if key not in _selq4:
+        if len(_selq4) >= _MAX_CACHE_ENTRIES:
+            _selq4.pop(next(iter(_selq4)))
         try:
             with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 _selq4[key] = data.find(_MARK_SELQ4) >= 0
@@ -1009,6 +1036,8 @@ def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
         return None
     key = (str(path), stat.st_size, stat.st_mtime_ns)
     if key not in _forms:
+        if len(_forms) >= _MAX_CACHE_ENTRIES:
+            _forms.pop(next(iter(_forms)))
         _forms[key] = _read_form(path)
     return _forms[key]
 
@@ -1412,7 +1441,10 @@ def vocab_ids_fit(path: Path, n_vocab: int | None = None) -> bool:
     """Is this file a draft vocabulary of the model's tokenizer: whole int32 ids, none below zero or past the vocabulary (the drafter pack's own vocabulary size, 248,320 for Qwen3.8-Flash-Next)?"""
     import array
     try:
-        data = Path(path).read_bytes()
+        p = Path(path)
+        if p.stat().st_size > _MAX_VOCAB_BYTES:
+            return False
+        data = p.read_bytes()
     except OSError:
         return False
     if not data or len(data) % 4:
@@ -1448,7 +1480,7 @@ def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | Non
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return sha256_of(path)
 
 
 def vocab_target(data_dir: str | Path) -> Path:
@@ -1472,10 +1504,7 @@ def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | No
             shipped_hashes = OLD_VOCAB_SHA256 | {_sha256(shipped_vocab(c)) for c in VOCAB_FILES if shipped_vocab(c).is_file()}
             if old == _sha256(new) or old not in shipped_hashes:
                 return target
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(new.read_bytes())
-        tmp.replace(target)
+        _atomic_copy(new, target)
         return target
     except OSError:
         return None
@@ -1496,10 +1525,7 @@ def provide_vocab(data_dir: str | Path | None, choice: str | None = None) -> Pat
         source = shipped_vocab()
         if not source.is_file():
             return None
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(source.read_bytes())
-        tmp.replace(target)
+        _atomic_copy(source, target)
         return target
     except OSError:
         return None

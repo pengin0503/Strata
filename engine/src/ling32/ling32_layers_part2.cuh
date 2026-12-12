@@ -174,7 +174,13 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
 __global__ void __launch_bounds__(128) mla_qabs_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wk, float* __restrict__ qabs, int H, int nope, int rope, int kv_lora) {
     const int th = blockIdx.x, h = th % H;
     extern __shared__ float qs[];
-    for (int d = threadIdx.x; d < nope; d += blockDim.x) qs[d] = q[static_cast<size_t>(th) * (nope + rope) + d];
+    if (((nope | rope) & 3) == 0) {
+        const float4* q4 = reinterpret_cast<const float4*>(q + static_cast<size_t>(th) * (nope + rope));
+        float4* qs4 = reinterpret_cast<float4*>(qs);
+        for (int d = threadIdx.x; d < (nope >> 2); d += blockDim.x) qs4[d] = q4[d];
+    } else {
+        for (int d = threadIdx.x; d < nope; d += blockDim.x) qs[d] = q[static_cast<size_t>(th) * (nope + rope) + d];
+    }
     __syncthreads();
     const int k = blockIdx.y * blockDim.x + threadIdx.x;   // one output column per thread, the columns of a head split over blockIdx.y
     if (k < kv_lora) {
@@ -195,20 +201,64 @@ __global__ void __launch_bounds__(kAttBlk) mla_attn_kernel(const float* __restri
     float* qp = sh + kv_lora;
     float* pr = sh + kv_lora + rope;
     __shared__ float sm[40];
-    for (int k = threadIdx.x; k < kv_lora; k += blockDim.x) qa[k] = qabs[static_cast<size_t>(th) * kv_lora + k];
-    for (int i = threadIdx.x; i < rope; i += blockDim.x) qp[i] = q[static_cast<size_t>(th) * (nope + rope) + nope + i];
+    if (((kv_lora | nope | rope) & 3) == 0) {
+        const float4* qabs4 = reinterpret_cast<const float4*>(qabs + static_cast<size_t>(th) * kv_lora);
+        float4* qa4 = reinterpret_cast<float4*>(qa);
+        for (int k = threadIdx.x; k < (kv_lora >> 2); k += blockDim.x) qa4[k] = qabs4[k];
+        const float4* q4 = reinterpret_cast<const float4*>(q + static_cast<size_t>(th) * (nope + rope) + nope);
+        float4* qp4 = reinterpret_cast<float4*>(qp);
+        for (int i = threadIdx.x; i < (rope >> 2); i += blockDim.x) qp4[i] = q4[i];
+    } else {
+        for (int k = threadIdx.x; k < kv_lora; k += blockDim.x) qa[k] = qabs[static_cast<size_t>(th) * kv_lora + k];
+        for (int i = threadIdx.x; i < rope; i += blockDim.x) qp[i] = q[static_cast<size_t>(th) * (nope + rope) + nope + i];
+    }
     __syncthreads();
     constexpr int kMaxAcc = 2;  // kv_lora <= 512
     float acc[kMaxAcc] = {0.0f, 0.0f};
     float m = -FLT_MAX, l = 0.0f;
+    const bool vec4_ok = ((kv_lora | rope) & 3) == 0;
     for (int j0 = 0; j0 < L; j0 += kAttBlk) {
         const int n = min(kAttBlk, L - j0);
         float sc = -FLT_MAX;
         if (threadIdx.x < n) {
             const size_t row = static_cast<size_t>(j0 + threadIdx.x) * W;
             float a = 0.0f;
-            for (int k = 0; k < kv_lora; ++k) a += qa[k] * ldc(cache, row + k, cache_f32);
-            for (int i = 0; i < rope; ++i) a += qp[i] * ldc(cache, row + kv_lora + i, cache_f32);
+            if (vec4_ok) {
+                const float4* qa4 = reinterpret_cast<const float4*>(qa);
+                const float4* qp4 = reinterpret_cast<const float4*>(qp);
+                if (cache_f32) {
+                    const float4* cr4 = reinterpret_cast<const float4*>(static_cast<const float*>(cache) + row);
+                    for (int k = 0; k < (kv_lora >> 2); ++k) {
+                        const float4 qv = qa4[k], cv = cr4[k];
+                        a += qv.x * cv.x + qv.y * cv.y + qv.z * cv.z + qv.w * cv.w;
+                    }
+                    const float4* cp4 = cr4 + (kv_lora >> 2);
+                    for (int i = 0; i < (rope >> 2); ++i) {
+                        const float4 qv = qp4[i], cv = cp4[i];
+                        a += qv.x * cv.x + qv.y * cv.y + qv.z * cv.z + qv.w * cv.w;
+                    }
+                } else {
+                    const uint2* cr4 = reinterpret_cast<const uint2*>(static_cast<const __half*>(cache) + row);
+                    for (int k = 0; k < (kv_lora >> 2); ++k) {
+                        const float4 qv = qa4[k];
+                        const uint2 pk = cr4[k];
+                        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+                        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+                        a += qv.x * lo.x + qv.y * lo.y + qv.z * hi.x + qv.w * hi.y;
+                    }
+                    const uint2* cp4 = cr4 + (kv_lora >> 2);
+                    for (int i = 0; i < (rope >> 2); ++i) {
+                        const float4 qv = qp4[i];
+                        const uint2 pk = cp4[i];
+                        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+                        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+                        a += qv.x * lo.x + qv.y * lo.y + qv.z * hi.x + qv.w * hi.y;
+                    }
+                }
+            } else {
+                for (int k = 0; k < kv_lora; ++k) a += qa[k] * ldc(cache, row + k, cache_f32);
+                for (int i = 0; i < rope; ++i) a += qp[i] * ldc(cache, row + kv_lora + i, cache_f32);
+            }
             sc = a * scale;
         }
         const float cm = block_max(sc, sm);
@@ -245,15 +295,38 @@ __global__ void __launch_bounds__(128) mla_out_kernel(const float* __restrict__ 
     const int t = blockIdx.x, h = blockIdx.y, th = t * H + h;
     const int rows_per = (vhead + gridDim.z - 1) / gridDim.z, v0 = blockIdx.z * rows_per, v1 = min(vhead, v0 + rows_per);   // the rows of a head split over blockIdx.z
     extern __shared__ float cs[];
-    for (int k = threadIdx.x; k < kv_lora; k += blockDim.x) cs[k] = ctx[static_cast<size_t>(th) * kv_lora + k];
+    const bool vec8 = (kv_lora & 7) == 0;
+    if (vec8) {
+        const float4* ctx4 = reinterpret_cast<const float4*>(ctx + static_cast<size_t>(th) * kv_lora);
+        float4* cs4 = reinterpret_cast<float4*>(cs);
+        for (int k = threadIdx.x; k < (kv_lora >> 2); k += blockDim.x) cs4[k] = ctx4[k];
+    } else {
+        for (int k = threadIdx.x; k < kv_lora; k += blockDim.x) cs[k] = ctx[static_cast<size_t>(th) * kv_lora + k];
+    }
     __syncthreads();
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const float g = sigmoidf(gate[th]);
     for (int v = v0 + w; v < v1; v += nw) {
         const uint16_t* row = wv + (static_cast<size_t>(h) * vhead + v) * kv_lora;
         float a = 0.0f;
+        if (vec8) {
+            const uint4* row8 = reinterpret_cast<const uint4*>(row);
+            const float4* cs4 = reinterpret_cast<const float4*>(cs);
+            const int n8 = kv_lora >> 3;
+#pragma unroll 2
+            for (int k8 = lane; k8 < n8; k8 += 32) {
+                const uint4 pk = row8[k8];
+                const float4 c0 = cs4[k8 * 2];
+                const float4 c1 = cs4[k8 * 2 + 1];
+                a += c0.x * bf16f(pk.x & 0xffffu) + c0.y * bf16f(pk.x >> 16) +
+                     c0.z * bf16f(pk.y & 0xffffu) + c0.w * bf16f(pk.y >> 16) +
+                     c1.x * bf16f(pk.z & 0xffffu) + c1.y * bf16f(pk.z >> 16) +
+                     c1.z * bf16f(pk.w & 0xffffu) + c1.w * bf16f(pk.w >> 16);
+            }
+        } else {
 #pragma unroll 8
-        for (int k = lane; k < kv_lora; k += 32) a += cs[k] * bf16f(row[k]);
+            for (int k = lane; k < kv_lora; k += 32) a += cs[k] * bf16f(row[k]);
+        }
         a = warp_sum(a);
         if (lane == 0) out[static_cast<size_t>(th) * vhead + v] = a * g;
     }
@@ -333,11 +406,7 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
 //   * every block redoes the (tiny) rmsnorm with the identical code (256 threads, same reduction order) into shared memory; block 0 writes `cur` for the experts;
 //   * 8 rows of the gate matrix per block, one warp per row, all 20 weight float4 of a lane loaded up front (memory-level parallelism) and summed in the same order as gemv_f32_kernel;
 //   * the last block to finish (atomic counter, self-resetting) routes: group scores, top groups, top-8 by warp argmax rounds, weights.
-#if defined(STRATA_USE_HIP)
-#define L32_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // the data of other blocks, read after their fence
-#else
-#define L32_LDCG(p) __ldcg(p)
-#endif
+#define L32_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // RX 7800 XT (HIP): L2-coherent read after __threadfence()
 constexpr int RF_D = 2560, RF_E = 512, RF_KV = RF_D / 128;
 __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const float* __restrict__ gamma, float eps, float* cur, const float* __restrict__ gate_w,
                                                            const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
@@ -376,10 +445,17 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
     }
     __syncthreads();
     const float r = 1.0f / sqrtf(part[0] / static_cast<float>(RF_D) + eps);
-    for (int i = tid; i < RF_D; i += 256) {
-        const float y = x[i] * r * gamma[i];
-        ys[i] = y;
-        if (blockIdx.x == 0) cur[i] = y;
+    {
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const float4* g4 = reinterpret_cast<const float4*>(gamma);
+        float4* ys4_dst = reinterpret_cast<float4*>(ys);
+        float4* cur4 = reinterpret_cast<float4*>(cur);
+        for (int i = tid; i < RF_D / 4; i += 256) {
+            const float4 xv = x4[i], gv = g4[i];
+            const float4 yv = make_float4(xv.x * r * gv.x, xv.y * r * gv.y, xv.z * r * gv.z, xv.w * r * gv.w);
+            ys4_dst[i] = yv;
+            if (blockIdx.x == 0) cur4[i] = yv;
+        }
     }
     __syncthreads();
     // the gate GEMV row of this warp: gemv_f32_kernel's arithmetic

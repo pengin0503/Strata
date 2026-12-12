@@ -24,7 +24,7 @@ import { markEngine, engineRefusal } from './engine-version.mjs';
 import { friendlyModelName } from './model-names.mjs';
 import {
   sleep, safeReadJson as readJson, terminateProcess, stopProcessGracefully,
-  attachStreamLines, executeCommand, freePort as findFreePort,
+  attachStreamLines, executeCommand, freePort as findFreePort, linuxRocmEnv,
   createMcpClient, startPackagedInstance, createUpdateRunner,
 } from './native-control-spawn.mjs';
 import {
@@ -91,7 +91,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
   const { startWaitCeiling, startWaitFor } = createStartWaitHelper(control, () => snapshot);
 
   let dflash2Served = null, dflash2Support = null, dflash2Selq4 = false, dflash2Split = false;
-  function probeDrafting(){if(!packaged||dflash2Served!==null||typeof control.draftingPlan!=='function')return;dflash2Served=false;control.draftingPlan({mode:'auto'}).then(p=>{dflash2Served=p.serves===true;dflash2Support=p.serves===true&&p.support&&p.support_line?{level:p.support,line:p.support_line}:null;dflash2Selq4=p.serves===true&&p.selq4===true;dflash2Split=p.split===true;emit();}).catch(()=>{});}
+  function probeDrafting(){if(!packaged||dflash2Served!==null||typeof control.draftingPlan!=='function')return;dflash2Served=false;control.draftingPlan({mode:'auto'}).then(p=>{dflash2Served=p?.serves===true;dflash2Support=p?.serves===true&&p.support&&p.support_line?{level:p.support,line:p.support_line}:null;dflash2Selq4=p?.serves===true&&p.selq4===true;dflash2Split=p?.split===true;emit();}).catch(()=>{});}
 
   const prefsStore = createPreferencesStore({
     settingsPath, packaged, instances,
@@ -246,7 +246,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
         maybeAutoLoadLastModel();
       } catch (error) {
         failedReads++;
-        snapshot = { ...snapshot, available: false, error: error.message };
+        snapshot = { ...snapshot, available: false, error: error?.message ?? String(error) };
         lastRead = !everRead && failedReads < READ_TRIES ? Date.now() - 45000 + RETRY_MS : Date.now();
       }
       emit();
@@ -266,10 +266,10 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     await refresh(); if (!snapshot.available) throw new Error(snapshot.error);
     args = await controlDrafter(args);
     const result = await tool('strata_install', installArgs(args, false));
-    const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{}}
+    const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes?.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{}}
     return result;
   }
-  function installArgs(args,confirm){const allowed=['family','model','context','vision','kv','gpu','gpus','backend','low_ram','port','gguf_dir','drafter','mtp'];const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(custom)allowed.push('custom_label');if(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);return {...(data?{data_dir:data}:{}),...Object.fromEntries(allowed.filter(k=>args[k]!==undefined).map(k=>[k,args[k]])),...(/^\d{1,2}$/.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),...(packaged&&args.vision===undefined&&!isHy4Family(args.family)&&!isInklingFamily(args.family)?{vision:'no'}:{}),confirm};}
+  function installArgs(args,confirm){const allowed=['family','model','context','vision','kv','gpu','gpus','backend','low_ram','port','gguf_dir','drafter','mtp'];const custom=customLabel(args.custom_label);args={...args,custom_label:custom};if(custom)allowed.push('custom_label');if(args.drafter===undefined&&args.drafting!==undefined||args.drafter===undefined&&dflash2Served===true){const d=resolveDrafter(args.drafting,args.family,dflash2Served,dflash2Split);if(d==='dflash2')args={...args,drafter:'dflash2'};else if(d==='off'&&args.mtp===undefined)args={...args,mtp:'off'};}const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes?.find(s=>s.model===args.model);const existing=custom?undefined:snapshot.installed?.models?.find(m=>m.model===size?.id);if(args.gguf_dir===undefined&&existing?.ownGgufDir)args={...args,gguf_dir:existing.ownGgufDir};if(args.gguf_dir===undefined&&!existing?.ready&&size?.local_files_path&&existsSync(size.local_files_path))args={...args,gguf_dir:size.local_files_path};const own=args.data_dir===undefined?existing?.runDataFolder:undefined;const data=own??nativeDataDirectory(ownFilesDataFolder(args.data_dir??(args.gguf_dir?undefined:existing?.dataFolder)??preferences.downloadDirectory??modelsDirectory?.(),args));if(data&&packaged&&!args.data_dir&&!own)rememberDataFolder(controlSettingsFile(),data);return {...(data?{data_dir:data}:{}),...Object.fromEntries(allowed.filter(k=>args[k]!==undefined).map(k=>[k,args[k]])),...(/^\d{1,2}$/.test(String(args.gpus??''))?{gpu:Number(args.gpus),gpus:undefined}:{}),...(packaged&&args.vision===undefined&&!isHy4Family(args.family)&&!isInklingFamily(args.family)?{vision:'no'}:{}),confirm};}
 
   function externalRunning() { return Array.isArray(snapshot.external) ? snapshot.external.filter(s => ![...instances.values()].some(i => i.port === s.port)) : []; }
 
@@ -366,7 +366,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     try { const { path } = recordFile(model), args = { model, multiple: true }, drafts = await draftPlan(args, path); return await fetchAutoDrafter(job, args, path, drafts, { after }); } catch { return false; }
   }
   async function installMtpLayer(job,args,config){
-    const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
+    const fam=snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===args.model)),size=fam?.sizes?.find(s=>s.id===args.model);
     if(!fam||!size)return;
     job.summary='Downloading the MTP drafter…';emit();
     const native=(()=>{const a=(config.args??[]).map(String),i=a.indexOf('--native');return i>=0?(a[i+1]??''):'';})();
@@ -444,9 +444,9 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       });
       startWait = res.startWait; retried = res.retried; adopted = res.adopted; parallelNote = res.parallelNote;
     } else {
-      proc=spawnProcess(py,[join(repo(),'serve/server.py'),'--engine','strata','--config',configPath,'--port',String(cfg.port),'--host','127.0.0.1'],{cwd:repo(),detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:sourceServerEnvironment()});
+      proc=spawnProcess(py,[join(repo(),'serve/server.py'),'--engine','strata','--config',configPath,'--port',String(cfg.port),'--host','127.0.0.1'],{cwd:repo(),detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:linuxRocmEnv(sourceServerEnvironment())});
       instances.set(id, instance); processes.set(id, proc); if (!defaultId || !args.multiple || wasDefault) defaultId = id;
-      for (const stream of [proc.stdout, proc.stderr]) attachStreamLines(stream, lines => { lines.forEach(line => append(id, line.replaceAll(key, '[redacted]'))); job.summary = lines.at(-1) ?? job.summary; emit(); });
+      for (const stream of [proc.stdout, proc.stderr]) attachStreamLines(stream, lines => { lines.forEach(line => append(id, key ? line.replaceAll(key, '[redacted]') : line)); job.summary = lines.at(-1) ?? job.summary; emit(); });
       proc.on('error', error => { if (processes.get(id) === proc) processes.delete(id); instance.status = 'error'; instance.error = error.message; emit(); });
       proc.on('exit', code => { if (processes.get(id) === proc) processes.delete(id); if (instances.has(id) && instance.status !== 'unloading') { instance.status = 'error'; instance.error = `Engine stopped${code === null ? '' : ` (exit ${code})`}. Open diagnostics or reload.`; emit(); } });
       emit();

@@ -62,11 +62,7 @@
             }
         };
         if (n == 1) {
-            CK(cudaStreamSynchronize(st));   // the pinned staging is free again
-            hpin[0] = toks[0];
-            hpin[1] = (int32_t) pos;
-            CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            k_q36_set_tok_pos<<<1, 1, 0, st>>>(tok, pos0, toks[0], (int32_t) pos);
             chunk_pictures(pos, 1);
             rows_deferred = true;
             // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly
@@ -84,19 +80,17 @@
         }
         for (int64_t i = 0; i < n; i += tmax) {
             const int T = (int) std::min<int64_t>(tmax, n - i);
-            CK(cudaStreamSynchronize(st));
-            hpin[1] = (int32_t) pos;
+            const bool do_mtp = m->has_mtp && mtp_d > 0;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            k_q36_set_pos<<<1, 1, 0, st>>>(pos0, do_mtp ? pos0_m : nullptr, (int32_t) pos);
             chunk_pictures(pos, T);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
-            if (m->has_mtp && mtp_d > 0) {
+            if (do_mtp) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
                 if (T > 1)
                     CK(cudaMemcpyAsync(mtp_seed() + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-                CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
                 forward_mtp(T, pos, mtp_seed(), false, false);
             }
             CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
@@ -134,30 +128,24 @@
     /// row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
     void run_rows(const Group* gr, int G, bool verify) {
         sess[(size_t) cur].pos = pos;
-        CK(cudaStreamSynchronize(st));   // the pinned staging is free again
+        Q36RowMeta8 meta{};
         int64_t pmax = 0;
         int T = 0;
         for (int g = 0; g < G; ++g) {
             const Sess& ss = sess[(size_t) gr[g].slot];
-            hrow[40 + g] = gr[g].slot;
-            hrow[48 + g] = T;
-            hrow[56 + g] = gr[g].n;
+            meta.gslot[g] = gr[g].slot;
+            meta.grow0[g] = T;
+            meta.gcnt[g] = gr[g].n;
             for (int j = 0; j < gr[g].n; ++j) {
-                hrow[T] = gr[g].tok[j];
-                hrow[8 + T] = (int32_t) (ss.pos + j);
-                hrow[16 + T] = gr[g].slot;
-                hrow[24 + T] = ss.rdelta;
+                meta.tok[T] = gr[g].tok[j];
+                meta.rcell[T] = (int32_t) (ss.pos + j);
+                meta.rslot[T] = gr[g].slot;
+                meta.rdelta[T] = ss.rdelta;
                 ++T;
             }
             pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
         }
-        CK(cudaMemcpyAsync(tok, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        k_q36_set_rows<<<1, 32, 0, st>>>(tok, d_rcell, d_rslot, d_rdelta, d_gslot, d_grow0, d_gcnt, meta, T, G);
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
@@ -190,8 +178,9 @@
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         sess[(size_t) cur].pos = pos;
-        for (int i = 0; i < G; ++i) hrow[56 + i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        Q36Tok8 gcnt{};
+        for (int i = 0; i < G; ++i) gcnt.v[i] = keep[i];
+        k_q36_set_gcnt<<<1, 32, 0, st>>>(d_gcnt, gcnt, G);
         rows_mode = true;
         rows_G = G;
         run_graph_key(2000 + G, [&] {
@@ -226,20 +215,17 @@
             pick_mr = dalloc_t<int32_t>(kVerify);
         }
         sess[(size_t) cur].pos = pos;
-        CK(cudaStreamSynchronize(st));
+        Q36RowMeta8 meta{};
         int64_t pmax = 0;
         for (int r = 0; r < T; ++r) {
-            hrow[r] = rows[r].tok;
-            hrow[8 + r] = (int32_t) rows[r].cell;
-            hrow[16 + r] = rows[r].slot;
-            hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
+            meta.tok[r] = rows[r].tok;
+            meta.rcell[r] = (int32_t) rows[r].cell;
+            meta.rslot[r] = rows[r].slot;
+            meta.rdelta[r] = sess[(size_t) rows[r].slot].rdelta;
             pmax = std::max<int64_t>(pmax, rows[r].cell);
             CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * N, rows[r].seed, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         }
-        CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        k_q36_set_mtp_rows<<<1, 32, 0, st>>>(tok_m, d_rcell, d_rslot, d_rdelta, meta, T);
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
@@ -327,13 +313,11 @@
         const int N = (int) m->g.n_embd;
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
-        CK(cudaStreamSynchronize(st));
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
-        for (int i = 0; i < (int) fix.size(); ++i) hpin[16 + i] = fix[(size_t) i];
-        hpin[16 + fix.size()] = x_tok;
-        hpin[1] = (int32_t) (pos - (int64_t) fix.size());
-        CK(cudaMemcpyAsync(tok_m, hpin + 16, (size_t) T0 * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        Q36Tok8 tv0{};
+        for (int i = 0; i < (int) fix.size(); ++i) tv0.v[i] = fix[(size_t) i];
+        tv0.v[fix.size()] = x_tok;
+        k_q36_set_tok_vec<<<1, 32, 0, st>>>(tok_m, pos0_m, tv0, T0, (int32_t) (pos - (int64_t) fix.size()));
         // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
         float* seeds = mtp_seed();
         if (!fix.empty())
@@ -348,10 +332,7 @@
         }
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
-            hpin[0] = drafts[(size_t) d - 1];
-            hpin[1] = (int32_t) (pos + d);
-            CK(cudaMemcpyAsync(tok_m, hpin, 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            k_q36_set_tok_pos<<<1, 1, 0, st>>>(tok_m, pos0_m, drafts[(size_t) d - 1], (int32_t) (pos + d));
             CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
             if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
@@ -362,11 +343,10 @@
         }
         // the verify window
         const int T = D + 1;
-        hpin[16] = x_tok;
-        for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
-        hpin[1] = (int32_t) pos;
-        CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        Q36Tok8 tv{};
+        tv.v[0] = x_tok;
+        for (int d = 0; d < D; ++d) tv.v[1 + d] = drafts[(size_t) d];
+        k_q36_set_tok_vec<<<1, 32, 0, st>>>(tok, pos0, tv, T, (int32_t) pos);
         rows_deferred = true;
         graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
         rows_deferred = false;

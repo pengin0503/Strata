@@ -49,11 +49,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
     };
     std::vector<Sl> sl(S);
+    for (Sl& s : sl) s.tok.reserve(static_cast<size_t>(std::min(max_ctx, 4096)));
     std::deque<int> adm;            // slots being read, oldest first
     LineInput in;
     in.start();
     std::string line, err;
     std::vector<int> cnt;
+    std::vector<float> solo_lg;
+    std::vector<const float*> solo_crow;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
@@ -94,8 +97,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
         int done = start, last_off = 0, last_n = 0;
         bool cancelled = false;
-        std::vector<float> lg;
-        std::vector<const float*> crow;
+        std::vector<float>& lg = solo_lg;
+        lg.clear();
+        std::vector<const float*>& crow = solo_crow;
+        crow.clear();
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
@@ -184,7 +189,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const size_t p1 = bline.find(' ');
         const size_t p2 = p1 == std::string::npos ? p1 : bline.find(' ', p1 + 1);
         if (p2 == std::string::npos) { proto(co ? "ERR expected: BCO <slot> <ids>" : "ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
-        const int k = std::atoi(bline.substr(p1 + 1, p2 - p1 - 1).c_str());
+        const int k = std::atoi(bline.c_str() + p1 + 1);
         GenReq q;
         std::string perr;
         if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
@@ -236,7 +241,6 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         }
         s.colg_ok = false;
         s.colg.clear();
-        s.colg.shrink_to_fit();
         int start = 0;
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
@@ -325,6 +329,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     };
 
     std::vector<int> rows, ids, am, jk, jn, jw, jids, order;
+    rows.reserve(S); ids.reserve(S); am.reserve(S);
+    jk.reserve(S); jn.reserve(S); jw.reserve(S); order.reserve(S);
+    jids.reserve(static_cast<size_t>(std::max(cfg.chunk, 1)));
     std::vector<float> lgall, jl;
     for (;;) {
         // ---- lines: block when there is nothing to run, otherwise take what has arrived
