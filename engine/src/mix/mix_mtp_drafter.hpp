@@ -7,7 +7,6 @@
 // Mix1GpuModel's embed_row_f32 + i8 lm_head.
 #pragma once
 
-#include "strata/core/format_agnostic_opt.hpp"
 #include "strata/core/mix1_gpu_model.hpp"
 #include "strata/kernels/mix_mad1_gfx1101.hpp"
 #include "strata/q4lite/q4_file.hpp"
@@ -25,7 +24,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,15 +71,11 @@ struct MixMtpDrafter {
     const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
     const uint16_t *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
 
-    // 256 routed experts (Section 4 of MTP.strata; Wave 22: optional pinned DDR5 RAM tier)
+    // 256 routed experts (Section 4 of MTP.strata)
     uint8_t* sec4 = nullptr;
-    uint8_t* h_sec4_ram_pinned = nullptr;
-    const uint8_t* sec4_dev_base = nullptr;
     strata::q4lite::ExpertDesc* d_experts = nullptr;
     const uint8_t** slab_tab = nullptr;
     size_t expert_bytes = 0;
-    size_t expert_ram_bytes = 0;
-    int expert_ram_count = 0;
 
     // Scratch & KV arena
     void* arena = nullptr;
@@ -103,7 +97,6 @@ struct MixMtpDrafter {
     bool use_frspec_48k = false;
     int frspec_rows = 0;
     int32_t* d_fr_ids = nullptr;
-    std::vector<int32_t> h_fr_ids;
     uint8_t* d_lm_q4 = nullptr;
     uint16_t* d_lm_s4 = nullptr;
     size_t q4_lm_bytes = 0;
@@ -113,18 +106,30 @@ struct MixMtpDrafter {
     bool ref_warmed[kMaxN + 1] = {};
     hipGraphExec_t ref_nohead_graph[kMaxN + 1] = {};
     bool ref_nohead_warmed[kMaxN + 1] = {};
-    const float* ref_R_ptr[kMaxN + 1] = {};
-    const float* ref_nohead_R_ptr[kMaxN + 1] = {};
-    bool use_fused_moe = false;
-    bool legacy_r_copy = false;
-    int *d_ridx = nullptr, *d_arg = nullptr, *d_moe_ctr = nullptr;
+    int *d_ridx = nullptr, *d_arg = nullptr;
 
-    // Optional shared GPU lm_head LoRA (non-owning d_lora_A / d_lora_B, owning d_lora_B_fr / d_lora_z)
+    // Optional shared GPU lm_head LoRAs (non-owning A / B, owning lm_head_lora_B_fr / d_lora_z)
+    struct LmHeadLoraRef {
+        const uint16_t* A = nullptr;
+        const uint16_t* B = nullptr;
+        int rank = 0;
+        float scale = 0.0f;
+    };
+    std::vector<LmHeadLoraRef> lm_head_loras;
+    std::vector<uint16_t*> lm_head_lora_B_fr;
+    struct LmHeadLoraQ8Ref {
+        const void* d_A_q8 = nullptr;
+        const void* d_B_q8 = nullptr;
+        int rank = 0;
+        float eff_scale = 0.0f;
+    };
+    std::vector<LmHeadLoraQ8Ref> lm_head_loras_q8;
+    size_t lora_B_fr_bytes = 0;
     const uint16_t* d_lora_A = nullptr;
     const uint16_t* d_lora_B = nullptr;
     uint16_t* d_lora_B_fr = nullptr;
-    size_t lora_b_fr_bytes = 0;
     float* d_lora_z = nullptr;
+    int lora_z_cap = 0;
     int lora_rank = 0;
     float lora_eff_scale = 0.0f;
 
@@ -132,8 +137,6 @@ struct MixMtpDrafter {
     int* h_arg_pinned = nullptr;
 
     hipStream_t stream = nullptr;
-    hipEvent_t ev_emb_h2d = nullptr;
-    bool emb_h2d_inflight = false;
     const strata::core::Mix1GpuModel* target = nullptr;
     int max_ctx = 4096;
     double load_sec = 0.0;
@@ -142,9 +145,6 @@ struct MixMtpDrafter {
     static uint16_t f32_to_bf16(float f) {
         uint32_t u = 0;
         std::memcpy(&u, &f, sizeof(uint32_t));
-        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-            return static_cast<uint16_t>((u >> 16) | 0x0040u);  // quiet NaN, avoid Inf overflow
-        }
         return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
     }
 
@@ -264,8 +264,6 @@ struct MixMtpDrafter {
         w_bytes = f32_tot + bf16_tot;
 
         // 3. Section 4 experts (repack with fp16 S_xd = 1.0 prefix, identical to Q4Mtp::load)
-        // Wave 22: Optional / auto-budgeted cold MTP MoE expert DDR5 RAM tiering via slab_tab
-        // (zero kernel changes, 0 B SSD writes; default off to preserve --baseline/--tuned).
         {
             const uint64_t tot = f.section_bytes(4), base = f.section_offset(4);
             const size_t sx = static_cast<size_t>(c.I_moe) * 2;
@@ -276,7 +274,8 @@ struct MixMtpDrafter {
                 if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
             }
             std::vector<strata::q4lite::ExpertDesc> desc(c.n_exp);
-            size_t total_packed = 0;
+            std::vector<size_t> offs(c.n_exp);
+            size_t cur = 0;
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
                 const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
@@ -285,134 +284,24 @@ struct MixMtpDrafter {
                 d.dn_code = en.dn_code_id;
                 d.dn_off = static_cast<int>(sx + en.dn_offset);
                 d.body_bytes = static_cast<int>((sx + en.dn_offset + dn_b + 255) / 256 * 256);
-                total_packed += static_cast<size_t>(d.body_bytes);
+                d.off = cur;
+                offs[e] = cur;
+                cur += static_cast<size_t>(d.body_bytes);
                 desc[e] = d;
             }
-
-            // Decide how many hot experts stay in VRAM vs cold experts tiered to pinned DDR5 RAM.
-            int vram_keep = c.n_exp;
-            if (const char* env_tier = std::getenv("STRATA_MIX_MTP_EXPERT_RAM_TIER")) {
-                if (std::strcmp(env_tier, "0") == 0 || std::strcmp(env_tier, "off") == 0 ||
-                    std::strcmp(env_tier, "false") == 0) {
-                    vram_keep = c.n_exp;
-                } else if (std::strcmp(env_tier, "auto") == 0) {
-                    size_t free_b = 0, total_b = 0;
-                    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
-                        size_t eff_free_b = free_b;
-                        if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
-                            const long long cap_v = std::atoll(cap_env);
-                            if (cap_v >= 4096) {
-                                const size_t cap_b = static_cast<size_t>(cap_v) << 20;
-                                const size_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
-                                const size_t cap_avail = (cap_b > used_b) ? (cap_b - used_b) : 0;
-                                eff_free_b = std::min(eff_free_b, cap_avail);
-                            }
-                        }
-                        size_t reserve_mib = 1024;
-                        if (const char* env_res = std::getenv("STRATA_MIX_MTP_EXPERT_VRAM_RESERVE_MIB")) {
-                            const long r = std::strtol(env_res, nullptr, 10);
-                            if (r >= 0 && r <= 16384) reserve_mib = static_cast<size_t>(r);
-                        }
-                        const size_t reserve_b = reserve_mib << 20;
-                        if (eff_free_b < reserve_b + total_packed) {
-                            const size_t budget = (eff_free_b > reserve_b) ? (eff_free_b - reserve_b) : 0;
-                            size_t used = 0;
-                            vram_keep = 0;
-                            for (int e = 0; e < c.n_exp; ++e) {
-                                const size_t eb = static_cast<size_t>(desc[e].body_bytes);
-                                if (used + eb > budget) break;
-                                used += eb;
-                                ++vram_keep;
-                            }
-                        }
-                    }
-                } else if (std::strcmp(env_tier, "1") == 0 || std::strcmp(env_tier, "on") == 0 ||
-                           std::strcmp(env_tier, "true") == 0 || std::strcmp(env_tier, "all") == 0) {
-                    vram_keep = 0;
-                    if (const char* env_keep = std::getenv("STRATA_MIX_MTP_EXPERT_VRAM_COUNT")) {
-                        char* endp = nullptr;
-                        const long k = std::strtol(env_keep, &endp, 10);
-                        if (endp != env_keep) {
-                            vram_keep = static_cast<int>(std::max<long>(0, std::min<long>(k, c.n_exp)));
-                        }
-                    }
-                } else {
-                    char* endp = nullptr;
-                    const long offload = std::strtol(env_tier, &endp, 10);
-                    if (endp != env_tier && offload > 0) {
-                        const int off_clamped = static_cast<int>(std::min<long>(offload, c.n_exp));
-                        vram_keep = c.n_exp - off_clamped;
-                    }
-                }
-            }
-
-            std::vector<uint8_t> in_vram(static_cast<size_t>(c.n_exp), 1);
-            std::vector<size_t> pool_offs(static_cast<size_t>(c.n_exp), 0);
-            size_t vram_cur = 0, ram_cur = 0;
-            for (int e = 0; e < c.n_exp; ++e) {
-                const size_t eb = static_cast<size_t>(desc[e].body_bytes);
-                if (e < vram_keep) {
-                    in_vram[e] = 1;
-                    pool_offs[e] = vram_cur;
-                    desc[e].off = vram_cur;
-                    vram_cur += eb;
-                } else {
-                    in_vram[e] = 0;
-                    pool_offs[e] = ram_cur;
-                    desc[e].off = ram_cur;
-                    ram_cur += eb;
-                }
-            }
-
-            const uint8_t* d_sec4_ram = nullptr;
-            if (ram_cur > 0) {
-                check(hipHostMalloc(&h_sec4_ram_pinned, ram_cur, hipHostMallocMapped), "mtp sec4 ram pinned");
-                void* d_ram_ptr = nullptr;
-                check(hipHostGetDevicePointer(&d_ram_ptr, h_sec4_ram_pinned, 0), "mtp sec4 ram devptr");
-                d_sec4_ram = static_cast<const uint8_t*>(d_ram_ptr);
-            }
-
-            // Avoid full-buffer zero-fill on DDR5; zero only each expert's 0..255B alignment tail.
-            std::unique_ptr<uint8_t[]> packed_vram(vram_cur > 0 ? new uint8_t[vram_cur] : nullptr);
+            std::vector<uint8_t> packed(cur, 0);
             for (int e = 0; e < c.n_exp; ++e) {
                 const auto& en = f.expert(0, e);
-                uint8_t* dst = in_vram[e] ? (packed_vram.get() + pool_offs[e]) : (h_sec4_ram_pinned + pool_offs[e]);
-                uint16_t* sxd = reinterpret_cast<uint16_t*>(dst);
+                uint16_t* sxd = reinterpret_cast<uint16_t*>(packed.data() + offs[e]);
                 for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;  // fp16 1.0
                 const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
-                const size_t body_len = static_cast<size_t>(en.dn_offset) + dn_b;
-                if (en.body_offset > raw.size() || body_len > raw.size() - en.body_offset ||
-                    sx + body_len > static_cast<size_t>(desc[e].body_bytes)) {
-                    err = "MTP expert body_offset/body_len out of bounds";
-                    return false;
-                }
-                std::memcpy(dst + sx, raw.data() + en.body_offset, body_len);
-                const size_t payload_b = sx + body_len;
-                const size_t pad_b = static_cast<size_t>(desc[e].body_bytes) - payload_b;
-                if (pad_b > 0) std::memset(dst + payload_b, 0, pad_b);
+                std::memcpy(packed.data() + offs[e] + sx, raw.data() + en.body_offset, static_cast<size_t>(en.dn_offset) + dn_b);
             }
-            // Release raw staging buffer before VRAM allocation/upload to cut peak DDR5 RSS in half.
-            raw.clear();
-            raw.shrink_to_fit();
-
-            if (vram_cur > 0) {
-                check(hipMalloc(&sec4, vram_cur), "mtp sec4");
-                check(hipMemcpy(sec4, packed_vram.get(), vram_cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
-            }
-            sec4_dev_base = sec4 ? sec4 : d_sec4_ram;
-            expert_bytes = vram_cur;
-            expert_ram_bytes = ram_cur;
-            expert_ram_count = c.n_exp - vram_keep;
-            if (expert_ram_count > 0) {
-                std::fprintf(stderr,
-                             "MTP expert RAM tier: %d/%d cold experts in pinned DDR5 RAM (%.1f MiB RAM, %.1f MiB VRAM, 0 B SSD)\n",
-                             expert_ram_count, c.n_exp, ram_cur / 1048576.0, vram_cur / 1048576.0);
-            }
-
+            check(hipMalloc(&sec4, cur), "mtp sec4");
+            check(hipMemcpy(sec4, packed.data(), cur, hipMemcpyHostToDevice), "mtp sec4 h2d");
+            expert_bytes = cur;
             std::vector<const uint8_t*> slabs(c.n_exp);
-            for (int e = 0; e < c.n_exp; ++e) {
-                slabs[e] = in_vram[e] ? (sec4 + pool_offs[e]) : (d_sec4_ram + pool_offs[e]);
-            }
+            for (int e = 0; e < c.n_exp; ++e) slabs[e] = sec4 + desc[e].off;
             check(hipMalloc(&d_experts, desc.size() * sizeof(strata::q4lite::ExpertDesc)), "mtp d_experts");
             check(hipMemcpy(d_experts, desc.data(), desc.size() * sizeof(strata::q4lite::ExpertDesc), hipMemcpyHostToDevice), "mtp d_experts h2d");
             check(hipMalloc(&slab_tab, slabs.size() * sizeof(void*)), "mtp slab_tab");
@@ -442,21 +331,13 @@ struct MixMtpDrafter {
             &d_lg
         };
         const size_t asc_b = al(strata::q4lite::attn_scratch_bytes(as, kMaxN, max_ctx));
-        int mtp_kv_ram_min_ctx = 65536;
-        if (const char* env_kv_min = std::getenv("STRATA_MIX_MTP_KV_RAM_MIN_CTX")) {
-            char* endp = nullptr;
-            const long v = std::strtol(env_kv_min, &endp, 10);
-            if (endp != env_kv_min && v >= 0 && v <= (1L << 24)) {
-                mtp_kv_ram_min_ctx = static_cast<int>(v);
-            }
-        }
-        const bool mtp_kv_ram = kv_hybrid && (max_ctx >= mtp_kv_ram_min_ctx);
+        const bool mtp_kv_ram = kv_hybrid && (max_ctx >= 262144);
         const size_t ast_b = al(mtp_kv_ram ? strata::q4lite::attn_state_bytes_ext(as, max_ctx)
                                            : strata::q4lite::attn_state_bytes(as, max_ctx));
         const size_t win_b = al(strata::q4lite::attn_win_dev_bytes(as));
         const size_t vb_b = al(strata::q4lite::attn_verify_bytes(as));
         const size_t tail_b = al(static_cast<size_t>(3) * as.ixd * sizeof(float));
-        size_t total = al(M * c.top_k * 4) + al(16 * 4) + al(32 * sizeof(int)) + asc_b + ast_b + win_b + vb_b + tail_b;
+        size_t total = al(M * c.top_k * 4) + al(16 * 4) + asc_b + ast_b + win_b + vb_b + tail_b;
         for (size_t n : fl) total += al(n * 4);
         check(hipMalloc(&arena, total), "mtp arena");
         arena_bytes = total;
@@ -465,7 +346,6 @@ struct MixMtpDrafter {
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
         d_ridx = static_cast<int*>(take(M * c.top_k * 4));
         d_arg = static_cast<int*>(take(16 * 4));
-        d_moe_ctr = static_cast<int*>(take(32 * sizeof(int)));
         d_ix_tail_saved = static_cast<float*>(take(tail_b));
         for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
         bool ast_ok = false;
@@ -495,7 +375,6 @@ struct MixMtpDrafter {
             err = "MTP attn assign failed";
             return false;
         }
-        check(hipMemsetAsync(d_moe_ctr, 0, 32 * sizeof(int), stream), "mtp moe_ctr zero");
         strata::q4lite::attn_state_reset(as, ast, stream);
         if (!strata::q4lite::gpu::moe_init(0)) {
             err = "MTP moe_init failed";
@@ -503,7 +382,6 @@ struct MixMtpDrafter {
         }
         check(hipHostMalloc(&h_embed_pinned, static_cast<size_t>(kMaxN) * kD * sizeof(float)), "mtp h_embed");
         check(hipHostMalloc(&h_arg_pinned, sizeof(int)), "mtp h_arg");
-        check(hipEventCreateWithFlags(&ev_emb_h2d, hipEventDisableTiming), "mtp ev_emb_h2d");
 
         const char* env_fr = std::getenv("STRATA_MTP_FRSPEC_48K");
         const char* env_fr_prof = std::getenv("STRATA_MTP_FRSPEC_PROFILE");
@@ -512,9 +390,6 @@ struct MixMtpDrafter {
                          (fr_profile == "ja" || fr_profile == "48k-ja" || fr_profile == "balanced");
         const char* env_q4 = std::getenv("STRATA_MTP_LMHEAD_Q4");
         use_q4_lmhead = (env_q4 && std::atoi(env_q4) != 0);
-        use_fused_moe = strata::core::resolve_fusion_flag("STRATA_MTP_MOE_FUSED", /*fallback_mega_fuse=*/true);
-        const char* env_legacy_r = std::getenv("STRATA_MTP_LEGACY_R_COPY");
-        legacy_r_copy = (env_legacy_r && std::atoi(env_legacy_r) != 0);
 
         if (use_frspec_48k) {
             const auto& head = target->lm_head();
@@ -564,8 +439,7 @@ struct MixMtpDrafter {
             const size_t q4_b = static_cast<size_t>(frspec_rows) * (head.K / 2);
             const size_t s4_b = static_cast<size_t>(frspec_rows) * (head.K / 128) * sizeof(uint16_t);
             check(hipMalloc(&d_fr_ids, ids_b), "mtp d_fr_ids");
-            h_fr_ids = std::move(fr_ids);
-            check(hipMemcpyAsync(d_fr_ids, h_fr_ids.data(), ids_b, hipMemcpyHostToDevice, stream), "mtp fr_ids h2d");
+            check(hipMemcpy(d_fr_ids, fr_ids.data(), ids_b, hipMemcpyHostToDevice), "mtp fr_ids h2d");
             check(hipMalloc(&d_lm_q4, q4_b), "mtp d_fr_q4");
             check(hipMalloc(&d_lm_s4, s4_b), "mtp d_fr_s4");
             q4_lm_bytes = ids_b + q4_b + s4_b;
@@ -588,32 +462,135 @@ struct MixMtpDrafter {
         return true;
     }
 
-    void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
-        if (!d_A || !d_B || rank <= 0 || rank > 64 || !std::isfinite(eff_scale) || eff_scale == 0.0f) return;
+    void add_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
+        if (eff_scale == 0.0f) return;
+        if (!d_A || !d_B || rank <= 0) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
-        if (d_lora_z) {
-            (void)hipFree(d_lora_z);
-            d_lora_z = nullptr;
+
+        int max_rank = rank;
+        for (const auto& lp : lm_head_loras) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
         }
-        if (d_lora_B_fr) {
-            (void)hipFree(d_lora_B_fr);
-            d_lora_B_fr = nullptr;
-            if (q4_lm_bytes >= lora_b_fr_bytes) q4_lm_bytes -= lora_b_fr_bytes;
-            lora_b_fr_bytes = 0;
+        for (const auto& lp : lm_head_loras_q8) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
         }
-        d_lora_A = d_A;
-        d_lora_B = d_B;
-        lora_rank = rank;
-        lora_eff_scale = eff_scale;
-        check(hipMalloc(&d_lora_z, static_cast<size_t>(rank) * sizeof(float)), "mtp d_lora_z");
+        const int need_cap = std::max(64, max_rank);
+        if (!d_lora_z || need_cap > lora_z_cap) {
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            check(hipMalloc(&d_lora_z, static_cast<size_t>(need_cap) * sizeof(float)), "mtp d_lora_z");
+            lora_z_cap = need_cap;
+        }
+
+        uint16_t* b_fr = nullptr;
         if (use_frspec_48k && d_fr_ids && frspec_rows > 0) {
             const size_t b_fr_bytes = static_cast<size_t>(frspec_rows) * static_cast<size_t>(rank) * sizeof(uint16_t);
-            check(hipMalloc(&d_lora_B_fr, b_fr_bytes), "mtp d_lora_B_fr");
-            strata::kernels::mix_gather_f16_rows_f32(d_B, d_fr_ids, d_lora_B_fr, frspec_rows, rank, stream);
-            lora_b_fr_bytes = b_fr_bytes;
+            check(hipMalloc(&b_fr, b_fr_bytes), "mtp d_lora_B_fr");
+            strata::kernels::mix_gather_f16_rows_f32(d_B, d_fr_ids, b_fr, frspec_rows, rank, stream);
             q4_lm_bytes += b_fr_bytes;
+            lora_B_fr_bytes += b_fr_bytes;
             check(hipStreamSynchronize(stream), "mtp lora gather sync");
+        }
+
+        lm_head_loras.push_back(LmHeadLoraRef{d_A, d_B, rank, eff_scale});
+        lm_head_lora_B_fr.push_back(b_fr);
+
+        if (lm_head_loras.size() == 1) {
+            d_lora_A = d_A;
+            d_lora_B = d_B;
+            d_lora_B_fr = b_fr;
+            lora_rank = rank;
+            lora_eff_scale = eff_scale;
+        }
+    }
+
+    void add_lora_q8_0(const void* d_A_q8, const void* d_B_q8, int rank, float eff_scale) {
+        if (eff_scale == 0.0f) return;
+        if (!d_A_q8 || !d_B_q8 || rank <= 0) return;
+        const char* env_ml = std::getenv("STRATA_MTP_LORA");
+        if (env_ml && std::atoi(env_ml) == 0) return;
+
+        int max_rank = rank;
+        for (const auto& lp : lm_head_loras) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
+        }
+        for (const auto& lp : lm_head_loras_q8) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
+        }
+        const int need_cap = std::max(64, max_rank);
+        if (!d_lora_z || need_cap > lora_z_cap) {
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            check(hipMalloc(&d_lora_z, static_cast<size_t>(need_cap) * sizeof(float)), "mtp d_lora_z");
+            lora_z_cap = need_cap;
+        }
+
+        lm_head_loras_q8.push_back(LmHeadLoraQ8Ref{d_A_q8, d_B_q8, rank, eff_scale});
+    }
+
+    void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
+        for (uint16_t* p : lm_head_lora_B_fr) {
+            if (p) (void)hipFree(p);
+        }
+        lm_head_lora_B_fr.clear();
+        q4_lm_bytes -= lora_B_fr_bytes;
+        lora_B_fr_bytes = 0;
+        lm_head_loras.clear();
+        lm_head_loras_q8.clear();
+        d_lora_A = nullptr;
+        d_lora_B = nullptr;
+        d_lora_B_fr = nullptr;
+        lora_rank = 0;
+        lora_eff_scale = 0.0f;
+        add_lora(d_A, d_B, rank, eff_scale);
+    }
+
+    void update_lora_scale(size_t idx, float eff_scale) {
+        if (idx >= lm_head_loras.size()) return;
+        lm_head_loras[idx].scale = eff_scale;
+        if (idx == 0) {
+            lora_eff_scale = eff_scale;
+        }
+    }
+
+    void apply_loras(int rows, int K, bool use_frspec) {
+        if ((lm_head_loras.empty() && lm_head_loras_q8.empty()) || !d_lora_z) return;
+        for (size_t i = 0; i < lm_head_loras.size(); ++i) {
+            const auto& lp = lm_head_loras[i];
+            if (lp.scale == 0.0f) continue;
+            const uint16_t* b_ptr = use_frspec
+                ? ((i < lm_head_lora_B_fr.size()) ? lm_head_lora_B_fr[i] : nullptr)
+                : lp.B;
+            if (!lp.A || !b_ptr || lp.rank <= 0) continue;
+            strata::kernels::mix_lm_head_lora_add_f16_f32(
+                lp.A, b_ptr, d_x, d_lora_z, d_lg, 1, rows, lp.rank, K, lp.scale, stream);
+        }
+        if (!use_frspec) {
+            for (const auto& lp : lm_head_loras_q8) {
+                if (lp.eff_scale == 0.0f) continue;
+                if (!lp.d_A_q8 || !lp.d_B_q8 || lp.rank <= 0) continue;
+                strata::kernels::mix_dense_lora_add_q8_0_f32(
+                    static_cast<const uint8_t*>(lp.d_A_q8),
+                    static_cast<const uint8_t*>(lp.d_B_q8),
+                    d_x, d_lora_z, d_lg, 1, rows, lp.rank, K, lp.eff_scale, stream);
+            }
+        }
+    }
+
+    void invalidate_graphs() {
+        if (stream) (void)hipStreamSynchronize(stream);
+        if (chain_graph) {
+            (void)hipGraphExecDestroy(chain_graph);
+            chain_graph = nullptr;
+        }
+        for (int i = 0; i <= kMaxN; ++i) {
+            if (ref_graph[i]) {
+                (void)hipGraphExecDestroy(ref_graph[i]);
+                ref_graph[i] = nullptr;
+            }
+            if (ref_nohead_graph[i]) {
+                (void)hipGraphExecDestroy(ref_nohead_graph[i]);
+                ref_nohead_graph[i] = nullptr;
+            }
         }
     }
 
@@ -685,44 +662,29 @@ struct MixMtpDrafter {
         strata::kernels::mix_bf16_gemv_batch_f32(sh_gate, d_x, d_sg, n, 1, kD, stream);
 
         strata::q4lite::gpu::fwht128(d_x, d_xr, n, kD, stream);
-        const uint8_t* moe_base = sec4_dev_base ? sec4_dev_base : sec4;
-        if (use_fused_moe && n == 1 && d_moe_ctr &&
-            strata::q4lite::gpu::moe_experts_fused_ok(kTopK, kD, kIMoe)) {
-            strata::q4lite::gpu::moe_experts_fused(
-                moe_base, d_experts, 0, d_ridx, kTopK, kD, kIMoe, d_xr, 0.0f, false, d_gu, d_ye, d_moe_ctr, slab_tab, stream);
-        } else {
-            strata::q4lite::gpu::moe_gu(moe_base, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
-            strata::q4lite::gpu::moe_act(moe_base, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
-            strata::q4lite::gpu::moe_dn(moe_base, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
-        }
+        strata::q4lite::gpu::moe_gu(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_xr, false, d_gu, stream, slab_tab);
+        strata::q4lite::gpu::moe_act(sec4, d_experts, 0, d_ridx, d_gu, n, kTopK, kIMoe, 0.0f, false, d_act, false, stream, slab_tab);
+        strata::q4lite::gpu::moe_dn(sec4, d_experts, 0, d_ridx, n, kTopK, kNExp, kD, kIMoe, d_act, false, d_ye, stream, slab_tab);
         strata::q4lite::gpu::moe_merge_inject(d_ye, d_rw, d_shy, d_sg, d_raw, n, kTopK, kD, kHc, d_Rm, stream);
 
+        // Save last row into d_Rsel for next draft step
+        check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * kHD, kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
+
         if (want_next) {
-            // Save last row into d_Rsel for next draft step (only read by last_stream() after want_next == true)
-            check(hipMemcpyAsync(d_Rsel, d_Rm + static_cast<size_t>(n - 1) * kHD, kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp Rsel");
             hc_read(fhc, d_Rsel, 1);
             const auto& head = target->lm_head();
             if (use_frspec_48k && d_lm_q4 && d_fr_ids) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, frspec_rows, head.K, stream);
-                if (d_lora_A && d_lora_B_fr && lora_rank > 0) {
-                    strata::kernels::mix_lm_head_lora_add_f16_f32(
-                        d_lora_A, d_lora_B_fr, d_x, d_lora_z, d_lg, 1, frspec_rows, lora_rank, head.K, lora_eff_scale, stream);
-                }
+                apply_loras(frspec_rows, head.K, true);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, frspec_rows, d_arg, 16, stream);
                 strata::kernels::mix_remap_token_id_f32(d_arg, d_fr_ids, stream);
             } else if (use_q4_lmhead && d_lm_q4) {
                 strata::kernels::mix_q4_bf16g_gemv_f32(d_lm_q4, d_lm_s4, d_x, d_lg, head.N, head.K, stream);
-                if (d_lora_A && d_lora_B && lora_rank > 0) {
-                    strata::kernels::mix_lm_head_lora_add_f16_f32(
-                        d_lora_A, d_lora_B, d_x, d_lora_z, d_lg, 1, head.N, lora_rank, head.K, lora_eff_scale, stream);
-                }
+                apply_loras(head.N, head.K, false);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             } else {
                 strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_lg, head.N, head.K, stream);
-                if (d_lora_A && d_lora_B && lora_rank > 0) {
-                    strata::kernels::mix_lm_head_lora_add_f16_f32(
-                        d_lora_A, d_lora_B, d_x, d_lora_z, d_lg, 1, head.N, lora_rank, head.K, lora_eff_scale, stream);
-                }
+                apply_loras(head.N, head.K, false);
                 strata::q4lite::gpu::argmax_rows_q4(d_lg, 1, kV, d_arg, 16, stream);
             }
         }
@@ -732,27 +694,11 @@ struct MixMtpDrafter {
     // commit_kv = true  : advances MTP KV + indexer state (prefill / refresh of kept rows).
     // commit_kv = false : speculative chain step (writes KV at pos0 without advancing indexer tail).
     // If want_next: runs final mixer + target lm_head on the last row and returns its greedy token.
-    void enqueue_step_common(const float* d_R, const int32_t* host_toks, int n, int pos0,
-                             bool commit_kv, bool want_next, bool& out_nohead_force_sync) {
-        if (emb_h2d_inflight) {
-            check(hipEventSynchronize(ev_emb_h2d), "mtp wait prev emb h2d");
-            emb_h2d_inflight = false;
-        }
+    int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
         for (int i = 0; i < n; ++i) {
             target->embed_row_f32(host_toks[i], h_embed_pinned + static_cast<size_t>(i) * kD);
         }
         check(hipMemcpyAsync(d_E, h_embed_pinned, static_cast<size_t>(n) * kD * sizeof(float), hipMemcpyHostToDevice, stream), "mtp emb h2d");
-        // Wave 15a: For want_next==false (AutoSAM/SuffixV3 KV commit & eager prefill),
-        // guard h_embed_pinned with an event instead of stalling stream before verify_step.
-        static const bool nohead_force_sync = []() {
-            const char* v = std::getenv("STRATA_MTP_NOHEAD_SYNC");
-            return v && std::atoi(v) != 0;
-        }();
-        out_nohead_force_sync = nohead_force_sync;
-        if (!want_next && !nohead_force_sync && ev_emb_h2d) {
-            check(hipEventRecord(ev_emb_h2d, stream), "mtp record emb h2d");
-            emb_h2d_inflight = true;
-        }
 
         if (use_graph && want_next && has_saved_tail && !commit_kv && n == 1 && d_R == d_Rsel) {
             strata::q4lite::attn_win_set_pos(as, win, pos0, 1, stream);
@@ -771,74 +717,38 @@ struct MixMtpDrafter {
                 check(hipGraphLaunch(chain_graph, stream), "mtp cgraph launch");
             }
         } else if (use_graph && want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
+            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
             strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
-            if (legacy_r_copy) {
-                check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
-                if (!ref_warmed[n]) {
-                    enqueue_body(d_R_in, n, true, true, pos0, true);
-                    ref_warmed[n] = true;
-                } else {
-                    if (!ref_graph[n]) {
-                        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
-                        enqueue_body(d_R_in, n, true, true, pos0, true);
-                        hipGraph_t g = nullptr;
-                        check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
-                        check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
-                        (void)hipGraphDestroy(g);
-                    }
-                    check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
-                }
-            } else if (!ref_warmed[n]) {
-                enqueue_body(d_R, n, true, true, pos0, true);
+            if (!ref_warmed[n]) {
+                enqueue_body(d_R_in, n, true, true, pos0, true);
                 ref_warmed[n] = true;
-            } else if (!ref_graph[n]) {
-                check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
-                enqueue_body(d_R, n, true, true, pos0, true);
-                hipGraph_t g = nullptr;
-                check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
-                check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
-                (void)hipGraphDestroy(g);
-                ref_R_ptr[n] = d_R;
-                check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
-            } else if (d_R == ref_R_ptr[n]) {
-                check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
             } else {
-                enqueue_body(d_R, n, true, true, pos0, true);
+                if (!ref_graph[n]) {
+                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rgraph begin");
+                    enqueue_body(d_R_in, n, true, true, pos0, true);
+                    hipGraph_t g = nullptr;
+                    check(hipStreamEndCapture(stream, &g), "mtp rgraph end");
+                    check(hipGraphInstantiate(&ref_graph[n], g, nullptr, nullptr, 0), "mtp rgraph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check(hipGraphLaunch(ref_graph[n], stream), "mtp rgraph launch");
             }
         } else if (use_graph && !want_next && has_saved_tail && commit_kv && n >= 1 && n <= kMaxN) {
+            check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
             strata::q4lite::attn_win_set_pos(as, win, pos0, n, stream);
-            if (legacy_r_copy) {
-                check(hipMemcpyAsync(d_R_in, d_R, static_cast<size_t>(n) * kHD * sizeof(float), hipMemcpyDeviceToDevice, stream), "mtp R_in");
-                if (!ref_nohead_warmed[n]) {
-                    enqueue_body(d_R_in, n, true, true, pos0, false);
-                    ref_nohead_warmed[n] = true;
-                } else {
-                    if (!ref_nohead_graph[n]) {
-                        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
-                        enqueue_body(d_R_in, n, true, true, pos0, false);
-                        hipGraph_t g = nullptr;
-                        check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
-                        check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
-                        (void)hipGraphDestroy(g);
-                    }
-                    check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
-                }
-            } else if (!ref_nohead_warmed[n]) {
-                enqueue_body(d_R, n, true, true, pos0, false);
+            if (!ref_nohead_warmed[n]) {
+                enqueue_body(d_R_in, n, true, true, pos0, false);
                 ref_nohead_warmed[n] = true;
-            } else if (!ref_nohead_graph[n]) {
-                check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
-                enqueue_body(d_R, n, true, true, pos0, false);
-                hipGraph_t g = nullptr;
-                check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
-                check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
-                (void)hipGraphDestroy(g);
-                ref_nohead_R_ptr[n] = d_R;
-                check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
-            } else if (d_R == ref_nohead_R_ptr[n]) {
-                check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
             } else {
-                enqueue_body(d_R, n, true, true, pos0, false);
+                if (!ref_nohead_graph[n]) {
+                    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "mtp rnhgraph begin");
+                    enqueue_body(d_R_in, n, true, true, pos0, false);
+                    hipGraph_t g = nullptr;
+                    check(hipStreamEndCapture(stream, &g), "mtp rnhgraph end");
+                    check(hipGraphInstantiate(&ref_nohead_graph[n], g, nullptr, nullptr, 0), "mtp rnhgraph inst");
+                    (void)hipGraphDestroy(g);
+                }
+                check(hipGraphLaunch(ref_nohead_graph[n], stream), "mtp rnhgraph launch");
             }
         } else {
             if (!commit_kv) {
@@ -849,16 +759,8 @@ struct MixMtpDrafter {
             }
         }
 
-    }
-
-    int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
-        if (!loaded || !target || !d_R || !host_toks || n <= 0 || n > kMaxN) return -1;
-        bool nohead_force_sync = false;
-        enqueue_step_common(d_R, host_toks, n, pos0, commit_kv, want_next, nohead_force_sync);
         if (!want_next) {
-            if (nohead_force_sync || !ev_emb_h2d) {
-                check(hipStreamSynchronize(stream), "mtp step sync");
-            }
+            check(hipStreamSynchronize(stream), "mtp step sync");
             return -1;
         }
         check(hipMemcpyAsync(h_arg_pinned, d_arg, sizeof(int), hipMemcpyDeviceToHost, stream), "mtp arg d2h");
@@ -866,48 +768,23 @@ struct MixMtpDrafter {
         return *h_arg_pinned;
     }
 
-    // Wave 19: Fused draft step + single logits D2H + single stream sync (eliminates argmax D2H + double sync).
-    void step_logits(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, float* h_logits_out) {
-        if (!loaded || !target || !d_R || !host_toks || !h_logits_out || n <= 0 || n > kMaxN) return;
-        bool nohead_force_sync = false;
-        enqueue_step_common(d_R, host_toks, n, pos0, commit_kv, /*want_next=*/true, nohead_force_sync);
-        const int rows = logits_vocab_size();
-        check(hipMemcpyAsync(h_logits_out, d_lg, static_cast<size_t>(rows) * sizeof(float), hipMemcpyDeviceToHost, stream),
-              "mtp step_logits d2h");
-        check(hipStreamSynchronize(stream), "mtp step_logits sync");
-    }
-
     const float* last_stream() const { return d_Rsel; }
 
-    // Wave 18 (Muse #8 SPEC_PROB): expose draft logits and FR-Spec ID map for probabilistic sampling.
-    int logits_vocab_size() const noexcept { return (use_frspec_48k && d_lm_q4 && d_fr_ids) ? frspec_rows : kV; }
-    const int32_t* frspec_ids_host() const noexcept {
-        return (use_frspec_48k && !h_fr_ids.empty()) ? h_fr_ids.data() : nullptr;
-    }
-    void copy_logits_sync(float* h_out) const {
-        if (!h_out || !d_lg) return;
-        const int rows = logits_vocab_size();
-        check(hipMemcpyAsync(h_out, d_lg, static_cast<size_t>(rows) * sizeof(float), hipMemcpyDeviceToHost, stream),
-              "mtp logits d2h");
-        check(hipStreamSynchronize(stream), "mtp logits sync");
-    }
-
     double total_mib() const { return (w_bytes + expert_bytes + arena_bytes + q4_lm_bytes) / 1048576.0; }
-    double expert_ram_mib() const { return expert_ram_bytes / 1048576.0; }
 
     ~MixMtpDrafter() {
-        if (emb_h2d_inflight && stream) {
-            (void)hipStreamSynchronize(stream);
-            emb_h2d_inflight = false;
-        }
-        if (ev_emb_h2d) (void)hipEventDestroy(ev_emb_h2d);
         if (chain_graph) (void)hipGraphExecDestroy(chain_graph);
         for (int i = 0; i <= kMaxN; ++i) {
             if (ref_graph[i]) (void)hipGraphExecDestroy(ref_graph[i]);
             if (ref_nohead_graph[i]) (void)hipGraphExecDestroy(ref_nohead_graph[i]);
         }
         auto freep = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
-        freep(d_lora_B_fr); freep(d_lora_z);
+        for (uint16_t* p : lm_head_lora_B_fr) {
+            if (p) (void)hipFree(p);
+        }
+        lm_head_lora_B_fr.clear();
+        d_lora_B_fr = nullptr;
+        freep(d_lora_z);
         freep(d_fr_ids); freep(d_lm_q4); freep(d_lm_s4);
         freep(w_f32_arena); freep(w_bf16_arena);
         freep(sec4); freep(d_experts); freep(slab_tab);
@@ -915,7 +792,6 @@ struct MixMtpDrafter {
         if (h_embed_pinned) (void)hipHostFree(h_embed_pinned);
         if (h_arg_pinned) (void)hipHostFree(h_arg_pinned);
         if (h_mtp_kv_pinned) (void)hipHostFree(h_mtp_kv_pinned);
-        if (h_sec4_ram_pinned) (void)hipHostFree(h_sec4_ram_pinned);
     }
 };
 

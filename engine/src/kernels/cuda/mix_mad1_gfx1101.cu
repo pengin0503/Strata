@@ -992,3 +992,4 @@ void mix_hc_up_mix_bf16_f32(
 #include "mix_mad1_dedup_mtp.cuh"
 #include "mix_mad1_prefill_dequant.cuh"
 #include "mix_mad1_prefill_wmma.cuh"
+#include "mix_mad1_lora_q8.cuh"
