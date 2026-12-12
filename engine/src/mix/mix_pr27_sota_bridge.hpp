@@ -3,11 +3,20 @@
 //
 // engine/src/mix/mix_pr27_sota_bridge.hpp
 // Opt-in runtime bridge wiring PR #27 model-agnostic SOTA planner headers into strata-mix:
-//   - STRATA_HIP_GRAPH_BUCKET=1     (hip_graph_bucket_planner.hpp)
-//   - STRATA_ADVANCED_SAMPLER=1     (advanced_sampler_pipeline.hpp)
-//   - STRATA_DYNAMIC_ROPE_YARN=1    (dynamic_rope_ntk_yarn_planner.hpp)
-//   - STRATA_THERMAL_SUSTAIN_GOV=1  (thermal_sustain_governor.hpp)
-//   - STRATA_CHUNKED_PREFILL_SCHED=1 (chunked_prefill_scheduler.hpp)
+//   - STRATA_HIP_GRAPH_BUCKET=1       (hip_graph_bucket_planner.hpp)
+//   - STRATA_ADV_SAMPLER=1            (advanced_sampler_pipeline.hpp)
+//   - STRATA_DYNAMIC_ROPE_PLANNER=1   (dynamic_rope_ntk_yarn_planner.hpp)
+//   - STRATA_THERMAL_SUSTAIN_GOV=1    (thermal_sustain_governor.hpp)
+//   - STRATA_CHUNKED_PREFILL_SCHED=1  (chunked_prefill_scheduler.hpp)
+//   - STRATA_INFINITY_CACHE_TILER=1   (infinity_cache_tiling_planner.hpp)
+//   - STRATA_FLASH_SPLITKV_PLANNER=1  (flash_splitkv_planner.hpp)
+//   - STRATA_WAVE32_DPP_REDUCE=1      (wave32_dpp_reduction_plan.hpp)
+//   - STRATA_WAVE32_FUSED_NORM_QUANT=1(wave32_warp_fused_norm_quant.hpp)
+//   - STRATA_XGRAMMAR_BITMASK=1       (xgrammar_bitmask_fsm.hpp)
+//   - STRATA_GDN_HYBRID_COMPACTOR=1   (gdn_hybrid_state_compactor.hpp)
+//   - STRATA_ZERO_COPY_PINNED_STREAM=1(zero_copy_pinned_streamer.hpp)
+//   - STRATA_ZEN5_MALL_SHADOW_CACHE=1 (zen5_mall_shadow_cache.hpp)
+//   - STRATA_SNAPKV_HEAVY_HITTER=1    (snapkv_heavy_hitter_planner.hpp)
 // All flags default OFF and are dynamically evaluated; zero runtime overhead when OFF.
 
 #pragma once
@@ -15,8 +24,17 @@
 #include "strata/core/advanced_sampler_pipeline.hpp"
 #include "strata/core/chunked_prefill_scheduler.hpp"
 #include "strata/core/dynamic_rope_ntk_yarn_planner.hpp"
+#include "strata/core/flash_splitkv_planner.hpp"
+#include "strata/core/gdn_hybrid_state_compactor.hpp"
 #include "strata/core/hip_graph_bucket_planner.hpp"
+#include "strata/core/infinity_cache_tiling_planner.hpp"
+#include "strata/core/snapkv_heavy_hitter_planner.hpp"
 #include "strata/core/thermal_sustain_governor.hpp"
+#include "strata/core/wave32_dpp_reduction_plan.hpp"
+#include "strata/core/wave32_warp_fused_norm_quant.hpp"
+#include "strata/core/xgrammar_bitmask_fsm.hpp"
+#include "strata/core/zen5_mall_shadow_cache.hpp"
+#include "strata/core/zero_copy_pinned_streamer.hpp"
 
 #include <cstdio>
 #include <cstdint>
@@ -31,6 +49,15 @@ struct Pr27SotaMixBridge {
     bool use_dynamic_rope_yarn = false;
     bool use_thermal_gov = false;
     bool use_chunked_prefill = false;
+    bool use_infinity_cache_tiler = false;
+    bool use_flash_splitkv = false;
+    bool use_wave32_dpp_reduce = false;
+    bool use_wave32_fused_norm_quant = false;
+    bool use_xgrammar_bitmask = false;
+    bool use_gdn_hybrid_compactor = false;
+    bool use_zero_copy_pinned = false;
+    bool use_zen5_mall_shadow = false;
+    bool use_snapkv_heavy_hitter = false;
 
     strata::core::HipGraphBucketPlanner graph_bucket_planner;
     strata::core::AdvancedSamplerPipeline sampler_pipeline;
@@ -43,14 +70,24 @@ struct Pr27SotaMixBridge {
         use_dynamic_rope_yarn = strata::core::dynamic_rope_planner_enabled();
         use_thermal_gov = strata::core::thermal_sustain_gov_enabled();
         use_chunked_prefill = strata::core::chunked_prefill_sched_enabled();
+        use_infinity_cache_tiler = strata::core::infinity_cache_tiler_enabled();
+        use_flash_splitkv = strata::core::flash_splitkv_planner_enabled();
+        use_wave32_dpp_reduce = strata::core::wave32_dpp_reduce_enabled();
+        use_wave32_fused_norm_quant = strata::core::wave32_fused_norm_quant_enabled();
+        use_xgrammar_bitmask = strata::core::xgrammar_bitmask_enabled();
+        use_gdn_hybrid_compactor = strata::core::gdn_hybrid_compactor_enabled();
+        use_zero_copy_pinned = strata::core::zero_copy_pinned_stream_enabled();
+        use_zen5_mall_shadow = strata::core::zen5_mall_shadow_cache_enabled();
+        use_snapkv_heavy_hitter = strata::core::snapkv_heavy_hitter_enabled();
 
         if (use_advanced_sampler && vocab_size > 0) {
             sampler_pipeline.reserve(vocab_size);
+            std::fprintf(stderr, "[pr27-sota] AdvancedSamplerPipeline active (vocab=%zu)\n", vocab_size);
         }
 
         if (use_dynamic_rope_yarn && max_ctx > 0) {
             strata::core::DynamicRopePlanModelSpec m{};
-            m.num_layers = 10u;  // 10 QSA attention layers in Qwen4-35B-A3B
+            m.num_layers = 10u;
             m.num_kv_heads = 2u;
             m.head_dim = 256u;
             m.rotary_dim = 64u;
@@ -89,14 +126,22 @@ struct Pr27SotaMixBridge {
                 static_cast<unsigned>(act.system_band), act.governor_active ? 1 : 0);
         }
 
-        if (use_chunked_prefill) {
-            std::fprintf(stderr, "[pr27-sota] ChunkedPrefillScheduler active (0-SSD guarded)\n");
+        if (use_chunked_prefill || use_infinity_cache_tiler || use_flash_splitkv ||
+            use_wave32_dpp_reduce || use_wave32_fused_norm_quant || use_xgrammar_bitmask ||
+            use_gdn_hybrid_compactor || use_zero_copy_pinned || use_zen5_mall_shadow ||
+            use_snapkv_heavy_hitter) {
+            std::fprintf(stderr,
+                "[pr27-sota] Active planners: chunked=%d mall_tiler=%d splitkv=%d dpp_plan=%d norm_q=%d xgram=%d gdn_cmp=%d zc_pin=%d zen5_mall=%d snapkv=%d\n",
+                use_chunked_prefill ? 1 : 0, use_infinity_cache_tiler ? 1 : 0,
+                use_flash_splitkv ? 1 : 0, use_wave32_dpp_reduce ? 1 : 0,
+                use_wave32_fused_norm_quant ? 1 : 0, use_xgrammar_bitmask ? 1 : 0,
+                use_gdn_hybrid_compactor ? 1 : 0, use_zero_copy_pinned ? 1 : 0,
+                use_zen5_mall_shadow ? 1 : 0, use_snapkv_heavy_hitter ? 1 : 0);
         }
     }
 
     strata::core::ThermalSustainAction poll_thermal_once() noexcept {
         strata::core::SystemThermalTelemetry tel{};
-        // Best-effort lightweight sysfs read (non-blocking)
         double temp_c = 55.0;
         for (int hw = 0; hw < 8; ++hw) {
             std::string p = "/sys/class/hwmon/hwmon" + std::to_string(hw) + "/name";
