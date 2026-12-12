@@ -5,21 +5,11 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // engine/include/strata/core/sota_session_hook.hpp
-//
-// Pack 23 Lane 9 (Track C: REAL ENGINE WIRING #2):
-// Lightweight Zero-Overhead SOTA Session Hook wrapping SotaRuntimeOrchestrator
-// + SotaProfilePresets for opt-in integration into `engine/src/core/session.cpp`.
-//
-// Hard Invariants (strictly enforced; fail-closed):
-//   - Default OFF: single-branch fast-path when `!any_hook_active()`
-//                  (0 heap allocations, 0 stderr output, bit-exact baseline).
-//   - STRATA_KV_FP8 == 0        (never FP8 KV cache on RDNA3 / sm_86)
-//   - STRATA_HC_Q8  == 0        (never Q8 hidden/cache)
-//   - 0-SSD PASS                (zero SSD KV spill; pinned DDR5 only)
-//   - GDN Linear-Only           (unquantized/unpruned GDN recurrent state)
-//   - Host-safe C++20 header-only: compiles identically under g++, clang++,
-//     hipcc (ROCm 10.2), nvcc (CUDA sm_86), and MSVC.
+// Zero-overhead SOTA session hook wrapping SotaRuntimeOrchestrator + SotaProfilePresets.
+// Hard invariants (fail-closed): Default OFF, STRATA_KV_FP8==0, STRATA_HC_Q8==0,
+// 0-SSD PASS, GDN Linear-Only, host-safe C++20.
 
+#include "strata/core/sota_common_primitives.hpp"
 #include "strata/core/sota_profile_presets.hpp"
 #include "strata/core/sota_runtime_orchestrator.hpp"
 
@@ -33,10 +23,6 @@
 #include <type_traits>
 
 namespace strata::core {
-
-// ============================================================================
-// Lightweight POD Hint Structs (Zero Heap Allocations, Trivially Copyable)
-// ============================================================================
 
 struct SotaPrefillHintInput {
   std::uint32_t prompt_tokens = 0u;
@@ -117,10 +103,6 @@ struct SotaDecodeStepHint {
 static_assert(std::is_trivially_copyable_v<SotaDecodeStepHint>,
               "SotaDecodeStepHint must remain a trivially copyable POD struct.");
 
-// ============================================================================
-// Merged Effective Module Flags (Union of SotaRuntimeOrchestrator + Profile)
-// ============================================================================
-
 struct SotaSessionEffectiveFlags {
   bool radix_prefix_cache = false;
   bool cacheblend_rag = false;
@@ -188,66 +170,37 @@ struct SotaSessionEffectiveFlags {
   }
 
   constexpr std::uint32_t enabled_count() const noexcept {
-    return static_cast<std::uint32_t>(radix_prefix_cache) +
-           static_cast<std::uint32_t>(cacheblend_rag) +
-           static_cast<std::uint32_t>(chunked_prefill_sched) +
-           static_cast<std::uint32_t>(duo_turbo_quest) +
-           static_cast<std::uint32_t>(duo_attention) +
-           static_cast<std::uint32_t>(turboquant_kv) +
-           static_cast<std::uint32_t>(shadowkv_quest) +
-           static_cast<std::uint32_t>(paged_kv_manager) +
-           static_cast<std::uint32_t>(rope_aware_kv_quant) +
-           static_cast<std::uint32_t>(deepseek_nsa) +
-           static_cast<std::uint32_t>(gdn_hybrid_cache) +
-           static_cast<std::uint32_t>(mallpin_spec_moe) +
-           static_cast<std::uint32_t>(rdna3_wmma_planner) +
-           static_cast<std::uint32_t>(infinity_cache_tiler) +
-           static_cast<std::uint32_t>(pregated_moe_sched) +
-           static_cast<std::uint32_t>(wave32_dpp_reduce) +
-           static_cast<std::uint32_t>(grammar_spec_tree) +
-           static_cast<std::uint32_t>(eagle3_dynamic_tree) +
-           static_cast<std::uint32_t>(lookahead_decoding) +
-           static_cast<std::uint32_t>(xgrammar_bitmask) +
-           static_cast<std::uint32_t>(entropy_adaptive_spec) +
-           static_cast<std::uint32_t>(hetero_zerobubble) +
-           static_cast<std::uint32_t>(flash_splitkv_planner) +
-           static_cast<std::uint32_t>(overlap_scheduler) +
-           static_cast<std::uint32_t>(thermal_sustain_gov) +
-           static_cast<std::uint32_t>(advanced_sampler) +
-           static_cast<std::uint32_t>(mall_kv_lora_fuser) +
-           static_cast<std::uint32_t>(zen5_dualstream_iq) +
-           static_cast<std::uint32_t>(causal_radix_cacheblend);
+    auto sum = [](auto... b) constexpr noexcept -> std::uint32_t {
+      return (static_cast<std::uint32_t>(b) + ...);
+    };
+    return sum(radix_prefix_cache, cacheblend_rag, chunked_prefill_sched, duo_turbo_quest,
+               duo_attention, turboquant_kv, shadowkv_quest, paged_kv_manager, rope_aware_kv_quant,
+               deepseek_nsa, gdn_hybrid_cache, mallpin_spec_moe, rdna3_wmma_planner,
+               infinity_cache_tiler, pregated_moe_sched, wave32_dpp_reduce, grammar_spec_tree,
+               eagle3_dynamic_tree, lookahead_decoding, xgrammar_bitmask, entropy_adaptive_spec,
+               hetero_zerobubble, flash_splitkv_planner, overlap_scheduler, thermal_sustain_gov,
+               advanced_sampler, mall_kv_lora_fuser, zen5_dualstream_iq, causal_radix_cacheblend);
   }
 
   constexpr bool any_prefill_active() const noexcept {
-    return radix_prefix_cache || cacheblend_rag || chunked_prefill_sched ||
-           causal_radix_cacheblend;
+    return radix_prefix_cache || cacheblend_rag || chunked_prefill_sched || causal_radix_cacheblend;
   }
-
   constexpr bool any_kv_active() const noexcept {
     return duo_turbo_quest || duo_attention || turboquant_kv || shadowkv_quest ||
            paged_kv_manager || rope_aware_kv_quant || deepseek_nsa || gdn_hybrid_cache;
   }
-
   constexpr bool any_moe_active() const noexcept {
     return mallpin_spec_moe || rdna3_wmma_planner || infinity_cache_tiler ||
            pregated_moe_sched || wave32_dpp_reduce || mall_kv_lora_fuser;
   }
-
   constexpr bool any_spec_active() const noexcept {
     return grammar_spec_tree || eagle3_dynamic_tree || lookahead_decoding ||
            xgrammar_bitmask || entropy_adaptive_spec;
   }
-
   constexpr bool any_hetero_active() const noexcept {
-    return hetero_zerobubble || flash_splitkv_planner || overlap_scheduler ||
-           thermal_sustain_gov;
+    return hetero_zerobubble || flash_splitkv_planner || overlap_scheduler || thermal_sustain_gov;
   }
 };
-
-// ============================================================================
-// SotaSessionHook: Lightweight Zero-Overhead Session Facade
-// ============================================================================
 
 class SotaSessionHook {
  public:
@@ -258,17 +211,12 @@ class SotaSessionHook {
     refresh_from_env(has_secondary_gpu);
   }
 
-  // Dynamically re-reads STRATA_SOTA_PROFILE, STRATA_SOTA_AUTOPILOT, and all
-  // module STRATA_* env flags. Zero heap allocations when OFF (unset/empty).
   void refresh_from_env(bool has_secondary_gpu) noexcept {
     has_secondary_gpu_ = has_secondary_gpu;
-    orch_.set_hardware(has_secondary_gpu
-                           ? SotaHardwareProfile::rx7800xt_rtx3060_dual_gpu()
-                           : SotaHardwareProfile::rx7800xt_single_gpu());
+    orch_.set_hardware(has_secondary_gpu ? SotaHardwareProfile::rx7800xt_rtx3060_dual_gpu()
+                                         : SotaHardwareProfile::rx7800xt_single_gpu());
     orch_.refresh_from_env();
 
-    // Fast-path: when STRATA_SOTA_PROFILE is unset or empty, avoid even calling
-    // parse_sota_profile_name() so 0 heap allocations occur on the default OFF path.
     const char* raw_profile = opt::detail::read_env_cstr("STRATA_SOTA_PROFILE");
     if (raw_profile == nullptr || raw_profile[0] == '\0') {
       profile_id_ = SotaProfileId::BaselineOff;
@@ -280,69 +228,48 @@ class SotaSessionHook {
       }
     }
     profile_spec_ = get_sota_profile_spec(profile_id_);
-    effective_flags_ =
-        SotaSessionEffectiveFlags::merge(orch_.flags(), profile_spec_.modules);
+    effective_flags_ = SotaSessionEffectiveFlags::merge(orch_.flags(), profile_spec_.modules);
     any_active_ = orch_.any_hook_active() || (profile_id_ != SotaProfileId::BaselineOff);
   }
 
   void refresh_from_env() noexcept { refresh_from_env(has_secondary_gpu_); }
-
-  // Single-branch zero-overhead hot-loop check (0 allocations, 0 syscalls).
   bool any_hook_active() const noexcept { return any_active_; }
-
   SotaProfileId active_profile_id() const noexcept { return profile_id_; }
   const SotaProfileSpec& active_profile_spec() const noexcept { return profile_spec_; }
   const SotaRuntimeOrchestrator& orchestrator() const noexcept { return orch_; }
   const SotaSessionEffectiveFlags& effective_flags() const noexcept { return effective_flags_; }
   bool has_secondary_gpu() const noexcept { return has_secondary_gpu_; }
   bool banner_logged() const noexcept { return logged_once_; }
-
   void reset_logged_state() noexcept { logged_once_ = false; }
 
-  // Verifies hard runtime invariants (STRATA_KV_FP8==0, STRATA_HC_Q8==0,
-  // 0-SSD PASS, GDN Linear-Only) plus active profile invariants.
   SotaHardInvariantReport verify_invariants(
       bool request_ssd_spill = false,
       bool request_gdn_quant_or_evict = false) const {
     return orch_.verify_hard_invariants(request_ssd_spill, request_gdn_quant_or_evict);
   }
 
-  // Formats the single structured `[strata-sota] ...` diagnostic banner line.
   std::string format_banner_line(const char* tag) const {
     const char* safe_tag = (tag != nullptr && tag[0] != '\0') ? tag : "session";
     const SotaHardInvariantReport inv = orch_.verify_hard_invariants();
     const SotaProfileValidationResult prof_val = validate_profile_invariants(profile_spec_);
-    const bool all_invariants_ok = inv.ok && prof_val.ok;
-
     std::ostringstream oss;
     oss << "[strata-sota] tag=" << safe_tag
         << " profile=" << sota_profile_name(profile_id_)
         << " autopilot=" << (orch_.flags().autopilot ? 1 : 0)
         << " modules=" << effective_flags_.enabled_count()
-        << " hw=" << (has_secondary_gpu_ ? "RX7800XT(gfx1101)+RTX3060(sm_86)"
-                                         : "RX7800XT(gfx1101)")
-        << " dual_gpu_ready="
-        << ((!profile_spec_.requires_dual_gpu || has_secondary_gpu_) ? 1 : 0)
-        << " invariants=" << (all_invariants_ok ? inv.diagnostic_summary
-                                                : (!inv.ok ? inv.diagnostic_summary
-                                                           : "FAIL(PROFILE_INVARIANT)"));
+        << " hw=" << (has_secondary_gpu_ ? "RX7800XT(gfx1101)+RTX3060(sm_86)" : "RX7800XT(gfx1101)")
+        << " dual_gpu_ready=" << ((!profile_spec_.requires_dual_gpu || has_secondary_gpu_) ? 1 : 0)
+        << " invariants=" << ((inv.ok && prof_val.ok) ? inv.diagnostic_summary
+                                                      : (!inv.ok ? inv.diagnostic_summary
+                                                                 : "FAIL(PROFILE_INVARIANT)"));
     return oss.str();
   }
 
-  // Refreshes env state and logs a single structured `[strata-sota] ...` line
-  // to `out` (default `stderr`) at most once per hook instance.
-  // Fast-path: returns immediately in 1 branch if `!any_hook_active()` with
-  // 0 heap allocations and 0 stderr output!
   bool refresh_and_log_once(const char* tag,
                             bool has_secondary_gpu = false,
                             std::FILE* out = stderr) noexcept {
     refresh_from_env(has_secondary_gpu);
-    if (!any_hook_active()) {
-      return false;
-    }
-    if (logged_once_) {
-      return false;
-    }
+    if (!any_hook_active() || logged_once_) return false;
     logged_once_ = true;
 
     std::FILE* stream = (out != nullptr) ? out : stderr;
@@ -351,7 +278,6 @@ class SotaSessionHook {
       std::fprintf(stream, "%s\n", line.c_str());
       std::fflush(stream);
     } catch (...) {
-      // Never throw across engine session initialization boundaries.
       std::fprintf(stream, "[strata-sota] tag=%s profile=%s status=active\n",
                    (tag != nullptr && tag[0] != '\0') ? tag : "session",
                    sota_profile_name(profile_id_).data());
@@ -359,61 +285,35 @@ class SotaSessionHook {
     return true;
   }
 
-  // --------------------------------------------------------------------------
-  // Lightweight POD Prefill Hint (0 allocations; 1-branch no-op when OFF)
-  // --------------------------------------------------------------------------
   SotaPrefillHint on_prefill_hint(const SotaPrefillHintInput& in) const noexcept {
     SotaPrefillHint hint;
     hint.effective_prefill_tokens = in.prompt_tokens;
     hint.chunk_size_tokens = in.prompt_tokens;
     hint.scheduled_chunks = (in.prompt_tokens > 0u) ? 1u : 0u;
-
-    if (!any_active_) {
-      return hint;
-    }
-    if (!fast_invariants_ok(false, false)) {
-      hint.invariants_ok = false;
-      return hint;
-    }
-    if (!effective_flags_.any_prefill_active()) {
-      return hint;
-    }
+    if (!any_active_) return hint;
+    if (!fast_invariants_ok(false, false)) { hint.invariants_ok = false; return hint; }
+    if (!effective_flags_.any_prefill_active()) return hint;
 
     std::uint32_t remaining = in.prompt_tokens;
-
-    // 1. Radix Prefix Cache / Causal-Radix reuse
-    const bool radix_on =
-        effective_flags_.radix_prefix_cache || effective_flags_.causal_radix_cacheblend;
-    if (radix_on && in.radix_prefix_matched_tokens > 0u) {
-      hint.reused_prefix_tokens =
-          std::min<std::uint32_t>(remaining, in.radix_prefix_matched_tokens);
+    if ((effective_flags_.radix_prefix_cache || effective_flags_.causal_radix_cacheblend) &&
+        in.radix_prefix_matched_tokens > 0u) {
+      hint.reused_prefix_tokens = std::min(remaining, in.radix_prefix_matched_tokens);
       remaining -= hint.reused_prefix_tokens;
       hint.use_radix_prefix_reuse = (hint.reused_prefix_tokens > 0u);
     }
-
-    // 2. CacheBlend RAG selective HKVD recompute
-    const bool blend_on =
-        effective_flags_.cacheblend_rag || effective_flags_.causal_radix_cacheblend;
-    if (blend_on && in.rag_chunk_count > 1u && in.rag_reusable_tokens > 0u &&
-        remaining > 0u) {
-      const std::uint32_t rag_cover =
-          std::min<std::uint32_t>(remaining, in.rag_reusable_tokens);
-      const double ratio = sota_orch_detail::clamp_finite(
-          in.rag_hkvd_recompute_ratio, 0.0, 1.0, 0.15);
-      const std::uint32_t recompute = static_cast<std::uint32_t>(
-          std::ceil(static_cast<double>(rag_cover) * ratio));
-      const std::uint32_t saved =
-          (rag_cover > recompute) ? (rag_cover - recompute) : 0u;
+    if ((effective_flags_.cacheblend_rag || effective_flags_.causal_radix_cacheblend) &&
+        in.rag_chunk_count > 1u && in.rag_reusable_tokens > 0u && remaining > 0u) {
+      const std::uint32_t rag_cover = std::min(remaining, in.rag_reusable_tokens);
+      const double ratio = sota_orch_detail::clamp_finite(in.rag_hkvd_recompute_ratio, 0.0, 1.0, 0.15);
+      const auto recompute = static_cast<std::uint32_t>(std::ceil(static_cast<double>(rag_cover) * ratio));
+      const std::uint32_t saved = (rag_cover > recompute) ? (rag_cover - recompute) : 0u;
       remaining -= saved;
       hint.rag_recomputed_tokens = recompute;
       hint.use_cacheblend_rag_fusion = (saved > 0u);
     }
 
     hint.effective_prefill_tokens = remaining;
-
-    // 3. Chunked Prefill + decode slice interleaving
-    const std::uint32_t budget =
-        (in.max_chunk_budget_tokens == 0u) ? 512u : in.max_chunk_budget_tokens;
+    const std::uint32_t budget = (in.max_chunk_budget_tokens == 0u) ? 512u : in.max_chunk_budget_tokens;
     if (effective_flags_.chunked_prefill_sched && remaining > budget) {
       hint.use_chunked_prefill = true;
       hint.chunk_size_tokens = budget;
@@ -422,11 +322,8 @@ class SotaSessionHook {
     } else {
       hint.chunk_size_tokens = remaining;
       hint.scheduled_chunks = (remaining > 0u) ? 1u : 0u;
-      hint.interleave_decode_slices = false;
     }
-
-    hint.active = hint.use_radix_prefix_reuse || hint.use_cacheblend_rag_fusion ||
-                  hint.use_chunked_prefill;
+    hint.active = hint.use_radix_prefix_reuse || hint.use_cacheblend_rag_fusion || hint.use_chunked_prefill;
     return hint;
   }
 
@@ -442,92 +339,63 @@ class SotaSessionHook {
     return on_prefill_hint(in);
   }
 
-  // --------------------------------------------------------------------------
-  // Lightweight POD Decode-Step Hint (0 allocations; 1-branch no-op when OFF)
-  // --------------------------------------------------------------------------
   SotaDecodeStepHint on_decode_step_hint(const SotaDecodeStepHintInput& in) const noexcept {
     SotaDecodeStepHint hint;
-    if (!any_active_) {
-      return hint;
-    }
-
+    if (!any_active_) return hint;
     if (!fast_invariants_ok(in.request_ssd_spill, in.request_gdn_quant_or_evict)) {
       hint.invariants_ok = false;
-      hint.zero_ssd_pass_enforced =
-          !in.request_ssd_spill &&
-          sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaAllowSsdKvSpill);
-      hint.gdn_linear_only_enforced =
-          !in.request_gdn_quant_or_evict &&
-          sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaGdnQuantUnsafe);
+      hint.zero_ssd_pass_enforced = sota_orch_detail::env_zero_ssd_ok(in.request_ssd_spill);
+      hint.gdn_linear_only_enforced = sota_orch_detail::env_gdn_linear_ok(in.request_gdn_quant_or_evict);
       return hint;
     }
 
     bool any_stage_applied = false;
     const SotaHardwareProfile& hw = orch_.hardware();
 
-    // 1. KV Residency & 0-SSD PASS tiering
     if (effective_flags_.any_kv_active()) {
-      hint.use_duo_turbo_quest = effective_flags_.duo_turbo_quest ||
-                                 effective_flags_.duo_attention ||
-                                 effective_flags_.turboquant_kv ||
-                                 effective_flags_.shadowkv_quest;
-
-      const std::uint64_t kv_bytes_per_tok = sota_orch_detail::sat_mul_u64(
-          sota_orch_detail::sat_mul_u64(in.num_attention_layers, in.kv_heads),
-          sota_orch_detail::sat_mul_u64(2ULL, in.head_dim));
-      const std::uint64_t est_kv_bytes =
-          sota_orch_detail::sat_mul_u64(in.kv_context_tokens, kv_bytes_per_tok);
+      hint.use_duo_turbo_quest = effective_flags_.duo_turbo_quest || effective_flags_.duo_attention ||
+                                 effective_flags_.turboquant_kv || effective_flags_.shadowkv_quest;
+      const std::uint64_t kv_bytes_per_tok = sota_common::saturating_mul_u64(
+          sota_common::saturating_mul_u64(in.num_attention_layers, in.kv_heads),
+          sota_common::saturating_mul_u64(2ULL, in.head_dim));
+      const std::uint64_t est_kv_bytes = sota_common::saturating_mul_u64(in.kv_context_tokens, kv_bytes_per_tok);
       const std::uint64_t primary_kv_budget = 4ULL * kSotaOrchGiB;
 
       if (est_kv_bytes > primary_kv_budget) {
         std::uint64_t overflow = est_kv_bytes - primary_kv_budget;
         if (hw.has_rtx3060 && hw.rtx3060_safe_vram_bytes > 0ULL) {
           hint.use_dual_gpu_kv_tier = true;
-          const std::uint64_t sec_cap = std::min<std::uint64_t>(
-              6ULL * kSotaOrchGiB, hw.rtx3060_safe_vram_bytes);
+          const std::uint64_t sec_cap = std::min<std::uint64_t>(6ULL * kSotaOrchGiB, hw.rtx3060_safe_vram_bytes);
           overflow = (overflow > sec_cap) ? (overflow - sec_cap) : 0ULL;
         }
-        if (overflow > 0ULL) {
-          hint.use_pinned_ddr5_tier = true;
-        }
+        if (overflow > 0ULL) hint.use_pinned_ddr5_tier = true;
       }
       any_stage_applied = true;
     }
 
-    // 2. MoE Verify & RDNA3 MALL Pin (strictly <= 52 MiB) + WMMA dispatch
     if (effective_flags_.any_moe_active()) {
       if (effective_flags_.mallpin_spec_moe || effective_flags_.infinity_cache_tiler ||
           effective_flags_.mall_kv_lora_fuser) {
-        const std::uint64_t mall_cap = std::min<std::uint64_t>(
-            in.mall_pin_budget_bytes,
-            std::min<std::uint64_t>(hw.rx7800xt_mall_pin_cap_bytes,
-                                    kSotaSafeMallPinCapBytes));
+        const std::uint64_t mall_cap =
+            std::min(in.mall_pin_budget_bytes, std::min(hw.rx7800xt_mall_pin_cap_bytes, kSotaSafeMallPinCapBytes));
         if (in.expert_weight_bytes > 0ULL && mall_cap >= in.expert_weight_bytes) {
-          const std::uint64_t max_pin = mall_cap / in.expert_weight_bytes;
-          const std::uint32_t pinned = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-              max_pin, static_cast<std::uint64_t>(in.unique_experts_touched)));
+          const auto pinned = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(mall_cap / in.expert_weight_bytes, in.unique_experts_touched));
           hint.mall_pinned_expert_count = pinned;
-          hint.mall_pinned_bytes =
-              sota_orch_detail::sat_mul_u64(pinned, in.expert_weight_bytes);
+          hint.mall_pinned_bytes = sota_common::saturating_mul_u64(pinned, in.expert_weight_bytes);
           hint.use_mallpin_moe = (pinned > 0u);
         }
       }
-
-      if (effective_flags_.rdna3_wmma_planner && in.fp16_or_bf16_weights &&
-          in.verify_token_rows >= kSotaRdna3WmmaRowThreshold) {
-        hint.wmma_mode = SotaWmmaDispatchMode::Rdna3WmmaWave32;
-      } else {
-        hint.wmma_mode = SotaWmmaDispatchMode::ScalarValu;
-      }
+      hint.wmma_mode = (effective_flags_.rdna3_wmma_planner && in.fp16_or_bf16_weights &&
+                        in.verify_token_rows >= kSotaRdna3WmmaRowThreshold)
+                           ? SotaWmmaDispatchMode::Rdna3WmmaWave32
+                           : SotaWmmaDispatchMode::ScalarValu;
       any_stage_applied = true;
     }
 
-    // 3. Speculative Decoding Strategy & Depth
     if (effective_flags_.any_spec_active()) {
-      const double entropy =
-          sota_orch_detail::clamp_finite(in.token_entropy_nats, 0.0, 12.0, 1.0);
-      const double accept =
-          sota_orch_detail::clamp_finite(in.recent_acceptance_rate, 0.0, 1.0, 0.5);
+      const double entropy = sota_orch_detail::clamp_finite(in.token_entropy_nats, 0.0, 12.0, 1.0);
+      const double accept = sota_orch_detail::clamp_finite(in.recent_acceptance_rate, 0.0, 1.0, 0.5);
       const std::uint32_t max_depth = std::max<std::uint32_t>(1u, in.max_draft_depth);
       const std::uint32_t max_width = std::max<std::uint32_t>(1u, in.max_tree_width);
 
@@ -540,13 +408,10 @@ class SotaSessionHook {
         const double ent_factor = std::clamp(1.0 - (entropy - 0.5) / 2.5, 0.25, 1.0);
         depth_scale = std::clamp(0.5 * ent_factor + 0.5 * accept, 0.25, 1.0);
       }
-      const long long rounded_depth =
-          std::llround(static_cast<double>(max_depth) * depth_scale);
-      const std::uint32_t depth = static_cast<std::uint32_t>(
-          std::clamp<long long>(rounded_depth, 1LL, static_cast<long long>(max_depth)));
+      const auto depth = static_cast<std::uint32_t>(std::clamp<long long>(
+          std::llround(static_cast<double>(max_depth) * depth_scale), 1LL, static_cast<long long>(max_depth)));
 
-      if (in.grammar_constrained &&
-          (effective_flags_.grammar_spec_tree || effective_flags_.xgrammar_bitmask)) {
+      if (in.grammar_constrained && (effective_flags_.grammar_spec_tree || effective_flags_.xgrammar_bitmask)) {
         hint.spec_strategy = SotaSpecStrategy::GrammarGuidedSpecTree;
         hint.target_draft_depth = depth;
         hint.target_tree_width = static_cast<std::uint32_t>(
@@ -557,12 +422,10 @@ class SotaSessionHook {
       } else if (in.has_eagle3_draft_head && effective_flags_.eagle3_dynamic_tree) {
         hint.spec_strategy = SotaSpecStrategy::Eagle3DynamicTree;
         hint.target_draft_depth = depth;
-        const std::uint32_t min_eagle_width = std::min<std::uint32_t>(2u, max_width);
-        const long long rounded_width =
-            std::llround(static_cast<double>(max_width) * std::max(0.25, accept));
+        const std::uint32_t min_w = std::min<std::uint32_t>(2u, max_width);
         hint.target_tree_width = static_cast<std::uint32_t>(std::clamp<long long>(
-            rounded_width, static_cast<long long>(min_eagle_width),
-            static_cast<long long>(max_width)));
+            std::llround(static_cast<double>(max_width) * std::max(0.25, accept)),
+            static_cast<long long>(min_w), static_cast<long long>(max_width)));
         any_stage_applied = true;
       } else if (in.has_lookahead_ngram_hit && effective_flags_.lookahead_decoding) {
         hint.spec_strategy = SotaSpecStrategy::LookaheadNgram;
@@ -577,24 +440,21 @@ class SotaSessionHook {
       }
     }
 
-    // 4. Split-KV, Overlap Scheduling, and Thermal Sustain Governor
     if (effective_flags_.any_hetero_active()) {
       if (effective_flags_.flash_splitkv_planner) {
-        const std::uint32_t seq_len = static_cast<std::uint32_t>(
+        const auto seq_len = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(in.kv_context_tokens, static_cast<std::uint64_t>(UINT32_MAX)));
-        hint.split_kv_partitions = sota_orch_detail::compute_splitkv_partitions(
-            seq_len, in.kv_heads, hw.rx7800xt_cu_count);
+        hint.split_kv_partitions =
+            sota_orch_detail::compute_splitkv_partitions(seq_len, in.kv_heads, hw.rx7800xt_cu_count);
       }
       if (effective_flags_.thermal_sustain_gov) {
-        hint.primary_thermal_scale = sota_orch_detail::compute_thermal_scale(
-            in.primary_gpu_temp_c, in.primary_thermal_limit_c);
+        hint.primary_thermal_scale =
+            sota_orch_detail::compute_thermal_scale(in.primary_gpu_temp_c, in.primary_thermal_limit_c);
         const double secondary_scale =
-            hw.has_rtx3060
-                ? sota_orch_detail::compute_thermal_scale(in.secondary_gpu_temp_c,
-                                                          in.secondary_thermal_limit_c)
-                : 1.0;
-        hint.thermal_throttle_active =
-            (hint.primary_thermal_scale < 0.999) || (secondary_scale < 0.999);
+            hw.has_rtx3060 ? sota_orch_detail::compute_thermal_scale(in.secondary_gpu_temp_c,
+                                                                     in.secondary_thermal_limit_c)
+                           : 1.0;
+        hint.thermal_throttle_active = (hint.primary_thermal_scale < 0.999) || (secondary_scale < 0.999);
       }
       hint.overlap_host_device_launch = effective_flags_.overlap_scheduler;
       any_stage_applied = true;
@@ -621,15 +481,12 @@ class SotaSessionHook {
   }
 
  private:
-  static bool fast_invariants_ok(bool request_ssd_spill,
-                                 bool request_gdn_quant_or_evict) noexcept {
-    if (request_ssd_spill || request_gdn_quant_or_evict) {
-      return false;
-    }
-    return sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard) &&
+  static bool fast_invariants_ok(bool request_ssd_spill, bool request_gdn_quant_or_evict) noexcept {
+    return !sota_common::runtime_invariants_violated() &&
+           sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaKvFp8Guard) &&
            sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaHcQ8Guard) &&
-           sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaAllowSsdKvSpill) &&
-           sota_orch_detail::is_strictly_zero_or_unset(kEnvSotaGdnQuantUnsafe);
+           sota_orch_detail::env_zero_ssd_ok(request_ssd_spill) &&
+           sota_orch_detail::env_gdn_linear_ok(request_gdn_quant_or_evict);
   }
 
   SotaRuntimeOrchestrator orch_;
@@ -641,46 +498,28 @@ class SotaSessionHook {
   bool logged_once_ = false;
 };
 
-// ============================================================================
-// Process-Wide One-Shot Startup Banner Helper for `engine/src/core/session.cpp`
-// ============================================================================
-
 namespace sota_session_hook_detail {
-
 inline std::atomic<bool>& startup_banner_emitted_flag() noexcept {
   static std::atomic<bool> emitted{false};
   return emitted;
 }
-
 }  // namespace sota_session_hook_detail
 
-// Minimal opt-in entry point for `session_init(...)` in `session.cpp`.
-// - When all SOTA flags and `STRATA_SOTA_PROFILE` are OFF: returns false with
-//   0 heap allocations and 0 stderr output.
-// - When active: logs `[strata-sota] ...` once per process and returns true on
-//   the call that emitted the banner (subsequent calls return false in 1 branch).
 inline bool sota_session_emit_startup_banner_if_active(
     const char* tag = "session",
     bool has_secondary_gpu = false,
     std::FILE* out = stderr) noexcept {
   auto& emitted = sota_session_hook_detail::startup_banner_emitted_flag();
-  if (emitted.load(std::memory_order_acquire)) {
-    return false;
-  }
+  if (emitted.load(std::memory_order_acquire)) return false;
   SotaSessionHook hook(has_secondary_gpu);
-  if (!hook.any_hook_active()) {
-    return false;
-  }
+  if (!hook.any_hook_active()) return false;
   bool expected = false;
-  if (!emitted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    return false;
-  }
+  if (!emitted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return false;
   return hook.refresh_and_log_once(tag, has_secondary_gpu, out);
 }
 
 inline void sota_session_reset_startup_banner_for_test() noexcept {
-  sota_session_hook_detail::startup_banner_emitted_flag().store(
-      false, std::memory_order_release);
+  sota_session_hook_detail::startup_banner_emitted_flag().store(false, std::memory_order_release);
 }
 
 }  // namespace strata::core

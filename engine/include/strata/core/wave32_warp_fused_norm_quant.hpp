@@ -22,7 +22,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include <vector>
+#endif
 
 namespace strata::core {
 
@@ -35,8 +37,12 @@ inline constexpr std::uint32_t kWave32FusedNormQuantZen5Avx512Lanes = 16u;
 // Dynamic runtime env toggle (default OFF; NEVER static-const cached).
 // Fails closed if any global Strata invariant (HC_Q8=0, KV_FP8=0, 0-SSD PASS) is violated.
 inline bool wave32_fused_norm_quant_enabled() noexcept {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+  return false;
+#else
   if (sota_common::runtime_invariants_violated()) return false;
   return sota_common::env_flag_enabled(kWave32FusedNormQuantEnvVar);
+#endif
 }
 
 enum class Wave32FusedNormQuantTarget : std::uint8_t {
@@ -144,22 +150,39 @@ inline std::uint32_t wave32_fnq_dtype_bytes(Wave32FusedNormQuantInputDtype dt) n
   return (dt == Wave32FusedNormQuantInputDtype::Fp32) ? 4u : 2u;
 }
 
+inline bool wave32_fnq_valid_target(Wave32FusedNormQuantTarget t) noexcept {
+  return t == Wave32FusedNormQuantTarget::Rx7800XtGfx1101 ||
+         t == Wave32FusedNormQuantTarget::Rtx3060Sm86 ||
+         t == Wave32FusedNormQuantTarget::Zen5Avx512;
+}
+
+inline bool wave32_fnq_valid_input_dtype(Wave32FusedNormQuantInputDtype dt) noexcept {
+  return dt == Wave32FusedNormQuantInputDtype::Fp16 ||
+         dt == Wave32FusedNormQuantInputDtype::Bf16 ||
+         dt == Wave32FusedNormQuantInputDtype::Fp32;
+}
+
 inline bool wave32_fnq_valid_format(Wave32FusedNormQuantFormat fmt) noexcept {
   return fmt == Wave32FusedNormQuantFormat::Q8_1 ||
          fmt == Wave32FusedNormQuantFormat::SymmetricInt8;
 }
 
 inline std::uint32_t wave32_fnq_align_up(std::uint32_t val, std::uint32_t align) noexcept {
+  if (align <= 1u || (align & (align - 1u)) != 0u) return val;
+  if (val > (std::numeric_limits<std::uint32_t>::max)() - (align - 1u)) return val;
   return (val + align - 1u) & ~(align - 1u);
 }
 
 inline std::uint32_t wave32_fnq_pick_vec_width(
     Wave32FusedNormQuantTarget target, std::uint32_t elem_bytes,
     std::uint32_t hidden_dim, std::uint32_t group_size, std::uint32_t align_bytes) noexcept {
+  if (elem_bytes == 0u) return 1u;
   const std::uint32_t max_bytes =
       (target == Wave32FusedNormQuantTarget::Zen5Avx512) ? sota_common::kZen5CacheLineBytes : 16u;
   for (std::uint32_t w = max_bytes / elem_bytes; w >= 1u; w >>= 1u) {
-    if (align_bytes >= w * elem_bytes && (hidden_dim % w == 0u) && (group_size % w == 0u)) {
+    const std::uint32_t req_align = w * elem_bytes;
+    if (align_bytes >= req_align && (align_bytes % req_align == 0u) &&
+        (hidden_dim % w == 0u) && (group_size % w == 0u)) {
       return w;
     }
     if (w == 1u) break;
@@ -195,7 +218,11 @@ inline Wave32FusedNormQuantPlan Wave32FusedNormQuantBuildPlan(
   if (req.require_env_enabled && !wave32_fused_norm_quant_enabled()) {
     return detail::wave32_fnq_make_fallback(req, Reason::EnvDisabled);
   }
-  if (!detail::wave32_fnq_valid_format(req.quant_format)) {
+  if (!detail::wave32_fnq_valid_target(req.target)) {
+    return detail::wave32_fnq_make_fallback(req, Reason::InvalidDimensions);
+  }
+  if (!detail::wave32_fnq_valid_format(req.quant_format) ||
+      !detail::wave32_fnq_valid_input_dtype(req.input_dtype)) {
     return detail::wave32_fnq_make_fallback(req, Reason::DisallowedQuantFormat);
   }
   if (req.hidden_dim == 0u || req.batch_tokens == 0u) {
@@ -209,7 +236,8 @@ inline Wave32FusedNormQuantPlan Wave32FusedNormQuantBuildPlan(
   }
 
   const std::uint32_t elem_bytes = detail::wave32_fnq_dtype_bytes(req.input_dtype);
-  if (req.input_align_bytes < elem_bytes || req.output_align_bytes < 4u) {
+  if (req.input_align_bytes < elem_bytes || (req.input_align_bytes % elem_bytes) != 0u ||
+      req.output_align_bytes < 4u || (req.output_align_bytes % 4u) != 0u) {
     return detail::wave32_fnq_make_fallback(req, Reason::MisalignedBuffer);
   }
 
@@ -262,7 +290,8 @@ inline Wave32FusedNormQuantPlan Wave32FusedNormQuantBuildPlan(
   plan.dpp_or_shfl_steps = 5u;  // 32-lane butterfly (16, 8, 4, 2, 1)
 
   const std::uint32_t vec_packets = req.hidden_dim / plan.vec_width_elems;
-  const std::uint32_t raw_waves = (vec_packets + hw.lane_width - 1u) / hw.lane_width;
+  const std::uint32_t raw_waves =
+      (vec_packets / hw.lane_width) + ((vec_packets % hw.lane_width) != 0u ? 1u : 0u);
   const std::uint32_t wave_cap = (req.batch_tokens <= 4u && req.hidden_dim >= 8192u) ? 16u : 8u;
   const std::uint32_t target_waves =
       (std::min)({raw_waves, wave_cap, hw.max_threads_per_block / hw.lane_width});
@@ -287,6 +316,8 @@ inline Wave32FusedNormQuantPlan Wave32FusedNormQuantBuildPlan(
   }
   return plan;
 }
+
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 
 struct Wave32FusedNormQuantRowResult {
   bool ok = false;
@@ -331,7 +362,8 @@ inline Wave32FusedNormQuantRowResult Wave32FusedNormQuantExecuteHostRow(
     return res;
   }
 
-  const float safe_eps = (std::isfinite(eps) && eps > 0.0f) ? eps : 1e-6f;
+  const float safe_eps =
+      (std::isfinite(eps) && std::fpclassify(eps) != FP_SUBNORMAL && eps > 0.0f) ? eps : 1e-6f;
   double sum_sq = 0.0;
   for (std::size_t i = 0; i < hidden_dim; ++i) {
     if (!std::isfinite(input[i])) res.had_non_finite = true;
@@ -364,22 +396,27 @@ inline Wave32FusedNormQuantRowResult Wave32FusedNormQuantExecuteHostRow(
       if (std::fabs(y) > absmax) absmax = std::fabs(y);
     }
 
-    const float scale = (absmax > 0.0f) ? (absmax / 127.0f) : 0.0f;
-    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    const float scale =
+        sota_common::sanitize_finite_f32((absmax > 0.0f) ? (absmax / 127.0f) : 0.0f, 0.0f);
+    const double inv_scale_d = (scale > 0.0f) ? (1.0 / static_cast<double>(scale)) : 0.0;
+    const bool valid_inv = (scale > 0.0f) && std::isfinite(inv_scale_d) && inv_scale_d > 0.0;
     res.group_scales[g] = scale;
 
     std::int32_t q_sum = 0;
     for (std::uint32_t j = 0; j < group_size; ++j) {
       int q = 0;
-      if (inv_scale > 0.0f) {
-        const long r = std::lround(static_cast<double>(norm_buf[j]) * static_cast<double>(inv_scale));
-        q = (r > 127L) ? 127 : ((r < -127L) ? -127 : static_cast<int>(r));
+      if (valid_inv) {
+        const double scaled = std::clamp(
+            sota_common::sanitize_finite_f64(static_cast<double>(norm_buf[j]) * inv_scale_d, 0.0),
+            -127.0, 127.0);
+        q = static_cast<int>(std::lround(scaled));
       }
       res.quants[base + j] = static_cast<std::int8_t>(q);
       q_sum += q;
     }
     if (format == Wave32FusedNormQuantFormat::Q8_1) {
-      res.group_sums[g] = scale * static_cast<float>(q_sum);
+      res.group_sums[g] =
+          sota_common::sanitize_finite_f32(scale * static_cast<float>(q_sum), 0.0f);
     }
   }
 
@@ -391,12 +428,21 @@ inline Wave32FusedNormQuantRowResult Wave32FusedNormQuantExecuteHostRow(
 inline std::vector<float> Wave32FusedNormQuantDequantizeHostRow(
     const Wave32FusedNormQuantRowResult& res) {
   std::vector<float> out;
-  if (!res.ok || res.group_size == 0u || res.quants.empty()) return out;
+  if (!res.ok || res.group_size == 0u || res.quants.empty() ||
+      (res.quants.size() % res.group_size) != 0u ||
+      res.group_scales.size() < (res.quants.size() / res.group_size)) {
+    return out;
+  }
   out.resize(res.quants.size(), 0.0f);
   for (std::size_t i = 0; i < res.quants.size(); ++i) {
-    out[i] = static_cast<float>(res.quants[i]) * res.group_scales[i / res.group_size];
+    out[i] = sota_common::sanitize_finite_f32(
+        static_cast<float>(res.quants[i]) *
+            sota_common::sanitize_finite_f32(res.group_scales[i / res.group_size], 0.0f),
+        0.0f);
   }
   return out;
 }
+
+#endif  // !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 
 }  // namespace strata::core

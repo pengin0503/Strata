@@ -345,6 +345,50 @@ void test_sanitization_overflow_and_zero_heap_allocations() {
 #endif
 }
 
+void test_adversarial_regressions() {
+  clear_env();
+  set_env("STRATA_DUAL_GPU_KV_PIPELINE", "1");
+
+  const auto topo = DualGpuKvPipeTopology::rx7800xt_plus_rtx3060();
+  const auto work = make_20gb_48layer_workload();
+
+  // 1. batch_tokens == UINT32_MAX must NOT wrap tok_mb=(eff_batch+m-1)/m to 0!
+  auto huge_batch = work;
+  huge_batch.batch_tokens = (std::numeric_limits<std::uint32_t>::max)();
+  auto huge_plan = DualGpuKvPipePlanner::plan(topo, huge_batch);
+  assert(huge_plan.status == DualGpuKvPipeStatus::HostBounceCapExceeded);
+  assert(!huge_plan.dual_gpu_active);
+
+  // 2. Unvalidated kv_dtype enum cast -> InvalidConfig
+  auto bad_dtype = work;
+  bad_dtype.kv_dtype = static_cast<DualGpuKvPipeKvDtype>(99u);
+  assert(DualGpuKvPipePlanner::plan(topo, bad_dtype).status == DualGpuKvPipeStatus::InvalidConfig);
+
+  // 3. Extreme bandwidth values: 1e308 scale-invariant (no bw0+bw1 Inf), tiny 1e-305 -> InvalidConfig (no NaN)
+  auto huge_bw_topo = topo;
+  huge_bw_topo.gpu0.mem_bw_gbps = 1e308;
+  huge_bw_topo.gpu1.mem_bw_gbps = 1e308;
+  auto huge_bw_plan = DualGpuKvPipePlanner::plan(huge_bw_topo, work);
+  assert(huge_bw_plan.status == DualGpuKvPipeStatus::PlannedDualGpu);
+  assert(huge_bw_plan.layers_gpu0 == work.num_layers / 2u);
+  assert(std::isfinite(huge_bw_plan.effective_speedup));
+
+  auto tiny_bw_topo = topo;
+  tiny_bw_topo.gpu0.mem_bw_gbps = 1e-305;
+  tiny_bw_topo.gpu1.mem_bw_gbps = 1e-305;
+  auto tiny_bw_plan = DualGpuKvPipePlanner::plan(tiny_bw_topo, work);
+  assert(tiny_bw_plan.status == DualGpuKvPipeStatus::InvalidConfig);
+
+  // 4. Single-sided VRAM exhaustion (gpu1 cannot fit even 1 layer) -> InsufficientDualVram
+  auto one_sided = topo;
+  one_sided.gpu1.non_layer_vram_bytes = one_sided.gpu1.vram_bytes - one_sided.gpu1.vram_headroom_bytes;
+  auto small_work = work;
+  small_work.num_layers = 8u;
+  small_work.weight_bytes_per_layer = 100ULL * kMiB;
+  auto os_plan = DualGpuKvPipePlanner::plan(one_sided, small_work);
+  assert(os_plan.status == DualGpuKvPipeStatus::InsufficientDualVram);
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +399,7 @@ int main() {
   test_vram_clamping_and_insufficient_dual_vram();
   test_host_bounce_20gib_hard_cap_and_compute_blend();
   test_sanitization_overflow_and_zero_heap_allocations();
+  test_adversarial_regressions();
   clear_env();
   std::printf("PASS: pcie_dual_gpu_kv_pipeline_planner_test (all assertions passed)\n");
   return 0;

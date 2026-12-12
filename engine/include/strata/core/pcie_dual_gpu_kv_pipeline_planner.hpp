@@ -184,6 +184,13 @@ class DualGpuKvPipePlanner {
       out.status = DualGpuKvPipeStatus::Fp8KvRejected;
       return out;
     }
+    if (work.kv_dtype != DualGpuKvPipeKvDtype::FP16 &&
+        work.kv_dtype != DualGpuKvPipeKvDtype::BF16 &&
+        work.kv_dtype != DualGpuKvPipeKvDtype::Q8_0 &&
+        work.kv_dtype != DualGpuKvPipeKvDtype::Q4_0) {
+      out.status = DualGpuKvPipeStatus::InvalidConfig;
+      return out;
+    }
     if (work.allow_ssd_spill) {
       out.status = DualGpuKvPipeStatus::SsdSpillRejected;
       out.zero_ssd_pass_ok = false;
@@ -228,6 +235,10 @@ class DualGpuKvPipePlanner {
         return out;
       }
       const double base_ms = (static_cast<double>(per_layer_bytes) * work.num_layers) / (bw0 * 1.0e6);
+      if (!std::isfinite(base_ms)) {
+        out.status = DualGpuKvPipeStatus::InvalidConfig;
+        return out;
+      }
       out.status = DualGpuKvPipeStatus::SingleGpuBypass;
       out.single_gpu_bypass = true;
       out.layers_gpu0 = work.num_layers;
@@ -261,6 +272,11 @@ class DualGpuKvPipePlanner {
 
     const auto max_l0_cap = static_cast<std::uint32_t>(std::min<std::uint64_t>(work.num_layers, max_l0_u64));
     const auto max_l1_cap = static_cast<std::uint32_t>(std::min<std::uint64_t>(work.num_layers, max_l1_u64));
+    if (max_l0_cap == 0u || max_l1_cap == 0u) {
+      out.status = DualGpuKvPipeStatus::InsufficientDualVram;
+      out.combined_vram_capacity_bytes = combined_vram;
+      return out;
+    }
     std::uint32_t lo_l0 = (work.num_layers > max_l1_cap) ? (work.num_layers - max_l1_cap) : 0u;
     std::uint32_t hi_l0 = max_l0_cap;
     if (lo_l0 > hi_l0) {
@@ -268,25 +284,31 @@ class DualGpuKvPipePlanner {
       out.combined_vram_capacity_bytes = combined_vram;
       return out;
     }
-    if (hi_l0 >= 1u && max_l1_cap >= 1u) {
-      lo_l0 = std::max<std::uint32_t>(lo_l0, 1u);
-      hi_l0 = std::min<std::uint32_t>(hi_l0, work.num_layers - 1u);
-    }
+    lo_l0 = std::max<std::uint32_t>(lo_l0, 1u);
+    hi_l0 = std::min<std::uint32_t>(hi_l0, work.num_layers - 1u);
 
-    // Joint memory-bandwidth & compute throughput ratio (avoids naive 50/50 bottlenecks).
-    const double bw_share0 = bw0 / (bw0 + bw1);
+    // Joint memory-bandwidth & compute throughput ratio (scale-invariant, overflow-safe).
+    const double bw_max = std::max(bw0, bw1);
+    const double bw_share0 = (bw0 / bw_max) / ((bw0 / bw_max) + (bw1 / bw_max));
     const double blend = std::clamp(sota_common::sanitize_finite_f64(work.compute_blend, 0.0), 0.0, 1.0);
     const double tf0 = sota_common::sanitize_finite_f64(topo.gpu0.compute_tflops, 0.0);
     const double tf1 = sota_common::sanitize_finite_f64(topo.gpu1.compute_tflops, 0.0);
+    double tf_share0 = bw_share0;
+    if (tf0 > 0.0 && tf1 > 0.0) {
+      const double tf_max = std::max(tf0, tf1);
+      tf_share0 = (tf0 / tf_max) / ((tf0 / tf_max) + (tf1 / tf_max));
+    }
     double share0 = (blend > 0.0 && tf0 > 0.0 && tf1 > 0.0)
-                        ? ((1.0 - blend) * bw_share0 + blend * (tf0 / (tf0 + tf1)))
+                        ? ((1.0 - blend) * bw_share0 + blend * tf_share0)
                         : bw_share0;
-    share0 = std::clamp(share0, 1.0e-3, 1.0 - 1.0e-3);
+    share0 = std::clamp(sota_common::sanitize_finite_f64(share0, 0.5), 1.0e-3, 1.0 - 1.0e-3);
 
     const double layer_ms_gpu0 = static_cast<double>(per_layer_bytes) / (bw0 * 1.0e6);
     const double layer_ms_gpu1 = layer_ms_gpu0 * (share0 / (1.0 - share0));
 
-    const double ideal_l0 = static_cast<double>(work.num_layers) * share0;
+    const double ideal_l0 = std::clamp(
+        static_cast<double>(work.num_layers) * share0,
+        static_cast<double>(lo_l0), static_cast<double>(hi_l0));
     const auto cand_a = std::clamp(static_cast<std::uint32_t>(std::floor(ideal_l0)), lo_l0, hi_l0);
     const auto cand_b = std::clamp(static_cast<std::uint32_t>(std::ceil(ideal_l0)), lo_l0, hi_l0);
     const double bottleneck_a = std::max(cand_a * layer_ms_gpu0, (work.num_layers - cand_a) * layer_ms_gpu1);
@@ -297,6 +319,11 @@ class DualGpuKvPipePlanner {
     const double stage0_ms = static_cast<double>(best_l0) * layer_ms_gpu0;
     const double stage1_ms = static_cast<double>(best_l1) * layer_ms_gpu1;
     const double baseline_gpu0_ms = static_cast<double>(work.num_layers) * layer_ms_gpu0;
+    if (!std::isfinite(layer_ms_gpu0) || !std::isfinite(layer_ms_gpu1) ||
+        !std::isfinite(stage0_ms) || !std::isfinite(stage1_ms) || !std::isfinite(baseline_gpu0_ms)) {
+      out.status = DualGpuKvPipeStatus::InvalidConfig;
+      return out;
+    }
 
     // Plan micro-batch count M to hide PCIe 4.0 x16 bounce transfer via pinned DDR5 staging.
     const double pcie0 = sota_common::sanitize_finite_f64(topo.gpu0.pcie_bw_gbps, 24.0);
@@ -318,7 +345,7 @@ class DualGpuKvPipePlanner {
     double best_tc_ms = 0.0, best_pipe_ms = (std::numeric_limits<double>::max)();
 
     for (std::uint32_t m = 1u; m <= max_m; ++m) {
-      const std::uint32_t tok_mb = (eff_batch + m - 1u) / m;
+      const std::uint32_t tok_mb = (eff_batch / m) + ((eff_batch % m) != 0u ? 1u : 0u);
       std::uint64_t act_elems = 0u, act_bytes = 0u, payload_mb = 0u, bounce_slots = 0u, bounce_bytes = 0u;
       if (!sota_common::checked_mul_u64(tok_mb, work.hidden_dim, act_elems) ||
           !sota_common::checked_mul_u64(act_elems, work.activation_dtype_bytes, act_bytes) ||
@@ -334,6 +361,9 @@ class DualGpuKvPipePlanner {
       const double tc_mb = (2.0 * static_cast<double>(payload_mb)) / (eff_pcie_gbps * 1.0e6) + hop_ms;
       const double step_ms = std::max(std::max(t0_mb, t1_mb), tc_mb);
       const double pipe_ms = t0_mb + tc_mb + t1_mb + static_cast<double>(m - 1u) * step_ms;
+      if (!std::isfinite(tc_mb) || !std::isfinite(pipe_ms)) {
+        continue;
+      }
 
       if (!found_valid_m || pipe_ms < best_pipe_ms) {
         found_valid_m = true;
@@ -379,11 +409,17 @@ class DualGpuKvPipePlanner {
     out.pcie_xfer_ms_per_mb = best_tc_ms;
     out.pipeline_total_ms = best_pipe_ms;
     out.baseline_gpu0_ms = baseline_gpu0_ms;
-    out.bubble_fraction = (best_pipe_ms > 0.0)
-                              ? std::clamp(1.0 - (stage0_ms + stage1_ms) / (2.0 * best_pipe_ms), 0.0, 1.0)
+    out.bubble_fraction = (best_pipe_ms > 0.0 && std::isfinite(best_pipe_ms))
+                              ? std::clamp(sota_common::sanitize_finite_f64(
+                                               1.0 - (stage0_ms + stage1_ms) / (2.0 * best_pipe_ms), 0.0),
+                                           0.0, 1.0)
                               : 0.0;
-    out.effective_speedup = (best_pipe_ms > 0.0) ? (baseline_gpu0_ms / best_pipe_ms) : 1.0;
-    out.naive_50_50_speedup = (naive_pipe_ms > 0.0) ? (baseline_gpu0_ms / naive_pipe_ms) : 1.0;
+    out.effective_speedup = (best_pipe_ms > 0.0 && std::isfinite(best_pipe_ms))
+                                ? sota_common::sanitize_finite_f64(baseline_gpu0_ms / best_pipe_ms, 1.0)
+                                : 1.0;
+    out.naive_50_50_speedup = (naive_pipe_ms > 0.0 && std::isfinite(naive_pipe_ms))
+                                  ? sota_common::sanitize_finite_f64(baseline_gpu0_ms / naive_pipe_ms, 1.0)
+                                  : 1.0;
     return out;
 #endif
   }

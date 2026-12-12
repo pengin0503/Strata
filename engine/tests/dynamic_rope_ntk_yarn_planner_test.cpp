@@ -425,6 +425,61 @@ void test_nan_inf_subnormal_and_overflow_safety() {
   CHECK(dynamic_rope_plan_fill_dim_coeffs(ok_plan, nullptr, 10u) == 0u);
 }
 
+void test_adversarial_enum_and_override_regressions() {
+  clear_all_strata_env();
+  auto model = make_gqa_model();
+  auto budget = make_rx7800xt_budget(4u);
+  DynamicRopePlanScalingSpec sc{};
+  sc.mode = DynamicRopePlanMode::Yarn;
+  sc.target_ctx = 8192u;
+
+  // Invalid scaling.mode enum cast -> InvalidConfig (never Ok)
+  auto bad_mode = sc;
+  bad_mode.mode = static_cast<DynamicRopePlanMode>(99u);
+  CHECK(dynamic_rope_plan_compute(model, bad_mode, budget).status ==
+        DynamicRopePlanStatus::InvalidConfig);
+
+  // Invalid kv_format enum cast -> InvalidConfig (not NumericOverflow)
+  auto bad_fmt = model;
+  bad_fmt.kv_format = static_cast<DynamicRopePlanKvFormat>(99u);
+  std::uint64_t bpt = 123u;
+  CHECK(dynamic_rope_plan_kv_bytes_per_token(bad_fmt, bpt) ==
+        DynamicRopePlanStatus::InvalidConfig);
+  CHECK(dynamic_rope_plan_compute(bad_fmt, sc, budget).status ==
+        DynamicRopePlanStatus::InvalidConfig);
+
+  // Invalid hw_profile enum cast -> InvalidConfig
+  auto bad_hw = budget;
+  bad_hw.hw_profile = static_cast<DynamicRopePlanHwProfile>(99u);
+  CHECK(dynamic_rope_plan_compute(model, sc, bad_hw).status ==
+        DynamicRopePlanStatus::InvalidConfig);
+
+  // Subnormal / NaN / Inf attn_factor_override must be rejected (never zero out attn_factor)
+  auto bad_ov = sc;
+  bad_ov.attn_factor_override = std::numeric_limits<double>::denorm_min();
+  CHECK(dynamic_rope_plan_compute(model, bad_ov, budget).status ==
+        DynamicRopePlanStatus::InvalidConfig);
+  bad_ov.attn_factor_override = std::numeric_limits<double>::quiet_NaN();
+  CHECK(dynamic_rope_plan_compute(model, bad_ov, budget).status ==
+        DynamicRopePlanStatus::InvalidConfig);
+  bad_ov.attn_factor_override = std::numeric_limits<double>::infinity();
+  CHECK(dynamic_rope_plan_compute(model, bad_ov, budget).status ==
+        DynamicRopePlanStatus::InvalidConfig);
+
+  // Malformed DynamicRopePlanResult in dim_coeff returns safe zeros
+  auto ok_plan = dynamic_rope_plan_compute(model, sc, budget);
+  CHECK(ok_plan.status == DynamicRopePlanStatus::Ok);
+  auto forged = ok_plan;
+  forged.selected_mode = static_cast<DynamicRopePlanMode>(99u);
+  auto c_bad = dynamic_rope_plan_dim_coeff(forged, 0u);
+  CHECK(c_bad.base_inv_freq == 0.0 && c_bad.effective_inv_freq == 0.0);
+
+  auto forged_inf = ok_plan;
+  forged_inf.corr_dim_high = std::numeric_limits<double>::infinity();
+  auto c_inf = dynamic_rope_plan_dim_coeff(forged_inf, 1u);
+  CHECK(std::isfinite(c_inf.interp_ramp) && std::isfinite(c_inf.effective_inv_freq));
+}
+
 }  // namespace
 
 int main() {
@@ -434,6 +489,7 @@ int main() {
   test_model_agnostic_odd_dims_mla_and_kv_formats();
   test_hardware_budgets_and_pinned_ddr5_cap();
   test_nan_inf_subnormal_and_overflow_safety();
+  test_adversarial_enum_and_override_regressions();
 
   if (g_failures != 0) {
     std::cerr << "FAILED with " << g_failures << " error(s).\n";

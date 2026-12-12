@@ -57,6 +57,35 @@ inline constexpr bool paged_kv_defrag_is_fp8_dtype(PagedKvDefragKvDtype d) noexc
     return d == PagedKvDefragKvDtype::Fp8E4M3 || d == PagedKvDefragKvDtype::Fp8E5M2;
 }
 
+inline constexpr bool paged_kv_defrag_valid_tier(PagedKvDefragTier t) noexcept {
+    return t == PagedKvDefragTier::PrimaryGpu ||
+           t == PagedKvDefragTier::SecondaryGpu ||
+           t == PagedKvDefragTier::PinnedRam;
+}
+
+inline constexpr bool paged_kv_defrag_valid_gpu_target(PagedKvDefragGpuTarget t) noexcept {
+    return t == PagedKvDefragGpuTarget::Rx7800XtGfx1101 ||
+           t == PagedKvDefragGpuTarget::Rtx3060Sm86 ||
+           t == PagedKvDefragGpuTarget::DualGpu28GiB ||
+           t == PagedKvDefragGpuTarget::GenericGpu;
+}
+
+inline constexpr bool paged_kv_defrag_valid_attention_kind(PagedKvDefragAttentionKind k) noexcept {
+    return k == PagedKvDefragAttentionKind::Mha ||
+           k == PagedKvDefragAttentionKind::Gqa ||
+           k == PagedKvDefragAttentionKind::Mqa ||
+           k == PagedKvDefragAttentionKind::Mla ||
+           k == PagedKvDefragAttentionKind::Hybrid;
+}
+
+inline constexpr bool paged_kv_defrag_valid_supported_kv_dtype(PagedKvDefragKvDtype d) noexcept {
+    return d == PagedKvDefragKvDtype::Fp16 ||
+           d == PagedKvDefragKvDtype::Bf16 ||
+           d == PagedKvDefragKvDtype::Q8_0 ||
+           d == PagedKvDefragKvDtype::Q4_0 ||
+           d == PagedKvDefragKvDtype::Q4_K;
+}
+
 inline constexpr std::uint64_t paged_kv_defrag_mall_safe_pin_cap(
     PagedKvDefragGpuTarget target, PagedKvDefragTier tier) noexcept {
     if (target == PagedKvDefragGpuTarget::Rx7800XtGfx1101) return sota_common::kRx7800XtMallSafePinBytes;
@@ -153,7 +182,11 @@ class PagedKvDefragCompactor {
     static bool compute_block_bytes(
         const PagedKvDefragConfig& cfg, std::uint64_t& out_bytes) noexcept {
         out_bytes = 0u;
-        if (paged_kv_defrag_is_fp8_dtype(cfg.kv_dtype)) return false;
+        if (!paged_kv_defrag_valid_supported_kv_dtype(cfg.kv_dtype) ||
+            !paged_kv_defrag_valid_attention_kind(cfg.attention_kind) ||
+            !paged_kv_defrag_valid_gpu_target(cfg.gpu_target)) {
+            return false;
+        }
         if (cfg.block_bytes_override > 0u) {
             out_bytes = cfg.block_bytes_override;
             return true;
@@ -176,20 +209,20 @@ class PagedKvDefragCompactor {
                 if (!sota_common::checked_mul_u64(elems, 2ULL, bytes)) return false;
                 break;
             case PagedKvDefragKvDtype::Q8_0: {
-                std::uint64_t extra = (elems + 31ULL) / 32ULL;
+                std::uint64_t extra = (elems / 32ULL) + ((elems % 32ULL) != 0ULL ? 1ULL : 0ULL);
                 if (!sota_common::checked_mul_u64(extra, 2ULL, extra) ||
                     !sota_common::checked_add_u64(elems, extra, bytes)) return false;
                 break;
             }
             case PagedKvDefragKvDtype::Q4_0:
             case PagedKvDefragKvDtype::Q4_K: {
-                std::uint64_t extra = (elems + 31ULL) / 32ULL;
+                std::uint64_t extra = (elems / 32ULL) + ((elems % 32ULL) != 0ULL ? 1ULL : 0ULL);
+                const std::uint64_t half_elems = (elems / 2ULL) + (elems & 1ULL);
                 if (!sota_common::checked_mul_u64(extra, 2ULL, extra) ||
-                    !sota_common::checked_add_u64((elems + 1ULL) / 2ULL, extra, bytes)) return false;
+                    !sota_common::checked_add_u64(half_elems, extra, bytes)) return false;
                 break;
             }
-            case PagedKvDefragKvDtype::Fp8E4M3:
-            case PagedKvDefragKvDtype::Fp8E5M2:
+            default:
                 return false;
         }
         if (bytes == 0u) return false;
@@ -200,8 +233,15 @@ class PagedKvDefragCompactor {
     static PagedKvDefragStatus validate_config(const PagedKvDefragConfig& cfg) noexcept {
         if (sota_common::runtime_invariants_violated()) return PagedKvDefragStatus::InvariantViolated;
         if (cfg.allow_disk_spill || !kPagedKvDefragZeroSsdPass) return PagedKvDefragStatus::DiskSpillForbidden;
-        if (paged_kv_defrag_is_fp8_dtype(cfg.kv_dtype)) return PagedKvDefragStatus::UnsupportedKvDtype;
-        if (cfg.max_moves_per_step == 0u) return PagedKvDefragStatus::InvalidConfig;
+        if (paged_kv_defrag_is_fp8_dtype(cfg.kv_dtype) ||
+            !paged_kv_defrag_valid_supported_kv_dtype(cfg.kv_dtype)) {
+            return PagedKvDefragStatus::UnsupportedKvDtype;
+        }
+        if (!paged_kv_defrag_valid_gpu_target(cfg.gpu_target) ||
+            !paged_kv_defrag_valid_attention_kind(cfg.attention_kind) ||
+            cfg.max_moves_per_step == 0u) {
+            return PagedKvDefragStatus::InvalidConfig;
+        }
         std::uint64_t block_bytes = 0u;
         return compute_block_bytes(cfg, block_bytes) ? PagedKvDefragStatus::Ok
                                                      : PagedKvDefragStatus::InvalidConfig;
@@ -213,9 +253,11 @@ class PagedKvDefragCompactor {
         PagedKvDefragTier tier,
         PagedKvDefragMetrics& out_metrics,
         std::vector<PagedKvDefragHoleSpan>& out_holes) noexcept {
+        try {
         out_metrics = PagedKvDefragMetrics{};
         out_holes.clear();
 
+        if (!paged_kv_defrag_valid_tier(tier)) return PagedKvDefragStatus::InvalidConfig;
         if (const auto st = validate_config(cfg); st != PagedKvDefragStatus::Ok) return st;
         std::uint64_t block_bytes = 0u;
         if (!compute_block_bytes(cfg, block_bytes)) return PagedKvDefragStatus::InvalidConfig;
@@ -306,6 +348,11 @@ class PagedKvDefragCompactor {
                 0.0f, 1.0f, 0.0f);
         }
         return PagedKvDefragStatus::Ok;
+        } catch (...) {
+            out_metrics = PagedKvDefragMetrics{};
+            out_holes.clear();
+            return PagedKvDefragStatus::InvalidConfig;
+        }
     }
 
     static PagedKvDefragPlan plan_compaction(
@@ -313,6 +360,7 @@ class PagedKvDefragCompactor {
         const std::vector<PagedKvDefragBlockDesc>& blocks,
         PagedKvDefragTier tier = PagedKvDefragTier::PrimaryGpu) noexcept {
         PagedKvDefragPlan plan{};
+        try {
         if (sota_common::runtime_invariants_violated()) {
             plan.status = PagedKvDefragStatus::InvariantViolated;
             return plan;
@@ -352,7 +400,7 @@ class PagedKvDefragCompactor {
         for (std::size_t i = 0; i < blocks.size(); ++i) {
             if (blocks[i].tier != tier) continue;
             if (blocks[i].is_free()) {
-                free_idx.push_back(i);
+                if (!blocks[i].locked) free_idx.push_back(i);
             } else if (!blocks[i].locked && !(cfg.preserve_mall_pinned_blocks && blocks[i].pinned_in_mall)) {
                 live_idx.push_back(i);
             }
@@ -392,10 +440,16 @@ class PagedKvDefragCompactor {
         }
         plan.status = PagedKvDefragStatus::Ok;
         return plan;
+        } catch (...) {
+            PagedKvDefragPlan err{};
+            err.status = PagedKvDefragStatus::InvalidConfig;
+            return err;
+        }
     }
 
     static PagedKvDefragStatus apply_plan(
         const PagedKvDefragPlan& plan, std::vector<PagedKvDefragBlockDesc>& blocks) noexcept {
+        try {
         if (sota_common::runtime_invariants_violated()) return PagedKvDefragStatus::InvariantViolated;
         if (plan.status != PagedKvDefragStatus::Ok || plan.moves.empty()) {
             return PagedKvDefragStatus::NoCompactionNeeded;
@@ -406,18 +460,36 @@ class PagedKvDefragCompactor {
         std::unordered_map<std::uint64_t, std::size_t> key_to_idx;
         key_to_idx.reserve(blocks.size());
         for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (!paged_kv_defrag_valid_tier(blocks[i].tier) ||
+                blocks[i].physical_block_id == kPagedKvDefragInvalidBlockId) {
+                return PagedKvDefragStatus::InvalidBlockMap;
+            }
             if (!key_to_idx.emplace(key_of(blocks[i].tier, blocks[i].physical_block_id), i).second) {
                 return PagedKvDefragStatus::InvalidBlockMap;
             }
         }
+        std::unordered_map<std::uint64_t, bool> touched;
+        touched.reserve(plan.moves.size() * 2u);
         for (const auto& m : plan.moves) {
-            auto sit = key_to_idx.find(key_of(m.tier, m.src_block_id));
-            auto dit = key_to_idx.find(key_of(m.tier, m.dst_block_id));
+            if (!paged_kv_defrag_valid_tier(m.tier) ||
+                m.src_block_id == kPagedKvDefragInvalidBlockId ||
+                m.dst_block_id == kPagedKvDefragInvalidBlockId ||
+                m.src_block_id == m.dst_block_id) {
+                return PagedKvDefragStatus::ApplyConflict;
+            }
+            const std::uint64_t skey = key_of(m.tier, m.src_block_id);
+            const std::uint64_t dkey = key_of(m.tier, m.dst_block_id);
+            if (!touched.emplace(skey, true).second || !touched.emplace(dkey, true).second) {
+                return PagedKvDefragStatus::ApplyConflict;
+            }
+            auto sit = key_to_idx.find(skey);
+            auto dit = key_to_idx.find(dkey);
             if (sit == key_to_idx.end() || dit == key_to_idx.end()) return PagedKvDefragStatus::ApplyConflict;
             const auto& src = blocks[sit->second];
             const auto& dst = blocks[dit->second];
-            if (!src.is_live() || src.locked || !dst.is_free() ||
-                src.sequence_id != m.sequence_id || src.logical_block_idx != m.logical_block_idx) {
+            if (!src.is_live() || src.locked || !dst.is_free() || dst.locked ||
+                src.sequence_id != m.sequence_id || src.logical_block_idx != m.logical_block_idx ||
+                (m.ref_count > 0u && src.ref_count != m.ref_count)) {
                 return PagedKvDefragStatus::ApplyConflict;
             }
         }
@@ -426,6 +498,9 @@ class PagedKvDefragCompactor {
                           blocks[key_to_idx[key_of(m.tier, m.dst_block_id)]]);
         }
         return PagedKvDefragStatus::Ok;
+        } catch (...) {
+            return PagedKvDefragStatus::ApplyConflict;
+        }
     }
 
   private:

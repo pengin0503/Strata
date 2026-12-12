@@ -441,6 +441,104 @@ void test_float_sanitization_and_transactional_conflict() {
     clear_all_test_envs();
 }
 
+// 9. Pack 28 adversarial regressions: sota_common fallback/bounds, Q4/Q8 overflow,
+//    enum validation, locked free slots, and forged/duplicate apply_plan moves.
+void test_adversarial_regressions() {
+    clear_all_test_envs();
+    set_env_var("STRATA_PAGED_KV_DEFRAG", "1");
+
+    // sota_common: NaN/Inf/subnormal fallback + inverted/NaN clamp bounds
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float denorm = std::numeric_limits<float>::denorm_min();
+    assert(sota_common::sanitize_finite_f32(qnan, qnan) == 0.0f);
+    assert(sota_common::sanitize_finite_f32(qnan, denorm) == 0.0f);
+    assert(sota_common::sanitize_finite_f64(std::numeric_limits<double>::quiet_NaN(),
+                                            std::numeric_limits<double>::infinity()) == 0.0);
+    assert(sota_common::clamp_finite_f32(0.5f, 1.0f, 0.0f, 0.5f) == 0.5f);
+    assert(sota_common::clamp_finite_f32(0.5f, qnan, 1.0f, 0.5f) == 0.0f);
+
+    // Unvalidated enum casts (even with block_bytes_override > 0)
+    PagedKvDefragConfig bad_enum{};
+    bad_enum.block_bytes_override = 1024u;
+    bad_enum.kv_dtype = static_cast<PagedKvDefragKvDtype>(99u);
+    assert(PagedKvDefragCompactor::validate_config(bad_enum) == PagedKvDefragStatus::UnsupportedKvDtype);
+    std::uint64_t tmp_bytes = 0u;
+    assert(!PagedKvDefragCompactor::compute_block_bytes(bad_enum, tmp_bytes));
+
+    bad_enum = PagedKvDefragConfig{};
+    bad_enum.block_bytes_override = 1024u;
+    bad_enum.attention_kind = static_cast<PagedKvDefragAttentionKind>(99u);
+    assert(PagedKvDefragCompactor::validate_config(bad_enum) == PagedKvDefragStatus::InvalidConfig);
+
+    bad_enum = PagedKvDefragConfig{};
+    bad_enum.block_bytes_override = 1024u;
+    bad_enum.gpu_target = static_cast<PagedKvDefragGpuTarget>(99u);
+    assert(PagedKvDefragCompactor::validate_config(bad_enum) == PagedKvDefragStatus::InvalidConfig);
+
+    // Invalid tier enum rejected
+    PagedKvDefragConfig good_cfg{};
+    good_cfg.block_bytes_override = 1024ULL * 1024ULL;
+    std::vector<PagedKvDefragBlockDesc> simple = {make_free_block(0), make_live_block(1, 10, 0)};
+    auto bad_tier_plan = PagedKvDefragCompactor::plan_compaction(
+        good_cfg, simple, static_cast<PagedKvDefragTier>(99u));
+    assert(bad_tier_plan.status == PagedKvDefragStatus::InvalidConfig);
+
+    // Q8_0 / Q4_0 near-UINT64_MAX elems overflow check (MLA kv_factor=1)
+    PagedKvDefragConfig huge_q8{};
+    huge_q8.attention_kind = PagedKvDefragAttentionKind::Mla;
+    huge_q8.kv_dtype = PagedKvDefragKvDtype::Q8_0;
+    huge_q8.num_layers = 4294967295u;
+    huge_q8.num_kv_heads = 4294967295u;
+    huge_q8.head_dim = 1u;
+    huge_q8.tokens_per_block = 1u;  // elems = (2^32-1)^2 = UINT64_MAX - 2^33 + 2; +extra overflows
+    assert(!PagedKvDefragCompactor::compute_block_bytes(huge_q8, tmp_bytes));
+
+    // Locked free destination slot must be skipped by plan_compaction and rejected by apply_plan
+    std::vector<PagedKvDefragBlockDesc> locked_free = {
+        make_free_block(0),
+        make_live_block(1, 10, 0),
+    };
+    locked_free[0].locked = true;
+    auto skip_locked = PagedKvDefragCompactor::plan_compaction(good_cfg, locked_free);
+    assert(skip_locked.status == PagedKvDefragStatus::NoCompactionNeeded);
+
+    // Forged apply_plan with duplicate src or dst must fail atomically with ApplyConflict
+    std::vector<PagedKvDefragBlockDesc> forge_blocks = {
+        make_free_block(0),
+        make_free_block(1),
+        make_live_block(2, 50, 0, /*ref_count=*/2u),
+        make_live_block(3, 50, 1, /*ref_count=*/1u),
+    };
+    auto valid_plan = PagedKvDefragCompactor::plan_compaction(good_cfg, forge_blocks);
+    assert(valid_plan.status == PagedKvDefragStatus::Ok);
+    assert(valid_plan.moves.size() == 2u);
+
+    auto dup_src = valid_plan;
+    dup_src.moves[1].src_block_id = dup_src.moves[0].src_block_id;
+    dup_src.moves[1].sequence_id = dup_src.moves[0].sequence_id;
+    dup_src.moves[1].logical_block_idx = dup_src.moves[0].logical_block_idx;
+    dup_src.moves[1].ref_count = dup_src.moves[0].ref_count;
+    assert(PagedKvDefragCompactor::apply_plan(dup_src, forge_blocks) == PagedKvDefragStatus::ApplyConflict);
+    assert(forge_blocks[0].is_free() && forge_blocks[2].is_live());
+
+    auto dup_dst = valid_plan;
+    dup_dst.moves[1].dst_block_id = dup_dst.moves[0].dst_block_id;
+    assert(PagedKvDefragCompactor::apply_plan(dup_dst, forge_blocks) == PagedKvDefragStatus::ApplyConflict);
+    assert(forge_blocks[0].is_free() && forge_blocks[3].is_live());
+
+    // ref_count mismatch conflict
+    auto ref_mismatch = valid_plan;
+    ref_mismatch.moves[1].ref_count = 99u;
+    assert(PagedKvDefragCompactor::apply_plan(ref_mismatch, forge_blocks) == PagedKvDefragStatus::ApplyConflict);
+
+    // dst locked conflict
+    forge_blocks[0].locked = true;
+    assert(PagedKvDefragCompactor::apply_plan(valid_plan, forge_blocks) == PagedKvDefragStatus::ApplyConflict);
+    forge_blocks[0].locked = false;
+
+    clear_all_test_envs();
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +550,7 @@ int main() {
     RUN_TEST(test_bounded_moves_per_step);
     RUN_TEST(test_mall_cap_dual_gpu_and_pinned_skip);
     RUN_TEST(test_float_sanitization_and_transactional_conflict);
+    RUN_TEST(test_adversarial_regressions);
     std::cout << "ALL " << g_tests_passed << " TESTS PASSED\n";
     return 0;
 }

@@ -480,6 +480,80 @@ void test_host_kernel_edge_cases() {
   ++g_tests_passed;
 }
 
+void test_adversarial_regressions() {
+  clear_all_relevant_env();
+  set_env_var(kWave32FusedNormQuantEnvVar, "1");
+
+  // Unvalidated target and input_dtype enum casts fail closed
+  {
+    Wave32FusedNormQuantRequest req{};
+    req.target = static_cast<Wave32FusedNormQuantTarget>(99u);
+    const auto p = Wave32FusedNormQuantBuildPlan(req);
+    CHECK(!p.can_fuse);
+    CHECK(p.fallback_reason == Wave32FusedNormQuantFallbackReason::InvalidDimensions);
+  }
+  {
+    Wave32FusedNormQuantRequest req{};
+    req.input_dtype = static_cast<Wave32FusedNormQuantInputDtype>(99u);
+    const auto p = Wave32FusedNormQuantBuildPlan(req);
+    CHECK(!p.can_fuse);
+    CHECK(p.fallback_reason == Wave32FusedNormQuantFallbackReason::DisallowedQuantFormat);
+  }
+
+  // Alignment divisibility checks (6B align cannot use 4B/8B vec width; 3B or 6B output fails)
+  {
+    Wave32FusedNormQuantRequest req{};
+    req.input_dtype = Wave32FusedNormQuantInputDtype::Fp16;
+    req.input_align_bytes = 6u;
+    const auto p = Wave32FusedNormQuantBuildPlan(req);
+    CHECK(p.can_fuse);
+    CHECK(p.vec_width_elems == 1u);
+
+    req.input_align_bytes = 3u;
+    const auto p2 = Wave32FusedNormQuantBuildPlan(req);
+    CHECK(!p2.can_fuse);
+    CHECK(p2.fallback_reason == Wave32FusedNormQuantFallbackReason::MisalignedBuffer);
+
+    req.input_align_bytes = 16u;
+    req.output_align_bytes = 6u;
+    const auto p3 = Wave32FusedNormQuantBuildPlan(req);
+    CHECK(!p3.can_fuse);
+    CHECK(p3.fallback_reason == Wave32FusedNormQuantFallbackReason::MisalignedBuffer);
+  }
+
+  // Subnormal scale regression: absmax = 1e-37f -> scale = absmax/127 is subnormal;
+  // must NOT produce inv_scale=+Inf or std::lround(NaN) UB!
+  {
+    std::vector<float> tiny(64u, 0.0f);
+    std::vector<float> tiny_w(64u, 1e-37f);
+    tiny[0] = 1.0f;
+    const auto res = Wave32FusedNormQuantExecuteHostRow(
+        tiny.data(), tiny_w.data(), 64u, 32u, std::numeric_limits<float>::denorm_min());
+    CHECK(res.ok);
+    CHECK(std::isfinite(res.rms_inv));
+    for (float s : res.group_scales) CHECK(std::isfinite(s));
+    for (float gs : res.group_sums) CHECK(std::isfinite(gs));
+    for (std::size_t i = 1u; i < 64u; ++i) CHECK(res.quants[i] == 0);
+  }
+
+  // Dequantize OOB protection when group_scales is truncated or quants not divisible
+  {
+    Wave32FusedNormQuantRowResult bad{};
+    bad.ok = true;
+    bad.group_size = 32u;
+    bad.quants.assign(64u, 1);
+    bad.group_scales.clear();  // Truncated!
+    CHECK(Wave32FusedNormQuantDequantizeHostRow(bad).empty());
+
+    bad.group_scales.assign(2u, 1.0f);
+    bad.quants.assign(50u, 1);  // Not divisible by 32!
+    CHECK(Wave32FusedNormQuantDequantizeHostRow(bad).empty());
+  }
+
+  clear_all_relevant_env();
+  ++g_tests_passed;
+}
+
 }  // namespace
 
 int main() {
@@ -490,6 +564,7 @@ int main() {
   test_safe_fallbacks_and_alignment();
   test_host_fused_rmsnorm_q8_1_numerical_accuracy();
   test_host_kernel_edge_cases();
+  test_adversarial_regressions();
 
   std::printf("ALL %d wave32_warp_fused_norm_quant tests PASSED.\n", g_tests_passed);
   return 0;

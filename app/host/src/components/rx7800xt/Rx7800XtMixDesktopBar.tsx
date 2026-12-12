@@ -31,8 +31,7 @@ export interface Rx7800XtMixBarToggleButtonProps {
 }
 
 /**
- * Compact toggle button intended to sit right next to the composer Send button.
- * Clicking toggles Rx7800XtMixDesktopBar directly above the input box.
+ * Compact toggle button next to composer controls, styled with upstream Strata --st-* tokens.
  */
 export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = ({
   isOpen,
@@ -56,20 +55,23 @@ export const Rx7800XtMixBarToggleButton: FC<Rx7800XtMixBarToggleButtonProps> = (
         display: "inline-flex",
         alignItems: "center",
         gap: 4,
-        padding: "4px 8px",
-        borderRadius: 8,
+        padding: "4px 10px",
+        borderRadius: "var(--st-r-pill, 9999px)",
         border: active
-          ? "1px solid var(--accent, #38bdf8)"
-          : "1px solid var(--border, rgba(148,163,184,0.3))",
-        background: active ? "rgba(56,189,248,0.16)" : "transparent",
-        color: "inherit",
-        fontSize: 12,
+          ? "1px solid var(--st-accent-surface-edge, var(--st-accent))"
+          : "1px solid var(--st-line)",
+        background: active ? "var(--st-accent-tint)" : "var(--st-surface)",
+        color: active ? "var(--st-accent-text)" : "var(--st-ink-soft)",
+        fontSize: "var(--st-fs-xs, 12px)",
+        fontFamily: "var(--st-font)",
+        fontWeight: 500,
         cursor: "pointer",
         whiteSpace: "nowrap",
+        transition: "background var(--st-t-control, 160ms) var(--st-ease-standard, ease), border-color var(--st-t-control, 160ms) var(--st-ease-standard, ease)",
       }}
     >
       <span>7800XT</span>
-      <span aria-hidden="true">{alwaysShow ? "📌" : active ? "▾" : "▴"}</span>
+      <span aria-hidden="true" style={{ fontSize: 10, opacity: 0.8 }}>{alwaysShow ? "●" : active ? "▾" : "▴"}</span>
     </button>
   );
 };
@@ -90,13 +92,30 @@ export interface Rx7800XtMixDesktopBarProps {
 
 const PRESET_ORDER: DesktopMixPresetId[] = ["chat", "code", "deep", "longctx"];
 
+const CHIP_BTN_STYLE = {
+  padding: "3px 9px",
+  borderRadius: "var(--st-r-pill, 9999px)",
+  border: "1px solid var(--st-line)",
+  background: "var(--st-surface-2)",
+  color: "var(--st-ink-soft)",
+  fontSize: 11,
+  fontWeight: 500,
+  cursor: "pointer",
+} as const;
+
+const SELECT_STYLE = {
+  fontSize: "var(--st-fs-xs, 12px)",
+  padding: "3px 8px",
+  borderRadius: "var(--st-r-sm, 8px)",
+  border: "1px solid var(--st-line)",
+  background: "var(--st-surface-2)",
+  color: "var(--st-ink)",
+  fontFamily: "var(--st-font)",
+} as const;
+
 /**
- * Ubuntu-first daily-driver Desktop App control bar rendered directly above the input box.
- * Supports:
- * - Toggleable display (via Rx7800XtMixBarToggleButton near Send) + persisted "常時表示" setting
- * - Range sliders for 思考トークン上限 (256..4096) and Temperature (0.00..1.20)
- * - 1-click Extend Thinking (+512 / 2x)
- * - Last-loaded model chip with 1-click reload (selected from the normal model picker)
+ * Ubuntu-first daily-driver Desktop App control bar rendered above the composer,
+ * harmonized with upstream Strata light/dark --st-* tokens.
  */
 export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   osProfile = "ubuntu_2404_display",
@@ -236,12 +255,13 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         flexDirection: "column",
         gap: 10,
         padding: "12px 14px",
-        borderRadius: 14,
-        border: "1px solid var(--line, rgba(15, 23, 42, 0.12))",
-        background: "var(--surface, #ffffff)",
-        color: "var(--ink, #111827)",
-        boxShadow: "0 12px 32px rgba(15, 23, 42, 0.12)",
-        fontSize: 12,
+        borderRadius: "var(--st-r-md, 14px)",
+        border: "1px solid var(--st-line)",
+        background: "var(--st-surface)",
+        color: "var(--st-ink)",
+        boxShadow: "var(--st-sh-card, 0 8px 24px rgba(0, 0, 0, 0.14))",
+        fontSize: "var(--st-fs-xs, 12px)",
+        fontFamily: "var(--st-font)",
       }}
     >
       {/* Row 1: Presets, KV selector, Always-Visible toggle */}
@@ -259,14 +279,16 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 onClick={() => handlePresetClick(id)}
                 style={{
                   padding: "4px 10px",
-                  borderRadius: 999,
+                  borderRadius: "var(--st-r-pill, 9999px)",
                   border: active
-                    ? "1px solid var(--accent, #2563eb)"
-                    : "1px solid var(--line, rgba(15, 23, 42, 0.12))",
-                  background: active ? "var(--accent-soft, rgba(37, 99, 235, 0.10))" : "var(--bg-subtle, #f8fafc)",
-                  color: active ? "var(--accent, #1d4ed8)" : "inherit",
+                    ? "1px solid var(--st-accent-surface-edge, var(--st-accent))"
+                    : "1px solid var(--st-line)",
+                  background: active ? "var(--st-accent-tint)" : "var(--st-surface-2)",
+                  color: active ? "var(--st-accent-text)" : "var(--st-ink-soft)",
                   cursor: "pointer",
                   fontWeight: active ? 600 : 500,
+                  fontSize: "inherit",
+                  fontFamily: "inherit",
                 }}
               >
                 {item.labelJa}
@@ -275,7 +297,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           })}
         </div>
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--st-ink-soft)" }}>
           <span>KV</span>
           <select
             aria-label="KVキャッシュ形式"
@@ -284,14 +306,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               hasUserInteractedRef.current = true;
               setKvFormat(e.target.value as DesktopKvRequest);
             }}
-            style={{
-              fontSize: 12,
-              padding: "3px 8px",
-              borderRadius: 8,
-              border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
-              background: "var(--bg-subtle, #f8fafc)",
-              color: "inherit",
-            }}
+            style={SELECT_STYLE}
           >
             {DESKTOP_KV_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
@@ -308,6 +323,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             gap: 4,
             marginLeft: "auto",
             cursor: "pointer",
+            color: "var(--st-ink-soft)",
           }}
         >
           <input
@@ -315,13 +331,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-always-show-toggle"
             checked={alwaysShow}
             onChange={(e) => handleAlwaysShowToggle(e.target.checked)}
+            style={{ accentColor: "var(--st-accent)" }}
           />
           <span>常時表示</span>
         </label>
       </div>
 
       {/* Row 2: Sliders for 思考トークン上限 & Temperature + 1-click Extend Thinking */}
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, color: "var(--st-ink-soft)" }}>
         <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           <span>思考上限</span>
           <input
@@ -338,9 +355,9 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               hasUserInteractedRef.current = true;
               setThinkBudget(v <= 0 ? 0 : clampThinkBudget(v));
             }}
-            style={{ width: 120 }}
+            style={{ width: 120, accentColor: "var(--st-accent)" }}
           />
-          <span style={{ minWidth: 58, fontVariantNumeric: "tabular-nums" }}>
+          <span style={{ minWidth: 58, fontVariantNumeric: "tabular-nums", color: "var(--st-ink)" }}>
             {thinkBudget === 0 ? "上限なし" : `${safeThinkBudget} tok`}
           </span>
         </label>
@@ -354,15 +371,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               const next = extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "step");
               setThinkBudget(Number.isFinite(next) ? clampThinkBudget(next) : safeThinkBudget);
             }}
-            style={{
-              padding: "3px 8px",
-              borderRadius: 999,
-              border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
-              background: "var(--bg-subtle, #f8fafc)",
-              color: "inherit",
-              fontSize: 11,
-              cursor: "pointer",
-            }}
+            style={CHIP_BTN_STYLE}
           >
             +512
           </button>
@@ -374,15 +383,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               const next = extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "double");
               setThinkBudget(Number.isFinite(next) ? clampThinkBudget(next) : safeThinkBudget);
             }}
-            style={{
-              padding: "3px 8px",
-              borderRadius: 999,
-              border: "1px solid var(--line, rgba(15, 23, 42, 0.14))",
-              background: "var(--bg-subtle, #f8fafc)",
-              color: "inherit",
-              fontSize: 11,
-              cursor: "pointer",
-            }}
+            style={CHIP_BTN_STYLE}
           >
             2倍
           </button>
@@ -404,20 +405,20 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               hasUserInteractedRef.current = true;
               setTemperature(clampTemperature(v));
             }}
-            style={{ width: 96 }}
+            style={{ width: 96, accentColor: "var(--st-accent)" }}
           />
-          <span style={{ minWidth: 34, fontVariantNumeric: "tabular-nums" }}>
+          <span style={{ minWidth: 34, fontVariantNumeric: "tabular-nums", color: "var(--st-ink)" }}>
             {safeTemperature.toFixed(2)}
           </span>
         </label>
       </div>
 
       {/* Row 3: Remembered last-loaded model + VRAM/0-SSD summary badge */}
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 2, borderTop: "1px solid var(--st-line-soft)" }}>
         {rememberedModel && (
           <div
             data-testid="rx7800xt-remembered-model"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, opacity: 0.92 }}
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--st-ink-soft)" }}
           >
             <span>前回モデル: {rememberedModel.name}</span>
             {!isRememberedCurrentlyLoaded && onReloadRememberedModel && (
@@ -425,7 +426,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 type="button"
                 data-testid="rx7800xt-reload-remembered-model"
                 onClick={() => onReloadRememberedModel(rememberedModel)}
-                style={{ padding: "2px 7px", borderRadius: 5, fontSize: 11, cursor: "pointer" }}
+                style={CHIP_BTN_STYLE}
               >
                 再ロード
               </button>
@@ -434,7 +435,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               type="button"
               aria-label="記憶済みモデルをクリア"
               onClick={handleForgetModel}
-              style={{ padding: "1px 5px", borderRadius: 4, fontSize: 11, cursor: "pointer" }}
+              style={{ ...CHIP_BTN_STYLE, padding: "2px 6px" }}
             >
               ×
             </button>
@@ -444,7 +445,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         <span
           data-testid="rx7800xt-mix-summary-badge"
           title={`ピーク予測 ${safePeakMib} / ${safeCeilingMib} MiB (上限 ${safeCapMib} MiB, MTP: ${config.mtpMode})${typeof vramPoolGb === "number" && Number.isFinite(vramPoolGb) && vramPoolGb > 16 ? ` · マルチGPUプール ${vramPoolGb.toFixed(1)} GiB` : ""}${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
-          style={{ opacity: 0.85, marginLeft: "auto" }}
+          style={{ color: "var(--st-ink-muted)", marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}
         >
           {typeof config.summaryBadgeJa === "string"
             ? (thinkBudget === 0
@@ -455,12 +456,12 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       </div>
 
       {/* Row 4: Collapsible Track 1-4 Opt-In flags (strictly default OFF) */}
-      <details data-testid="rx7800xt-track14-optin-panel" style={{ fontSize: 11, opacity: 0.92 }}>
-        <summary style={{ cursor: "pointer", userSelect: "none" }}>
+      <details data-testid="rx7800xt-track14-optin-panel" style={{ fontSize: 11, color: "var(--st-ink-muted)" }}>
+        <summary style={{ cursor: "pointer", userSelect: "none", color: "var(--st-ink-soft)" }}>
           Track 1–4 Opt-In（既定 OFF・Linear-Only）
           {Array.isArray(config.track14Argv) && config.track14Argv.length > 0 ? ` [${config.track14Argv.length}有効]` : ""}
         </summary>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingTop: 6 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingTop: 6, color: "var(--st-ink-soft)" }}>
           {(
             [
               ["enableLosslessSampler", "Lossless Sampler"],
@@ -487,6 +488,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                       : {}),
                   }));
                 }}
+                style={{ accentColor: "var(--st-accent)" }}
               />
               <span>{label}</span>
             </label>
@@ -507,7 +509,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                     yarnTargetCtx: nextCtx as Track14YarnTargetCtx,
                   }));
                 }}
-                style={{ fontSize: 11, borderRadius: 4, padding: "1px 4px" }}
+                style={{ ...SELECT_STYLE, fontSize: 11, padding: "2px 6px" }}
               >
                 {DESKTOP_TRACK14_YARN_TARGET_CTX_OPTIONS.map((ctx) => (
                   <option key={ctx} value={ctx}>

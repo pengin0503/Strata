@@ -152,18 +152,28 @@ inline std::uint64_t saturating_mul_u64(std::uint64_t a, std::uint64_t b) noexce
 
 // Finite float/double sanitization (flushes NaN/Inf/subnormals safely)
 inline float sanitize_finite_f32(float v, float fallback = 0.0f) noexcept {
-  if (!std::isfinite(v)) return fallback;
+  const float safe_fb =
+      (std::isfinite(fallback) && std::fpclassify(fallback) != FP_SUBNORMAL) ? fallback : 0.0f;
+  if (!std::isfinite(v)) return safe_fb;
   if (std::fpclassify(v) == FP_SUBNORMAL) return 0.0f;
   return v;
 }
 
 inline double sanitize_finite_f64(double v, double fallback = 0.0) noexcept {
-  if (!std::isfinite(v)) return fallback;
+  const double safe_fb =
+      (std::isfinite(fallback) && std::fpclassify(fallback) != FP_SUBNORMAL) ? fallback : 0.0;
+  if (!std::isfinite(v)) return safe_fb;
   if (std::fpclassify(v) == FP_SUBNORMAL) return 0.0;
   return v;
 }
 
 inline float clamp_finite_f32(float v, float lo, float hi, float fallback) noexcept {
+  if (!std::isfinite(lo) || !std::isfinite(hi)) return 0.0f;
+  if (lo > hi) {
+    const float tmp = lo;
+    lo = hi;
+    hi = tmp;
+  }
   const float s = sanitize_finite_f32(v, fallback);
   if (s < lo) return lo;
   if (s > hi) return hi;

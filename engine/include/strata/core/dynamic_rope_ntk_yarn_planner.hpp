@@ -134,6 +134,23 @@ inline bool is_valid_pos_f64(double v) noexcept {
   return std::isfinite(v) && std::fpclassify(v) != FP_SUBNORMAL && v > 0.0;
 }
 
+inline constexpr bool is_valid_mode(DynamicRopePlanMode m) noexcept {
+  return m == DynamicRopePlanMode::None || m == DynamicRopePlanMode::Linear ||
+         m == DynamicRopePlanMode::DynamicNtk || m == DynamicRopePlanMode::Yarn ||
+         m == DynamicRopePlanMode::Auto;
+}
+
+inline constexpr bool is_valid_supported_kv_format(DynamicRopePlanKvFormat fmt) noexcept {
+  return fmt == DynamicRopePlanKvFormat::F16 || fmt == DynamicRopePlanKvFormat::BF16 ||
+         fmt == DynamicRopePlanKvFormat::F32 || fmt == DynamicRopePlanKvFormat::Q8_0 ||
+         fmt == DynamicRopePlanKvFormat::Q4_0;
+}
+
+inline constexpr bool is_valid_hw_profile(DynamicRopePlanHwProfile p) noexcept {
+  return p == DynamicRopePlanHwProfile::Rx7800Xt16G || p == DynamicRopePlanHwProfile::Rtx306012G ||
+         p == DynamicRopePlanHwProfile::DualGpu28G || p == DynamicRopePlanHwProfile::Custom;
+}
+
 inline std::uint64_t hw_vram_bytes(DynamicRopePlanHwProfile p, std::uint64_t custom) noexcept {
   switch (p) {
     case DynamicRopePlanHwProfile::Rx7800Xt16G: return sota_common::kRx7800XtVramBytes;
@@ -187,6 +204,9 @@ inline DynamicRopePlanStatus dynamic_rope_plan_kv_bytes_per_token(
     const DynamicRopePlanModelSpec& model, std::uint64_t& out_bytes_per_token) noexcept {
   out_bytes_per_token = 0u;
   if (model.kv_format == DynamicRopePlanKvFormat::Fp8Forbidden) return DynamicRopePlanStatus::Fp8KvForbidden;
+  if (!dynamic_rope_plan_detail::is_valid_supported_kv_format(model.kv_format)) {
+    return DynamicRopePlanStatus::InvalidConfig;
+  }
   if (model.num_layers == 0u || model.num_kv_heads == 0u || model.head_dim == 0u || model.batch_size == 0u) {
     return DynamicRopePlanStatus::InvalidConfig;
   }
@@ -228,7 +248,13 @@ inline DynamicRopePlanResult dynamic_rope_plan_compute(
   }
 
   const std::uint32_t eff_rotary = (model.rotary_dim == 0u) ? model.head_dim : model.rotary_dim;
-  if (model.num_layers == 0u || model.num_kv_heads == 0u || model.head_dim == 0u ||
+  if (!dynamic_rope_plan_detail::is_valid_mode(scaling.mode) ||
+      !dynamic_rope_plan_detail::is_valid_supported_kv_format(model.kv_format) ||
+      !dynamic_rope_plan_detail::is_valid_hw_profile(budget.hw_profile) ||
+      !std::isfinite(scaling.attn_factor_override) ||
+      (scaling.attn_factor_override > 0.0 &&
+       !dynamic_rope_plan_detail::is_valid_pos_f64(scaling.attn_factor_override)) ||
+      model.num_layers == 0u || model.num_kv_heads == 0u || model.head_dim == 0u ||
       model.batch_size == 0u || model.original_ctx == 0u || scaling.target_ctx == 0u ||
       eff_rotary < 2u || eff_rotary > model.head_dim ||
       !dynamic_rope_plan_detail::is_valid_pos_f64(model.base_freq) ||
@@ -376,8 +402,8 @@ inline DynamicRopePlanResult dynamic_rope_plan_compute(
     res.attn_factor = attn;
   }
 
-  if (std::isfinite(scaling.attn_factor_override) && scaling.attn_factor_override > 0.0) {
-    res.attn_factor = sota_common::sanitize_finite_f64(scaling.attn_factor_override, res.attn_factor);
+  if (dynamic_rope_plan_detail::is_valid_pos_f64(scaling.attn_factor_override)) {
+    res.attn_factor = scaling.attn_factor_override;
   }
   res.status = DynamicRopePlanStatus::Ok;
   return res;
@@ -400,20 +426,27 @@ inline DynamicRopePlanDimCoeff dynamic_rope_plan_dim_coeff(
     c.effective_inv_freq = base_inv;
   } else if (plan.selected_mode == DynamicRopePlanMode::Linear) {
     c.interp_ramp = 1.0;
-    c.effective_inv_freq = sota_common::sanitize_finite_f64(base_inv * plan.freq_scale, 0.0);
+    const double fs = dynamic_rope_plan_detail::is_valid_pos_f64(plan.freq_scale) ? plan.freq_scale : 0.0;
+    c.effective_inv_freq = sota_common::sanitize_finite_f64(base_inv * fs, 0.0);
   } else if (plan.selected_mode == DynamicRopePlanMode::DynamicNtk) {
     c.interp_ramp = 0.0;
-    c.effective_inv_freq = sota_common::sanitize_finite_f64(std::pow(plan.effective_freq_base, exp_i), 0.0);
-  } else {
+    c.effective_inv_freq =
+        dynamic_rope_plan_detail::is_valid_pos_f64(plan.effective_freq_base)
+            ? sota_common::sanitize_finite_f64(std::pow(plan.effective_freq_base, exp_i), 0.0)
+            : 0.0;
+  } else if (plan.selected_mode == DynamicRopePlanMode::Yarn) {
     const double span = plan.corr_dim_high - plan.corr_dim_low;
     const double ramp =
-        (span > 0.0)
+        (std::isfinite(span) && span > 0.0)
             ? dynamic_rope_plan_detail::clamp_f64(
                   (static_cast<double>(pair_index) - plan.corr_dim_low) / span, 0.0, 1.0)
             : 1.0;
+    const double fs = dynamic_rope_plan_detail::is_valid_pos_f64(plan.freq_scale) ? plan.freq_scale : 0.0;
     c.interp_ramp = ramp;
     c.effective_inv_freq =
-        sota_common::sanitize_finite_f64(base_inv * ((1.0 - ramp) + ramp * plan.freq_scale), 0.0);
+        sota_common::sanitize_finite_f64(base_inv * ((1.0 - ramp) + ramp * fs), 0.0);
+  } else {
+    return DynamicRopePlanDimCoeff{};
   }
   return c;
 }

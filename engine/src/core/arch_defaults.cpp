@@ -4,9 +4,9 @@
 #include "strata/core/amd_community.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include "strata/core/sota_profile_presets.hpp"
 #include "strata/core/sota_runtime_orchestrator.hpp"
-#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include "strata/core/sota_universal_profile_bridge.hpp"
 #endif
 
@@ -138,6 +138,7 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
 ///   - When a valid non-baseline profile is selected: validates profile invariants, expands to_env_pairs(spec)
 ///     via apply_env_table (preserving explicit user STRATA_* overrides and STRATA_HC_Q8=0 / STRATA_KV_FP8=0),
 ///     appends newly set keys to `set`, and logs a 1-line SotaRuntimeOrchestrator startup banner to stderr.
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 void apply_sota_profile_defaults(std::vector<std::string>& set) {
     const SotaProfileId profile_id = active_sota_profile_from_env();
     if (profile_id == SotaProfileId::BaselineOff) {
@@ -195,8 +196,6 @@ void apply_sota_profile_defaults(std::vector<std::string>& set) {
                  static_cast<int>(spec.display_name.size()), spec.display_name.data(),
                  sota_set.size(), summary.c_str());
 }
-
-#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 /// Returns true when STRATA_SOTA_PROFILE is explicitly set to a non-empty value
 /// other than an off/baseline alias (so STRATA_SOTA_PROFILE keeps precedence
 /// over STRATA_SOTA_UNIVERSAL_PROFILE).
@@ -237,13 +236,22 @@ void apply_sota_universal_profile_defaults(std::vector<std::string>& set) {
         return;
     }
 
-    if (res.fail_closed_triggered || !res.validation.ok) {
+    const char* dt = std::getenv("STRATA_DRIVE_TEMP");
+    const bool drive_temp_set = (dt != nullptr && dt[0] != '\0');
+    const char* gdn_unsafe = std::getenv("STRATA_GDN_QUANT_UNSAFE");
+    const bool gdn_quant_unsafe =
+        (gdn_unsafe != nullptr && !detail_universal_profile_bridge::trim_ascii(gdn_unsafe).empty() &&
+         detail_universal_profile_bridge::trim_ascii(gdn_unsafe) != "0");
+
+    if (res.fail_closed_triggered || !res.validation.ok || drive_temp_set || gdn_quant_unsafe) {
         const std::string_view req_name = universal_profile_name(res.requested_id);
         std::fprintf(stderr,
                      "strata: WARNING: SOTA universal profile '%.*s' blocked (fail-closed) due to "
-                     "runtime invariant violation (%zu violations); skipping expansion\n",
+                     "runtime invariant violation (%zu violations%s%s); skipping expansion\n",
                      static_cast<int>(req_name.size()), req_name.data(),
-                     res.validation.violations.size());
+                     res.validation.violations.size(),
+                     drive_temp_set ? ", STRATA_DRIVE_TEMP_set" : "",
+                     gdn_quant_unsafe ? ", STRATA_GDN_QUANT_UNSAFE!=0" : "");
         return;
     }
 
@@ -663,8 +671,8 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         }
     }
 #endif
-    apply_sota_profile_defaults(set);
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    apply_sota_profile_defaults(set);
     apply_sota_universal_profile_defaults(set);
 #endif
     return set;

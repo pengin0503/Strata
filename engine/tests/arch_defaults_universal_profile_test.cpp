@@ -249,6 +249,8 @@ void test_fail_closed_invariants() {
         {"STRATA_ZERO_SSD_PASS", "0"},
         {"STRATA_GDN_LINEAR_ONLY", "0"},
         {"STRATA_ALLOW_SSD_KV_SPILL", "1"},
+        {"STRATA_DRIVE_TEMP", "/tmp/strata_swap"},
+        {"STRATA_GDN_QUANT_UNSAFE", "1"},
     };
 
     for (const char* profile_name : {"universal_fast", "universal_long_ctx"}) {

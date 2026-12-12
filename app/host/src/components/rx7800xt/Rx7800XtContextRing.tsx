@@ -52,17 +52,26 @@ export interface Rx7800XtContextRingProps {
 }
 
 const TONE_COLORS: Record<string, string> = {
-  calm: "var(--accent, #38bdf8)",
-  growing: "var(--warning, #f59e0b)",
-  "near-cap": "var(--danger, #ef4444)",
+  calm: "var(--st-accent)",
+  growing: "var(--st-warn)",
+  "near-cap": "var(--st-danger, #dc2626)",
 };
 
+const POPOVER_SELECT_STYLE = {
+  width: "100%",
+  marginTop: 4,
+  padding: "4px 8px",
+  borderRadius: "var(--st-r-sm, 8px)",
+  border: "1px solid var(--st-line)",
+  background: "var(--st-surface-2)",
+  color: "var(--st-ink)",
+  fontSize: "var(--st-fs-xs, 12px)",
+  fontFamily: "var(--st-font)",
+} as const;
+
 /**
- * agy-style silent circular context ring + Ubuntu RX 7800 XT control-bar toggle
- * mounted right next to the composer Send controls.
- * - Clicking the ring opens the Auto-Tune Inspector popover.
- * - Clicking the adjacent 7800XT toggle button opens Rx7800XtMixDesktopBar directly
- *   above the input box (or keeps it docked when "常時表示" is enabled).
+ * Silent circular context ring + RX 7800 XT control-bar toggle harmonized
+ * with upstream Strata's --st-* design system (both light and dark themes).
  */
 export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   usedTokens,
@@ -270,8 +279,9 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           padding: 0,
           border: "none",
           background: "transparent",
+          color: "var(--st-ink-soft)",
           cursor: "pointer",
-          borderRadius: "9999px",
+          borderRadius: "var(--st-r-pill, 9999px)",
         }}
       >
         <svg
@@ -300,7 +310,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             strokeLinecap="round"
             strokeDasharray={safeCircumference}
             strokeDashoffset={safeDashoffset}
-            style={{ transition: "stroke-dashoffset 220ms ease, stroke 220ms ease" }}
+            style={{ transition: "stroke-dashoffset var(--st-t-local, 240ms) var(--st-ease-standard, ease), stroke var(--st-t-local, 240ms) var(--st-ease-standard, ease)" }}
           />
         </svg>
       </button>
@@ -315,8 +325,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             right: 0,
             zIndex: 45,
             width: "min(680px, calc(100vw - 48px))",
-            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.38)",
-            borderRadius: 10,
+            borderRadius: "var(--st-r-md, 14px)",
           }}
         >
           <Rx7800XtMixDesktopBar
@@ -344,14 +353,15 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             bottom: "calc(100% + 8px)",
             right: 0,
             zIndex: 50,
-            width: 268,
-            padding: 12,
-            borderRadius: 10,
-            background: "var(--surface-elevated, #18181b)",
-            color: "var(--text-primary, #f4f4f5)",
-            border: "1px solid var(--border-subtle, rgba(255,255,255,0.12))",
-            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.35)",
-            fontSize: 12,
+            width: 272,
+            padding: 14,
+            borderRadius: "var(--st-r-md, 14px)",
+            background: "var(--st-surface)",
+            color: "var(--st-ink)",
+            border: "1px solid var(--st-line)",
+            boxShadow: "var(--st-sh-card, 0 12px 28px rgba(0, 0, 0, 0.18))",
+            fontSize: "var(--st-fs-xs, 12px)",
+            fontFamily: "var(--st-font)",
             lineHeight: 1.45,
           }}
         >
@@ -360,7 +370,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              marginBottom: 8,
+              marginBottom: 10,
               fontWeight: 600,
             }}
           >
@@ -369,15 +379,15 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                 ? "Manual Override"
                 : `Auto (${effectiveTune.intentLabel})`}
             </span>
-            <span style={{ opacity: 0.75 }}>
+            <span style={{ color: "var(--st-ink-muted)", fontVariantNumeric: "tabular-nums" }}>
               {safePercent}% · {ring.tierLabel}
             </span>
           </div>
 
-          <label style={{ display: "block", marginBottom: 8 }}>
+          <label style={{ display: "block", marginBottom: 8, color: "var(--st-ink-soft)" }}>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
               <span>Temperature</span>
-              <span>{safeTemp.toFixed(2)}</span>
+              <span style={{ color: "var(--st-ink)", fontVariantNumeric: "tabular-nums" }}>{safeTemp.toFixed(2)}</span>
             </div>
             <input
               type="range"
@@ -393,11 +403,11 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                   temperature: v,
                 });
               }}
-              style={{ width: "100%" }}
+              style={{ width: "100%", accentColor: "var(--st-accent)" }}
             />
           </label>
 
-          <label style={{ display: "block", marginBottom: 8 }}>
+          <label style={{ display: "block", marginBottom: 8, color: "var(--st-ink-soft)" }}>
             <div>Context Window (0-SSD)</div>
             <select
               value={safeNCtx}
@@ -409,7 +419,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                   nCtx: v,
                 });
               }}
-              style={{ width: "100%", marginTop: 2 }}
+              style={POPOVER_SELECT_STYLE}
             >
               {allowedTiers.map((tier) => (
                 <option key={tier} value={tier}>
@@ -419,10 +429,10 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             </select>
           </label>
 
-          <label style={{ display: "block", marginBottom: 8 }}>
+          <label style={{ display: "block", marginBottom: 8, color: "var(--st-ink-soft)" }}>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
               <span>MTP Draft n</span>
-              <span>{safeDraftN}</span>
+              <span style={{ color: "var(--st-ink)", fontVariantNumeric: "tabular-nums" }}>{safeDraftN}</span>
             </div>
             <input
               type="range"
@@ -438,11 +448,11 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                   draftN: v,
                 });
               }}
-              style={{ width: "100%" }}
+              style={{ width: "100%", accentColor: "var(--st-accent)" }}
             />
           </label>
 
-          <label style={{ display: "block", marginBottom: 10 }}>
+          <label style={{ display: "block", marginBottom: 10, color: "var(--st-ink-soft)" }}>
             <div>OS VRAM Profile</div>
             <select
               value={effectiveTune.osProfile}
@@ -452,7 +462,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
                   osProfile: e.target.value as OsProfileId,
                 })
               }
-              style={{ width: "100%", marginTop: 2 }}
+              style={POPOVER_SELECT_STYLE}
             >
               {Object.values(OS_PROFILES).map((p) => (
                 <option key={p.id} value={p.id}>
@@ -462,8 +472,8 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
             </select>
           </label>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ opacity: 0.7 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 8, borderTop: "1px solid var(--st-line-soft)" }}>
+            <span style={{ color: "var(--st-ink-muted)", fontVariantNumeric: "tabular-nums" }}>
               Batch {safeNBatch}/{safeNUbatch} · 0-SSD
             </span>
             <button
@@ -471,12 +481,13 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
               onClick={() => updateOverrides(null)}
               disabled={!effectiveTune.isOverridden}
               style={{
-                padding: "3px 8px",
+                padding: "3px 10px",
                 fontSize: 11,
-                borderRadius: 6,
-                border: "1px solid rgba(255,255,255,0.2)",
-                background: "transparent",
-                color: "inherit",
+                fontWeight: 500,
+                borderRadius: "var(--st-r-pill, 9999px)",
+                border: "1px solid var(--st-line)",
+                background: "var(--st-surface-2)",
+                color: "var(--st-ink-soft)",
                 cursor: effectiveTune.isOverridden ? "pointer" : "default",
                 opacity: effectiveTune.isOverridden ? 1 : 0.45,
               }}

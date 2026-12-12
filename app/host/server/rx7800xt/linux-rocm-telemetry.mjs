@@ -1201,7 +1201,15 @@ export function createLinuxRocmTelemetryReader({
   execCommand = defaultExecCommand,
   jpyPerKwh = RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH,
   now = () => new Date(),
+  smiFailureCooldownMs = 30_000,
 } = {}) {
+  const effectiveCooldownMs =
+    typeof smiFailureCooldownMs === 'number' && Number.isFinite(smiFailureCooldownMs) && smiFailureCooldownMs >= 0
+      ? smiFailureCooldownMs
+      : 30_000;
+  let amdSmiCooldownUntilMs = 0;
+  let rocmSmiCooldownUntilMs = 0;
+  let nvidiaSmiCooldownUntilMs = 0;
   /**
    * Captures a single normalized telemetry snapshot ready for `thermal-roofline-shifter.mjs`
    * and `Rx7800XtDrawer.tsx`.
@@ -1212,9 +1220,9 @@ export function createLinuxRocmTelemetryReader({
     const { tokensPerSec = null, includeSecondaryNvidia = false } =
       sampleOptions && typeof sampleOptions === 'object' ? sampleOptions : {};
     const nowDate = typeof now === 'function' ? now() : new Date();
-    const timestampIso = nowDate instanceof Date && !Number.isNaN(nowDate.getTime())
-      ? nowDate.toISOString()
-      : new Date().toISOString();
+    const validNowDate = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate : new Date();
+    const nowMs = validNowDate.getTime();
+    const timestampIso = validNowDate.toISOString();
     const anomalies = [];
 
     const [card, nvidiaCards, system] = await Promise.all([
@@ -1264,41 +1272,51 @@ export function createLinuxRocmTelemetryReader({
     let usedRocmSmi = false;
 
     if (needsAmdSmiFallback) {
-      try {
-        const res = await execCommand('amd-smi', ['metric', '--json']);
-        const stdout = typeof res === 'string' ? res : res?.stdout ?? '';
-        amdSmiMetrics = parseAmdSmiJson(stdout, { pciSlot: card?.pciSlot ?? null });
-        if (amdSmiMetrics) {
-          usedAmdSmi = coreFields.some(
-            (key) => (sysfsMetrics ? sysfsMetrics[key] === null : true) && amdSmiMetrics[key] !== null
-          );
-        } else {
-          anomalies.push('amd_smi_no_matching_rx7800xt');
+      if (effectiveCooldownMs > 0 && nowMs < amdSmiCooldownUntilMs) {
+        anomalies.push('amd_smi_cooldown');
+      } else {
+        try {
+          const res = await execCommand('amd-smi', ['metric', '--json']);
+          amdSmiCooldownUntilMs = 0;
+          const stdout = typeof res === 'string' ? res : res?.stdout ?? '';
+          amdSmiMetrics = parseAmdSmiJson(stdout, { pciSlot: card?.pciSlot ?? null });
+          if (amdSmiMetrics) {
+            usedAmdSmi = coreFields.some(
+              (key) => (sysfsMetrics ? sysfsMetrics[key] === null : true) && amdSmiMetrics[key] !== null
+            );
+          } else {
+            anomalies.push('amd_smi_no_matching_rx7800xt');
+          }
+        } catch {
+          if (effectiveCooldownMs > 0) amdSmiCooldownUntilMs = nowMs + effectiveCooldownMs;
+          anomalies.push('amd_smi_exec_failed');
         }
-      } catch {
-        anomalies.push('amd_smi_exec_failed');
       }
 
       if (!usedAmdSmi) {
-        try {
-          const res = await execCommand('rocm-smi', [
-            '--showtemp',
-            '--showuse',
-            '--showpower',
-            '--showmeminfo',
-            'vram',
-            '--showbus',
-            '--json',
-          ]);
-          const stdout = typeof res === 'string' ? res : res?.stdout ?? '';
-          rocmSmiMetrics = parseRocmSmiJson(stdout, { pciSlot: card?.pciSlot ?? null });
-          if (rocmSmiMetrics) {
-            usedRocmSmi = coreFields.some(
-              (key) => (sysfsMetrics ? sysfsMetrics[key] === null : true) && rocmSmiMetrics[key] !== null
-            );
+        if (!(effectiveCooldownMs > 0 && nowMs < rocmSmiCooldownUntilMs)) {
+          try {
+            const res = await execCommand('rocm-smi', [
+              '--showtemp',
+              '--showuse',
+              '--showpower',
+              '--showmeminfo',
+              'vram',
+              '--showbus',
+              '--json',
+            ]);
+            rocmSmiCooldownUntilMs = 0;
+            const stdout = typeof res === 'string' ? res : res?.stdout ?? '';
+            rocmSmiMetrics = parseRocmSmiJson(stdout, { pciSlot: card?.pciSlot ?? null });
+            if (rocmSmiMetrics) {
+              usedRocmSmi = coreFields.some(
+                (key) => (sysfsMetrics ? sysfsMetrics[key] === null : true) && rocmSmiMetrics[key] !== null
+              );
+            }
+          } catch {
+            if (effectiveCooldownMs > 0) rocmSmiCooldownUntilMs = nowMs + effectiveCooldownMs;
+            // rocm-smi optional secondary fallback; amd_smi_* anomaly already recorded
           }
-        } catch {
-          // rocm-smi optional secondary fallback; amd_smi_* anomaly already recorded
         }
       }
     }
@@ -1348,16 +1366,8 @@ export function createLinuxRocmTelemetryReader({
     // Optional secondary NVIDIA GPU telemetry (e.g. RTX 3060 sm_86) when present in sysfs or explicitly requested
     let secondaryGpus = [];
     if (nvidiaCards.length > 0 || includeSecondaryNvidia === true) {
-      try {
-        const nvRes = await execCommand('nvidia-smi', [
-          '--query-gpu=index,name,pci.bus_id,temperature.gpu,power.draw,memory.used,memory.total,utilization.gpu,clocks.gr',
-          '--format=csv,noheader,nounits',
-        ]);
-        const nvStdout = typeof nvRes === 'string' ? nvRes : nvRes?.stdout ?? '';
-        secondaryGpus = parseNvidiaSmiCsv(nvStdout);
-      } catch {
-        // Non-fatal: secondary NVIDIA telemetry failure never trips primary RX 7800 XT failClosed
-        secondaryGpus = nvidiaCards.map((c, idx) => ({
+      const makeFallbackNvidiaGpus = () =>
+        nvidiaCards.map((c, idx) => ({
           index: idx,
           name: 'NVIDIA GPU',
           backend: 'cuda',
@@ -1369,6 +1379,22 @@ export function createLinuxRocmTelemetryReader({
           gpuBusyPercent: null,
           sclkMhz: null,
         }));
+      if (effectiveCooldownMs > 0 && nowMs < nvidiaSmiCooldownUntilMs) {
+        secondaryGpus = makeFallbackNvidiaGpus();
+      } else {
+        try {
+          const nvRes = await execCommand('nvidia-smi', [
+            '--query-gpu=index,name,pci.bus_id,temperature.gpu,power.draw,memory.used,memory.total,utilization.gpu,clocks.gr',
+            '--format=csv,noheader,nounits',
+          ]);
+          nvidiaSmiCooldownUntilMs = 0;
+          const nvStdout = typeof nvRes === 'string' ? nvRes : nvRes?.stdout ?? '';
+          secondaryGpus = parseNvidiaSmiCsv(nvStdout);
+        } catch {
+          if (effectiveCooldownMs > 0) nvidiaSmiCooldownUntilMs = nowMs + effectiveCooldownMs;
+          // Non-fatal: secondary NVIDIA telemetry failure never trips primary RX 7800 XT failClosed
+          secondaryGpus = makeFallbackNvidiaGpus();
+        }
       }
     }
 

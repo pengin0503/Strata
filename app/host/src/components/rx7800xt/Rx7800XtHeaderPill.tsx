@@ -22,22 +22,23 @@ const LazyRx7800XtDrawer = lazy(() =>
   import('./Rx7800XtDrawer').then((m) => ({ default: m.Rx7800XtDrawer })),
 );
 
-const POLL_INTERVAL_MS = 2000;
+const POLL_INTERVAL_IDLE_MS = 4000;
+const POLL_INTERVAL_OPEN_MS = 2500;
 
 const DOT_COLORS: Record<Rx7800XtHealthLevel | 'OFFLINE', string> = {
-  GREEN: '#22c55e',
-  YELLOW: '#eab308',
-  ORANGE: '#f97316',
-  RED: '#ef4444',
-  OFFLINE: '#94a3b8',
+  GREEN: 'var(--st-accent)',
+  YELLOW: 'var(--st-warn)',
+  ORANGE: 'var(--st-warn)',
+  RED: 'var(--st-danger, #dc2626)',
+  OFFLINE: 'var(--st-ink-muted)',
 };
 
 const PILL_BTN_STYLE: CSSProperties = { gap: 6 };
 
 const DOT_BASE_STYLE: CSSProperties = {
-  width: 8,
-  height: 8,
-  borderRadius: '50%',
+  width: 7,
+  height: 7,
+  borderRadius: 'var(--st-r-pill, 9999px)',
   display: 'inline-block',
   flexShrink: 0,
 };
@@ -106,7 +107,10 @@ export function Rx7800XtHeaderPill() {
   const [health, setHealth] = useState<Rx7800XtHealth | null>(null);
   const [open, setOpen] = useState(false);
   const mountedRef = useRef(true);
+  const openRef = useRef(false);
   const manualControllerRef = useRef<AbortController | null>(null);
+
+  openRef.current = open;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -139,7 +143,10 @@ export function Rx7800XtHeaderPill() {
     void pollHealth(controller.signal);
   }, [pollHealth]);
 
-  const handleOpen = useCallback(() => setOpen(true), []);
+  const handleOpen = useCallback(() => {
+    setOpen(true);
+    refreshHealth();
+  }, [refreshHealth]);
   const handleClose = useCallback(() => setOpen(false), []);
 
   useEffect(() => {
@@ -159,7 +166,8 @@ export function Rx7800XtHeaderPill() {
       controller = nextController;
       void pollHealth(nextController.signal).finally(() => {
         if (active && controller === nextController) {
-          timer = setTimeout(tick, POLL_INTERVAL_MS);
+          const delay = openRef.current ? POLL_INTERVAL_OPEN_MS : POLL_INTERVAL_IDLE_MS;
+          timer = setTimeout(tick, delay);
         }
       });
     };
